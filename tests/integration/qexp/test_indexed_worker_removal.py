@@ -374,10 +374,10 @@ def test_termination_effect_before_operation_progress_is_recovered(tmp_path, mon
     discover(cfg)
     original = worker_removal.write_active_operation
 
-    def uncertain(config, kind, operation_id, value):
+    def uncertain(config, kind, operation_id, value, **kwargs):
         if load_task(config, task.task_id).control.get("terminate_running"):
             raise OSError("effect before removal progress")
-        return original(config, kind, operation_id, value)
+        return original(config, kind, operation_id, value, **kwargs)
 
     with monkeypatch.context() as patch:
         patch.setattr(worker_removal, "write_active_operation", uncertain)
@@ -623,3 +623,141 @@ def test_real_ready_route_recovers_after_interrupted_drain(tmp_path, monkeypatch
         cancel_task(cfg, task.task_id)
         finish(cfg, operation_id)
     assert read_json(allocator)["ready_allocator"]["primary_state"] == "active"
+
+
+@pytest.mark.parametrize("interruption", ["before_registration", "wake_completion"])
+def test_reconcile_registers_committed_member_once_after_interruption(tmp_path, monkeypatch, interruption):
+    from qqtools.plugins.qexp.runtime import group_control_step, maintenance_outbox, project_activation
+
+    cfg = isolated_group(tmp_path, tail=0)
+    tasks = [submit(cfg, ["true"], group="experiment") for _ in range(2)]
+    operation_id = remove(cfg)
+    key = dict(kind="group_cancel", target_id=operation_id, work_generation=operation_id)
+    old = maintenance_outbox.update_work(cfg, **key, state="waiting", retry_count=8, due_at="2099-01-01T00:00:00Z")
+    discover(cfg)
+
+    class Interrupted(BaseException):
+        pass
+
+    with monkeypatch.context() as patch:
+        if interruption == "before_registration":
+
+            def stop(*args, **kwargs):
+                raise Interrupted
+
+            patch.setattr(group_control_step.GroupControlStep, "settle", stop)
+        else:
+            original = project_activation._recover_pending_locked
+
+            def stop(root, project_id, **kwargs):
+                path = project_activation.activation_pending_path(root)
+                if path.exists() and read_json(path)["project_activation_pending"]["reason"].startswith("mw:"):
+                    raise Interrupted
+                return original(root, project_id, **kwargs)
+
+            patch.setattr(project_activation, "_recover_pending_locked", stop)
+        with pytest.raises(Interrupted):
+            reconcile_group_cancel_operations(cfg, "experiment", include_legacy=False)
+    first = control(cfg, operation_id)
+    assert first["blockers"] == [tasks[0].task_id]
+    assert first["discovery"]["member_cursor"] == 1
+    if interruption == "before_registration":
+        assert maintenance_outbox.read_work(cfg, **key) == old
+    else:
+        assert maintenance_outbox.read_work(cfg, **key)["state"] == "running"
+    reconcile_group_cancel_operations(cfg, "experiment", include_legacy=False)
+    assert control(cfg, operation_id)["discovery"]["member_cursor"] == 2
+    settled = maintenance_outbox.read_work(cfg, **key)
+    assert settled["state"] == "waiting"
+    assert settled["retry_count"] == 0
+    assert settled["failure"] is None
+    assert settled["cursor"]["group_effect_revision"] > old["cursor"]["group_effect_revision"]
+
+    # Two sensitive Tasks rotate on due retries. The checkpoint is durable even
+    # though neither classification changed.
+    for second, sequence in [(10, 1), (12, 2)]:
+        monkeypatch.setattr(maintenance_outbox, "utc_now", lambda: f"2020-01-01T00:00:{second}Z")
+        maintenance_outbox.update_work(cfg, **key, due_at="2000-01-01T00:00:00Z")
+        with monkeypatch.context() as patch:
+            patch.setattr(maintenance_outbox, "project_activation_transaction", lambda *a: pytest.fail("progress wake"))
+            reconcile_group_cancel_operations(cfg, "experiment", include_legacy=False)
+        assert control(cfg, operation_id)["discovery"]["sensitive_cursor"] == sequence
+        current = maintenance_outbox.read_work(cfg, **key)
+        assert current["meaningful_progress_at"] == settled["meaningful_progress_at"]
+        assert current["cursor"] == settled["cursor"]
+        assert current["retry_count"] == sequence
+
+
+def test_strengthened_service_request_survives_truth_commit_before_wake(tmp_path, monkeypatch):
+    from qqtools.plugins.qexp.runtime import group_control_step, maintenance_outbox
+
+    cfg = isolated_group(tmp_path, tail=0)
+    submit(cfg, ["true"], group="experiment")
+    operation_id = remove(cfg)
+    key = dict(kind="group_cancel", target_id=operation_id, work_generation=operation_id)
+    old = maintenance_outbox.update_work(cfg, **key, state="waiting", retry_count=7, due_at="2099-01-01T00:00:00Z")
+    with monkeypatch.context() as patch:
+
+        def interrupt(*args):
+            raise KeyboardInterrupt
+
+        patch.setattr(group_control_step.GroupControlStep, "settle", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            remove(cfg, terminate_running=True)
+    assert control(cfg, operation_id)["terminate_running"]
+    assert maintenance_outbox.read_work(cfg, **key) == old
+    reconcile_group_cancel_operations(cfg, "experiment", include_legacy=False)
+    scheduled = maintenance_outbox.read_work(cfg, **key)
+    assert scheduled["state"] == "running"
+    assert scheduled["retry_count"] == 0
+    assert scheduled["failure"] is None
+    assert scheduled["cursor"]["group_effect_revision"] > old["cursor"]["group_effect_revision"]
+    reconcile_group_cancel_operations(cfg, "experiment", include_legacy=False)
+    waiting = maintenance_outbox.read_work(cfg, **key)
+    assert waiting["state"] == "waiting"
+    assert waiting["cursor"] == scheduled["cursor"]
+    assert waiting["meaningful_progress_at"] == scheduled["meaningful_progress_at"]
+
+
+def test_outbox_recovers_unregistered_last_member_then_preserves_early_rechecks(tmp_path, monkeypatch):
+    from qqtools.plugins.qexp.runtime import group_control_step, maintenance_outbox, maintenance_service
+
+    cfg = isolated_group(tmp_path, tail=0)
+    submit(cfg, ["true"], group="experiment")
+    operation_id = remove(cfg)
+    key = dict(kind="group_cancel", target_id=operation_id, work_generation=operation_id)
+    maintenance_outbox.update_work(cfg, **key, state="waiting", retry_count=6, due_at="2000-01-01T00:00:00Z")
+    discover(cfg)
+    with monkeypatch.context() as patch:
+        patch.setattr(group_control_step, "utc_now", lambda: "2020-01-01T00:00:00Z")
+
+        def interrupt(*args, **kwargs):
+            raise OSError("interrupt registration after operation commit")
+
+        patch.setattr(group_control_step, "update_work", interrupt)
+        with pytest.raises(group_control_step.GroupSettlementPending):
+            reconcile_group_cancel_operations(cfg, "experiment", include_legacy=False)
+    assert control(cfg, operation_id)["discovery"]["member_cursor"] == 1
+
+    # Force selection of this child only. Its unchanged sensitive Task is the
+    # entire domain step. The outbox must honor the previously committed member.
+    def select(*args, **kwargs):
+        return {"descriptor": maintenance_outbox.read_work(cfg, **key)}
+
+    monkeypatch.setattr(maintenance_service, "select_due_work", select)
+    monkeypatch.setattr(maintenance_outbox, "utc_now", lambda: "2020-01-01T00:00:01Z")
+    result = maintenance_service._advance_outbox(cfg, reservation_runtime_root=cfg.runtime_root, max_scan=1)
+    settled = maintenance_outbox.read_work(cfg, **key)
+    assert result["maintenance_state"] == settled["state"] == "waiting"
+    assert settled["retry_count"] == 0 and settled["failure"] is None
+    assert settled["meaningful_progress_at"] == "2020-01-01T00:00:00Z"
+    assert settled["updated_at"] == "2020-01-01T00:00:01Z"
+    assert (
+        settled["cursor"]["group_effect_revision"]
+        == read_json(locate_operation_path(cfg, "group_control", operation_id))["meta"]["group_effect_revision"]
+    )
+    future = maintenance_outbox.update_work(cfg, **key, due_at="2099-01-01T00:00:00Z")
+    monkeypatch.setattr(maintenance_outbox, "utc_now", lambda: "2020-01-01T00:00:03Z")
+    for _ in range(2):
+        reconcile_group_cancel_operations(cfg, "experiment", include_legacy=False)
+        assert maintenance_outbox.read_work(cfg, **key) == future

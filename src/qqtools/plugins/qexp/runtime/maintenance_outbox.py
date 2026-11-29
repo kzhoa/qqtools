@@ -5,8 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import random
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
 from typing import Any
@@ -839,6 +840,7 @@ def _change_work(
     failure: dict[str, Any] | None | _Unchanged = _Unchanged.VALUE,
     retirement_proof: dict[str, Any] | None = None,
     meaningful_progress: bool = False,
+    progress_at: str | None = None,
 ) -> dict[str, Any]:
     identity = record["identity"]
     if state is not None:
@@ -861,7 +863,7 @@ def _change_work(
     record["progress_revision"] += 1
     record["updated_at"] = now
     if meaningful_progress:
-        record["meaningful_progress_at"] = now
+        record["meaningful_progress_at"] = progress_at or now
     key = _identity_key(identity)
     index_path = _index_root(cfg) / f"{key}.json"
     index = read_json_limited(index_path, max_bytes=4096, record_type="maintenance_index")
@@ -901,14 +903,25 @@ def _read_current_locked(cfg: object, identity: dict[str, str]) -> dict[str, Any
     return _read_record(base / index["filename"], identity)
 
 
-def _publish_revision_change(cfg: object, identity: dict[str, str], **changes: Any) -> dict[str, Any]:
+def _publish_revision_change(
+    cfg: object,
+    identity: dict[str, str],
+    *,
+    expected_revision: int | None = None,
+    required_state: str | None = None,
+    **changes: Any,
+) -> dict[str, Any]:
     """Commit activation intent before the descriptor revision it advertises."""
     while True:
         with exclusive(_lock_path(cfg)):
             baseline = _read_current_locked(cfg, identity)
             if baseline["state"] in _TERMINAL_STATES:
                 return baseline
+            if required_state is not None and baseline["state"] != required_state:
+                return baseline
             baseline_revision = baseline["progress_revision"]
+            if expected_revision is not None and expected_revision != baseline_revision:
+                return baseline
         reason = _activation_reason(identity, baseline_revision + 1)
         retry = False
         result = baseline
@@ -937,6 +950,7 @@ def activate_work(
         return _publish_revision_change(
             cfg,
             identity,
+            required_state="prepared" if record["state"] == "prepared" else None,
             state="pending",
             due_at=utc_now(),
             retry_count=0,
@@ -948,6 +962,7 @@ def activate_work(
         kind=identity["kind"],
         target_id=identity["target_id"],
         work_generation=identity["work_generation"],
+        required_state="prepared" if record["state"] == "prepared" else None,
         state="pending",
         due_at=utc_now(),
         retry_count=0,
@@ -971,7 +986,10 @@ def update_work(
     failure: dict[str, Any] | None | _Unchanged = _Unchanged.VALUE,
     retirement_proof: dict[str, Any] | None = None,
     meaningful_progress: bool = False,
+    progress_at: str | None = None,
     publish_activation: bool = True,
+    expected_revision: int | None = None,
+    required_state: str | None = None,
 ) -> dict[str, Any]:
     """Commit one descriptor revision and optionally wake Project consumers."""
     identity = _identity(cfg, kind, target_id, work_generation)
@@ -984,12 +1002,19 @@ def update_work(
         "failure": failure,
         "retirement_proof": retirement_proof,
         "meaningful_progress": meaningful_progress,
+        "progress_at": progress_at,
     }
     if publish_activation:
-        return _publish_revision_change(cfg, identity, **changes)
+        return _publish_revision_change(
+            cfg, identity, expected_revision=expected_revision, required_state=required_state, **changes
+        )
     with exclusive(_lock_path(cfg)):
         record = _read_current_locked(cfg, identity)
         if record["state"] in _TERMINAL_STATES:
+            return record
+        if required_state is not None and record["state"] != required_state:
+            return record
+        if expected_revision is not None and record["progress_revision"] != expected_revision:
             return record
         return _change_work(cfg, record, **changes)
 
@@ -1155,6 +1180,15 @@ def _candidate_record(
     return record, position
 
 
+def next_descriptor_retry(record: dict[str, Any], reason: str | None) -> tuple[str, int, dict[str, str]]:
+    retry_count = record["retry_count"] + 1
+    base_delay = min(60.0, float(2 ** min(retry_count - 1, 6)))
+    delay = random.SystemRandom().uniform(0.8 * base_delay, base_delay)
+    due_at = (datetime.now(timezone.utc) + timedelta(seconds=delay)).isoformat()
+    failure = {"code": reason or "maintenance_waiting", "phase": record["phase"], "type": "TransientWait"}
+    return due_at, retry_count, failure
+
+
 def select_due_work(cfg: object, *, max_scan: int = 64) -> dict[str, Any]:
     """Select one due descriptor in persisted queue order with bounded discovery."""
     if type(max_scan) is not int or max_scan <= 0:
@@ -1257,6 +1291,7 @@ def retire_work(
     work_generation: str,
     state: str = "completed",
     proof: dict[str, Any],
+    expected_revision: int | None = None,
 ) -> dict[str, Any]:
     """Persist authoritative completion or intervention evidence and leave hot service."""
     if state not in {"completed", "intervention", "superseded"}:
@@ -1268,6 +1303,7 @@ def retire_work(
         work_generation=work_generation,
         state=state,
         retirement_proof=proof,
+        expected_revision=expected_revision,
         retry_count=0 if state != "intervention" else None,
         failure=None if state != "intervention" else _Unchanged.VALUE,
         meaningful_progress=True,

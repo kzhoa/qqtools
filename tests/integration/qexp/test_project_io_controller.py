@@ -77,6 +77,7 @@ from qqtools.plugins.qexp.runtime.tasks import load_task, save_task
 from qqtools.plugins.qexp.scheduler import claim_task, renew_project_io_attempt_lease
 from qqtools.version import __version__
 from tests.fixtures.qexp_legacy_ownership import persist_legacy_renewal
+from tests.helpers.qexp.borrow_admission import verified_borrow
 from tests.helpers.qexp.lifecycle import wait_until
 from tests.helpers.qexp.worker_diagnostics import describe_project_io_workers
 
@@ -1260,6 +1261,7 @@ def test_isolated_dispatch_admits_borrow_after_complete_primary_absence(
     try:
         deadline = time.monotonic() + 30.0
         claim = None
+        verified = False
         while time.monotonic() < deadline:
             dispatch_machine_cycle_locked(
                 runtime,
@@ -1269,17 +1271,23 @@ def test_isolated_dispatch_admits_borrow_after_complete_primary_absence(
                 publish_snapshots=False,
             )
             claim = load_task(cfg, task.task_id).claim_control.get("active_claim")
-            if isinstance(claim, dict) and active_reservations(runtime.root):
+            reservations = active_reservations(runtime.root) if isinstance(claim, dict) else []
+            verified = verified_borrow(claim, reservations, task_id=task.task_id, project_id=binding.project_id)
+            if verified:
                 break
             time.sleep(0.02)
 
-        assert isinstance(claim, dict), describe_project_io_workers(executor)
+        assert verified, describe_project_io_workers(executor)
+        assert isinstance(claim, dict)
         assert claim["worker_scheduling_role"] == "borrow"
         assert claim["admitted_as_borrow"] is True
         reservations = active_reservations(runtime.root)
         assert len(reservations) == 1
         assert reservations[0]["project_id"] == binding.project_id
         assert reservations[0]["admission"]["admitted_as_borrow"] is True
+        assert reservations[0]["task_id"] == task.task_id
+        assert reservations[0]["reservation_id"] == claim["reservation_id"]
+        assert reservations[0]["admission"]["worker_scheduling_role"] == "borrow"
     finally:
         coordinator = getattr(runtime, "attempt_supervision_coordinator", None)
         if coordinator is not None:
@@ -4135,7 +4143,7 @@ def test_admission_replays_archives_at_boundaries_and_rechecks_live_capacity(tmp
     executor = ProjectIOExecutor(runtime)
     executor.begin_epoch()
     controller = ProjectIOController(runtime, executor)
-    original_reconcile, original_status = executor._reconcile_locked, executor.status_view
+    original_reconcile, original_status = executor._reconcile_locked, executor._status_from_records
     original_snapshot = executor.admission_snapshot
     snapshot_calls = []
     replays = []
@@ -4150,8 +4158,8 @@ def test_admission_replays_archives_at_boundaries_and_rechecks_live_capacity(tmp
         replays.append(replay_archives)
         return original_reconcile(replay_archives=replay_archives)
 
-    def changed_status():
-        value = original_status()
+    def changed_status(*args, **kwargs):
+        value = original_status(*args, **kwargs)
         value["envelope"] = envelope
         value["overdue_worker_count"] = 3 if envelope == "exceeded" else 0
         return value
@@ -4162,7 +4170,7 @@ def test_admission_replays_archives_at_boundaries_and_rechecks_live_capacity(tmp
     try:
         with controller.admission_turn():
             controller.advance_binding_validation(bindings, revision)
-            monkeypatch.setattr(executor, "status_view", changed_status)
+            monkeypatch.setattr(executor, "_status_from_records", changed_status)
             observed, _ = controller._poll_admission_executor()
             assert observed["envelope"] == envelope
             assert observed["overdue_worker_count"] == (3 if envelope == "exceeded" else 0)
@@ -4284,14 +4292,14 @@ def test_consumption_wakes_successor_discovery_when_only_overdue_requests_remain
         _prime_activation_consumers(runtime, [healthy], revision)
         for binding in (hung_a, hung_b):
             executor.prepare_validate_binding(binding, revision)
-        real_status = executor.status_view
+        real_status = executor._status_from_records
 
-        def overdue_status():
-            status = real_status()
+        def overdue_status(*args, **kwargs):
+            status = real_status(*args, **kwargs)
             status.update(overdue_worker_count=2, envelope="degraded")
             return status
 
-        monkeypatch.setattr(executor, "status_view", overdue_status)
+        monkeypatch.setattr(executor, "_status_from_records", overdue_status)
         controller.advance_activation_observations([healthy], revision)
         deadline = time.monotonic() + 5.0
         while not executor.has_ready_result() and time.monotonic() < deadline:
@@ -4576,7 +4584,7 @@ def test_unknown_executor_state_hides_cached_validation(
     _advance_until_validated(controller, bindings, revision, binding.project_id)
     unknown = executor.status_view()
     unknown["envelope"] = "unknown"
-    monkeypatch.setattr(executor, "status_view", lambda: unknown)
+    monkeypatch.setattr(executor, "_status_from_records", lambda *args, **kwargs: unknown)
 
     current = controller.advance_binding_validation(bindings, revision)
 
@@ -4770,7 +4778,7 @@ def test_due_validation_retry_reuses_its_existing_slot_at_supported_hang_limit(
     now[0] += 5.0
     status = executor.status_view()
     status.update(overdue_worker_count=2, free_slot_count=2, envelope="degraded")
-    monkeypatch.setattr(executor, "status_view", lambda: status)
+    monkeypatch.setattr(executor, "_status_from_records", lambda *args, **kwargs: status)
 
     controller.advance_binding_validation(bindings, revision)
 
@@ -4861,7 +4869,7 @@ def test_validation_uses_both_free_slots_when_supported_hang_limit_is_reached(
         executor.prepare_activation_observe(binding, revision)
     status = executor.status_view()
     status.update(overdue_worker_count=2, free_slot_count=2, envelope="degraded")
-    monkeypatch.setattr(executor, "status_view", lambda: status)
+    monkeypatch.setattr(executor, "_status_from_records", lambda *args, **kwargs: status)
     controller = ProjectIOController(runtime, executor)
 
     assert controller.advance_binding_validation(bindings, revision) == {}
@@ -4896,7 +4904,7 @@ def test_running_validation_does_not_reserve_the_other_healthy_slot(
     executor.start(running.request_id)
     status = executor.status_view()
     status.update(overdue_worker_count=2, free_slot_count=1, envelope="degraded")
-    monkeypatch.setattr(executor, "status_view", lambda: status)
+    monkeypatch.setattr(executor, "_status_from_records", lambda *args, **kwargs: status)
     controller = ProjectIOController(runtime, executor)
 
     try:
@@ -5744,7 +5752,7 @@ def test_scheduler_observation_can_use_reserved_peer_slot_at_two_overdue(
     _prime_current_activation(runtime, bindings, revision)
     status = executor.status_view()
     status.update(overdue_worker_count=2, free_slot_count=2, envelope="degraded")
-    monkeypatch.setattr(executor, "status_view", lambda: status)
+    monkeypatch.setattr(executor, "_status_from_records", lambda *args, **kwargs: status)
 
     controller.advance_scheduler_observations(
         bindings,
@@ -8375,8 +8383,10 @@ def test_idle_job_census_is_activation_scoped_and_does_not_retire_scheduler(tmp_
         )
         advance_until("idle")
         advance_until("busy", capacity=2)
-        status_view = executor.status_view
-        monkeypatch.setattr(executor, "status_view", lambda: {**status_view(), "envelope": "degraded"})
+        project_status = executor._status_from_records
+        monkeypatch.setattr(
+            executor, "_status_from_records", lambda *a, **kw: {**project_status(*a, **kw), "envelope": "degraded"}
+        )
         assert (
             controller.advance_idle_job_demand(bindings, revision, gpu_capacity=2, cpu_capacity=1, capacity_key="2")
             == "busy"
@@ -8488,5 +8498,48 @@ def test_trusted_prelaunch_reservation_is_revisited_after_healthy_discovery_inte
         wait_until("previously trusted reservation expires", released)
         assert load_task(cfg, task.task_id).state["projection"] == "queued"
         assert read_json(path)["attempt"]["result"]["reason"] == "lease_expired_before_launch"
+    finally:
+        executor.shutdown()
+
+
+def test_primary_arrival_between_scan_and_verification_withholds_borrow(tmp_path, monkeypatch):
+    runtime = MachineRuntime(tmp_path / "machine")
+    initialize_machine(runtime, "gpu-1")
+    cfg, binding, revision, bindings = _registered(tmp_path, "borrow", runtime)
+    repair_ready_index(cfg)
+    executor = ProjectIOExecutor(runtime)
+    executor.begin_epoch()
+    controller = ProjectIOController(runtime, executor)
+    prepare, consume = executor.prepare_scheduler_primary_probe, executor.consume
+    arrivals, observations = [], []
+
+    def prepare_probe(*args, **kwargs):
+        if kwargs["phase"] == "verify" and not arrivals:
+            arrivals.append(submit(cfg, ["true"], requested_gpus=1, working_dir=tmp_path))
+        return prepare(*args, **kwargs)
+
+    def observe(request_id, request):
+        result = consume(request_id, request)
+        if result and request.operation_kind == "scheduler_primary_probe":
+            observations.append((request.parameters["phase"], result.evidence["demand"]))
+        return result
+
+    try:
+        _advance_until_validated(controller, bindings, revision, binding.project_id)
+        monkeypatch.setattr(executor, "prepare_scheduler_primary_probe", prepare_probe)
+        monkeypatch.setattr(executor, "consume", observe)
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            with controller.admission_turn():
+                grant = controller.issue_borrow_admission(
+                    bindings, revision, lane="gpu", visible_capacity=1, free_capacity=1
+                )
+                assert grant is None
+            if ("scan", "runnable_now") in observations:
+                break
+            time.sleep(0.02)
+        assert arrivals
+        assert ("verify", "unresolved") in observations
+        assert ("scan", "runnable_now") in observations
     finally:
         executor.shutdown()

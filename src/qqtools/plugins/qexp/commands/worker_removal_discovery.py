@@ -7,6 +7,7 @@ writer fence; it never scans the Task directory.
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from typing import Any
 
 from ..config_types import RootConfig
@@ -61,6 +62,14 @@ _RECEIPT_KEYS = frozenset(
 )
 
 
+@dataclass
+class RemovalDiscoveryStep:
+    ready: bool = False
+    progressed: bool = False
+    runnable: bool = False
+    terminal_results: list[TerminalCommitResult] = field(default_factory=list)
+
+
 class _BlockedStep(RuntimeError):
     """A bounded consumer step cannot safely classify its current truth."""
 
@@ -104,7 +113,7 @@ def advance_removal_discovery_locked(
     data: dict[str, Any],
     *,
     allow_settlement: bool = True,
-) -> tuple[bool, list[TerminalCommitResult]]:
+) -> RemovalDiscoveryStep:
     """Consume at most one certified member, journal event, or sensitive Task.
 
     The caller owns the uninterrupted schema and Group locks and persists the
@@ -115,7 +124,7 @@ def advance_removal_discovery_locked(
 
     if type(allow_settlement) is not bool:
         raise TypeError("allow_settlement must be a bool")
-    results: list[TerminalCommitResult] = []
+    step = RemovalDiscoveryStep()
     try:
         group = _group_record(data)
         group_name = _identifier(control.get("group_name"), "group_name")
@@ -124,7 +133,7 @@ def advance_removal_discovery_locked(
         if control.get("operation_type") != "worker_remove_v2":
             raise _BlockedStep("worker_removal_operation_type_invalid")
         if control.get("state") not in _PENDING_STATES:
-            return False, results
+            return step
         machine = _identifier(control.get("machine_name"), "machine_name")
         terminate_running = control.get("terminate_running")
         if type(terminate_running) is not bool:
@@ -142,9 +151,11 @@ def advance_removal_discovery_locked(
             raise _BlockedStep("recheck_journal_missing")
         if position.generation != discovery["generation"]:
             _reset_discovery(discovery, authority, position, current_high_watermark, current_epoch, terminate_running)
+            step.progressed = True
+            step.runnable = True
             _set_converging(control, "recheck_generation_changed")
             _refresh_blockers(control, discovery)
-            return False, results
+            return step
         if position.tail < discovery["journal_cursor"]:
             raise _BlockedStep("recheck_cursor_invalid")
 
@@ -165,6 +176,8 @@ def advance_removal_discovery_locked(
                     discovery["policy_target_epoch"] = current_epoch
                     discovery["terminate_running"] = terminate_running
 
+        if completed_policy or started_policy:
+            step.progressed = True
         member_ready = (
             discovery["member_cursor"] < current_high_watermark
             and status.prefix >= discovery["member_cursor"] + 1
@@ -193,7 +206,7 @@ def advance_removal_discovery_locked(
                 current_high_watermark,
                 current_epoch,
                 terminate_running,
-                results,
+                step,
             )
 
         discovery["next_lane"] = (lane + 1) % _LANE_COUNT
@@ -202,7 +215,9 @@ def advance_removal_discovery_locked(
             member = _read_member(coverage, sequence, group_name)
             _consume_member_locked(cfg, control, data, discovery, member, group_name)
             discovery["member_cursor"] = sequence
+            step.progressed = True
         elif lane == 1:
+            before = discovery["journal_cursor"]
             _consume_journal_locked(
                 cfg,
                 control,
@@ -215,17 +230,15 @@ def advance_removal_discovery_locked(
                 machine,
                 terminate_running,
                 allow_settlement,
-                results,
+                step.terminal_results,
             )
+            if before != discovery["journal_cursor"]:
+                step.progressed = True
         elif lane == 2:
             _consume_policy_locked(cfg, control, data, discovery, coverage, group_name)
-        else:
-            if not (member_ready or journal_ready or policy_ready):
-                _consume_sensitive_locked(cfg, control, data, discovery, coverage, group_name)
-            else:
-                # A sensitive lane is only runnable when all other lanes are
-                # empty.  Recompute the next invocation from the durable state.
-                _set_converging(control, None)
+            step.progressed = True
+        elif _consume_sensitive_locked(cfg, control, data, discovery, coverage, group_name):
+            step.progressed = True
 
         if started_policy and not discovery["policy_pending"]:
             _finish_policy_pass_if_ready(discovery, current_epoch, terminate_running)
@@ -240,7 +253,7 @@ def advance_removal_discovery_locked(
             current_high_watermark,
             current_epoch,
             terminate_running,
-            results,
+            step,
         )
     except _BlockedStep as exc:
         discovery = control.get("discovery")
@@ -249,7 +262,7 @@ def advance_removal_discovery_locked(
             _set_blocked(control, exc.reason)
         else:
             control.update({"state": "blocked", "blocked_reason": exc.reason, "completed_at": None})
-        return False, results
+        return step
     except (OSError, RuntimeError, TypeError, ValueError, KeyError) as exc:
         discovery = control.get("discovery")
         reason = _reason("worker_removal_discovery_failed", exc)
@@ -258,7 +271,7 @@ def advance_removal_discovery_locked(
             _set_blocked(control, reason)
         else:
             control.update({"state": "blocked", "blocked_reason": reason, "completed_at": None})
-        return False, results
+        return step
 
 
 def _group_record(data: dict[str, Any]) -> dict[str, Any]:
@@ -430,11 +443,11 @@ def _consume_sensitive_locked(
     discovery: dict[str, Any],
     coverage: GroupCoverage,
     group_name: str,
-) -> None:
+) -> bool:
     keys = sorted(discovery["sensitive"], key=int)
     if not keys:
         _set_converging(control, None)
-        return
+        return False
     key = next((key for key in keys if int(key) > discovery["sensitive_cursor"]), keys[0])
     # Persist the round-robin position even if this Task cannot be classified.
     # JSON key sorting cannot encode rotation through insertion order.
@@ -448,6 +461,7 @@ def _consume_sensitive_locked(
         raise _BlockedStep("worker_removal_sensitive_membership_identity_mismatch")
     with task_lock(cfg.shared_root, member.task_id):
         _classify_locked(cfg, control, data, discovery, member, group_name)
+    return discovery["sensitive"].get(key) != entry
 
 
 def _consume_policy_locked(
@@ -915,20 +929,21 @@ def _final_proof(
     high_watermark: int,
     epoch: int,
     terminate_running: bool,
-    results: list[TerminalCommitResult],
-) -> tuple[bool, list[TerminalCommitResult]]:
+    step: RemovalDiscoveryStep,
+) -> RemovalDiscoveryStep:
     try:
         status = coverage.status()
         position = journal.snapshot()
     except (OSError, RuntimeError, TypeError, ValueError, KeyError) as exc:
         _set_blocked(control, _reason("worker_removal_final_proof_failed", exc))
-        return False, results
+        return step
     if position is None:
         _set_blocked(control, "recheck_journal_missing")
-        return False, results
+        return step
     if position.generation != discovery["generation"]:
+        step.runnable = True
         _set_converging(control, "recheck_generation_changed")
-        return False, results
+        return step
     _refresh_blockers(control, discovery)
     pending_submission = data["group"].get("pending_submission_commit")
     no_unresolved = all(
@@ -966,7 +981,18 @@ def _final_proof(
         elif discovery["member_cursor"] < high_watermark:
             reason = "membership_coverage_pending"
         _set_converging(control, reason)
-    return ready, results
+    step.runnable = (
+        (
+            discovery["member_cursor"] < min(high_watermark, status.prefix)
+            and status.reason in {None, "pending_submission"}
+        )
+        or discovery["journal_cursor"] < position.tail
+        or bool(discovery["policy_pending"])
+        or discovery["policy_epoch"] != epoch
+        or discovery["terminate_running"] != terminate_running
+    )
+    step.ready = ready
+    return step
 
 
 def _coverage_reason(status: Any, high_watermark: int) -> str | None:

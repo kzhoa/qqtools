@@ -11,6 +11,7 @@ from ..config_types import RootConfig
 from ..layout import LOCAL_RECOVERY_CAPABILITY
 from ..lifecycle import TerminalCommitResult
 from ..runtime.group_activity import record_group_activity
+from ..runtime.group_control_step import GroupControlStep, record_effect
 from ..runtime.group_namespace import group_authority_identity, is_group_authority_isolated
 from ..runtime.locks import group_record_writer_lock
 from ..runtime.operation_store import archive_operation, locate_operation_path, write_active_operation
@@ -53,7 +54,7 @@ def _persist_operation(cfg: RootConfig, operation: dict[str, Any]) -> None:
     if control["state"] in {"completed", "superseded"}:
         archive_operation(cfg, "group_control", control["operation_id"], operation)
     else:
-        write_active_operation(cfg, "group_control", control["operation_id"], operation)
+        write_active_operation(cfg, "group_control", control["operation_id"], operation, checkpoint=True)
 
 
 def _publish_group(
@@ -98,8 +99,11 @@ def begin_worker_removal_locked(
             # removal after completion must establish a new intent and census.
             operation_id = None
         elif terminate_running and not control["terminate_running"] and control["state"] in _PENDING_STATES:
+            request = GroupControlStep.admit(cfg, operation)
             control["terminate_running"] = True
+            record_effect(operation, request_service=True)
             _persist_operation(cfg, operation)
+            request.settle(cfg, operation)
     if not operation_id:
         operation_id = new_id()
         now = utc_now()
@@ -140,7 +144,9 @@ def begin_worker_removal_locked(
         # QQTOOLS-COMPAT-0017: publish before creating Worker removal intent.
         publish_group_locator_for_transition(cfg, data["group"]["name"], "control", "group_operation")
         write_active_operation(cfg, "group_control", operation_id, operation)
-    _reconcile_locked(cfg, data, operation, allow_settlement=False)
+    step = GroupControlStep.admit(cfg, operation)
+    _reconcile_locked(cfg, data, operation, step, allow_settlement=False)
+    step.settle(cfg, operation)
     return {**data, "worker_control": _control_snapshot(operation["group_control"])}
 
 
@@ -150,6 +156,7 @@ def reconcile_worker_removal(
     group_name: str | None,
     *,
     reservation_runtime_root: Path | None = None,
+    retire_blocked: bool = False,
 ) -> dict[str, Any] | None:
     """Replay only the Worker incarnation bound to a versioned operation."""
     try:
@@ -179,14 +186,19 @@ def reconcile_worker_removal(
             return None
         if not can_bind_worker_removal(cfg):
             raise RuntimeError("bound Worker removal lost local-recovery-v1 admission")
+        step = GroupControlStep.admit(cfg, operation)
         path = group_path(cfg.shared_root, name)
         if not path.exists():
+            if control.get("state") != "blocked":
+                record_effect(operation)
             control.update(state="blocked", blocked_reason="group_missing", completed_at=None)
             _persist_operation(cfg, operation)
+            step.settle(cfg, operation, retire_blocked=retire_blocked)
             return control
         data = read_json(path)
         normalize_group_record(data)
-        post_commit_results = _reconcile_locked(cfg, data, operation)
+        post_commit_results = _reconcile_locked(cfg, data, operation, step)
+        step.settle(cfg, operation, retire_blocked=retire_blocked)
         result = control
     if post_commit_results:
         from .group import _dispatch_group_terminal_results
@@ -218,6 +230,7 @@ def _reconcile_locked(
     cfg: RootConfig,
     data: dict[str, Any],
     operation: dict[str, Any],
+    step: GroupControlStep,
     *,
     allow_settlement: bool = True,
 ) -> list[TerminalCommitResult]:
@@ -225,6 +238,8 @@ def _reconcile_locked(
     if control.get("state") in {"completed", "superseded"}:
         return []
     if not _has_valid_proof(control) or control.get("authority") != group_authority_identity(cfg.shared_root):
+        if control["state"] != "blocked":
+            record_effect(operation)
         control.update(state="blocked", blocked_reason="worker_removal_proof_invalid", completed_at=None)
         _persist_operation(cfg, operation)
         return []
@@ -278,20 +293,26 @@ def _reconcile_locked(
         from .worker_removal_discovery import initialize_removal_discovery
 
         initialize_removal_discovery(cfg, control, data)
+        record_effect(operation)
         _persist_operation(cfg, operation)
     if control["state"] == "preparing":
+        record_effect(operation)
         control.update(state="converging", blocked_reason=None)
         _persist_operation(cfg, operation)
     from .worker_removal_discovery import advance_removal_discovery_locked
 
-    ready, post_commit_results = advance_removal_discovery_locked(
+    previous_state = control["state"]
+    discovery = advance_removal_discovery_locked(
         cfg,
         control,
         data,
         allow_settlement=allow_settlement,
     )
     previous = {name: dict(value) for name, value in workers.items()}
-    if ready:
+    step.runnable = discovery.runnable
+    if discovery.progressed or previous_state != control["state"]:
+        record_effect(operation)
+    if discovery.ready:
         if worker["state"] != "removing":
             data["group"]["worker_set_epoch"] += 1
             worker.update(
@@ -306,7 +327,7 @@ def _reconcile_locked(
     # The authoritative removing state must be durable before retiring recovery.
     _publish_group(cfg, data, previous, activity_worker=machine)
     _persist_operation(cfg, operation)
-    return post_commit_results
+    return discovery.terminal_results
 
 
 def _control_snapshot(control: dict[str, Any]) -> dict[str, Any]:

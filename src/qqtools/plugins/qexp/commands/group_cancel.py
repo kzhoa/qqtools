@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from ..config_types import RootConfig
+from ..runtime.group_control_step import GroupControlStep, record_effect
 from ..runtime.group_discovery.coverage import GroupCoverage, MemberIdentity
 from ..runtime.group_namespace import group_authority_identity
 from ..runtime.locks import group_record_writer_lock, task_lock
@@ -66,6 +67,7 @@ def advance_indexed_cancel(
     operation_path: Path,
     *,
     reservation_runtime_root: Path | None = None,
+    retire_blocked: bool = False,
 ) -> dict[str, Any] | None:
     """Advance one canonical Group cancellation member or journal entry.
 
@@ -96,13 +98,20 @@ def advance_indexed_cancel(
         control = operation.get("group_control")
         if not isinstance(control, dict):
             return None
+        if control.get("operation_type") != "cancel" or control.get("state") not in _ACTIVE_STATES:
+            return control
+        if control.get("group_name") != group_name or control.get("operation_id") != operation_path.stem:
+            return _unwritable_blocked_summary(operation, "operation_identity_mismatch")
+        if not _valid_identifier(control.get("operation_id")):
+            return _unwritable_blocked_summary(operation, "operation_id_invalid")
+        step = GroupControlStep.admit(cfg, operation)
         summary, terminal_results = _advance_locked(
             cfg,
-            operation_path,
             operation,
             control,
-            reservation_runtime_root=reservation_runtime_root,
+            step=step,
         )
+        step.settle(cfg, operation, retire_blocked=retire_blocked)
 
     if terminal_results:
         # Keep this import lazy: group.py imports this module and owns the
@@ -115,28 +124,17 @@ def advance_indexed_cancel(
 
 def _advance_locked(
     cfg: RootConfig,
-    operation_path: Path,
     operation: dict[str, Any],
     control: dict[str, Any],
     *,
-    reservation_runtime_root: Path | None,
+    step: GroupControlStep,
 ) -> tuple[dict[str, Any], list[Any]]:
     """Advance one operation while the caller holds the Group writer fence."""
 
     terminal_results: list[Any] = []
     operation_id = control.get("operation_id")
     group_name = control.get("group_name")
-    if not isinstance(operation_id, str) or not _valid_identifier(operation_id):
-        return _block_operation(cfg, operation, control, "operation_id_invalid", update_group=False), terminal_results
-    if not isinstance(group_name, str) or not group_name:
-        return _block_operation(
-            cfg, operation, control, "operation_group_missing", update_group=False
-        ), terminal_results
-    if control.get("operation_type") != "cancel":
-        return control, terminal_results
-    state = control.get("state")
-    if state not in _ACTIVE_STATES:
-        return control, terminal_results
+    state = control["state"]
     high_watermark = control.get("membership_high_watermark")
     terminate_running = control.get("terminate_running")
     if type(high_watermark) is not int or high_watermark < 0 or type(terminate_running) is not bool:
@@ -195,15 +193,16 @@ def _advance_locked(
     if discovery["generation"] != _position_value(position, "generation"):
         _reset_discovery(control, discovery, position, legacy_adoption=bool(discovery["is_legacy_adoption"]))
         control["discovery"] = discovery
+        record_effect(operation)
         _persist_operation(cfg, operation, control)
-        return _finish_step(cfg, operation, control, group_data, terminal_results), terminal_results
+        return _finish_step(cfg, operation, control, group_data, step), terminal_results
 
     if discovery.get("pending_receipt") is not None:
         try:
             _finish_pending_receipt(cfg, operation, control, discovery)
         except (OSError, RuntimeError, TypeError, ValueError, KeyError) as exc:
             return _block_operation(cfg, operation, control, _reason("receipt_recovery_failed", exc)), terminal_results
-        return _finish_step(cfg, operation, control, group_data, terminal_results), terminal_results
+        return _finish_step(cfg, operation, control, group_data, step), terminal_results
 
     current_member = discovery.get("current_member")
     if current_member is not None:
@@ -223,7 +222,7 @@ def _advance_locked(
             )
         except _BlockedStep as exc:
             return _block_operation(cfg, operation, control, exc.reason), terminal_results
-        return _finish_step(cfg, operation, control, group_data, terminal_results), terminal_results
+        return _finish_step(cfg, operation, control, group_data, step), terminal_results
 
     coverage = GroupCoverage(cfg.shared_root, group_name)
     try:
@@ -237,6 +236,8 @@ def _advance_locked(
         if discovery.keys() != stored_discovery_fields or (
             state != "converging" or control.get("completed_at") is not None or control.get("blocked_reason") != reason
         ):
+            if state != "converging" or discovery.keys() != stored_discovery_fields:
+                record_effect(operation)
             control.update(state="converging", completed_at=None, blocked_reason=reason)
             _persist_operation(cfg, operation, control)
         if group_data.get("cancellation_operation") != control:
@@ -272,7 +273,7 @@ def _advance_locked(
             )
         except _BlockedStep as exc:
             return _block_operation(cfg, operation, control, exc.reason), terminal_results
-        return _finish_step(cfg, operation, control, group_data, terminal_results), terminal_results
+        return _finish_step(cfg, operation, control, group_data, step), terminal_results
 
     try:
         current_position = journal.snapshot()
@@ -282,8 +283,9 @@ def _advance_locked(
         return _block_operation(cfg, operation, control, "recheck_journal_missing"), terminal_results
     if _position_value(current_position, "generation") != discovery["generation"]:
         _reset_discovery(control, discovery, current_position, legacy_adoption=bool(discovery["is_legacy_adoption"]))
+        record_effect(operation)
         _persist_operation(cfg, operation, control)
-        return _finish_step(cfg, operation, control, group_data, terminal_results), terminal_results
+        return _finish_step(cfg, operation, control, group_data, step), terminal_results
 
     journal_cursor = discovery["journal_cursor"]
     journal_tail = _position_value(current_position, "tail")
@@ -333,12 +335,13 @@ def _advance_locked(
                 return _block_operation(cfg, operation, control, exc.reason), terminal_results
         else:
             discovery["journal_cursor"] = journal_sequence
+            record_effect(operation)
             _persist_operation(cfg, operation, control)
-        return _finish_step(cfg, operation, control, group_data, terminal_results), terminal_results
+        return _finish_step(cfg, operation, control, group_data, step), terminal_results
 
     # No bounded work remains in this generation.  A fresh snapshot closes the
     # race where a Task writer appended a journal event after the first read.
-    return _finish_step(cfg, operation, control, group_data, terminal_results), terminal_results
+    return _finish_step(cfg, operation, control, group_data, step), terminal_results
 
 
 def _new_discovery(authority: dict[str, Any], position: Any, *, is_legacy_adoption: bool) -> dict[str, Any]:
@@ -878,6 +881,7 @@ def _commit_receipt(
     discovery["member_cursor"] = next_member_cursor
     if next_journal_cursor is not None:
         discovery["journal_cursor"] = next_journal_cursor
+    record_effect(operation)
     _persist_operation(cfg, operation, control)
     _write_receipt(cfg, control, discovery, member.sequence, receipt)
     discovery["pending_receipt"] = None
@@ -897,6 +901,7 @@ def _finish_pending_receipt(
     _validate_receipt(receipt, control["operation_id"], discovery["receipt_generation"], pending["sequence"])
     _write_receipt(cfg, control, discovery, pending["sequence"], receipt)
     discovery["pending_receipt"] = None
+    record_effect(operation)
     _persist_operation(cfg, operation, control)
 
 
@@ -1020,12 +1025,30 @@ def _finish_step(
     operation: dict[str, Any],
     control: dict[str, Any],
     group_data: dict[str, Any],
-    terminal_results: list[Any],
+    step: GroupControlStep,
 ) -> dict[str, Any]:
-    del terminal_results
+    previous_state = control["state"]
     discovery = control["discovery"]
     progress = _ensure_progress(control)
+    coverage = GroupCoverage(cfg.shared_root, control["group_name"])
+    status = coverage.status()
+    position = _recheck_position(cfg, control["group_name"])
+    step.runnable = (
+        discovery.get("pending_receipt") is not None
+        or discovery.get("current_member") is not None
+        or (
+            _coverage_allows(status, control["membership_high_watermark"])
+            and (
+                discovery["member_cursor"] < control["membership_high_watermark"]
+                or (
+                    position is not None
+                    and (discovery["generation"] != position.generation or discovery["journal_cursor"] < position.tail)
+                )
+            )
+        )
+    )
     if discovery.get("pending_receipt") is not None or discovery.get("current_member") is not None:
+        control["blocked_reason"] = None
         control["state"] = "converging"
         control["completed_at"] = None
     elif progress["blocked"]:
@@ -1037,9 +1060,6 @@ def _finish_step(
         control["completed_at"] = None
         control["blocked_reason"] = None
     else:
-        coverage = GroupCoverage(cfg.shared_root, control["group_name"])
-        status = coverage.status()
-        position = _recheck_position(cfg, control["group_name"])
         complete = (
             discovery["member_cursor"] >= control["membership_high_watermark"]
             and position is not None
@@ -1057,6 +1077,8 @@ def _finish_step(
             control["state"] = "converging"
             control["completed_at"] = None
             control["blocked_reason"] = None
+    if previous_state != control["state"]:
+        record_effect(operation)
     _persist_operation(cfg, operation, control)
     if control.get("state") == "completed" and discovery.get("pending_receipt") is None:
         archive_operation(cfg, "group_control", control["operation_id"], operation)
@@ -1088,7 +1110,7 @@ def _persist_operation(cfg: RootConfig, operation: dict[str, Any], control: dict
     meta = operation.setdefault("meta", {})
     meta["revision"] = int(meta.get("revision", 0)) + 1
     meta["updated_at"] = now
-    write_active_operation(cfg, "group_control", control["operation_id"], operation)
+    write_active_operation(cfg, "group_control", control["operation_id"], operation, checkpoint=True)
 
 
 def _update_group_snapshot(cfg: RootConfig, group_data: dict[str, Any], control: dict[str, Any], path: Path) -> None:
@@ -1109,6 +1131,8 @@ def _block_operation(
     *,
     update_group: bool = True,
 ) -> dict[str, Any]:
+    if control["state"] != "blocked":
+        record_effect(operation)
     control["state"] = "blocked"
     control["completed_at"] = None
     control["blocked_reason"] = reason

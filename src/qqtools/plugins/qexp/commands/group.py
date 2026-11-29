@@ -186,9 +186,17 @@ def group_control(
             data["meta"]["updated_at"] = utc_now()
             with record_group_activity(cfg, data, cancellation=operation_id):
                 atomic_replace(path, data)
+            if indexed_cancel:
+                from ..runtime.group_control_step import GroupControlStep, record_effect
+
+                step = GroupControlStep.admit(cfg, operation)
+                step.runnable = True
+                record_effect(operation)
             operation["group_control"]["state"] = "converging"
             operation["group_control"]["updated_at"] = utc_now()
-            write_active_operation(cfg, "group_control", operation_id, operation)
+            write_active_operation(cfg, "group_control", operation_id, operation, checkpoint=indexed_cancel)
+            if indexed_cancel:
+                step.settle(cfg, operation)
             if not indexed_cancel:
                 for task_file in iter_json(shared_paths(cfg.shared_root)["tasks"]):
                     task = TaskRecord.from_dict(read_json(task_file))

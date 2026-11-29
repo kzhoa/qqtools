@@ -758,6 +758,10 @@ def test_group_control_converges_despite_slow_outbox_selection(tmp_path, monkeyp
             cancel_task(cfg, task.task_id)
         operation_id = change_worker(cfg, "experiment", "g1", "remove")["worker_control"]["operation_id"]
     discover_group(cfg)
+    # Discovery satisfied the external dependency. Grant the next scheduled turn.
+    update_work(
+        cfg, kind="group_cancel", target_id=operation_id, work_generation=operation_id, due_at="2000-01-01T00:00:00Z"
+    )
     now = [0]
     original_select = maintenance_service.select_due_work
 
@@ -943,15 +947,32 @@ def test_group_coverage_wait_backs_off_and_resumes_with_cleared_failure(tmp_path
     control_before = read_json(path)["group_control"]
     if action == "cancel":
         operation_before = path.read_bytes()
-    for _ in range(2):
+    from qqtools.plugins.qexp.runtime import maintenance_outbox
+
+    wakes = []
+    original_wake = maintenance_outbox.project_activation_transaction
+
+    def capture_wake(cfg, reason):
+        wakes.append(reason)
+        return original_wake(cfg, reason)
+
+    monkeypatch.setattr(maintenance_outbox, "project_activation_transaction", capture_wake)
+
+    for second in (1, 3):
+        monkeypatch.setattr(maintenance_outbox, "utc_now", lambda: f"2020-01-01T00:00:{second:02}Z")
         update_work(cfg, **key, due_at="2000-01-01T00:00:00+00:00")
+        wakes.clear()
+        before_revision = read_json(path)["meta"]["revision"]
         result = advance_selected()
         current = read_work(cfg, **key)
         assert result["maintenance_state"] == "waiting"
         assert current["retry_count"] == previous["retry_count"] + 1
+        assert not wakes
         assert current["meaningful_progress_at"] == previous["meaningful_progress_at"]
         if action == "cancel":
             assert path.read_bytes() == operation_before
+        else:
+            assert read_json(path)["meta"]["revision"] > before_revision
         assert current["failure"]["code"] == "membership_coverage_pending"
         assert read_json(path)["group_control"]["discovery"] == control_before["discovery"]
         previous = current
@@ -1017,3 +1038,15 @@ def test_retirement_retains_failure_only_for_intervention(tmp_path, state):
     assert result["state"] == state
     assert result["failure"] == (failure if state == "intervention" else None)
     assert result["retry_count"] == (9 if state == "intervention" else 0)
+
+
+@pytest.mark.parametrize("wake", [True, False])
+def test_prepare_activation_survives_handoff_deferral_and_preserves_later_schedule(tmp_path, wake):
+    cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
+    key = dict(kind="group_cancel", target_id="remove", work_generation="remove")
+    prepared = prepare_work(cfg, **key)
+    update_work(cfg, **key, state="prepared", due_at="2099-01-01T00:00:00Z", publish_activation=False)
+    active = activate_work(cfg, prepared, publish_activation=wake)
+    assert active["state"] == "pending"
+    waiting = update_work(cfg, **key, state="waiting", retry_count=5, due_at="2099-01-01T00:00:00Z")
+    assert activate_work(cfg, prepared, publish_activation=wake) == waiting

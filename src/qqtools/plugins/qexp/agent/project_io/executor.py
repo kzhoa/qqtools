@@ -2259,20 +2259,12 @@ class ProjectIOExecutor:
                 if not epoch.active:
                     return self._unknown_status(), ()
 
-                requests = self._reconcile_locked(replay_archives=replay_archives)
-                self._reconciliation_unknown = False
-                status = self.status_view()
-                status_epoch = status["executor_epoch"]
-                if status_epoch is None:
-                    self._reconciliation_unknown = True
-                    return self._unknown_status(), ()
-
+                requests, processes, results = self._reconcile_locked(replay_archives=replay_archives)
+                # All record publishers share this lock. Process lifetime is
+                # independent, so status still checks each live process identity.
+                status = self._status_from_records(epoch, requests, processes, results, require_reconciled=True)
                 current_epoch = self._load_epoch()
-                if (
-                    not current_epoch.active
-                    or current_epoch.executor_epoch != epoch.executor_epoch
-                    or status_epoch != epoch.executor_epoch
-                ):
+                if not current_epoch.active or current_epoch.executor_epoch != epoch.executor_epoch:
                     return self._unknown_status(), ()
                 return status, tuple(sorted(requests.values(), key=lambda request: request.request_id))
         except (OSError, RuntimeError, ValueError, KeyError, TypeError):
@@ -2285,13 +2277,15 @@ class ProjectIOExecutor:
             epoch = self._load_epoch()
             if not epoch.active:
                 raise ProjectIOProtocolError("executor epoch is fenced.")
-            requests = self._reconcile_locked(replay_archives=False)
+            requests, _, _ = self._reconcile_locked(replay_archives=False)
             current_epoch = self._load_epoch()
             if not current_epoch.active or current_epoch.executor_epoch != epoch.executor_epoch:
                 raise ProjectIOProtocolError("executor epoch changed while reading unresolved requests.")
             return tuple(sorted(requests.values(), key=lambda request: request.request_id))
 
-    def _reconcile_locked(self, *, replay_archives: bool = True) -> dict[str, ProjectIORequest]:
+    def _reconcile_locked(
+        self, *, replay_archives: bool = True
+    ) -> tuple[dict[str, ProjectIORequest], dict[str, ProjectIOProcess], dict[str, ProjectIOResult]]:
         # Reap children owned by this controller before consulting /proc. An
         # exited but unreaped child still has the same PID/start identity and
         # would otherwise be misclassified as a live worker indefinitely.
@@ -2299,23 +2293,24 @@ class ProjectIOExecutor:
             if child.poll() is not None:
                 self._children.pop(request_id, None)
         requests, processes, results = self._scan_records(discard_temporaries=True)
-        remaining_process_ids = set(processes)
-        for request_id, process in processes.items():
+        for request_id, process in tuple(processes.items()):
             state = inspect_process_identity(process.pid, process.start_time_ticks)
             result = results.get(request_id)
             if state == _PROCESS_UNVERIFIED:
                 if process.state not in {"exit_unverified", "stop_targeted"}:
+                    processes[request_id] = replace(process, state="exit_unverified")
                     self._write_record(
                         self._record_path("processes", request_id),
-                        replace(process, state="exit_unverified").to_dict(),
+                        processes[request_id].to_dict(),
                         "project_io_process",
                     )
                 continue
             if state == _PROCESS_LIVE:
                 if process.state == "exit_unverified":
+                    processes[request_id] = replace(process, state="running")
                     self._write_record(
                         self._record_path("processes", request_id),
-                        replace(process, state="running").to_dict(),
+                        processes[request_id].to_dict(),
                         "project_io_process",
                     )
                 continue
@@ -2329,12 +2324,6 @@ class ProjectIOExecutor:
                         completed_at=utc_now(),
                         evidence={},
                     )
-                    self._write_record(self._record_path("results", request_id), result.to_dict(), "project_io_result")
-                    # Keep the in-memory snapshot aligned with the just-written
-                    # outcome. The archive pass below must see this synthesized
-                    # ambiguous result (not None) or it could discard a
-                    # Task-first authority-renewal commit during epoch restart.
-                    results[request_id] = result
                 elif request.operation_kind in _RETRYABLE_ON_WORKER_EXIT:
                     result = ProjectIOResult(
                         request=request,
@@ -2343,16 +2332,17 @@ class ProjectIOExecutor:
                         completed_at=utc_now(),
                         evidence={},
                     )
-                    self._write_record(self._record_path("results", request_id), result.to_dict(), "project_io_result")
                 else:  # pragma: no cover - guarded by the exhaustive partition above.
                     raise ProjectIOProtocolError("worker-exit recovery policy is missing.")
+                self._write_record(self._record_path("results", request_id), result.to_dict(), "project_io_result")
+                results[request_id] = result
             _durable_unlink(self._record_path("processes", request_id))
-            remaining_process_ids.discard(request_id)
+            del processes[request_id]
             self._children.pop(request_id, None)
         if replay_archives:
             epoch = self._load_epoch()
             for request_id, request in tuple(requests.items()):
-                if request_id in remaining_process_ids:
+                if request_id in processes:
                     continue
                 archived = self._find_resolution(request_id, request)
                 if archived is None:
@@ -2389,8 +2379,9 @@ class ProjectIOExecutor:
                     _durable_unlink(self._record_path(lane, request_id))
                 self._children.pop(request_id, None)
                 del requests[request_id]
+                results.pop(request_id, None)
         self._reconciliation_unknown = False
-        return requests
+        return requests, processes, results
 
     def load_result(self, request_id: str) -> ProjectIOResult | None:
         try:

@@ -15,6 +15,7 @@ from ..layout import project_id
 from ..runtime.availability.offer_deadlines import advance_deadline_index_rebuild_step
 from ..runtime.availability.transitions import reconcile_availability_operations
 from ..runtime.directory_capture import read_directory_entry
+from ..runtime.group_control_step import GroupSettlementPending
 from ..runtime.locks import exclusive, schema_lock
 from ..runtime.maintenance_outbox import activate_work, prepare_work, read_work, retire_work, update_work
 from ..runtime.observation.projection import inspect_observation
@@ -739,17 +740,29 @@ def _advance_operation_phase(
                     record_type="maintenance_group_cancel",
                 )
                 control = operation.get("group_control", {})
-                if control.get("state") == "blocked":
+                indexed = is_group_authority_isolated(cfg.shared_root)
+                key = dict(kind="group_cancel", target_id=pending_id, work_generation=pending_id)
+                if control.get("state") == "blocked" and indexed:
+                    registered = read_work(cfg, **key)
+                    runnable = registered is not None and registered["state"] in {"running", "pending"}
+                else:
+                    runnable = False
+                if control.get("state") == "blocked" and not runnable:
                     outcome = {
                         "state": "intervention",
                         "reason": control.get("blocked_reason") or "group_cancel_blocked",
                     }
-                elif is_group_authority_isolated(cfg.shared_root):
-                    outcome = advance_indexed_cancel(cfg, path, reservation_runtime_root=reservation_runtime_root) or {
-                        "state": "completed",
-                        "operation_id": pending_id,
-                    }
-                    outcome = {**outcome, "cursor": child_cursor or {}}
+                elif indexed:
+                    summary = advance_indexed_cancel(cfg, path, reservation_runtime_root=reservation_runtime_root)
+                    if summary is None or summary.get("state") == "completed":
+                        outcome = {"state": "completed"}
+                    else:
+                        registered = read_work(cfg, **key)
+                        outcome = {
+                            "state": registered["state"] if registered else "intervention",
+                            "reason": summary.get("blocked_reason"),
+                            "cursor": child_cursor or {},
+                        }
                 else:
                     outcome = advance_legacy_cancel_step(
                         cfg,
@@ -1437,7 +1450,9 @@ def advance_full_audit(
                                             )
                                             or len(record["completed_phases"]) != previous_completed
                                         )
-                                        if maintenance_steps.is_transient_failure(exc):
+                                        if isinstance(
+                                            exc, GroupSettlementPending
+                                        ) or maintenance_steps.is_transient_failure(exc):
                                             if meaningful_progress:
                                                 record["retry_count"] = 0
                                                 record["meaningful_progress_at"] = utc_now()

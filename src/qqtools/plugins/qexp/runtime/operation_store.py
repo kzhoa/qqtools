@@ -60,6 +60,8 @@ def write_active_operation(
     kind: ActiveOperationKind,
     operation_key: str,
     value: dict,
+    *,
+    checkpoint: bool = False,
 ) -> Path:
     # Prepare the descriptor first so an interrupted write stays discoverable.
     from .maintenance_outbox import activate_work, prepare_work
@@ -94,7 +96,7 @@ def write_active_operation(
             stable.symlink_to(Path("active") / path.name)
         except FileExistsError:
             pass
-    if descriptor is not None:
+    if descriptor is not None and (not checkpoint or descriptor["state"] == "prepared"):
         activate_work(cfg, descriptor)
     return path
 

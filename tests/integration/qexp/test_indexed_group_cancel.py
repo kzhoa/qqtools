@@ -1,5 +1,6 @@
 """Group cancellation consumes certified membership and changes, not Task history."""
 
+import errno
 import multiprocessing
 import os
 
@@ -470,3 +471,89 @@ def test_cleanup_between_cancel_effect_and_receipt_transfers_proof(tmp_path, mon
     completed = finish(cfg, operation_id)
     assert completed["progress"]["target_tasks"] == 0
     assert completed["progress"]["queued_cancelled"] == 1
+
+
+def test_full_audit_member_advance_registers_child_progress_during_backoff(tmp_path):
+    from qqtools.plugins.qexp.runtime import maintenance_full_audit, maintenance_outbox
+
+    cfg = isolated_group(tmp_path, tail=0)
+    tasks = [submit(cfg, ["true"], group="experiment") for _ in range(2)]
+    operation_id = group_control(cfg, "experiment", "cancel")["cancellation_operation"]["operation_id"]
+    key = dict(kind="group_cancel", target_id=operation_id, work_generation=operation_id)
+    before = maintenance_outbox.update_work(cfg, **key, state="waiting", retry_count=7, due_at="2099-01-01T00:00:00Z")
+    discover(cfg)
+    checkpoint, done, _, _, failure, _ = maintenance_full_audit._advance_operation_phase(
+        cfg,
+        {"cursor": {"pending_operation_id": operation_id}},
+        "group_cancel",
+        reservation_runtime_root=cfg.runtime_root,
+    )
+    assert not done and failure is None
+    assert checkpoint["pending_operation_id"] == operation_id
+    assert load_task(cfg, tasks[0].task_id).state["projection"] == "cancelled"
+    after = maintenance_outbox.read_work(cfg, **key)
+    assert after["state"] == "running"
+    assert after["retry_count"] == 0 and after["failure"] is None
+    assert after["cursor"]["group_effect_revision"] > before["cursor"]["group_effect_revision"]
+    assert control(cfg, operation_id)["discovery"]["member_cursor"] == 1
+
+
+@pytest.mark.parametrize("write_before_error", [False, True])
+def test_full_audit_resumes_interrupted_member_settlement(tmp_path, monkeypatch, write_before_error):
+    from qqtools.plugins.qexp.doctor import repair_metadata
+    from qqtools.plugins.qexp.runtime import group_control_step, maintenance_full_audit
+
+    cfg = isolated_group(tmp_path, tail=0)
+    tasks = [submit(cfg, ["true"], group="experiment") for _ in range(2)]
+    operation_id = group_control(cfg, "experiment", "cancel")["cancellation_operation"]["operation_id"]
+    discover(cfg)
+
+    def advance():
+        return repair_metadata(cfg, reservation_runtime_root=cfg.runtime_root, max_work_items=1)
+
+    for _ in range(128):
+        pending = advance()
+        if pending["cursor"].get("pending_operation_id") == operation_id:
+            break
+    else:
+        pytest.fail("full audit did not select the cancellation")
+
+    update = group_control_step.update_work
+    registered = []
+    interrupted = False
+
+    def update_with_interruption(*args, **kwargs):
+        nonlocal interrupted
+        fail = not interrupted and kwargs["meaningful_progress"]
+        if not fail or write_before_error:
+            descriptor = update(*args, **kwargs)
+            if kwargs["meaningful_progress"]:
+                registered.append(descriptor["cursor"]["group_effect_revision"])
+        if fail:
+            interrupted = True
+            raise BlockingIOError(errno.EAGAIN, "descriptor temporarily unavailable")
+        return descriptor
+
+    monkeypatch.setattr(group_control_step, "update_work", update_with_interruption)
+    waiting = advance()
+    assert waiting["outcome"] == "partial" and waiting["next_due_at"] is not None
+    assert waiting["failure"]["type"] == "GroupSettlementPending"
+    assert waiting["retry_count"] == 1
+    assert waiting["cursor"] == pending["cursor"]
+    assert control(cfg, operation_id)["discovery"]["member_cursor"] == 1
+    assert control(cfg, operation_id)["progress"]["queued_cancelled"] == 1
+    assert load_task(cfg, tasks[0].task_id).state["projection"] == "cancelled"
+
+    monkeypatch.setattr(maintenance_full_audit, "_retry_due", lambda *_: True)
+    for _ in range(256):
+        resumed = advance()
+        assert resumed["scope"] == pending["scope"]
+        if resumed["complete"]:
+            break
+    else:
+        pytest.fail("original full audit did not finish")
+
+    completed = control(cfg, operation_id)
+    assert completed["state"] == "completed"
+    assert completed["progress"]["target_tasks"] == completed["progress"]["queued_cancelled"] == 2
+    assert registered and registered == sorted(set(registered))

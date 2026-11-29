@@ -2147,7 +2147,11 @@ Admission polling replays executor resolution archives at the turn opening and
 before final grants. Intermediate polling still reconciles current workers and
 reads a fresh epoch, hang envelope, and capacity under the existing executor
 boundaries; it does not repeat archive replay or cache authority across the turn.
-Mutation paths retain their own reconciliation and authority checks. Final grant
+Within one locked admission call, the bounded request, process and result maps
+include reconciled process states, synthesized worker-exit results and archive
+removals. Status projection checks process identity again and the final epoch
+read fences the returned evidence. Mutation paths retain their own reconciliation
+and authority checks. Final grant
 selection rechecks actual unresolved ownership after all producers have run.
 
 Each grant covers one typed transaction-sized request. Subsequent requests re-enter the same fair

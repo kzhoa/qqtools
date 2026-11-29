@@ -380,6 +380,7 @@ def test_outbox_admits_one_step_before_slow_selection(monkeypatch, delay_stage, 
     ledger = InvocationLedger(semantic_item_limit=1, operation_limit=operation_limit, clock_ns=lambda: now[0])
     descriptor = {
         "identity": {"kind": "group_cancel", "target_id": "operation", "work_generation": "operation"},
+        "progress_revision": 1,
         "state": "prepared" if delay_stage == "handoff" else "running",
         "phase": "reconcile",
         "cursor": {},
@@ -408,7 +409,9 @@ def test_outbox_admits_one_step_before_slow_selection(monkeypatch, delay_stage, 
     monkeypatch.setattr(maintenance_full_audit, "ensure_full_audit_outbox", lambda _: delay("setup"))
     monkeypatch.setattr(maintenance_service, "select_due_work", select)
     monkeypatch.setattr(maintenance_service, "_prepared_truth_committed", committed)
-    monkeypatch.setattr(maintenance_service, "activate_work", lambda *args, **kwargs: descriptor)
+    monkeypatch.setattr(
+        maintenance_service, "activate_work", lambda *args, **kwargs: {**descriptor, "state": "pending"}
+    )
     monkeypatch.setattr(maintenance_service, "_advance_operation_work", advance)
     monkeypatch.setattr(maintenance_service, "read_work", lambda *args, **kwargs: descriptor)
     monkeypatch.setattr(maintenance_service, "update_work", lambda *args, **kwargs: updates.append(kwargs))
@@ -425,9 +428,9 @@ def test_outbox_admits_one_step_before_slow_selection(monkeypatch, delay_stage, 
         assert updates[-1]["failure"] is None
     else:
         assert advances == []
-        assert result["maintenance_state"] == "waiting"
+        assert result["maintenance_state"] == "pending"
         assert result["budget"]["exhaustion_reason"] == "operations"
-        assert updates[-1]["failure"]["code"] == "maintenance_budget_unavailable"
+        assert not updates
     assert ledger.operations_reserved == 0
 
 
@@ -439,6 +442,7 @@ def test_outbox_releases_unused_admission_without_running_uncommitted_work(monke
     ledger = InvocationLedger(semantic_item_limit=1)
     descriptor = {
         "identity": {"kind": "group_cancel", "target_id": "operation", "work_generation": "operation"},
+        "progress_revision": 1,
         "state": "prepared",
     }
     monkeypatch.setattr(maintenance_full_audit, "create_invocation_ledger", lambda _: ledger)
@@ -460,19 +464,38 @@ def test_outbox_releases_unused_admission_without_running_uncommitted_work(monke
     assert ledger.operations_reserved == 0
 
 
-def test_group_control_poll_rotation_does_not_count_as_progress():
-    from qqtools.plugins.qexp.runtime import maintenance_service
+def test_group_step_preserves_early_schedule_and_rejects_replayed_due_retry(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
 
-    previous = {"state": "converging", "updated_at": "before", "discovery": {"member_cursor": 3, "next_lane": 0}}
-    current = {
-        **previous,
-        "updated_at": "after",
-        "blocked_reason": "membership_coverage_pending",
-        "discovery": {"member_cursor": 3, "next_lane": 1},
-    }
-    result = maintenance_service._group_control_progress(previous, current, "worker_removal")
-    assert result == {"state": "waiting", "reason": "membership_coverage_pending", "meaningful_progress": False}
-    current["discovery"]["member_cursor"] = 4
-    result = maintenance_service._group_control_progress(previous, current, "worker_removal")
-    assert result["state"] == "running"
-    assert result["meaningful_progress"] is True
+    from qqtools.plugins.qexp import init_shared_root
+    from qqtools.plugins.qexp.runtime import group_control_step
+    from qqtools.plugins.qexp.runtime.group_control_step import GroupControlStep
+    from qqtools.plugins.qexp.runtime.maintenance_outbox import read_work, update_work
+
+    cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "runtime")
+    operation = {"meta": {}, "group_control": {"operation_id": "remove", "state": "waiting_ack"}}
+    key = dict(kind="group_cancel", target_id="remove", work_generation="remove")
+    GroupControlStep.admit(cfg, operation).settle(cfg, operation)
+    future = update_work(cfg, **key, due_at="2099-01-01T00:00:00Z")
+    early = GroupControlStep.admit(cfg, operation)
+    assert not early.due
+    for _ in range(2):
+        early.settle(cfg, operation)
+        assert read_work(cfg, **key) == future
+
+    class AfterDeadline(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2099, 1, 2, tzinfo=timezone.utc)
+
+    monkeypatch.setattr(group_control_step, "datetime", AfterDeadline)
+    early.settle(cfg, operation)
+    assert read_work(cfg, **key) == future
+    due = GroupControlStep.admit(cfg, operation)
+    competing = GroupControlStep.admit(cfg, operation)
+    due.settle(cfg, operation)
+    settled = read_work(cfg, **key)
+    assert settled["retry_count"] == future["retry_count"] + 1
+    for stale in (early, competing, due):
+        stale.settle(cfg, operation)
+        assert read_work(cfg, **key) == settled

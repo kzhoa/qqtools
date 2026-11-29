@@ -179,6 +179,24 @@ synthetic progress revision. A complete pass over active descriptors with none
 due returns the persisted earliest `next_due_at` instead of keeping the Project
 hot.
 
+Indexed Group control writers hold the Group writer fence while admitting and
+settling a step. Operation metadata carries an optional `group_effect_revision`.
+A domain transition records its revision and timestamp (`group_effect_at`) in
+the same atomic replacement as its
+cursor or receipt. A strengthened intent also saves that revision as
+`group_service_revision` so recovery can request immediate service. Maintenance stores the last accounted
+revision in the descriptor cursor. A later step can register outstanding progress
+even when it only finds a dependency. Registration preserves the committed
+effect timestamp across delayed recovery. Missing revisions mean zero for both new
+and existing operations. These are permanent optional metadata fields.
+
+The descriptor's progress revision identifies a particular retry schedule.
+A step samples its deadline before examining dependencies and settles against
+that exact revision. Only an unchanged, admitted due retry advances an existing
+wait. Early checks retain the sampled deadline. Rotation persists independently
+of progress. A certified member, journal entry or pending policy pass gets
+another scheduling turn even when another Task already blocks completion.
+
 Transient failure k uses a capped exponential base
 `min(60 seconds, 1 second * 2^k)` and persists one jittered due time in
 `[0.8 * base, base]`. Restart does not redraw an already persisted retry.

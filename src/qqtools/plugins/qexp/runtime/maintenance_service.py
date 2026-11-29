@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import random
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -10,10 +9,18 @@ from typing import Any
 
 from ..config_types import RootConfig
 from ..runtime.group_activity import has_any_activity_repair
+from ..runtime.group_control_step import GroupSettlementPending
 from ..runtime.group_working_set import GroupWorkingSetUnavailable, next_check_time
 from ..runtime.group_working_set_expiry import expire_due_groups
 from ..runtime.group_working_set_migration import index_active
-from ..runtime.maintenance_outbox import activate_work, read_work, retire_work, select_due_work, update_work
+from ..runtime.maintenance_outbox import (
+    activate_work,
+    next_descriptor_retry,
+    read_work,
+    retire_work,
+    select_due_work,
+    update_work,
+)
 from ..runtime.observation.projection import inspect_observation
 from ..runtime.operation_store import locate_operation_path
 from ..runtime.paths import shared_paths, submission_path, task_path
@@ -67,7 +74,7 @@ def _advance_operation_work(
     state = section.get("state")
     if state in {"completed", "superseded"}:
         return {"state": "completed", "proof": {"operation_state": state, "operation_id": operation_id}}
-    if state == "blocked":
+    if state == "blocked" and kind != "group_cancel":
         return {
             "state": "intervention",
             "reason": section.get("blocked_reason") or "maintenance_operation_blocked",
@@ -134,24 +141,26 @@ def _advance_operation_work(
     if operation_type == "worker_remove_v2":
         from ..commands.worker_removal import reconcile_worker_removal
 
-        outcome = reconcile_worker_removal(cfg, path, None, reservation_runtime_root=reservation_runtime_root)
+        outcome = reconcile_worker_removal(
+            cfg, path, None, reservation_runtime_root=reservation_runtime_root, retire_blocked=True
+        )
         if outcome is None:
             return {"state": "waiting", "reason": "worker_removal_lock_or_state"}
         if outcome.get("state") in {"completed", "superseded"}:
             return {"state": "completed", "proof": {"operation_id": operation_id, "source": "worker_removal"}}
-        if outcome.get("state") == "blocked":
-            return {"state": "intervention", "reason": outcome.get("blocked_reason") or "worker_removal_blocked"}
-        return _group_control_progress(section, outcome, "worker_removal")
+        return {"state": "registered"}
     if operation_type != "cancel":
         return {"state": "intervention", "reason": "legacy_worker_removal_requires_scoped_reconstruction"}
-    if state not in {"preparing", "converging", "waiting_ack"}:
+    if state not in {"preparing", "converging", "waiting_ack", "blocked"}:
         return {"state": "intervention", "reason": "group_cancel_operation_state_unknown"}
     from ..runtime.group_namespace import is_group_authority_isolated
 
     if is_group_authority_isolated(cfg.shared_root):
         from ..commands.group_cancel import advance_indexed_cancel
 
-        outcome = advance_indexed_cancel(cfg, path, reservation_runtime_root=reservation_runtime_root)
+        outcome = advance_indexed_cancel(
+            cfg, path, reservation_runtime_root=reservation_runtime_root, retire_blocked=True
+        )
         if outcome is None:
             current = locate_operation_path(cfg, "group_control", operation_id)
             if not current.exists():
@@ -159,9 +168,15 @@ def _advance_operation_work(
             return {"state": "waiting", "reason": "group_cancel_no_progress"}
         if outcome.get("state") in {"completed", "superseded"}:
             return {"state": "completed", "proof": {"operation_id": operation_id, "source": "indexed_cancel"}}
-        if outcome.get("state") == "blocked":
-            return {"state": "intervention", "reason": outcome.get("blocked_reason") or "group_cancel_blocked"}
-        return _group_control_progress(section, outcome, "group_cancel")
+        if outcome.get("state") == "blocked" and outcome.get("blocked_reason") in {
+            "operation_group_missing",
+            "operation_identity_mismatch",
+            "operation_id_invalid",
+        }:
+            return {"state": "intervention", "reason": outcome["blocked_reason"]}
+        return {"state": "registered"}
+    if state == "blocked":
+        return {"state": "intervention", "reason": section.get("blocked_reason") or "group_cancel_blocked"}
     from ..commands.group import advance_legacy_cancel_step
 
     outcome = advance_legacy_cancel_step(
@@ -180,24 +195,6 @@ def _advance_operation_work(
         "state": "running",
         "cursor": next_cursor,
         "meaningful_progress": next_cursor != cursor,
-    }
-
-
-def _group_control_progress(previous: dict[str, Any], current: dict[str, Any], kind: str) -> dict[str, Any]:
-    """Separate durable domain progress from an unchanged dependency wait."""
-
-    def evidence(control: dict[str, Any]) -> dict[str, Any]:
-        value = {key: item for key, item in control.items() if key not in {"updated_at", "blocked_reason"}}
-        discovery = value.get("discovery")
-        if isinstance(discovery, dict):
-            value["discovery"] = {key: item for key, item in discovery.items() if key != "next_lane"}
-        return value
-
-    has_progress = evidence(previous) != evidence(current)
-    return {
-        "state": "running" if has_progress else "waiting",
-        "reason": f"{kind}_progress" if has_progress else current.get("blocked_reason") or f"{kind}_no_progress",
-        "meaningful_progress": has_progress,
     }
 
 
@@ -366,15 +363,6 @@ def _advance_projection_work(
     return {"state": "intervention", "reason": "maintenance_descriptor_kind_unknown"}
 
 
-def _next_descriptor_retry(record: dict[str, Any], reason: str | None) -> tuple[str, int, dict[str, str]]:
-    retry_count = record["retry_count"] + 1
-    base_delay = min(60.0, float(2 ** min(retry_count - 1, 6)))
-    delay = random.SystemRandom().uniform(0.8 * base_delay, base_delay)
-    due_at = (datetime.now(timezone.utc) + timedelta(seconds=delay)).isoformat()
-    failure = {"code": reason or "maintenance_waiting", "phase": record["phase"], "type": "TransientWait"}
-    return due_at, retry_count, failure
-
-
 def _prepared_truth_committed(cfg: RootConfig, descriptor: dict[str, Any]) -> bool:
     """Recognize producer handoff from authoritative truth, never from elapsed time."""
     identity = descriptor["identity"]
@@ -535,6 +523,7 @@ def _advance_outbox(
                 due_at=due_at,
                 failure={"code": "producer_handoff_pending", "type": "TransientWait"},
                 publish_activation=False,
+                expected_revision=descriptor["progress_revision"],
             )
             if reservation is not None:
                 reservation.release()
@@ -580,7 +569,9 @@ def _advance_outbox(
 
     reservation_cost = maintenance_full_audit.PHASE_OPERATION_RESERVATIONS.get(kind, 128)
     if reservation is None:
-        due_at, retry_count, failure = _next_descriptor_retry(descriptor, "maintenance_budget_unavailable")
+        if kind == "group_cancel" and descriptor["state"] in {"pending", "running"}:
+            return {"maintenance_state": "pending", "descriptor": descriptor, "budget": ledger.report()}
+        due_at, retry_count, failure = next_descriptor_retry(descriptor, "maintenance_budget_unavailable")
         update_work(
             cfg,
             kind=kind,
@@ -588,7 +579,8 @@ def _advance_outbox(
             work_generation=identity["work_generation"],
             state="waiting",
             due_at=due_at,
-            retry_count=retry_count,
+            retry_count=None if kind == "group_cancel" else retry_count,
+            expected_revision=descriptor["progress_revision"],
             failure=failure,
         )
         return {"maintenance_state": "waiting", "next_due_at": due_at, "budget": ledger.report()}
@@ -606,9 +598,11 @@ def _advance_outbox(
                 descriptor,
                 reservation_runtime_root=reservation_runtime_root,
             )
+    except GroupSettlementPending:
+        outcome = {"state": "registered"}
     except (AttributeError, FileNotFoundError, KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
         if maintenance_steps.is_transient_failure(exc):
-            outcome = {"state": "waiting", "reason": type(exc).__name__}
+            outcome = {"state": "waiting", "reason": type(exc).__name__, "deferred": True}
         else:
             outcome = {"state": "intervention", "reason": type(exc).__name__}
     finally:
@@ -624,12 +618,23 @@ def _advance_outbox(
     if latest is not None and latest["state"] in {"completed", "intervention", "superseded"}:
         return {"maintenance_state": latest["state"], "descriptor": latest}
     state = outcome.get("state")
+    if latest is not None and (
+        state == "registered"
+        or (kind == "group_cancel" and latest["progress_revision"] != descriptor["progress_revision"])
+    ):
+        return {
+            "maintenance_state": latest["state"],
+            "descriptor": latest,
+            "next_due_at": latest["due_at"],
+            "budget": ledger.report(),
+        }
     if state == "completed":
         retire_work(
             cfg,
             kind=kind,
             target_id=identity["target_id"],
             work_generation=identity["work_generation"],
+            expected_revision=descriptor["progress_revision"] if kind == "group_cancel" else None,
             proof=outcome.get("proof") or {"source": "maintenance_completion_fence"},
         )
     elif state == "intervention":
@@ -639,10 +644,11 @@ def _advance_outbox(
             target_id=identity["target_id"],
             work_generation=identity["work_generation"],
             state="intervention",
+            expected_revision=descriptor["progress_revision"] if kind == "group_cancel" else None,
             proof={"code": outcome.get("reason") or "maintenance_intervention"},
         )
     elif state == "waiting":
-        due_at, retry_count, failure = _next_descriptor_retry(descriptor, outcome.get("reason"))
+        due_at, retry_count, failure = next_descriptor_retry(descriptor, outcome.get("reason"))
         update_work(
             cfg,
             kind=kind,
@@ -652,8 +658,9 @@ def _advance_outbox(
             phase=str(outcome.get("phase") or descriptor["phase"]),
             cursor=outcome.get("cursor", descriptor["cursor"]),
             due_at=due_at,
-            retry_count=retry_count,
+            retry_count=None if kind == "group_cancel" and outcome.get("deferred") else retry_count,
             failure=failure,
+            expected_revision=descriptor["progress_revision"] if kind == "group_cancel" else None,
             meaningful_progress=bool(outcome.get("meaningful_progress")),
         )
     else:
@@ -668,6 +675,7 @@ def _advance_outbox(
             due_at=utc_now(),
             retry_count=0 if outcome.get("meaningful_progress") else descriptor["retry_count"],
             failure=None if outcome.get("meaningful_progress") else descriptor.get("failure"),
+            expected_revision=descriptor["progress_revision"] if kind == "group_cancel" else None,
             meaningful_progress=bool(outcome.get("meaningful_progress")),
         )
     return {

@@ -3223,3 +3223,83 @@ def test_inflight_idle_guard_can_be_third_overdue_without_releasing_slot(tmp_pat
             proc.send_signal(signal.SIGCONT)
         client.close()
         executor.shutdown()
+
+
+def test_admission_projects_committed_process_and_result_changes_from_one_scan(tmp_path, monkeypatch):
+    runtime = MachineRuntime(tmp_path / "machine")
+    initialize_machine(runtime, "gpu-1")
+    _, binding, revision = _registered(tmp_path, "project", runtime)
+    executor = ProjectIOExecutor(runtime)
+    executor.begin_epoch()
+    request = executor.prepare_validate_binding(binding, revision)
+    process = ProjectIOProcess(request, 2_000_000_000, 1, request.prepared_at, "running")
+    path = executor._record_path("processes", request.request_id)
+    executor._write_record(path, process.to_dict(), "project_io_process")
+
+    scan = executor._scan_records
+    scans = []
+
+    def counted_scan(**kwargs):
+        scans.append(kwargs)
+        return scan(**kwargs)
+
+    monkeypatch.setattr(executor, "_scan_records", counted_scan)
+
+    project = executor._status_from_records
+
+    def checked(epoch, requests, processes, results, **kwargs):
+        # Disk is the independent oracle for every record, including deletion.
+        assert (requests, processes, results) == scan()
+        return project(epoch, requests, processes, results, **kwargs)
+
+    monkeypatch.setattr(executor, "_status_from_records", checked)
+
+    for identity, envelope in [
+        (project_io_executor_module._PROCESS_UNVERIFIED, "unknown"),
+        (project_io_executor_module._PROCESS_LIVE, "healthy"),
+        (project_io_executor_module._PROCESS_ABSENT, "healthy"),
+    ]:
+        scans.clear()
+        monkeypatch.setattr(project_io_executor_module, "inspect_process_identity", lambda *args: identity)
+        status, requests = executor.admission_snapshot(replay_archives=False)
+        assert requests == (request,)
+        assert status["envelope"] == envelope
+        assert scans == [{"discard_temporaries": True}]
+    result = executor.load_result(request.request_id)
+    assert result.status == "retryable_error"
+    assert not path.exists()
+
+    with exclusive(executor.paths["project_io_lock"]):
+        executor._commit_resolution(request.request_id, "stale", request, result)
+    status, requests = executor.admission_snapshot(replay_archives=True)
+    assert requests == ()
+    assert status["free_slot_count"] == status["capacity"]
+    assert executor.load_result(request.request_id) is None
+
+
+def test_admission_denies_worker_exit_during_projection_and_epoch_replacement(tmp_path, monkeypatch):
+    runtime = MachineRuntime(tmp_path / "machine")
+    initialize_machine(runtime, "gpu-1")
+    _, binding, revision = _registered(tmp_path, "project", runtime)
+    executor = ProjectIOExecutor(runtime)
+    executor.begin_epoch()
+    request = executor.prepare_validate_binding(binding, revision)
+    process = ProjectIOProcess(request, 2_000_000_000, 1, request.prepared_at, "running")
+    executor._write_record(
+        executor._record_path("processes", request.request_id), process.to_dict(), "project_io_process"
+    )
+    identities = iter([project_io_executor_module._PROCESS_LIVE, project_io_executor_module._PROCESS_ABSENT])
+    monkeypatch.setattr(project_io_executor_module, "inspect_process_identity", lambda *args: next(identities))
+    status, requests = executor.admission_snapshot(replay_archives=False)
+    assert status["envelope"] == "unknown"
+    assert requests == (request,)
+
+    monkeypatch.setattr(
+        project_io_executor_module, "inspect_process_identity", lambda *args: project_io_executor_module._PROCESS_ABSENT
+    )
+    epoch = executor._load_epoch()
+    epochs = iter([epoch, replace(epoch, executor_epoch="f" * 32)])
+    monkeypatch.setattr(executor, "_load_epoch", lambda: next(epochs))
+    status, requests = executor.admission_snapshot(replay_archives=False)
+    assert status["envelope"] == "unknown"
+    assert not requests
