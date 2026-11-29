@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## v1.3.34
+
+- Fixed qexp recovery after an Attempt exits. When supervision restarts, it
+  resumes the pending terminal update for the original Attempt even if it finds
+  another Attempt from the same Project first. Other Projects can finish while
+  qexp waits for matching local exit evidence.
+
 ## v1.3.33
 
 - Renamed `qqtools.plugins.qexp.tail_log` to `write_log_to_stream`. Use
