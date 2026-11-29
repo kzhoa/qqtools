@@ -46,7 +46,18 @@ def _case(
     initialize_machine(runtime, "gpu-1")
     cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1")
     binding = runtime.add_binding(cfg.shared_root, cfg.machine_name)
-    task = submit(cfg, ["echo", "ok"], working_dir=tmp_path)
+    records = _running_task_with_exit(runtime, cfg, binding, tmp_path, exit_code, cancel_requested=cancel_requested)
+    if disabled:
+        runtime.set_enabled(binding.project_id, False)
+    revision, bindings = runtime.load_registry()
+    binding = bindings[0]
+    return runtime, cfg, binding, revision, *records
+
+
+def _running_task_with_exit(
+    runtime, cfg, binding, working_dir, exit_code, *, cancel_requested=False, process_group_id=2_000_000_000
+):
+    task = submit(cfg, ["echo", "ok"], working_dir=working_dir)
     attempt = claim_task(
         cfg,
         task.task_id,
@@ -58,7 +69,7 @@ def _case(
     process_identity = {
         "wrapper_pid": None,
         "wrapper_start_time_ticks": None,
-        "process_group_id": 2_000_000_000,
+        "process_group_id": process_group_id,
         "process_group_start_time_ticks": 1,
     }
     attempt_file = attempt_path(cfg.shared_root, task.task_id, attempt.attempt_number)
@@ -72,10 +83,6 @@ def _case(
     task.control["terminate_running"] = cancel_requested
     task.meta["revision"] += 1
     save_task(cfg, task)
-    if disabled:
-        runtime.set_enabled(binding.project_id, False)
-    revision, bindings = runtime.load_registry()
-    binding = bindings[0]
     paths = local_paths(runtime.project_paths(binding.project_id)["root"])
     created_at = utc_now()
     process = {
@@ -109,7 +116,26 @@ def _case(
             }
         },
     )
-    return runtime, cfg, binding, revision, task, attempt, paths, manifest, observation
+    return task, attempt, paths, manifest, observation
+
+
+def _detach_attempt(cfg, task, attempt):
+    running = load_task(cfg, task.task_id)
+    running.claim_control["active_claim"].update(
+        lease_expires_at="2000-01-01T00:00:00Z",
+        clock_error_bound_seconds=0.0,
+    )
+    running.meta["revision"] += 1
+    save_task(cfg, running)
+    historical_path = attempt_path(cfg.shared_root, task.task_id, attempt.attempt_number)
+    historical = AttemptRecord.from_dict(read_json(historical_path))
+    historical.phase = "orphaned"
+    historical.timestamps["orphaned_at"] = utc_now()
+    atomic_replace(historical_path, historical.to_dict())
+    running.state.update(projection="blocked", reason="orphaned_attempt_requires_recovery")
+    running.claim_control["active_claim"] = None
+    running.attempt_control["current_attempt_id"] = None
+    save_task(cfg, running)
 
 
 @pytest.mark.parametrize("exit_code, expected_phase", [(0, "succeeded"), (17, "failed")])
@@ -355,6 +381,102 @@ def test_terminal_coordinator_replays_local_effects_after_restart(
         executor.shutdown()
 
 
+@pytest.mark.parametrize("mode", ["active", "detached_orphan"])
+@pytest.mark.parametrize("has_other_project", [False, True])
+def test_restart_consumes_exact_publication_with_another_attempt_cached(
+    tmp_path: Path, mode: str, has_other_project: bool
+) -> None:
+    runtime, cfg, binding, revision, first, first_attempt, _, first_manifest, _ = _case(
+        tmp_path, exit_code=-15, cancel_requested=True
+    )
+    if mode == "detached_orphan":
+        _detach_attempt(cfg, first, first_attempt)
+    if has_other_project:
+        other_cfg = init_shared_root(tmp_path / "other" / ".qexp", "gpu-1")
+        other_binding = runtime.add_binding(other_cfg.shared_root, other_cfg.machine_name)
+    revision, bindings = runtime.load_registry()
+    executor = ProjectIOExecutor(runtime)
+    executor.begin_epoch()
+    controller = ProjectIOController(runtime, executor)
+    coordinator = AttemptSupervisionCoordinator(runtime, controller)
+
+    def advance():
+        return coordinator.advance_terminal_completions(bindings, revision)
+
+    try:
+        _until(
+            lambda: controller.advance_binding_validation(bindings, revision),
+            lambda value: len(value) == len(bindings),
+        )
+
+        def start_publication():
+            advance()
+            return next(
+                (r for r in executor.unresolved_requests() if r.operation_kind == "authority_terminal_publish"), None
+            )
+
+        request = _until(start_publication, bool)
+        assert request.parameters["mode"] == mode
+        result = _until(lambda: executor.load_result(request.request_id), bool)
+        assert result.evidence["outcome"] == "committed"
+        assert load_task(cfg, first.task_id).state["projection"] == "cancelled"
+        coordinator.close()
+        coordinator = AttemptSupervisionCoordinator(runtime, controller)
+
+        # With A's local evidence temporarily absent, B is the only discoverable exit.
+        original = read_json(first_manifest)
+        first_manifest.unlink()
+        second, attempt, _, second_manifest, _ = _running_task_with_exit(
+            runtime, cfg, binding, tmp_path, 0, process_group_id=2_000_000_001
+        )
+        advance()
+        assert coordinator._terminal_candidates[binding.project_id].parameters["attempt_id"] == attempt.attempt_id
+        conflicting = {"process": {**original["process"], "fencing_token": request.parameters["fencing_token"] + 1}}
+        atomic_replace(first_manifest, conflicting)
+        advance()
+        assert request in executor.unresolved_requests()
+        assert executor._find_resolution(request.request_id, request) is None
+        assert read_json(second_manifest)["process"]["observed_state"] == "running"
+
+        if has_other_project:
+            other_task, _, _, other_manifest, _ = _running_task_with_exit(
+                runtime, other_cfg, other_binding, tmp_path, 0, process_group_id=2_000_000_002
+            )
+            _until(advance, lambda _: read_json(other_manifest)["process"]["observed_state"] == "exited")
+            assert load_task(other_cfg, other_task.task_id).state["projection"] == "succeeded"
+            assert request in executor.unresolved_requests()
+            assert executor._find_resolution(request.request_id, request) is None
+            assert read_json(second_manifest)["process"]["observed_state"] == "running"
+
+        atomic_replace(first_manifest, original)
+        _until(advance, lambda _: request not in executor.unresolved_requests())
+        assert executor._find_resolution(request.request_id, request) == ("consumed", result)
+        assert read_json(first_manifest)["process"]["observed_state"] == "exited"
+        assert read_json(second_manifest)["process"]["observed_state"] == "running"
+        _until(advance, lambda _: read_json(second_manifest)["process"]["observed_state"] == "exited")
+        assert load_task(cfg, second.task_id).state["projection"] == "succeeded"
+
+        started_at = utc_now()
+        snapshots = _until(
+            lambda: controller.advance_machine_snapshot_publications(
+                [binding],
+                revision,
+                instance_id="agent-1",
+                pid=123,
+                visible_gpu_ids=[0],
+                reservations=[],
+                heartbeat_interval_seconds=5,
+                started_at=started_at,
+                gpu_policy={"mode": "all", "warnings": []},
+            ),
+            lambda value: binding.project_id in value,
+        )
+        assert snapshots[binding.project_id]["outcome"] == "published"
+    finally:
+        coordinator.close()
+        executor.shutdown()
+
+
 def test_terminal_coordinator_rejects_conflicting_settled_result(tmp_path: Path) -> None:
     runtime, cfg, binding, revision, task, attempt, _paths, manifest, _observation = _case(
         tmp_path,
@@ -555,23 +677,7 @@ def test_terminal_coordinator_completes_real_detached_orphan(
         exit_code=0,
         cancel_requested=cancel_requested,
     )
-    running = load_task(cfg, task.task_id)
-    running.claim_control["active_claim"].update(
-        lease_expires_at="2000-01-01T00:00:00Z",
-        clock_error_bound_seconds=0.0,
-    )
-    running.meta["revision"] += 1
-    save_task(cfg, running)
-    # A supported source already persisted this detached orphan before upgrade.
-    historical_path = attempt_path(cfg.shared_root, task.task_id, attempt.attempt_number)
-    historical = AttemptRecord.from_dict(read_json(historical_path))
-    historical.phase = "orphaned"
-    historical.timestamps["orphaned_at"] = utc_now()
-    atomic_replace(historical_path, historical.to_dict())
-    running.state.update(projection="blocked", reason="orphaned_attempt_requires_recovery")
-    running.claim_control["active_claim"] = None
-    running.attempt_control["current_attempt_id"] = None
-    save_task(cfg, running)
+    _detach_attempt(cfg, task, attempt)
     if disabled:
         runtime.set_enabled(binding.project_id, False)
     revision, bindings = runtime.load_registry()

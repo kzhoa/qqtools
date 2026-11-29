@@ -4750,7 +4750,7 @@ class ProjectIOController:
         registry_revision: int,
         transitions: Mapping[str, Mapping[str, Any]],
     ) -> dict[str, Mapping[str, Any]]:
-        """Publish only the supplied exact terminal transitions."""
+        """Publish supplied exact transitions, retaining requests for omitted Projects."""
         if not isinstance(transitions, Mapping):
             raise ValueError("transitions must be a mapping by project_id.")
         parameters: dict[str, dict[str, Any]] = {}
@@ -5037,6 +5037,11 @@ class ProjectIOController:
 
         for request in unresolved:
             if request.operation_kind != operation_kind:
+                continue
+            if operation_kind == "authority_terminal_publish" and request.project_id not in parameters_by_project:
+                # A bounded supervision turn may omit a Project while its exact
+                # local evidence is unavailable. Omission does not revoke its
+                # publication; obsolete owners are reconciled before validation.
                 continue
             identity = self._request_identity(request)
             binding = current.get(identity)

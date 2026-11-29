@@ -1,7 +1,7 @@
 ---
 doc_type: spec
 status: active
-updated_at: 2026-11-27
+updated_at: 2026-11-29
 archived_at:
 ---
 
@@ -2569,6 +2569,12 @@ an epoch change in that gap must retain the exact authority mutation request for
 reconciliation. Missing results do not prove that no write committed. Replay without a matching
 committed marker cannot initiate a stale mutation. Matching terminal phases alone cannot authorize
 a different request to replay the commit.
+An unresolved exit-observation terminal publication with matching local evidence must
+resume for the exact Attempt in its request, regardless of which other Attempt the
+same binding has cached or discovers first. A terminal publication turn that omits a
+Project, including while its local evidence is unavailable or conflicting, must retain
+that Project's unresolved request while allowing other Projects to complete. Obsolete
+binding identities remain subject to prevalidation reconciliation.
 Epoch checks also cover nested claim archival, projection, and maintenance mutations; revocation
 preserves existing recovery evidence instead of continuing later writes in the old request.
 

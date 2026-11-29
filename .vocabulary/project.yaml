@@ -1,0 +1,102 @@
+version: 1
+scope:
+  level: project
+  project: qqtools
+entries:
+  - term: Group
+    category: qexp.scheduling.group
+    meaning:
+      short: The qexp boundary for Task admission, dispatch, observation, and management.
+      precise: Group membership does not define Task identity and, under the proposed contract, does not bound Task dependencies.
+    preferred: true
+    aliases:
+      - Experiment Group
+    external_terms: []
+    avoid: []
+    relations:
+      broader: []
+      narrower: []
+      related: [Task]
+    scope:
+      level: project
+      domain: software-engineering
+      project: qqtools
+    status: locked
+    replaced_by: null
+    standard_meaning: null
+    user_meaning: null
+    project_meaning: The qexp management and scheduling boundary named Group in the product specification.
+    notes: []
+  - term: Task
+    category: qexp.scheduling.task
+    meaning:
+      short: One qexp logical command with stable identity across Attempts and retries.
+      precise: Task identity is Project-wide; a Task may belong to one Group or be ungrouped.
+    preferred: true
+    aliases: []
+    external_terms: []
+    avoid: []
+    relations:
+      broader: []
+      narrower: []
+      related: [Group, direct prerequisite]
+    scope:
+      level: project
+      domain: software-engineering
+      project: qqtools
+    status: locked
+    replaced_by: null
+    standard_meaning: null
+    user_meaning: null
+    project_meaning: The stable logical work item in qexp's Group/Task/Attempt model.
+    notes: []
+  - term: direct prerequisite
+    category: qexp.scheduling.dependency
+    meaning:
+      short: A Task ID explicitly stored in another Task's depends_on_task_ids list.
+      precise: The list has all-of semantics and contains direct edges only; transitive ancestors need not be repeated.
+    preferred: true
+    aliases:
+      - prerequisite Task
+      - Task dependency
+      - 前置依赖
+    external_terms:
+      - immediate predecessor
+    avoid: []
+    relations:
+      broader: []
+      narrower: []
+      related: [Task, dependency gate]
+    scope:
+      level: project
+      domain: software-engineering
+      project: qqtools
+    status: established
+    replaced_by: null
+    standard_meaning: A direct incoming edge in a dependency graph.
+    user_meaning: A Task that must complete successfully before another Task can run.
+    project_meaning: An explicit Task ID in depends_on_task_ids with all-of success semantics.
+    notes: []
+  - term: dependency gate
+    category: qexp.scheduling.dependency
+    meaning:
+      short: The derived ready, waiting, blocked, or invalid scheduling decision for a Task's direct prerequisites.
+      precise: Only ready permits claim; the decision is derived from authoritative Task truth rather than stored as a second Task state.
+    preferred: true
+    aliases: []
+    external_terms: []
+    avoid: []
+    relations:
+      broader: []
+      narrower: []
+      related: [Task, direct prerequisite]
+    scope:
+      level: project
+      domain: software-engineering
+      project: qqtools
+    status: established
+    replaced_by: null
+    standard_meaning: null
+    user_meaning: null
+    project_meaning: qexp's pure derived prerequisite check before claim.
+    notes: []

@@ -1323,6 +1323,40 @@ def _build_terminal_transition(
     )
 
 
+def _read_terminal_candidate(
+    process_path: Path,
+    paths: Mapping[str, Path],
+    binding: ProjectBinding,
+    signature: tuple[str, ...],
+    state: _TerminalBindingState,
+    mode: str,
+) -> _TerminalCandidate | None:
+    try:
+        process = read_process_record(process_path, paths["root"], binding)
+        if process is None:
+            return None
+        attempt_id = process.parameters["attempt_id"]
+        observation_path = paths["observations"] / f"{attempt_id}.json"
+        observation = _read_terminal_exit_observation(
+            observation_path, paths["root"], process.parameters["task_id"], attempt_id
+        )
+        if observation is None:
+            _record_terminal_observation_problem(state, process, observation_path)
+            return None
+    except SOURCE_ERRORS:
+        return None
+    return _TerminalCandidate(
+        binding=binding,
+        binding_signature=signature,
+        process_path=process_path,
+        observation_path=observation_path,
+        parameters={**process.parameters, "mode": mode},
+        exit_code=observation.exit_code,
+        process_identity=process.identity,
+        observation_identity=observation.identity,
+    )
+
+
 def _recover_terminal_transition(
     request: object,
     candidate: _TerminalCandidate,
@@ -2613,47 +2647,25 @@ class AttemptSupervisionCoordinator:
             state.process_scan_complete = page.is_complete
             if not page.paths:
                 continue
-            process_path = page.paths[0]
-            try:
-                process = read_process_record(process_path, paths["root"], binding)
-                if process is None:
-                    continue
-                observation_path = paths["observations"] / f"{process.parameters['attempt_id']}.json"
-                observation = _read_terminal_exit_observation(
-                    observation_path,
-                    paths["root"],
-                    process.parameters["task_id"],
-                    process.parameters["attempt_id"],
-                )
-            except SOURCE_ERRORS:
+            candidate = _read_terminal_candidate(page.paths[0], paths, binding, signature, state, "active")
+            if candidate is None:
                 continue
-            if observation is None:
-                _record_terminal_observation_problem(state, process, observation_path)
-                continue
-            recheck_key = (signature, process.identity, observation.identity)
+            recheck_key = (signature, candidate.process_identity, candidate.observation_identity)
             if self._settled_terminal_rechecks.get(recheck_key, 0.0) > time.monotonic():
                 # Local capacity repair remains eligible even while repeated
                 # shared observations of this exact settled image are paced.
                 try:
-                    state.reconciler.reconcile_observation(observation_path, bounded=True)
+                    state.reconciler.reconcile_observation(candidate.observation_path, bounded=True)
                 except SOURCE_ERRORS:
                     pass
                 continue
             if len(self._terminal_candidates) >= _MAX_CACHED_TERMINAL_CANDIDATES:
                 continue
-            parameters = dict(process.parameters)
-            parameters["mode"] = "active"
-            self._terminal_candidates[project_id] = _TerminalCandidate(
-                binding=binding,
-                binding_signature=signature,
-                process_path=process_path,
-                observation_path=observation_path,
-                parameters=parameters,
-                exit_code=observation.exit_code,
-                process_identity=process.identity,
-                observation_identity=observation.identity,
-            )
-            state.process_scan_complete = page.is_complete
+            self._terminal_candidates[project_id] = candidate
+
+        # Discovery supplies ordinary work. The durable publication selects the
+        # attempt that owns the binding before shared I/O is dispatched.
+        deferred_publications = self._recover_terminal_publications(selected, registry_revision)
 
         for signature, state in tuple(self._terminal_states.items()):
             if state.process_scan_complete and not any(
@@ -2677,20 +2689,6 @@ class AttemptSupervisionCoordinator:
                 state.reconciler.reconcile_observation(candidate.observation_path, bounded=True)
             except SOURCE_ERRORS:
                 continue
-        if candidates:
-            try:
-                unresolved = self.controller.executor.unresolved_requests()
-            except SOURCE_ERRORS:
-                unresolved = ()
-            candidates_by_project = dict(candidates)
-            for request in unresolved:
-                candidate = candidates_by_project.get(request.project_id)
-                if candidate is None or candidate.pending_transition is not None:
-                    continue
-                recovered = _recover_terminal_transition(request, candidate, registry_revision)
-                if recovered is not None:
-                    candidate.pending_transition = recovered
-
         observation_results: Mapping[str, Mapping[str, Any]] = {}
         if candidates:
             observation_bindings = [candidate.binding for _, candidate in candidates]
@@ -2713,7 +2711,7 @@ class AttemptSupervisionCoordinator:
         transition_requests = {
             project_id: candidate.pending_transition
             for project_id, candidate in candidates
-            if candidate.pending_transition is not None
+            if candidate.pending_transition is not None and project_id not in deferred_publications
         }
         publication_results: Mapping[str, Mapping[str, Any]] = {}
         if transition_requests:
@@ -2825,6 +2823,60 @@ class AttemptSupervisionCoordinator:
             elif project_id in observation_results:
                 results[project_id] = observation_results[project_id]
         return results
+
+    def _recover_terminal_publications(self, bindings: Sequence[ProjectBinding], registry_revision: int) -> set[str]:
+        """Pin exact exit-backed publications and defer conflicting transitions."""
+        local_states = {}
+        for binding in bindings:
+            signature = _authority_binding_signature(binding, registry_revision)
+            state = self._terminal_states.get(signature)
+            if state is not None and (
+                not state.process_scan_complete or binding.project_id in self._terminal_candidates
+            ):
+                local_states[binding.project_id] = (binding, signature, state)
+        if not local_states:
+            return set()
+        try:
+            unresolved = self.controller.executor.unresolved_requests()
+        except SOURCE_ERRORS:
+            return set(local_states)
+
+        deferred = set()
+        for request in unresolved:
+            if request.operation_kind != "authority_terminal_publish" or request.parameters["exit_code"] is None:
+                continue
+            local = local_states.get(request.project_id)
+            if local is None:
+                continue
+            binding, signature, state = local
+            if (
+                request.registry_revision != registry_revision
+                or request.registration_generation != binding.registration_generation
+                or request.canonical_shared_root != str(binding.shared_root)
+            ):
+                continue
+            candidate = self._terminal_candidates.get(request.project_id)
+            attempt_id = request.parameters["attempt_id"]
+            mode = request.parameters["mode"]
+            if (
+                candidate is None
+                or candidate.parameters["attempt_id"] != attempt_id
+                or candidate.parameters["mode"] != mode
+            ):
+                if candidate is None and len(self._terminal_candidates) >= _MAX_CACHED_TERMINAL_CANDIDATES:
+                    continue
+                paths = machine_project_paths(self.runtime.root, request.project_id)
+                candidate = _read_terminal_candidate(
+                    paths["processes"] / f"{attempt_id}.json", paths, binding, signature, state, mode
+                )
+            if candidate is not None:
+                transition = _recover_terminal_transition(request, candidate, registry_revision)
+                if transition is not None:
+                    candidate.pending_transition = transition
+                    self._terminal_candidates[request.project_id] = candidate
+                    continue
+            deferred.add(request.project_id)
+        return deferred
 
     def _pace_settled_terminal_recheck(self, key: tuple[tuple[str, ...], str, str]) -> None:
         self._settled_terminal_rechecks.pop(key, None)
