@@ -39,6 +39,15 @@ from ...runtime.paths import (
     machine_runtime_paths,
     shared_paths,
 )
+from ...runtime.project_activation import read_project_activation
+from ...runtime.project_activation_consumers import (
+    ACTIVATION_CONSUMER_GENERATION_RETIRED,
+    ActivationConsumerGenerationRetired,
+    ActivationConsumerProcessFenced,
+    ack_consumer,
+    read_consumer_progress,
+    register_consumer,
+)
 from ...runtime.ready import routes as ready_routes
 from ...runtime.ready import state as ready_state
 from ...runtime.ready.group_members import is_group_ready_member_projection_usable
@@ -64,6 +73,7 @@ from ...runtime.store import (
 from ...runtime.tasks import load_task
 from ...runtime.work_budget import SliceBudget, WorkBudgetPolicy
 from ..bindings import ProjectBinding, decode_registry
+from ..dispatch_probe import PrimaryProbeSession
 from ..primary_probe_transport import decode_probe_session, encode_probe_session
 from ..recovery_worker import (
     RECOVERY_OPERATION_KINDS,
@@ -253,6 +263,7 @@ def _validate_binding(
         "activation_consumer_register",
         "activation_consumer_ack",
         "activation_consumer_retire",
+        "scheduling_readiness_publish",
         "authority_service",
         "authority_renewal",
         "authority_orphan_recovery",
@@ -401,43 +412,50 @@ def _read_worker_registry(
     return decode_registry(read_json_limited(path, max_bytes=_MAX_SHARED_RECORD_BYTES, record_type="machine_registry"))
 
 
+def _current_registry_binding(request: ProjectIORequest, runtime_root: Path) -> ProjectBinding | None:
+    revision, bindings = _read_worker_registry(runtime_root)
+    if revision != request.registry_revision:
+        return None
+    matching = [
+        item
+        for item in bindings
+        if item.project_id == request.project_id
+        and str(item.shared_root) == request.canonical_shared_root
+        and item.machine_name == request.parameters["machine_name"]
+    ]
+    if len(matching) != 1:
+        return None
+    binding = matching[0]
+    allows_disabled_binding = request.operation_kind in {
+        "upgrade_service",
+        "progress_projection",
+        "legacy_capture_read",
+        "legacy_capture_scan",
+        *RECOVERY_OPERATION_KINDS,
+        "scheduler_reservation_reconcile",
+        "authority_service",
+        "authority_renewal",
+        "authority_orphan_recovery",
+        "authority_termination_commit",
+        "authority_terminal_observe",
+        "authority_terminal_publish",
+        "authority_running_publish",
+        "scheduling_readiness_publish",
+    }
+    if (
+        (binding.enabled or allows_disabled_binding)
+        and binding.registration_generation == request.registration_generation
+        and binding.runtime_instance_id == request.runtime_id
+        and binding.runtime_root == str(runtime_root)
+    ):
+        return binding
+    return None
+
+
 def _registry_binding_is_current(request: ProjectIORequest, runtime_root: Path) -> bool:
     """Recheck captured local ownership without shared I/O or a local lock."""
     try:
-        revision, bindings = _read_worker_registry(runtime_root)
-        if revision != request.registry_revision:
-            return False
-        matching = [
-            item
-            for item in bindings
-            if item.project_id == request.project_id
-            and str(item.shared_root) == request.canonical_shared_root
-            and item.machine_name == request.parameters["machine_name"]
-        ]
-        if len(matching) != 1:
-            return False
-        binding = matching[0]
-        allows_disabled_binding = request.operation_kind in {
-            "upgrade_service",
-            "progress_projection",
-            "legacy_capture_read",
-            "legacy_capture_scan",
-            *RECOVERY_OPERATION_KINDS,
-            "scheduler_reservation_reconcile",
-            "authority_service",
-            "authority_renewal",
-            "authority_orphan_recovery",
-            "authority_termination_commit",
-            "authority_terminal_observe",
-            "authority_terminal_publish",
-            "authority_running_publish",
-        }
-        return bool(
-            (binding.enabled or allows_disabled_binding)
-            and binding.registration_generation == request.registration_generation
-            and binding.runtime_instance_id == request.runtime_id
-            and binding.runtime_root == str(runtime_root)
-        )
+        return _current_registry_binding(request, runtime_root) is not None
     except (FileNotFoundError, KeyError, OSError, RuntimeError, TypeError, ValueError):
         return False
 
@@ -1366,6 +1384,7 @@ def _machine_snapshot_publish(
     if stop_reason is None:
         published = publish_shared_machine_snapshots(
             cfg,
+            registration_generation=request.registration_generation,
             instance_id=parameters["instance_id"],
             pid=parameters["pid"],
             agent_mode=load_machine_policy(cfg).agent_mode,
@@ -1529,57 +1548,189 @@ def _activation_consumer_mutation(
     write_possible: list[bool],
 ) -> dict[str, Any]:
     """Commit one fenced consumer mutation for the exact current machine binding."""
-    from ...runtime.project_activation_consumers import ack_consumer, register_consumer
-
     parameters = request.parameters
-    cfg = load_root_config(Path(request.canonical_shared_root), parameters["machine_name"])
+    root = Path(request.canonical_shared_root)
+    cfg = load_root_config(root, parameters["machine_name"])
+    if cfg.shared_root != root:
+        raise ValueError("Project shared root was redirected before activation consumer mutation.")
 
-    def stale_evidence() -> dict[str, Any]:
-        return {"outcome": "stale", "acknowledgement": None, "reason": "binding_fence"}
+    def rejection(outcome: str, reason: str) -> dict[str, Any]:
+        evidence = {"outcome": outcome, "acknowledgement": None, "reason": reason}
+        if outcome == "retired":
+            evidence["retired_at"] = utc_now()
+        return evidence
+
+    def require_current() -> ProjectBinding | None:
+        epoch = _read_epoch(paths)
+        if not epoch.active or epoch.runtime_id != request.runtime_id or epoch.executor_epoch != request.executor_epoch:
+            raise _ExecutorEpochFenced
+        return _current_registry_binding(request, runtime_root)
+
+    identity = {
+        "runtime_id": request.runtime_id,
+        "project_id": request.project_id,
+        "registration_generation": request.registration_generation,
+    }
 
     with _request_registration_guard(request, runtime_root, paths, cfg, write_possible) as registration:
         if registration is None:
+            if require_current() is not None:
+                record = read_consumer_progress(cfg.shared_root, **identity)
+                if record is not None and record["project_activation_consumer"]["state"] == "retired":
+                    if require_current() is None:
+                        return rejection("stale", "binding_fence")
+                    if (
+                        request.operation_kind == "activation_consumer_ack"
+                        and record["project_activation_consumer"]["process_fence"] != parameters["process_fence"]
+                    ):
+                        return rejection("stale", "process_fence")
+                    return rejection("retired", ACTIVATION_CONSUMER_GENERATION_RETIRED)
             if write_possible[0]:
                 raise _BindingAuthorityChanged
-            return stale_evidence()
+            return rejection("stale", "binding_fence")
 
         def before_shared_write() -> None:
-            epoch = _read_epoch(paths)
-            if (
-                not epoch.active
-                or epoch.runtime_id != request.runtime_id
-                or epoch.executor_epoch != request.executor_epoch
-            ):
-                raise _ExecutorEpochFenced
-            if not _claim_binding_is_current(request, runtime_root, cfg):
+            if require_current() is None or not _claim_binding_is_current(request, runtime_root, cfg):
                 raise _BindingAuthorityChanged
             write_possible[0] = True
 
-        if request.operation_kind == "activation_consumer_register":
-            record = register_consumer(
-                Path(request.canonical_shared_root),
-                runtime_id=request.runtime_id,
-                project_id=request.project_id,
-                registration_generation=request.registration_generation,
+        try:
+            if request.operation_kind == "activation_consumer_register":
+                record = register_consumer(
+                    cfg.shared_root,
+                    **identity,
+                    process_fence=parameters["process_fence"],
+                    before_shared_write=before_shared_write,
+                )
+                return {"outcome": "registered", "acknowledgement": record["project_activation_consumer"]["ack"]}
+            record = ack_consumer(
+                cfg.shared_root,
+                **identity,
                 process_fence=parameters["process_fence"],
+                epoch=parameters["epoch"],
+                sequence=parameters["sequence"],
+                reconstructed_floor=parameters["reconstructed_floor"],
+                require_current=parameters["require_current"],
                 before_shared_write=before_shared_write,
             )
-            acknowledgement = record["project_activation_consumer"]["ack"]
-            return {"outcome": "registered", "acknowledgement": acknowledgement}
-        record = ack_consumer(
-            Path(request.canonical_shared_root),
+            return {"outcome": "acknowledged", "acknowledgement": record["project_activation_consumer"]["ack"]}
+        except ActivationConsumerGenerationRetired:
+            if require_current() is None:
+                return rejection("stale", "binding_fence")
+            return rejection("retired", ACTIVATION_CONSUMER_GENERATION_RETIRED)
+        except ActivationConsumerProcessFenced:
+            if require_current() is None:
+                return rejection("stale", "binding_fence")
+            return rejection("stale", "process_fence")
+
+
+def _scheduling_readiness_publish(
+    request: ProjectIORequest,
+    runtime_root: Path,
+    paths: dict[str, Path],
+    write_possible: list[bool],
+) -> dict[str, Any]:
+    """Recheck independent intake evidence without attempting to consume or acknowledge an event."""
+    from ...runtime.project_readiness import publish_project_readiness
+
+    root = Path(request.canonical_shared_root)
+    parameters = request.parameters
+    cfg = load_root_config(root, parameters["machine_name"])
+    if cfg.shared_root != root:
+        raise ValueError("Project shared root was redirected before scheduling readiness publication.")
+
+    def require_current() -> ProjectBinding:
+        epoch = _read_epoch(paths)
+        if not epoch.active or epoch.runtime_id != request.runtime_id or epoch.executor_epoch != request.executor_epoch:
+            raise _ExecutorEpochFenced
+        current = _current_registry_binding(request, runtime_root)
+        if current is None:
+            raise _BindingAuthorityChanged
+        return current
+
+    def before_write() -> None:
+        require_current()
+        write_possible[0] = True
+
+    binding = require_current()
+    identity = RegistrationIdentity(
+        request.project_id, request.registration_generation, request.runtime_id, str(runtime_root)
+    )
+    continuation = None
+    retired_at = None
+    status, reason, confirmed_at = "unknown", "scheduling_verification_pending", None
+    try:
+        progress = read_consumer_progress(
+            root,
             runtime_id=request.runtime_id,
             project_id=request.project_id,
             registration_generation=request.registration_generation,
-            process_fence=parameters["process_fence"],
-            epoch=parameters["epoch"],
-            sequence=parameters["sequence"],
-            reconstructed_floor=parameters["reconstructed_floor"],
-            require_current=parameters["require_current"],
-            before_shared_write=before_shared_write,
         )
-        acknowledgement = record["project_activation_consumer"]["ack"]
-        return {"outcome": "acknowledged", "acknowledgement": acknowledgement}
+        consumer = progress["project_activation_consumer"] if progress is not None else None
+        if consumer is not None and consumer["state"] == "retired":
+            status, reason = "blocked", ACTIVATION_CONSUMER_GENERATION_RETIRED
+            confirmed_at = utc_now()
+            first_detected = parameters["retired_at"]
+            retired_at = min(first_detected, confirmed_at) if first_detected is not None else confirmed_at
+        elif parameters["retired_at"] is None:
+            if binding.enabled and parameters["activation"] is not None and consumer is not None:
+                if consumer["process_fence"] == parameters["process_fence"]:
+                    verified, continuation = _verify_scheduling_path(request, runtime_root)
+                    if verified:
+                        status, reason = "ready", "scheduling_path_verified"
+            if status != "ready" and parameters["recovery_reason"] is not None:
+                status, reason = "recovering", parameters["recovery_reason"]
+            elif not binding.enabled:
+                reason = "scheduling_binding_disabled"
+            confirmed_at = utc_now()
+    except (OSError, RuntimeError, ValueError):
+        # Keep the last verified statement on a transient read failure. Its
+        # confirmation time still ages out independently of this publication.
+        confirmed_at = None
+
+    publish_project_readiness(
+        cfg,
+        identity,
+        expected_activation=parameters["activation"] if status == "ready" else None,
+        status=status,
+        reason=reason,
+        confirmed_at=confirmed_at,
+        first_detected_at=retired_at,
+        process_fence=parameters["process_fence"],
+        before_write=before_write,
+    )
+    require_current()
+    return {"retired_at": retired_at, "probe_state": continuation}
+
+
+def _verify_scheduling_path(request: ProjectIORequest, runtime_root: Path) -> tuple[bool, dict[str, Any] | None]:
+    _validate_binding(request, runtime_root)
+    root = Path(request.canonical_shared_root)
+    expected = request.parameters["activation"]["checkpoint"]
+
+    def is_activation_current() -> bool:
+        value = read_project_activation(root)
+        if value is None:
+            return expected is None
+        current = value["project_activation"]
+        return expected == {"epoch": current["epoch"], "sequence": current["sequence"]}
+
+    if not is_activation_current():
+        return False, None
+    from ...runtime.upgrade.framework import project_upgrade_status
+
+    upgrade = project_upgrade_status(load_root_config(root, request.parameters["machine_name"]))
+    if upgrade.get("admission_blocked") or upgrade.get("state") in {"repair_required", "inaccessible"}:
+        return False, None
+    probe_state = request.parameters["probe_state"] or encode_probe_session(
+        PrimaryProbeSession(), request.project_id, "gpu"
+    )
+    scan = _scheduler_quiescence_probe(request, probe_state=probe_state)
+    if not is_activation_current():
+        return False, None
+    if scan["state"] == "pending":
+        return False, scan["probe_state"]
+    return scan["state"] in {"quiescent", "active"}, None
 
 
 def _activation_consumer_retirement(
@@ -1797,7 +1948,7 @@ def _scheduler_candidate(
     if classification.classification == "permanently_stale":
         return None, {}, None
     if classification.classification == "temporarily_unavailable":
-        if request.operation_kind == "idle_job_probe":
+        if request.operation_kind in {"idle_job_probe", "scheduling_readiness_publish"}:
             if classification.reason in {"dependency_waiting", "dependency_blocked"}:
                 return None, {}, "locally_ineligible"
             if classification.reason == "group_paused" and classification.task is not None:
@@ -1840,7 +1991,10 @@ def _scheduler_candidate(
         group_revision = group_meta["revision"]
         group_dispatch_epoch = group_record.get("dispatch_epoch")
         group_worker_set_epoch = group_record.get("worker_set_epoch")
-        if request.operation_kind == "idle_job_probe" and group_record.get("dispatch_state") == "paused":
+        if (
+            request.operation_kind in {"idle_job_probe", "scheduling_readiness_publish"}
+            and group_record.get("dispatch_state") == "paused"
+        ):
             return None, {}, "locally_ineligible"
         if (
             group_record.get("dispatch_state") != "active"
@@ -1921,12 +2075,16 @@ def _scheduler_candidate(
     return candidate, revisions, None
 
 
-def _scheduler_quiescence_probe(request: ProjectIORequest) -> dict[str, Any]:
+def _scheduler_quiescence_probe(
+    request: ProjectIORequest, *, probe_state: dict[str, Any] | None = None
+) -> dict[str, Any]:
     """Prove complete ready-route absence independently of dispatch positions."""
     cfg = load_root_config(Path(request.canonical_shared_root), request.parameters["machine_name"])
     # The codec's lane label only namespaces local continuation keys here. Both
     # resource lanes and roles are classified from exact Task/Group truth.
-    session = decode_probe_session(request.parameters["probe_state"], request.project_id, cfg.machine_name, "gpu")
+    if probe_state is None:
+        probe_state = request.parameters["probe_state"]
+    session = decode_probe_session(probe_state, request.project_id, cfg.machine_name, "gpu")
     keys = [(request.project_id, scope, "gpu") for scope in ("home", "shared")]
     session.begin_round("gpu", keys)
     is_idle_job_probe = request.operation_kind == "idle_job_probe"
@@ -1967,12 +2125,14 @@ def _scheduler_quiescence_probe(request: ProjectIORequest) -> dict[str, Any]:
                 before = cursor
                 peek = peek_ready_marker(cfg, request.project_id, scope, cursor, budget, read_only=True)
                 if peek.exhausted or peek.unresolved:
-                    session.record_progress(key, before)
+                    session.record_progress(key, peek.cursor if peek.exhausted else before)
                     return result("pending")
                 cursor = peek.cursor
                 if peek.reference is None:
                     session.record_progress(key, cursor)
-                    session.finish_route(key, ready_routes.ready_index_route_revision(cfg, scope, budget))
+                    # All completed routes are revalidated together before quiescence.
+                    # Persist completion even if that final read needs a fresh slice.
+                    session.finish_route(key, revision)
                     break
                 if not budget.can_start_record():
                     session.record_progress(key, before)
@@ -1991,6 +2151,13 @@ def _scheduler_quiescence_probe(request: ProjectIORequest) -> dict[str, Any]:
                         session.record_progress(key, cursor)
                         continue
                     session.record_progress(key, before)
+                    return result("active")
+                if request.operation_kind == "scheduling_readiness_publish" and reason not in {
+                    "candidate_unresolved",
+                    "dependency_not_ready",
+                }:
+                    # A conclusive scheduler decision verifies the intake path even when this
+                    # task cannot run. Readiness does not need a census of all queued tasks.
                     return result("active")
                 if reason in {"candidate_unresolved", "dependency_not_ready"}:
                     session.record_progress(key, before)
@@ -2644,6 +2811,7 @@ def _publish_result(
                 "activation_consumer_register",
                 "activation_consumer_ack",
                 "activation_consumer_retire",
+                "scheduling_readiness_publish",
                 "authority_renewal",
                 "authority_orphan_recovery",
                 "authority_termination_commit",
@@ -2909,6 +3077,7 @@ def _run(
     snapshot_write_possible = [False]
     registration_write_possible = [False]
     activation_consumer_write_possible = [False]
+    readiness_write_possible = [False]
     authority_renewal_write_possible = [False]
     authority_orphan_recovery_write_possible = [False]
     authority_termination_write_possible = [False]
@@ -2921,15 +3090,17 @@ def _run(
                 "activation_consumer_ack",
                 "activation_consumer_retire",
             }
-            binding_evidence = _validate_binding(
-                request,
-                root,
-                validate_registration=not (
-                    activation_mutation
-                    or replay_authority_mutation
-                    or request.operation_kind in {"registration_renew", "recovery_admission"}
-                ),
-            )
+            binding_evidence = {}
+            if request.operation_kind != "scheduling_readiness_publish":
+                binding_evidence = _validate_binding(
+                    request,
+                    root,
+                    validate_registration=not (
+                        activation_mutation
+                        or replay_authority_mutation
+                        or request.operation_kind in {"registration_renew", "recovery_admission"}
+                    ),
+                )
             if request.operation_kind == "validate_binding":
                 evidence = binding_evidence
             elif request.operation_kind == "upgrade_service":
@@ -2983,6 +3154,8 @@ def _run(
                     paths,
                     activation_consumer_write_possible,
                 )
+            elif request.operation_kind == "scheduling_readiness_publish":
+                evidence = _scheduling_readiness_publish(request, root, paths, readiness_write_possible)
             elif request.operation_kind == "scheduler_observe":
                 evidence = _scheduler_observe(request)
             elif request.operation_kind == "scheduler_primary_probe":
@@ -3111,6 +3284,18 @@ def _run(
             else:
                 raise ProjectIOProtocolError("worker operation is not implemented by this version.")
     except (_ExecutorEpochFenced, RecoveryExecutorEpochFenced):
+        if request.operation_kind == "scheduling_readiness_publish" and readiness_write_possible[0]:
+            published = _publish_result(
+                root,
+                paths,
+                request,
+                process,
+                "outcome_unknown",
+                "project_io_outcome_unknown",
+                {},
+                shared_write_possible=True,
+            )
+            return 0 if published else 1
         if (
             request.operation_kind
             in {
@@ -3354,6 +3539,19 @@ def _run(
             )
         return 0 if published else 1
     except Exception as exc:
+        if request.operation_kind == "scheduling_readiness_publish":
+            write_possible = readiness_write_possible[0]
+            published = _publish_result(
+                root,
+                paths,
+                request,
+                process,
+                "outcome_unknown" if write_possible else "retryable_error",
+                "project_io_outcome_unknown" if write_possible else "project_io_scheduling_readiness_publish_failed",
+                {} if write_possible else {"exception_type": _safe_exception_type(exc)},
+                shared_write_possible=write_possible,
+            )
+            return 0 if published else 1
         if request.operation_kind in {
             "upgrade_service",
             "submission_control_service",
@@ -3683,6 +3881,7 @@ def _run(
                 or snapshot_write_possible[0]
                 or registration_write_possible[0]
                 or activation_consumer_write_possible[0]
+                or readiness_write_possible[0]
                 or reservation_reconcile_write_possible[0]
                 or authority_renewal_write_possible[0]
                 or authority_orphan_recovery_write_possible[0]

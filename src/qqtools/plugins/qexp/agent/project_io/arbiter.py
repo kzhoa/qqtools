@@ -84,13 +84,16 @@ class ServiceIntent:
         if self.deadline is not None and (
             not (
                 self.service_class == "authority"
-                or (self.service_class == "background" and self.operation_kind == "machine_snapshot_publish")
+                or (
+                    self.service_class == "background"
+                    and self.operation_kind in {"machine_snapshot_publish", "scheduling_readiness_publish"}
+                )
             )
             or type(self.deadline) not in {float, int}
             or not math.isfinite(self.deadline)
             or self.deadline < 0
         ):
-            raise ValueError("deadline must be a finite nonnegative authority or machine-snapshot timestamp.")
+            raise ValueError("deadline must be a finite nonnegative authority or publication timestamp.")
 
 
 class ProjectIOArbiter:

@@ -14,6 +14,7 @@ from .primitives import (
     _details,
     _mapping,
     _operation,
+    _present,
     _required,
     _required_bool,
     _required_int,
@@ -21,7 +22,20 @@ from .primitives import (
     _required_sequence,
     _sequence,
     _table,
+    _value,
 )
+
+_RECOVERY_SUMMARIES = {
+    "preview": "Review the retired binding before authorizing a replacement.",
+    "precheck_failed": "The offline precheck failed. Resolve the reported cause and resume the same operation.",
+    "awaiting_precheck": "The replacement binding is disabled. Resume recovery to complete its precheck.",
+    "awaiting_confirmation": "The replacement binding is disabled and prechecked. Confirm its generation to enable it.",
+    "enabled_awaiting_agent": "Enable confirmation committed. Start the agent if it is stopped to verify Project intake.",
+    "enabled_verifying": "Enable confirmation committed. The agent still needs to verify Project intake.",
+    "enabled_committed": "This operation's enable confirmation was already committed.",
+    "blocked": "Project recovery is blocked. Review the reason and resolve the reported blockers.",
+    "outcome_unknown": "Project recovery outcome is unknown. Check this operation's state before proceeding.",
+}
 
 
 def _render_machine_init(result: Mapping[str, Any], presentation: Mapping[str, object]) -> str:
@@ -63,6 +77,8 @@ def _render_machine_init(result: Mapping[str, Any], presentation: Mapping[str, o
 
 def _render_project_operation(result: Mapping[str, Any], _presentation: Mapping[str, object]) -> str:
     action = str(result.get("action") or "project operation")
+    if action == "project_recovery":
+        return _render_project_recovery(result)
     status = result.get("status", result.get("state"))
     if action == "project_already_initialized":
         status = "already initialized"
@@ -98,7 +114,46 @@ def _render_project_operation(result: Mapping[str, Any], _presentation: Mapping[
             "Next: inspect a fresh qexp project list, then retry the same project enable/disable request "
             "to establish convergence. Do not issue the inverse request as rollback."
         )
+    elif result.get("reason") == "project_recovery_confirmation_required":
+        lines.append("This binding requires explicit confirmation through Project recovery.")
+        lines.append(_details((("Recovery operation", result.get("operation_id")), ("Phase", result.get("phase")))))
+        lines.extend(_project_recovery_next_actions(result))
     return "\n".join(lines)
+
+
+def _project_recovery_next_actions(result: Mapping[str, Any]) -> list[str]:
+    commands = result.get("next_actions") or ()
+    if not commands:
+        return []
+    return ["Next commands for the runtime administrator", *(f"  {command}" for command in commands)]
+
+
+def _render_project_recovery(result: Mapping[str, Any]) -> str:
+    status = result["status"]
+    name_override = result.get("name_override") or "none" if result.get("name_source") else None
+    fields = (
+        ("Status", status),
+        ("Phase", result.get("phase")),
+        ("Recovery operation", result.get("operation_id")),
+        ("Project ID", result.get("project_id")),
+        ("Shared root", result.get("shared_root")),
+        ("MachineRuntime ID", result.get("runtime_id")),
+        ("MachineRuntime root", result.get("runtime_root")),
+        ("Machine", result.get("machine_name")),
+        ("Name source", result.get("name_source")),
+        ("Name override", name_override),
+        ("Old generation", result.get("old_generation")),
+        ("New generation", result.get("new_generation")),
+        ("Original enabled", result.get("original_enabled")),
+        ("Current enabled", result.get("enabled")),
+        ("Retirement evidence", result.get("retirement_evidence")),
+        ("Reason", result.get("reason")),
+        ("Detail", result.get("detail")),
+        ("Blockers", result.get("blockers")),
+    )
+    details = _details(tuple((label, encode_display_text(_value(value))) for label, value in fields if _present(value)))
+    summary = _RECOVERY_SUMMARIES.get(status, "Inspect this Project recovery operation.")
+    return "\n".join((summary, details, *_project_recovery_next_actions(result)))
 
 
 def _render_project_registration_replacement(result: Mapping[str, Any]) -> str:
@@ -467,6 +522,15 @@ def _validate_project_operation(result: Any) -> None:
     action = _required(value, "action", "project-operation payload")
     if "project_id" in value:
         _required(value, "shared_root", "project-operation payload")
+    if action == "project_recovery":
+        for key in ("status", "phase"):
+            item = _required(value, key, "project-operation payload")
+            if not isinstance(item, str) or not item:
+                raise ValueError(f"project-operation payload.{key} must be a nonempty string")
+    if action == "project_recovery" or value.get("reason") == "project_recovery_confirmation_required":
+        commands = _required_sequence(value, "next_actions", "project-operation payload")
+        if any(not isinstance(command, str) or not command for command in commands):
+            raise ValueError("project-operation payload.next_actions must contain nonempty command strings")
     if action in {"project_enabled", "project_disabled"}:
         for key in (
             "status",

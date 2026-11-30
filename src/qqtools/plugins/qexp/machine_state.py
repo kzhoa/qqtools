@@ -74,6 +74,7 @@ def _write_machine_snapshots(
     reservation_summaries: Iterable[dict[str, object]] | None = None,
     gpu_policy: Mapping[str, object] | None = None,
     observed_at: str | None = None,
+    registration_generation: str | None = None,
     shared_write_guard: Callable[[], ContextManager[bool]] | None = None,
 ) -> bool:
     """Write snapshots while the local machine-snapshot lock is held."""
@@ -159,6 +160,9 @@ def _write_machine_snapshots(
             "warnings": list(policy.get("warnings", [])),
         }
     }
+    if registration_generation is not None:
+        agent["agent"]["registration_generation"] = registration_generation
+        gpu["gpu"]["registration_generation"] = registration_generation
     for filename, value in (("agent.json", agent), ("gpu.json", gpu), ("summary.json", summary)):
         if shared_write_guard is None:
             replace_snapshot_if_changed(machine_state_path(cfg, filename), value)

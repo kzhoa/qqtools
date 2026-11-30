@@ -70,9 +70,13 @@ def test_command_mode_json_uses_complete_submission_result(
         "preview": None,
         "error": None,
         "activation": {"outcome": "requested", "follow_up_command": None},
+        "scheduling_readiness": result["scheduling_readiness"],
     }
     assert captured.err.startswith("qexp: prepared operation_id=")
     assert f"idempotency_key={result['idempotency_key']}" in captured.err
+    (readiness,) = result["scheduling_readiness"]
+    assert readiness["task_id"] == result["task_ids"][0]
+    assert readiness["status"] == "unknown"
     assert activation == ["submit"]
     task_id = result["task_ids"][0]
     task = read_json(cfg.shared_root / "tasks" / f"{task_id}.json")["task"]

@@ -225,7 +225,7 @@ def _terminal_size() -> tuple[int, int]:
 
 def _payload_signature(payload: Mapping[str, Any]) -> tuple[Any, ...]:
     """Identify displayed state and accepted reports, excluding lease revisions and age text."""
-    return tuple(
+    progress = tuple(
         _freeze(payload.get(name))
         for name in (
             "task_id",
@@ -244,6 +244,20 @@ def _payload_signature(payload: Mapping[str, Any]) -> tuple[Any, ...]:
             "reporting_policy",
         )
     )
+    return (*progress, _freeze(_readiness_signature(payload.get("scheduling_readiness"))))
+
+
+def _readiness_signature(value: Any) -> Any:
+    """Keep evidence transitions while suppressing repeated publication timestamps."""
+    if isinstance(value, Mapping):
+        return {
+            key: _readiness_signature(item)
+            for key, item in value.items()
+            if key not in {"last_confirmed_at", "published_at"}
+        }
+    if isinstance(value, list):
+        return [_readiness_signature(item) for item in value]
+    return value
 
 
 def _freeze(value: Any) -> Any:

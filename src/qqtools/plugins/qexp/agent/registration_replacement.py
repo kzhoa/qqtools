@@ -944,6 +944,9 @@ def _replace_locked(
                     "registration_generation": old.registration_generation,
                 }
                 return unchanged
+            from .project_recovery import assert_binding_mutation_allowed
+
+            assert_binding_mutation_allowed(machine_runtime.root, old.project_id, old)
             if not _project_capability_active(root):
                 raise ReplacementOperationalError("Project registration replacement is pending upgrade activation.")
             old_cfg = old.root_config()

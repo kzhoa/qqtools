@@ -75,6 +75,12 @@ def _detailed_help(parser: argparse.ArgumentParser, spec: CommandSpec) -> str:
     elif spec.handler == "project_register":
         scope = "The local MachineRuntime's Project registration inventory."
         prerequisite = "Pass --machine NAME to select the Project registration name; this is setup naming."
+    elif spec.handler == "project_recover":
+        scope = "One retired Project binding on its original MachineRuntime."
+        prerequisite = (
+            "Use the original MachineRuntime administrator account on the affected host with access to the local "
+            "binding and shared registration. Rebind requires explicit authorization."
+        )
     elif spec.handler == "admin_repair":
         scope = "Selected MachineRuntime identity for identity --dry-run; one explicit Project for metadata repair."
         prerequisite = (
@@ -125,6 +131,10 @@ def _detailed_help(parser: argparse.ArgumentParser, spec: CommandSpec) -> str:
     }
     if spec.handler == "submit":
         activation = "Activates the local agent after commit by default; --dry-run and --no-activate suppress it."
+    elif spec.handler == "project_recover":
+        activation = (
+            "Precheck is offline. After enable confirmation, follow the returned agent commands for this runtime."
+        )
     elif spec.handler == "admin_migrate_agent":
         activation = "Starts or wakes the machine-wide agent after importing the legacy Project."
     elif spec.handler in {"agent_start", "agent_run", "agent_restart", "agent_stop"}:
@@ -198,6 +208,7 @@ def _detailed_help(parser: argparse.ArgumentParser, spec: CommandSpec) -> str:
     example_overrides = {
         "init": "qexp init --machine NAME",
         "project_register": "qexp project register PATH",
+        "project_recover": "qexp project recover SELECTOR --machine-runtime-root ROOT",
         "use": "qexp use --project PATH",
         "submit": "qexp submit --project PATH -- COMMAND [ARG...]",
         "config_set": "qexp config set progress --interval-seconds 30 --project PATH",

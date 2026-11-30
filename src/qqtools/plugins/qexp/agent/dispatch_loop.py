@@ -38,6 +38,7 @@ from ..machine_state import publish_machine_snapshots, publish_machine_stop_snap
 from ..project_maintenance import maintain_project, reconcile_reservation
 from ..runtime.locks import exclusive
 from ..runtime.paths import machine_project_paths, shared_paths
+from ..runtime.project_activation_consumers import ACTIVATION_CONSUMER_GENERATION_RETIRED
 from ..runtime.ready import advance_ready_index_build, peek_ready_marker, read_ready_index_state
 from ..runtime.records import TaskSpec, utc_now
 from ..runtime.resources.cpu_lane import cpu_reservation_snapshot
@@ -966,7 +967,11 @@ def _advance_activation_working_set(
         if request.operation_kind != "activation_consumer_register":
             continue
         binding = current_by_owner.get((request.project_id, request.registration_generation))
-        if binding is not None and (binding.project_id, binding.registration_generation) not in registration_owners:
+        if (
+            binding is not None
+            and working_set.activation_consumer_retired_at(binding) is None
+            and (binding.project_id, binding.registration_generation) not in registration_owners
+        ):
             registration_bindings.append(binding)
             registration_owners.add((binding.project_id, binding.registration_generation))
     for binding in working_set.select_activation_registrations(limit=64 - len(registration_bindings)):
@@ -1229,6 +1234,33 @@ def _dispatch_isolated_machine_cycle(
             item["status"] = "upgrade_blocked"
             item["upgrade"] = {"admission_blocked": True, "state": "cached"}
 
+    try:
+        pending_readiness = [
+            (request.runtime_id, request.project_id, request.registration_generation)
+            for request in controller.executor.unresolved_requests()
+            if request.operation_kind == "scheduling_readiness_publish"
+        ]
+        readiness_bindings = runtime.working_set.due_readiness_bindings(pending_readiness)
+        readiness_eligible = {
+            binding.project_id
+            for binding in readiness_bindings
+            if binding.enabled
+            and binding.project_id not in blocked_projects
+            and not runtime.upgrade_discovery_unknown
+            and controller.is_binding_validated(binding, registry_revision)
+            and coordinator.initially_reconciled(binding, registry_revision)
+        }
+        controller.advance_scheduling_readiness(readiness_bindings, registry_revision, readiness_eligible)
+    except (OSError, RuntimeError, ValueError):
+        diagnostic_increment("scheduler.isolated.scheduling_readiness_failed")
+    retired_projects = {
+        binding.project_id for binding in bindings if runtime.working_set.activation_consumer_retired_at(binding)
+    }
+    for project_id in retired_projects:
+        result_by_project[project_id]["status"] = ACTIVATION_CONSUMER_GENERATION_RETIRED
+    no_upgrade_blockers = not blocked_projects.intersection(binding_by_project)
+    blocked_projects.update(retired_projects)
+
     cursor = runtime.load_cursor()
     ordered_project_ids = order_dispatch_project_ids(tuple(binding_by_project), cursor)
     ordered_bindings = [binding_by_project[project_id] for project_id in ordered_project_ids]
@@ -1355,7 +1387,6 @@ def _dispatch_isolated_machine_cycle(
             primary_unknown = True
 
         all_current_validated = len(validated_bindings) == len(enabled_bindings)
-        no_upgrade_blockers = not blocked_projects.intersection(binding_by_project)
         try:
             empty_scans = {
                 project_id: evidence
@@ -1504,7 +1535,7 @@ def _dispatch_isolated_machine_cycle(
 
     try:
         completions = controller.advance_scheduler_launch_authorizations(
-            ordered_bindings,
+            [binding for binding in ordered_bindings if binding.project_id not in retired_projects],
             registry_revision,
             reservations=reservations,
         )

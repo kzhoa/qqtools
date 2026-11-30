@@ -473,6 +473,36 @@ def build_parser() -> argparse.ArgumentParser:
         modes=OutputMode.FINITE,
         output_kinds=OutputKind.PROJECT_TAKEOVER,
     )
+    project_recover = project_sub.add_parser(
+        "recover",
+        help="Recover a retired Project registration on its original MachineRuntime.",
+        description=(
+            "Preview a retired local Project binding on the affected machine. Use the preview's operation ID and "
+            "expected binding token to authorize a disabled replacement. Resume with the operation ID. When the "
+            "offline precheck passes, separately confirm the exact replacement generation to enable scheduling."
+        ),
+    )
+    project_recover.add_argument("selector", help="Registered Project ID or path.")
+    project_recover.add_argument(
+        "--machine-runtime-root", metavar="ROOT", default=argparse.SUPPRESS, help="Select the original MachineRuntime."
+    )
+    project_recover.add_argument("--operation-id", metavar="ID", help="Resume or act on this recovery operation.")
+    project_recover.add_argument("--expected", metavar="TOKEN", help="Expected binding token from the preview.")
+    recovery_action = project_recover.add_mutually_exclusive_group()
+    recovery_action.add_argument(
+        "--authorize-rebind", action="store_true", help="Authorize rebind using --operation-id and --expected."
+    )
+    recovery_action.add_argument(
+        "--confirm-generation", metavar="GENERATION", help="Enable this prechecked generation using --operation-id."
+    )
+    _add_output_format(project_recover)
+    bind_command(
+        project_recover,
+        handler="project_recover",
+        context=ContextKind.MACHINE,
+        modes=OutputMode.FINITE,
+        output_kinds=OutputKind.PROJECT_OPERATION,
+    )
     project_list = project_sub.add_parser("list", help="List local Project registrations.")
     _add_output_format(project_list)
     bind_command(

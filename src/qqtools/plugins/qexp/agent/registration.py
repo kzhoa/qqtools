@@ -57,7 +57,7 @@ from ..runtime.registration_protocol import (
 )
 from ..runtime.responsibility_store import DurableIO
 from ..runtime.store import atomic_replace, read_json
-from .bindings import REGISTRY_VERSION, MachineRegistryError, ProjectBinding, decode_registry
+from .bindings import RECOVERY_REGISTRY_VERSION, REGISTRY_VERSION, MachineRegistryError, ProjectBinding, decode_registry
 
 
 def _is_path_present(path: Path) -> bool:
@@ -103,7 +103,7 @@ class MachineRegistration:
             return
         value = read_json(self.paths["registry"])
         revision, bindings = self._decode_registry(value)
-        if value["registry"]["version"] != REGISTRY_VERSION:
+        if value["registry"]["version"] < REGISTRY_VERSION:
             self.save_registry_locked(revision, list(bindings))
 
     @contextmanager
@@ -236,8 +236,28 @@ class MachineRegistration:
                 continue
             return revision, list(parsed)
 
-    def save_registry_locked(self, revision: int, bindings: list[ProjectBinding]) -> os.stat_result | None:
+    def save_registry_locked(
+        self,
+        revision: int,
+        bindings: list[ProjectBinding],
+        *,
+        recovery_operation_id: str | None = None,
+        require_recovery_protocol: bool = False,
+    ) -> os.stat_result | None:
         """Persist a registry revision while the caller retains the registry guard."""
+        from .project_recovery import validate_registry_recovery_transition
+
+        version = RECOVERY_REGISTRY_VERSION if require_recovery_protocol else REGISTRY_VERSION
+        if _is_path_present(self.paths["registry"]):
+            document = read_json(self.paths["registry"])
+            _, previous = self._decode_registry(document)
+            version = max(version, document["registry"]["version"])
+            if (
+                recovery_operation_id is not None
+                or _is_path_present(self.root / "project-recovery")
+                or any(item.recovery_operation_id and item.recovery_confirmed_at is None for item in previous)
+            ):
+                validate_registry_recovery_transition(self.root, previous, bindings, recovery_operation_id)
         with self._registry_cache_lock:
             self._registry_cache_witness = None
             self._registry_cache_revision = None
@@ -246,7 +266,7 @@ class MachineRegistration:
             self.paths["registry"],
             {
                 "registry": {
-                    "version": REGISTRY_VERSION,
+                    "version": version,
                     "revision": revision,
                     "updated_at": utc_now(),
                     "bindings": [binding.to_dict() for binding in sorted(bindings, key=lambda item: item.project_id)],
@@ -501,6 +521,10 @@ class MachineRegistration:
             self.prepare_registry_locked()
             self.rollback_pending_locked()
             revision, bindings = self.load_registry()
+            from .project_recovery import assert_binding_mutation_allowed
+
+            previous = next((item for item in bindings if item.project_id == stable_id), None)
+            assert_binding_mutation_allowed(self.root, stable_id, previous)
             force_new_generation = bool(
                 self._recover_removed_consumer is not None
                 and self._recover_removed_consumer(cfg, stable_id, runtime_instance_id, bindings)
@@ -576,6 +600,14 @@ class MachineRegistration:
                     runtime_instance_id,
                     str(self.root),
                 )
+                if current is not None and current.registration_generation == binding.registration_generation:
+                    binding = replace(
+                        binding,
+                        recovery_operation_id=current.recovery_operation_id,
+                        recovery_generation=current.recovery_generation,
+                        recovery_confirmed_at=current.recovery_confirmed_at,
+                        _canonical_paths=True,
+                    )
                 if record is None:
                     from ..machine_config import save_machine_config
 
@@ -710,6 +742,10 @@ class MachineRegistration:
             ),
             "updated_at": now,
         }
+        if same_owner and registration is not None and generation == registration["generation"]:
+            for key in ("recovery_operation_id", "recovery_previous_generation"):
+                if key in registration:
+                    value[key] = registration[key]
         previous_generation = registration["generation"] if registration is not None else current_generation
         is_reactivation = generation == previous_generation and (
             registration is None or self.registration_state(registration) != "eligible"
@@ -947,6 +983,9 @@ class MachineRegistration:
                 current = self._find_binding(bindings, observed.project_id)
                 if current != observed:
                     raise RuntimeError("project binding changed while enablement waited for its commit fence.")
+                from .project_recovery import assert_binding_mutation_allowed
+
+                assert_binding_mutation_allowed(self.root, current.project_id, current)
                 updated = replace(current, enabled=enabled, _canonical_paths=True)
                 self.save_registry_locked(revision + 1, [updated if item == current else item for item in bindings])
         return updated

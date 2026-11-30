@@ -138,6 +138,7 @@ def test_every_command_leaf_retains_its_frozen_dispatch_contract() -> None:
         ("project", "takeover"): ("project_takeover", "machine", "project-takeover"),
         ("project", "list"): ("project_list", "machine", "project-list"),
         ("project", "enable"): ("project_enable", "machine", "project-operation"),
+        ("project", "recover"): ("project_recover", "machine", "project-operation"),
         ("project", "disable"): ("project_disable", "machine", "project-operation"),
         ("project", "remove"): ("project_remove", "machine", "project-operation"),
         ("use",): ("use", "none", "context"),
@@ -260,7 +261,7 @@ def test_normalized_leaf_help_matches_the_characterization_baseline() -> None:
     text = "\n".join(
         f"{' '.join(parser.prog.split()[1:])}\n{' '.join(parser.format_help().split())}"
         for parser in _leaf_parsers(build_parser())
-        if parser.get_default("command_spec").handler != "agent_diagnostics_repair"
+        if parser.get_default("command_spec").handler not in {"agent_diagnostics_repair", "project_recover"}
     )
 
     # argparse produces distinct stable normalized forms on Python 3.12 and the
@@ -269,6 +270,15 @@ def test_normalized_leaf_help_matches_the_characterization_baseline() -> None:
         "13486f14439a1c3a7671f41b4a01ee2ce31f9855507a53b92d3c12989625d56c",
         "abf006d8cf84bf80a9236304549ab0a6b6f292799ae07bb79812eee579ef9f02",
     }
+
+
+def test_project_recover_help_exposes_separate_authorizations(capsys) -> None:
+    with pytest.raises(SystemExit) as help_exit:
+        build_parser().parse_args(["project", "recover", "--help"])
+    assert help_exit.value.code == 0
+    help_text = capsys.readouterr().out
+    for option in ("--authorize-rebind", "--expected", "--confirm-generation", "--operation-id"):
+        assert option in help_text
 
 
 def test_scheduler_diagnostics_repair_help_requires_an_explicit_mode(capsys) -> None:

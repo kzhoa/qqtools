@@ -82,6 +82,8 @@ def _read_requested_takeover(
 
 
 def _require_local_acceptance_state(runtime: MachineRuntime, intent: TakeoverIntent, runtime_id: str) -> None:
+    from .project_recovery import assert_binding_mutation_allowed
+
     runtime.assert_no_pending_project_registration()
     for key, operation in (
         ("registration_transaction", "registration recovery"),
@@ -101,6 +103,7 @@ def _require_local_acceptance_state(runtime: MachineRuntime, intent: TakeoverInt
         for binding in bindings
         if binding.project_id == transition.project_id or binding.shared_root == transition.shared_root
     ]
+    assert_binding_mutation_allowed(runtime.root, transition.project_id, matches[0] if len(matches) == 1 else None)
     departing = transition.departing
     inventory = observe_takeover_inventory(runtime, transition.project_id, transition.shared_root)
     if departing is None and not matches and (inventory is None or inventory.enabled) == intent.original_enabled:

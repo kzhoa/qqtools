@@ -84,6 +84,7 @@ LOCAL_HANDLERS = frozenset(
         "project_init",
         "project_register",
         "project_takeover",
+        "project_recover",
         "project_list",
         "project_enable",
         "project_disable",
@@ -611,6 +612,29 @@ def dispatch_local(
             else:
                 presentation["project_path"] = str(selection.shared_root.parent)
         return CommandOutcome(0, CliOutput(OutputKind.MACHINE_INIT, result, presentation))
+    if handler == "project_recover":
+        if args.project is not None or args.runtime_root is not None:
+            raise CliUsageError("Select the Project with SELECTOR and the MachineRuntime with --machine-runtime-root.")
+        from ..agent.project_recovery import RecoveryOperationalError, RecoveryUsageError, recover_project
+
+        try:
+            result = recover_project(
+                MachineRuntime(args.machine_runtime_root),
+                args.selector,
+                operation_id=args.operation_id,
+                expected=args.expected,
+                authorize_rebind=args.authorize_rebind,
+                confirm_generation=args.confirm_generation,
+            )
+        except RecoveryUsageError as exc:
+            raise CliUsageError(str(exc)) from exc
+        except (RecoveryOperationalError, MachineRuntimeUninitializedError) as exc:
+            raise CliOperationalError(str(exc)) from exc
+        failed = result["status"] in {"blocked", "outcome_unknown"} or result.get("reason") in {
+            "recovery_precheck_failed",
+            "recovery_precheck_timeout",
+        }
+        return CommandOutcome(int(failed), CliOutput(OutputKind.PROJECT_OPERATION, result))
     if handler.startswith("project_"):
         if handler == "project_takeover":
             selected_groups = tuple(args.add_primary_worker or ())

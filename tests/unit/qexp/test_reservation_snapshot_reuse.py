@@ -10,6 +10,7 @@ import pytest
 
 from qqtools.plugins.qexp.agent import dispatch_loop
 from qqtools.plugins.qexp.agent.project_io.controller import ProjectIOController
+from qqtools.plugins.qexp.agent.project_io.executor import ProjectIOExecutor
 from qqtools.plugins.qexp.runtime.locks import exclusive
 from qqtools.plugins.qexp.runtime.paths import local_paths
 from qqtools.plugins.qexp.runtime.resources import cpu_lane, reservations
@@ -197,6 +198,8 @@ def test_cpu_probe_uses_complete_fresh_capacity(tmp_path, monkeypatch, action, s
     coordinator = MagicMock(spec=dispatch_loop.AttemptSupervisionCoordinator)
     runtime.attempt_supervision_coordinator = coordinator
     controller = MagicMock(spec=ProjectIOController)
+    controller.executor = MagicMock(spec=ProjectIOExecutor)
+    controller.executor.unresolved_requests.return_value = ()
     controller.scheduler_is_quiescent.return_value = False
     binding = SimpleNamespace(project_id="project", registration_generation="generation", enabled=True)
     events = []

@@ -34,6 +34,7 @@ from .runtime.store import iter_json, read_json
 from .runtime.tasks import load_task
 from .task_list_observation import enrich_task_rows
 from .task_observation import task_tmux_observation_label
+from .task_scheduling_readiness import TaskSchedulingObserver
 
 _TERMINAL_PHASES = frozenset({"succeeded", "failed", "cancelled"})
 _GROUP_CURSOR_FIELDS = frozenset({"v", "after", "all_groups", "dispatch", "worker_state", "attention"})
@@ -367,7 +368,7 @@ def inspect_current_task(cfg: RootConfig, task_id: str) -> dict[str, Any]:
         )
         if observation is None:
             observation = {"observation_state": "unavailable", "reason": "unknown"}
-        return {
+        view = {
             "task_id": latest_task.task_id,
             "name": latest_task.name,
             "phase": latest_task.state["projection"],
@@ -384,6 +385,11 @@ def inspect_current_task(cfg: RootConfig, task_id: str) -> dict[str, Any]:
             "selected_progress_protocol_version": selected_version,
             "reporting_policy": policy,
         }
+        if selection_reason != "identity_mismatch":
+            scheduling = TaskSchedulingObserver(cfg).inspect(latest_task)
+            if scheduling is not None:
+                view["scheduling_readiness"] = scheduling
+        return view
 
     selected = _selected_attempt_view(cfg, latest_task, attempt)
     (
@@ -553,6 +559,9 @@ def inspect_task(
     result["reporting_policy"] = policy
     gate = dependency_gate(cfg, task)
     result["dependency_gate"] = {"state": gate.state, "reasons": list(gate.reasons)}
+    scheduling = TaskSchedulingObserver(cfg).inspect(task, gate=gate)
+    if scheduling is not None:
+        result["scheduling_readiness"] = scheduling
     if machine_runtime is not None:
         prelaunch = observe_prelaunch(cfg, machine_runtime, binding, task_id=task_id)
         if prelaunch:

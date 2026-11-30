@@ -16,6 +16,7 @@ from qqtools.plugins.qexp.runtime.project_activation import (
     read_project_activation_events,
 )
 from qqtools.plugins.qexp.runtime.project_activation_consumers import (
+    ActivationConsumerGenerationRetired,
     ack_consumer,
     consumer_progress_path,
     read_consumer_progress,
@@ -66,7 +67,7 @@ def test_consumer_ack_is_fenced_by_current_checkpoint_and_process(tmp_path: Path
             sequence=second["sequence"] + 1,
         )
     register_consumer(cfg.shared_root, **identity, process_fence="process-b")
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError) as stale:
         ack_consumer(
             cfg.shared_root,
             **identity,
@@ -74,6 +75,7 @@ def test_consumer_ack_is_fenced_by_current_checkpoint_and_process(tmp_path: Path
             epoch=second["epoch"],
             sequence=second["sequence"],
         )
+    assert not isinstance(stale.value, ActivationConsumerGenerationRetired)
     acked = ack_consumer(
         cfg.shared_root,
         **identity,
@@ -183,8 +185,17 @@ def test_consumer_retirement_keeps_replay_proof_and_rejects_reuse(tmp_path: Path
     assert retired["project_activation_consumer"]["state"] == "retired"
     assert read_consumer_progress(cfg.shared_root, **identity) == retired
     assert consumer_progress_path(cfg.shared_root, "runtime-a", "generation-a").exists()
-    with pytest.raises(ValueError):
+    with pytest.raises(ActivationConsumerGenerationRetired):
         register_consumer(cfg.shared_root, **identity, process_fence="process-b")
+    with pytest.raises(ActivationConsumerGenerationRetired):
+        ack_consumer(
+            cfg.shared_root,
+            **identity,
+            process_fence="process-a",
+            epoch=checkpoint["epoch"],
+            sequence=checkpoint["sequence"],
+        )
+    assert read_consumer_progress(cfg.shared_root, **identity) == retired
 
 
 def test_shared_ack_rejects_a_gap_in_the_event_suffix(tmp_path: Path) -> None:

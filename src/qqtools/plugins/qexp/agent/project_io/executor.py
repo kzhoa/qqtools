@@ -99,6 +99,7 @@ _OUTCOME_UNKNOWN_ON_WORKER_EXIT = frozenset(
         "activation_consumer_register",
         "activation_consumer_ack",
         "activation_consumer_retire",
+        "scheduling_readiness_publish",
         "authority_renewal",
         "authority_orphan_recovery",
         "authority_termination_commit",
@@ -1261,6 +1262,17 @@ class ProjectIOExecutor:
             "activation_consumer_retire",
             {"machine_name": getattr(binding, "machine_name", None)},
             source_revisions={},
+        )
+
+    def prepare_scheduling_readiness_publish(
+        self,
+        binding: object,
+        registry_revision: int,
+        parameters: Mapping[str, Any],
+    ) -> ProjectIORequest:
+        """Persist one generation-fenced Project readiness check and publication."""
+        return self._prepare_request(
+            binding, registry_revision, "scheduling_readiness_publish", parameters, source_revisions={}
         )
 
     def prepare_authority_service(

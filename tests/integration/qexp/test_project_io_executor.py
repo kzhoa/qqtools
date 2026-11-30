@@ -1448,6 +1448,20 @@ def test_activation_observe_register_and_ack_run_in_fresh_workers(tmp_path: Path
     }
     assert _wait_for_consumed(executor, observe) == observed
 
+    # A temporarily unreadable consumer record is retryable and carries no retirement evidence.
+    from qqtools.plugins.qexp.runtime.project_activation_consumers import consumer_progress_path
+
+    path = consumer_progress_path(cfg.shared_root, runtime.instance_id, binding.registration_generation)
+    path.mkdir(parents=True)
+    interrupted = executor.prepare_activation_consumer_register(binding, revision, process_fence="process-a")
+    executor.start(interrupted.request_id)
+    failed = _wait_for_result(executor, interrupted.request_id)
+    assert failed.status == "retryable_error"
+    assert failed.reason_code == "project_io_activation_consumer_register_failed"
+    assert "retired_at" not in failed.evidence
+    assert _wait_for_consumed(executor, interrupted) == failed
+    path.rmdir()
+
     register = executor.prepare_activation_consumer_register(
         binding,
         revision,
@@ -1483,6 +1497,45 @@ def test_activation_observe_register_and_ack_run_in_fresh_workers(tmp_path: Path
     )
     assert progress is not None
     assert progress["project_activation_consumer"]["ack"] == acknowledged.evidence["acknowledgement"]
+
+
+@pytest.mark.parametrize("operation", ["register", "ack"])
+def test_retired_consumer_worker_returns_terminal_evidence(tmp_path, operation):
+    from qqtools.plugins.qexp.runtime.project_activation_consumers import register_consumer, retire_consumer
+
+    runtime = MachineRuntime(tmp_path / "machine")
+    initialize_machine(runtime, "gpu-1")
+    cfg, binding, revision = _registered(tmp_path, "project", runtime)
+    checkpoint = publish_project_activation(cfg, "work")["project_activation"]
+    identity = dict(
+        runtime_id=runtime.instance_id,
+        project_id=binding.project_id,
+        registration_generation=binding.registration_generation,
+        process_fence="current",
+    )
+    register_consumer(cfg.shared_root, **identity)
+    retire_consumer(cfg.shared_root, **identity)
+    executor = ProjectIOExecutor(runtime)
+    executor.begin_epoch()
+    try:
+        if operation == "register":
+            request = executor.prepare_activation_consumer_register(binding, revision, process_fence="current")
+        else:
+            request = executor.prepare_activation_consumer_ack(
+                binding, revision, process_fence="current", epoch=checkpoint["epoch"], sequence=checkpoint["sequence"]
+            )
+        executor.start(request.request_id)
+        result = _wait_for_result(executor, request.request_id)
+        assert result.status == "completed"
+        assert datetime.fromisoformat(result.evidence["retired_at"]).tzinfo is not None
+        assert result.evidence == {
+            "retired_at": result.evidence["retired_at"],
+            "outcome": "retired",
+            "acknowledgement": None,
+            "reason": "activation_consumer_generation_retired",
+        }
+    finally:
+        executor.shutdown()
 
 
 def test_activation_observe_derives_compacted_reconstruction_floor(

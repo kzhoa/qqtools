@@ -11,6 +11,8 @@ import urllib.error
 import urllib.request
 from typing import Any, Callable
 
+from .base import ProjectReadinessEvent
+
 
 class NotificationTransportError(RuntimeError):
     def __init__(
@@ -37,20 +39,7 @@ class FeishuNotifier:
 
     def send(self, event: Any, *, webhook: str, secret: str | None, timeout_seconds: float) -> dict[str, Any]:
         timestamp = str(int(self._clock()))
-        payload: dict[str, Any] = {
-            "msg_type": "interactive",
-            "card": {
-                "config": {"wide_screen_mode": True},
-                "header": {
-                    "template": _phase_template(event.phase),
-                    "title": {
-                        "tag": "plain_text",
-                        "content": f"qexp task {_phase_label(event.phase)}",
-                    },
-                },
-                "elements": [{"tag": "markdown", "content": _card_markdown(event)}],
-            },
-        }
+        payload = {"msg_type": "interactive", "card": _card(event)}
         if secret is not None:
             string_to_sign = timestamp + "\n" + secret
             digest = hmac.new(string_to_sign.encode("utf-8"), b"", hashlib.sha256).digest()
@@ -100,6 +89,32 @@ class FeishuNotifier:
                 "business_error", http_status=status, business_code=str(present[0]), error_type="business_error"
             )
         return {"http_status": status, "business_code": "0"}
+
+
+def _card(event: Any) -> dict[str, Any]:
+    if isinstance(event, ProjectReadinessEvent):
+        is_recovered = event.event_type == "project_scheduling_recovered"
+        title = "qexp Project scheduling recovered" if is_recovered else "qexp Project scheduling blocked"
+        template = "green" if is_recovered else "red"
+        lines = [
+            ("Project ID", event.project_id),
+            ("Machine", event.machine_name),
+            ("Reason", event.reason),
+            ("Registration generation", event.registration_generation),
+            ("Fault generation", event.fault_generation),
+            ("Fault event", event.fault_event_id),
+            ("Observed at", event.timestamp),
+        ]
+        markdown = "\n".join(f"- **{label}**: `{_markdown_code(value)}`" for label, value in lines)
+    else:
+        title = f"qexp task {_phase_label(event.phase)}"
+        template = _phase_template(event.phase)
+        markdown = _card_markdown(event)
+    return {
+        "config": {"wide_screen_mode": True},
+        "header": {"template": template, "title": {"tag": "plain_text", "content": title}},
+        "elements": [{"tag": "markdown", "content": markdown}],
+    }
 
 
 def _phase_label(phase: Any) -> str:

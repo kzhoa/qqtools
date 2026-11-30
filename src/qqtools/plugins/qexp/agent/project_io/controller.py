@@ -147,6 +147,7 @@ _VALIDATION_INDEPENDENT_RECONCILIATION_OPERATION_KINDS = frozenset(
         "activation_consumer_register",
         "activation_consumer_ack",
         "activation_consumer_retire",
+        "scheduling_readiness_publish",
         "authority_service",
     }
 )
@@ -233,6 +234,7 @@ _SERVICE_CLASS_BY_OPERATION_KIND = {
     "activation_consumer_register": "background",
     "activation_consumer_ack": "background",
     "activation_consumer_retire": "background",
+    "scheduling_readiness_publish": "background",
 }
 
 
@@ -710,6 +712,9 @@ class ProjectIOController:
 
     def pending_wait_seconds(self, default: float) -> float:
         """Bound idle waits while admitted work or responsive workers need polling."""
+        from ...runtime.project_readiness import READINESS_INTERVAL_SECONDS
+
+        default = min(default, READINESS_INTERVAL_SECONDS)
         if self._takeover_retains_demand:
             default = min(default, 0.5)
         if self._admission.pending_count or self._pending_claim_offers:
@@ -2650,14 +2655,20 @@ class ProjectIOController:
         request_id = uuid.uuid4().hex
         reservation: dict[str, Any] | None = None
         try:
-            reservation = self._reserve_claim_offer(
-                binding,
-                identity,
-                candidate,
-                selected_gpu_ids,
-                cpu_slots,
-                request_id,
-            )
+            with self.runtime.binding_commit_guard(binding, blocking=False) as acquired:
+                if not acquired:
+                    return
+                current_revision, current_bindings = self.runtime.registration.load_registry_snapshot()
+                if current_revision != registry_revision or binding not in current_bindings:
+                    return
+                reservation = self._reserve_claim_offer(
+                    binding,
+                    identity,
+                    candidate,
+                    selected_gpu_ids,
+                    cpu_slots,
+                    request_id,
+                )
             batch_budget.remaining_cpu_slots -= cpu_slots
             reservation_record = reservation["reservation"]
             offer = {
@@ -4515,6 +4526,59 @@ class ProjectIOController:
             require_validated=False,
         )
 
+    def advance_scheduling_readiness(
+        self,
+        bindings: Sequence[ProjectBinding],
+        registry_revision: int,
+        eligible_projects: set[str],
+    ) -> None:
+        """Maintain Project scheduling evidence even without a runnable local consumer."""
+        from ...runtime.project_readiness import READINESS_INTERVAL_SECONDS
+        from ..project_recovery import recovery_stage
+
+        working_set = self.runtime.working_set
+        due_bindings = []
+        parameters = {}
+        recovery_reasons = {
+            "awaiting_precheck": "recovery_waiting_precheck",
+            "precheck_failed": "recovery_precheck_failed",
+            "awaiting_confirmation": "recovery_waiting_enable",
+            "enabled_verifying": "recovery_verifying",
+        }
+        for binding in bindings:
+            stage = None
+            if binding.recovery_operation_id is not None:
+                try:
+                    stage = recovery_stage(self.runtime, binding)
+                except (OSError, RuntimeError, ValueError):
+                    continue
+            due_bindings.append(binding)
+            activation = (
+                working_set.scheduling_readiness_activation(binding)
+                if binding.project_id in eligible_projects
+                else None
+            )
+            parameters[binding.project_id] = {
+                "process_fence": working_set.process_fence,
+                "activation": activation,
+                "probe_state": working_set.scheduling_readiness_cursor(binding, activation),
+                "retired_at": working_set.activation_consumer_retired_at(binding),
+                "recovery_reason": recovery_reasons.get(stage),
+            }
+        completions = self._advance_activation_io(
+            "scheduling_readiness_publish", due_bindings, registry_revision, parameters, require_validated=False
+        )
+        for binding in due_bindings:
+            evidence = completions.get(binding.project_id)
+            if evidence is not None and "retired_at" in evidence:
+                working_set.apply_scheduling_readiness_check(
+                    binding,
+                    retired_at=evidence["retired_at"],
+                    interval_seconds=READINESS_INTERVAL_SECONDS,
+                    activation=parameters[binding.project_id]["activation"],
+                    probe_state=copy_json_data(evidence["probe_state"]),
+                )
+
     def advance_authority_services(
         self,
         bindings: Sequence[ProjectBinding],
@@ -5002,6 +5066,7 @@ class ProjectIOController:
         parameters_for_identity: dict[ValidationIdentity, dict[str, Any]] = {}
         allows_disabled_binding = operation_kind in _AUTHORITY_OPERATION_KINDS or operation_kind in {
             "activation_consumer_retire",
+            "scheduling_readiness_publish",
             "progress_projection",
             "legacy_capture_read",
             "legacy_capture_scan",
@@ -5047,7 +5112,7 @@ class ProjectIOController:
             binding = current.get(identity)
             expected_parameters = parameters_for_identity.get(identity)
             request_matches = dict(request.parameters) == expected_parameters
-            if operation_kind in {"progress_projection", "legacy_capture_scan"}:
+            if operation_kind in {"progress_projection", "legacy_capture_scan", "scheduling_readiness_publish"}:
                 request_matches = copy_json_data(request.parameters) == expected_parameters
             if operation_kind in _AUTHORITY_MUTATION_OPERATION_KINDS and expected_parameters is not None:
                 observed_parameters = (
@@ -5102,6 +5167,8 @@ class ProjectIOController:
                         resolved = self.executor.resolve_stale_activation_consumer_register(request.request_id, request)
                     elif operation_kind == "activation_consumer_retire":
                         resolved = self.executor.resolve_stale_activation_consumer_retire(request.request_id, request)
+                    elif operation_kind == "scheduling_readiness_publish":
+                        resolved = self.executor.resolve_stale_request(request.request_id, request)
                     elif operation_kind == "authority_service":
                         resolved = self.executor.resolve_stale_authority_service(request.request_id, request)
                     elif operation_kind == "authority_renewal":
@@ -5152,6 +5219,10 @@ class ProjectIOController:
                 continue
             if result.request != request:
                 raise ProjectIOProtocolError("activation I/O result changed request identity.")
+            if result.status == "outcome_unknown" and operation_kind == "scheduling_readiness_publish":
+                if self.executor.resolve_stale_request(request.request_id, request):
+                    self._record_service_failure(service_key)
+                continue
             if result.status == "outcome_unknown" and operation_kind in {
                 "submission_control_service",
                 "observation_service",
@@ -5252,6 +5323,10 @@ class ProjectIOController:
             self._started_requests.discard(request.request_id)
             if consumed.status == "completed":
                 evidence = dict(consumed.evidence)
+                if evidence.get("retired_at") is not None:
+                    current_revision, current_bindings = self.runtime.registration.load_registry_snapshot()
+                    if current_revision != registry_revision or binding not in current_bindings:
+                        continue
                 if operation_kind in {
                     "progress_projection",
                     "legacy_capture_read",
@@ -5342,6 +5417,11 @@ class ProjectIOController:
                     if operation_kind == "progress_projection"
                     else ()
                 ),
+                deadline=(
+                    self.runtime.working_set.scheduling_readiness_deadline(binding)
+                    if operation_kind == "scheduling_readiness_publish"
+                    else None
+                ),
             )
         return completions
 
@@ -5354,6 +5434,11 @@ class ProjectIOController:
         parameters: Mapping[str, Any],
         service_key: tuple[ValidationIdentity, str, str, str],
     ) -> None:
+        if (
+            operation_kind in {"activation_consumer_register", "activation_consumer_ack"}
+            and self.runtime.working_set.activation_consumer_retired_at(binding) is not None
+        ):
+            return
         if operation_kind == "activation_observe" and not self.runtime.working_set.is_activation_observation_due(
             binding,
             replay_epoch=parameters["replay_epoch"],
@@ -5518,6 +5603,8 @@ class ProjectIOController:
                 )
             elif operation_kind == "activation_consumer_retire":
                 request = self.executor.prepare_activation_consumer_retire(binding, registry_revision)
+            elif operation_kind == "scheduling_readiness_publish":
+                request = self.executor.prepare_scheduling_readiness_publish(binding, registry_revision, parameters)
             else:
                 request = self.executor.prepare_activation_consumer_ack(
                     binding,

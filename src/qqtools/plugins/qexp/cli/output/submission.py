@@ -9,7 +9,8 @@ from typing import Any
 
 from ..project_presentation import encode_display_text
 from .core import OutputContract, OutputKind
-from .primitives import _mapping, _required, _required_mapping, _required_sequence, _sequence, _value
+from .primitives import _mapping, _required, _required_mapping, _required_sequence, _section, _sequence, _value
+from .readiness import task_confirmation_fields, task_readiness_fields
 
 _DIAGNOSTIC_FIELDS = {
     "version",
@@ -203,6 +204,12 @@ def _render_submission(result: Mapping[str, Any], presentation: Mapping[str, obj
             ):
                 message = message.removesuffix(" Run 'qexp admin repair identity --dry-run' for a read-only diagnosis.")
             lines.append(f"Error: {message}")
+
+        for scheduling in result.get("scheduling_readiness", ()):
+            title = "Scheduling" if task_id is not None else f"Scheduling for {scheduling['task_id']}"
+            fields = (*task_readiness_fields(scheduling), *task_confirmation_fields(scheduling))
+            lines.extend(("", _section(title, fields)))
+
         follow_up = activation.get("follow_up_command")
         if activation_outcome == "failed" and isinstance(follow_up, str) and follow_up:
             try:
@@ -285,7 +292,7 @@ def _validate_submission(result: Any) -> None:
     )
     for key in required:
         _required(value, key, "submission payload")
-    unknown = sorted(set(value) - {*required, "diagnostic_recovery"})
+    unknown = sorted(set(value) - {*required, "diagnostic_recovery", "scheduling_readiness"})
     if unknown:
         raise ValueError(f"submission payload has unknown fields: {', '.join(unknown)}")
     if value["schema_version"] != 1:
@@ -333,6 +340,14 @@ def _validate_submission(result: Any) -> None:
     task_ids = _required_sequence(value, "task_ids", "submission payload")
     if any(not isinstance(item, str) for item in task_ids):
         raise ValueError("submission payload.task_ids must contain strings")
+    if "scheduling_readiness" in value:
+        scheduling = _required_sequence(value, "scheduling_readiness", "submission payload")
+        if value["outcome"] != "committed":
+            raise ValueError("submission scheduling readiness requires a committed outcome")
+        for entry in scheduling:
+            readiness = _mapping(entry, "submission payload.scheduling_readiness entry")
+            if readiness.get("task_id") not in task_ids:
+                raise ValueError("submission scheduling readiness must reference a committed Task")
     preview = value["preview"]
     if preview is not None:
         preview = _mapping(preview, "submission payload.preview")

@@ -5315,3 +5315,34 @@ identity invalidate it. When an instance exists, a local scan can use up to
 entries in the turn. It runs before shared guards. An incomplete sweep at a
 required continuation check leads to local stopping. Agent stop includes the configured Idle Job grace and
 bounded cleanup allowance, and reconciles retained ownership after agent exit.
+
+## Retired generation scheduling readiness
+
+Activation registration and acknowledgement distinguish a retired generation from a stale
+process fence and transient I/O. Only current executor and binding evidence establishes a
+block. Independent bounded binding checks and publication continue while retries of the terminal
+operation cease. Project records identify runtime and generation and distinguish first detection,
+last confirmation and publication. Either expired evidence or expired publication yields unknown.
+Only successful current-generation consumption and scheduling verification clears the incident.
+Project-scoped notification configuration governs one durable fault and one verified recovery event
+per affected generation.
+
+Recovery compares the preview identity and configuration under the registration mutation boundary.
+Persist the operation identifier and selected successor before mutation. Reconcile interrupted
+writes against exact identities, preserving retirement evidence and later administrative decisions.
+The disabled successor carries a durable enable guard through offline precheck and confirmation.
+The first enable and its confirmation must commit together. Runtime startup remains independently
+retryable and does not participate in the enable transaction.
+
+An available agent checks and publishes on a 15-second cadence, subject to isolated
+worker admission and filesystem availability. Publication or confirmation aged 60 seconds
+expires at the reader. Cached republication preserves the last confirmation. The offline
+successor precheck has a five-second observation budget. On expiry the operation remains
+resumable with ordinary enable guarded.
+
+The first authorized rebind establishes MachineRuntime registry version 3 before persisting
+the operation. This permanent format fences local writers that cannot preserve confirmation
+receipts. Version 2 remains supported for ordinary runtimes. A live agent must advertise
+recovery support in its local process identity before the transition. Local commits compare
+the target row and retain concurrent peer changes. A short, nonblocking local lock acquisition
+separates those commits from potentially stalled Project filesystem access.

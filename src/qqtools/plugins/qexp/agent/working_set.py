@@ -12,6 +12,7 @@ from pathlib import Path
 from threading import RLock
 from typing import TYPE_CHECKING, Any
 
+from ..runtime.project_activation_consumers import ACTIVATION_CONSUMER_GENERATION_RETIRED
 from ..runtime.records import utc_now
 from ..runtime.store import atomic_replace
 from .bindings import ProjectBinding
@@ -89,6 +90,11 @@ class _BindingState:
     replay_sequence: int = 0
     reconstructed_floor: int | None = None
     activation_observed: bool = False
+    is_replay_complete: bool = False
+    consumer_retired_at: str | None = None
+    readiness_probe_activation: dict[str, Any] | None = None
+    readiness_probe_state: dict[str, Any] | None = None
+    next_readiness_check_at: float = 0.0
     replay_proposal: tuple[str, int, int | None, bool] | None = None
     acknowledgement_intent: ActivationAcknowledgementIntent | None = None
     lane_revision: int = 0
@@ -108,6 +114,7 @@ class BindingWorkingSet:
         self._lock = RLock()
         self._states: dict[_Identity, _BindingState] = {}
         self._resident_members: dict[_Identity, None] = {}
+        self._readiness_roster: OrderedDict[_Identity, None] = OrderedDict()
         self._dormant_roster: OrderedDict[_Identity, None] = OrderedDict()
         self._dormant_renewal_roster: OrderedDict[_Identity, None] = OrderedDict()
         self._dormant_members: set[_Identity] = set()
@@ -160,6 +167,7 @@ class BindingWorkingSet:
                 for identity, state in self._states.items()
                 if identity in current and state.binding.shared_root == current[identity].shared_root
             }
+            self._readiness_roster = OrderedDict.fromkeys(current)
             self._states = retained
             self._resident_members.clear()
             self._dormant_roster.clear()
@@ -171,6 +179,9 @@ class BindingWorkingSet:
                 if state is None:
                     continue
                 previous_enabled = state.binding.enabled
+                if state.binding != current[identity]:
+                    state.next_readiness_check_at = 0.0
+                    state.readiness_probe_state = None
                 state.binding = current[identity]
                 if state.state == "dormant":
                     self._add_dormant_locked(identity)
@@ -284,7 +295,9 @@ class BindingWorkingSet:
         with self._lock:
             selected = self._fair_states_locked(
                 "registration",
-                lambda state: state.binding.enabled and not state.consumer_registered,
+                lambda state: (
+                    state.binding.enabled and not state.consumer_registered and state.consumer_retired_at is None
+                ),
                 limit,
             )
             return tuple(state.binding for _identity, state in selected)
@@ -303,7 +316,12 @@ class BindingWorkingSet:
                     continue
                 identity = self._identity(binding)
                 state = self._states.get(identity)
-                if state is None or state.binding != binding or evidence.get("outcome") != "registered":
+                if state is None or state.binding != binding or state.consumer_retired_at is not None:
+                    continue
+                if evidence.get("outcome") == "retired":
+                    self._mark_consumer_retired_locked(identity, state, evidence["retired_at"])
+                    continue
+                if evidence.get("outcome") != "registered":
                     continue
                 acknowledgement = evidence.get("acknowledgement")
                 state.consumer_registered = True
@@ -316,6 +334,7 @@ class BindingWorkingSet:
                 else:
                     continue
                 state.activation_observed = False
+                state.is_replay_complete = False
                 state.replay_proposal = None
                 state.observation_due = True
                 state.reason = "consumer_registered"
@@ -413,6 +432,7 @@ class BindingWorkingSet:
                 if (
                     state is None
                     or state.binding != binding
+                    or state.consumer_retired_at is not None
                     or state.replay_epoch != intent.replay_epoch
                     or state.replay_sequence != intent.replay_sequence
                 ):
@@ -459,6 +479,7 @@ class BindingWorkingSet:
                     # fenced mutation has completed in an isolated worker.
                     state.consumer_registered = False
                     state.activation_observed = False
+                    state.is_replay_complete = False
                     state.replay_proposal = None
                     state.observation_due = True
                     state.unknown = True
@@ -467,6 +488,7 @@ class BindingWorkingSet:
                     self._persist_locked(identity, state)
                     continue
                 state.activation_observed = True
+                state.is_replay_complete = proposal is None or proposal[3]
                 state.replay_proposal = proposal
                 state.observation_due = False
                 state.next_observation_at = now + _OBSERVATION_INTERVAL_SECONDS
@@ -557,7 +579,10 @@ class BindingWorkingSet:
                     continue
                 identity = self._identity(intent.binding)
                 state = self._states.get(identity)
-                if state is None or state.binding != intent.binding:
+                if state is None or state.binding != intent.binding or state.consumer_retired_at is not None:
+                    continue
+                if evidence.get("outcome") == "retired":
+                    self._mark_consumer_retired_locked(identity, state, evidence["retired_at"])
                     continue
                 if (
                     evidence.get("outcome") != "acknowledged"
@@ -569,6 +594,10 @@ class BindingWorkingSet:
                         state.replay_proposal = None
                         state.observation_due = True
                         state.unknown = True
+                        if evidence.get("reason") == "process_fence":
+                            state.consumer_registered = False
+                            state.activation_observed = False
+                            state.is_replay_complete = False
                         state.reason = "activation_ack_unavailable"
                         state.updated_at = utc_now()
                         self._persist_locked(identity, state)
@@ -691,6 +720,82 @@ class BindingWorkingSet:
                 and state.consumer_registered
                 and state.activation_observed
             )
+
+    def activation_consumer_retired_at(self, binding: ProjectBinding) -> str | None:
+        """Return the first terminal consumer observation for this exact local binding."""
+        with self._lock:
+            state = self._states.get(self._identity(binding))
+            return state.consumer_retired_at if state is not None and state.binding == binding else None
+
+    def due_readiness_bindings(self, pending: Sequence[_Identity], limit: int = 64) -> tuple[ProjectBinding, ...]:
+        """Retain unresolved owners and rotate a bounded slice of the roster."""
+        now = _monotonic()
+        with self._lock:
+            selected = dict.fromkeys(identity for identity in pending if identity in self._states)
+            for _ in range(min(limit - len(selected), len(self._readiness_roster))):
+                identity, _ = self._readiness_roster.popitem(last=False)
+                self._readiness_roster[identity] = None
+                if self._states[identity].next_readiness_check_at <= now:
+                    selected[identity] = None
+            return tuple(self._states[identity].binding for identity in selected)
+
+    def scheduling_readiness_deadline(self, binding: ProjectBinding) -> float | None:
+        with self._lock:
+            state = self._states.get(self._identity(binding))
+            return state.next_readiness_check_at if state is not None and state.binding == binding else None
+
+    def scheduling_readiness_activation(self, binding: ProjectBinding) -> dict[str, Any] | None:
+        """Return positively applied current replay, including a verified empty journal."""
+        with self._lock:
+            state = self._states.get(self._identity(binding))
+            if not self.has_current_activation(binding) or state is None or not state.is_replay_complete:
+                return None
+            checkpoint = state.checkpoint
+            return {"checkpoint": {"epoch": checkpoint[0], "sequence": checkpoint[1]} if checkpoint else None}
+
+    def scheduling_readiness_cursor(
+        self, binding: ProjectBinding, activation: dict[str, Any] | None
+    ) -> dict[str, Any] | None:
+        with self._lock:
+            state = self._states.get(self._identity(binding))
+            if (
+                activation is None
+                or state is None
+                or state.binding != binding
+                or state.readiness_probe_activation != activation
+            ):
+                return None
+            return state.readiness_probe_state
+
+    def apply_scheduling_readiness_check(
+        self,
+        binding: ProjectBinding,
+        *,
+        retired_at: str | None,
+        interval_seconds: float,
+        activation: dict[str, Any] | None,
+        probe_state: dict[str, Any] | None,
+    ) -> None:
+        """Schedule the next check and apply any positively verified terminal state."""
+        identity = self._identity(binding)
+        with self._lock:
+            state = self._states.get(identity)
+            if state is None or state.binding != binding:
+                return
+            if retired_at is not None and state.consumer_retired_at is None:
+                self._mark_consumer_retired_locked(identity, state, retired_at)
+            state.readiness_probe_activation = activation
+            state.readiness_probe_state = probe_state
+            state.next_readiness_check_at = _monotonic() + (1.0 if probe_state else interval_seconds)
+
+    def _mark_consumer_retired_locked(self, identity: _Identity, state: _BindingState, retired_at: str) -> None:
+        state.consumer_retired_at = retired_at
+        state.consumer_registered = False
+        state.activation_observed = False
+        state.is_replay_complete = False
+        state.acknowledgement_intent = None
+        state.next_readiness_check_at = 0.0
+        self._wake_locked(identity, state, reason=ACTIVATION_CONSUMER_GENERATION_RETIRED, unknown=True)
 
     def retains_dormant_turn(self, turn: BindingTurn) -> bool:
         """Check whether a completed service proof belongs to a settled, omitted binding."""

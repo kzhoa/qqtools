@@ -20,6 +20,7 @@ from .primitives import (
     _table,
     _task_summary,
 )
+from .readiness import project_readiness_fields
 
 _STATUS_FINDING_SAMPLE_LIMIT = 16
 _STATUS_WARNING_LIMIT = 16
@@ -476,6 +477,7 @@ def _render_machine_show(result: Mapping[str, Any], _presentation: Mapping[str, 
     agent = result.get("agent")
     gpu = result.get("gpu")
     summary = result.get("summary")
+    readiness = result.get("scheduling_readiness")
 
     def section(label: str, value: Any, keys: Sequence[str], available: str) -> tuple[tuple[str, Any], ...]:
         if not isinstance(value, Mapping) or not value:
@@ -492,6 +494,7 @@ def _render_machine_show(result: Mapping[str, Any], _presentation: Mapping[str, 
             ("Complete", result.get("complete")),
         ),
         section("Declaration", declaration, ("machine_name", "agent_mode", "runtime_id"), "declared"),
+        project_readiness_fields(readiness) if isinstance(readiness, Mapping) else (),
         section("Agent", agent, ("observed_state", "heartbeat_at", "heartbeat_interval_seconds"), "observed"),
         section("GPU", gpu, ("visible_gpu_ids", "reserved_gpu_ids", "free_gpu_ids"), "observed"),
         section("Summary", summary, ("agent_state", "task_count", "machine_reservations"), "observed"),
@@ -572,6 +575,8 @@ def _validate_machine_show(result: Any) -> None:
     value = _mapping(result, "machine-show payload")
     for key in ("machine_name", "project", "declaration", "warnings", "complete"):
         _required(value, key, "machine-show payload")
+    if "scheduling_readiness" in value:
+        _mapping(value["scheduling_readiness"], "machine-show payload.scheduling_readiness")
 
 
 def _validate_identity_diagnosis(result: Any) -> None:

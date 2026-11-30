@@ -14,6 +14,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Mapping
 
+from ....runtime.project_activation_consumers import ACTIVATION_CONSUMER_GENERATION_RETIRED
 from ....runtime.store import require_json_size
 from ....runtime.submission_control_continuation import submission_control_continuation
 from ...group_service_transport import (
@@ -89,6 +90,7 @@ PROJECT_IO_OPERATIONS = frozenset(
         "activation_consumer_register",
         "activation_consumer_ack",
         "activation_consumer_retire",
+        "scheduling_readiness_publish",
         "authority_service",
         "authority_renewal",
         "authority_orphan_recovery",
@@ -893,6 +895,32 @@ def _request_parameters(operation_kind: str, value: object) -> dict[str, Any]:
             "activation_consumer_retire parameters",
         )
         parameters["machine_name"] = _require_identifier(parameters["machine_name"], "machine_name")
+    elif operation_kind == "scheduling_readiness_publish":
+        _require_exact_keys(
+            parameters,
+            frozenset({"machine_name", "process_fence", "activation", "retired_at", "recovery_reason", "probe_state"}),
+            "scheduling_readiness_publish parameters",
+        )
+        for field in ("machine_name", "process_fence"):
+            parameters[field] = _require_identifier(parameters[field], field)
+        if parameters["probe_state"] is not None:
+            parameters["probe_state"] = validate_probe_state(parameters["probe_state"])
+        if parameters["retired_at"] is not None:
+            parameters["retired_at"] = _require_timestamp(parameters["retired_at"], "retired_at")
+        if parameters["recovery_reason"] not in {
+            None,
+            "recovery_waiting_precheck",
+            "recovery_precheck_failed",
+            "recovery_waiting_enable",
+            "recovery_verifying",
+        }:
+            raise ValueError("scheduling_readiness_publish.recovery_reason is invalid.")
+        if parameters["activation"] is not None:
+            activation = dict(_require_mapping(parameters["activation"], "scheduling_readiness_publish.activation"))
+            _require_exact_keys(activation, frozenset({"checkpoint"}), "scheduling_readiness_publish.activation")
+            if activation["checkpoint"] is not None:
+                activation["checkpoint"] = _validate_activation_checkpoint(activation["checkpoint"], "checkpoint")
+            parameters["activation"] = activation
     elif operation_kind == "authority_service":
         _require_exact_keys(
             parameters,
@@ -1520,10 +1548,10 @@ def _request_fields(value: object) -> dict[str, Any]:
         )
     elif operation_kind == "authority_running_publish":
         _require_exact_keys(revisions, frozenset(), "authority_running_publish source_revisions")
-    elif operation_kind == "activation_consumer_retire":
-        _require_exact_keys(revisions, frozenset(), "activation_consumer_retire source_revisions")
+    elif operation_kind in {"activation_consumer_retire", "scheduling_readiness_publish"}:
+        _require_exact_keys(revisions, frozenset(), f"{operation_kind} source_revisions")
         if offer_id is not None:
-            raise ValueError("activation_consumer_retire cannot name a provisional offer.")
+            raise ValueError(f"{operation_kind} cannot name a provisional offer.")
     if operation_kind in {
         "upgrade_service",
         "submission_control_service",
@@ -1796,6 +1824,7 @@ class ProjectIOResult:
             "project_io_activation_consumer_register_failed",
             "project_io_activation_consumer_ack_failed",
             "project_io_activation_consumer_retire_failed",
+            "project_io_scheduling_readiness_publish_failed",
             "project_io_authority_service_failed",
             "project_io_authority_renewal_failed",
             "project_io_authority_orphan_recovery_failed",
@@ -2441,14 +2470,8 @@ def _validate_evidence(request: ProjectIORequest, status: str, value: Mapping[st
                     evidence["acknowledgement"] = _validate_activation_checkpoint(
                         evidence["acknowledgement"], "activation_consumer_register.acknowledgement"
                     )
-            elif outcome == "stale":
-                _require_exact_keys(
-                    evidence,
-                    frozenset({"outcome", "acknowledgement", "reason"}),
-                    "activation_consumer_register stale evidence",
-                )
-                if evidence["acknowledgement"] is not None or evidence["reason"] != "binding_fence":
-                    raise ValueError("activation_consumer_register stale evidence is invalid.")
+            elif outcome in {"stale", "retired"}:
+                _validate_activation_consumer_rejection(evidence)
             else:
                 raise ValueError("activation_consumer_register outcome is invalid.")
         elif request.operation_kind == "activation_consumer_ack":
@@ -2468,14 +2491,8 @@ def _validate_evidence(request: ProjectIORequest, status: str, value: Mapping[st
                 }:
                     raise ValueError("activation_consumer_ack evidence differs from its request.")
                 evidence["acknowledgement"] = acknowledgement
-            elif outcome == "stale":
-                _require_exact_keys(
-                    evidence,
-                    frozenset({"outcome", "acknowledgement", "reason"}),
-                    "activation_consumer_ack stale evidence",
-                )
-                if evidence["acknowledgement"] is not None or evidence["reason"] != "binding_fence":
-                    raise ValueError("activation_consumer_ack stale evidence is invalid.")
+            elif outcome in {"stale", "retired"}:
+                _validate_activation_consumer_rejection(evidence)
             else:
                 raise ValueError("activation_consumer_ack outcome is invalid.")
         elif request.operation_kind == "activation_consumer_retire":
@@ -2490,6 +2507,14 @@ def _validate_evidence(request: ProjectIORequest, status: str, value: Mapping[st
                 raise ValueError("activation_consumer_retire consumer_existed must be a boolean.")
             if evidence["outcome"] == "stale" and evidence["consumer_existed"]:
                 raise ValueError("stale activation_consumer_retire cannot report an existing consumer.")
+        elif request.operation_kind == "scheduling_readiness_publish":
+            _require_exact_keys(
+                evidence, frozenset({"retired_at", "probe_state"}), "scheduling_readiness_publish evidence"
+            )
+            if evidence["probe_state"] is not None:
+                evidence["probe_state"] = validate_probe_state(evidence["probe_state"])
+            if evidence["retired_at"] is not None:
+                evidence["retired_at"] = _require_timestamp(evidence["retired_at"], "retired_at")
         elif request.operation_kind == "authority_service":
             _require_exact_keys(
                 evidence,
@@ -3126,6 +3151,19 @@ def _validate_source_revisions(value: object) -> dict[str, JSONScalar]:
         else:
             raise ValueError("operation source_revisions values must be bounded JSON scalars.")
     return normalized
+
+
+def _validate_activation_consumer_rejection(evidence: Mapping[str, Any]) -> None:
+    fields = {"outcome", "acknowledgement", "reason"}
+    reasons = {"binding_fence", "process_fence"}
+    if evidence["outcome"] == "retired":
+        fields.add("retired_at")
+        reasons = {ACTIVATION_CONSUMER_GENERATION_RETIRED}
+    _require_exact_keys(evidence, frozenset(fields), "consumer rejection")
+    if evidence["acknowledgement"] is not None or evidence["reason"] not in reasons:
+        raise ValueError("activation consumer rejection evidence is invalid.")
+    if evidence["outcome"] == "retired":
+        _require_timestamp(evidence["retired_at"], "retired_at")
 
 
 def _validate_activation_epoch(value: object, label: str) -> str:

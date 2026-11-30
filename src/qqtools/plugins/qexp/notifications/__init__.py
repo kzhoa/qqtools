@@ -14,12 +14,13 @@ from typing import Any
 
 from ..agent.context import MachineRuntime
 from ..config_types import RootConfig
-from ..events import write_notification_diagnostic
+from ..events import write_diagnostic_event, write_notification_diagnostic
+from ..notification_credentials import _validate_webhook
 from ..notification_resolver import NotificationResolutionError, resolve_delivery, resolve_policy
 from ..runtime.paths import shared_paths
 from ..runtime.records import validate_identifier
 from ..runtime.store import CASConflict, atomic_replace, create_if_absent, read_json
-from .base import Notifier
+from .base import Notifier, ProjectReadinessEvent
 from .feishu import FeishuNotifier, NotificationTransportError
 
 REGISTRY: dict[str, Notifier] = {"feishu": FeishuNotifier()}
@@ -70,9 +71,12 @@ def notification_delivery_fence(callback: Callable[[], None] | None = None) -> I
 
 
 def notification_key(notifier: str, event: Any) -> str:
-    canonical = json.dumps(
-        [notifier, event.task_id, event.attempt_id, event.phase], ensure_ascii=False, separators=(",", ":")
-    ).encode("utf-8")
+    fields = (
+        [notifier, event.event_type, event.event_id]
+        if isinstance(event, ProjectReadinessEvent)
+        else [notifier, event.task_id, event.attempt_id, event.phase]
+    )
+    canonical = json.dumps(fields, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(canonical).hexdigest()
 
 
@@ -84,12 +88,24 @@ def claim_notification(cfg: RootConfig, notifier: str, event: Any, key: str) -> 
     record = {
         "notification_key": key,
         "notifier": notifier,
-        "task_id": event.task_id,
-        "attempt_id": event.attempt_id,
-        "phase": event.phase,
         "state": "claimed",
-        "claimed_at": event.finished_at,
     }
+    if isinstance(event, ProjectReadinessEvent):
+        record.update(
+            project_event_id=event.event_id,
+            event_type=event.event_type,
+            project_id=event.project_id,
+            machine_name=event.machine_name,
+            registration_generation=event.registration_generation,
+            claimed_at=event.timestamp,
+        )
+    else:
+        record.update(
+            task_id=event.task_id,
+            attempt_id=event.attempt_id,
+            phase=event.phase,
+            claimed_at=event.finished_at,
+        )
     try:
         create_if_absent(_record_path(cfg, key), record)
     except CASConflict:
@@ -124,6 +140,9 @@ class NotificationHook:
     def handle(self, cfg: RootConfig, event: Any) -> None:
         registry = self.registry if self.registry is not None else REGISTRY
         key = notification_key("feishu", event)
+        is_project_event = isinstance(event, ProjectReadinessEvent)
+        if is_project_event and _record_path(cfg, key).exists():
+            return
         try:
             scope = _captured_project_scope.get()
             if scope is None:
@@ -137,21 +156,25 @@ class NotificationHook:
                 project_id = scope.project_id
             effective = resolve_policy(runtime_root, project_id)
         except Exception:
-            _safe_diagnostic(cfg, "notification_skipped", event, key, "invalid_config", "skipped")
+            _skip_notification(cfg, event, key, "invalid_config")
             return
         if not effective["enabled"]:
+            if is_project_event:
+                _skip_notification(cfg, event, key, "disabled")
             return
         try:
             snapshot = resolve_delivery(runtime_root, project_id)
+            if is_project_event:
+                _validate_webhook(snapshot["webhook"])
         except NotificationResolutionError as exc:
-            _safe_diagnostic(cfg, "notification_skipped", event, key, exc.code, "skipped")
+            _skip_notification(cfg, event, key, exc.code)
             return
         except (OSError, ValueError):
-            _safe_diagnostic(cfg, "notification_skipped", event, key, "invalid_config", "skipped")
+            _skip_notification(cfg, event, key, "invalid_config")
             return
         provider = registry.get("feishu")
         if provider is None:
-            _safe_diagnostic(cfg, "notification_skipped", event, key, "unknown_provider", "skipped")
+            _skip_notification(cfg, event, key, "unknown_provider")
             return
         if not claim_notification(cfg, "feishu", event, key):
             _safe_diagnostic(cfg, "notification_skipped", event, key, "already_claimed", "skipped")
@@ -200,10 +223,33 @@ class NotificationHook:
         )
 
 
+def _skip_notification(cfg: RootConfig, event: Any, key: str, reason_code: str) -> None:
+    if isinstance(event, ProjectReadinessEvent):
+        if not claim_notification(cfg, "feishu", event, key):
+            return
+        _finish_claim(cfg, key, "skipped", reason_code)
+    _safe_diagnostic(cfg, "notification_skipped", event, key, reason_code, "skipped")
+
+
 def _safe_diagnostic(
     cfg: RootConfig, event_type: str, event: Any, key: str, reason_code: str, outcome: str, **kwargs: Any
 ) -> None:
     try:
+        if isinstance(event, ProjectReadinessEvent):
+            write_diagnostic_event(
+                cfg,
+                event_type,
+                details={
+                    "project_event_id": event.event_id,
+                    "registration_generation": event.registration_generation,
+                    "notifier": "feishu",
+                    "notification_key": key,
+                    "outcome": outcome,
+                    "reason_code": reason_code,
+                    **{key: value for key, value in kwargs.items() if value is not None},
+                },
+            )
+            return
         write_notification_diagnostic(
             cfg, event_type, event, notification_key=key, reason_code=reason_code, outcome=outcome, **kwargs
         )

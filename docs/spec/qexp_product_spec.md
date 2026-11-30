@@ -2996,3 +2996,26 @@ reads never refresh demand observations or write diagnostic state.
 
 See [Idle Job operation](../qexp-idle-job.md) for configuration examples,
 interpreter/environment rules, shutdown, and troubleshooting.
+
+## Project scheduling readiness and retired binding recovery
+
+Submission still saves an eligible queued Task when its only matching Machine has a retired
+Project activation consumer. Submission, Task details and progress explain the affected
+Project, candidate Machines, evidence freshness, responsible administrator and next action.
+A Machine with insufficient observed total GPU capacity remains visible in the candidate
+details. The Task summary uses the remaining candidates to explain the next action. When
+every candidate has insufficient total capacity, it directs the Task owner to review the request.
+Machine details distinguish Project readiness from heartbeat and resource availability.
+
+On the affected host the original MachineRuntime administrator previews the exact binding with
+`qexp project recover`. Explicit rebind authorization replaces only a proven retired generation.
+Running work, reservations, unresolved evidence, ownership conflicts or changed configuration
+block the transition. Recovery preserves the frozen effective name, naming source, override,
+Project and runtime identities. The successor starts disabled. An offline bounded precheck
+leads to a separate enable confirmation tied to the operation and expected successor.
+Ordinary enable reports the pending recovery and its continuation. Only the normal agent can
+verify intake, even on an empty queue. Use the returned runtime-specific agent status and start
+commands after enabling. Existing queued Tasks retain their identifiers and scheduling policy.
+
+See the [operator recovery procedure](../qexp-project-recovery.md) for the preview,
+rebind, resume, confirmation and agent startup commands.

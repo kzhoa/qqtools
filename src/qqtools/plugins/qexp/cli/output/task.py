@@ -24,6 +24,7 @@ from .primitives import (
     _task_summary,
     _value,
 )
+from .readiness import candidate_readiness_fields, task_confirmation_fields, task_readiness_fields
 from .task_list import _prelaunch_summary
 from .task_list import render_task_list as _render_selected_task_list
 from .task_list import render_task_page as _render_selected_task_page
@@ -254,6 +255,16 @@ def _render_task_show(result: Mapping[str, Any], presentation: Mapping[str, obje
         _section("Progress diagnostics", diagnostics),
         f"Command\n  {command}" if command else "",
     ]
+    scheduling = result.get("scheduling_readiness")
+    if isinstance(scheduling, Mapping):
+        sections.insert(
+            1, _section("Scheduling", (*task_readiness_fields(scheduling), *task_confirmation_fields(scheduling)))
+        )
+        if presentation.get("details"):
+            sections[2:2] = [
+                _section("Candidate Machine", candidate_readiness_fields(candidate))
+                for candidate in scheduling.get("candidates", ())
+            ]
     for reservation in result.get("prelaunch", ()):
         age = reservation.get("age_seconds")
         sections.insert(
@@ -312,6 +323,17 @@ def _render_task_watch(result: Mapping[str, Any], presentation: Mapping[str, obj
     project_value = None
     if isinstance(project_line, str):
         project_value = project_line.removeprefix("Project: ")
+    scheduling = result.get("scheduling_readiness")
+    scheduling_fields = (
+        (*task_readiness_fields(scheduling), *task_confirmation_fields(scheduling))
+        if isinstance(scheduling, Mapping)
+        else ()
+    )
+    candidate_fields = (
+        [candidate_readiness_fields(candidate) for candidate in scheduling.get("candidates", ())]
+        if presentation.get("details") and isinstance(scheduling, Mapping)
+        else []
+    )
     return _details(
         (
             ("Project", project_value),
@@ -320,10 +342,12 @@ def _render_task_watch(result: Mapping[str, Any], presentation: Mapping[str, obj
             ("Phase", result.get("phase")),
             ("Reason", result.get("reason")),
         ),
+        scheduling_fields,
         attempt_values,
         (("Observation", observation),),
         progress_fields,
         diagnostics,
+        *candidate_fields,
     )
 
 
@@ -490,6 +514,8 @@ def _validate_task_show(result: Any) -> None:
     control = _required_mapping(task, "control", "task-show payload.task")
     _required(control, "cancellation_operation_id", "task-show payload.task.control")
     _required_mapping(value, "dependency_gate", "task-show payload")
+    if "scheduling_readiness" in value:
+        _mapping(value["scheduling_readiness"], "task-show payload.scheduling_readiness")
     _required_mapping(value, "progress", "task-show payload")
     if "progress_extended" in value:
         _mapping(value["progress_extended"], "task-show payload.progress_extended")
@@ -527,6 +553,8 @@ def _validate_task_watch(result: Any) -> None:
     _required(value, "revision", "task-watch payload")
     _required_bool(value, "terminal", "task-watch payload")
     _required_mapping(value, "progress", "task-watch payload")
+    if "scheduling_readiness" in value:
+        _mapping(value["scheduling_readiness"], "task-watch payload.scheduling_readiness")
     if "progress_extended" in value:
         _mapping(value["progress_extended"], "task-watch payload.progress_extended")
     if "progress_scoped" in value:

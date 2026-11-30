@@ -573,16 +573,16 @@ class ProjectIOAdmission:
                 prefer_due_authority = (
                     len(due_authority) > 1 and self._due_authority_burst_grants < _MAX_DUE_AUTHORITY_GRANTS
                 )
-                due_snapshots = tuple(
+                due_publications = tuple(
                     intent
                     for intent in eligible
                     if intent.service_class == "background"
-                    and intent.operation_kind == "machine_snapshot_publish"
+                    and intent.operation_kind in {"machine_snapshot_publish", "scheduling_readiness_publish"}
                     and intent.deadline is not None
                     and intent.deadline <= self._pass_time
                 )
                 prefer_snapshot = (
-                    bool(due_snapshots)
+                    bool(due_publications)
                     and not prefer_due_authority
                     and not prefer_critical
                     and not self._snapshot_yield_pending
@@ -592,7 +592,7 @@ class ProjectIOAdmission:
                     # regain an opportunity under continuous authority load.
                     candidates = due_authority
                 elif prefer_snapshot:
-                    candidates = due_snapshots
+                    candidates = due_publications
                 else:
                     candidates = tuple(
                         intent

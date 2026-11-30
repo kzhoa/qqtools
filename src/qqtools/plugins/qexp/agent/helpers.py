@@ -222,6 +222,7 @@ def _publish_process_status(
 ) -> None:
     """Publish live process identity and its process-local registration wait state."""
     machine_agent: dict[str, Any] = {
+        "supports_project_recovery": True,
         "instance_id": instance_id,
         "pid": pid if state == "active" else None,
         "pid_start_time_ticks": start_ticks,

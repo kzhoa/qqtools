@@ -28,6 +28,7 @@ from .runtime.records import AttemptRecord, TaskRecord, validate_identifier
 from .runtime.store import read_json
 from .runtime.tasks import load_task
 from .task_live_progress import validate_live_progress_selection
+from .task_scheduling_readiness import TaskSchedulingObserver
 
 MAX_POLICY_BYTES = 8 * 1024 * 1024
 _MAX_SNAPSHOT_BYTES = 16 * 1024
@@ -500,6 +501,7 @@ def _mark_changed(row: dict[str, Any], fields: set[str]) -> None:
         row["progress_scoped"] = dict(unavailable)
         row["selected_progress_protocol_version"] = None
         row["reporting_policy"] = _policy_result("unknown", "changed_during_read")
+        row.pop("scheduling_readiness", None)
 
 
 def _enrich_one(
@@ -508,6 +510,7 @@ def _enrich_one(
     row: dict[str, Any],
     fields: set[str],
     policy: dict[str, Any] | None,
+    scheduling_observer: TaskSchedulingObserver | None,
 ) -> dict[str, Any]:
     first_signature = _task_signature(task)
     attempt, selection_reason = _read_attempt(cfg, task)
@@ -523,6 +526,10 @@ def _enrich_one(
         row["progress_extended"] = progress_extended
         row["progress_scoped"] = progress_scoped
         row["selected_progress_protocol_version"] = selected_version
+    if scheduling_observer is not None:
+        scheduling = scheduling_observer.inspect(task)
+        if scheduling is not None:
+            row["scheduling_readiness"] = scheduling
 
     # A final Task truth read is the sole transition fence for every enriched
     # row.  Required Task failures intentionally escape as command failures.
@@ -542,10 +549,11 @@ def enrich_task_rows(
     selected = {field for field in fields if isinstance(field, str)}
     needs_progress = bool(selected & _PROGRESS_FIELDS)
     policies = observe_reporting_policies(cfg, tasks) if needs_progress else {}
+    scheduling_observer = TaskSchedulingObserver(cfg) if needs_progress else None
     enriched: list[dict[str, Any]] = []
     for task, row in zip(tasks, rows, strict=True):
         copied = dict(row)
-        enriched.append(_enrich_one(cfg, task, copied, selected, policies.get(task.task_id)))
+        enriched.append(_enrich_one(cfg, task, copied, selected, policies.get(task.task_id), scheduling_observer))
     if selected & _ENRICHED_FIELDS:
         observation_time = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
         for row in enriched:

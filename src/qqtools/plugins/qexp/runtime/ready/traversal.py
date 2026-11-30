@@ -806,7 +806,7 @@ def peek_ready_marker(
                 queue_scope,
                 page_number,
                 partition_name,
-                names[-1] if names else "",
+                names[-1] if names else None,
                 current.revision + 1,
             )
             partition_index += 1

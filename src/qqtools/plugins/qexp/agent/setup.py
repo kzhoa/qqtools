@@ -44,6 +44,7 @@ from .inventory import (
     save_inventory_locked,
 )
 from .project_admin import register_project, unregister_project
+from .project_recovery import RecoveryMutationBlocked, assert_binding_mutation_allowed
 from .registration_replacement import (
     ReplacementOperationalError,
     ReplacementUsageError,
@@ -427,6 +428,11 @@ def initialize_machine(
     with machine_runtime.agent_lifecycle_guard():
         machine_runtime.assert_no_pending_project_registration()
         transaction = _read_replacement(machine_runtime)
+        if transaction is None and (machine_runtime.root / "project-recovery").exists():
+            with machine_runtime.registry_guard():
+                _, bindings = machine_runtime.load_registry_uncached()
+                for binding in bindings:
+                    assert_binding_mutation_allowed(machine_runtime.root, binding.project_id, binding)
         if transaction is not None:
             new_id = _validate_pending_target(transaction, target_name, selected_mode, detach_old_runtime)
             selected_mode = transaction["policy"]
@@ -886,6 +892,14 @@ def register_projects(
                     binding, binding_conflict = exact_binding_for_entry(exact_entry, reconciliation.bindings)
                     if binding_conflict:
                         raise SetupOperationalError("Project registry identity and shared path conflict.")
+                    try:
+                        with machine_runtime.registry_guard():
+                            assert_binding_mutation_allowed(machine_runtime.root, stable_id, binding)
+                    except RecoveryMutationBlocked as exc:
+                        selection_failures.append(
+                            _result_for_binding(exact_entry, binding, status="conflicting", reason=str(exc))
+                        )
+                        continue
                     effective, source, override = _name_intent(
                         machine_runtime,
                         config,
@@ -920,6 +934,8 @@ def register_projects(
                     results.append(_result_for_binding(entry, binding, status="inventory_only", reason="missing_mount"))
                     continue
                 try:
+                    with machine_runtime.registry_guard():
+                        assert_binding_mutation_allowed(machine_runtime.root, entry.project_id, binding)
                     stable_id, cfg = _load_project_identity(entry.shared_root)
                     if _legacy_project(cfg):
                         migration_machine = binding.machine_name if binding is not None else config.name
@@ -1063,6 +1079,21 @@ def _prepare_project_enablement(
         or not binding.registration_generation
     ):
         raise SetupOperationalError("Project binding belongs to a different runtime generation.")
+    try:
+        assert_binding_mutation_allowed(machine_runtime.root, binding.project_id, binding)
+    except RecoveryMutationBlocked as exc:
+        result = _enablement_result(
+            entry,
+            binding,
+            requested_enabled=enabled,
+            status="not_committed",
+            registry_revision=reconciliation.registry_revision,
+            inventory_revision=reconciliation.inventory_revision,
+            inventory_converged=entry.enabled == binding.enabled,
+            reason="project_recovery_confirmation_required",
+        )
+        result.update(operation_id=exc.operation_id, phase=exc.phase, next_actions=exc.next_actions)
+        return reconciliation, entry, binding, result
     structural_blockers = [blocker for blocker in reconciliation.blockers if blocker != "inventory_mirror_incomplete"]
     if structural_blockers:
         raise SetupOperationalError(

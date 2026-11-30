@@ -31,6 +31,15 @@ _CONSUMER_FIELDS = frozenset({"version", "identity", "process_fence", "ack", "st
 _IDENTITY_FIELDS = frozenset({"runtime_id", "project_id", "registration_generation"})
 _ACK_FIELDS = frozenset({"epoch", "sequence"})
 _IDENTIFIER = re.compile(r"[A-Za-z0-9_-]{1,128}\Z", re.ASCII)
+ACTIVATION_CONSUMER_GENERATION_RETIRED = "activation_consumer_generation_retired"
+
+
+class ActivationConsumerGenerationRetired(ValueError):
+    """The exact registration generation has permanently lost consumer authority."""
+
+
+class ActivationConsumerProcessFenced(ValueError):
+    """The supplied process no longer owns this generation's consumer."""
 
 
 def consumer_progress_path(root: Path, runtime_id: str, registration_generation: str) -> Path:
@@ -80,6 +89,11 @@ def register_consumer(
     path = consumer_progress_path(root, runtime_id, registration_generation)
 
     with _consumer_mutation_lock(root, before_shared_write):
+        existing = _read_consumer_record(root, path, identity)
+        if existing is not None and existing["project_activation_consumer"]["state"] == "retired":
+            raise ActivationConsumerGenerationRetired(
+                "A retired Project activation consumer generation cannot be registered again."
+            )
         try:
             checkpoint = read_project_activation(root)
         except _MissingActivationEvent:
@@ -87,9 +101,6 @@ def register_consumer(
             # remains visible and resident while its activation journal is repaired.
             checkpoint = None
         current_epoch = _checkpoint_epoch(checkpoint, project_id)
-        existing = _read_consumer_record(root, path, identity)
-        if existing is not None and existing["project_activation_consumer"]["state"] == "retired":
-            raise ValueError("A retired Project activation consumer generation cannot be registered again.")
         if existing is None:
             # Membership is itself durable shared state, so announce possible
             # mutation before changing it as well as immediately before the
@@ -497,10 +508,10 @@ def _checkpoint_epoch(checkpoint: dict[str, Any] | None, project_id: str) -> str
 
 
 def _require_active_fence(progress: dict[str, Any], process_fence: str) -> None:
-    if progress["state"] != "active":
-        raise ValueError("Project activation consumer is retired.")
     if progress["process_fence"] != process_fence:
-        raise ValueError("Project activation consumer process fence is stale.")
+        raise ActivationConsumerProcessFenced("Project activation consumer process fence is stale.")
+    if progress["state"] != "active":
+        raise ActivationConsumerGenerationRetired("Project activation consumer is retired.")
 
 
 def _build_record(

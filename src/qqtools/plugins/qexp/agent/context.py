@@ -1006,6 +1006,7 @@ class MachineRuntime:
     ) -> ProjectBinding:
         from ..runtime.responsibility_capture import CaptureBusy, capture_cleanup_guard
         from ..runtime.responsibility_completion import COMPLETION_FILE, release_completed_source
+        from .project_recovery import assert_binding_mutation_allowed
 
         with self.migration_guard():
             with self.registry_guard():
@@ -1013,6 +1014,7 @@ class MachineRuntime:
                     self.registration._assert_no_pending_project_registration()
                 revision, bindings = self.load_registry()
                 binding = self._find_binding(bindings, identifier)
+                assert_binding_mutation_allowed(self.root, binding.project_id, binding)
                 if binding.enabled:
                     raise ValueError("disable a project before removing it from the machine registry.")
                 project_root = self.project_paths(binding.project_id)["root"]

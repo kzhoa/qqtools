@@ -39,9 +39,11 @@ from ..prelaunch_observation import observe_prelaunch
 from ..runtime.authority_scan import validate_evidence_path
 from ..runtime.observation.projection import _validate_state, observation_path
 from ..runtime.paths import machine_registration_path, shared_paths
+from ..runtime.project_readiness import read_project_readiness
 from ..runtime.records import validate_identifier
 from ..runtime.registration_authority import registration_state
 from ..runtime.registration_protocol import MAX_REGISTRATION_RECORD_BYTES, validate_registration
+from ..task_scheduling_readiness import project_recovery_action
 from ..upgrade_diagnostics import summarize_upgrade_journal
 
 STATUS_SCHEMA_VERSION = 1
@@ -125,6 +127,15 @@ class _ReadBudget:
             raise _BoundedReadFailure("json_object_required", path)
         self._cache[path] = (len(encoded), value)
         return value
+
+    def read_readiness_record(self, path: Path) -> dict[str, Any] | None:
+        # The registration recheck needs a fresh read to detect concurrent rotation.
+        self._cache.pop(path, None)
+        from ..runtime.registration_protocol import MAX_REGISTRATION_RECORD_BYTES
+
+        return self.read_json(
+            path, max_bytes=MAX_REGISTRATION_RECORD_BYTES if path.name == "registration.json" else 8192
+        )
 
     def as_dict(self) -> dict[str, int]:
         return {
@@ -1140,6 +1151,15 @@ def machine_detail(cfg: RootConfig, name: str) -> dict[str, object]:
     agent = _machine_optional_record(reader, _machine_state_path(cfg, name, "agent.json"), "agent", warnings)
     gpu = _machine_optional_record(reader, _machine_state_path(cfg, name, "gpu.json"), "gpu", warnings)
     summary = _machine_optional_record(reader, _machine_state_path(cfg, name, "summary.json"), "summary", warnings)
+    readiness = read_project_readiness(cfg, name, read=reader.read_readiness_record)
+    if readiness["status"] in {"blocked", "recovering"}:
+        readiness = {
+            **readiness,
+            "responsible_role": "Project administrator",
+            "next_action": project_recovery_action(
+                expected_project_id, readiness["runtime_root"], name, is_recovering=readiness["status"] == "recovering"
+            ),
+        }
     return {
         "schema_version": STATUS_SCHEMA_VERSION,
         "machine_name": name,
@@ -1148,6 +1168,7 @@ def machine_detail(cfg: RootConfig, name: str) -> dict[str, object]:
         "agent": agent,
         "gpu": gpu,
         "summary": summary,
+        "scheduling_readiness": readiness,
         "complete": not warnings,
         "warnings": warnings,
         "budget": reader.as_dict(),

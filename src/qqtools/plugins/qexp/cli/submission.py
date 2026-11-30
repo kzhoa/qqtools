@@ -18,6 +18,7 @@ from ..agent.diagnostic_recovery import diagnostics_repair_command, read_schedul
 from ..agent.helpers import _active_machine_identity
 from ..agent.identity import MachineRuntimeIdentityError
 from ..commands import task as task_commands
+from ..config_types import RootConfig
 from ..layout import load_context
 from ..manifest import UNSET, normalize_command_submission, parse_submission_manifest
 from ..project_resolution import resolve_submission_project
@@ -27,6 +28,7 @@ from ..runtime.ready import ReadyMemberPublicationError, validate_failure_diagno
 from ..runtime.store import read_json
 from ..runtime.submission import (
     IdempotencyConflict,
+    RuntimeSubmissionResult,
     SubmissionFinalizationError,
     SubmissionPending,
     SubmissionRejected,
@@ -34,6 +36,7 @@ from ..runtime.submission import (
 )
 from ..runtime.submission_plan import SubmissionTargetInvalid, semantic_digest
 from ..submission_contracts import ProjectSelection, SubmissionRequest, submission_result_payload
+from ..task_scheduling_readiness import TaskSchedulingObserver
 from .outcome import CommandOutcome
 from .output import CliOutput, OutputKind
 from .parser import _root_command_index, _submission_raw_prefix
@@ -498,7 +501,7 @@ def _submission_presentation(args: argparse.Namespace, runtime_root: Path) -> di
 
 def dispatch_submission(
     args: argparse.Namespace,
-    cfg: object,
+    cfg: RootConfig,
     execution_context: ExecutionContext,
 ) -> CommandOutcome:
     """Execute a prepared submission and preserve its output/activation policy."""
@@ -568,6 +571,8 @@ def dispatch_submission(
             return CommandOutcome(exit_code)
 
         presentation = _submission_presentation(args, runtime.root)
+        if isinstance(values, RuntimeSubmissionResult):
+            payload["scheduling_readiness"] = TaskSchedulingObserver(cfg).inspect_submission(values)
 
         try:
             identity = _active_machine_identity(runtime)

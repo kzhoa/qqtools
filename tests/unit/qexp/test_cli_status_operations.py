@@ -61,7 +61,8 @@ def test_machine_detail_reads_one_declared_machine_without_history(tmp_path: Pat
 
     assert result["machine_name"] == "gpu-1"
     assert result["declaration"]["machine_name"] == "gpu-1"
-    assert result["budget"]["read_attempts"] == 4
+    assert result["budget"]["read_attempts"] == 7
+    assert result["scheduling_readiness"]["status"] == "unknown"
 
 
 def test_project_status_separates_configured_and_observed_agent_modes(tmp_path: Path) -> None:

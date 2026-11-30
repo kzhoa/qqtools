@@ -553,6 +553,8 @@ def _enable_command(machine_runtime: MachineRuntime, binding: ProjectBinding) ->
 
 def enable_project(runtime: MachineRuntime | str | Path | None, identifier: str | Path) -> ProjectBinding:
     """Revalidate a binding's current generation and enable new admission."""
+    from .project_recovery import assert_binding_mutation_allowed
+
     machine_runtime = runtime if isinstance(runtime, MachineRuntime) else MachineRuntime(runtime)
     observed_revision, observed_bindings = machine_runtime.load_registry()
     observed = machine_runtime._find_binding(observed_bindings, identifier)
@@ -567,6 +569,7 @@ def enable_project(runtime: MachineRuntime | str | Path | None, identifier: str 
             raise RuntimeError("Project registry changed during enablement validation; retry.") from None
         if revision != observed_revision or current != observed:
             raise RuntimeError("Project registry changed during enablement validation; retry.")
+        assert_binding_mutation_allowed(machine_runtime.root, current.project_id, current)
         if not is_eligible:
             raise RuntimeError(
                 f"cannot enable project {observed.project_id!r}: registration is "

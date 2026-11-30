@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from ...task_list_fields import FIELD_HEADINGS
+from .readiness import task_readiness_fields
 
 try:
     from ...progress_selection import selected_progress_observation as _select_progress_observation
@@ -86,7 +87,7 @@ class _RenderedRow:
     values: tuple[str, ...]
     identity: tuple[str | None, str]
     task_id: str
-    continuation_reason: str | None
+    continuation: tuple[tuple[str, str], ...]
 
 
 def _bounded_reason(value: object) -> str:
@@ -576,10 +577,17 @@ def _render_rows(
         if isinstance(phase, Mapping):
             phase = phase.get("projection")
         continuation = (
-            _text_field(reason, 48, context)
+            (("Reason", _text_field(reason, 48, context)),)
             if "state" in fields and "reason" not in fields and phase in {"blocked", "failed"} and reason
-            else None
+            else ()
         )
+        scheduling = task.get("scheduling_readiness")
+        if isinstance(scheduling, Mapping):
+            continuation += tuple(
+                (label, _sanitize(value))
+                for label, value in task_readiness_fields(scheduling)
+                if label not in {"Scheduling readiness", "Project ID"} and value is not None
+            )
         rendered.append(_RenderedRow(values, identity, identity[1], continuation))
     return rendered
 
@@ -636,6 +644,13 @@ def _pad(value: str, width: int) -> str:
     return value + (" " * max(0, width - _display_width(value)))
 
 
+def _continuation_lines(row: _RenderedRow, width: int | None = None) -> list[str]:
+    lines = [f"{label}: {value}" for label, value in row.continuation]
+    if width is None:
+        return lines
+    return [part for line in lines for part in _wrap_text(line, width)]
+
+
 def _render_plain_table(fields: tuple[str, ...], rows: Sequence[_RenderedRow]) -> str:
     if not rows:
         return "No Tasks."
@@ -651,8 +666,7 @@ def _render_plain_table(fields: tuple[str, ...], rows: Sequence[_RenderedRow]) -
     lines = [render_line(headers), render_line(["-" * width for width in widths])]
     for row in rows:
         lines.append(render_line(row.values))
-        if row.continuation_reason is not None:
-            lines.append(f"Reason: {row.continuation_reason}")
+        lines.extend(_continuation_lines(row))
     return "\n".join(lines)
 
 
@@ -674,8 +688,7 @@ def _render_wrapped_table(fields: tuple[str, ...], rows: Sequence[_RenderedRow],
         for line_index in range(height):
             cells = [value[line_index] if line_index < len(value) else "" for value in wrapped]
             lines.append("  ".join(_pad(cells[index], widths[index]) for index in range(len(cells))).rstrip())
-        if row.continuation_reason is not None:
-            lines.append(f"Reason: {row.continuation_reason}")
+        lines.extend(_continuation_lines(row, _table_width(widths)))
     return "\n".join(lines)
 
 
@@ -692,8 +705,7 @@ def _render_blocks(fields: tuple[str, ...], rows: Sequence[_RenderedRow], termin
                 value_lines = _wrap_text(value, available)
             lines.append(f"{label}: {value_lines[0]}")
             lines.extend(f"{' ' * (_display_width(label) + 2)}{part}" for part in value_lines[1:])
-        if row.continuation_reason is not None:
-            lines.append(f"Reason: {row.continuation_reason}")
+        lines.extend(_continuation_lines(row, terminal_width))
         blocks.append("\n".join(lines))
     return "\n\n".join(blocks)
 
