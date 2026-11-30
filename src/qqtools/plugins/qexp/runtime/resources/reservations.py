@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from ...gpu_policy import GpuReservationPolicy, validate_gpu_reservation
 from ..locks import exclusive
@@ -14,6 +14,9 @@ from ..records import new_id, utc_now, validate_identifier
 from ..store import atomic_replace, iter_json, read_json
 from ..work_budget import diagnostic_increment, diagnostic_span
 from .idle_job import idle_job_guard, require_idle_job_released
+
+if TYPE_CHECKING:
+    from .cpu_lane import CpuLanePolicy
 
 PROVISIONAL_TTL_SECONDS = 30
 
@@ -202,7 +205,7 @@ def _identity_has_executor_owner(identity: ReservationIdentity) -> bool:
 
 @dataclass(frozen=True, slots=True)
 class ReservationSnapshot:
-    """One lock-consistent view of active and unexpired provisional records."""
+    """Active and unexpired provisional records from independently locked lanes."""
 
     active: tuple[dict[str, Any], ...]
     reserved_gpu_ids: frozenset[int]
@@ -236,9 +239,11 @@ def _is_expired(value: dict[str, Any]) -> bool:
     return datetime.fromisoformat(expires_at.replace("Z", "+00:00")) <= datetime.now(timezone.utc)
 
 
-def _expire_provisionals(paths: dict[str, Path]) -> None:
+def _expire_provisionals(paths: dict[str, Path]) -> list[dict[str, Any]]:
+    retained = []
     for path, value in _reservation_entries(paths["provisional"]):
         if not _is_expired(value):
+            retained.append(value)
             continue
         value["reservation"].update(
             {
@@ -249,6 +254,7 @@ def _expire_provisionals(paths: dict[str, Path]) -> None:
         )
         atomic_replace(paths["released"] / path.name, value)
         path.unlink(missing_ok=True)
+    return retained
 
 
 def _reserve_locked(
@@ -271,14 +277,14 @@ def _reserve_locked(
     gpu_policy: GpuReservationPolicy | None = None,
     executor_owner: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    _expire_provisionals(paths)
+    retained = _expire_provisionals(paths)
     if gpu_policy is not None:
         # The caller obtained discovery and inherited-environment observations
         # before taking this lock.  Validation only rereads the local policy;
         # it never probes hardware or touches shared project truth here.
         validate_gpu_reservation(paths["locks"].parent, gpu_ids, gpu_policy)
     active = _reservation_values(paths["active"])
-    provisional = [value for value in _reservation_values(paths["provisional"]) if not _is_expired(value)]
+    provisional = [value for value in retained if not _is_expired(value)]
     if {gpu for value in active + provisional for gpu in value["reservation"]["gpu_ids"]}.intersection(gpu_ids):
         raise ValueError("requested GPU is already reserved by qexp.")
     if enforce_gpu_limit and gpu_limit_gpus is not None:
@@ -854,77 +860,63 @@ def has_reservation(runtime_root: Path, reservation_id: str) -> bool:
     return False
 
 
-def reservation_snapshot(
-    runtime_root: Path, *, blocking: bool = True, reconcile_expired: bool = True
-) -> ReservationSnapshot:
-    """Read active and unexpired provisional reservations in both lanes."""
+def _gpu_snapshot(runtime_root: Path, *, blocking: bool, reconcile_expired: bool) -> ReservationSnapshot:
     paths = local_paths(runtime_root)
     with exclusive(paths["locks"] / "gpu-reservations.lock", blocking=blocking) as acquired:
         if not acquired:
             raise BlockingIOError("GPU reservations are being updated.")
+        retained = _expire_provisionals(paths) if reconcile_expired else None
         active = [value["reservation"] for value in _reservation_values(paths["active"])]
-        provisional = [
-            value["reservation"] for value in _reservation_values(paths["provisional"]) if not _is_expired(value)
-        ]
+        if retained is None:
+            retained = _reservation_values(paths["provisional"])
+        provisional = [value["reservation"] for value in retained if not _is_expired(value)]
         reserved = {
             gpu_id
             for reservation in active + provisional
             for gpu_id in reservation.get("gpu_ids", [])
             if type(gpu_id) is int
         }
-        gpu_snapshot = ReservationSnapshot(tuple(active), frozenset(reserved), tuple(provisional))
-    # CPU and GPU reservations have independent locks and capacity domains.  Do not nest
-    # their locks: callers need one complete machine view, but neither lane may block a
-    # mutation in the other while it performs shared-root work.
+        return ReservationSnapshot(tuple(active), frozenset(reserved), tuple(provisional))
+
+
+def snapshot_with_cpu_policy(
+    runtime_root: Path, *, blocking: bool = True, reconcile_cpu: bool = True, reconcile_gpu: bool = False
+) -> tuple[ReservationSnapshot, CpuLanePolicy]:
+    """Project each lane under its own lock and retain the CPU policy used for this observation.
+
+    By default, CPU cleanup archives expired provisional reservations in the CPU lane's
+    released directory and removes their source files. The GPU lane filters expired
+    provisionals from the snapshot and leaves their files in place.
+    For a read-only view of reservation records, pass reconcile_cpu=False, reconcile_gpu=False.
+    """
     from .cpu_lane import cpu_reservation_snapshot
 
-    _policy, cpu_reservations = cpu_reservation_snapshot(
-        runtime_root, blocking=blocking, reconcile_expired=reconcile_expired
+    gpu_snapshot = _gpu_snapshot(runtime_root, blocking=blocking, reconcile_expired=reconcile_gpu)
+    policy, cpu_reservations = cpu_reservation_snapshot(
+        runtime_root, blocking=blocking, reconcile_expired=reconcile_cpu
     )
-    if not reconcile_expired and any(item.get("state") not in {"active", "provisional"} for item in cpu_reservations):
+    if not reconcile_cpu and any(item.get("state") not in {"active", "provisional"} for item in cpu_reservations):
         raise ValueError("CPU reservation state is uncertain.")
-    return ReservationSnapshot(
+    snapshot = ReservationSnapshot(
         gpu_snapshot.active + tuple(item for item in cpu_reservations if item.get("state") == "active"),
         gpu_snapshot.reserved_gpu_ids,
         gpu_snapshot.provisional + tuple(item for item in cpu_reservations if item.get("state") == "provisional"),
     )
+    return snapshot, policy
+
+
+def reservation_snapshot(
+    runtime_root: Path, *, blocking: bool = True, reconcile_expired: bool = True
+) -> ReservationSnapshot:
+    """Read active and unexpired provisional reservations in both lanes."""
+    snapshot, _ = snapshot_with_cpu_policy(runtime_root, blocking=blocking, reconcile_cpu=reconcile_expired)
+    return snapshot
 
 
 def reconcile_snapshot(runtime_root: Path) -> ReservationSnapshot:
-    """Expire provisional records and return one locked active-reservation snapshot."""
-    paths = local_paths(runtime_root)
-    with exclusive(paths["locks"] / "gpu-reservations.lock"):
-        for path, value in _reservation_entries(paths["provisional"]):
-            if not _is_expired(value):
-                continue
-            value["reservation"].update(
-                {
-                    "state": "released",
-                    "released_at": utc_now(),
-                    "release_reason": "provisional_expired",
-                }
-            )
-            atomic_replace(paths["released"] / path.name, value)
-            path.unlink(missing_ok=True)
-        active = [value["reservation"] for value in _reservation_values(paths["active"])]
-        provisional = [
-            value["reservation"] for value in _reservation_values(paths["provisional"]) if not _is_expired(value)
-        ]
-        reserved = {
-            gpu_id
-            for reservation in active + provisional
-            for gpu_id in reservation.get("gpu_ids", [])
-            if type(gpu_id) is int
-        }
-        gpu_snapshot = ReservationSnapshot(tuple(active), frozenset(reserved), tuple(provisional))
-    from .cpu_lane import cpu_reservation_snapshot
-
-    _policy, cpu_reservations = cpu_reservation_snapshot(runtime_root)
-    return ReservationSnapshot(
-        gpu_snapshot.active + tuple(item for item in cpu_reservations if item.get("state") == "active"),
-        gpu_snapshot.reserved_gpu_ids,
-        gpu_snapshot.provisional + tuple(item for item in cpu_reservations if item.get("state") == "provisional"),
-    )
+    """Archive expired offers and read occupancy under each lane's capacity lock."""
+    snapshot, _ = snapshot_with_cpu_policy(runtime_root, reconcile_gpu=True)
+    return snapshot
 
 
 def release_expired_provisionals(runtime_root: Path) -> list[str]:

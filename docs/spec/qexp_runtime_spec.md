@@ -3895,6 +3895,12 @@ or unreadable project binding, malformed identity, blocked Task, or otherwise un
 retains the reservation and is counted as isolated; uncertainty is never converted into free
 capacity.
 
+When a capacity observation spans both lanes, it reads GPU and CPU reservations under
+separate, unnested locks. The CPU lane returns policy and occupancy from the same lock
+acquisition. Isolated dispatch collects reservations before observing GPU policy, then
+reads the CPU lane again so concurrent releases and acquisitions affect candidate probing.
+Borrow verification collects fresh evidence at each verification boundary.
+
 A borrow admission linearizes against this trusted capacity snapshot. Primary work submitted or
 offered after the completed probe is observed in the next scheduling decision and does not revoke
 an already-created borrow reservation.

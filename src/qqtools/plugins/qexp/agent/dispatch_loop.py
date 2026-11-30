@@ -1265,6 +1265,7 @@ def _dispatch_isolated_machine_cycle(
         )
         visible = list(policy_view.visible_gpu_ids or ())
         free_gpu_ids = [gpu_id for gpu_id in visible if gpu_id not in snapshot.reserved_gpu_ids]
+        # CPU occupancy can change while GPU policy is observed outside the lane locks.
         cpu_policy, cpu_reservations = cpu_reservation_snapshot(runtime.root)
         if policy_view.visible_gpu_ids is not None and policy_view.visible_status not in {
             "pending",

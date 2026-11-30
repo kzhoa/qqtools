@@ -24,7 +24,7 @@ from ...config_types import RootConfig
 from ...runtime.authority_scan import validate_evidence_path
 from ...runtime.paths import local_paths, machine_project_paths
 from ...runtime.records import utc_now, validate_identifier
-from ...runtime.resources.cpu_lane import cpu_reservation_snapshot, reserve_cpu, retag_cpu_if_matches
+from ...runtime.resources.cpu_lane import reserve_cpu, retag_cpu_if_matches
 from ...runtime.resources.reservations import (
     ReservationIdentity,
     attach_executor_offer,
@@ -36,6 +36,7 @@ from ...runtime.resources.reservations import (
     reserve,
     reserve_admitted,
     retag_if_matches,
+    snapshot_with_cpu_policy,
 )
 from ...runtime.store import atomic_replace, read_json_limited
 from ...runtime.submission_control_continuation import submission_control_continuation
@@ -2154,8 +2155,7 @@ class ProjectIOController:
         return grant
 
     def _primary_capacity_snapshot(self) -> tuple[str, dict[str, dict[str, int]]]:
-        snapshot = reservation_snapshot(self.runtime.root)
-        policy, _cpu_records = cpu_reservation_snapshot(self.runtime.root)
+        snapshot, policy = snapshot_with_cpu_policy(self.runtime.root)
         records = sorted(snapshot.reservations, key=lambda record: record["reservation_id"])
         encoded = json.dumps(
             {"reservations": records, "cpu_capacity": policy.capacity}, sort_keys=True, separators=(",", ":")

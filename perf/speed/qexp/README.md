@@ -108,3 +108,6 @@ parent directory on the chosen mount and run the regression with the timing plug
 ./scripts/dev test -s -p perf.speed.qexp.measure_borrow --borrow-root=/tmp \
   'tests/integration/qexp/test_project_io_controller.py::test_isolated_dispatch_admits_borrow_after_complete_primary_absence[False-cpu]'
 ```
+
+The subsequent reservation snapshot experiment measures CPU and GPU lane reads,
+lock occupancy and primary capacity digest cost. [Reservation snapshot measurements](reservation-snapshots/README.md)

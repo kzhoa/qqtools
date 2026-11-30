@@ -46,7 +46,8 @@ def _values(directory: Path) -> list[tuple[Path, dict[str, Any]]]:
     return [(path, read_json(path)) for path in iter_json(directory)]
 
 
-def _release_expired(paths: dict[str, Path]) -> None:
+def _release_expired(paths: dict[str, Path]) -> list[dict[str, Any]]:
+    live = []
     for path, value in _values(paths["cpu_provisional"]):
         if _is_expired(value):
             value["reservation"].update(
@@ -54,6 +55,9 @@ def _release_expired(paths: dict[str, Path]) -> None:
             )
             atomic_replace(paths["cpu_released"] / path.name, value)
             path.unlink(missing_ok=True)
+        else:
+            live.append(value)
+    return live
 
 
 def _executor_owner(
@@ -148,10 +152,17 @@ def get_cpu_lane_policy(runtime_root: Path | Any, *, blocking: bool = True) -> C
         return _policy(paths)
 
 
-def _reservations(paths: dict[str, Path]) -> list[dict[str, Any]]:
-    return [value["reservation"] for _, value in _values(paths["cpu_active"])] + [
-        value["reservation"] for _, value in _values(paths["cpu_provisional"]) if not _is_expired(value)
-    ]
+def _snapshot_locked(
+    paths: dict[str, Path], *, reconcile_expired: bool = True
+) -> tuple[CpuLanePolicy, tuple[dict[str, Any], ...]]:
+    retained = _release_expired(paths) if reconcile_expired else None
+    policy = _policy(paths)
+    records = [value["reservation"] for _, value in _values(paths["cpu_active"])]
+    if retained is None:
+        retained = [value for _, value in _values(paths["cpu_provisional"])]
+    # Time can advance during the policy and active-directory reads.
+    records.extend(value["reservation"] for value in retained if not _is_expired(value))
+    return policy, tuple(records)
 
 
 def set_cpu_lane_capacity(runtime_root: Path | Any, *, capacity: int) -> CpuLanePolicy:
@@ -172,9 +183,8 @@ def set_cpu_lane_capacity(runtime_root: Path | Any, *, capacity: int) -> CpuLane
     for name in ("cpu_provisional", "cpu_active", "cpu_released", "locks"):
         paths[name].mkdir(parents=True, exist_ok=True)
     with idle_job_guard(root), exclusive(paths["locks"] / "cpu-lane.lock"):
-        _release_expired(paths)
-        current = _policy(paths)
-        reserved = sum(item.get("cpu_slots", 0) for item in _reservations(paths))
+        current, records = _snapshot_locked(paths)
+        reserved = sum(item.get("cpu_slots", 0) for item in records)
         if capacity < reserved:
             raise ValueError(f"CPU lane capacity {capacity} is below reserved CPU slots {reserved}.")
         if capacity == current.capacity and paths["cpu_policy"].exists():
@@ -216,9 +226,7 @@ def cpu_reservation_snapshot(
     with exclusive(paths["locks"] / "cpu-lane.lock", blocking=blocking) as acquired:
         if not acquired:
             raise BlockingIOError("CPU reservations are being updated.")
-        if reconcile_expired:
-            _release_expired(paths)
-        return _policy(paths), tuple(_reservations(paths))
+        return _snapshot_locked(paths, reconcile_expired=reconcile_expired)
 
 
 def reserve_cpu(
@@ -267,9 +275,8 @@ def reserve_cpu(
     )
     paths = local_paths(runtime_root)
     with idle_job_guard(runtime_root), exclusive(paths["locks"] / "cpu-lane.lock"):
-        _release_expired(paths)
-        policy = _policy(paths)
-        reserved = sum(item.get("cpu_slots", 0) for item in _reservations(paths))
+        policy, records = _snapshot_locked(paths)
+        reserved = sum(item.get("cpu_slots", 0) for item in records)
         if reserved + cpu_slots > policy.capacity:
             raise ValueError("CPU lane has insufficient free slots.")
         require_idle_job_released(paths["locks"].parent)
