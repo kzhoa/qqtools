@@ -1,8 +1,9 @@
-"""Exact radius-limited top-k PBC neighbors using a Warp branch-and-bound query.
+"""Exact radius-limited top-k OBC/PBC neighbors using a Warp branch-and-bound grid.
 
-No radius graph is materialized. A fractional-coordinate cell grid indexes the
-real atoms once; periodic images are visited implicitly. Each query maintains a
-max heap of k candidates and prunes cells using conservative distance bounds.
+No radius graph is materialized. A spatial cell grid indexes real atoms once;
+periodic images are visited implicitly. Targets are processed in spatial-bin
+order with contiguous neighbor coordinates, a coalesced (k, N) max-heap,
+packed int32 image codes, shell-only cube traversal, and density-adaptive bins.
 """
 
 import math
@@ -15,17 +16,29 @@ from torch import Tensor
 from ._dependency import require_warp
 
 
-@lru_cache(maxsize=16)
-def _query_kernel(dtype, periodic_images, full_pbc=False):
+@lru_cache(maxsize=128)
+def _query_kernel(
+    dtype,
+    periodic_images: bool,
+    full_pbc: bool = False,
+    sort_output: bool = False,
+    packed_img: bool = True,
+    use_hash: bool = False,
+):
     wp = require_warp()
+    from ._grid_io import hash_cell
 
     scalar = wp.float64 if dtype == torch.float64 else wp.float32
     vec = wp.types.vector(length=3, dtype=scalar)
     mat = wp.types.matrix(shape=(3, 3), dtype=scalar)
 
     @wp.func
-    def worse(d1: scalar, a1: int, s1: wp.vec3i, d2: scalar, a2: int, s2: wp.vec3i):
+    def worse(d1: scalar, a1: int, img1: int, d2: scalar, a2: int, img2: int):
         # Deterministic lexicographic ordering for exact distance ties.
+        return d1 > d2 or (d1 == d2 and (a1 > a2 or (a1 == a2 and img1 > img2)))
+
+    @wp.func
+    def worse_vec3(d1: scalar, a1: int, s1: wp.vec3i, d2: scalar, a2: int, s2: wp.vec3i):
         return d1 > d2 or (
             d1 == d2
             and (
@@ -37,12 +50,212 @@ def _query_kernel(dtype, periodic_images, full_pbc=False):
             )
         )
 
+    @wp.func
+    def visit_bin(
+        tid: int,
+        target: int,
+        graph: int,
+        p_target: vec,
+        f: vec,
+        w_target: wp.vec3i,
+        c: mat,
+        pbc: wp.vec3i,
+        shape: wp.vec3i,
+        org: vec,
+        step: vec,
+        height: vec,
+        half_extent: vec,
+        margin: scalar,
+        g_offset: int,
+        table_mask: int,
+        ijk: wp.vec3i,
+        s_pos: wp.array(dtype=vec),
+        s_wraps: wp.array(dtype=wp.vec3i),
+        s_batch: wp.array(dtype=wp.int32),
+        s_bin: wp.array(dtype=wp.vec3i),
+        order: wp.array(dtype=wp.int32),
+        starts: wp.array(dtype=wp.int32),
+        ends: wp.array(dtype=wp.int32),
+        cutoff2: scalar,
+        k: int,
+        count: int,
+        limit2: scalar,
+        indices: wp.array2d(dtype=wp.int32),
+        img_codes: wp.array2d(dtype=wp.int32),
+        shifts_arr: wp.array2d(dtype=wp.vec3i),
+        distances: wp.array2d(dtype=scalar),
+    ):
+        valid = bool(True)
+        image = wp.vec3i(0)
+        wrapped = ijk
+        bound = scalar(0)
+        for axis in range(3):
+            if pbc[axis] == 0 and (ijk[axis] < 0 or ijk[axis] >= shape[axis]):
+                valid = False
+            if wp.static(periodic_images):
+                image[axis] = int(wp.floor(scalar(ijk[axis]) / scalar(shape[axis])))
+                wrapped[axis] = ijk[axis] - image[axis] * shape[axis]
+            lo = org[axis] + scalar(ijk[axis]) * step[axis]
+            hi = lo + step[axis]
+            gap = wp.max(scalar(0), wp.max(lo - f[axis], f[axis] - hi))
+            bound = wp.max(bound, gap * height[axis])
+        if not valid:
+            return count, limit2
+        relaxed_bound = wp.max(scalar(0), bound - margin)
+        if relaxed_bound * relaxed_bound > limit2:
+            return count, limit2
+        bin_center = org + wp.cw_mul(vec(scalar(ijk[0]), scalar(ijk[1]), scalar(ijk[2])) + vec(scalar(0.5)), step)
+        box_delta = bin_center - f
+        if wp.static(periodic_images):
+            box_delta = box_delta * c
+        box_gap = vec()
+        for axis in range(3):
+            box_gap[axis] = wp.max(scalar(0), wp.abs(box_delta[axis]) - half_extent[axis] - margin)
+        # Strict rejection preserves equal-distance tie candidates.
+        if wp.dot(box_gap, box_gap) > limit2:
+            return count, limit2
+
+        if wp.static(use_hash):
+            key = hash_cell(graph, wrapped[0], wrapped[1], wrapped[2], table_mask)
+        else:
+            key = g_offset + (wrapped[0] * shape[1] + wrapped[1]) * shape[2] + wrapped[2]
+        b_start = starts[key]
+        b_end = ends[key]
+        img_code = int(0)
+        if wp.static(periodic_images and packed_img):
+            img_code = ((512 - image[0]) << 20) | ((512 - image[1]) << 10) | (512 - image[2])
+        is_zero_img = image[0] == 0 and image[1] == 0 and image[2] == 0
+
+        for cursor in range(b_start, b_end):
+            if wp.static(use_hash):
+                sb = s_bin[cursor]
+                if s_batch[cursor] != graph or sb[0] != wrapped[0] or sb[1] != wrapped[1] or sb[2] != wrapped[2]:
+                    continue
+            source = order[cursor]
+            if source == target and is_zero_img:
+                continue
+            delta = p_target - s_pos[cursor]
+            shift = wp.vec3i(0)
+            if wp.static(periodic_images):
+                shift = s_wraps[cursor] - w_target - image
+                delta += vec(scalar(shift[0]), scalar(shift[1]), scalar(shift[2])) * c
+            d2 = wp.dot(delta, delta)
+            if d2 >= cutoff2:
+                continue
+            if count == k and d2 > limit2:
+                continue
+            if wp.static(packed_img):
+                if count < k:
+                    at = count
+                    count += 1
+                    while at > 0:
+                        parent = (at - 1) // 2
+                        p_d = distances[parent, tid]
+                        p_i = indices[parent, tid]
+                        p_m = img_codes[parent, tid] if wp.static(periodic_images) else int(0)
+                        if not worse(d2, source, img_code, p_d, p_i, p_m):
+                            break
+                        distances[at, tid] = p_d
+                        indices[at, tid] = p_i
+                        if wp.static(periodic_images):
+                            img_codes[at, tid] = p_m
+                        at = parent
+                    distances[at, tid] = d2
+                    indices[at, tid] = source
+                    if wp.static(periodic_images):
+                        img_codes[at, tid] = img_code
+                else:
+                    r_d = distances[0, tid]
+                    r_i = indices[0, tid]
+                    r_m = img_codes[0, tid] if wp.static(periodic_images) else int(0)
+                    if worse(r_d, r_i, r_m, d2, source, img_code):
+                        at = int(0)
+                        while 2 * at + 1 < k:
+                            child = 2 * at + 1
+                            right = child + 1
+                            c_d = distances[child, tid]
+                            c_i = indices[child, tid]
+                            c_m = img_codes[child, tid] if wp.static(periodic_images) else int(0)
+                            if right < k:
+                                rt_d = distances[right, tid]
+                                rt_i = indices[right, tid]
+                                rt_m = img_codes[right, tid] if wp.static(periodic_images) else int(0)
+                                if worse(rt_d, rt_i, rt_m, c_d, c_i, c_m):
+                                    child = right
+                                    c_d = rt_d
+                                    c_i = rt_i
+                                    c_m = rt_m
+                            if not worse(c_d, c_i, c_m, d2, source, img_code):
+                                break
+                            distances[at, tid] = c_d
+                            indices[at, tid] = c_i
+                            if wp.static(periodic_images):
+                                img_codes[at, tid] = c_m
+                            at = child
+                        distances[at, tid] = d2
+                        indices[at, tid] = source
+                        if wp.static(periodic_images):
+                            img_codes[at, tid] = img_code
+            else:
+                if count < k:
+                    at = count
+                    count += 1
+                    while at > 0:
+                        parent = (at - 1) // 2
+                        p_d = distances[parent, tid]
+                        p_i = indices[parent, tid]
+                        p_s = shifts_arr[parent, tid]
+                        if not worse_vec3(d2, source, shift, p_d, p_i, p_s):
+                            break
+                        distances[at, tid] = p_d
+                        indices[at, tid] = p_i
+                        shifts_arr[at, tid] = p_s
+                        at = parent
+                    distances[at, tid] = d2
+                    indices[at, tid] = source
+                    shifts_arr[at, tid] = shift
+                else:
+                    r_d = distances[0, tid]
+                    r_i = indices[0, tid]
+                    r_s = shifts_arr[0, tid]
+                    if worse_vec3(r_d, r_i, r_s, d2, source, shift):
+                        at = int(0)
+                        while 2 * at + 1 < k:
+                            child = 2 * at + 1
+                            right = child + 1
+                            c_d = distances[child, tid]
+                            c_i = indices[child, tid]
+                            c_s = shifts_arr[child, tid]
+                            if right < k:
+                                rt_d = distances[right, tid]
+                                rt_i = indices[right, tid]
+                                rt_s = shifts_arr[right, tid]
+                                if worse_vec3(rt_d, rt_i, rt_s, c_d, c_i, c_s):
+                                    child = right
+                                    c_d = rt_d
+                                    c_i = rt_i
+                                    c_s = rt_s
+                            if not worse_vec3(c_d, c_i, c_s, d2, source, shift):
+                                break
+                            distances[at, tid] = c_d
+                            indices[at, tid] = c_i
+                            shifts_arr[at, tid] = c_s
+                            at = child
+                        distances[at, tid] = d2
+                        indices[at, tid] = source
+                        shifts_arr[at, tid] = shift
+            if count == k:
+                limit2 = distances[0, tid]
+        return count, limit2
+
     @wp.kernel(enable_backward=False)
     def query(
-        pos: wp.array(dtype=vec),
-        frac: wp.array(dtype=vec),
-        wraps: wp.array(dtype=wp.vec3i),
-        batch: wp.array(dtype=wp.int32),
+        s_pos: wp.array(dtype=vec),
+        s_frac: wp.array(dtype=vec),
+        s_wraps: wp.array(dtype=wp.vec3i),
+        s_batch: wp.array(dtype=wp.int32),
+        s_bin: wp.array(dtype=wp.vec3i),
+        order: wp.array(dtype=wp.int32),
         cell: wp.array(dtype=mat),
         periodic: wp.array(dtype=wp.vec3i),
         origin: wp.array(dtype=vec),
@@ -50,33 +263,36 @@ def _query_kernel(dtype, periodic_images, full_pbc=False):
         heights: wp.array(dtype=vec),
         dims: wp.array(dtype=wp.vec3i),
         grid_offset: wp.array(dtype=wp.int32),
-        atom_bin: wp.array(dtype=wp.vec3i),
         starts: wp.array(dtype=wp.int32),
         ends: wp.array(dtype=wp.int32),
-        ordered_atoms: wp.array(dtype=wp.int32),
         cutoff: scalar,
         k: int,
+        table_mask: int,
         indices: wp.array2d(dtype=wp.int32),
-        shifts: wp.array2d(dtype=wp.vec3i),
+        img_codes: wp.array2d(dtype=wp.int32),
+        shifts_arr: wp.array2d(dtype=wp.vec3i),
         distances: wp.array2d(dtype=scalar),
         counts: wp.array(dtype=wp.int32),
     ):
-        target = wp.tid()
-        graph = batch[target]
-        f = frac[target]
-        c = mat()
-        if wp.static(periodic_images):
-            c = cell[graph]
+        tid = wp.tid()
+        target = order[tid]
+        graph = s_batch[tid]
+        p_target = s_pos[tid]
+        f = s_frac[tid] if wp.static(periodic_images) else p_target
+        w_target = s_wraps[tid] if wp.static(periodic_images) else wp.vec3i(0)
+        c = cell[graph] if wp.static(periodic_images) else mat()
         shape = dims[graph]
-        center = atom_bin[target]
+        center = s_bin[tid]
         step = width[graph]
         org = origin[graph]
         height = heights[graph]
-        pbc = wp.vec3i(1) if wp.static(full_pbc) else periodic[graph]
+        g_offset = int(0) if wp.static(use_hash) else grid_offset[graph]
+        pbc = wp.vec3i(1) if wp.static(full_pbc) else (periodic[graph] if wp.static(periodic_images) else wp.vec3i(0))
         count = int(0)
         ring = int(0)
-        limit2 = cutoff * cutoff
-        # Relax lower bounds to avoid pruning on fractional-coordinate roundoff.
+        cutoff2 = cutoff * cutoff
+        limit2 = cutoff2
+
         geometry_scale = cutoff
         if wp.static(periodic_images):
             for a in range(3):
@@ -86,124 +302,180 @@ def _query_kernel(dtype, periodic_images, full_pbc=False):
             for axis in range(3):
                 geometry_scale = wp.max(geometry_scale, wp.abs(f[axis]) + wp.abs(org[axis]))
         margin = scalar(0.00001) * geometry_scale
-        # Cartesian AABB enclosing a grid bin, including skew lattice vectors.
-        # Its distance bound complements the reciprocal-plane bound below.
+
         half_extent = step * scalar(0.5)
         if wp.static(periodic_images):
             half_extent = vec()
             for axis in range(3):
                 for component in range(3):
                     half_extent[component] += wp.abs(step[axis] * c[axis, component]) * scalar(0.5)
+
+        max_dx = int(wp.ceil((cutoff + margin) / wp.max(step[0] * height[0], scalar(1.0e-12)))) + 1
+        max_dy = int(wp.ceil((cutoff + margin) / wp.max(step[1] * height[1], scalar(1.0e-12)))) + 1
+        max_dz = int(wp.ceil((cutoff + margin) / wp.max(step[2] * height[2], scalar(1.0e-12)))) + 1
+
         while True:
-            for dx in range(-ring, ring + 1):
-                for dy in range(-ring, ring + 1):
-                    for dz in range(-ring, ring + 1):
-                        if wp.max(wp.abs(dx), wp.max(wp.abs(dy), wp.abs(dz))) != ring:
-                            continue
-                        ijk = center + wp.vec3i(dx, dy, dz)
-                        valid = bool(True)
-                        image = wp.vec3i(0)
-                        wrapped = ijk
-                        bound = scalar(0)
-                        for axis in range(3):
-                            if pbc[axis] == 0 and (ijk[axis] < 0 or ijk[axis] >= shape[axis]):
-                                valid = False
-                            if wp.static(periodic_images):
-                                image[axis] = int(wp.floor(scalar(ijk[axis]) / scalar(shape[axis])))
-                                wrapped[axis] = ijk[axis] - image[axis] * shape[axis]
-                            lo = org[axis] + scalar(ijk[axis]) * step[axis]
-                            hi = lo + step[axis]
-                            gap = wp.max(scalar(0), wp.max(lo - f[axis], f[axis] - hi))
-                            bound = wp.max(bound, gap * height[axis])
-                        if not valid:
-                            continue
-                        relaxed_bound = wp.max(scalar(0), bound - margin)
-                        if relaxed_bound * relaxed_bound > limit2:
-                            continue
-                        bin_center = org + wp.cw_mul(
-                            vec(scalar(ijk[0]), scalar(ijk[1]), scalar(ijk[2])) + vec(scalar(0.5)), step
-                        )
-                        box_delta = bin_center - f
-                        if wp.static(periodic_images):
-                            box_delta = box_delta * c
-                        box_gap = vec()
-                        for axis in range(3):
-                            box_gap[axis] = wp.max(scalar(0), wp.abs(box_delta[axis]) - half_extent[axis] - margin)
-                        # Strict rejection preserves equal-distance tie candidates.
-                        if wp.dot(box_gap, box_gap) > limit2:
-                            continue
-                        key = grid_offset[graph] + (wrapped[0] * shape[1] + wrapped[1]) * shape[2] + wrapped[2]
-                        for cursor in range(starts[key], ends[key]):
-                            source = ordered_atoms[cursor]
-                            if source == target and image == wp.vec3i(0):
-                                continue
-                            # Return offsets for edge source -> target, matching
-                            # pos[target] - pos[source] + offset @ cell.
-                            shift = wp.vec3i(0)
-                            delta = pos[target] - pos[source]
-                            if wp.static(periodic_images):
-                                shift = wraps[source] - wraps[target] - image
-                                shift_cart = vec(scalar(shift[0]), scalar(shift[1]), scalar(shift[2])) * c
-                                delta += shift_cart
-                            d2 = wp.dot(delta, delta)
-                            if d2 >= cutoff * cutoff:
-                                continue
-                            if count < k:
-                                at = count
-                                count += 1
-                                while at > 0:
-                                    parent = (at - 1) // 2
-                                    if not worse(
-                                        d2,
-                                        source,
-                                        shift,
-                                        distances[target, parent],
-                                        indices[target, parent],
-                                        shifts[target, parent],
-                                    ):
-                                        break
-                                    distances[target, at] = distances[target, parent]
-                                    indices[target, at] = indices[target, parent]
-                                    shifts[target, at] = shifts[target, parent]
-                                    at = parent
-                                distances[target, at] = d2
-                                indices[target, at] = source
-                                shifts[target, at] = shift
-                            elif worse(distances[target, 0], indices[target, 0], shifts[target, 0], d2, source, shift):
-                                at = int(0)
-                                while 2 * at + 1 < k:
-                                    child = 2 * at + 1
-                                    right = child + 1
-                                    if right < k and worse(
-                                        distances[target, right],
-                                        indices[target, right],
-                                        shifts[target, right],
-                                        distances[target, child],
-                                        indices[target, child],
-                                        shifts[target, child],
-                                    ):
-                                        child = right
-                                    if not worse(
-                                        distances[target, child],
-                                        indices[target, child],
-                                        shifts[target, child],
-                                        d2,
-                                        source,
-                                        shift,
-                                    ):
-                                        break
-                                    distances[target, at] = distances[target, child]
-                                    indices[target, at] = indices[target, child]
-                                    shifts[target, at] = shifts[target, child]
-                                    at = child
-                                distances[target, at] = d2
-                                indices[target, at] = source
-                                shifts[target, at] = shift
-                            if count == k:
-                                limit2 = distances[target, 0]
-            # Everything outside the visited bin box crosses at least one of
-            # its six planes. Fractional reciprocal-plane distances are valid
-            # lower bounds even for a triclinic cell (no minimum-image shortcut).
+            if ring == 0:
+                count, limit2 = visit_bin(
+                    tid,
+                    target,
+                    graph,
+                    p_target,
+                    f,
+                    w_target,
+                    c,
+                    pbc,
+                    shape,
+                    org,
+                    step,
+                    height,
+                    half_extent,
+                    margin,
+                    g_offset,
+                    table_mask,
+                    center,
+                    s_pos,
+                    s_wraps,
+                    s_batch,
+                    s_bin,
+                    order,
+                    starts,
+                    ends,
+                    cutoff2,
+                    k,
+                    count,
+                    limit2,
+                    indices,
+                    img_codes,
+                    shifts_arr,
+                    distances,
+                )
+            else:
+                x_lo = wp.max(-ring, -max_dx)
+                x_hi = wp.min(ring, max_dx)
+                y_lo = wp.max(-ring, -max_dy)
+                y_hi = wp.min(ring, max_dy)
+                z_lo = wp.max(-ring, -max_dz)
+                z_hi = wp.min(ring, max_dz)
+                if pbc[0] == 0:
+                    x_lo = wp.max(x_lo, -center[0])
+                    x_hi = wp.min(x_hi, shape[0] - 1 - center[0])
+                if pbc[1] == 0:
+                    y_lo = wp.max(y_lo, -center[1])
+                    y_hi = wp.min(y_hi, shape[1] - 1 - center[1])
+                if pbc[2] == 0:
+                    z_lo = wp.max(z_lo, -center[2])
+                    z_hi = wp.min(z_hi, shape[2] - 1 - center[2])
+                for dx in range(x_lo, x_hi + 1):
+                    for dy in range(y_lo, y_hi + 1):
+                        if dx == -ring or dx == ring or dy == -ring or dy == ring:
+                            for dz in range(z_lo, z_hi + 1):
+                                count, limit2 = visit_bin(
+                                    tid,
+                                    target,
+                                    graph,
+                                    p_target,
+                                    f,
+                                    w_target,
+                                    c,
+                                    pbc,
+                                    shape,
+                                    org,
+                                    step,
+                                    height,
+                                    half_extent,
+                                    margin,
+                                    g_offset,
+                                    table_mask,
+                                    center + wp.vec3i(dx, dy, dz),
+                                    s_pos,
+                                    s_wraps,
+                                    s_batch,
+                                    s_bin,
+                                    order,
+                                    starts,
+                                    ends,
+                                    cutoff2,
+                                    k,
+                                    count,
+                                    limit2,
+                                    indices,
+                                    img_codes,
+                                    shifts_arr,
+                                    distances,
+                                )
+                        else:
+                            if -ring >= z_lo and -ring <= z_hi:
+                                count, limit2 = visit_bin(
+                                    tid,
+                                    target,
+                                    graph,
+                                    p_target,
+                                    f,
+                                    w_target,
+                                    c,
+                                    pbc,
+                                    shape,
+                                    org,
+                                    step,
+                                    height,
+                                    half_extent,
+                                    margin,
+                                    g_offset,
+                                    table_mask,
+                                    center + wp.vec3i(dx, dy, -ring),
+                                    s_pos,
+                                    s_wraps,
+                                    s_batch,
+                                    s_bin,
+                                    order,
+                                    starts,
+                                    ends,
+                                    cutoff2,
+                                    k,
+                                    count,
+                                    limit2,
+                                    indices,
+                                    img_codes,
+                                    shifts_arr,
+                                    distances,
+                                )
+                            if ring >= z_lo and ring <= z_hi:
+                                count, limit2 = visit_bin(
+                                    tid,
+                                    target,
+                                    graph,
+                                    p_target,
+                                    f,
+                                    w_target,
+                                    c,
+                                    pbc,
+                                    shape,
+                                    org,
+                                    step,
+                                    height,
+                                    half_extent,
+                                    margin,
+                                    g_offset,
+                                    table_mask,
+                                    center + wp.vec3i(dx, dy, ring),
+                                    s_pos,
+                                    s_wraps,
+                                    s_batch,
+                                    s_bin,
+                                    order,
+                                    starts,
+                                    ends,
+                                    cutoff2,
+                                    k,
+                                    count,
+                                    limit2,
+                                    indices,
+                                    img_codes,
+                                    shifts_arr,
+                                    distances,
+                                )
+
             remaining = scalar(1.0e30)
             for axis in range(3):
                 lower_bin = center[axis] - ring
@@ -218,9 +490,360 @@ def _query_kernel(dtype, periodic_images, full_pbc=False):
             if relaxed_remaining * relaxed_remaining > limit2:
                 break
             ring += 1
+
+        if wp.static(sort_output):
+            # In-place heapsort to yield ascending (d2, source, img_code) order.
+            for end_idx in range(count - 1, 0, -1):
+                d_last = distances[end_idx, tid]
+                i_last = indices[end_idx, tid]
+                m_last = img_codes[end_idx, tid] if wp.static(periodic_images) else int(0)
+                distances[end_idx, tid] = distances[0, tid]
+                indices[end_idx, tid] = indices[0, tid]
+                if wp.static(periodic_images):
+                    img_codes[end_idx, tid] = img_codes[0, tid]
+                at = int(0)
+                while 2 * at + 1 < end_idx:
+                    child = 2 * at + 1
+                    right = child + 1
+                    c_d = distances[child, tid]
+                    c_i = indices[child, tid]
+                    c_m = img_codes[child, tid] if wp.static(periodic_images) else int(0)
+                    if right < end_idx:
+                        rt_d = distances[right, tid]
+                        rt_i = indices[right, tid]
+                        rt_m = img_codes[right, tid] if wp.static(periodic_images) else int(0)
+                        if worse(rt_d, rt_i, rt_m, c_d, c_i, c_m):
+                            child = right
+                            c_d = rt_d
+                            c_i = rt_i
+                            c_m = rt_m
+                    if not worse(c_d, c_i, c_m, d_last, i_last, m_last):
+                        break
+                    distances[at, tid] = c_d
+                    indices[at, tid] = c_i
+                    if wp.static(periodic_images):
+                        img_codes[at, tid] = c_m
+                    at = child
+                distances[at, tid] = d_last
+                indices[at, tid] = i_last
+                if wp.static(periodic_images):
+                    img_codes[at, tid] = m_last
+
         counts[target] = count
 
     return query
+
+
+def _wp_descriptor(wp, tensor, warp_dtype=None):
+    return wp.from_torch(tensor, dtype=warp_dtype, requires_grad=False, return_ctype=True)
+
+
+def _run_grid_query(
+    wp,
+    positions: Tensor,
+    cell: Tensor | None,
+    pbc: Tensor | None,
+    batch: Tensor,
+    cutoff: float,
+    k: int,
+    *,
+    bin_width: float | None,
+    num_graphs: int | None,
+    validate: bool,
+    sort_output: bool,
+    zero_sync: bool,
+):
+    """Prepare grid/hash bins and run the top-k spatial query on the current CUDA stream."""
+    from ._grid_io import assign_kernel, gather_sorted_kernel, hash_assign_kernel
+
+    n = positions.shape[0]
+    device, dtype = positions.device, positions.dtype
+    wp.init()
+    batch = batch.to(device=device, dtype=torch.long)
+
+    if zero_sync:
+        graphs = operator.index(num_graphs)
+        if graphs <= 0:
+            raise ValueError("num_graphs must be positive")
+        periodic_images = pbc is None
+        open_axes = not periodic_images
+        periodic = None
+    elif pbc is False:
+        if num_graphs is not None and not validate:
+            graphs = operator.index(num_graphs)
+        else:
+            bmin, bmax = torch.aminmax(batch)
+            first, last = torch.stack((bmin, bmax)).tolist()
+            if first < 0:
+                raise ValueError("Expected nonnegative batch IDs")
+            graphs = last + 1 if num_graphs is None else max(operator.index(num_graphs), last + 1)
+        periodic_images, open_axes = False, True
+        periodic = None
+    elif pbc is None:
+        if num_graphs is not None and not validate:
+            graphs = operator.index(num_graphs)
+        else:
+            bmin, bmax = torch.aminmax(batch)
+            first, last = torch.stack((bmin, bmax)).tolist()
+            if first < 0:
+                raise ValueError("Expected nonnegative batch IDs")
+            graphs = last + 1 if num_graphs is None else max(operator.index(num_graphs), last + 1)
+        periodic_images, open_axes = True, False
+        periodic = None
+    else:
+        periodic = pbc.to(device=device, dtype=torch.bool).reshape(-1, 3)
+        bmin, bmax = torch.aminmax(batch)
+        active = (torch.arange(len(periodic), device=device) <= bmax)[:, None]
+        first, last, has_p, has_o = torch.stack(
+            (bmin, bmax, (periodic & active).any().long(), (~periodic & active).any().long())
+        ).tolist()
+        if first < 0:
+            raise ValueError("Expected nonnegative batch IDs")
+        graphs = last + 1 if num_graphs is None else max(operator.index(num_graphs), last + 1)
+        periodic_images = bool(has_p)
+        open_axes = bool(has_o)
+        periodic = periodic.expand(graphs, -1) if periodic.shape[0] == 1 else periodic[:graphs]
+        if periodic.shape[0] != graphs:
+            raise ValueError("Missing PBC metadata for a batch graph")
+
+    scalar = wp.float64 if dtype == torch.float64 else wp.float32
+    vec = wp.types.vector(length=3, dtype=scalar)
+    mat = wp.types.matrix(shape=(3, 3), dtype=scalar)
+
+    def desc(tensor, warp_dtype=None):
+        return _wp_descriptor(wp, tensor, warp_dtype)
+
+    stream = wp.stream_from_torch(torch.cuda.current_stream(device))
+    positions = positions.contiguous()
+    batch32 = batch.int().contiguous()
+    mask = periodic.int().contiguous() if (periodic_images and open_axes) else None
+    occupied = torch.zeros(graphs, device=device, dtype=torch.long)
+    invalid = torch.zeros(1, device=device, dtype=torch.int32)
+    wraps = None
+
+    if periodic_images:
+        if cell is None:
+            raise ValueError("Periodic graphs require cell metadata")
+        cell = cell.reshape(-1, 3, 3)
+        cell = cell.expand(graphs, -1, -1) if cell.shape[0] == 1 else cell[:graphs]
+        if cell.shape[0] != graphs:
+            raise ValueError("Missing cell metadata for a batch graph")
+        cell = cell.to(device=device, dtype=dtype).contiguous()
+        if open_axes:
+            cell = torch.where(periodic.any(dim=1)[:, None, None], cell, torch.eye(3, device=device, dtype=dtype))
+        from ._grid_geometry import cell_inverse_kernel, geometry_kernel
+
+        inv_t = torch.empty_like(cell)
+        height = torch.empty((graphs, 3), device=device, dtype=dtype)
+        frac = torch.empty_like(positions)
+        wraps = torch.empty((n, 3), device=device, dtype=torch.int32)
+        wp.launch(
+            cell_inverse_kernel(dtype),
+            dim=graphs,
+            inputs=[desc(cell, mat), desc(inv_t, mat), desc(height, vec), desc(invalid)],
+            stream=stream,
+        )
+        wp.launch(
+            geometry_kernel(dtype),
+            dim=n,
+            inputs=[
+                desc(positions, vec),
+                desc(batch32),
+                desc(inv_t, mat),
+                desc(mask, wp.vec3i) if open_axes else None,
+                int(open_axes),
+                desc(frac, vec),
+                desc(wraps, wp.vec3i),
+                desc(occupied),
+                desc(invalid),
+            ],
+            stream=stream,
+        )
+    else:
+        if validate:
+            invalid = (~torch.isfinite(positions)).any().to(torch.int32).view(1)
+        cell = None
+        frac = positions
+        height = positions.new_ones((graphs, 3))
+        if graphs == 1:
+            occupied.fill_(n)
+        else:
+            occupied.scatter_add_(0, batch, torch.ones(1, dtype=torch.long, device=device).expand_as(batch))
+
+    if open_axes:
+        if graphs == 1:
+            lo = frac.amin(dim=0, keepdim=True)
+            hi = frac.amax(dim=0, keepdim=True)
+        else:
+            expanded_batch = batch[:, None].expand(-1, 3)
+            lo = torch.full((graphs, 3), float("inf"), device=device, dtype=dtype)
+            hi = -lo
+            lo.scatter_reduce_(0, expanded_batch, frac, reduce="amin", include_self=True)
+            hi.scatter_reduce_(0, expanded_batch, frac, reduce="amax", include_self=True)
+            lo = torch.where(occupied[:, None] > 0, lo, 0)
+            hi = torch.where(occupied[:, None] > 0, hi, 0)
+        origin = lo - 1e-5
+        extent = hi - lo + 2e-5
+        if periodic_images:
+            origin = torch.where(periodic, 0, origin)
+            extent = torch.where(periodic, 1, extent)
+    else:
+        origin = torch.zeros_like(height)
+        extent = torch.ones_like(height)
+
+    phys_extent = extent * height
+    if bin_width is None:
+        vol = phys_extent.prod(dim=1).clamp_min(1e-12)
+        rho = occupied.to(dtype) / vol
+        ideal_w = (16.0 / rho.clamp_min(1e-12)).pow(1.0 / 3.0)
+        bw = ideal_w.clamp(min=cutoff / 3.0, max=cutoff)[:, None]
+    else:
+        bw = float(bin_width)
+        if not math.isfinite(bw) or bw <= 0:
+            raise ValueError("bin_width must be positive")
+
+    dims = (phys_extent / bw).floor().clamp_min(1).long()
+    axis_cap = (occupied * 8 + 64).double().pow(1 / 3).ceil().long()
+    dims = torch.minimum(dims, axis_cap[:, None])
+    width = extent / dims
+
+    dims32 = dims.int().contiguous()
+    frac, origin, width = frac.contiguous(), origin.contiguous(), width.contiguous()
+    atom_bin = torch.empty((n, 3), device=device, dtype=torch.int32)
+    keys = torch.empty(n, device=device, dtype=torch.int32)
+
+    if zero_sync:
+        # Zero-sync path: fixed-size power-of-2 spatial hash table known purely on host.
+        # For PBC, use full vec3i shifts so large image offsets never overflow 10-bit packing.
+        table_size = 1 << max(8, (4 * n).bit_length())
+        table_mask = table_size - 1
+        offsets32 = None
+        bin_counts = torch.zeros(table_size, device=device, dtype=torch.int32)
+        wp.launch(
+            hash_assign_kernel(dtype),
+            dim=n,
+            inputs=[
+                desc(frac, vec),
+                desc(batch32),
+                desc(origin, vec),
+                desc(width, vec),
+                desc(dims32, wp.vec3i),
+                table_mask,
+                desc(atom_bin, wp.vec3i),
+                desc(keys),
+                desc(bin_counts),
+            ],
+            stream=stream,
+        )
+        use_packed = not periodic_images
+        use_hash = True
+    else:
+        grid_sizes = dims.prod(dim=1)
+        offsets = grid_sizes.cumsum(0) - grid_sizes
+        if periodic_images:
+            h_check = torch.where(periodic, height, torch.full_like(height, float("inf"))) if open_axes else height
+            # 10-bit signed image offset safely encodes |image[a]| <= 511; require cutoff / min_h < 500.
+            packed_ok_t = (h_check * 500.0 > cutoff).all().long()
+        else:
+            packed_ok_t = torch.ones((), device=device, dtype=torch.long)
+        is_invalid, total_cells, packed_ok = torch.stack((invalid[0].long(), grid_sizes.sum(), packed_ok_t)).tolist()
+        if validate and is_invalid:
+            if periodic_images:
+                raise ValueError("Warp top-k requires finite positions and nonsingular finite periodic cells")
+            raise ValueError("Warp top-k requires finite positions")
+        if total_cells > torch.iinfo(torch.int32).max:
+            raise ValueError("Periodic grid exceeds the supported int32 bin index range")
+        use_packed = bool(packed_ok) or not periodic_images
+        use_hash = False
+        table_mask = 0
+        offsets32 = offsets.int()
+        bin_counts = torch.zeros(total_cells, device=device, dtype=torch.int32)
+        wp.launch(
+            assign_kernel(dtype),
+            dim=n,
+            inputs=[
+                desc(frac, vec),
+                desc(batch32),
+                desc(origin, vec),
+                desc(width, vec),
+                desc(dims32, wp.vec3i),
+                desc(offsets32),
+                desc(atom_bin, wp.vec3i),
+                desc(keys),
+                desc(bin_counts),
+            ],
+            stream=stream,
+        )
+
+    order = torch.argsort(keys, stable=False).int()
+    ends = bin_counts.cumsum(0, dtype=torch.int32)
+    starts = ends - bin_counts
+
+    s_pos = torch.empty_like(positions)
+    s_frac = torch.empty_like(frac) if periodic_images else s_pos
+    s_wraps = torch.empty_like(wraps) if periodic_images else None
+    s_batch = torch.empty_like(batch32)
+    s_bin = torch.empty_like(atom_bin)
+    inv_order = torch.empty(n, device=device, dtype=torch.int32)
+    wp.launch(
+        gather_sorted_kernel(dtype, periodic_images),
+        dim=n,
+        inputs=[
+            desc(order),
+            desc(positions, vec),
+            desc(frac, vec),
+            desc(wraps, wp.vec3i) if periodic_images else None,
+            desc(batch32),
+            desc(atom_bin, wp.vec3i),
+            desc(s_pos, vec),
+            desc(s_frac, vec),
+            desc(s_wraps, wp.vec3i) if periodic_images else None,
+            desc(s_batch),
+            desc(s_bin, wp.vec3i),
+            desc(inv_order),
+        ],
+        stream=stream,
+    )
+
+    indices = torch.empty((k, n), device=device, dtype=torch.int32)
+    img_codes = torch.empty((k, n), device=device, dtype=torch.int32) if (periodic_images and use_packed) else None
+    shifts_arr = (
+        torch.empty((k, n, 3), device=device, dtype=torch.int32) if (periodic_images and not use_packed) else None
+    )
+    distances = torch.empty((k, n), device=device, dtype=dtype)
+    counts = torch.empty(n, device=device, dtype=torch.int32)
+    arrays = [
+        (s_pos, vec),
+        (s_frac, vec),
+        (s_wraps, wp.vec3i),
+        (s_batch, wp.int32),
+        (s_bin, wp.vec3i),
+        (order, wp.int32),
+        (cell, mat),
+        (mask, wp.vec3i),
+        (origin, vec),
+        (width, vec),
+        (height.contiguous(), vec),
+        (dims32, wp.vec3i),
+        (offsets32, wp.int32),
+        (starts, wp.int32),
+        (ends, wp.int32),
+    ]
+    wp.launch(
+        _query_kernel(dtype, periodic_images, periodic_images and not open_axes, sort_output, use_packed, use_hash),
+        dim=n,
+        inputs=[desc(t, w) if t is not None else None for t, w in arrays] + [cutoff, k, table_mask],
+        outputs=[
+            desc(indices),
+            desc(img_codes) if img_codes is not None else None,
+            desc(shifts_arr, wp.vec3i) if shifts_arr is not None else None,
+            desc(distances),
+            desc(counts),
+        ],
+        stream=stream,
+        block_dim=128,
+    )
+    return stream, periodic_images, use_packed, counts, inv_order, wraps, indices, img_codes, shifts_arr
 
 
 @torch.no_grad()
@@ -233,13 +856,10 @@ def grid_neighbors(
     max_neighbors: int,
     *,
     bin_width: float | None = None,
-) -> tuple[Tensor, Tensor]:
-    """Return incoming top-k edges inside cutoff; ties use (source, offset).
-
-    All-false PBC uses Cartesian bins and accepts cell=None.
-    Geometry is detached, as for existing graph builders. The model computes
-    differentiable edge vectors from the returned indices and integer shifts.
-    """
+    sort_output: bool = False,
+    return_offsets: bool = True,
+) -> tuple[Tensor, Tensor] | Tensor:
+    """Return incoming top-k edges inside cutoff; ties use (source, offset)."""
     wp = require_warp()
 
     if positions.device.type != "cuda" or positions.dtype not in (torch.float32, torch.float64):
@@ -248,208 +868,218 @@ def grid_neighbors(
     if k <= 0 or not math.isfinite(cutoff) or cutoff <= 0:
         raise ValueError("Warp top-k requires a positive neighbor cap and cutoff")
     n = positions.shape[0]
+    device = positions.device
     if n == 0:
-        result = (
-            torch.empty(2, 0, dtype=torch.long, device=positions.device),
-            torch.empty(0, 3, dtype=torch.long, device=positions.device),
+        edges = torch.empty((2, 0), dtype=torch.long, device=device)
+        if not return_offsets:
+            return edges
+        return edges, torch.empty((0, 3), dtype=torch.long, device=device)
+
+    from ._grid_io import pack_obc, pack_pbc_img, pack_pbc_vec3i
+
+    def desc(tensor, warp_dtype=None):
+        return _wp_descriptor(wp, tensor, warp_dtype)
+
+    with torch.cuda.device(device):
+        stream, periodic_images, use_packed, counts, inv_order, wraps, indices, img_codes, shifts_arr = _run_grid_query(
+            wp,
+            positions,
+            cell,
+            pbc,
+            batch,
+            cutoff,
+            k,
+            bin_width=bin_width,
+            num_graphs=None,
+            validate=True,
+            sort_output=sort_output,
+            zero_sync=False,
         )
-        return result
-    # Import decorated kernels only after the optional dependency is available.
-    from ._grid_io import assign_kernel, pack
+        edge_ends = counts.cumsum(0)
+        total = int(edge_ends[-1])
+        if total > torch.iinfo(torch.int32).max // edge_ends.element_size():
+            row, slot = torch.nonzero(torch.arange(k, device=device)[None] < counts[:, None], as_tuple=True)
+            tids = inv_order[row].long()
+            src = indices[slot, tids].long()
+            edge_index = torch.stack((src, row))
+            if not periodic_images:
+                return edge_index if not return_offsets else (edge_index, edge_index.new_zeros((total, 3)))
+            if use_packed:
+                code = img_codes[slot, tids]
+                ix = 512 - ((code >> 20) & 1023)
+                iy = 512 - ((code >> 10) & 1023)
+                iz = 512 - (code & 1023)
+                img = torch.stack((ix, iy, iz), dim=1)
+                cell_offsets = (wraps[src] - wraps[row] - img).long()
+            else:
+                cell_offsets = shifts_arr[slot, tids].long()
+            return edge_index, cell_offsets
 
-    # CUDA from_torch accesses Warp's device table directly. Do not rely on
-    # another package/import having initialized it first (fresh worker startup).
-    # wp.init() is idempotent; subsequent graph builds reuse the runtime.
-    wp.init()
-    device, dtype = positions.device, positions.dtype
-    batch = batch.to(device=device, dtype=torch.long)
-    last_graph = batch.max()
-    if pbc is None:
-        # The caller declares every axis periodic; no device mask to inspect.
-        graphs = int(last_graph) + 1
-        periodic_images, open_axes = True, False
-        periodic = None
-    else:
-        periodic = pbc.to(device=device, dtype=torch.bool).reshape(-1, 3)
-        # Read the batch size and boundary modes in one device synchronization.
-        active = (torch.arange(len(periodic), device=device) <= last_graph)[:, None]
-        last, periodic_images, open_axes = torch.stack(
-            (last_graph, (periodic & active).any(), (~periodic & active).any())
-        ).tolist()
-        graphs = last + 1
-        periodic_images = bool(periodic_images)
-        periodic = periodic.expand(graphs, -1) if periodic.shape[0] == 1 else periodic[:graphs]
-        if periodic.shape[0] != graphs:
-            raise ValueError("Missing PBC metadata for a batch graph")
-    scalar = wp.float64 if dtype == torch.float64 else wp.float32
-    vec = wp.types.vector(length=3, dtype=scalar)
-    stream = wp.stream_from_torch(torch.cuda.current_stream(device))
-
-    def descriptor(tensor, warp_dtype=None):
-        return wp.from_torch(tensor, dtype=warp_dtype, requires_grad=False, return_ctype=True)
-
-    mat = wp.types.matrix(shape=(3, 3), dtype=scalar)
-    positions = positions.contiguous()
-    batch32 = batch.int()
-    mask = periodic.int() if open_axes else None
-    occupied = batch.new_zeros(graphs)
-    wraps = None
-    if periodic_images:
-        if cell is None:
-            raise ValueError("Periodic graphs require cell metadata")
-        cell = cell.reshape(-1, 3, 3)
-        cell = cell.expand(graphs, -1, -1) if cell.shape[0] == 1 else cell[:graphs]
-        if cell.shape[0] != graphs:
-            raise ValueError("Missing cell metadata for a batch graph")
-        cell = cell.to(device=device, dtype=dtype).contiguous()
-        if open_axes:
-            # A nonperiodic member of a mixed batch may have a zero placeholder cell.
-            cell = torch.where(periodic.any(dim=1)[:, None, None], cell, torch.eye(3, device=device, dtype=dtype))
-        inv, info = torch.linalg.inv_ex(cell)
-        height = torch.empty((graphs, 3), device=device, dtype=dtype)
-        from ._grid_geometry import geometry_kernel
-
-        frac = torch.empty_like(positions)
-        wraps = torch.empty((n, 3), device=device, dtype=torch.int32)
-        invalid = torch.zeros(1, device=device, dtype=torch.int32)
-        inverse_transpose = inv.transpose(-1, -2).contiguous()
-        wp.launch(
-            geometry_kernel(dtype),
-            dim=max(n, graphs),
-            inputs=[
-                descriptor(positions, vec),
-                descriptor(batch32),
-                descriptor(inverse_transpose, mat),
-                descriptor(height, vec),
-                descriptor(info),
-                descriptor(mask, wp.vec3i) if open_axes else None,
-                int(open_axes),
-                descriptor(frac, vec),
-                descriptor(wraps, wp.vec3i),
-                descriptor(occupied),
-                descriptor(invalid),
-            ],
-            stream=stream,
-        )
-        if bool(invalid[0]):
-            raise ValueError("Warp top-k requires finite positions and nonsingular finite periodic cells")
-    else:
-        if not bool(torch.isfinite(positions).all()):
-            raise ValueError("Warp top-k requires finite positions")
-        cell = None
-        frac = positions  # Axis-aligned Cartesian bins have unit plane distances.
-        height = positions.new_ones((graphs, 3))
-        occupied.scatter_add_(0, batch, torch.ones(1, dtype=torch.long, device=device).expand_as(batch))
-    if open_axes:
-        expanded_batch = batch[:, None].expand(-1, 3)
-        lo = torch.full((graphs, 3), float("inf"), device=device, dtype=dtype)
-        hi = -lo
-        lo.scatter_reduce_(0, expanded_batch, frac, reduce="amin", include_self=True)
-        hi.scatter_reduce_(0, expanded_batch, frac, reduce="amax", include_self=True)
-        lo = torch.where(occupied[:, None] > 0, lo, 0)
-        hi = torch.where(occupied[:, None] > 0, hi, 0)
-        origin = lo - 1e-5
-        extent = hi - lo + 2e-5
+        edge_index = torch.empty((2, total), device=device, dtype=torch.long)
         if periodic_images:
-            origin = torch.where(periodic, 0, origin)
-            extent = torch.where(periodic, 1, extent)
-    else:
-        # Wrapped fractional coordinates already occupy the unit cell.
-        origin = torch.zeros_like(height)
-        extent = torch.ones_like(height)
-    bin_width = 2.0 if bin_width is None else float(bin_width)
-    if not math.isfinite(bin_width) or bin_width <= 0:
-        raise ValueError("bin_width must be positive")
-    dims = (extent * height / bin_width).floor().clamp_min(1).long()
-    # Bound dense grid metadata on elongated or mostly empty cells.
-    axis_cap = (occupied * 8 + 64).double().pow(1 / 3).ceil().long()
-    dims = torch.minimum(dims, axis_cap[:, None])
-    width = extent / dims
+            cell_offsets = torch.empty((total, 3), device=device, dtype=torch.long)
+            if total:
+                if use_packed:
+                    wp.launch(
+                        pack_pbc_img,
+                        dim=(n, k),
+                        inputs=[
+                            desc(edge_ends),
+                            desc(counts),
+                            desc(inv_order),
+                            desc(wraps, wp.vec3i),
+                            desc(indices),
+                            desc(img_codes),
+                            desc(edge_index),
+                            desc(cell_offsets, wp.vec3l),
+                        ],
+                        stream=stream,
+                    )
+                else:
+                    wp.launch(
+                        pack_pbc_vec3i,
+                        dim=(n, k),
+                        inputs=[
+                            desc(edge_ends),
+                            desc(counts),
+                            desc(inv_order),
+                            desc(indices),
+                            desc(shifts_arr, wp.vec3i),
+                            desc(edge_index),
+                            desc(cell_offsets, wp.vec3l),
+                        ],
+                        stream=stream,
+                    )
+            return edge_index, cell_offsets
 
-    grid_sizes = dims.prod(dim=1)
-    offsets = grid_sizes.cumsum(0) - grid_sizes
-    total_cells = int(grid_sizes.sum())
-    if total_cells > torch.iinfo(torch.int32).max:
-        raise ValueError("Periodic grid exceeds the supported int32 bin index range")
-    dims32, offsets32 = dims.int(), offsets.int()
-    frac, origin, width = frac.contiguous(), origin.contiguous(), width.contiguous()
-    atom_bin = torch.empty((n, 3), device=device, dtype=torch.int32)
-    keys = torch.empty(n, device=device, dtype=torch.int32)
-    bin_counts = torch.zeros(total_cells, device=device, dtype=torch.int32)
-    wp.launch(
-        assign_kernel(dtype),
-        dim=n,
-        inputs=[
-            descriptor(frac, vec),
-            descriptor(batch32),
-            descriptor(origin, vec),
-            descriptor(width, vec),
-            descriptor(dims32, wp.vec3i),
-            descriptor(offsets32),
-            descriptor(atom_bin, wp.vec3i),
-            descriptor(keys),
-            descriptor(bin_counts),
-        ],
-        stream=stream,
-    )
-    order = torch.argsort(keys, stable=True).int()
-    ends = bin_counts.cumsum(0, dtype=torch.int32)
-    starts = ends - bin_counts
-    indices = torch.empty((n, k), device=device, dtype=torch.int32)
-    shifts = torch.empty((n, k, 3), device=device, dtype=torch.int32)
-    distances = torch.empty((n, k), device=device, dtype=dtype)
-    counts = torch.empty(n, device=device, dtype=torch.int32)
-    arrays = [
-        (positions, vec),
-        (frac, vec),
-        (wraps, wp.vec3i),
-        (batch32, wp.int32),
-        (cell, mat),
-        (mask, wp.vec3i),
-        (origin, vec),
-        (width, vec),
-        (height.contiguous(), vec),
-        (dims32, wp.vec3i),
-        (offsets32, wp.int32),
-        (atom_bin, wp.vec3i),
-        (starts, wp.int32),
-        (ends, wp.int32),
-        (order, wp.int32),
-    ]
-    wp.launch(
-        _query_kernel(dtype, periodic_images, not open_axes),
-        dim=n,
-        inputs=[descriptor(t, w) if t is not None else None for t, w in arrays] + [cutoff, k],
-        outputs=[
-            descriptor(indices),
-            descriptor(shifts, wp.vec3i),
-            descriptor(distances),
-            descriptor(counts),
-        ],
-        stream=stream,
-        block_dim=64,
-    )
-    edge_ends = counts.cumsum(0)
-    total = int(edge_ends[-1])
-    # Warp array descriptors use signed 32-bit byte strides. For very
-    # large COO outputs the row stride of the int64 edge index exceeds that.
-    if total > torch.iinfo(torch.int32).max // edge_ends.element_size():
-        row, slot = torch.nonzero(torch.arange(k, device=device)[None] < counts[:, None], as_tuple=True)
-        return torch.stack((indices[row, slot].long(), row)), shifts[row, slot].long()
-    edge_index = torch.empty((2, total), device=device, dtype=torch.long)
-    cell_offsets = torch.empty((total, 3), device=device, dtype=torch.long)
-    if total:
+        if total:
+            wp.launch(
+                pack_obc,
+                dim=(n, k),
+                inputs=[
+                    desc(edge_ends),
+                    desc(counts),
+                    desc(inv_order),
+                    desc(indices),
+                    desc(edge_index),
+                ],
+                stream=stream,
+            )
+        if not return_offsets:
+            return edge_index
+        return edge_index, edge_index.new_zeros((total, 3))
+
+
+@torch.no_grad()
+def grid_matrix(
+    positions: Tensor,
+    cell: Tensor | None,
+    pbc: Tensor | None,
+    batch: Tensor,
+    cutoff: float,
+    max_neighbors: int,
+    *,
+    bin_width: float | None = None,
+    fill_value: int = -1,
+    num_graphs: int | None = None,
+    validate: bool = True,
+    sort_output: bool = False,
+    return_shifts: bool = True,
+) -> tuple[Tensor, Tensor, Tensor] | tuple[Tensor, Tensor]:
+    """Fixed-shape padded (N, K) neighbor matrix with zero-sync Spatial Hash path.
+
+    When ``validate=False``, ``num_graphs`` is provided, and ``pbc`` is ``None``
+    (full PBC) or all-open (``return_shifts=False``), this function performs
+    zero host-device synchronizations and is CUDA Graph captureable.
+    """
+    wp = require_warp()
+
+    if positions.device.type != "cuda" or positions.dtype not in (torch.float32, torch.float64):
+        raise ValueError("Warp top-k requires CUDA float32 or float64 positions")
+    from ..._boundary import validate_fill_value
+
+    k = operator.index(max_neighbors)
+    if k <= 0 or not math.isfinite(cutoff) or cutoff <= 0:
+        raise ValueError("Warp top-k requires a positive neighbor cap and cutoff")
+    fill_val = validate_fill_value(fill_value)
+    n = positions.shape[0]
+    device = positions.device
+    if n == 0:
+        idx = torch.empty((0, k), dtype=torch.int32, device=device)
+        cnt = torch.empty(0, dtype=torch.int32, device=device)
+        if not return_shifts:
+            return idx, cnt
+        return idx, torch.empty((0, k, 3), dtype=torch.int32, device=device), cnt
+
+    from ._grid_io import scatter_matrix_obc, scatter_matrix_pbc_img, scatter_matrix_pbc_vec3i
+
+    def desc(tensor, warp_dtype=None):
+        return _wp_descriptor(wp, tensor, warp_dtype)
+
+    zero_sync = not validate and num_graphs is not None and (pbc is None or not return_shifts)
+    with torch.cuda.device(device):
+        stream, periodic_images, use_packed, counts, inv_order, wraps, indices, img_codes, shifts_arr = _run_grid_query(
+            wp,
+            positions,
+            cell,
+            pbc,
+            batch,
+            cutoff,
+            k,
+            bin_width=bin_width,
+            num_graphs=num_graphs,
+            validate=validate,
+            sort_output=sort_output,
+            zero_sync=zero_sync,
+        )
+        out_idx = torch.empty((n, k), device=device, dtype=torch.int32)
+        if periodic_images:
+            out_shifts = torch.empty((n, k, 3), device=device, dtype=torch.int32)
+            if use_packed:
+                wp.launch(
+                    scatter_matrix_pbc_img,
+                    dim=(n, k),
+                    inputs=[
+                        desc(counts),
+                        desc(inv_order),
+                        desc(wraps, wp.vec3i),
+                        desc(indices),
+                        desc(img_codes),
+                        fill_val,
+                        desc(out_idx),
+                        desc(out_shifts, wp.vec3i),
+                    ],
+                    stream=stream,
+                )
+            else:
+                wp.launch(
+                    scatter_matrix_pbc_vec3i,
+                    dim=(n, k),
+                    inputs=[
+                        desc(counts),
+                        desc(inv_order),
+                        desc(indices),
+                        desc(shifts_arr, wp.vec3i),
+                        fill_val,
+                        desc(out_idx),
+                        desc(out_shifts, wp.vec3i),
+                    ],
+                    stream=stream,
+                )
+            return out_idx, out_shifts, counts
+
         wp.launch(
-            pack,
+            scatter_matrix_obc,
             dim=(n, k),
             inputs=[
-                descriptor(edge_ends),
-                descriptor(counts),
-                descriptor(indices),
-                descriptor(shifts, wp.vec3i),
-                descriptor(edge_index),
-                descriptor(cell_offsets, wp.vec3l),
+                desc(counts),
+                desc(inv_order),
+                desc(indices),
+                fill_val,
+                desc(out_idx),
             ],
             stream=stream,
         )
-    return edge_index, cell_offsets
+        if not return_shifts:
+            return out_idx, counts
+        return out_idx, out_idx.new_zeros((n, k, 3)), counts

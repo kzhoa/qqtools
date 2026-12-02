@@ -12,6 +12,9 @@ from ._periodic_whole import _images, _nearest
 def _visit(
     pos,
     target,
+    tx,
+    ty,
+    tz,
     owners,
     trans,
     shifts,
@@ -27,9 +30,6 @@ def _visit(
     SORTED: tl.constexpr,
 ):
     lane = tl.arange(0, B)
-    tx = tl.load(pos + target * 3)
-    ty = tl.load(pos + target * 3 + 1)
-    tz = tl.load(pos + target * 3 + 2)
     for cursor in range(start, end, B - K):
         j = cursor + lane - K
         active = (lane >= K) & (j < end)
@@ -42,8 +42,9 @@ def _visit(
         dy = ty - tl.load(pos + src * 3 + 1) + tl.load(trans + 3 * ghost + 1, active, 0.0)
         dz = tz - tl.load(pos + src * 3 + 2) + tl.load(trans + 3 * ghost + 2, active, 0.0)
         identity = src == target
+        check_shift = active & identity
         for a in tl.static_range(3):
-            identity &= tl.load(shifts + 3 * ghost + a, active, 0) == 0
+            identity &= tl.load(shifts + 3 * ghost + a, check_shift, 0) == 0
         d = tl.fma(dz, dz, tl.fma(dx, dx, dy * dy))
         valid = active & ~identity & (d < r2)
         if pos.dtype.element_ty == tl.float32:
@@ -96,6 +97,9 @@ def _query(
 ):
     target = tl.program_id(0)
     g = tl.load(batch + target)
+    tx = tl.load(pos + target * 3)
+    ty = tl.load(pos + target * 3 + 1)
+    tz = tl.load(pos + target * 3 + 2)
     best = tl.full((B,), 0, tl.uint64)
     best_id = tl.full((B,), -1, tl.int32)
     threshold = tl.full((), 0, tl.uint64)
@@ -116,13 +120,47 @@ def _query(
                 first = tl.load(cell_ends + begin - 1, begin > 0, 0)
                 stop = tl.load(cell_ends + last)
                 best, best_id, threshold = _visit(
-                    pos, target, owners, trans, shifts, order, first, stop, r2, best, best_id, threshold, K, B, SORTED
+                    pos,
+                    target,
+                    tx,
+                    ty,
+                    tz,
+                    owners,
+                    trans,
+                    shifts,
+                    order,
+                    first,
+                    stop,
+                    r2,
+                    best,
+                    best_id,
+                    threshold,
+                    K,
+                    B,
+                    SORTED,
                 )
     else:
         first = tl.load(ends + g - 1, g > 0, 0).to(tl.int32)
         stop = tl.load(ends + g).to(tl.int32)
         best, best_id, threshold = _visit(
-            pos, target, owners, trans, shifts, order, first, stop, r2, best, best_id, threshold, K, B, SORTED
+            pos,
+            target,
+            tx,
+            ty,
+            tz,
+            owners,
+            trans,
+            shifts,
+            order,
+            first,
+            stop,
+            r2,
+            best,
+            best_id,
+            threshold,
+            K,
+            B,
+            SORTED,
         )
     if pos.dtype.element_ty == tl.float32:
         winners = tl.gather(best, tl.arange(0, K), 0)
@@ -258,7 +296,7 @@ def search_bounded(pos, cell, mask, batch, cutoff, cap, geometry: PeriodicGeomet
         _images[(len(pos),)](
             cell, batch, geometry.order, starts, low, shape, owners, shifts, trans, triton.next_power_of_2(atom_max)
         )
-        has_spatial_bins = graph_max > 8192
+        has_spatial_bins = graph_max > 2048
         if graph_max <= 1024:
             B = triton.next_power_of_2(max(graph_max, K))
             _nearest[(len(pos),)](
@@ -267,13 +305,17 @@ def search_bounded(pos, cell, mask, batch, cutoff, cap, geometry: PeriodicGeomet
         else:
             perm = cell_ends = base = dims = target_bins = owners
             if has_spatial_bins:
-                origins = pos.new_full((len(cell), 3), torch.inf)
-                hi = -origins
-                idx = batch[:, None].expand_as(pos)
-                origins.scatter_reduce_(0, idx, pos, reduce="amin")
-                hi.scatter_reduce_(0, idx, pos, reduce="amax")
-                origins = torch.where(origins.isfinite(), origins, 0).double()
-                hi = torch.where(hi.isfinite(), hi, 0).double()
+                if len(cell) == 1:
+                    origins = pos.amin(dim=0, keepdim=True).double()
+                    hi = pos.amax(dim=0, keepdim=True).double()
+                else:
+                    origins = pos.new_full((len(cell), 3), torch.inf)
+                    hi = -origins
+                    idx = batch[:, None].expand_as(pos)
+                    origins.scatter_reduce_(0, idx, pos, reduce="amin")
+                    hi.scatter_reduce_(0, idx, pos, reduce="amax")
+                    origins = torch.where(origins.isfinite(), origins, 0).double()
+                    hi = torch.where(hi.isfinite(), hi, 0).double()
                 # For a true edge, rounding in (target-source)+translation
                 # can move an axis by O(eps * |target-source|). Use one padded
                 # cutoff-width bin and compute actual bin coordinates in FP64.

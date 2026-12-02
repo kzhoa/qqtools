@@ -275,3 +275,19 @@ def test_periodic_geometry_near_wrap_and_grid_boundaries(dtype, is_partial):
             actual = list(map(tuple, torch.cat((edges.T, offsets), dim=1).cpu().tolist()))
             assert len(actual) == len(expected)
             assert set(actual) == expected
+
+
+@requires_warp
+@requires_cuda
+@pytest.mark.gpu
+def test_periodic_large_image_offset_falls_back_from_packed_encoding():
+    """Image offsets beyond 10-bit signed range (+/-512) must not corrupt axes."""
+    pos = torch.zeros((1, 3), device="cuda", dtype=torch.float32)
+    cell = torch.eye(3, device="cuda", dtype=torch.float32)
+    pbc = torch.tensor([False, False, True], device="cuda")
+    edges, offsets = neighbor_list_pbc(pos, 512.5, max_neighbors=1024, cell=cell, pbc=pbc)
+    assert edges.shape == (2, 1024)
+    assert not bool(offsets[:, :2].any())
+    z_offsets = set(offsets[:, 2].cpu().tolist())
+    assert -512 in z_offsets and 512 in z_offsets
+    assert z_offsets == set(range(-512, 513)) - {0}

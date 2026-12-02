@@ -58,7 +58,18 @@ def open_radius_graph(
     batch: torch.Tensor | None = None,
     max_neighbors: int = 32,
 ) -> torch.Tensor:
-    """Return incoming CUDA FP32/FP64 edges sorted by distance and source ID."""
+    """Return incoming CUDA FP32/FP64 edges sorted by distance and source ID.
+
+    Args:
+        positions: Cartesian CUDA coordinates (N, 3), float32 or float64.
+        cutoff: Strict positive distance cutoff.
+        batch: Optional nonnegative int64 graph IDs of shape (N,) on
+            positions.device; defaults to a single graph. Callers should pass
+            consecutive IDs ``0 .. B - 1`` grouped by graph; large-graph spatial
+            workspaces scale with ``max(batch) + 1`` and do not remap sparse or
+            arbitrary IDs.
+        max_neighbors: Positive incoming cap per target; defaults to 32.
+    """
     pos = positions
     k = operator.index(max_neighbors)
     if not pos.is_cuda or pos.ndim != 2 or pos.shape[1] != 3 or pos.dtype not in (torch.float32, torch.float64):
@@ -69,17 +80,30 @@ def open_radius_graph(
         raise ValueError("Invalid graph IDs")
     if not math.isfinite(cutoff) or cutoff <= 0 or k < 1:
         raise ValueError("Invalid cutoff or neighbor cap")
-    if len(pos) and not bool(pos.isfinite().all()):
-        raise ValueError("Expected finite positions")
     if len(pos) < 2:
+        if len(pos) and not bool(pos.isfinite().all()):
+            raise ValueError("Expected finite positions")
         return batch.new_empty((2, 0))
-    groups, order = batch.sort(stable=True)
+    all_finite, needs_sort = torch.stack((pos.isfinite().all().long(), (batch[1:] < batch[:-1]).any().long())).tolist()
+    if not all_finite:
+        raise ValueError("Expected finite positions")
+    if needs_sort:
+        groups, order = batch.sort(stable=True)
+    else:
+        groups = batch.contiguous()
+        order = torch.arange(len(pos), device=pos.device, dtype=torch.long)
     starts = torch.searchsorted(groups, batch.contiguous())
     ends = torch.searchsorted(groups, batch.contiguous(), right=True)
-    maximum = int((ends - starts).max())
+    sizes = ends - starts
+    maximum = int(sizes.max())
     cap = min(k, maximum)
     K = triton.next_power_of_2(cap)
     B = triton.next_power_of_2(maximum)
+    # 2D cost model: single-tile _open runs in O(N * B log B) and spills above B=4096.
+    if pos.dtype == torch.float32 and cap <= 64 and (B > 4096 or (B >= 2048 and len(pos) * B > 25_000_000)):
+        from ._obc_grid import open_grid_graph
+
+        return open_grid_graph(pos, cutoff, batch, cap)
     if B > 65536:
         raise ValueError("Graph exceeds Triton tile limit")
     selected = torch.empty((len(pos), K), device=pos.device, dtype=torch.int32)
@@ -90,3 +114,84 @@ def open_radius_graph(
     selected = selected[:, :cap]
     row, slot = (selected >= 0).nonzero(as_tuple=True)
     return torch.stack((selected[row, slot].long(), row))
+
+
+@torch.no_grad()
+def neighbor_matrix_obc(
+    positions: torch.Tensor,
+    cutoff: float,
+    batch: torch.Tensor | None = None,
+    max_neighbors: int = 32,
+    *,
+    fill_value: int = -1,
+    num_graphs: int | None = None,
+    validate: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return fixed-shape padded (N, max_neighbors) CUDA OBC neighbor matrix.
+
+    When ``validate=False``, callers must pass finite positions and
+    nonnegative, contiguous, non-decreasing (sorted) ``batch`` IDs; interleaved
+    ``batch`` IDs require the default ``validate=True``.
+    """
+    from ..._boundary import validate_fill_value
+
+    del num_graphs
+    pos = positions
+    k = operator.index(max_neighbors)
+    fill_val = validate_fill_value(fill_value)
+    if not pos.is_cuda or pos.ndim != 2 or pos.shape[1] != 3 or pos.dtype not in (torch.float32, torch.float64):
+        raise ValueError("Expected FP32 or FP64 CUDA positions")
+    if batch is None:
+        batch = torch.zeros(len(pos), device=pos.device, dtype=torch.long)
+    if batch.shape != (len(pos),) or batch.dtype != torch.long or batch.device != pos.device:
+        raise ValueError("Invalid graph IDs")
+    if not math.isfinite(cutoff) or cutoff <= 0 or k < 1:
+        raise ValueError("Invalid cutoff or neighbor cap")
+    n = len(pos)
+    if n < 2:
+        if validate and n and not bool(pos.isfinite().all()):
+            raise ValueError("Expected finite positions")
+        return (
+            torch.full((n, k), fill_val, device=pos.device, dtype=torch.int32),
+            torch.zeros(n, device=pos.device, dtype=torch.int32),
+        )
+    if validate:
+        all_finite, needs_sort = torch.stack(
+            (pos.isfinite().all().long(), (batch[1:] < batch[:-1]).any().long())
+        ).tolist()
+        if not all_finite:
+            raise ValueError("Expected finite positions")
+    else:
+        needs_sort = False
+    if needs_sort:
+        groups, order = batch.sort(stable=True)
+    else:
+        groups = batch.contiguous()
+        order = torch.arange(n, device=pos.device, dtype=torch.long)
+    starts = torch.searchsorted(groups, batch.contiguous())
+    ends = torch.searchsorted(groups, batch.contiguous(), right=True)
+    maximum = int((ends - starts).max())
+    cap = min(k, maximum)
+    K = triton.next_power_of_2(cap)
+    B = triton.next_power_of_2(maximum)
+    if pos.dtype == torch.float32 and cap <= 64 and (B > 4096 or (B >= 2048 and n * B > 25_000_000)):
+        from ._obc_grid import open_grid_matrix
+
+        return open_grid_matrix(pos, cutoff, batch, cap, k, fill_val)
+    if B > 65536:
+        raise ValueError("Graph exceeds Triton tile limit")
+    selected = torch.empty((n, K), device=pos.device, dtype=torch.int32)
+    with torch.cuda.device(pos.device):
+        _open[(n,)](
+            pos.contiguous(), order, starts, ends, pos.new_tensor(cutoff**2), selected, K, B, B.bit_length() - 1
+        )
+    sliced = selected[:, :cap]
+    valid = sliced >= 0
+    counts = valid.sum(dim=1, dtype=torch.int32)
+    if fill_val != -1:
+        sliced = torch.where(valid, sliced, fill_val)
+    if cap == k:
+        return sliced.contiguous(), counts
+    out = torch.full((n, k), fill_val, device=pos.device, dtype=torch.int32)
+    out[:, :cap] = sliced
+    return out, counts

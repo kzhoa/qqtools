@@ -1,6 +1,9 @@
 """CPU periodic neighbor search using explicit images and SciPy KDTree."""
 
+import operator
+
 import numpy as np
+import torch
 from torch import Tensor
 
 from ._search import _assemble, _inputs
@@ -68,3 +71,39 @@ def neighbor_list_pbc(
             if not np.isfinite(lattice).all() or np.linalg.matrix_rank(lattice) != 3:
                 raise ValueError("Periodic graphs require finite nonsingular cells")
     return _assemble(points, ids, cutoff, cap, cells, masks)
+
+
+def neighbor_matrix_pbc(
+    positions: Tensor,
+    cutoff: float,
+    batch: Tensor | None = None,
+    max_neighbors: int = 32,
+    *,
+    cell: Tensor | None = None,
+    pbc: Tensor | bool = True,
+    fill_value: int = -1,
+    num_graphs: int | None = None,
+    validate: bool = True,
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Build fixed-shape padded (N, max_neighbors) CPU PBC neighbor matrix."""
+    from .._boundary import validate_fill_value
+
+    del num_graphs, validate
+    k = operator.index(max_neighbors)
+    fill_val = validate_fill_value(fill_value)
+    edges, offsets = neighbor_list_pbc(positions, cutoff, batch, k, cell=cell, pbc=pbc)
+    n = len(positions)
+    nbr_idx = torch.full((n, k), fill_val, dtype=torch.int32)
+    nbr_shifts = torch.zeros((n, k, 3), dtype=torch.int32)
+    counts = torch.zeros(n, dtype=torch.int32)
+    if edges.numel():
+        i32 = torch.iinfo(torch.int32)
+        if int(offsets.min()) < i32.min or int(offsets.max()) > i32.max:
+            raise OverflowError("Periodic cell shifts exceed the int32 range supported by neighbor_matrix_pbc")
+        src, dst = edges[0], edges[1]
+        counts = torch.bincount(dst, minlength=n).to(torch.int32)
+        starts = counts.cumsum(0) - counts
+        ranks = torch.arange(len(dst), dtype=torch.long) - starts[dst]
+        nbr_idx[dst, ranks] = src.to(torch.int32)
+        nbr_shifts[dst, ranks] = offsets.to(torch.int32)
+    return nbr_idx, nbr_shifts, counts

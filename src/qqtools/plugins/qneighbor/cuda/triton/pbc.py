@@ -9,7 +9,7 @@ from torch import Tensor
 from ._periodic_bounded import search_bounded
 from ._periodic_geometry import prepare_geometry
 from ._periodic_whole import search_whole
-from .obc import open_radius_graph
+from .obc import neighbor_matrix_obc, open_radius_graph
 
 
 @torch.no_grad()
@@ -97,3 +97,48 @@ def neighbor_list_pbc(
     geometry = prepare_geometry(pos, cell, batch, cutoff)
     search = search_whole if cap > 256 else search_bounded
     return search(pos, cell, mask, batch, cutoff, cap, geometry)
+
+
+@torch.no_grad()
+def neighbor_matrix_pbc(
+    positions: Tensor,
+    cutoff: float,
+    batch: Tensor | None = None,
+    max_neighbors: int = 32,
+    *,
+    cell: Tensor | None = None,
+    pbc: Tensor | bool = True,
+    fill_value: int = -1,
+    num_graphs: int | None = None,
+    validate: bool = True,
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Build fixed-shape padded (N, max_neighbors) CUDA Triton periodic neighbor matrix."""
+    from ..._boundary import validate_fill_value
+
+    k = operator.index(max_neighbors)
+    fill_val = validate_fill_value(fill_value)
+    if pbc is False:
+        nbr_idx, counts = neighbor_matrix_obc(
+            positions,
+            cutoff,
+            batch,
+            k,
+            fill_value=fill_val,
+            num_graphs=num_graphs,
+            validate=validate,
+        )
+        return nbr_idx, nbr_idx.new_zeros((nbr_idx.shape[0], nbr_idx.shape[1], 3)), counts
+    edges, offsets = neighbor_list_pbc(positions, cutoff, batch, k, cell=cell, pbc=pbc)
+    n = len(positions)
+    device = positions.device
+    nbr_idx = torch.full((n, k), fill_val, device=device, dtype=torch.int32)
+    nbr_shifts = torch.zeros((n, k, 3), device=device, dtype=torch.int32)
+    counts = torch.zeros(n, device=device, dtype=torch.int32)
+    if edges.numel():
+        src, dst = edges[0], edges[1]
+        counts = torch.bincount(dst, minlength=n).to(torch.int32)
+        starts = counts.cumsum(0) - counts
+        ranks = torch.arange(len(dst), device=device, dtype=torch.long) - starts[dst]
+        nbr_idx[dst, ranks] = src.to(torch.int32)
+        nbr_shifts[dst, ranks] = offsets.to(torch.int32)
+    return nbr_idx, nbr_shifts, counts

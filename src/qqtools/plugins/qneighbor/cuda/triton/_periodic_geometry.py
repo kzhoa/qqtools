@@ -21,11 +21,17 @@ def prepare_geometry(pos: Tensor, cell: Tensor, batch: Tensor, cutoff: float) ->
     norms = inv.norm(dim=1)
     if not bool((info == 0).all() & torch.isfinite(frac).all() & torch.isfinite(norms).all()):
         raise ValueError("Invalid periodic geometry")
-    lo = frac.new_full((len(cell), 3), torch.inf)
-    hi = -lo
-    ids = batch[:, None].expand_as(frac)
-    lo.scatter_reduce_(0, ids, frac, reduce="amin")
-    hi.scatter_reduce_(0, ids, frac, reduce="amax")
+    if len(cell) == 1:
+        lo = frac.amin(dim=0, keepdim=True)
+        hi = frac.amax(dim=0, keepdim=True)
+        graphs = batch
+        order = torch.arange(len(batch), device=batch.device, dtype=torch.long)
+    else:
+        lo = frac.new_full((len(cell), 3), torch.inf)
+        hi = -lo
+        ids = batch[:, None].expand_as(frac)
+        lo.scatter_reduce_(0, ids, frac, reduce="amin")
+        hi.scatter_reduce_(0, ids, frac, reduce="amax")
+        graphs, order = batch.sort(stable=True)
     span = (cutoff + 1e-4) * norms
-    graphs, order = batch.sort(stable=True)
     return PeriodicGeometry(frac, lo, hi, span, graphs, order)

@@ -1,5 +1,8 @@
 """CPU open-boundary neighbor search using SciPy."""
 
+import operator
+
+import torch
 from torch import Tensor
 
 from ._search import _assemble, _inputs
@@ -20,6 +23,35 @@ def neighbor_list_obc(positions: Tensor, cutoff: float, batch: Tensor | None = N
     """
     points, ids, cap = _inputs(positions, batch, cutoff, max_neighbors)
     return _assemble(points, ids, cutoff, cap)[0]
+
+
+def neighbor_matrix_obc(
+    positions: Tensor,
+    cutoff: float,
+    batch: Tensor | None = None,
+    max_neighbors: int = 32,
+    *,
+    fill_value: int = -1,
+    num_graphs: int | None = None,
+    validate: bool = True,
+) -> tuple[Tensor, Tensor]:
+    """Build fixed-shape padded (N, max_neighbors) CPU OBC neighbor matrix."""
+    from .._boundary import validate_fill_value
+
+    del num_graphs, validate
+    k = operator.index(max_neighbors)
+    fill_val = validate_fill_value(fill_value)
+    edges = neighbor_list_obc(positions, cutoff, batch, k)
+    n = len(positions)
+    nbr_idx = torch.full((n, k), fill_val, dtype=torch.int32)
+    counts = torch.zeros(n, dtype=torch.int32)
+    if edges.numel():
+        src, dst = edges[0], edges[1]
+        counts = torch.bincount(dst, minlength=n).to(torch.int32)
+        starts = counts.cumsum(0) - counts
+        ranks = torch.arange(len(dst), dtype=torch.long) - starts[dst]
+        nbr_idx[dst, ranks] = src.to(torch.int32)
+    return nbr_idx, counts
 
 
 open_radius_graph = neighbor_list_obc

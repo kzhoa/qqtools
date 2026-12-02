@@ -8,7 +8,7 @@ import pytest
 
 from qqtools.plugins import qneighbor
 from qqtools.plugins.qneighbor import cuda
-from qqtools.plugins.qneighbor._boundary import make_neighbor_list
+from qqtools.plugins.qneighbor._boundary import make_neighbor_list, make_neighbor_matrix
 
 
 @pytest.fixture
@@ -26,11 +26,19 @@ def binding(monkeypatch):
                 cuda.__dict__[name] = value
 
 
-def backend(obc=None, pbc=None):
+def backend(obc=None, pbc=None, mat_obc=None, mat_pbc=None):
     obc = obc or Mock(return_value=42)
     pbc = pbc or Mock(return_value=42)
+    mat_obc = mat_obc or Mock(return_value=42)
+    mat_pbc = mat_pbc or Mock(return_value=42)
     return SimpleNamespace(
-        neighbor_list=make_neighbor_list(obc, pbc), neighbor_list_obc=obc, radius_graph=obc, neighbor_list_pbc=pbc
+        neighbor_list=make_neighbor_list(obc, pbc),
+        neighbor_list_obc=obc,
+        radius_graph=obc,
+        neighbor_list_pbc=pbc,
+        neighbor_matrix=make_neighbor_matrix(mat_obc, mat_pbc),
+        neighbor_matrix_obc=mat_obc,
+        neighbor_matrix_pbc=mat_pbc,
     )
 
 

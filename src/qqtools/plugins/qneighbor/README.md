@@ -10,13 +10,55 @@ parts. The path `cuda.warp` selects the device and backend. The function name
 `neighbor_list_pbc` selects the periodic neighbor search. Switching to Triton
 changes only the import path.
 
-## Choose the function by boundary condition
+## Choose the function by output format and boundary condition
+
+`qneighbor` provides two parallel families of functions:
+
+- **`neighbor_list*`** returns variable-length sparse edge lists `(2, E)` (`int64`).
+- **`neighbor_matrix*`** returns fixed-shape padded neighbor matrices `(N, K)` (`int32`) plus per-atom `counts` `(N,)` (`int32`). Valid neighbors are compacted into slots `0 .. counts[i] - 1`; padded slots hold `fill_value` (default `-1`) and zero shifts.
 
 | Function | When to use it | Returns |
 | --- | --- | --- |
-| `neighbor_list` | General entry point. Pass `pbc` to select the boundary condition at call time. The default is open. | `(edge_index, cell_offsets)`, with zero offsets for open boundaries |
-| `neighbor_list_obc` | Open boundary conditions (OBC). Search the given positions directly and skip allocating offsets. | `edge_index` |
-| `neighbor_list_pbc` | Periodic boundary conditions (PBC). Supply a lattice `cell` to include periodic images. All axes are periodic by default. | `(edge_index, cell_offsets)` |
+| `neighbor_list` | General edge-list entry point. Pass `pbc` to select the boundary condition at call time. The default is open. | `(edge_index, cell_offsets)`, with zero offsets for open boundaries |
+| `neighbor_list_obc` | Open boundary conditions (OBC) edge list. Skip allocating offsets. | `edge_index` |
+| `neighbor_list_pbc` | Periodic boundary conditions (PBC) edge list. Supply a lattice `cell` to include periodic images. | `(edge_index, cell_offsets)` |
+| `neighbor_matrix` | General padded-matrix entry point. Pass `pbc` to select the boundary condition at call time. The default is open. | `(nbr_idx, nbr_shifts, counts)` (`int32`), with zero shifts for open boundaries |
+| `neighbor_matrix_obc` | OBC padded matrix. Skip allocating shifts. | `(nbr_idx, counts)` (`int32`) |
+| `neighbor_matrix_pbc` | PBC padded matrix. Supply a lattice `cell` to include periodic images. | `(nbr_idx, nbr_shifts, counts)` (`int32`) |
+
+### Zero-sync & CUDA Graph fast path (`neighbor_matrix*`)
+
+On the **Warp CUDA backend** (`qqtools.plugins.qneighbor.cuda.warp`, which is
+selected by default when Warp is installed), with `float32` or `float64`
+positions, passing `validate=False` together with an explicit `num_graphs=B`
+(and a Python `bool` `pbc` when using `neighbor_matrix` / `neighbor_matrix_pbc`)
+avoids all host-device (D2H) synchronizations and supports
+`torch.cuda.CUDAGraph` capture and `torch.compile`. Callers that strictly
+require CUDA Graph capture should import from
+`qqtools.plugins.qneighbor.cuda.warp` directly (the Triton fallback and `float16`
+positions do not guarantee zero-sync capture):
+
+```python
+from qqtools.plugins.qneighbor.cuda.warp import neighbor_matrix_pbc
+
+nbr_idx, nbr_shifts, counts = neighbor_matrix_pbc(
+    positions,
+    cutoff=6.0,
+    batch=batch,
+    max_neighbors=32,
+    cell=cell,
+    pbc=True,
+    num_graphs=B,
+    validate=False,
+)
+```
+
+When `validate=False`, callers must guarantee that positions are finite,
+periodic `cell` matrices are non-singular, and `batch` IDs are nonnegative,
+contiguous (`0 .. num_graphs - 1`), and **sorted in non-decreasing order**
+(grouped by graph). Interleaved `batch` IDs require the default
+`validate=True`. Note also that the optional `bin_width` keyword argument on
+`neighbor_list_pbc` / `neighbor_matrix_pbc` is Warp-specific.
 
 For example, these two atoms are 0.9 units apart in open space and 0.1 units
 apart across the boundary of a unit cell:
@@ -33,8 +75,9 @@ edges, shifts = neighbor_list_pbc(positions, cutoff=0.2, cell=torch.eye(3))
 
 ## Choose the import path by device and backend
 
-Each path below exports all three functions. The examples use the general entry
-point so you can see exactly which part of the import changes.
+Each path below exports both `neighbor_list*` and `neighbor_matrix*` families.
+The examples use `neighbor_list` so you can see exactly which part of the import
+changes.
 
 | Device and backend | Import |
 | --- | --- |
@@ -45,3 +88,12 @@ point so you can see exactly which part of the import changes.
 
 The top-level path and `qqtools.plugins.qneighbor.cuda` select Warp on first
 function access and fall back to Triton if Warp is absent.
+
+## Batch ID contract
+
+Callers are responsible for passing valid, nonnegative, contiguous `int64` graph
+IDs (`0 .. B - 1`), preferably ordered/grouped by graph. `qneighbor` does **not**
+compact or remap sparse, out-of-range, or pathological `batch` indices: GPU
+workspaces scale with `max(batch) + 1`, so passing sparse gaps (e.g. `[0, 10**6]`)
+or otherwise malformed batch indices is unsupported and may cause excessive memory
+allocation, OOM, or severe performance degradation.

@@ -40,8 +40,10 @@ def open_radius_graph(
     Args:
         positions: Floating-point Cartesian coordinates of shape (N, 3).
         cutoff: Strict upper bound on neighbor distance.
-        batch: Optional int64 graph IDs of shape (N,) on the positions device.
-            By default all nodes belong to one graph. IDs may be interleaved.
+        batch: Optional nonnegative int64 graph IDs of shape (N,) on the positions
+            device; defaults to a single graph. Callers should pass consecutive
+            IDs ``0 .. B - 1`` grouped by graph; large-graph spatial workspaces
+            scale with ``max(batch) + 1`` and do not remap sparse or arbitrary IDs.
         max_neighbors: Positive cap on incoming edges per target.
 
     Returns:
@@ -65,15 +67,44 @@ def open_radius_graph(
         batch = torch.zeros(n, device=positions.device, dtype=torch.long)
     if batch.shape != (n,) or batch.dtype != torch.long or batch.device != positions.device:
         raise ValueError("Expected one int64 batch ID per node on the positions device")
-    if n and not bool(torch.isfinite(positions).all()):
-        raise ValueError("Expected finite positions")
     if n < 2:
+        if n and not bool(torch.isfinite(positions).all()):
+            raise ValueError("Expected finite positions")
         return batch.new_empty((2, 0))
+
+    all_finite, needs_sort = torch.stack(
+        (torch.isfinite(positions).all().long(), (batch[1:] < batch[:-1]).any().long())
+    ).tolist()
+    if not all_finite:
+        raise ValueError("Expected finite positions")
     k = min(k, n - 1)
     order = None
-    if bool((batch[1:] < batch[:-1]).any()):
+    if needs_sort:
         order = batch.argsort(stable=True)
         positions, batch = positions[order], batch[order]
+
+    # Exact pairwise-work cost model: Direct O(sum N_g^2) beats Spatial Grid O(N)
+    # whenever sum(N_g^2) <= 25M (guaranteed when n <= 4096).
+    if n > 4096 and positions.dtype in (torch.float32, torch.float64):
+        counts = torch.unique_consecutive(batch, return_counts=True)[1]
+        pairwise_work, first_id = torch.stack(((counts * counts).sum(), batch[0])).tolist()
+        if pairwise_work > 25_000_000 and first_id >= 0:
+            from ._pbc_grid import grid_neighbors
+
+            edges = grid_neighbors(
+                positions,
+                None,
+                torch.zeros(3, dtype=torch.bool, device=positions.device),
+                batch,
+                cutoff,
+                k,
+                sort_output=True,
+                return_offsets=False,
+            )
+            if order is not None:
+                edges = order[edges]
+                edges = edges[:, edges[1].argsort(stable=True)]
+            return edges
 
     if positions.dtype == torch.float32 and k < 256 and n * k <= 2**31 - 1:
         from ._obc_kernels import open_edges
@@ -86,3 +117,136 @@ def open_radius_graph(
         edges = order[edges]
         edges = edges[:, edges[1].argsort(stable=True)]
     return edges
+
+
+@torch.no_grad()
+def neighbor_matrix_obc(
+    positions: Tensor,
+    cutoff: float,
+    batch: Tensor | None = None,
+    max_neighbors: int = 32,
+    *,
+    fill_value: int = -1,
+    num_graphs: int | None = None,
+    validate: bool = True,
+) -> tuple[Tensor, Tensor]:
+    """Fixed-shape padded (N, max_neighbors) incoming OBC neighbor matrix.
+
+    Returns ``(neighbor_index, neighbor_counts)`` in ``torch.int32`` on
+    ``positions.device``. Valid entries occupy slots ``0 .. counts[i] - 1``
+    sorted by ``(distance^2, source_id)``; remaining slots hold ``fill_value``.
+
+    When ``validate=False`` (with ``num_graphs`` set for large graphs), this
+    function performs zero host-device synchronizations and is CUDA Graph
+    captureable. ``validate=False`` requires finite positions and nonnegative,
+    contiguous, non-decreasing (sorted) ``batch`` IDs in ``0 .. num_graphs - 1``;
+    interleaved ``batch`` IDs require the default ``validate=True``.
+    """
+    if not positions.is_cuda:
+        raise ValueError("The public neighbor API currently requires CUDA positions")
+    k = operator.index(max_neighbors)
+    if k < 1 or not math.isfinite(cutoff) or cutoff <= 0:
+        raise ValueError("Expected positive cutoff and neighbor cap")
+    if positions.ndim != 2 or positions.shape[1] != 3 or not positions.is_floating_point():
+        raise ValueError("Expected floating-point Cartesian positions of shape (N, 3)")
+    from ..._boundary import validate_fill_value
+
+    fill_val = validate_fill_value(fill_value)
+    n = len(positions)
+    if batch is None:
+        batch = torch.zeros(n, device=positions.device, dtype=torch.long)
+        if num_graphs is None:
+            num_graphs = 1
+    if batch.shape != (n,) or batch.dtype != torch.long or batch.device != positions.device:
+        raise ValueError("Expected one int64 batch ID per node on the positions device")
+    if n < 2:
+        if validate and n and not bool(torch.isfinite(positions).all()):
+            raise ValueError("Expected finite positions")
+        return (
+            torch.full((n, k), fill_val, dtype=torch.int32, device=positions.device),
+            torch.zeros(n, dtype=torch.int32, device=positions.device),
+        )
+
+    # Zero-sync hot path (assumes finite positions & sorted nonnegative batch).
+    if not validate:
+        if positions.dtype == torch.float32 and k < 256 and n <= 4096:
+            from ._obc_kernels import open_matrix
+
+            block_size = max(64, 1 << k.bit_length())
+            return open_matrix(positions, batch, cutoff, k, block_size, fill_val)
+        if positions.dtype in (torch.float32, torch.float64) and num_graphs is not None:
+            from ._pbc_grid import grid_matrix
+
+            return grid_matrix(
+                positions,
+                None,
+                torch.zeros(3, dtype=torch.bool, device=positions.device),
+                batch,
+                cutoff,
+                k,
+                fill_value=fill_val,
+                num_graphs=num_graphs,
+                validate=False,
+                sort_output=True,
+                return_shifts=False,
+            )
+
+    all_finite, needs_sort = torch.stack(
+        (torch.isfinite(positions).all().long(), (batch[1:] < batch[:-1]).any().long())
+    ).tolist()
+    if validate and not all_finite:
+        raise ValueError("Expected finite positions")
+    order = None
+    if needs_sort:
+        order = batch.argsort(stable=True)
+        positions, batch = positions[order], batch[order]
+
+    use_grid = False
+    if n > 4096 and positions.dtype in (torch.float32, torch.float64):
+        counts_g = torch.unique_consecutive(batch, return_counts=True)[1]
+        pairwise_work, first_id = torch.stack(((counts_g * counts_g).sum(), batch[0])).tolist()
+        if pairwise_work > 25_000_000 and first_id >= 0:
+            use_grid = True
+
+    if use_grid:
+        from ._pbc_grid import grid_matrix
+
+        nbr_idx, counts = grid_matrix(
+            positions,
+            None,
+            torch.zeros(3, dtype=torch.bool, device=positions.device),
+            batch,
+            cutoff,
+            k,
+            fill_value=fill_val,
+            num_graphs=num_graphs,
+            validate=validate,
+            sort_output=True,
+            return_shifts=False,
+        )
+    elif positions.dtype == torch.float32 and k < 256 and n * k <= 2**31 - 1:
+        from ._obc_kernels import open_matrix
+
+        block_size = max(64, 1 << k.bit_length())
+        nbr_idx, counts = open_matrix(positions, batch, cutoff, k, block_size, fill_val)
+    else:
+        edges = _torch_edges(positions, batch, cutoff, min(k, n - 1))
+        nbr_idx = torch.full((n, k), fill_val, dtype=torch.int32, device=positions.device)
+        counts = torch.zeros(n, dtype=torch.int32, device=positions.device)
+        if edges.numel():
+            src, dst = edges[0], edges[1]
+            counts = torch.bincount(dst, minlength=n).to(torch.int32)
+            starts = counts.cumsum(0) - counts
+            ranks = torch.arange(len(dst), device=positions.device, dtype=torch.long) - starts[dst]
+            nbr_idx[dst, ranks] = src.to(torch.int32)
+
+    if order is not None:
+        valid = torch.arange(k, device=positions.device)[None] < counts[:, None]
+        safe_idx = torch.where(valid, nbr_idx, 0).long()
+        mapped = torch.where(valid, order[safe_idx].to(torch.int32), fill_val)
+        out_idx = torch.empty_like(nbr_idx)
+        out_cnt = torch.empty_like(counts)
+        out_idx[order] = mapped
+        out_cnt[order] = counts
+        return out_idx, out_cnt
+    return nbr_idx, counts

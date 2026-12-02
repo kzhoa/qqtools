@@ -32,7 +32,16 @@ def exports(monkeypatch):
 
 def test_cuda_and_top_level_share_one_concurrent_binding(exports, monkeypatch):
     obc, pbc = Mock(return_value="obc"), Mock(return_value="pbc")
-    backend = SimpleNamespace(neighbor_list=Mock(), neighbor_list_obc=obc, radius_graph=obc, neighbor_list_pbc=pbc)
+    mat_obc, mat_pbc = Mock(return_value="mat_obc"), Mock(return_value="mat_pbc")
+    backend = SimpleNamespace(
+        neighbor_list=Mock(),
+        neighbor_list_obc=obc,
+        radius_graph=obc,
+        neighbor_list_pbc=pbc,
+        neighbor_matrix=Mock(),
+        neighbor_matrix_obc=mat_obc,
+        neighbor_matrix_pbc=mat_pbc,
+    )
     loader = Mock(return_value=backend)
     monkeypatch.setattr(cuda, "_load_backend", loader)
     with ThreadPoolExecutor(max_workers=8) as pool:

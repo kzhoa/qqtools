@@ -27,6 +27,7 @@ def _select_neighbors(
     batch: wp.array(dtype=wp.int64),
     cutoff2: float,
     k: int,
+    fill_value: int,
     slots: wp.array2d(dtype=wp.int32),
     counts: wp.array(dtype=wp.int32),
 ):
@@ -60,7 +61,7 @@ def _select_neighbors(
     if lane == 0:
         counts[dst] = count[0]
     if lane < k:
-        slots[dst, lane] = wp.where(valid, best_src, -1)
+        slots[dst, lane] = wp.where(valid, best_src, fill_value)
 
 
 @wp.kernel(enable_backward=False)
@@ -96,35 +97,69 @@ def open_edges(positions, batch, cutoff, k, block_size=64):
         raise ValueError("Edge capacity exceeds the int32 compact index range")
     wp.init()
     slots = torch.empty((n, k), dtype=torch.int32, device=positions.device)
-    stream = wp.stream_from_torch(torch.cuda.current_stream(positions.device))
-    counts = torch.empty(n, dtype=torch.int32, device=positions.device)
-    slot_array = wp.from_torch(slots, return_ctype=True)
-    wp.launch(
-        _select_neighbors,
-        dim=(n, block_size),
-        block_dim=block_size,
-        inputs=[
-            wp.from_torch(positions.contiguous(), dtype=wp.vec3, return_ctype=True),
-            wp.from_torch(batch.contiguous(), return_ctype=True),
-            cutoff**2,
-            k,
-            slot_array,
-            wp.from_torch(counts, return_ctype=True),
-        ],
-        stream=stream,
-    )
-    ends = torch.cumsum(counts, dim=0, dtype=torch.int32)
-    total = int(ends[-1])
-    edges = batch.new_empty((2, total))
-    if total:
+    with torch.cuda.device(positions.device):
+        stream = wp.stream_from_torch(torch.cuda.current_stream(positions.device))
+        counts = torch.empty(n, dtype=torch.int32, device=positions.device)
+        slot_array = wp.from_torch(slots, return_ctype=True)
         wp.launch(
-            _compact,
-            dim=(n, k),
+            _select_neighbors,
+            dim=(n, block_size),
+            block_dim=block_size,
             inputs=[
+                wp.from_torch(positions.contiguous(), dtype=wp.vec3, return_ctype=True),
+                wp.from_torch(batch.contiguous(), return_ctype=True),
+                cutoff**2,
+                k,
+                -1,
                 slot_array,
-                wp.from_torch(ends, return_ctype=True),
-                wp.from_torch(edges, return_ctype=True),
+                wp.from_torch(counts, return_ctype=True),
             ],
             stream=stream,
         )
-    return edges
+        ends = torch.cumsum(counts, dim=0, dtype=torch.int32)
+        total = int(ends[-1])
+        edges = batch.new_empty((2, total))
+        if total:
+            wp.launch(
+                _compact,
+                dim=(n, k),
+                inputs=[
+                    slot_array,
+                    wp.from_torch(ends, return_ctype=True),
+                    wp.from_torch(edges, return_ctype=True),
+                ],
+                stream=stream,
+            )
+        return edges
+
+
+@torch.no_grad()
+def open_matrix(positions, batch, cutoff, k, block_size=64, fill_value=-1):
+    """Zero-sync fixed-shape (N, k) neighbor matrix for batch-sorted FP32 CUDA positions."""
+    n = len(positions)
+    if n == 0:
+        return (
+            torch.empty((0, k), dtype=torch.int32, device=positions.device),
+            torch.empty(0, dtype=torch.int32, device=positions.device),
+        )
+    wp.init()
+    with torch.cuda.device(positions.device):
+        stream = wp.stream_from_torch(torch.cuda.current_stream(positions.device))
+        slots = torch.empty((n, k), dtype=torch.int32, device=positions.device)
+        counts = torch.empty(n, dtype=torch.int32, device=positions.device)
+        wp.launch(
+            _select_neighbors,
+            dim=(n, block_size),
+            block_dim=block_size,
+            inputs=[
+                wp.from_torch(positions.contiguous(), dtype=wp.vec3, return_ctype=True),
+                wp.from_torch(batch.contiguous(), return_ctype=True),
+                cutoff**2,
+                k,
+                int(fill_value),
+                wp.from_torch(slots, return_ctype=True),
+                wp.from_torch(counts, return_ctype=True),
+            ],
+            stream=stream,
+        )
+        return slots, counts
