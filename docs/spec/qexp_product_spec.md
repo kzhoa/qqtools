@@ -274,6 +274,12 @@ write eligibility expires; local PID or runtime-path observations cannot shorten
 failed migration must not mark the project migrated or release or overwrite resources belonging to
 another project.
 
+For the 1.3.35 historical bridge, importing a drained schema-6 Project which
+still needs the 1.3.15 capabilities establishes the machine binding and defers
+agent startup. Run the participant-attested activation on that binding. The
+read-only check can report blockers without replaying local registration work.
+Normal enrollment continues to require a supported active Project.
+
 ## Machine setup, Project enrollment, and image reuse
 
 One local MachineRuntime owns one random runtime ID, one mutable global `agent.name`, one global
@@ -2615,7 +2621,8 @@ shell-safe continuation command.
 - `qexp admin upgrade status | advance [--project PATH]`
 - `qexp admin upgrade pause | plan | apply | validate | resume --project PATH`
 - `qexp admin migrate schema --project PATH --to-schema 6`
-- `qexp admin migrate schema6 {check|start|status|attest|resume} --project PATH`
+- `qexp admin migrate schema6 {check|start|status|attest|resume} --project PATH [--group-ready-members]`
+- `qexp admin migrate log --project PATH --machine NAME --task-id TASK --attempt-number NUMBER`
 
 Project repair follows the durable full-audit contract in
 [qexp resumable maintenance](qexp_maintenance.md). `admin repair` keeps its

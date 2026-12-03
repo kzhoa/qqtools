@@ -5386,3 +5386,35 @@ receipts. Version 2 remains supported for ordinary runtimes. A live agent must a
 recovery support in its local process identity before the transition. Local commits compare
 the target row and retain concurrent peer changes. A short, nonblocking local lock acquisition
 separates those commits from potentially stalled Project filesystem access.
+
+## Historical Attempt log readiness
+
+The bridge first pins each verified owner at registration protocol
+`qexp-registration-replacement-v1+standard-logs`. Replacement preserves the
+slot protocol. Enrollment starts after earlier migrations have completed. The
+bridge checkpoint occupies an extension field in the canonical upgrade journal.
+Released coordinators preserve that field and continue to own the same cursors
+for historical migrations as upgraded coordinators. A 1.3.34 process cannot renew a pinned slot even within the
+same generation. The scanner verifies one slot under the registration lock
+and restarts the roster pass on insertion or removal.
+
+The bridge records the writer fence in `schema/version.json` as required
+capability `standard-attempt-logs-v1`. A completed
+`schema/attempt-log-readiness.json` binds the Project identity to the
+current inventory generation in
+`schema/attempt-log-generation.json`. Replaying an earlier completion receipt
+after invalidation cannot restore readiness. Missing, unreadable or mismatched evidence leaves the
+Project unverified. Before publishing an unsafe Attempt reference, a bridge
+writer atomically marks the inventory pending under the log-generation lock.
+Inventory completion takes the same lock. Status reads fixed-size metadata.
+
+A standard shared reference denotes `logs/TASK/ATTEMPT.log` in the Project.
+An Attempt that reached process creation requires a regular shared file even
+when its references are empty. Bridge-created claims declare the shared log
+layout at creation, so the brief interval between launch authorization and
+opening stdout does not invalidate a verified inventory. Historical claims
+without this declaration require log evidence after authorization. A custom reference or symlink blocks completion.
+For historical machine-private files, the execution machine verifies an
+independent file-identity witness and authorization for this Project before
+writing shared bytes. A conflict at the canonical destination preserves both
+the existing file and the original reference.

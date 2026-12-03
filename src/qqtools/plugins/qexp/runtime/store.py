@@ -168,7 +168,14 @@ def _atomic_replace_json(
             io_step_observer("replace")
         check_mutation_fence(path)
         replace_started = True
-        os.replace(temporary, path)
+        if path.parent.parent.name == "attempts" and path.suffix == ".json":
+            from .attempt_logs import attempt_write_guard
+
+            with attempt_write_guard(path, json.loads(encoded)):
+                check_mutation_fence(path)
+                os.replace(temporary, path)
+        else:
+            os.replace(temporary, path)
         replace_completed = True
         if io_step_observer is not None:
             io_step_observer("directory_fsync")
@@ -321,6 +328,17 @@ def create_if_absent(path: Path, value: dict[str, Any]) -> None:
     _require_migration_json_io_authorization()
     check_mutation_fence(path)
     path.parent.mkdir(parents=True, exist_ok=True)
+    encoded = persisted_json_bytes(value)
+    if path.parent.parent.name == "attempts" and path.suffix == ".json":
+        from .attempt_logs import attempt_write_guard
+
+        with attempt_write_guard(path, json.loads(encoded)):
+            _create_json_exclusively(path, encoded)
+    else:
+        _create_json_exclusively(path, encoded)
+
+
+def _create_json_exclusively(path: Path, encoded: bytes) -> None:
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
     try:
         check_mutation_fence(path)
@@ -328,7 +346,6 @@ def create_if_absent(path: Path, value: dict[str, Any]) -> None:
     except FileExistsError as exc:
         raise CASConflict(f"Record already exists: {path}") from exc
     try:
-        encoded = persisted_json_bytes(value)
         os.write(fd, encoded)
         with diagnostic_span("store.fsync"):
             os.fsync(fd)

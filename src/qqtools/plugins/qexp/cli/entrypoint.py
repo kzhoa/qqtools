@@ -237,6 +237,7 @@ def _validate_machine_assertion(args: argparse.Namespace) -> None:
         "admin_repair",
         "admin_migrate_schema",
         "admin_migrate_agent",
+        "admin_migrate_log",
         "admin_migrate_schema6_attest",
     }:
         return

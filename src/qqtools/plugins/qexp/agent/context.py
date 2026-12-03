@@ -652,12 +652,14 @@ class MachineRuntime:
         *,
         enabled: bool = True,
         adopt_existing: bool = False,
+        is_legacy_import: bool = False,
     ) -> tuple[ProjectBinding, bool]:
         return self.registration.ensure_binding(
             shared_root,
             machine_name,
             enabled=enabled,
             adopt_existing=adopt_existing,
+            is_legacy_import=is_legacy_import,
         )
 
     def _recover_removed_consumer_locked(
@@ -864,12 +866,14 @@ class MachineRuntime:
         *,
         enabled: bool = True,
         adopt_existing: bool = False,
+        is_legacy_import: bool = False,
     ) -> ProjectBinding:
         binding, is_added = self.ensure_binding(
             shared_root,
             machine_name,
             enabled=enabled,
             adopt_existing=adopt_existing,
+            is_legacy_import=is_legacy_import,
         )
         if not is_added:
             raise ValueError(f"project {binding.project_id!r} is already registered.")

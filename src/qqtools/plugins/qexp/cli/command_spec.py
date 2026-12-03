@@ -259,6 +259,7 @@ def _detailed_help(parser: argparse.ArgumentParser, spec: CommandSpec) -> str:
             "qexp admin migrate schema6 attest --project PATH --machine NAME "
             "--activation-id ID --confirm-clients-stopped"
         ),
+        "admin_migrate_log": "qexp admin migrate log --project PATH --machine NAME --task-id TASK --attempt-number 1",
         "admin_migrate_agent": "qexp admin migrate agent --project PATH --machine NAME",
     }
     example = example_overrides.get(spec.handler, " ".join((parser.prog, *positional, *required_options)))

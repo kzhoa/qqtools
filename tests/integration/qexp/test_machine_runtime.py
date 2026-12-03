@@ -685,6 +685,14 @@ def test_migrate_project_imports_legacy_reservation_and_marks_machine_runtime(tm
     binding = migrate_project(runtime, cfg)
 
     assert binding.enabled
+    from qqtools.plugins.qexp.agent.inventory import load_inventory
+
+    revision, entries = load_inventory(runtime, require_initialized=False)
+    assert [(item.project_id, item.shared_root, item.name_override) for item in entries] == [
+        (binding.project_id, cfg.shared_root, cfg.machine_name)
+    ]
+    assert migrate_project(runtime, cfg) == binding
+    assert load_inventory(runtime, require_initialized=False) == (revision, entries)
     assert reserved_gpu_ids(runtime.root) == {0}
     assert reserved_gpu_ids(cfg.runtime_root) == set()
     imported = read_json(runtime.paths["provisional"] / f"{provisional['reservation']['reservation_id']}.json")

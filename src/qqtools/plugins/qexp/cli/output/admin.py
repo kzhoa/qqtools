@@ -229,6 +229,7 @@ def _render_upgrade_registry(result: Mapping[str, Any], _presentation: Mapping[s
     aggregate_state = result.get("aggregate_state", "pending" if result.get("projects") else "complete")
     summary = _details(
         (
+            ("Installed qqtools", result.get("installed_version")),
             ("Action", result.get("action")),
             ("Outcome", result.get("outcome")),
             ("Reason", result.get("reason")),
@@ -249,6 +250,13 @@ def _render_upgrade_registry(result: Mapping[str, Any], _presentation: Mapping[s
         lines.append("No registered Projects." if not inaccessible else "No accessible Projects.")
         return "\n".join(lines)
     lines.append(_upgrade_table(projects, nested=True))
+    for project in projects:
+        logs = _upgrade_status(project, nested=True).get("attempt_logs")
+        if logs:
+            lines.append(
+                f"{project.get('project_id')} Attempt logs: {logs.get('state')} {logs.get('reason', '')}".rstrip()
+            )
+
     lines.extend(_upgrade_detail_lines(projects, nested=True))
     return "\n".join(lines)
 
@@ -273,7 +281,9 @@ def _render_upgrade_advance(result: Mapping[str, Any], _presentation: Mapping[st
         lines.append(f"Inaccessible: {item.get('project_id')}: {item.get('error') or item.get('reason')}")
     if not result["projects"]:
         lines.append(
-            "All registered Projects are complete." if result.get("all_roots_complete") else "No Projects advanced."
+            "No registered Project has a pending migration slice. Check upgrade status for data readiness."
+            if result.get("all_roots_complete")
+            else "No Projects advanced."
         )
         return "\n".join(lines)
     lines.append(_upgrade_table(result["projects"], nested=False))
@@ -338,12 +348,14 @@ def _render_upgrade_project(result: Mapping[str, Any], _presentation: Mapping[st
         result.get("action", "upgrade"),
         result.get("outcome", result.get("state", result.get("aggregate_state", "completed"))),
         (
+            ("Installed qqtools", result.get("installed_version")),
             ("Project", result.get("project_id")),
             ("State", result.get("state")),
             ("Phase", result.get("phase")),
             ("Progress", _progress_summary(result)),
             ("Pending", result.get("pending")),
             ("Admission blocked", result.get("admission_blocked")),
+            ("Attempt logs", result.get("attempt_logs")),
             ("Blockers", result.get("blockers")),
             ("Reason", result.get("reason")),
             ("Next action", result.get("next_action")),
@@ -376,6 +388,8 @@ def _render_schema6(result: Mapping[str, Any], _presentation: Mapping[str, objec
         ("Source schema", result.get("source_schema", result.get("from_schema"))),
         ("Target schema", result.get("target_schema", result.get("to_schema"))),
         ("Activation ID", result.get("activation_id")),
+        ("Participants", result.get("participants")),
+        ("Attested machines", sorted(result["attestations"]) if "attestations" in result else None),
         ("Capabilities", result.get("capabilities")),
         ("Blockers", result.get("blockers")),
         ("Destructive boundary", result.get("destructive_boundary")),

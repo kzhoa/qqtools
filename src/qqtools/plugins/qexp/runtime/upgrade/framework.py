@@ -15,6 +15,7 @@ from ...runtime.paths import shared_paths
 from ...runtime.records import utc_now
 from ...runtime.store import atomic_replace, migration_json_io_guard, read_json
 from ...upgrade_progress import _accepted_progress_pair, semantic_delta, validate_progress_evidence
+from .attempt_logs import StandardAttemptLogsMigration
 from .contracts import (
     DeterministicUpgradeError,
     MigrationPhase,
@@ -119,6 +120,7 @@ DEFAULT_MIGRATIONS = MigrationRegistry(
         GroupWorkingSetMigration(),
         RegistrationV3Migration(),
         TaskDependenciesV2Migration(),
+        StandardAttemptLogsMigration(),
     ]
 )
 
@@ -316,12 +318,27 @@ def _load_journal(cfg: RootConfig) -> dict[str, Any] | None:
         raise DeterministicUpgradeError(f"qexp upgrade journal is malformed: {path}")
     if upgrade.get("project_id") != _project_id(cfg):
         raise DeterministicUpgradeError("qexp upgrade journal targets a different project")
+    bridge = upgrade.pop("standard_attempt_log_migration", None)
+    if bridge is not None:
+        name = StandardAttemptLogsMigration.spec.name
+        if not isinstance(bridge, dict) or bridge.get("name") != name or name in upgrade["migrations"]:
+            raise DeterministicUpgradeError("malformed bridge migration checkpoint")
+        upgrade["migrations"][name] = bridge
     return value
 
 
 def _save_journal(cfg: RootConfig, journal: dict[str, Any]) -> None:
     journal["upgrade"]["revision"] = int(journal["upgrade"].get("revision", 0)) + 1
     journal["upgrade"]["updated_at"] = utc_now()
+    # Released coordinators preserve extension fields but resolve every key in
+    # migrations. One atomic journal keeps their cursors, pause and repair
+    # authoritative even when new historical work appears during rollout.
+    upgrade = journal["upgrade"]
+    name = StandardAttemptLogsMigration.spec.name
+    if name in upgrade["migrations"]:
+        migrations = dict(upgrade["migrations"])
+        bridge = migrations.pop(name)
+        journal = {"upgrade": {**upgrade, "migrations": migrations, "standard_attempt_log_migration": bridge}}
     atomic_replace(_journal_path(cfg), journal)
 
 
@@ -575,6 +592,14 @@ class UpgradeCoordinator:
                 for plugin in self.registry.values()
                 if plugin.spec.name not in known_names and _is_applicable(plugin, self.cfg)
             ]
+            if (
+                drifted
+                or upgrade["pause"].get("state")
+                or upgrade.get("repair")
+                or any(item.get("state") != "completed" for item in upgrade["migrations"].values())
+                or any(not isinstance(plugin, StandardAttemptLogsMigration) for plugin in additions)
+            ):
+                additions = [plugin for plugin in additions if not isinstance(plugin, StandardAttemptLogsMigration)]
             if additions or drifted:
                 for name in drifted:
                     item = upgrade["migrations"][name]
@@ -597,6 +622,8 @@ class UpgradeCoordinator:
                 continue
             if _is_applicable(plugin, self.cfg):
                 applicable.append(plugin)
+        if any(not isinstance(plugin, StandardAttemptLogsMigration) for plugin in applicable):
+            applicable = [plugin for plugin in applicable if not isinstance(plugin, StandardAttemptLogsMigration)]
         if not applicable:
             return None
         journal = _empty_journal(self.cfg)

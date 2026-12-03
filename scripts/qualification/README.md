@@ -117,3 +117,27 @@ for the host-global scheduler lock. This qualifies same-host multi-process
 ordering, not cross-host filesystem semantics or installed-wheel delivery. No production
 machine runtime is used. Cleanup releases the test workload, stops owned agents,
 and removes only tmux servers under the probe's isolated socket directory.
+
+## Historical upgrade bridge
+
+Install the released wheels in separate environments. Build and install the
+1.3.35 candidate wheel in another environment. The command creates disposable
+Projects, launches actual runner children, and propels the historical drained
+activation through the installed CLI. The 1.3.34 live workload uses a logical
+GPU allocation and executes a CPU-only process. The original process must exit
+successfully after the machine agent switches versions.
+
+```sh
+python scripts/qualification/qexp_historical_activation.py \
+  --schema5-python /path/to/1.2.30/bin/python \
+  --legacy-agent-python /path/to/1.3.7/bin/python \
+  --schema6-python /path/to/1.3.14/bin/python \
+  --activation-python /path/to/1.3.15/bin/python \
+  --member-activation-python /path/to/1.3.17/bin/python \
+  --rolling-source-qexp /path/to/1.3.34/bin/qexp \
+  --candidate-qexp /path/to/candidate/bin/qexp
+```
+
+The 1.2.30 positive log case captures the original runner file descriptor at
+launch and grants publication to its Project. The negative case withholds the
+grant. These cases exercise different data states of the same released package.

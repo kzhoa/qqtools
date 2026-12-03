@@ -1,7 +1,7 @@
 ---
 doc_type: spec
 status: active
-updated_at: 2026-11-19
+updated_at: 2026-12-03
 archived_at:
 ---
 
@@ -724,7 +724,7 @@ then use `qexp --project PROJECT_ROOT admin repair --retry-intervention` to
 create a successor audit with a fresh source capture. This preserves the blocked
 legacy descriptor as evidence and does not discard Task or Attempt truth.
 
-## Upgrade an existing schema-6 root to qqtools 1.3.15
+## Activate the 1.3.15 capabilities on an existing schema-6 root
 
 Perform these steps one project at a time. `MACHINE_RUNTIME_ROOT` is required only when the
 machine runtime is not at qexp's default location.
@@ -770,7 +770,22 @@ machine runtime is not at qexp's default location.
 
    Success requires `phase: completed`. If interrupted, use `admin migrate schema6 status`, correct the
    reported blocker, collect fresh attestations, and rerun `resume` with the same activation ID.
-7. Before returning the project to service, verify and repair its derived ready projection:
+7. On 1.3.35, select the separate Group member activation while clients are drained.
+   A session started in 1.3.16–1.3.17 retains its original ID. Collect a fresh
+   owner-bound attestation from each machine for this session. Repeat resume until
+   the bounded build and audit finish with `phase=completed` and an active projection.
+
+   ```bash
+   qexp --project PROJECT_ROOT admin migrate schema6 check --group-ready-members
+   qexp --project PROJECT_ROOT admin migrate schema6 start --group-ready-members
+   qexp --project PROJECT_ROOT admin migrate schema6 status --group-ready-members
+   qexp --project PROJECT_ROOT --machine MACHINE_NAME admin migrate schema6 attest \
+     --group-ready-members --activation-id MEMBER_ACTIVATION_ID --confirm-clients-stopped
+   qexp --project PROJECT_ROOT admin migrate schema6 resume \
+     --group-ready-members --activation-id MEMBER_ACTIVATION_ID
+   ```
+
+8. Before returning the project to service, verify and repair its derived ready projection:
 
    ```bash
    qexp --project PROJECT_ROOT admin check --format json
@@ -779,27 +794,119 @@ machine runtime is not at qexp's default location.
 
    Repeat verify or repair while `complete=false` or
    `group_ready_members.verification.state` is `building`. Continue only after verification is
-   completed and healthy; treat `blocked` or `degraded` as a blocker that requires diagnosis. Use
+   completed and healthy, with both `ready_index.state=active` and
+   `group_ready_members.state=active`. Run `admin check`
+   after each repair slice to inspect the ready projection independently of
+   other background work. Treat `blocked` or `degraded` as a blocker. Use
    `--max-work-items 1` when a deliberately small maintenance slice is required.
 
-8. Restart agents and clients after the activation is complete and the ready index is active.
+9. A drained 1.3.14–1.3.17 registry can predate MachineRuntime identities.
+   Keep that runtime directory intact. Once all its registered Projects have been
+   drained and attested and local obligations reconciled, initialize a fresh
+   root on the same machine and register each enabled Project under its original
+   name. Preserve disabled bindings as disabled. Use the new root for subsequent
+   agent and Project commands.
+
+   ```bash
+   qexp --machine-runtime-root NEW_MACHINE_ROOT init --machine MACHINE_NAME --yes
+   qexp --machine-runtime-root NEW_MACHINE_ROOT project register PROJECT_ROOT --machine MACHINE_NAME
+   ```
+
+10. Restart the machine agents. Verify Project log readiness with `admin upgrade status`
+   and submit a Task using `qexp submit --no-activate -- true` before returning clients to service.
 
 ## Historical migration support matrix
 
-The CLI consolidation changes where these operations are found; it does not retire any historical
-migration protocol. The supported-version review retains all three entries because released source
-and recovery obligations still require distinct prerequisites:
+The owner approved the bridge-only sources below on 2026-12-03. The target
+columns record the support decision. Installed-artifact qualification is required
+before publishing either target. Classify each Project and each machine by
+persisted state, including data carried forward across package upgrades.
+Where several rows apply, complete every applicable procedure.
 
-| Source state | Retained command | Reason and operator path |
-| --- | --- | --- |
-| Drained schema-5 Project | `qexp admin migrate schema --project PATH --to-schema 6` | This is the only supported one-way conversion to schema 6. Active claims or running Attempts block it. |
-| Schema-6 root missing the 1.3.15 capabilities | `qexp admin migrate schema6 {check|start|status|attest|resume} --project PATH` | This remains the drained, participant-attested activation path; it is not an online coordinator migration. |
-| Project with legacy per-Project agent metadata | `qexp admin migrate agent --project PATH --machine NAME` | This remains the protected ownership-preserving import path and keeps runner/terminal recovery ordering. |
+| Source package and actual data | Direct to 1.3.35 | Direct to 1.4.0 | Procedure and observable completion |
+| --- | --- | --- | --- |
+| Schema 5, introduced in 1.2.30, still present on disk | Bridge | Via bridge | Drain all participants. Run `admin migrate schema --project PATH --machine NAME --to-schema 6`, then complete the schema-6 activation below. Verify the ready projection with `admin check` before restarting clients. |
+| Schema 6 from 1.3.0 onward, missing the 1.3.15 capabilities, no activation journal | Bridge | Via bridge | Follow the drained procedure above. Read-only `check` must report no blockers. Run `start`, attest on every listed machine, then `resume`. Verify `completed` and a healthy ready projection. |
+| Any source carrying an unfinished schema-6 activation | Bridge | Via bridge | Run `admin migrate schema6 status --project PATH --format json`. Use its original activation ID and participant list. Collect missing or newly required attestations. Resume and verify as above. |
+| Missing or unfinished 1.3.16–1.3.17 Group member activation | Bridge | Via bridge | Use the separate `--group-ready-members` session above. Confirm the active projection and a committed submission. |
+| Per-Project agent runtime from before 1.3.8, including data retained across later installations | Bridge | Via bridge | On the owner machine run `admin migrate agent --project PATH --machine NAME`. Inspect the binding with `project list`. After agent startup verify the original Attempt reaches its terminal outcome without a replacement launch. |
+| Attempt using the standard machine-local log from 1.2.30–1.2.32 | Verified with an independent execution witness and sharing grant; blocked without either | Via bridge | Verify on the execution machine. Completion requires reading the original bytes using top-level `logs` after conversion. |
+| Standard private 1.2.30–1.2.32 log with only the released pathname and terminal manifest | Blocked, execution witness unavailable | Via bridge, still blocked until evidence exists | The owner confirmed these installations have no independent witness. Keep the original bytes and reference. Inspect the named Attempt in the migration blocker. |
+| Attempt with a custom reference, including a nonstandard name under shared logs | Unsupported for automatic conversion | Unsupported | Report the Task and Attempt. Preserve the reference and logs. The Project cannot obtain log readiness while the reference remains. |
+| Current Project with all required protocols, shared log references and no unfinished bridge-only work, including a Project prepared by 1.3.35 | Direct candidate | Direct candidate | Each target must verify Project identity and a current fenced generation covering every historical Attempt, or establish this evidence during its own upgrade. Validate the ready projection and use `logs` on a historical Attempt with known output. The installed bridge was exercised with a released 1.3.34 runner. Direct 1.4.0 qualification remains pending. |
+| Batch-era data predating schema 5 | Unsupported | Unsupported | Preserve the archive. The schema-5 converter accepts only the Group/Task/Attempt format. |
 
-No evidence currently proves that the supported source range or recovery obligations have ended.
-Removing one of these commands therefore requires a later supported-version decision that updates
-implementation, tests, and this guide together. The consolidated `admin upgrade` family remains the
-separate machine-rolling path for protocols that explicitly qualify for it.
+The installed 1.3.35 candidate qualified drained Projects from 1.2.30,
+1.3.7, 1.3.14, 1.3.15 and 1.3.17 through committed submission, an active
+ready index and a generation-bound log receipt. The 1.3.17 case resumed the
+released Group member activation ID and allowed the 1.3.34 registration
+backfill to finish across a bridge renewal. The 1.3.34 live case used two
+MachineRuntimes and retained the original training PID through terminal
+reconciliation. These checks ran on a local Linux filesystem.
+
+An unfinished submission, active claim, reservation or operation reported
+by the drained check must be reconciled by its source owner before starting
+that procedure. For a rolling 1.3.34 Project, preserve the active runner and
+all upgrade journals; a peer may still be completing a released migration.
+Verify the original Attempt's terminal result and the outcome of any retained
+operation before declaring the Project ready.
+
+Run `qexp project list` and `qexp admin upgrade status --format json` on each
+participating machine. Record its package version, Project identity and root,
+reachability, migration phase, missing participants and observed completion
+separately. Discovery covers the local registered roots. Keep an inaccessible
+root pending and inspect it once storage is mounted. Inventory archived Projects
+separately and apply the same table before reenrollment. A returning machine
+must inspect its own runtime and outstanding operations before resuming writes.
+A successful package installation or agent restart alone cannot certify Project
+data, archived roots or another machine's runtime.
+
+During the 1.3.34 rolling upgrade, a verified owner running 1.3.35 commits
+a permanent write-protocol discriminator for its own machine on renewal after
+the Project has completed earlier migration journals.
+Rolling that machine back to 1.3.34 prevents it from reacquiring write authority.
+Other machines can continue on 1.3.34 until their own upgrade. The Project
+installs the log capability after each slot has a durable fence, then inventories
+Attempts. Keep each upgraded agent on the bridge or a compatible successor.
+
+### Recover a historical standard log on its owner
+
+For 1.2.30–1.2.32 the released path was
+`ORIGINAL_LOCAL_RUNTIME/logs/TASK-ATTEMPT.log`. The released terminal process
+manifest records the child and wrapper identities. It contains no stdout file
+identity. An installation with only that manifest and a pathname cannot
+authenticate a historical file for publication.
+
+Where the execution machine independently witnessed the runner's opened file,
+the owner can authorize publishing its captured bytes to one Project. Store
+the JSON grant in
+`$QEXP_LOG_PUBLICATION_ROOT/PROJECT_ID/ATTEMPT.json` (the default root is
+`~/.qqtools/qexp-log-publications`). The per-Project directory and grant must
+belong to the invoking user, with modes 0700 and 0600 respectively. Include
+integer `version` 1, `authorization` equal to `publish_standard_stdout_stderr`,
+the original `project_id`, `shared_root`, `task_id`, `attempt_id`, execution
+`machine`, its `host_id` (machine-id), and the absolute standard `source`.
+The `file_identity` array holds the witnessed device, inode, final byte length
+and nanosecond ctime. `sha256` is the lowercase digest of those final bytes.
+Derive these facts from trusted execution evidence. Hashing the current
+pathname alone cannot recover the witness.
+
+For a terminal Attempt, run the following on its original machine. For a
+schema-5 Project first drain all participants as required for schema cutover.
+Repeat on the other execution machines for a multi-machine Project.
+
+```bash
+qexp admin migrate log --project PROJECT_ROOT --machine MACHINE_NAME \
+  --runtime-root ORIGINAL_LOCAL_RUNTIME --task-id TASK --attempt-number NUMBER
+qexp logs --project PROJECT_ROOT TASK --attempt NUMBER > recovered.log
+```
+
+Compare the redirected bytes to the original digest. Interrupted publication
+can be rerun with the same grant. The command preserves an existing destination
+with different bytes. Missing owner evidence, a custom reference or a conflict
+requires investigation of the named Attempt. After repair, run
+`qexp admin upgrade advance --project PROJECT_ROOT` and inspect
+`attempt_logs.state` using `qexp admin upgrade status --project PROJECT_ROOT --format json`.
 
 ## Older schema-5 projects
 
@@ -809,8 +916,21 @@ Schema-5 roots use a different, one-way migration. They must be drained before c
 qexp admin migrate schema --project PROJECT_ROOT --machine MACHINE_NAME --to-schema 6
 ```
 
-After the schema-5 migration, follow the schema-6 capability-upgrade procedure when targeting
-qqtools 1.3.15.
+If the root still has per-Project machine metadata (the normal 1.2.30–1.2.33
+layout), import it on each owner machine before capability activation. Initialize
+a machine-global runtime only on a machine that has never had one. Preserve
+the old runtime and pass its original location if it was customized:
+
+```bash
+qexp admin migrate agent --project PROJECT_ROOT --machine MACHINE_NAME --runtime-root ORIGINAL_LOCAL_RUNTIME
+```
+
+On a root missing the CPU-lane capability this returns the active ownership
+migration with `outcome=waiting` and defers agent startup. Run the schema-6
+capability procedure while the clients remain stopped. If a schema-5 conversion
+is interrupted around either root rename, rerun the same schema command against
+the original path. Preserve its sibling journal, staging directory and backup.
+Recovery verifies the saved manifests before committing the replacement.
 
 ## Quick decision table
 

@@ -15,6 +15,10 @@ from .paths import machine_registration_path, shared_paths
 
 TARGET_REGISTRATION_VERSION = 3
 REGISTRATION_PROTOCOL = "qexp-registration-replacement-v1"
+# QQTOOLS-COMPAT-0028: released v3 writers validate this discriminator on
+# renewal, adoption and rollback under the same registration/machine locks.
+BRIDGE_REGISTRATION_PROTOCOL = "qexp-registration-replacement-v1+standard-logs"
+REGISTRATION_PROTOCOLS = frozenset({REGISTRATION_PROTOCOL, BRIDGE_REGISTRATION_PROTOCOL})
 RECOVERY_PROTOCOL = "qexp-local-responsibility-v1"
 # QQTOOLS-COMPAT-0024: only the pinned source package formats may enter conversion.
 SOURCE_REGISTRATION_VERSIONS = frozenset({1, 2})
@@ -81,7 +85,7 @@ def validate_registration(
     if (
         type(record.get("protocol_version")) is not int
         or record.get("protocol_version") != TARGET_REGISTRATION_VERSION
-        or record.get("registration_protocol") != REGISTRATION_PROTOCOL
+        or record.get("registration_protocol") not in REGISTRATION_PROTOCOLS
     ):
         raise RuntimeError("project machine registration has an unsupported registration protocol.")
     if record.get("recovery_protocol") not in {None, RECOVERY_PROTOCOL}:
@@ -121,7 +125,7 @@ def has_recovery_protocol(record: dict[str, Any]) -> bool:
     if version == TARGET_REGISTRATION_VERSION:
         return (
             record.get("protocol_version") == TARGET_REGISTRATION_VERSION
-            and record.get("registration_protocol") == REGISTRATION_PROTOCOL
+            and record.get("registration_protocol") in REGISTRATION_PROTOCOLS
             and record.get("recovery_protocol") == RECOVERY_PROTOCOL
         )
     return False

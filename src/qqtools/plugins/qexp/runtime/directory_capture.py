@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+from contextlib import contextmanager
 from pathlib import Path
 
 
@@ -35,15 +36,9 @@ _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
 _DOT_ENTRY_LIMIT = 2
 
 
-def read_directory_entry(path: Path, offset: int) -> tuple[str | None, int]:
-    """Read one directory entry after ``offset`` without following symlinks.
-
-    The returned offset is the ``telldir`` cookie after the returned entry, or
-    the end-of-directory cookie when no entry remains. Every invocation owns
-    and closes its directory stream so persisted cursors never retain process
-    resources across maintenance slices.
-    """
-
+@contextmanager
+def directory_stream(path: Path, offset: int = 0):
+    """Hold a Linux directory stream across bounded inventory turns."""
     if type(offset) is not int or not 0 <= offset <= (1 << 63) - 1:
         raise ValueError("directory cursor offset must be a non-negative integer")
     descriptor = -1
@@ -59,29 +54,7 @@ def read_directory_entry(path: Path, offset: int) -> tuple[str | None, int]:
         descriptor = -1
         if offset:
             _LIBC.seekdir(stream, ctypes.c_long(offset))
-        skipped = 0
-        while True:
-            ctypes.set_errno(0)
-            item = _LIBC.readdir(stream)
-            if not item:
-                error = ctypes.get_errno()
-                if error:
-                    raise OSError(error, os.strerror(error), os.fspath(path))
-                return None, int(_LIBC.telldir(stream))
-            raw_name = bytes(item.contents.d_name).split(b"\0", 1)[0]
-            try:
-                name = os.fsdecode(raw_name)
-            except UnicodeDecodeError as exc:
-                raise ValueError("directory entry name is not valid filesystem text") from exc
-            new_offset = int(_LIBC.telldir(stream))
-            if name in {".", ".."}:
-                skipped += 1
-                if skipped > _DOT_ENTRY_LIMIT:
-                    raise RuntimeError("directory returned more than two dot entries")
-                continue
-            if not name or "/" in name or "\x00" in name:
-                raise ValueError("directory entry name is invalid")
-            return name, new_offset
+        yield lambda: _next_entry(path, stream)
     finally:
         if stream is not None:
             _LIBC.closedir(stream)
@@ -89,4 +62,33 @@ def read_directory_entry(path: Path, offset: int) -> tuple[str | None, int]:
             os.close(descriptor)
 
 
-__all__ = ["read_directory_entry"]
+def _next_entry(path, stream):
+    skipped = 0
+    while True:
+        ctypes.set_errno(0)
+        item = _LIBC.readdir(stream)
+        if not item:
+            error = ctypes.get_errno()
+            if error:
+                raise OSError(error, os.strerror(error), os.fspath(path))
+            return None, int(_LIBC.telldir(stream))
+        raw_name = bytes(item.contents.d_name).split(b"\0", 1)[0]
+        try:
+            name = os.fsdecode(raw_name)
+        except UnicodeDecodeError as exc:
+            raise ValueError("directory entry name is not valid filesystem text") from exc
+        new_offset = int(_LIBC.telldir(stream))
+        if name in {".", ".."}:
+            skipped += 1
+            if skipped > _DOT_ENTRY_LIMIT:
+                raise RuntimeError("directory returned more than two dot entries")
+            continue
+        if not name or "/" in name or "\x00" in name:
+            raise ValueError("directory entry name is invalid")
+        return name, new_offset
+
+
+def read_directory_entry(path: Path, offset: int) -> tuple[str | None, int]:
+    """Read one entry from an unchanged directory generation, then release the stream."""
+    with directory_stream(path, offset) as advance:
+        return advance()

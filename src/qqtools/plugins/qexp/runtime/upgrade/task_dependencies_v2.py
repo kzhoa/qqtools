@@ -24,6 +24,7 @@ from ...runtime.protocol_compatibility import (
     SUPPORTED_REQUIRED_CAPABILITIES,
     TASK_DEPENDENCIES_CAPABILITY,
     TASK_DEPENDENCIES_V2_CAPABILITY,
+    meets_writer_floor,
 )
 from ...runtime.records import utc_now
 from ...runtime.store import atomic_replace, read_json
@@ -32,21 +33,6 @@ from .contracts import DeterministicUpgradeError, MigrationPlugin, MigrationSpec
 TASK_DEPENDENCIES_V2_TARGET_PROTOCOL = "metadata:task-dependencies-v2"
 TASK_DEPENDENCIES_V2_WRITER_FLOOR = "1.3.27"
 _MAX_RECORD_BYTES = 64 * 1024
-
-
-def _version_tuple(value: object) -> tuple[int, ...] | None:
-    if not isinstance(value, str):
-        return None
-    pieces = value.split(".")
-    if not pieces or any(not piece.isdecimal() for piece in pieces):
-        return None
-    return tuple(int(piece) for piece in pieces)
-
-
-def _meets_floor(value: object) -> bool:
-    candidate = _version_tuple(value)
-    floor = _version_tuple(TASK_DEPENDENCIES_V2_WRITER_FLOOR)
-    return candidate is not None and floor is not None and candidate >= floor
 
 
 def _schema_path(cfg: RootConfig):
@@ -73,7 +59,7 @@ def _capabilities(schema: dict[str, Any]) -> list[str]:
 
 
 def _registration_floor_diagnostic(cfg: RootConfig, *, storage: Any | None = None) -> str | None:
-    if not _meets_floor(__version__):
+    if not meets_writer_floor(__version__, TASK_DEPENDENCIES_V2_WRITER_FLOOR):
         return f"installed qqtools {__version__!r} is below {TASK_DEPENDENCIES_V2_WRITER_FLOOR}"
     machines = shared_paths(cfg.shared_root)["machines"]
     try:
@@ -103,7 +89,7 @@ def _registration_floor_diagnostic(cfg: RootConfig, *, storage: Any | None = Non
                 expires_at = parse_utc(registration.get("eligibility_expires_at"))
                 if expires_at <= datetime.now(timezone.utc):
                     continue
-                if not _meets_floor(registration.get("client_version")):
+                if not meets_writer_floor(registration.get("client_version"), TASK_DEPENDENCIES_V2_WRITER_FLOOR):
                     return f"eligible machine {entry.name!r} has not reported {TASK_DEPENDENCIES_V2_WRITER_FLOOR}"
             except FileNotFoundError:
                 continue

@@ -23,6 +23,7 @@ from ..layout import (
     load_root_config,
     save_machine_record,
     save_machine_registration,
+    validate_legacy_agent_import,
 )
 from ..lease import lease_expiry, load_lease_policy
 from ..runtime.locks import exclusive, machine_lock
@@ -48,6 +49,7 @@ from ..runtime.registration_authority import (
     validate_registration_record,
 )
 from ..runtime.registration_protocol import (
+    BRIDGE_REGISTRATION_PROTOCOL,
     RECOVERY_PROTOCOL,
     REGISTRATION_PROTOCOL,
     TARGET_REGISTRATION_VERSION,
@@ -458,6 +460,8 @@ class MachineRegistration:
                     and current["runtime_instance_id"] == self._current_instance_id()
                     and current["runtime_root"] == str(self.root)
                 )
+                if converted is None and current and current["registration_protocol"] == BRIDGE_REGISTRATION_PROTOCOL:
+                    raise RuntimeError("registration rollback cannot remove a committed machine writer fence")
                 if current is not None and not has_same_snapshot and not is_partial_owner:
                     raise RuntimeError("registration rollback would overwrite a successor; journal retained.")
                 if has_same_snapshot and has_recovery_protocol(current):
@@ -504,9 +508,14 @@ class MachineRegistration:
         *,
         enabled: bool = True,
         adopt_existing: bool = False,
+        is_legacy_import: bool = False,
     ) -> tuple[ProjectBinding, bool]:
         """Persist one binding after project-owned generation and eligibility checks."""
-        cfg = load_root_config(shared_root, machine_name, require_initialized=True)
+        cfg = load_root_config(shared_root, machine_name, require_initialized=not is_legacy_import)
+        if is_legacy_import:
+            if enabled or not adopt_existing:
+                raise ValueError("legacy import requires a disabled binding and explicit adoption.")
+            validate_legacy_agent_import(cfg)
         identity_path = shared_paths(cfg.shared_root)["project"] / "identity.json"
         identity = read_json(identity_path).get("project", {}) if identity_path.exists() else {}
         stable_id = identity.get("project_id")

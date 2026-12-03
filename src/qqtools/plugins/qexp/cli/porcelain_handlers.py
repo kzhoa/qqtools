@@ -244,7 +244,7 @@ def prepare_porcelain_run_request(
             if not has_cpu_lane:
                 raise SubmissionInputError(
                     "--cpu requires the cpu-lane-v1 capability; activate it with "
-                    f"`qexp admin migrate schema6 start --project {selection.path} --capability cpu-lane-v1`."
+                    f"`qexp admin migrate schema6 check --project {shlex.quote(str(selection.path))}`."
                 )
 
         try:

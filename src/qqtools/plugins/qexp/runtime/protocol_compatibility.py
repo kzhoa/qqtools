@@ -11,6 +11,7 @@ import hashlib
 import json
 from typing import Any
 
+STANDARD_ATTEMPT_LOGS_CAPABILITY = "standard-attempt-logs-v1"
 CPU_LANE_CAPABILITY = "cpu-lane-v1"
 TASK_DEPENDENCIES_CAPABILITY = "task-dependencies-v1"
 TASK_DEPENDENCIES_V2_CAPABILITY = "task-dependencies-v2"
@@ -31,6 +32,7 @@ SUPPORTED_READY_WRITERS = frozenset({READY_WRITER_CAPABILITY, CURRENT_READY_WRIT
 SUPPORTED_REQUIRED_CAPABILITIES = frozenset(
     {
         CPU_LANE_CAPABILITY,
+        STANDARD_ATTEMPT_LOGS_CAPABILITY,
         TASK_DEPENDENCIES_CAPABILITY,
         TASK_DEPENDENCIES_V2_CAPABILITY,
         GROUP_READY_MEMBERS_CAPABILITY,
@@ -79,6 +81,7 @@ def manifest_schema_digest(schema: dict[str, Any]) -> str:
             for item in capabilities
             if item
             not in {
+                STANDARD_ATTEMPT_LOGS_CAPABILITY,
                 LOCAL_RECOVERY_CAPABILITY,
                 GROUP_AUTHORITY_CAPABILITY,
                 GROUP_SERVICE_CAPABILITY,
@@ -113,3 +116,18 @@ def matches_released_bootstrap_schema(schema: dict[str, Any], fingerprint: objec
         return False
     original = {key: value for key, value in record.items() if key != "writer_capabilities"}
     return fingerprint == manifest_schema_digest({**schema, "schema": original})
+
+
+def _version_tuple(value: object) -> tuple[int, ...] | None:
+    if not isinstance(value, str):
+        return None
+    pieces = value.split(".")
+    if not pieces or any(not piece.isdecimal() for piece in pieces):
+        return None
+    return tuple(int(piece) for piece in pieces)
+
+
+def meets_writer_floor(value: object, minimum: str) -> bool:
+    candidate = _version_tuple(value)
+    floor = _version_tuple(minimum)
+    return candidate is not None and floor is not None and candidate >= floor

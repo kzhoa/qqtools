@@ -11,7 +11,7 @@ from threading import Event, Thread
 from typing import Any
 
 from ...agent.context import MachineRuntime, ProjectBinding
-from ...runtime.protocol_compatibility import GROUP_WORKING_SET_CAPABILITY
+from ...runtime.protocol_compatibility import GROUP_WORKING_SET_CAPABILITY, STANDARD_ATTEMPT_LOGS_CAPABILITY
 from ...runtime.store import atomic_replace, read_json
 from .framework import UpgradeCoordinator, pending_upgrade_requires_completion
 
@@ -594,9 +594,12 @@ def _advance_registered_upgrades_locked(
         # budget.  This preserves a hard per-pass cap independent of registered-root count.
         status = UpgradeCoordinator(binding.root_config()).status()
         active = next((item for item in status.get("migrations", ()) if item.get("state") != "completed"), {})
-        dedicated = allow_dedicated_budget and active.get("name") == GROUP_WORKING_SET_CAPABILITY
+        dedicated = allow_dedicated_budget and active.get("name") in {
+            GROUP_WORKING_SET_CAPABILITY,
+            STANDARD_ATTEMPT_LOGS_CAPABILITY,
+        }
         if dedicated and results:
-            # One Group conversion slice owns the pass. Rotate towards it on
+            # One dedicated conversion slice owns the pass. Rotate towards it on
             # the next pass after the ordinary work already admitted here.
             break
         if not dedicated and (

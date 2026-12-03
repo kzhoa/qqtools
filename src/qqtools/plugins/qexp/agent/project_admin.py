@@ -366,16 +366,99 @@ def migrate_project(runtime: MachineRuntime | str | Path | None, cfg: RootConfig
     """Move one legacy project into the unique machine-agent runtime."""
     machine_runtime = runtime if isinstance(runtime, MachineRuntime) else MachineRuntime(runtime)
     machine_runtime.ensure_layout()
+    from .inventory import ProjectInventoryEntry, decode_inventory, save_inventory_locked
+
+    with machine_runtime.inventory_guard():
+        try:
+            revision, entries = decode_inventory(read_json(machine_runtime.paths["inventory"]))
+        except FileNotFoundError:
+            revision = 0
+            entries = [
+                ProjectInventoryEntry(
+                    old.project_id, old.shared_root, old.enabled, name_source="explicit", name_override=old.machine_name
+                )
+                for old in machine_runtime.load_registry()[1]
+            ]
+        identity = read_json(cfg.shared_root / "project/identity.json")["project"]
+        candidates = [
+            entry
+            for entry in entries
+            if entry.shared_root == cfg.shared_root or entry.project_id == identity["project_id"]
+        ]
+        if candidates:
+            entry = candidates[0]
+            if (
+                len(candidates) != 1
+                or entry.shared_root != cfg.shared_root
+                or entry.project_id != identity["project_id"]
+                or (entry.name_source == "explicit" and entry.name_override != cfg.machine_name)
+            ):
+                raise ValueError("legacy Project conflicts with the machine inventory")
+        binding = _migrate_project_binding(machine_runtime, cfg, enabled=candidates[0].enabled if candidates else True)
+        if not candidates:
+            entry = ProjectInventoryEntry(
+                binding.project_id,
+                binding.shared_root,
+                binding.enabled,
+                name_source="explicit",
+                name_override=binding.machine_name,
+            )
+            entries.append(entry)
+        if not candidates or not machine_runtime.paths["inventory"].exists():
+            save_inventory_locked(machine_runtime, revision + 1, entries)
+        return binding
+
+
+def _migrate_project_binding(machine_runtime: MachineRuntime, cfg: RootConfig, *, enabled: bool) -> ProjectBinding:
     existing = machine_runtime.matching_binding(cfg)
     if existing is None:
         if not is_legacy_agent_project(cfg):
             raise ValueError("project already uses the machine-agent runtime; use 'qexp project register <PATH>'.")
+        machine = (load_machine_record(cfg) or {}).get("machine", {})
+        identity = read_json(cfg.shared_root / "project" / "identity.json")["project"]
+        project_id = validate_identifier(identity.get("project_id"), "project_id")
+        if project_id in {".", ".."}:
+            raise ValueError("invalid legacy Project identity.")
+        if (
+            not isinstance(machine, dict)
+            or identity.get("shared_root") != str(cfg.shared_root)
+            or machine.get("project_id") != project_id
+            or machine.get("shared_root") != str(cfg.shared_root)
+            or machine.get("machine_name") != cfg.machine_name
+            or machine.get("runtime_root") != str(cfg.runtime_root)
+            or machine.get("hostname", os.uname().nodename) != os.uname().nodename
+        ):
+            raise ValueError("legacy agent machine record does not match this Project, machine and runtime root.")
+        # Preserve the source identity across a crash after binding publication.
+        provisional = ProjectBinding(project_id, cfg.shared_root, cfg.machine_name, enabled=False)
+        with machine_runtime.migration_guard():
+            path = machine_runtime.migration_path(project_id)
+            if path.exists():
+                saved = read_json(path)["migration"]
+                if any(
+                    saved.get(key) != value
+                    for key, value in {
+                        "project_id": project_id,
+                        "shared_root": str(cfg.shared_root),
+                        "machine_name": cfg.machine_name,
+                        "legacy_runtime_root": str(cfg.runtime_root),
+                        "state": "preparing_binding",
+                    }.items()
+                ):
+                    raise RuntimeError("existing migration does not match this legacy binding preparation.")
+                prepared_at = saved["prepared_at"]
+            else:
+                prepared_at = utc_now()
+                _save_migration_state(
+                    machine_runtime, provisional, cfg, state="preparing_binding", prepared_at=prepared_at
+                )
         try:
             binding = machine_runtime.add_binding(
                 cfg.shared_root,
                 cfg.machine_name,
                 enabled=False,
                 adopt_existing=True,
+                is_legacy_import=True,
             )
         except ValueError as exc:
             # A bootstrap runtime may have registered this legacy project before
@@ -419,8 +502,8 @@ def migrate_project(runtime: MachineRuntime | str | Path | None, cfg: RootConfig
                 cfg.machine_name,
                 enabled=False,
                 adopt_existing=True,
+                is_legacy_import=True,
             )
-        prepared_at = utc_now()
         _save_migration_state(machine_runtime, binding, cfg, state="prepared", prepared_at=prepared_at)
     else:
         binding = existing
@@ -452,7 +535,7 @@ def migrate_project(runtime: MachineRuntime | str | Path | None, cfg: RootConfig
             )
             machine_runtime.import_legacy_evidence(binding)
             save_machine_config(cfg, agent_mode=None)
-            binding = machine_runtime.set_enabled(binding.project_id, True)
+            binding = machine_runtime.set_enabled(binding.project_id, enabled)
             _save_migration_state(machine_runtime, binding, cfg, state="active", prepared_at=prepared_at)
         except (OSError, RuntimeError, TimeoutError, ValueError) as exc:
             if binding.enabled:

@@ -11,6 +11,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from qqtools.version import __version__
+
 from ..agent.config import agent_config_payload, set_agent_config
 from ..agent.context import MachineRuntime, MachineRuntimeUninitializedError
 from ..agent.diagnostic_recovery import repair_scheduler_diagnostics
@@ -61,8 +63,10 @@ from ..layout import (
     load_context,
     load_root_config,
     migrate_schema5_to_schema6,
+    needs_cpu_lane_activation,
     save_context,
 )
+from ..runtime.attempt_logs import log_readiness
 from ..runtime.resources.cpu_lane import get_cpu_lane_policy, set_cpu_lane_capacity
 from ..runtime.store import read_json
 from ..runtime.upgrade.framework import UpgradeCoordinator
@@ -128,6 +132,7 @@ LOCAL_HANDLERS = frozenset(
         "admin_migrate_schema6_attest",
         "admin_migrate_schema6_resume",
         "admin_migrate_agent",
+        "admin_migrate_log",
         "admin_repair",
     }
 )
@@ -147,7 +152,7 @@ def _try_save_context(shared_root: str) -> None:
 def _upgrade_project_binding(runtime: MachineRuntime, identifier: str):
     """Resolve an explicit registered project for a repair or project-scoped retry."""
     candidate = str(identifier)
-    canonical = Path(candidate).expanduser().resolve() if candidate.endswith(".qexp") or "/" in candidate else None
+    canonical = context_commands.normalize_project_path(candidate)
     _revision, bindings = runtime.load_registry()
     matches = [
         binding
@@ -181,6 +186,19 @@ def _is_transient_lock_contention(status: dict[str, object]) -> bool:
     if status.get("state") not in {"waiting", "runnable"}:
         return False
     return not any(status.get(key) for key in ("admission_blocked", "migration_blocked", "validation_failed", "error"))
+
+
+def _report_attempt_log_readiness(status: dict, root: Path) -> None:
+    try:
+        readiness = log_readiness(root)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        readiness = {"state": "unverified", "reason": str(exc)}
+    for item in status.get("migrations", []):
+        if item.get("name") == "standard-attempt-logs-v1" and item.get("blocker"):
+            readiness = {**readiness, "reason": item["blocker"], **(item.get("detail") or {})}
+    status["attempt_logs"] = readiness
+    if readiness["state"] != "ready":
+        status["pending"] = True
 
 
 def _upgrade_payload(
@@ -350,6 +368,20 @@ def _schema_version(cfg: object) -> int | None:
     return value if type(value) is int else None
 
 
+def _migration_agent_status(runtime: MachineRuntime) -> dict[str, Any]:
+    try:
+        return get_machine_agent_status(runtime)
+    except (MachineRuntimeUninitializedError, OSError, RuntimeError, ValueError, KeyError, TypeError):
+        return {
+            "machine_runtime_root": str(runtime.root),
+            "agent_state": "unavailable",
+            "pid": None,
+            "is_running": None,
+            "ready": False,
+            "projects": [],
+        }
+
+
 def _schema_migration_payload(
     cfg: object,
     *,
@@ -369,7 +401,9 @@ def _schema_migration_payload(
             migration = {}
     current_schema = _schema_version(cfg)
     journal_phase = migration.get("phase")
-    if current_schema == 6 and source_schema == 6:
+    if error is not None and journal_phase not in {"staging", "ready_to_promote", "source_parked"}:
+        phase = "blocked"
+    elif current_schema == 6 and source_schema == 6:
         phase = "already_current"
     elif isinstance(journal_phase, str) and journal_phase:
         phase = journal_phase
@@ -391,7 +425,9 @@ def _schema_migration_payload(
             blockers = [item.strip() for item in message.split("blockers:", 1)[1].split(",") if item.strip()]
         elif message:
             blockers = [message]
-    destructive_reached = phase in {"source_parked", "committed"}
+    destructive_reached = phase in {"source_parked", "committed"} or (
+        error is not None and journal_phase == "committed"
+    )
     if phase in {"committed", "already_current"}:
         outcome = "no_change" if phase == "already_current" else "completed"
     elif error is not None or phase in {"blocked", "source_parked"} or blockers:
@@ -1170,12 +1206,29 @@ def dispatch_local(
                     if action == "status"
                     else advance_registered_upgrades(runtime, force_discovery=True)
                 )
+                if action == "status":
+                    pending = set(result.get("pending_project_ids", []))
+                    for project in result.get("projects", []):
+                        if project.get("shared_root") and isinstance(project.get("upgrade"), dict):
+                            _report_attempt_log_readiness(project["upgrade"], Path(project["shared_root"]))
+                            if project["upgrade"]["attempt_logs"]["state"] != "ready":
+                                pending.add(project["project_id"])
+                    if pending:
+                        result["pending_project_ids"] = sorted(pending)
+                        result["all_roots_complete"] = False
+                        if result.get("aggregate_state") == "complete":
+                            result["aggregate_state"] = "pending"
+                    result["installed_version"] = __version__
+                    result["discovery_scope"] = "local_registered_projects"
                 result = _upgrade_payload(result, action)
                 kind = OutputKind.UPGRADE_REGISTRY_STATUS if action == "status" else OutputKind.UPGRADE_ADVANCE
             else:
                 selected = _upgrade_project_binding(runtime, project).root_config()
                 coordinator = UpgradeCoordinator(selected)
                 result = coordinator.status() if action == "status" else coordinator.advance(force_retry=True)
+                if action == "status":
+                    result["installed_version"] = __version__
+                    _report_attempt_log_readiness(result, selected.shared_root)
                 result = _upgrade_payload(result, action, project_root=selected.shared_root)
                 kind = OutputKind.UPGRADE_PROJECT
             return CommandOutcome(0, CliOutput(kind, result))
@@ -1197,6 +1250,7 @@ def dispatch_local(
         kind = OutputKind.UPGRADE_REPAIR if action in {"plan", "apply", "validate"} else OutputKind.UPGRADE_PROJECT
         return CommandOutcome(0, CliOutput(kind, result))
 
+    # QQTOOLS-COMPAT-0027: historical bridge CLI.
     if handler.startswith("admin_migrate_"):
         if args.project is None:
             raise CliUsageError("admin migrate requires explicit --project PATH.")
@@ -1208,6 +1262,16 @@ def dispatch_local(
             getattr(args, "runtime_root", None),
             require_initialized=False,
         )
+        if handler == "admin_migrate_log":
+            from ..legacy_standard_logs import migrate_terminal_standard_log
+
+            if not args.machine:
+                raise CliUsageError("admin migrate log requires --machine NAME.")
+            try:
+                result = migrate_terminal_standard_log(cfg, args.task_id, args.attempt_number)
+            except (OSError, KeyError, RuntimeError, ValueError, TypeError) as exc:
+                raise CliOperationalError(str(exc), code="standard_log_publication_blocked") from exc
+            return CommandOutcome(0, CliOutput(OutputKind.SCHEMA6_UPGRADE, result))
         if handler == "admin_migrate_schema":
             if args.to_schema != 6:
                 raise CliUsageError("only --to-schema 6 is supported.")
@@ -1233,8 +1297,30 @@ def dispatch_local(
             if args.machine is None:
                 raise CliUsageError("admin migrate agent requires --machine NAME.")
             runtime = MachineRuntime(args.machine_runtime_root)
-            binding = migrate_project(runtime, cfg)
+            try:
+                binding = migrate_project(runtime, cfg)
+            except (OSError, RuntimeError, ValueError) as exc:
+                raise CliOperationalError(str(exc), code="legacy_agent_import_blocked") from exc
             migration = project_migration_state(runtime, binding)
+            if needs_cpu_lane_activation(cfg):
+                # This handoff precedes the drained, participant-attested cutover.
+                agent_status = _migration_agent_status(runtime)
+                return CommandOutcome(
+                    0,
+                    CliOutput(
+                        OutputKind.AGENT_OPERATION,
+                        {
+                            **agent_status,
+                            **binding.to_dict(),
+                            "action": "project_migrated",
+                            "outcome": "waiting",
+                            "reason": "legacy ownership imported; drained capability activation required",
+                            "migration_state": migration.get("state"),
+                            "migration": migration,
+                            "next_action": f"qexp admin migrate schema6 check --project {shlex.quote(str(cfg.project_root))}",
+                        },
+                    ),
+                )
             try:
                 _process, agent_status = ensure_machine_agent_started(runtime)
             except (
@@ -1243,17 +1329,7 @@ def dispatch_local(
                 MachineRuntimeUninitializedError,
                 OSError,
             ) as exc:
-                try:
-                    agent_status = get_machine_agent_status(runtime)
-                except (MachineRuntimeUninitializedError, OSError, RuntimeError, ValueError, KeyError, TypeError):
-                    agent_status = {
-                        "machine_runtime_root": str(runtime.root),
-                        "agent_state": "unavailable",
-                        "pid": None,
-                        "is_running": False,
-                        "ready": False,
-                        "projects": [],
-                    }
+                agent_status = _migration_agent_status(runtime)
                 return CommandOutcome(
                     1,
                     CliOutput(
@@ -1289,35 +1365,52 @@ def dispatch_local(
                 ),
             )
         action = handler.removeprefix("admin_migrate_schema6_")
-        if action == "check":
-            result = check_schema6_upgrade(
-                cfg,
-                capabilities=args.capabilities,
-                machine_runtime_root=args.machine_runtime_root,
-            )
-        elif action == "status":
-            result = schema6_upgrade_status(cfg)
-        elif action == "start":
-            result = start_schema6_upgrade(
-                cfg,
-                capabilities=args.capabilities,
-                machine_runtime_root=args.machine_runtime_root,
-            )
-        elif action == "resume":
-            result = resume_schema6_upgrade(
-                cfg,
-                activation_id=args.activation_id,
-                machine_runtime_root=args.machine_runtime_root,
-            )
-        else:
-            if not args.confirm_clients_stopped or args.machine is None:
-                raise CliUsageError("attest requires --machine and --confirm-clients-stopped.")
-            result = attest_schema6_upgrade(
-                cfg,
-                activation_id=args.activation_id,
-                machine_name=args.machine,
-                machine_runtime_root=args.machine_runtime_root,
-            )
+        try:
+            if args.group_ready_members:
+                from ..group_ready_members_upgrade import migrate_group_ready_members
+
+                if getattr(args, "capabilities", None):
+                    raise CliUsageError("--group-ready-members selects a separate activation session.")
+                if action == "attest" and (not args.confirm_clients_stopped or args.machine is None):
+                    raise CliUsageError("attest requires --machine and --confirm-clients-stopped.")
+                result = migrate_group_ready_members(
+                    cfg,
+                    action,
+                    machine_runtime_root=args.machine_runtime_root,
+                    activation_id=getattr(args, "activation_id", None),
+                    machine_name=args.machine,
+                )
+            elif action == "check":
+                result = check_schema6_upgrade(
+                    cfg,
+                    capabilities=args.capabilities,
+                    machine_runtime_root=args.machine_runtime_root,
+                )
+            elif action == "status":
+                result = schema6_upgrade_status(cfg)
+            elif action == "start":
+                result = start_schema6_upgrade(
+                    cfg,
+                    capabilities=args.capabilities,
+                    machine_runtime_root=args.machine_runtime_root,
+                )
+            elif action == "resume":
+                result = resume_schema6_upgrade(
+                    cfg,
+                    activation_id=args.activation_id,
+                    machine_runtime_root=args.machine_runtime_root,
+                )
+            else:
+                if not args.confirm_clients_stopped or args.machine is None:
+                    raise CliUsageError("attest requires --machine and --confirm-clients-stopped.")
+                result = attest_schema6_upgrade(
+                    cfg,
+                    activation_id=args.activation_id,
+                    machine_name=args.machine,
+                    machine_runtime_root=args.machine_runtime_root,
+                )
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise CliOperationalError(str(exc), code="schema6_upgrade_blocked") from exc
         return CommandOutcome(0, CliOutput(OutputKind.SCHEMA6_UPGRADE, result))
 
     return CommandOutcome(0)

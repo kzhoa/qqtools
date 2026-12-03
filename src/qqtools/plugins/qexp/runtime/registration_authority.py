@@ -17,8 +17,10 @@ from ..lease import LeasePolicy, lease_expiry, load_lease_policy, parse_utc
 from .locks import exclusive, machine_lock
 from .paths import machine_registration_path, shared_paths
 from .project_activation import project_activation_transaction
+from .protocol_compatibility import meets_writer_floor
 from .records import utc_now
 from .registration_protocol import (
+    BRIDGE_REGISTRATION_PROTOCOL,
     RECOVERY_PROTOCOL,
     TARGET_REGISTRATION_VERSION,
     convert_registration,
@@ -203,6 +205,14 @@ def registration_write_guard(
                 return
             validate_registration_record(validation_record, identity.project_id, cfg, allow_source=True)
             client_version_mismatch = record.get("client_version") != __version__
+            # Only the exact, current owner can make its registration reject
+            # a returning source executable. Peer slots remain interoperable.
+            install_floor = (
+                meets_writer_floor(__version__, "1.3.35")
+                and record.get("registration_protocol") != BRIDGE_REGISTRATION_PROTOCOL
+                # Enrollment opens after released registration audits finish.
+                and (cfg.shared_root / "schema/attempt-log-enrollment.json").is_file()
+            )
             previous_expiry = record["eligibility_expires_at"]
             expires_at = None if can_repair_expiry else parse_utc(previous_expiry)
             next_expiry = lease_expiry(policy)
@@ -218,6 +228,7 @@ def registration_write_guard(
                 record["version"] != TARGET_REGISTRATION_VERSION
                 or force_renewal
                 or is_reactivation
+                or install_floor
                 or client_version_mismatch
                 or (
                     parsed_next_expiry != expires_at
@@ -227,6 +238,8 @@ def registration_write_guard(
                 record = convert_registration(
                     {**record, "eligibility_expires_at": next_expiry}, identity.project_id, cfg
                 )
+                if install_floor:
+                    record["registration_protocol"] = BRIDGE_REGISTRATION_PROTOCOL
                 record["client_version"] = __version__
                 record["eligibility_expires_at"] = next_expiry
                 record["updated_at"] = utc_now()

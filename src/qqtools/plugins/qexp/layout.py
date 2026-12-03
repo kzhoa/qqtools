@@ -32,7 +32,11 @@ from .runtime.protocol_compatibility import (
 )
 from .runtime.protocol_compatibility import LOCAL_RECOVERY_CAPABILITY as LOCAL_RECOVERY_CAPABILITY
 from .runtime.records import SCHEMA_VERSION, AttemptRecord, TaskRecord, utc_now
-from .runtime.registration_protocol import REGISTRATION_PROTOCOL, TARGET_REGISTRATION_VERSION
+from .runtime.registration_protocol import (
+    BRIDGE_REGISTRATION_PROTOCOL,
+    REGISTRATION_PROTOCOLS,
+    TARGET_REGISTRATION_VERSION,
+)
 from .runtime.store import atomic_replace, read_json, read_json_limited
 
 
@@ -73,7 +77,7 @@ def _schema_version(value: dict[str, Any]) -> int | None:
     return version
 
 
-_CPU_LANE_REQUIRED_ERROR = "qexp root requires cpu-lane-v1; complete conversion with qqtools 1.3.15."
+_CPU_LANE_REQUIRED_ERROR = "qexp root requires cpu-lane-v1; run 'qexp admin migrate schema6 check --project PATH'."
 _SUBMISSION_GROUP_REQUIRED_ERROR = (
     "qexp root requires submission-group-publication-v1; restart the machine agent after upgrading qqtools."
 )
@@ -96,6 +100,11 @@ def _read_cpu_lane_capability(cfg: RootConfig, *, is_required: bool) -> bool:
     if is_required and CPU_LANE_CAPABILITY not in capabilities:
         raise RuntimeError(_CPU_LANE_REQUIRED_ERROR)
     return CPU_LANE_CAPABILITY in capabilities
+
+
+def needs_cpu_lane_activation(cfg: RootConfig) -> bool:
+    """Inspect a schema-6 root during an explicit historical handoff."""
+    return not _read_cpu_lane_capability(cfg, is_required=False)
 
 
 def is_cpu_lane_root(cfg: RootConfig) -> bool:
@@ -270,6 +279,11 @@ def _validate_root_contract(cfg: RootConfig, *, should_require_cpu_lane: bool) -
 
 def validate_root_contract(cfg: RootConfig) -> None:
     _validate_root_contract(cfg, should_require_cpu_lane=True)
+
+
+def validate_legacy_agent_import(cfg: RootConfig) -> None:
+    """Permit only the ownership handoff needed before participant attestation."""
+    _validate_root_contract(cfg, should_require_cpu_lane=False)
 
 
 def ensure_shared_layout(cfg: RootConfig) -> None:
@@ -447,7 +461,13 @@ def _migration_blockers(cfg: RootConfig) -> list[str]:
             blockers.append(f"shared_runtime_evidence:{directory.name}")
     for name in ("active", "provisional", "processes", "registrations", "launch_intents", "termination_decisions"):
         directory = local_paths(cfg.runtime_root)[name]
-        if directory.exists() and any(directory.iterdir()):
+        if name == "processes" and directory.exists():
+            from .legacy_runner_evidence import is_drained_runner_manifest
+
+            for manifest in directory.iterdir():
+                if not is_drained_runner_manifest(cfg, manifest, cfg.machine_name):
+                    blockers.append(f"runtime_evidence:processes:{manifest.stem}")
+        elif directory.exists() and any(directory.iterdir()):
             blockers.append(f"runtime_evidence:{directory.name}")
     return blockers
 
@@ -458,6 +478,8 @@ def _migration_journal_path(cfg: RootConfig) -> Path:
 
 def _tree_manifest(root: Path) -> list[dict[str, Any]]:
     """Create a stable content manifest and reject inputs unsafe to clone as authority state."""
+    if root.is_symlink() or not root.is_dir():
+        raise RuntimeError("schema migration requires a real root directory.")
     entries: list[dict[str, Any]] = []
     for item in sorted(root.rglob("*")):
         relative = item.relative_to(root).as_posix()
@@ -499,7 +521,9 @@ def _stage_and_promote_schema6_root(cfg: RootConfig) -> None:
         }
     }
     atomic_replace(journal, plan)
-    shutil.copytree(cfg.shared_root, stage)
+    shutil.copytree(cfg.shared_root, stage, symlinks=True)
+    if _tree_manifest(stage) != source_manifest:
+        raise RuntimeError("schema migration source changed during staging.")
     _rewrite_staged_root(cfg, stage)
     _fsync_tree(stage)
     plan["migration"]["stage_manifest"] = _tree_manifest(stage)
@@ -519,15 +543,19 @@ def _read_migration_plan(cfg: RootConfig) -> dict[str, Any]:
             raise RuntimeError("schema migration journal is malformed.")
     if Path(migration["source_root"]) != cfg.shared_root:
         raise RuntimeError("schema migration journal targets a different root.")
-    for field in ("stage_root", "backup_root"):
-        candidate = Path(migration[field])
-        is_stage_root = (
-            candidate.name == cfg.shared_root.name
-            and candidate.parent.parent == cfg.shared_root.parent
-            and candidate.parent.name.startswith(f"{cfg.shared_root.name}.schema6-stage-")
-        )
-        if (candidate.parent != cfg.shared_root.parent and not is_stage_root) or candidate == cfg.shared_root:
-            raise RuntimeError("schema migration journal contains an unsafe sibling path.")
+    stage = Path(migration["stage_root"])
+    backup = Path(migration["backup_root"])
+    token = backup.name.removeprefix(f"{cfg.shared_root.name}.schema5-backup-")
+    if (
+        not token.isascii()
+        or not token.isalnum()
+        or backup != cfg.shared_root.parent / f"{cfg.shared_root.name}.schema5-backup-{token}"
+        or stage != cfg.shared_root.parent / f"{cfg.shared_root.name}.schema6-stage-{token}" / cfg.shared_root.name
+        or stage.parent.is_symlink()
+        or stage.is_symlink()
+        or backup.is_symlink()
+    ):
+        raise RuntimeError("schema migration journal contains an unsafe sibling path.")
     return plan
 
 
@@ -537,13 +565,23 @@ def _recover_parked_schema5_root(cfg: RootConfig) -> bool:
     if not journal.exists():
         return False
     plan = _read_migration_plan(cfg)
-    if plan["migration"]["phase"] != "source_parked":
+    migration = plan["migration"]
+    if migration["phase"] not in {"ready_to_promote", "source_parked"}:
         return False
-    stage = Path(plan["migration"]["stage_root"])
-    backup = Path(plan["migration"]["backup_root"])
-    if cfg.shared_root.exists() or not stage.is_dir() or not backup.is_dir():
+    stage = Path(migration["stage_root"])
+    backup = Path(migration["backup_root"])
+    if migration["phase"] == "ready_to_promote" and not backup.exists():
+        return False
+    if not backup.is_dir() or backup.is_symlink() or _tree_manifest(backup) != migration.get("source_manifest"):
+        raise RuntimeError("schema migration recovery cannot verify the parked source.")
+    # Either rename may already be durable while the journal still records the preceding phase.
+    if cfg.shared_root.exists() == stage.exists():
         raise RuntimeError("schema migration recovery found inconsistent parked-root state.")
-    os.rename(stage, cfg.shared_root)
+    candidate = stage if stage.exists() else cfg.shared_root
+    if not candidate.is_dir() or candidate.is_symlink() or _tree_manifest(candidate) != migration.get("stage_manifest"):
+        raise RuntimeError("schema migration recovery cannot verify the staged root.")
+    if candidate == stage:
+        os.rename(stage, cfg.shared_root)
     fsync_directory(cfg.shared_root.parent)
     plan["migration"]["phase"] = "committed"
     atomic_replace(journal, plan)
@@ -559,6 +597,8 @@ def _promote_staged_root(cfg: RootConfig, plan: dict[str, Any]) -> None:
         raise RuntimeError("schema migration staging root or backup target is invalid.")
     if _tree_manifest(stage) != migration.get("stage_manifest"):
         raise RuntimeError("schema migration staged root no longer matches its verified manifest.")
+    if _tree_manifest(cfg.shared_root) != migration.get("source_manifest"):
+        raise RuntimeError("schema migration source changed after staging; preserve both roots for recovery.")
     os.rename(cfg.shared_root, backup)
     fsync_directory(cfg.shared_root.parent)
     migration["phase"] = "source_parked"
@@ -578,6 +618,9 @@ def _rewrite_staged_root(cfg: RootConfig, stage: Path) -> None:
         if "task" in record:
             _normalize_staged_task(record)
         if "attempt" in record:
+            from .legacy_standard_logs import convert_staged_standard_log
+
+            convert_staged_standard_log(cfg, stage, record["attempt"])
             _normalize_staged_attempt(record)
         atomic_replace(record_path, record)
     staged_cfg = RootConfig(stage, stage.parent, cfg.machine_name, cfg.runtime_root)
@@ -662,9 +705,15 @@ def save_machine_registration(cfg: RootConfig, record: dict[str, Any]) -> None:
         or registration["version"] != TARGET_REGISTRATION_VERSION
         or type(registration.get("protocol_version")) is not int
         or registration["protocol_version"] != TARGET_REGISTRATION_VERSION
-        or registration.get("registration_protocol") != REGISTRATION_PROTOCOL
+        or registration.get("registration_protocol") not in REGISTRATION_PROTOCOLS
     ):
         raise ValueError("Registration writes require the current replacement protocol; convert the source first.")
+    # Replacement and rollback can construct a new document for the same
+    # logical name. Retain its irreversible writer floor, including retirement.
+    if registration["registration_protocol"] != BRIDGE_REGISTRATION_PROTOCOL:
+        current = load_machine_registration(cfg)
+        if current and current["registration"].get("registration_protocol") == BRIDGE_REGISTRATION_PROTOCOL:
+            record = {**record, "registration": {**registration, "registration_protocol": BRIDGE_REGISTRATION_PROTOCOL}}
     atomic_replace(machine_registration_path(cfg.shared_root, cfg.machine_name), record)
 
 

@@ -9,8 +9,9 @@ from pathlib import Path
 from typing import Any
 
 from .config_types import RootConfig
-from .layout import is_task_dependencies_v2_root, validate_root_contract
+from .layout import is_group_ready_members_root, is_task_dependencies_v2_root, validate_root_contract
 from .lease import clock_capability
+from .runtime.attempt_logs import attempt_may_have_output, shared_log_blocker
 from .runtime.availability import rebuild_deadline_indexes
 from .runtime.dependency_projection import inspect_projection
 from .runtime.group_namespace import group_directory
@@ -128,8 +129,9 @@ def verify_integrity(
             "high",
             ";".join(ready_status.get("degraded_reasons", [])),
         )
-    member_state = group_ready_members_state(cfg)
-    member_verification: dict[str, Any] = {"state": "degraded" if member_state == "degraded" else "building"}
+    has_member_protocol = is_group_ready_members_root(cfg)
+    member_state = group_ready_members_state(cfg) if has_member_protocol else "legacy"
+    member_verification: dict[str, Any] = {"state": member_state}
     if member_state == "degraded":
         _issue(
             issues,
@@ -435,6 +437,24 @@ def verify_integrity(
             except Exception as exc:
                 _issue(issues, "attempt_invalid", attempt_file, "high", str(exc))
                 continue
+            try:
+                log_issue = shared_log_blocker(
+                    cfg.shared_root,
+                    attempt.task_id,
+                    attempt.attempt_id,
+                    attempt.process.get("log_references"),
+                    was_executed=attempt_may_have_output(attempt.phase, attempt.timestamps, attempt.process),
+                )
+            except (AttributeError, OSError, ValueError) as exc:
+                log_issue = f"unverified_log_reference: {exc}"
+            if log_issue:
+                _issue(
+                    issues,
+                    "attempt_log_reference_blocked",
+                    attempt_file,
+                    "high",
+                    f"{log_issue}: Task {attempt.task_id}, Attempt {attempt.attempt_id}, machine {attempt.machine_name}",
+                )
             if attempt.task_id != task_attempts_dir.name:
                 _issue(issues, "attempt_task_id_mismatch", attempt_file, "high")
             task_file = task_path(cfg.shared_root, attempt.task_id)
@@ -516,6 +536,8 @@ def verify_integrity(
             "Run 'qexp admin repair --project PATH' to restart background Submission visibility certification.",
         )
     incomplete_reasons: list[str] = []
+    if ready_state in {"absent", "building"}:
+        incomplete_reasons.append("ready_index_" + ready_state)
     if member_verification["state"] == "building":
         incomplete_reasons.append("group_ready_members_building")
     if task_observation.get("state") == "building":
@@ -545,7 +567,7 @@ def verify_integrity(
         "next_action": None if is_healthy else repair_command,
         "ready_index": read_ready_index_status(cfg),
         "group_ready_members": {
-            "state": group_ready_members_state(cfg),
+            "state": group_ready_members_state(cfg) if has_member_protocol else "legacy",
             "verification": member_verification,
             "projection_id": member_status.get("projection_id"),
             "archive_count": member_status.get("archive_count", 0),

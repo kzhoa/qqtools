@@ -278,6 +278,7 @@ def test_every_command_leaf_retains_its_frozen_dispatch_contract() -> None:
             "explicit-project",
             "schema6-upgrade",
         ),
+        ("admin", "migrate", "log"): ("admin_migrate_log", "explicit-project", "schema6-upgrade"),
         ("admin", "migrate", "agent"): ("admin_migrate_agent", "explicit-project", "agent-operation"),
     }
 
@@ -294,8 +295,8 @@ def test_normalized_leaf_help_matches_the_characterization_baseline() -> None:
     # argparse produces distinct stable normalized forms on Python 3.12 and the
     # standard Python 3.13 toolchain even though the parser definitions match.
     assert hashlib.sha256(text.encode()).hexdigest() in {
-        "ce9eb76fd695529dd00f92bba247cfe63d482bd0daa94f362bebb09ab962cd6b",
-        "68d989721d391b454dc80287156c0d3287af30e792d055f784551eb4577c7798",
+        "a9d5cc26c666fd70ed5fb8a693ad35dd46f68d158f6e89535a18d401e43b700f",
+        "244fb35926849838116f8da17ed4c3921b4059b4bddda20963af2c287d7da678",
     }
 
 

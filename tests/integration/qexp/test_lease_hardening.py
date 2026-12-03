@@ -654,7 +654,8 @@ def test_schema5_migration_rejects_active_claim(tmp_path: Path):
         migrate_schema5_to_schema6(cfg)
 
 
-def test_schema5_migration_recovers_after_source_is_parked(tmp_path: Path, monkeypatch):
+@pytest.mark.parametrize("crash_point", ["after_parking", "before_promotion", "after_promotion"])
+def test_schema5_migration_recovers_after_source_is_parked(tmp_path: Path, monkeypatch, crash_point):
     import qqtools.plugins.qexp.layout as layout
 
     cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
@@ -676,16 +677,23 @@ def test_schema5_migration_recovers_after_source_is_parked(tmp_path: Path, monke
 
     def crash_after_parking(source, destination):
         nonlocal is_crash_injected
-        if source.name == ".qexp" and ".schema6-stage-" in str(source.parent):
+        is_promoting = source.name == ".qexp" and ".schema6-stage-" in str(source.parent)
+        if is_promoting and crash_point == "before_promotion":
             is_crash_injected = True
             raise OSError("simulated crash before staged-root promotion")
-        return original_rename(source, destination)
+        result = original_rename(source, destination)
+        if (crash_point == "after_parking" and ".schema5-backup-" in destination.name) or (
+            crash_point == "after_promotion" and is_promoting
+        ):
+            is_crash_injected = True
+            raise OSError("simulated crash after rename")
+        return result
 
     monkeypatch.setattr(layout.os, "rename", crash_after_parking)
     with pytest.raises(OSError, match="simulated crash"):
         migrate_schema5_to_schema6(cfg)
     assert is_crash_injected
-    assert not cfg.shared_root.exists()
+    assert cfg.shared_root.exists() == (crash_point == "after_promotion")
 
     monkeypatch.setattr(layout.os, "rename", original_rename)
     migrate_schema5_to_schema6(cfg)
@@ -698,6 +706,28 @@ def test_schema5_migration_recovers_after_source_is_parked(tmp_path: Path, monke
     backup = next(tmp_path.glob(".qexp.schema5-backup-*"))
     original = read_json(backup / "tasks" / f"{task.task_id}.json")
     assert original == legacy_task
+
+
+def test_schema5_replay_preserves_source_changed_after_staging(tmp_path: Path, monkeypatch):
+    cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
+    schema_path = cfg.shared_root / "schema/version.json"
+    schema = read_json(schema_path)
+    schema["schema"]["version"] = 5
+    atomic_replace(schema_path, schema)
+
+    def interrupt(*args):
+        raise OSError("before first rename")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(qexp_layout, "_promote_staged_root", interrupt)
+        with pytest.raises(OSError, match="before first rename"):
+            migrate_schema5_to_schema6(cfg)
+    late = cfg.shared_root / "events" / "late.json"
+    atomic_replace(late, {"event": "late"})
+    with pytest.raises(RuntimeError, match="source changed"):
+        migrate_schema5_to_schema6(cfg)
+    assert read_json(late) == {"event": "late"}
+    assert not list(tmp_path.glob(".qexp.schema5-backup-*"))
 
 
 def test_bounded_signal_progress_preserves_grace_and_restarts_conservatively(tmp_path, monkeypatch):

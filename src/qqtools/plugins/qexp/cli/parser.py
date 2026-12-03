@@ -81,6 +81,7 @@ _SETUP_HANDLERS = frozenset(
         "project_register",
         "use",
         "admin_migrate_agent",
+        "admin_migrate_log",
         "admin_migrate_schema6_attest",
     }
 )
@@ -2322,10 +2323,26 @@ def build_parser() -> argparse.ArgumentParser:
         modes=OutputMode.FINITE,
         output_kinds=OutputKind.SCHEMA6_UPGRADE,
     )
+    log = migrate_sub.add_parser(
+        "log", help="Publish one authorized terminal Attempt's standard log on its execution machine."
+    )
+    log.add_argument("--task-id", required=True, help="Task containing the terminal Attempt.")
+    log.add_argument("--attempt-number", type=int, required=True, help="Positive Attempt number in this Task.")
+    _add_output_format(log)
+    bind_command(
+        log,
+        handler="admin_migrate_log",
+        context=ContextKind.EXPLICIT_PROJECT,
+        modes=OutputMode.FINITE,
+        output_kinds=OutputKind.SCHEMA6_UPGRADE,
+    )
     schema6 = migrate_sub.add_parser("schema6", help="Run drained schema-6 capability activation.")
     schema6_sub = schema6.add_subparsers(dest="schema6_upgrade_action", required=True)
     for name in ("check", "start", "status"):
         action = schema6_sub.add_parser(name, help=f"Schema-6 upgrade {name}.")
+        action.add_argument(
+            "--group-ready-members", action="store_true", help="Select the historical Group member activation session."
+        )
         if name != "status":
             action.add_argument(
                 "--capability",
@@ -2343,6 +2360,9 @@ def build_parser() -> argparse.ArgumentParser:
             output_kinds=OutputKind.SCHEMA6_UPGRADE,
         )
     attest = schema6_sub.add_parser("attest", help="Attest stopped clients for schema-6 activation.")
+    attest.add_argument(
+        "--group-ready-members", action="store_true", help="Select the historical Group member activation session."
+    )
     attest.add_argument("--activation-id", required=True, help="Schema-6 capability activation identifier.")
     attest.add_argument(
         "--confirm-clients-stopped",
@@ -2358,6 +2378,9 @@ def build_parser() -> argparse.ArgumentParser:
         output_kinds=OutputKind.SCHEMA6_UPGRADE,
     )
     resume_schema6 = schema6_sub.add_parser("resume", help="Resume schema-6 activation.")
+    resume_schema6.add_argument(
+        "--group-ready-members", action="store_true", help="Select the historical Group member activation session."
+    )
     resume_schema6.add_argument("--activation-id", required=True, help="Schema-6 capability activation identifier.")
     _add_output_format(resume_schema6)
     bind_command(

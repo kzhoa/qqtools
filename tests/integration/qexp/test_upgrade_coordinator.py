@@ -1036,3 +1036,31 @@ def test_group_service_size_failure_retry_rejects_unproven_source(tmp_path, monk
 
     assert blocked["state"] == "repair_required"
     assert journal_path.read_bytes() == before
+
+
+def test_late_legacy_migration_keeps_its_canonical_journal_during_log_enrollment(tmp_path, monkeypatch):
+    from qqtools.plugins.qexp.runtime.upgrade import attempt_logs
+    from qqtools.plugins.qexp.runtime.upgrade.attempt_logs import StandardAttemptLogsMigration
+
+    cfg = _config(tmp_path)
+    monkeypatch.setattr(attempt_logs, "__version__", "1.3.35")
+    registry = MigrationRegistry([StandardAttemptLogsMigration()])
+    coordinator = UpgradeCoordinator(cfg, registry=registry)
+    coordinator.discover()
+    path = upgrade_journal_path(cfg)
+    before = read_json(path)["upgrade"]
+    assert before["migrations"] == {}
+    assert before["standard_attempt_log_migration"]["name"] == "standard-attempt-logs-v1"
+
+    registry.register(_OnlinePlugin())
+    coordinator.discover()
+    saved = read_json(path)
+    assert set(saved["upgrade"]["migrations"]) == {"test-online"}
+    assert saved["upgrade"]["standard_attempt_log_migration"] == before["standard_attempt_log_migration"]
+    # A released coordinator serializes the same journal after changing only
+    # its known row. The bridge observes that exact cursor on the next read.
+    saved["upgrade"]["migrations"]["test-online"]["cursor"] = "released-checkpoint"
+    atomic_replace(path, saved)
+    rows = {row["name"]: row for row in coordinator.status()["migrations"]}
+    assert rows["test-online"]["cursor"] == "released-checkpoint"
+    assert rows["standard-attempt-logs-v1"]["phase"] == "audit"

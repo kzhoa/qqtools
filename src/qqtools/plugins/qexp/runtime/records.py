@@ -390,6 +390,7 @@ class AttemptRecord:
                 "tmux_reference": None,
                 "local_process_manifest": "",
                 "log_references": [],
+                "standard_log_layout": "shared-task-attempt-v1",
             },
             {"requested_by_operation_id": None, "requested_at": None, "acknowledged_at": None, "result": None},
             {
