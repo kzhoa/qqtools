@@ -46,6 +46,7 @@ def _leaf_spec_map(
             frozenset({OutputKind.DOCTOR_REPAIR, OutputKind.MACHINE_IDENTITY_DIAGNOSIS}): "doctor-repair",
             frozenset({OutputKind.TASK_LIST, OutputKind.TASK_PAGE}): "task-list",
             frozenset({OutputKind.TASK_SHOW, OutputKind.TASK_WATCH}): "task-show",
+            frozenset({OutputKind.TASK_WAIT, OutputKind.MULTI_WAIT}): "multi-wait",
             frozenset(
                 {
                     OutputKind.UPGRADE_REGISTRY_STATUS,
@@ -90,6 +91,9 @@ def test_consolidated_cli_owns_the_canonical_resource_action_paths() -> None:
     leaves = _leaf_paths(build_parser())
     required = {
         ("status",),
+        ("ps",),
+        ("top",),
+        ("run",),
         ("task", "wait"),
         ("task", "unshare"),
         ("group", "retry"),
@@ -111,7 +115,6 @@ def test_consolidated_cli_owns_the_canonical_resource_action_paths() -> None:
         ("admin", "migrate", "agent"),
     }
     retired = {
-        ("top",),
         ("machines",),
         ("doctor",),
         ("clean",),
@@ -137,11 +140,29 @@ def test_every_command_leaf_retains_its_frozen_dispatch_contract() -> None:
         ("project", "register"): ("project_register", "machine", "project-register"),
         ("project", "takeover"): ("project_takeover", "machine", "project-takeover"),
         ("project", "list"): ("project_list", "machine", "project-list"),
+        ("project", "binding"): ("project_binding", "machine", "project-binding"),
         ("project", "enable"): ("project_enable", "machine", "project-operation"),
         ("project", "recover"): ("project_recover", "machine", "project-operation"),
         ("project", "disable"): ("project_disable", "machine", "project-operation"),
         ("project", "remove"): ("project_remove", "machine", "project-operation"),
         ("use",): ("use", "none", "context"),
+        ("resolve",): ("resolve", "none", "resolve"),
+        ("ps",): ("porcelain_ps", "project-read", "summary"),
+        ("top",): ("porcelain_top", "project-read", "raw-logs"),
+        ("run",): ("porcelain_run", "project-write", "submission"),
+        ("logs",): ("porcelain_logs", "project-read", "raw-logs"),
+        ("show",): ("porcelain_show", "project-read", "task-show"),
+        ("why",): ("porcelain_why", "project-read", "task-why"),
+        ("cancel",): ("porcelain_cancel", "project-write", "batch-mutation"),
+        ("retry",): ("porcelain_retry", "project-write", "batch-mutation"),
+        ("wait",): ("porcelain_wait", "project-read", "multi-wait"),
+        ("gpus",): ("porcelain_gpus", "machine", "gpu-policy"),
+        ("cpus",): ("porcelain_cpus", "machine", "cpu-lane"),
+        ("notify", "setup"): ("porcelain_notify_setup", "section", "config"),
+        ("notify", "show"): ("porcelain_notify_show", "section", "config"),
+        ("notify", "test"): ("porcelain_notify_test", "section", "config"),
+        ("notify", "enable"): ("porcelain_notify_enable", "section", "config"),
+        ("notify", "disable"): ("porcelain_notify_disable", "section", "config"),
         ("submit",): ("submit", "project-write", "submission"),
         ("status",): ("status", "project-read", "status"),
         ("task", "cancel"): ("task_cancel", "project-write", "task-operation"),
@@ -151,9 +172,13 @@ def test_every_command_leaf_retains_its_frozen_dispatch_contract() -> None:
         ("task", "share"): ("task_share", "project-write", "availability"),
         ("task", "unshare"): ("task_unshare", "project-write", "availability"),
         ("task", "offer"): ("task_offer", "project-write", "availability"),
+        ("task", "availability", "set"): ("task_availability_set", "project-write", "availability"),
         ("task", "list"): ("task_list", "project-read", "task-list"),
         ("task", "show"): ("task_show", "project-read", "task-show"),
+        ("task", "attempts"): ("task_attempts", "project-read", "task-attempts"),
+        ("task", "attempt", "show"): ("task_attempt_show", "project-read", "task-attempt-show"),
         ("task", "logs"): ("task_logs", "project-read", "raw-logs"),
+        ("task", "log-read"): ("task_log_read", "project-read", "task-log-read"),
         ("task", "wait"): ("task_wait", "project-read", "task-wait"),
         ("task", "dependencies", "show"): ("task_dependencies_show", "project-read", "dependencies"),
         ("task", "dependencies", "replace"): ("task_dependencies_replace", "project-write", "dependencies"),
@@ -181,6 +206,7 @@ def test_every_command_leaf_retains_its_frozen_dispatch_contract() -> None:
         ("agent", "run"): ("agent_run", "machine", "agent-operation"),
         ("agent", "restart"): ("agent_restart", "machine", "agent-operation"),
         ("agent", "status"): ("agent_status", "machine", "agent-status"),
+        ("agent", "reservations"): ("agent_reservations", "machine", "agent-reservations"),
         ("agent", "diagnostics", "active"): (
             "agent_diagnostics_active",
             "machine",
@@ -217,6 +243,7 @@ def test_every_command_leaf_retains_its_frozen_dispatch_contract() -> None:
         ("admin", "check"): ("admin_check", "project-read", "doctor-check"),
         ("admin", "repair"): ("admin_repair", "project-write", "doctor-repair"),
         ("admin", "clean"): ("admin_clean", "project-write", "clean"),
+        ("admin", "ready", "inspect"): ("admin_ready_inspect", "project-read", "ready-inspect"),
         ("admin", "operation", "show"): ("admin_operation_show", "project-read", "operation"),
         ("admin", "upgrade", "status"): ("admin_upgrade_status", "machine", "upgrade"),
         ("admin", "upgrade", "advance"): ("admin_upgrade_advance", "machine", "upgrade"),
@@ -267,9 +294,27 @@ def test_normalized_leaf_help_matches_the_characterization_baseline() -> None:
     # argparse produces distinct stable normalized forms on Python 3.12 and the
     # standard Python 3.13 toolchain even though the parser definitions match.
     assert hashlib.sha256(text.encode()).hexdigest() in {
-        "13486f14439a1c3a7671f41b4a01ee2ce31f9855507a53b92d3c12989625d56c",
-        "abf006d8cf84bf80a9236304549ab0a6b6f292799ae07bb79812eee579ef9f02",
+        "ce9eb76fd695529dd00f92bba247cfe63d482bd0daa94f362bebb09ab962cd6b",
+        "68d989721d391b454dc80287156c0d3287af30e792d055f784551eb4577c7798",
     }
+
+
+def test_every_non_suppressed_argument_has_help_text() -> None:
+    missing: list[str] = []
+
+    def walk(parser: argparse.ArgumentParser, path: str = "qexp") -> None:
+        for action in parser._actions:
+            if isinstance(action, argparse._HelpAction):
+                continue
+            if isinstance(action, argparse._SubParsersAction):
+                for name, child in action.choices.items():
+                    walk(child, f"{path} {name}")
+                continue
+            if action.help is None or not str(action.help).strip():
+                missing.append(f"{path}:{action.dest}:{action.option_strings}")
+
+    walk(build_parser())
+    assert missing == []
 
 
 def test_project_recover_help_exposes_separate_authorizations(capsys) -> None:

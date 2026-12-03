@@ -11,7 +11,7 @@ import sys
 import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, BinaryIO, TextIO
 
@@ -27,24 +27,128 @@ _FOLLOW_OBSERVATION_RETRIES = 3
 _LOG_CHUNK_SIZE = 64 * 1024
 
 
-def _latest_attempt_for_logs(cfg: RootConfig, task: TaskRecord) -> AttemptRecord:
-    number = task.attempt_control.get("current_attempt_number")
+class LogUnavailableError(FileNotFoundError):
+    """Expected missing Attempt or log file for a valid Task."""
+
+    def __init__(self, message: str, *, task_id: str, code: str = "log_unavailable") -> None:
+        super().__init__(message)
+        self.task_id = task_id
+        self.code = code
+
+
+def _latest_attempt_for_logs(cfg: RootConfig, task: TaskRecord, *, attempt_number: int | None = None) -> AttemptRecord:
+    if attempt_number is not None and (type(attempt_number) is not int or attempt_number < 1):
+        raise ValueError("--attempt must be a positive integer.")
+    number = attempt_number if attempt_number is not None else task.attempt_control.get("current_attempt_number")
     if number is not None:
         path = attempt_path(cfg.shared_root, task.task_id, number)
-        return AttemptRecord.from_dict(read_json(path))
+        try:
+            return AttemptRecord.from_dict(read_json(path))
+        except FileNotFoundError as exc:
+            raise LogUnavailableError(
+                f"Attempt #{number} record for Task {task.task_id!r} was not found.",
+                task_id=task.task_id,
+                code="attempt_not_found",
+            ) from exc
     attempts_dir = shared_paths(cfg.shared_root)["attempts"] / task.task_id
     attempts = [AttemptRecord.from_dict(read_json(path)) for path in iter_json(attempts_dir)]
     if not attempts:
-        raise FileNotFoundError(f"Task {task.task_id!r} has no Attempt records.")
+        raise LogUnavailableError(
+            f"Task {task.task_id!r} has no Attempt records yet.",
+            task_id=task.task_id,
+            code="no_attempt",
+        )
     return max(attempts, key=lambda item: item.attempt_number)
 
 
-def get_log_path(cfg: RootConfig, task_id: str) -> Path:
+def _invalid_log_reference(task_id: str) -> LogUnavailableError:
+    """Build the stable error used when persisted log metadata is unsafe."""
+    return LogUnavailableError(
+        f"log reference for Task {task_id!r} must identify a regular file within the Project shared log directory.",
+        task_id=task_id,
+        code="invalid_log_reference",
+    )
+
+
+def _confined_log_path(
+    cfg: RootConfig,
+    task_id: str,
+    attempt_id: str,
+    references: object,
+) -> Path:
+    """Interpret relative references under Project logs and reject invalid components."""
+    root = shared_paths(cfg.shared_root)["logs"]
+    if references is None or references == []:
+        reference = str(Path(task_id) / f"{attempt_id}.log")
+    elif isinstance(references, (list, tuple)) and references and isinstance(references[0], str):
+        reference = references[0]
+    else:
+        raise _invalid_log_reference(task_id)
+    if not reference or "\x00" in reference:
+        raise _invalid_log_reference(task_id)
+
+    candidate = root / reference
+    try:
+        relative = candidate.relative_to(root)
+    except ValueError as exc:
+        raise _invalid_log_reference(task_id) from exc
+    if not relative.parts or ".." in relative.parts or root.is_symlink():
+        raise _invalid_log_reference(task_id)
+    current = root
+    for part in relative.parts:
+        current /= part
+        if current.is_symlink():
+            raise _invalid_log_reference(task_id)
+    if candidate.exists() and not candidate.is_file():
+        raise _invalid_log_reference(task_id)
+    return candidate
+
+
+def _open_confined_log(path: Path, root: Path) -> BinaryIO:
+    """Open a shared log through directory FDs with no-follow semantics.
+
+    The path and every directory component are reopened relative to the
+    already-selected log root.  This closes the check-then-open race where a
+    symlink or replacement could otherwise redirect a validated path between
+    ``lstat`` and ``open``.
+    """
+    relative = path.relative_to(root)
+    if not relative.parts or ".." in relative.parts:
+        raise _NonRegularLog(f"log target {path} is not a regular file.")
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    directory_fd = os.open(root, directory_flags)
+    try:
+        for part in relative.parts[:-1]:
+            next_fd = os.open(part, directory_flags, dir_fd=directory_fd)
+            os.close(directory_fd)
+            directory_fd = next_fd
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        file_fd = os.open(relative.name, flags, dir_fd=directory_fd)
+        try:
+            _ensure_regular(path, os.fstat(file_fd).st_mode)
+            return os.fdopen(file_fd, "rb")
+        except BaseException:
+            os.close(file_fd)
+            raise
+    finally:
+        os.close(directory_fd)
+
+
+def get_log_path(
+    cfg: RootConfig,
+    task_id: str,
+    *,
+    attempt_number: int | None = None,
+    confine_reference: bool = False,
+) -> Path:
     task = load_task(cfg, task_id)
-    attempt = _latest_attempt_for_logs(cfg, task)
-    log_references = attempt.process.get("log_references") or []
-    if log_references:
-        return Path(log_references[0])
+    attempt = _latest_attempt_for_logs(cfg, task, attempt_number=attempt_number)
+    process = attempt.process if isinstance(attempt.process, dict) else {}
+    references = process.get("log_references")
+    if confine_reference:
+        return _confined_log_path(cfg, task_id, attempt.attempt_id, references)
+    if references:
+        return Path(references[0])
     return shared_attempt_log_path(cfg, task_id, attempt.attempt_id)
 
 
@@ -53,21 +157,38 @@ def _validate_read_tail(tail_lines: int | None) -> None:
         raise ValueError("tail_lines must be a non-negative integer or None.")
 
 
-def _finite_log_chunks(cfg: RootConfig, task_id: str, tail_lines: int | None) -> Iterator[bytes]:
+def _finite_log_chunks(
+    cfg: RootConfig,
+    task_id: str,
+    tail_lines: int | None,
+    attempt_number: int | None = None,
+    *,
+    confine_reference: bool = False,
+) -> Iterator[bytes]:
     """Read up to the selected file size observed when it was opened."""
     _validate_read_tail(tail_lines)
-    path = get_log_path(cfg, task_id)
+    path = get_log_path(cfg, task_id, attempt_number=attempt_number, confine_reference=confine_reference)
     if not path.exists():
         task = load_task(cfg, task_id)
-        attempt = _latest_attempt_for_logs(cfg, task)
-        raise FileNotFoundError(
+        attempt = _latest_attempt_for_logs(cfg, task, attempt_number=attempt_number)
+        raise LogUnavailableError(
             f"log for Task {task_id!r} Attempt {attempt.attempt_id!r} on machine "
-            f"{attempt.machine_name!r} was not found at {path}"
+            f"{attempt.machine_name!r} was not found at {path}",
+            task_id=task_id,
+            code="log_not_found",
         )
     if tail_lines == 0:
         return
-    _ensure_regular(path, path.stat().st_mode)
-    with path.open("rb") as handle:
+    if confine_reference:
+        metadata = path.lstat()
+        if stat.S_ISLNK(metadata.st_mode):
+            raise _NonRegularLog(f"log target {path} is a symlink.")
+        _ensure_regular(path, metadata.st_mode)
+        handle_context = _open_confined_log(path, shared_paths(cfg.shared_root)["logs"])
+    else:
+        _ensure_regular(path, path.stat().st_mode)
+        handle_context = path.open("rb")
+    with handle_context as handle:
         file_stat = os.fstat(handle.fileno())
         _ensure_regular(path, file_stat.st_mode)
         size = file_stat.st_size
@@ -81,14 +202,31 @@ def _finite_log_chunks(cfg: RootConfig, task_id: str, tail_lines: int | None) ->
             yield chunk
 
 
-def read_log_bytes(cfg: RootConfig, task_id: str, *, tail_lines: int | None = None) -> bytes:
+def read_log_bytes(
+    cfg: RootConfig,
+    task_id: str,
+    *,
+    tail_lines: int | None = None,
+    confine_reference: bool = False,
+) -> bytes:
     """Read the selected finite log without decoding application bytes."""
-    return b"".join(_finite_log_chunks(cfg, task_id, tail_lines))
+    return b"".join(_finite_log_chunks(cfg, task_id, tail_lines, confine_reference=confine_reference))
 
 
-def read_logs(cfg: RootConfig, task_id: str, *, tail_lines: int | None = None) -> str:
+def read_logs(
+    cfg: RootConfig,
+    task_id: str,
+    *,
+    tail_lines: int | None = None,
+    confine_reference: bool = False,
+) -> str:
     """Read the selected finite log as replacement-decoded text for library callers."""
-    return read_log_bytes(cfg, task_id, tail_lines=tail_lines).decode("utf-8", errors="replace")
+    return read_log_bytes(
+        cfg,
+        task_id,
+        tail_lines=tail_lines,
+        confine_reference=confine_reference,
+    ).decode("utf-8", errors="replace")
 
 
 def _binary_stream(stream: TextIO | BinaryIO) -> TextIO | BinaryIO:
@@ -106,6 +244,8 @@ def write_log_to_stream(
     *,
     tail_lines: int | None = None,
     stdout: TextIO | BinaryIO | None = None,
+    attempt_number: int | None = None,
+    confine_reference: bool = False,
 ) -> None:
     """Copy the selected log, or its last lines, up to the size observed at open.
 
@@ -113,7 +253,15 @@ def write_log_to_stream(
     and replaces invalid sequences.
     """
     stream = _binary_stream(sys.stdout) if stdout is None or stdout is sys.stdout else stdout
-    with closing(_finite_log_chunks(cfg, task_id, tail_lines)) as chunks:
+    with closing(
+        _finite_log_chunks(
+            cfg,
+            task_id,
+            tail_lines,
+            attempt_number,
+            confine_reference=confine_reference,
+        )
+    ) as chunks:
         if isinstance(stream, io.TextIOBase) or getattr(stream, "encoding", None):
             text_output = True
         elif _is_binary_stream(stream):
@@ -279,6 +427,7 @@ def _open_attachment(
     tail_lines: int,
     chunk_size: int,
     *,
+    log_root: Path | None = None,
     revalidate: Callable[[], bool] | None = None,
 ) -> _Attachment:
     path = descriptor.log_path
@@ -286,7 +435,7 @@ def _open_attachment(
         raise _SelectionChanged
     initial_stat = path.stat()
     _ensure_regular(path, initial_stat.st_mode)
-    handle = path.open("rb")
+    handle = _open_confined_log(path, log_root) if log_root is not None else path.open("rb")
     try:
         opened_stat = os.fstat(handle.fileno())
         _ensure_regular(path, opened_stat.st_mode)
@@ -394,6 +543,7 @@ def follow_logs(
     stderr: TextIO | None = None,
     sleep: Callable[[float], None] = time.sleep,
     chunk_size: int = 64 * 1024,
+    confine_reference: bool = False,
 ) -> int:
     """Follow the selected current Task Attempt log without retaining its contents."""
     _validate_follow_options(tail_lines, interval_seconds, chunk_size)
@@ -453,10 +603,19 @@ def follow_logs(
             observation_failures = 0
             return payload
 
+    log_root = shared_paths(cfg.shared_root)["logs"] if confine_reference else None
+
+    def selected_descriptor(payload: Mapping[str, Any]) -> _LogDescriptor | None:
+        descriptor = _descriptor_from_payload(payload)
+        if descriptor is None or log_root is None:
+            return descriptor
+        path = _confined_log_path(cfg, task_id, descriptor.attempt_id, [str(descriptor.log_path)])
+        return replace(descriptor, log_path=path)
+
     def revalidate_open(descriptor: _LogDescriptor, latest: list[Mapping[str, Any] | None]) -> bool:
         payload = inspect_follow_task()
         latest[0] = payload
-        return _same_descriptor(descriptor, _descriptor_from_payload(payload))
+        return _same_descriptor(descriptor, selected_descriptor(payload))
 
     def report_transient(descriptor: _LogDescriptor, exc: OSError) -> None:
         nonlocal transient_error_key
@@ -509,7 +668,7 @@ def follow_logs(
         while True:
             payload = pending_payload if pending_payload is not None else inspect_follow_task()
             pending_payload = None
-            descriptor = _descriptor_from_payload(payload)
+            descriptor = selected_descriptor(payload)
             accept_descriptor(descriptor)
             terminal = bool(payload.get("terminal"))
 
@@ -543,6 +702,7 @@ def follow_logs(
                         descriptor,
                         tail_lines,
                         chunk_size,
+                        log_root=log_root,
                         revalidate=lambda: revalidate_open(descriptor, latest),
                     )
                 except _SelectionChanged:
@@ -598,7 +758,7 @@ def follow_logs(
                 ) from exc
             except OSError as exc:
                 latest_payload = inspect_follow_task()
-                latest_descriptor = _descriptor_from_payload(latest_payload)
+                latest_descriptor = selected_descriptor(latest_payload)
                 if not _same_descriptor(descriptor, latest_descriptor):
                     accept_descriptor(latest_descriptor)
                     pending_payload = latest_payload
@@ -608,7 +768,7 @@ def follow_logs(
                 continue
 
             latest_payload = inspect_follow_task()
-            latest_descriptor = _descriptor_from_payload(latest_payload)
+            latest_descriptor = selected_descriptor(latest_payload)
             if not _same_descriptor(descriptor, latest_descriptor):
                 accept_descriptor(latest_descriptor)
                 pending_payload = latest_payload

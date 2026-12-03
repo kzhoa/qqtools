@@ -455,7 +455,7 @@ def list_tasks(
 ) -> list[dict[str, Any]]:
     """Return the first matching Task views without scanning past a positive limit."""
     selected_fields = set(fields or ())
-    if fields is not None and selected_fields & {"location", "overall-progress", "activity", "report-age"}:
+    if fields is not None and selected_fields & {"location", "overall-progress", "activity", "report-age", "summary"}:
         if type(limit) is not int or not 1 <= limit <= 1000:
             raise ValueError("enriched Task list selections require a limit from 1 through 1000.")
     if limit == 0:
@@ -482,7 +482,7 @@ def list_tasks(
             break
     result = result[:limit]
     tasks = tasks[:limit]
-    if fields is not None and selected_fields & {"location", "overall-progress", "activity", "report-age"}:
+    if fields is not None and selected_fields & {"location", "overall-progress", "activity", "report-age", "summary"}:
         from .task_list_observation import enrich_task_rows
 
         return enrich_task_rows(cfg, tasks, result, fields)
@@ -498,6 +498,7 @@ def list_tasks_page(
     page_size: int = 50,
     cursor: str | None = None,
     fields: tuple[str, ...] | None = None,
+    candidate_limit: int | None = None,
 ) -> dict[str, Any]:
     """Return one live, indexed page of Task views."""
     from .runtime.observation.api import list_tasks_page as _list_tasks_page
@@ -510,6 +511,7 @@ def list_tasks_page(
         page_size=page_size,
         cursor=cursor,
         fields=fields,
+        candidate_limit=candidate_limit,
     )
 
 

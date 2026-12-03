@@ -1,0 +1,452 @@
+"""Bounded Porcelain summaries (`ps`, `top`, `why`) composing Plumbing primitives."""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import json
+import os
+import re
+import shlex
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
+from .. import observer
+from ..agent.config import load_agent_config
+from ..agent.context import MachineRuntime
+from ..agent.inventory import load_inventory
+from ..agent.lifecycle import get_machine_agent_status
+from ..config_types import RootConfig
+from ..layout import load_root_config, project_id, validate_root_contract
+from ..progress_format import format_progress_compact
+from ..runtime.observation.api import ObservationError
+from ..runtime.paths import shared_paths
+from ..runtime.records import TaskRecord
+from ..runtime.store import bounded_json_files, read_json
+from ..task_list_observation import enrich_task_rows
+from .logs import LogUnavailableError
+from .plumbing import inspect_agent_reservations, inspect_ready_index, read_task_log_range
+
+_DEFAULT_PROJECT_LIMIT = 16
+_DEFAULT_TASK_LIMIT = 50
+_DEFAULT_TOTAL_BUDGET = 800
+_SUMMARY_ENRICHMENT_FIELDS = ("summary", "overall-progress")
+_PROJECT_CURSOR_FIELDS = frozenset({"v", "offset"})
+_CANONICAL_BASE64_PATTERN = re.compile(r"^(?:[A-Za-z0-9_-]{4})*(?:[A-Za-z0-9_-]{2}(?:==)?|[A-Za-z0-9_-]{3}=?){0,1}$")
+
+
+def _encode_project_cursor(offset: int) -> str:
+    encoded = json.dumps({"offset": offset, "v": 1}, ensure_ascii=True, separators=(",", ":"))
+    return base64.urlsafe_b64encode(encoded.encode("utf-8")).decode("ascii").rstrip("=")
+
+
+def _decode_project_cursor(cursor: str) -> int:
+    if (
+        not isinstance(cursor, str)
+        or not cursor
+        or len(cursor) > 1024
+        or "=" in cursor
+        or _CANONICAL_BASE64_PATTERN.fullmatch(cursor) is None
+    ):
+        raise ValueError("ps cursor is invalid; restart without --cursor.")
+    try:
+        raw = cursor.encode("ascii")
+        decoded = base64.b64decode(raw + b"=" * (-len(raw) % 4), altchars=b"-_", validate=True)
+        if base64.urlsafe_b64encode(decoded).decode("ascii").rstrip("=") != cursor:
+            raise ValueError("non-canonical cursor")
+        payload = json.loads(decoded.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError, binascii.Error) as exc:
+        raise ValueError("ps cursor is invalid; restart without --cursor.") from exc
+    if not isinstance(payload, dict) or frozenset(payload) != _PROJECT_CURSOR_FIELDS:
+        raise ValueError("ps cursor is invalid; restart without --cursor.")
+    if (
+        type(payload["v"]) is not int
+        or payload["v"] != 1
+        or type(payload["offset"]) is not int
+        or payload["offset"] < 0
+    ):
+        raise ValueError("ps cursor offset is invalid; restart without --cursor.")
+    return payload["offset"]
+
+
+def _machine_header(runtime: MachineRuntime) -> dict[str, Any]:
+    if not runtime.paths["identity"].exists():
+        return {
+            "initialized": False,
+            "machine_name": None,
+            "machine_runtime_root": str(runtime.root),
+            "agent_running": False,
+            "agent_state": "uninitialized",
+            "gpu_slots": [],
+            "cpu_lane": {"capacity": 0, "reserved_slots": 0, "free_slots": 0},
+        }
+    try:
+        reservations = inspect_agent_reservations(runtime)
+    except (OSError, ValueError, RuntimeError):
+        agent_cfg = load_agent_config(runtime, require_initialized=False)
+        return {
+            "initialized": agent_cfg is not None,
+            "machine_name": agent_cfg.name if agent_cfg is not None else None,
+            "machine_runtime_root": str(runtime.root),
+            "agent_running": False,
+            "agent_state": "unavailable",
+            "gpu_slots": [],
+            "cpu_lane": {"capacity": 0, "reserved_slots": 0, "free_slots": 0},
+        }
+
+    try:
+        agent_diag = get_machine_agent_status(runtime)
+        agent_running = bool(agent_diag.get("is_running") or agent_diag.get("running"))
+        agent_state = (
+            "running" if agent_running else str(agent_diag.get("agent_state") or agent_diag.get("state") or "idle")
+        )
+    except (OSError, ValueError, RuntimeError):
+        agent_running = False
+        agent_state = "unknown"
+
+    gpu_to_task: dict[int, str] = {}
+    for reservation in reservations.get("reservations", ()):
+        if reservation.get("lane") == "gpu" and reservation.get("task_id"):
+            for gpu_id in reservation.get("gpu_ids") or ():
+                if isinstance(gpu_id, int):
+                    gpu_to_task[gpu_id] = str(reservation["task_id"])
+
+    visible_gpus = reservations.get("gpu_policy", {}).get("visible_gpu_ids")
+    gpu_ids: list[int] = sorted({*(visible_gpus or ()), *gpu_to_task.keys()})
+    gpu_slots = [{"gpu_id": gpu_id, "task_id": gpu_to_task.get(gpu_id)} for gpu_id in gpu_ids]
+    return {
+        "initialized": True,
+        "machine_name": reservations["machine_name"],
+        "machine_runtime_root": str(runtime.root),
+        "agent_running": agent_running,
+        "agent_state": agent_state,
+        "gpu_slots": gpu_slots,
+        "cpu_lane": reservations["cpu_lane"],
+    }
+
+
+def _progress_note(item: dict[str, Any]) -> str | None:
+    progress = item.get("progress")
+    if isinstance(progress, dict):
+        legacy_parts: list[str] = []
+        if progress.get("summary"):
+            legacy_parts.append(str(progress["summary"]))
+        metrics = progress.get("metrics")
+        if isinstance(metrics, dict) and metrics:
+            legacy_parts.append(", ".join(f"{k}={metrics[k]}" for k in list(metrics)[:3]))
+        if legacy_parts:
+            return " · ".join(legacy_parts)
+
+        selected_version = item.get("selected_progress_protocol_version")
+        if type(selected_version) is not int:
+            selected_version = 1 if progress.get("status") == "available" else None
+        selected = item.get("selected_progress")
+        if isinstance(selected, Mapping):
+            try:
+                compact = format_progress_compact(selected, progress_version=selected_version)
+            except (TypeError, ValueError, KeyError, AttributeError):
+                compact = ()
+            parts = [
+                str(value)
+                for label, value in compact
+                if label in {"Stage", "Progress", "Message", "Metrics"}
+                and value not in {None, "", "unavailable"}
+                and not (label == "Metrics" and str(value).startswith("unavailable"))
+            ]
+            if parts:
+                return " · ".join(parts)
+    phase = item.get("phase")
+    deps = item.get("depends_on_task_ids")
+    if phase == "blocked" and isinstance(deps, list) and deps:
+        return f"waiting on {deps[0][:6]}"
+    if phase == "failed":
+        code = item.get("exit_code")
+        prefix = f"exit {code} · " if code is not None else ""
+        return f"{prefix}run `qexp why {item['task_id'][:6]}`"
+    reason = item.get("reason")
+    return str(reason) if reason else None
+
+
+def _summarize_project_tasks(
+    cfg: RootConfig,
+    *,
+    selected_project_id: str,
+    task_limit: int,
+) -> dict[str, Any]:
+    counts = {"running": 0, "queued": 0, "blocked": 0, "failed": 0, "succeeded": 0, "cancelled": 0}
+    try:
+        page = observer.list_tasks_page(
+            cfg,
+            page_size=task_limit,
+            fields=("resources", "dependency", *_SUMMARY_ENRICHMENT_FIELDS),
+            candidate_limit=task_limit,
+        )
+        items = list(page.get("items", ()))
+        next_cursor = page.get("next_cursor")
+        partial = next_cursor is not None
+    except ObservationError as exc:
+        if exc.code != "index_not_ready":
+            return {
+                "project_id": selected_project_id,
+                "project_root": str(cfg.project_root),
+                "shared_root": str(cfg.shared_root),
+                "status": "unavailable",
+                "counts": None,
+                "observed_total": 0,
+                "tasks": [],
+                "error": str(exc),
+                "continuation_command": None,
+            }
+        tasks_dir = shared_paths(cfg.shared_root)["tasks"]
+        files, partial = bounded_json_files(tasks_dir, task_limit) if tasks_dir.is_dir() else ([], False)
+        next_cursor = None
+        items = []
+        task_records: list[TaskRecord] = []
+        for path in files:
+            try:
+                task_record = TaskRecord.from_dict(read_json(path))
+                if task_record.task_id != path.stem:
+                    partial = True
+                    continue
+                task_records.append(task_record)
+                items.append(
+                    {
+                        "task_id": task_record.task_id,
+                        "name": task_record.name,
+                        "phase": task_record.state.get("projection"),
+                        "reason": task_record.state.get("reason"),
+                        "lane": task_record.spec.lane,
+                        "gpus": task_record.spec.requested_gpus,
+                        "cpus": task_record.spec.requested_cpus,
+                        "depends_on_task_ids": list(task_record.depends_on_task_ids),
+                        "created_at": task_record.meta.get("created_at"),
+                    }
+                )
+            except (OSError, TypeError, ValueError, KeyError):
+                partial = True
+                continue
+        if task_records:
+            try:
+                items = enrich_task_rows(cfg, task_records, items, _SUMMARY_ENRICHMENT_FIELDS)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                partial = True
+
+    rows: list[dict[str, Any]] = []
+    for raw in items:
+        if not isinstance(raw, dict):
+            continue
+        phase = str(raw.get("phase") or "unknown")
+        if phase in counts:
+            counts[phase] += 1
+        rows.append(
+            {
+                "task_id": str(raw.get("task_id") or ""),
+                "name": raw.get("name"),
+                "phase": phase,
+                "lane": raw.get("lane") or ("cpu" if (raw.get("cpus") and not raw.get("gpus")) else "gpu"),
+                "requested_gpus": raw.get("gpus") if raw.get("gpus") is not None else raw.get("requested_gpus"),
+                "requested_cpus": raw.get("cpus") if raw.get("cpus") is not None else raw.get("requested_cpus"),
+                "created_at": raw.get("created_at"),
+                "started_at": raw.get("started_at"),
+                "finished_at": raw.get("finished_at"),
+                "note": _progress_note(raw),
+                "depends_on_task_ids": list(raw.get("depends_on_task_ids") or ()),
+                "exit_code": raw.get("exit_code"),
+            }
+        )
+
+    continuation_command = (
+        shlex.join(
+            [
+                "qexp",
+                "task",
+                "list",
+                "--project",
+                str(cfg.project_root),
+                "--page-size",
+                str(task_limit),
+                *(["--cursor", next_cursor] if next_cursor else []),
+            ]
+        )
+        if partial
+        else None
+    )
+    return {
+        "project_id": selected_project_id,
+        "project_root": str(cfg.project_root),
+        "shared_root": str(cfg.shared_root),
+        "status": "partial" if partial else "complete",
+        "counts": counts,
+        "observed_total": len(rows),
+        "tasks": rows,
+        "error": None,
+        "continuation_command": continuation_command,
+    }
+
+
+def build_ps_summary(
+    runtime: MachineRuntime,
+    *,
+    cfg: RootConfig | None = None,
+    all_projects: bool = False,
+    limit: int = _DEFAULT_PROJECT_LIMIT,
+    cursor: str | None = None,
+    task_limit: int = _DEFAULT_TASK_LIMIT,
+    max_total_candidates: int = _DEFAULT_TOTAL_BUDGET,
+) -> dict[str, Any]:
+    """Build bounded finite summary for `qexp ps` / `qexp ps -a`."""
+    if type(limit) is not int or not 1 <= limit <= _DEFAULT_PROJECT_LIMIT:
+        raise ValueError(f"--limit must be an integer from 1 through {_DEFAULT_PROJECT_LIMIT}.")
+    if type(task_limit) is not int or not 1 <= task_limit <= _DEFAULT_TASK_LIMIT:
+        raise ValueError(f"task limit must be an integer from 1 through {_DEFAULT_TASK_LIMIT}.")
+
+    machine = _machine_header(runtime)
+    projects: list[dict[str, Any]] = []
+    next_cursor: str | None = None
+
+    if not all_projects:
+        if cfg is None:
+            raise ValueError("Project configuration is required when --all is not set.")
+        projects.append(
+            _summarize_project_tasks(cfg, selected_project_id=project_id(cfg.shared_root), task_limit=task_limit)
+        )
+    else:
+        offset = _decode_project_cursor(cursor) if cursor is not None else 0
+        _, bindings = runtime.load_registry_snapshot()
+        _, inventory = load_inventory(runtime)
+        entries: list[tuple[str, Path, str]] = []
+        seen_roots: set[Path] = set()
+        for binding in sorted(bindings, key=lambda b: (str(b.shared_root), b.project_id)):
+            if binding.shared_root not in seen_roots:
+                seen_roots.add(binding.shared_root)
+                entries.append((binding.project_id, binding.shared_root, binding.machine_name))
+        for item in sorted(inventory, key=lambda i: (str(i.shared_root), i.project_id)):
+            if item.shared_root not in seen_roots:
+                seen_roots.add(item.shared_root)
+                entries.append((item.project_id, item.shared_root, machine.get("machine_name") or "default"))
+
+        remaining_entries = entries[offset:]
+        budget_left = max_total_candidates
+        consumed = 0
+        for selected_project_id, shared_root, machine_name in remaining_entries[:limit]:
+            if budget_left <= 0:
+                break
+            per_project = min(task_limit, budget_left)
+            if not shared_root.is_dir() or not os.access(shared_root, os.R_OK | os.X_OK):
+                projects.append(
+                    {
+                        "project_id": selected_project_id,
+                        "project_root": str(shared_root.parent),
+                        "shared_root": str(shared_root),
+                        "status": "unavailable",
+                        "counts": None,
+                        "observed_total": 0,
+                        "tasks": [],
+                        "error": f"shared root is inaccessible: {shared_root}",
+                        "continuation_command": None,
+                    }
+                )
+                consumed += 1
+                continue
+            try:
+                project_config = load_root_config(shared_root, machine_name=machine_name, runtime_root=runtime.root)
+                validate_root_contract(project_config)
+            except (OSError, ValueError, RuntimeError) as exc:
+                projects.append(
+                    {
+                        "project_id": selected_project_id,
+                        "project_root": str(shared_root.parent),
+                        "shared_root": str(shared_root),
+                        "status": "unavailable",
+                        "counts": None,
+                        "observed_total": 0,
+                        "tasks": [],
+                        "error": str(exc),
+                        "continuation_command": None,
+                    }
+                )
+                consumed += 1
+                continue
+            summary = _summarize_project_tasks(
+                project_config, selected_project_id=selected_project_id, task_limit=per_project
+            )
+            projects.append(summary)
+            budget_left -= summary["observed_total"]
+            consumed += 1
+        if offset + consumed < len(entries):
+            next_cursor = _encode_project_cursor(offset + consumed)
+
+    return {
+        "schema_version": 1,
+        "machine": machine,
+        "all_projects": all_projects,
+        "projects": projects,
+        "next_cursor": next_cursor,
+    }
+
+
+def build_task_why(
+    cfg: RootConfig,
+    runtime: MachineRuntime,
+    task_id: str,
+    *,
+    log_tail_lines: int = 10,
+) -> dict[str, Any]:
+    """Compose Task inspection, reservation state, Ready index health, and bounded log tail."""
+    task_view = observer.inspect_task(cfg, task_id, machine_runtime=runtime)
+    try:
+        reservations = inspect_agent_reservations(runtime) if runtime.paths["identity"].exists() else None
+    except (OSError, ValueError, RuntimeError):
+        reservations = None
+    try:
+        ready_info = inspect_ready_index(cfg, cursor_limit=10)
+    except (OSError, ValueError, RuntimeError, ObservationError):
+        ready_info = None
+
+    log_tail: list[str] | None = None
+    log_error: str | None = None
+    try:
+        log_chunk = read_task_log_range(cfg, task_id, offset=0, max_bytes=32768)
+        file_size = int(log_chunk["file_size"])
+        if file_size > 32768:
+            log_chunk = read_task_log_range(cfg, task_id, offset=max(0, file_size - 32768), max_bytes=32768)
+        lines = str(log_chunk["content"]).splitlines()
+        log_tail = lines[-log_tail_lines:] if lines else []
+    except (LogUnavailableError, FileNotFoundError) as exc:
+        log_error = str(exc)
+
+    task = task_view["task"]
+    phase = task["state"]["projection"]
+    project_args = ["--project", str(cfg.project_root)]
+    next_actions: list[str] = []
+    if phase == "failed":
+        next_actions.append(shlex.join(["qexp", "logs", task_id, "-n", "100", *project_args]))
+        next_actions.append(shlex.join(["qexp", "retry", task_id, *project_args]))
+    elif phase in {"queued", "blocked", "running"}:
+        next_actions.append(shlex.join(["qexp", "show", task_id, "--details", *project_args]))
+    attempt_number = task["attempt_control"].get("current_attempt_number")
+    if attempt_number is not None:
+        next_actions.append(
+            shlex.join(
+                ["qexp", "task", "attempt", "show", task_id, str(attempt_number), "--project", str(cfg.project_root)]
+            )
+        )
+    else:
+        next_actions.append(shlex.join(["qexp", "task", "attempts", task_id, "--project", str(cfg.project_root)]))
+
+    return {
+        "schema_version": 1,
+        "project_root": str(cfg.project_root),
+        "shared_root": str(cfg.shared_root),
+        "project_id": project_id(cfg.shared_root),
+        "task": task_view,
+        "machine_resources": reservations,
+        "ready_index": ready_info,
+        "log_tail": log_tail,
+        "log_error": log_error,
+        "next_actions": next_actions,
+    }
+
+
+__all__ = ["build_ps_summary", "build_task_why"]

@@ -60,6 +60,7 @@ def _detailed_help(parser: argparse.ArgumentParser, spec: CommandSpec) -> str:
         "admin_check",
         "admin_clean",
         "admin_operation_show",
+        "admin_ready_inspect",
     } or spec.handler.startswith("admin_migrate_")
     if spec.handler.startswith("config_"):
         scope = "The agent section is machine-global; other sections belong to the selected Project."
@@ -86,6 +87,9 @@ def _detailed_help(parser: argparse.ArgumentParser, spec: CommandSpec) -> str:
         prerequisite = (
             "Identity diagnosis requires --dry-run and no Project; Project metadata repair requires --project PATH."
         )
+    elif spec.handler in {"porcelain_gpus", "porcelain_cpus"}:
+        scope = "Machine-wide GPU or CPU capacity on this MachineRuntime."
+        prerequisite = "Initialize the MachineRuntime with `qexp init --machine NAME` first."
     elif machine_wide:
         scope = "Machine-wide; --project does not narrow this operation."
         prerequisite = "Initialize the MachineRuntime with `qexp init --machine NAME` first."
@@ -95,6 +99,12 @@ def _detailed_help(parser: argparse.ArgumentParser, spec: CommandSpec) -> str:
     elif spec.handler == "task_recover_prelaunch":
         scope = "One observed Task reservation on the owning local MachineRuntime."
         prerequisite = "Copy the recovery command from qexp status for the selected Project."
+    elif spec.handler == "resolve":
+        scope = "The selected MachineRuntime, discovered Project, and optional target selector."
+        prerequisite = "No Project or MachineRuntime initialization is required unless resolving a Task target."
+    elif spec.handler == "project_binding":
+        scope = "Local MachineRuntime registry, local inventory, and the target Project's shared registration."
+        prerequisite = "Initialize the MachineRuntime with `qexp init --machine NAME` first."
     elif spec.context in {ContextKind.PROJECT_READ, ContextKind.PROJECT_WRITE, ContextKind.SECTION}:
         scope = "The selected Project."
         prerequisite = "Select a Project with --project, QEXP_SHARED_ROOT, saved context, or cwd discovery."
@@ -137,6 +147,12 @@ def _detailed_help(parser: argparse.ArgumentParser, spec: CommandSpec) -> str:
         )
     elif spec.handler == "admin_migrate_agent":
         activation = "Starts or wakes the machine-wide agent after importing the legacy Project."
+    elif spec.handler == "task_availability_set":
+        activation = "Activates the local agent after commit unless --no-activate is passed."
+    elif spec.handler == "porcelain_run":
+        activation = "Activates the local agent after commit by default; --dry-run and --no-activate suppress it."
+    elif spec.handler == "porcelain_retry":
+        activation = "May activate the local machine agent when retries are accepted."
     elif spec.handler in {"agent_start", "agent_run", "agent_restart", "agent_stop"}:
         activation = "Explicitly controls the machine-wide agent lifecycle."
     elif activates:
@@ -145,11 +161,15 @@ def _detailed_help(parser: argparse.ArgumentParser, spec: CommandSpec) -> str:
         activation = "Does not implicitly activate an agent unless the command result requires lifecycle convergence."
     if spec.modes == frozenset({OutputMode.DIAGNOSTIC}):
         output = "Non-executing compatibility diagnostic on stderr."
-    elif spec.handler == "task_show":
+    elif spec.handler in {"task_show", "porcelain_show"}:
         output = (
             "Finite human/JSON result by default; --watch is a terminal-only continuous stream that rejects --format."
         )
-    elif spec.handler == "task_logs":
+    elif spec.handler == "porcelain_ps":
+        output = "Finite summary supporting --format/--json by default; -w/--watch refreshes continuously."
+    elif spec.handler == "porcelain_top":
+        output = "Continuous terminal summary stream; --format and --json are rejected."
+    elif spec.handler in {"task_logs", "porcelain_logs"}:
         output = (
             "Raw application bytes on stdout, with qexp diagnostics and stream boundaries on stderr; "
             "--format does not apply."
@@ -207,12 +227,33 @@ def _detailed_help(parser: argparse.ArgumentParser, spec: CommandSpec) -> str:
             required_options.append(value)
     example_overrides = {
         "init": "qexp init --machine NAME",
+        "resolve": "qexp resolve",
         "project_register": "qexp project register PATH",
         "project_recover": "qexp project recover SELECTOR --machine-runtime-root ROOT",
+        "project_binding": "qexp project binding",
         "use": "qexp use --project PATH",
         "submit": "qexp submit --project PATH -- COMMAND [ARG...]",
+        "porcelain_ps": "qexp ps",
+        "porcelain_top": "qexp top",
+        "porcelain_run": "qexp run --gpus 1 -- python train.py",
+        "porcelain_logs": "qexp logs @last -n 50",
+        "porcelain_show": "qexp show @last",
+        "porcelain_why": "qexp why @last",
+        "porcelain_cancel": "qexp cancel @last",
+        "porcelain_retry": "qexp retry @last",
+        "porcelain_wait": "qexp wait @last",
+        "porcelain_gpus": "qexp gpus",
+        "porcelain_cpus": "qexp cpus",
+        "porcelain_notify_setup": "qexp notify setup --webhook-stdin",
+        "porcelain_notify_show": "qexp notify show",
+        "porcelain_notify_test": "qexp notify test",
+        "porcelain_notify_enable": "qexp notify enable",
+        "porcelain_notify_disable": "qexp notify disable",
+        "task_attempt_show": "qexp task attempt show TASK_ID 1",
+        "task_availability_set": "qexp task availability set TASK_ID --sharing spillover",
         "config_set": "qexp config set progress --interval-seconds 30 --project PATH",
         "admin_repair": "qexp admin repair identity --dry-run",
+        "admin_ready_inspect": "qexp admin ready inspect --project PATH",
         "admin_migrate_schema": "qexp admin migrate schema --project PATH --to-schema 6",
         "admin_migrate_schema6_attest": (
             "qexp admin migrate schema6 attest --project PATH --machine NAME "

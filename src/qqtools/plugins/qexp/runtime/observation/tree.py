@@ -6,7 +6,7 @@ import hashlib
 import json
 import os
 import stat
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -249,6 +249,100 @@ class IndexTree:
                 raise ValueError(str(exc)) from exc
             exhausted = False
         return TreeBatch(keys=tuple(keys), exhausted=exhausted, pages=meter.pages, bytes_read=meter.bytes_read)
+
+    def prefix_candidates(
+        self,
+        prefix: str,
+        *,
+        max_candidates: int = 20,
+        max_pages: int = 1024,
+        max_bytes: int = 8 * 1024 * 1024,
+    ) -> TreeBatch:
+        """Return ordered Task IDs matching ``prefix`` under explicit read budgets."""
+        prefix = _validate_prefix(prefix, "prefix", allow_empty=False)
+        _validate_limit(max_candidates, "max_candidates")
+        _validate_limit(max_pages, "max_pages")
+        _validate_limit(max_bytes, "max_bytes")
+
+        meter = _ReadMeter()
+        try:
+            root = self._load_root(meter=meter, max_pages=max_pages, max_bytes=max_bytes)
+        except _BudgetExceeded as exc:
+            raise ValueError(str(exc)) from exc
+        if root is None:
+            return TreeBatch(keys=(), exhausted=True, pages=meter.pages, bytes_read=meter.bytes_read)
+
+        keys: list[str] = []
+        try:
+            exhausted = self._collect_prefix(
+                root,
+                prefix,
+                keys,
+                meter,
+                max_candidates=max_candidates,
+                max_pages=max_pages,
+                max_bytes=max_bytes,
+                depth=0,
+            )
+        except _BudgetExceeded as exc:
+            if not keys:
+                raise ValueError(str(exc)) from exc
+            exhausted = False
+        return TreeBatch(keys=tuple(keys), exhausted=exhausted, pages=meter.pages, bytes_read=meter.bytes_read)
+
+    def _collect_prefix(
+        self,
+        node: _Node,
+        prefix: str,
+        output: list[str],
+        meter: _ReadMeter,
+        *,
+        max_candidates: int,
+        max_pages: int,
+        max_bytes: int,
+        depth: int,
+    ) -> bool:
+        if depth > _MAX_TASK_ID_LENGTH + 1:
+            raise ValueError("observation index depth exceeds its bounded limit.")
+        if not (node.prefix.startswith(prefix) or prefix.startswith(node.prefix)):
+            return True
+        if node.is_leaf:
+            keys = node.keys or ()
+            start = bisect_left(keys, prefix)
+            for key in keys[start:]:
+                if not key.startswith(prefix):
+                    break
+                output.append(key)
+                if len(output) >= max_candidates:
+                    return False
+            return True
+
+        if node.terminal and node.prefix.startswith(prefix):
+            output.append(node.prefix)
+            if len(output) >= max_candidates:
+                return False
+
+        for child_prefix in node.children or ():
+            if not (child_prefix.startswith(prefix) or prefix.startswith(child_prefix)):
+                continue
+            child = self._load_for_candidates(
+                child_prefix,
+                meter,
+                max_pages=max_pages,
+                max_bytes=max_bytes,
+            )
+            if not self._collect_prefix(
+                child,
+                prefix,
+                output,
+                meter,
+                max_candidates=max_candidates,
+                max_pages=max_pages,
+                max_bytes=max_bytes,
+                depth=depth + 1,
+            ):
+                return False
+        return True
 
     def _collect(
         self,

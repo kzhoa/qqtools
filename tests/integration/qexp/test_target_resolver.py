@@ -1,0 +1,157 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from qqtools.plugins.qexp.cli import target_resolver
+from qqtools.plugins.qexp.cli.errors import CliUsageError
+from qqtools.plugins.qexp.commands import last_pointer, plumbing
+from qqtools.plugins.qexp.config_types import RootConfig
+from qqtools.plugins.qexp.runtime.observation.api import ObservationError
+from qqtools.plugins.qexp.runtime.paths import shared_paths
+from qqtools.plugins.qexp.runtime.records import TaskRecord, TaskSpec
+from qqtools.plugins.qexp.runtime.store import atomic_replace
+
+
+def _cfg(tmp_path: Path) -> RootConfig:
+    return RootConfig(tmp_path / ".qexp", tmp_path, "gpu-1", tmp_path / "runtime")
+
+
+def _task(task_id: str, *, name: str | None = None) -> TaskRecord:
+    return TaskRecord.new(
+        task_id=task_id,
+        machine="gpu-1",
+        name=name,
+        spec=TaskSpec(["true"], "/tmp", 1),
+    )
+
+
+def _write_task(cfg: RootConfig, task_id: str, *, name: str | None = None) -> Path:
+    path = shared_paths(cfg.shared_root)["tasks"] / f"{task_id}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_replace(path, _task(task_id, name=name).to_dict())
+    return path
+
+
+def _raise_index_not_ready(*_args: object, **_kwargs: object) -> object:
+    raise ObservationError("index_not_ready", "Task observation index is not ready.")
+
+
+def test_target_prefix_fallback_uses_bounded_inventory_and_preserves_incomplete_evidence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = _cfg(tmp_path)
+    candidate = _write_task(cfg, "candidate")
+    calls: list[tuple[Path, int]] = []
+
+    def bounded_json_files(directory: Path, limit: int) -> tuple[list[Path], bool]:
+        calls.append((directory, limit))
+        return [candidate], True
+
+    monkeypatch.setattr(target_resolver, "bounded_json_files", bounded_json_files)
+
+    matches, complete = target_resolver._bounded_fallback_prefix(cfg, "candidate")
+
+    assert matches == ["candidate"]
+    assert complete is False
+    assert calls == [(shared_paths(cfg.shared_root)["tasks"], target_resolver._FALLBACK_SCAN_LIMIT)]
+
+
+def test_target_name_fallback_does_not_claim_unique_match_with_corrupt_record(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = _cfg(tmp_path)
+    _write_task(cfg, "valid-task", name="chosen name")
+    corrupt_path = shared_paths(cfg.shared_root)["tasks"] / "corrupt-task.json"
+    corrupt_path.write_text("{not-json", encoding="utf-8")
+
+    matches, complete = target_resolver._bounded_fallback_scan(cfg)
+
+    assert [record.task_id for record in matches] == ["valid-task"]
+    assert complete is False
+
+    monkeypatch.setattr(target_resolver, "read_prefix_candidates", _raise_index_not_ready)
+    monkeypatch.setattr(target_resolver.observer, "list_tasks_page", _raise_index_not_ready)
+    with pytest.raises(CliUsageError, match="matched multiple Tasks"):
+        target_resolver.resolve_target(cfg, cfg.runtime_root, "chosen name", mode="read")
+
+
+def test_target_prefix_fallback_does_not_resolve_when_inventory_is_incomplete(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = _cfg(tmp_path)
+    candidate = _write_task(cfg, "alpha-task")
+    monkeypatch.setattr(target_resolver, "read_prefix_candidates", _raise_index_not_ready)
+    monkeypatch.setattr(target_resolver.observer, "list_tasks_page", _raise_index_not_ready)
+    monkeypatch.setattr(target_resolver, "bounded_json_files", lambda *_args: ([candidate], True))
+
+    with pytest.raises(CliUsageError, match="ambiguous across full IDs"):
+        target_resolver.resolve_target(cfg, cfg.runtime_root, "alpha", mode="read")
+
+
+def test_plumbing_fallbacks_use_bounded_inventory_and_report_corruption(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = _cfg(tmp_path)
+    tasks_dir = shared_paths(cfg.shared_root)["tasks"]
+    tasks_dir.mkdir(parents=True, exist_ok=True)
+    schema_dir = shared_paths(cfg.shared_root)["schema"]
+    schema_dir.mkdir(parents=True, exist_ok=True)
+    (schema_dir / "version.json").write_text(
+        json.dumps({"schema": {"required_capabilities": []}}),
+        encoding="utf-8",
+    )
+    _write_task(cfg, "valid-task", name="chosen")
+    (tasks_dir / "corrupt-task.json").write_text("{not-json", encoding="utf-8")
+
+    calls: list[tuple[Path, int]] = []
+    original = plumbing.bounded_json_files
+
+    def bounded_json_files(directory: Path, limit: int) -> tuple[list[Path], bool]:
+        calls.append((directory, limit))
+        return original(directory, limit)
+
+    monkeypatch.setattr(plumbing, "bounded_json_files", bounded_json_files)
+
+    prefix_matches, prefix_complete = plumbing._bounded_fallback_prefix(cfg, "valid")
+    matches, complete = plumbing._bounded_fallback_exact_name(cfg, "chosen")
+
+    assert prefix_matches == ["valid-task"]
+    assert prefix_complete is False
+    assert matches == ["valid-task"]
+    assert complete is False
+    assert calls == [
+        (tasks_dir, plumbing._FALLBACK_SCAN_LIMIT),
+        (tasks_dir, plumbing._FALLBACK_SCAN_LIMIT),
+    ]
+
+
+def test_last_pointer_rejects_task_id_path_components(tmp_path: Path) -> None:
+    cfg = _cfg(tmp_path)
+    runtime_root = cfg.runtime_root
+    project_id = "project-id"
+    pointer = last_pointer.pointer_path(runtime_root, project_id)
+    pointer.parent.mkdir(parents=True, exist_ok=True)
+    pointer.write_text(
+        json.dumps({"schema_version": 1, "project_id": project_id, "task_id": "../outside"}),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(last_pointer.TargetUnavailableError, match="invalid Task ID"):
+        last_pointer.read_last_task_id(runtime_root, cfg, project_id=project_id)
+
+
+def test_last_pointer_requires_regular_project_task(tmp_path: Path) -> None:
+    cfg = _cfg(tmp_path)
+    path = _write_task(cfg, "selected")
+    elsewhere = path.rename(tmp_path / "elsewhere.json")
+    path.symlink_to(elsewhere)
+    assert last_pointer.record_last_task(cfg.runtime_root, "project-id", "selected") is None
+    with pytest.raises(last_pointer.TargetUnavailableError):
+        last_pointer.read_last_task_id(cfg.runtime_root, cfg, project_id="project-id")

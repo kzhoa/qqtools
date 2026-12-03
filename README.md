@@ -240,6 +240,55 @@ the canonical Project directory and its source to stderr before work begins, for
 `Project: /mnt/share/myproject (from ~/.qqtools/qexp-context.json)`. Explicit `--project` commands
 do not add this notice. JSON, quiet Task IDs, and application logs remain unchanged on stdout.
 
+### Daily CLI shortcuts
+
+The flat Porcelain commands sit alongside the resource/action Plumbing commands for routine work:
+
+```bash
+qexp ps
+qexp run -- python train.py -c config1.yaml
+qexp show @last
+qexp logs @last
+qexp why @last
+qexp cancel @last
+qexp retry @last
+qexp wait @last --timeout 30m
+qexp gpus
+qexp cpus
+qexp notify show
+```
+
+`run` accepts either an inline command or `-f MANIFEST`, derives a Task name when one is not
+provided, and supports dependency shortcuts such as `--after @last`. `ps` is a bounded summary;
+`top` is its continuous terminal view. `logs` writes application bytes to stdout, while qexp
+diagnostics use stderr. Finite commands accept `--format json` or `--json`; raw logs, `top`, and
+watch modes reject structured output. `show`, `ps`, and `why` accept `--details` for human-readable
+Plumbing evidence and copyable follow-up commands; their finite JSON result is unchanged.
+
+Read-only targets (`logs`, `show`, `why`, and `wait`) accept `@last`, full IDs, unique ID prefixes,
+and names or globs. An interactive terminal can choose from a numbered picker when a read-only
+target is ambiguous. The guarded `cancel` and `retry` mutations accept full IDs, unique prefixes,
+`@last`; `cancel` also supports `@running`/`@queued`, while `retry` supports `@failed`.
+Names, substrings, globs, and incomplete or ambiguous prefixes are rejected even on a TTY.
+
+After a fresh committed `submit` or `run`, qexp records the committed Task as a machine-local
+`@last` pointer for that Project. Dry-runs, failed submissions, and idempotent replays do not
+replace it. The pointer is keyed by MachineRuntime and Project, so switching either does not change
+another Project's target.
+
+For bounded control-plane diagnostics and machine-local inspection, use:
+
+```bash
+qexp task attempts TASK_ID
+qexp task attempt show TASK_ID NUMBER
+qexp task log-read TASK_ID --offset 0 --bytes 65536
+qexp task availability set TASK_ID --sharing spillover
+qexp agent reservations
+qexp admin ready inspect --project PATH
+qexp project binding --project PATH
+qexp resolve TASK_ID
+```
+
 Each qexp Machine has one global `qexp agent` process and one resource pool shared by all enrolled
 Projects. A Project created by an older release with legacy agent metadata uses the one-time
 `qexp admin migrate agent --project PATH --machine NAME`. `qexp agent start` starts or reuses the global agent and waits for every
@@ -435,12 +484,9 @@ process; restarting the agent does not terminate the running task process. Deliv
 and no-throw with at-most-one send attempt: crashes
 or network ambiguity can permanently lose a notification, and qexp does not retry it.
 
-Before version 1.3.24, supported old binaries may still write legacy Project-machine records.
-Version 1.3.22 imports them automatically when an agent restarts and reconciles later old writes;
-a conflict after a canonical edit blocks delivery for that Project until explicitly resolved with
-`qexp notifications resolve --scope project --prefer canonical|legacy`. The old shared webhook file
-is retained while old readers are supported. New private credentials removed by reset or
-replacement are retained until eligible for bounded maintenance cleanup (24 hours for never-used
+Notification configuration uses only the canonical private MachineRuntime policy; legacy shared
+notification records and mixed-writer conflict states are unsupported. Private credentials removed by
+reset or replacement are retained until eligible for bounded maintenance cleanup (24 hours for never-used
 staging orphans; seven days after a formerly active credential becomes unreferenced). A reset does
 not delete secrets immediately. Check `qexp notifications show` for the selected runtime's state.
 
@@ -615,14 +661,16 @@ Task override. Policy changes do not create or remove windows retroactively, and
 machine must run a supporting agent before project-wide enforcement is complete. Missing tmux or
 libtmux remains an observation-only diagnostic; training continues through the detached runner.
 
-`show --watch` refreshes a compact terminal-only view every two seconds and rejects `--format`.
+`qexp show --watch` refreshes a compact terminal-only view every two seconds and rejects `--format`.
 Finite `task logs` and `logs --follow` preserve raw application bytes on stdout; qexp diagnostics
-and stream boundaries use stderr, and structured formats are rejected. Both viewers stop after
-the Task's validated terminal result by default; add `--follow-retries` only when the viewer
-should remain open for a later retry. The refresh interval changes viewer reads, not the
-application's progress reporting policy. Closing either viewer, or a qexp-created tmux log
-window, never stops training. Buffered application output can still appear late, and finite
-`qexp task logs TASK_ID` remains available for a later complete read.
+and stream boundaries use stderr, and structured formats are rejected. Plumbing
+`qexp task show --watch` and `qexp task logs --follow` stop after the selected Task lifecycle by
+default; add `--follow-retries` when they should remain open for a later retry. The flat
+`qexp show --watch` and `qexp logs --follow` convenience viewers follow retries by default and do
+not accept that option. The refresh interval changes viewer reads, not the application's progress
+reporting policy. Closing either viewer, or a qexp-created tmux log window, never stops training.
+Buffered application output can still appear late, and finite `qexp task logs TASK_ID` remains
+available for a later complete read.
 
 The watch frame always includes its canonical Project directory. A direct implicit watch also
 shows the selection source; an explicitly bound viewer shows Project identity without claiming a

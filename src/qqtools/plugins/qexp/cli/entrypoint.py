@@ -23,13 +23,23 @@ from ..notifications import notification_runtime
 from ..runtime.observation.api import ObservationError
 from ..runtime.ready import format_failure_diagnostic
 from ..task_list_fields import ENRICHED_FIELDS, resolve_task_fields
+from .bootstrap import maybe_bootstrap_for_porcelain
 from .command_spec import CommandSpec, ContextKind, OutputMode
 from .errors import CliOperationalError, CliUsageError, classify_cli_error
 from .local_handlers import LOCAL_HANDLERS, dispatch_local
 from .notification_handlers import dispatch_config_notifications, dispatch_notifications
 from .outcome import CommandOutcome, validate_command_outcome
 from .output import CliOutput, OutputKind, render
+from .output.style import should_use_color
 from .parser import _JsonParseError, _SubmissionParseError, _wait_arguments, build_parser, parse_error_mode
+from .porcelain_handlers import (
+    PORCELAIN_LOCAL_HANDLERS,
+    dispatch_porcelain_local,
+    dispatch_porcelain_notify,
+    dispatch_porcelain_project,
+    is_interactive_session,
+    prepare_porcelain_run_request,
+)
 from .project_handlers import _validate_continuous_options, dispatch_project
 from .project_presentation import ProjectPresentationState, format_project_line
 from .submission import (
@@ -163,19 +173,19 @@ def _active_mode(args: argparse.Namespace) -> OutputMode:
     """Resolve the command's stream mode from typed metadata and switches."""
     spec = args.command_spec
     handler = spec.handler
-    if handler == "task_show":
+    if handler in {"task_show", "porcelain_show", "porcelain_ps"}:
         return OutputMode.CONTINUOUS if bool(getattr(args, "watch", False)) else OutputMode.FINITE
-    if handler == "task_logs":
+    if handler in {"task_logs", "porcelain_logs"}:
         return OutputMode.CONTINUOUS if bool(getattr(args, "follow", False)) else OutputMode.RAW
     if spec.modes == frozenset({OutputMode.DIAGNOSTIC}):
         return OutputMode.DIAGNOSTIC
-    if handler == "submit" and bool(getattr(args, "quiet", False)):
+    if handler in {"submit", "porcelain_run"} and bool(getattr(args, "quiet", False)):
         return OutputMode.RAW
     if handler == "task_retry" and bool(getattr(args, "quiet", False)):
         return OutputMode.RAW
     if OutputMode.FINITE in spec.modes:
         return OutputMode.FINITE
-    if handler == "agent_run":
+    if handler in {"agent_run", "porcelain_top"}:
         return OutputMode.CONTINUOUS
     if len(spec.modes) == 1:
         return next(iter(spec.modes))
@@ -193,7 +203,13 @@ def _finalize_outcome(
     validate_command_outcome(args.command_spec, mode, outcome)
     if mode is OutputMode.FINITE:
         output_format = getattr(args, "format", "human")
-        print(render(outcome.output, output_format))
+        output = outcome.output
+        assert output is not None
+        if output_format == "human" and "color" not in output.presentation:
+            color = should_use_color(stream=sys.stdout, output_format=output_format)
+            if color:
+                output = CliOutput(output.kind, output.payload, {**output.presentation, "color": True})
+        print(render(output, output_format))
         if on_presented is not None:
             on_presented()
     return outcome.exit_code
@@ -252,6 +268,8 @@ def _requires_verified_binding(args: argparse.Namespace) -> bool:
     """Use the leaf's registered context policy as the sole write classification."""
     if args.command_spec.handler.startswith("notifications_"):
         return getattr(args, "scope", "global") == "project"
+    if args.command_spec.handler.startswith("porcelain_notify_"):
+        return getattr(args, "effective_scope", "global") == "project"
     if args.command_spec.handler in {"config_set", "config_reset"}:
         return getattr(args, "section", None) != "agent"
     return args.command_spec.context is ContextKind.PROJECT_WRITE
@@ -271,7 +289,7 @@ def _resolve_cfg(
         try:
             execution_context = machine_runtime.verified_execution_context(selection.shared_root)
         except ProjectBindingRequiredError as exc:
-            if args.command_spec.handler == "submit":
+            if args.command_spec.handler in {"submit", "porcelain_run"}:
                 shared_root = selection.shared_root
                 blocker = str(exc).removesuffix(f"; run 'qexp project register {shared_root}'.")
                 command = shlex.join(
@@ -388,6 +406,9 @@ def _print_committed_submission_error(
 
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if not raw_argv:
+        build_parser().print_help()
+        return 0
     try:
         with parse_error_mode(raw_argv):
             args = build_parser().parse_args(raw_argv)
@@ -438,13 +459,19 @@ def main(argv: list[str] | None = None) -> int:
                 parse_prelaunch_target(args.expected_target)
             except ValueError as exc:
                 raise CliUsageError(str(exc)) from exc
-        explicit_format = any(token == "--format" or token.startswith("--format=") for token in raw_argv)
+        explicit_format = args.explicit_format
         if explicit_format and handler == "agent_run":
-            raise CliUsageError("agent run is foreground debugging and does not support --format.")
-        if explicit_format and handler == "task_logs":
-            raise CliUsageError("task logs writes raw application bytes and does not support --format.")
-        if explicit_format and handler == "task_show" and bool(getattr(args, "watch", False)):
-            raise CliUsageError("task show --watch cannot be combined with --format; it is terminal-only.")
+            raise CliUsageError("agent run is foreground debugging and does not support --format or --json.")
+        if explicit_format and handler in {"task_logs", "porcelain_logs"}:
+            name = "logs" if handler == "porcelain_logs" else "task logs"
+            raise CliUsageError(f"{name} writes raw application bytes and does not support --format or --json.")
+        if explicit_format and handler in {"task_show", "porcelain_show"} and bool(getattr(args, "watch", False)):
+            name = "show" if handler == "porcelain_show" else "task show"
+            raise CliUsageError(f"{name} --watch cannot be combined with --format or --json; it is terminal-only.")
+        if explicit_format and handler == "porcelain_ps" and bool(getattr(args, "watch", False)):
+            raise CliUsageError("ps --watch cannot be combined with --format or --json; it is terminal-only.")
+        if explicit_format and handler == "porcelain_top":
+            raise CliUsageError("top is a continuous terminal view and does not support --format or --json.")
         try:
             _validate_continuous_options(args)
         except ValueError as exc:
@@ -457,6 +484,29 @@ def main(argv: list[str] | None = None) -> int:
                 wait_commands.parse_wait_timeout(args.timeout)
             except ValueError as exc:
                 raise CliUsageError(str(exc)) from exc
+        if handler == "porcelain_wait" and getattr(args, "timeout", None) is not None:
+            try:
+                wait_commands.parse_wait_timeout(args.timeout)
+            except ValueError as exc:
+                raise CliUsageError(str(exc)) from exc
+        invocation_cwd = Path.cwd().expanduser().resolve()
+        if handler.startswith("porcelain_notify_"):
+            explicit_project_opt = args.project is not None
+            if args.scope == "global" and explicit_project_opt:
+                raise CliUsageError("--scope global cannot be combined with -p/--project.")
+            args.effective_scope = (
+                args.scope if args.scope is not None else ("project" if explicit_project_opt else "global")
+            )
+            if args.effective_scope == "global":
+                if is_interactive_session(args):
+                    maybe_bootstrap_for_porcelain(
+                        explicit_project=None,
+                        runtime_root=getattr(args, "machine_runtime_root", None),
+                        invocation_cwd=invocation_cwd,
+                        interactive=True,
+                        requires_project=False,
+                    )
+                return _finalize_outcome(args, dispatch_porcelain_notify(args))
         if handler.startswith("notifications_") and args.scope == "global":
             return _finalize_outcome(args, dispatch_notifications(args))
         if (
@@ -473,6 +523,19 @@ def main(argv: list[str] | None = None) -> int:
         )
         if is_local:
             return _finalize_outcome(args, dispatch_local(handler, args))
+        is_porcelain_local = handler in PORCELAIN_LOCAL_HANDLERS or (
+            handler in {"porcelain_ps", "porcelain_top"} and bool(getattr(args, "all", False))
+        )
+        if is_porcelain_local:
+            if is_interactive_session(args):
+                maybe_bootstrap_for_porcelain(
+                    explicit_project=None,
+                    runtime_root=getattr(args, "machine_runtime_root", None),
+                    invocation_cwd=invocation_cwd,
+                    interactive=True,
+                    requires_project=False,
+                )
+            return _finalize_outcome(args, dispatch_porcelain_local(handler, args))
         if handler == "admin_repair" and getattr(args, "dry_run", False):
             raise CliUsageError("--dry-run is only valid with 'qexp admin repair identity'.")
         if (
@@ -483,12 +546,37 @@ def main(argv: list[str] | None = None) -> int:
             raise CliUsageError(f"admin {handler.removeprefix('admin_')} requires explicit --project PATH.")
         if handler == "admin_operation_show" and getattr(args, "project", None) is None:
             raise CliUsageError("admin operation show requires explicit --project PATH.")
-        invocation_cwd = Path.cwd().expanduser().resolve()
+        if handler == "admin_ready_inspect" and getattr(args, "project", None) is None:
+            raise CliUsageError("admin ready inspect requires explicit --project PATH.")
+        if handler.startswith("porcelain_") and is_interactive_session(args):
+            requires_proj = not (handler == "porcelain_run" and getattr(args, "manifest_file", None) is not None)
+            maybe_bootstrap_for_porcelain(
+                explicit_project=getattr(args, "project", None),
+                runtime_root=getattr(args, "machine_runtime_root", None),
+                invocation_cwd=invocation_cwd,
+                interactive=True,
+                requires_project=requires_proj,
+            )
         if handler == "submit":
             try:
                 _prepare_submission_request(
                     args,
                     raw_argv,
+                    invocation_cwd=invocation_cwd,
+                    on_project_resolved=present_submission_selection,
+                )
+            except SubmissionInputError as exc:
+                raise SubmissionCommandError(exc) from exc
+            submission_selection = args._submission_request.project
+            selection = context_commands.ProjectSelection(
+                submission_selection.control_root,
+                submission_selection.source,
+            )
+            args._resolved_project_selection = selection
+        elif handler == "porcelain_run":
+            try:
+                prepare_porcelain_run_request(
+                    args,
                     invocation_cwd=invocation_cwd,
                     on_project_resolved=present_submission_selection,
                 )
@@ -517,7 +605,7 @@ def main(argv: list[str] | None = None) -> int:
                 require_binding=_requires_verified_binding(args),
             )
         except CliUsageError as exc:
-            if handler == "submit":
+            if handler in {"submit", "porcelain_run"}:
                 raise SubmissionCommandError(SubmissionInputError(str(exc))) from exc
             raise
         resolved_cfg = cfg
@@ -525,6 +613,10 @@ def main(argv: list[str] | None = None) -> int:
             args._submission_cfg_resolved = True
             with notification_runtime(execution_context.machine_runtime.root):
                 return _finalize_outcome(args, dispatch_submission(args, cfg, execution_context))
+        if handler == "porcelain_run":
+            args._submission_cfg_resolved = True
+            with notification_runtime(execution_context.machine_runtime.root):
+                return _finalize_outcome(args, dispatch_porcelain_project(args, cfg, execution_context))
         if handler.startswith("notifications_"):
             with notification_runtime(execution_context.machine_runtime.root):
                 return _finalize_outcome(
@@ -536,7 +628,7 @@ def main(argv: list[str] | None = None) -> int:
                     ),
                 )
         is_human_status = handler == "status" and getattr(args, "format", "human") == "human"
-        is_watch = handler == "task_show" and bool(getattr(args, "watch", False))
+        is_watch = handler in {"task_show", "porcelain_show"} and bool(getattr(args, "watch", False))
         is_implicit = selection.source not in {"explicit", "cli"}
         project_line = (
             project_presentation.line
@@ -550,17 +642,39 @@ def main(argv: list[str] | None = None) -> int:
             project_presentation.mark_presented if project_presentation is not None and is_human_status else None
         )
         with notification_runtime(execution_context.machine_runtime.root):
-            outcome = dispatch_project(
-                args,
-                cfg,
-                execution_context,
-                selection.source,
-                project_line=project_line,
-                on_project_presented=on_project_presented,
-            )
+            if handler.startswith("porcelain_"):
+                outcome = dispatch_porcelain_project(
+                    args,
+                    cfg,
+                    execution_context,
+                    project_line=project_line,
+                    on_project_presented=on_project_presented,
+                )
+            else:
+                outcome = dispatch_project(
+                    args,
+                    cfg,
+                    execution_context,
+                    selection.source,
+                    project_line=project_line,
+                    on_project_presented=on_project_presented,
+                )
             return _finalize_outcome(args, outcome, on_presented=on_status_presented)
     except ObservationError as exc:
         _emit_deferred_fallback(project_presentation, is_deferred=presentation_deferred)
+        if handler in {"porcelain_cancel", "porcelain_retry"} and resolved_cfg is not None:
+            from ..layout import project_id
+
+            payload = {
+                "schema_version": 1,
+                "project_id": project_id(resolved_cfg.shared_root),
+                "action": handler.removeprefix("porcelain_"),
+                "accepted": [],
+                "skipped": [],
+                "failed": [],
+                "error": {"code": exc.code, "message": exc.message},
+            }
+            return _finalize_outcome(args, CommandOutcome(6, CliOutput(OutputKind.BATCH_MUTATION, payload)))
         if handler == "task_wait" and getattr(args, "format", "human") == "json":
             return _emit_wait_error(
                 task_id=getattr(args, "task_id", None),
@@ -610,7 +724,7 @@ def main(argv: list[str] | None = None) -> int:
             print(diagnostic_line, file=sys.stderr)
         return exit_code
     except KeyboardInterrupt as exc:
-        if handler == "submit":
+        if handler in {"submit", "porcelain_run"}:
             payload, _exit_code = _submission_error_payload(args, exc)
             committed = payload["outcome"] == "committed"
             message = (
@@ -631,7 +745,9 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 print(f"qexp: {message}", file=sys.stderr)
             return 130
-        if handler == "task_show" and bool(getattr(args, "watch", False)):
+        if (handler in {"task_show", "porcelain_show", "porcelain_ps"} and bool(getattr(args, "watch", False))) or (
+            handler == "porcelain_top"
+        ):
             _emit_deferred_fallback(project_presentation, is_deferred=presentation_deferred)
             return 130
         raise

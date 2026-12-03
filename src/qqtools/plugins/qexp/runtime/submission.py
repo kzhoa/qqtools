@@ -195,6 +195,7 @@ class RuntimeSubmissionResult(list[TaskRecord]):
         idempotency_key: str,
         target_group: str | None,
         state: str,
+        is_replay: bool = False,
         group_disposition: str | None = None,
         mode: str | None = None,
         project: dict[str, Any] | None = None,
@@ -204,6 +205,7 @@ class RuntimeSubmissionResult(list[TaskRecord]):
         self.idempotency_key = idempotency_key
         self.target_group = target_group
         self.state = state
+        self.is_replay = is_replay
         self.group_disposition = group_disposition
         self.mode = mode
         self.project = project
@@ -221,7 +223,9 @@ class RuntimeSubmissionResult(list[TaskRecord]):
         }
 
 
-def _submission_result(tasks: Iterable[TaskRecord], submission: dict[str, Any]) -> RuntimeSubmissionResult:
+def _submission_result(
+    tasks: Iterable[TaskRecord], submission: dict[str, Any], *, is_replay: bool = False
+) -> RuntimeSubmissionResult:
     context = submission.get("resolved_context") or {}
     return RuntimeSubmissionResult(
         tasks,
@@ -229,6 +233,7 @@ def _submission_result(tasks: Iterable[TaskRecord], submission: dict[str, Any]) 
         idempotency_key=submission["idempotency_key"],
         target_group=submission["target_group"],
         state=submission["state"],
+        is_replay=is_replay,
         group_disposition=("created" if context.get("create_group") else "reused")
         if submission.get("target_group")
         else "none",
@@ -838,7 +843,7 @@ def _execute_submission_locked(
         tasks = _load_plan_tasks(cfg, plan)
         _recover_committed_submission_projection(cfg, plan, tasks)
         _finalize_committed_submission(cfg, submission)
-        return _submission_result(tasks, submission)
+        return _submission_result(tasks, submission, is_replay=True)
     if state == "aborted":
         raise SubmissionRejected(f"submission operation was aborted: {submission['failure_reason']}")
     if state == "blocked":

@@ -9,7 +9,16 @@ from typing import Any
 
 from ..project_presentation import encode_display_text
 from .core import OutputContract, OutputKind
-from .primitives import _mapping, _required, _required_mapping, _required_sequence, _section, _sequence, _value
+from .primitives import (
+    _mapping,
+    _required,
+    _required_mapping,
+    _required_sequence,
+    _sanitize,
+    _section,
+    _sequence,
+    _value,
+)
 from .readiness import task_confirmation_fields, task_readiness_fields
 
 _DIAGNOSTIC_FIELDS = {
@@ -132,8 +141,16 @@ def _render_submission(result: Mapping[str, Any], presentation: Mapping[str, obj
         for index, task in enumerate(tasks):
             if not isinstance(task, Mapping):
                 continue
+            raw_command = task.get("command")
+            command_text = (
+                shlex.join(str(item) for item in raw_command)
+                if isinstance(raw_command, Sequence)
+                and not isinstance(raw_command, (str, bytes, bytearray))
+                and raw_command
+                else _value(raw_command)
+            )
             lines.append(
-                f"Task {index}: name={_value(task.get('name'))} command={_value(task.get('command'))} "
+                f"Task {index}: name={_value(task.get('name'))} command={command_text} "
                 f"GPUs={_value(task.get('requested_gpus'))} CPUs={_value(task.get('requested_cpus'))} "
                 f"home={_value(task.get('home_machine'))} cwd={_value(task.get('working_directory'))}"
             )
@@ -151,6 +168,21 @@ def _render_submission(result: Mapping[str, Any], presentation: Mapping[str, obj
         activation_outcome = activation.get("outcome")
         error = result.get("error")
         error = error if isinstance(error, Mapping) else {}
+        if presentation.get("porcelain_run") and len(task_ids) == 1 and activation_outcome != "failed" and not error:
+            tid = str(task_ids[0])
+            short = tid[:6] if len(tid) > 6 else tid
+            task = presentation.get("task")
+            name = _value(task.get("name")) if isinstance(task, Mapping) else tid
+            res_text = _value(presentation.get("resource_summary"))
+            machine = _value(presentation.get("machine_name"))
+            lines = [encode_display_text(f"Submitted {short} ({name}) · {res_text} · {machine}")]
+            if presentation.get("pointer_warning"):
+                lines.append(str(presentation["pointer_warning"]))
+            project_args = ["--project", str(project_path)] if project_path else []
+            next_logs = shlex.join(["qexp", "logs", tid, "-f", *project_args])
+            next_watch = shlex.join(["qexp", "show", tid, "--watch", *project_args])
+            lines.append(_sanitize(f"Next: {next_logs}   |   {next_watch}"))
+            return "\n".join(lines)
         heading = f"Submitted {len(task_ids)} Task{'s' if len(task_ids) != 1 else ''}."
         lines = [heading]
         if activation_outcome == "failed":

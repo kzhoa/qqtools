@@ -1,0 +1,1138 @@
+"""Behavior of everyday qexp commands and interactive setup."""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import shlex
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from qqtools.plugins.qexp import layout as qexp_layout
+from qqtools.plugins.qexp.agent.context import MachineRuntime
+from qqtools.plugins.qexp.agent.setup import initialize_machine, register_projects
+from qqtools.plugins.qexp.cli.bootstrap import maybe_bootstrap_for_porcelain
+from qqtools.plugins.qexp.cli.entrypoint import main
+from qqtools.plugins.qexp.cli.errors import CliOperationalError, CliUsageError
+from qqtools.plugins.qexp.cli.naming import derive_task_name
+from qqtools.plugins.qexp.cli.parser import build_parser
+from qqtools.plugins.qexp.commands.last_pointer import pointer_path, read_last_task_id
+from qqtools.plugins.qexp.layout import load_root_config, project_id, shared_attempt_log_path
+from qqtools.plugins.qexp.runtime.records import AttemptRecord
+from qqtools.plugins.qexp.runtime.store import atomic_replace
+from qqtools.plugins.qexp.runtime.tasks import load_task, save_task
+
+
+class _FakeTty(io.StringIO):
+    def __init__(self, initial: str = "") -> None:
+        super().__init__(initial)
+
+    def isatty(self) -> bool:
+        return True
+
+
+def _run_cli(argv: list[str], capsys: pytest.CaptureFixture[str]) -> tuple[int, str, str]:
+    code = main(argv)
+    captured = capsys.readouterr()
+    return code, captured.out, captured.err
+
+
+def _run_json(argv: list[str], capsys: pytest.CaptureFixture[str]) -> tuple[int, dict[str, Any], str]:
+    if argv and argv[0] in {"run", "submit"}:
+        full_argv = [argv[0], "--json", *argv[1:]]
+    elif "--" in argv:
+        sep = argv.index("--")
+        full_argv = [*argv[:sep], "--json", *argv[sep:]]
+    else:
+        full_argv = [*argv, "--json"]
+    code, out, err = _run_cli(full_argv, capsys)
+    return code, json.loads(out), err
+
+
+def _assert_cli_command_parses(command: str) -> None:
+    tokens = shlex.split(command)
+    assert tokens[0] == "qexp"
+    build_parser().parse_args(tokens[1:])
+
+
+def _setup_cli_workspace(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    machine_name: str = "g1",
+    with_project: bool = True,
+) -> dict[str, Any]:
+    home_dir = tmp_path / "home"
+    home_dir.mkdir(parents=True, exist_ok=True)
+    runtime_root = tmp_path / "machine-runtime"
+    monkeypatch.setenv("HOME", str(home_dir))
+    monkeypatch.setenv("QEXP_MACHINE_RUNTIME_ROOT", str(runtime_root))
+    monkeypatch.setenv("TERM", "dumb")
+    monkeypatch.setattr(qexp_layout, "_CONTEXT_PATH", home_dir / ".qqtools" / "qexp-context.json")
+    monkeypatch.chdir(tmp_path)
+
+    activation_calls: list[str] = []
+    monkeypatch.setattr(
+        "qqtools.plugins.qexp.cli.submission.ensure_local_agent_active",
+        lambda cfg, *, reason="submit", machine_runtime=None, **kw: activation_calls.append(reason) or False,
+    )
+    monkeypatch.setattr(
+        "qqtools.plugins.qexp.cli.porcelain_handlers.ensure_local_agent_active",
+        lambda cfg, *, reason="retry", machine_runtime=None, **kw: activation_calls.append(reason) or False,
+    )
+
+    project_root = tmp_path / "proj"
+    cfg = None
+    if with_project:
+        initialize_machine(runtime_root, machine_name, agent_mode="on_demand")
+        project_root.mkdir(parents=True, exist_ok=True)
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            assert main(["project", "init", str(project_root), "--machine", machine_name]) == 0
+        register_projects(runtime_root, [project_root])
+        cfg = load_root_config(project_root / ".qexp", machine_name=machine_name, runtime_root=runtime_root)
+
+    return {
+        "home": home_dir,
+        "runtime_root": runtime_root,
+        "runtime": MachineRuntime(runtime_root),
+        "project_root": project_root,
+        "cfg": cfg,
+        "activation_calls": activation_calls,
+    }
+
+
+def _submit_task(
+    project_root: Path,
+    capsys: pytest.CaptureFixture[str],
+    *,
+    task_id: str | None = None,
+    name: str | None = None,
+    group: str | None = None,
+    cmd: list[str] | None = None,
+) -> dict[str, Any]:
+    argv = ["submit", "-p", str(project_root), "--no-activate", "--json"]
+    if task_id:
+        argv.extend(["--task-id", task_id])
+    if name:
+        argv.extend(["--name", name])
+    if group:
+        argv.extend(["--group", group])
+    argv.extend(["--", *(cmd or ["echo", task_id or "job"])])
+    code, out, err = _run_cli(argv, capsys)
+    assert code == 0, err
+    return json.loads(out)
+
+
+def _mark_task_phase(
+    cfg: Any,
+    task_id: str,
+    *,
+    phase: str,
+    attempt_number: int = 1,
+    reason: str | None = None,
+    exit_code: int = 1,
+    with_attempt: bool = True,
+) -> AttemptRecord | None:
+    task = load_task(cfg, task_id)
+    attempt = None
+    if with_attempt:
+        attempt = AttemptRecord.claimed(
+            task,
+            cfg.machine_name,
+            [0],
+            f"res-{task_id}-{attempt_number}",
+            attempt_number,
+            authority_mode="bounded_lease",
+            clock_evidence={"source": "local", "authority": "local"},
+            attempt_id=f"att-{attempt_number:03d}",
+        )
+        attempt.phase = (
+            "failed"
+            if phase == "failed"
+            else "succeeded"
+            if phase == "succeeded"
+            else "orphaned"
+            if phase == "blocked"
+            else "cancelled"
+            if phase == "cancelled"
+            else "running"
+        )
+        attempt.timestamps["running_at"] = "2026-12-01T00:00:00+00:00"
+        if attempt.phase in {"failed", "succeeded", "cancelled"}:
+            attempt.timestamps["finished_at"] = "2026-12-01T00:00:10+00:00"
+            attempt.result["exit_code"] = 0 if attempt.phase == "succeeded" else exit_code
+            attempt.result["category"] = "completed" if attempt.phase == "succeeded" else "failed"
+        att_path = cfg.shared_root / "attempts" / task_id / f"{attempt_number}.json"
+        atomic_replace(att_path, attempt.to_dict())
+        task.attempt_control["current_attempt_number"] = attempt_number
+        task.attempt_control["current_attempt_id"] = attempt.attempt_id
+        task.attempt_control["next_attempt_number"] = attempt_number + 1
+    if phase == "running":
+        task.claim_control["active_claim"] = {
+            "attempt_id": f"att-{attempt_number:03d}",
+            "attempt_number": attempt_number,
+            "machine_name": cfg.machine_name,
+            "authority_mode": "holder_bound",
+            "launch_state": "running",
+        }
+    else:
+        task.claim_control["active_claim"] = None
+    task.state = {"projection": phase, "reason": reason}
+    task.meta["revision"] = int(task.meta.get("revision") or 0) + 1
+    save_task(cfg, task)
+    return attempt
+
+
+@pytest.mark.parametrize("command", [["top"], ["ps", "--watch"]])
+def test_live_overview_renders_before_interrupt(tmp_path, monkeypatch, capsys, command):
+    workspace = _setup_cli_workspace(tmp_path, monkeypatch)
+
+    def interrupt(_seconds):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("qqtools.plugins.qexp.cli.porcelain_handlers.time.sleep", interrupt)
+    code, output, _ = _run_cli([*command, "-p", str(workspace["project_root"])], capsys)
+    assert code == 130
+    assert "g1" in output
+
+
+def test_show_watch_renders_selected_task(tmp_path, monkeypatch, capsys):
+    workspace = _setup_cli_workspace(tmp_path, monkeypatch)
+    project = workspace["project_root"]
+    _submit_task(project, capsys, task_id="watched")
+
+    def interrupt_after_frame(_renderer, _payload, frame):
+        assert "watched" in frame
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("qqtools.plugins.qexp.commands.watch.WatchRenderer.render", interrupt_after_frame)
+    assert main(["show", "watched", "--watch", "-p", str(project)]) == 130
+
+
+def test_cli_groups_help_and_validates_output_modes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    workspace = _setup_cli_workspace(tmp_path, monkeypatch, with_project=True)
+    cfg = workspace["cfg"]
+    project_root = workspace["project_root"]
+
+    # Bare `qexp` prints grouped help and exits 0.
+    bare_exit_code, help_out, _ = _run_cli([], capsys)
+    assert bare_exit_code == 0
+    assert "Everyday Commands (Porcelain)" in help_out
+    assert "Imperative, Debug & Ops Commands (Plumbing)" in help_out
+    for cmd in ("ps", "top", "run", "resolve", "admin"):
+        assert cmd in help_out
+
+    # Conflicting `--json` + `--format human` and `-p A --project B` fail BEFORE domain work (exit 2).
+    format_conflict_exit_code, fmt_payload, _ = _run_cli(["ps", "--json", "--format", "human"], capsys)
+    assert format_conflict_exit_code == 2
+    assert "conflicting values for --format" in json.loads(fmt_payload)["error"]["message"]
+
+    with pytest.raises(SystemExit) as project_conflict:
+        main(["ps", "-p", str(project_root), "--project", str(tmp_path / "other")])
+    assert project_conflict.value.code == 2
+    assert "conflicting values for --project" in capsys.readouterr().err
+
+    # Raw/continuous commands reject BOTH `--format json` and `--json` before domain work.
+    for argv in (
+        ["logs", "missing", "--json"],
+        ["logs", "missing", "--format", "json"],
+        ["show", "missing", "-w", "--json"],
+        ["ps", "-w", "--format", "json"],
+        ["top", "--json"],
+        ["--forma=json", "top"],
+    ):
+        bad_exit_code, _, err_bad = _run_cli(argv, capsys)
+        assert bad_exit_code == 2, (argv, err_bad)
+
+    # Redirected `logs` emits raw bytes verbatim including non-UTF-8 bytes.
+    _submit_task(project_root, capsys, task_id="raw_log_task")
+    _mark_task_phase(cfg, "raw_log_task", phase="succeeded")
+    raw_log = shared_attempt_log_path(cfg, "raw_log_task", "att-001")
+    raw_log.parent.mkdir(parents=True, exist_ok=True)
+    raw_bytes = b"line1\nraw:\xff\xfe\xfd\nline2\n"
+    raw_log.write_bytes(raw_bytes)
+
+    captured_stdout = io.BytesIO()
+
+    class _BinStdout(io.TextIOWrapper):
+        pass
+
+    monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(captured_stdout, encoding="utf-8", errors="surrogateescape"))
+    log_exit_code = main(["logs", "@last", "-p", str(project_root)])
+    sys.stdout.flush()
+    assert log_exit_code == 0
+    assert captured_stdout.getvalue() == raw_bytes
+
+
+def test_shortcuts_apply_project_and_machine_settings_in_scope(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    workspace = _setup_cli_workspace(tmp_path, monkeypatch, with_project=True)
+    project_root = workspace["project_root"]
+    second_project = tmp_path / "proj2"
+    second_project.mkdir()
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        assert main(["project", "init", str(second_project), "--machine", "g1"]) == 0
+    register_projects(workspace["runtime_root"], [second_project])
+
+    # `use PATH`, bare `use`, `use --clear`, and positional+flag conflict exit 2 without changing context.
+    code, use_out, _ = _run_json(["use", str(project_root)], capsys)
+    assert code == 0
+    assert use_out["shared_root"] == str((project_root / ".qexp").resolve())
+
+    show_exit_code, bare_out, _ = _run_json(["use"], capsys)
+    assert show_exit_code == 0
+    assert bare_out["shared_root"] == str((project_root / ".qexp").resolve())
+
+    conflict_exit_code, _, _ = _run_json(["use", str(second_project), "--show"], capsys)
+    assert conflict_exit_code == 2
+    after_exit_code, after_out, _ = _run_json(["use", "--show"], capsys)
+    assert after_exit_code == 0
+    assert after_out["shared_root"] == str((project_root / ".qexp").resolve())
+
+    clear_exit_code, clear_result, _ = _run_json(["use", "--clear"], capsys)
+    assert clear_exit_code == 0
+    assert clear_result["changed"] is True
+
+    # `gpus` and `cpus` shortcuts.
+    gpu_list_exit_code, explicit_gpu_policy, _ = _run_json(["gpus", "0,2"], capsys)
+    assert gpu_list_exit_code == 0
+    assert explicit_gpu_policy["configured_gpu_ids"] == [0, 2]
+
+    no_gpus_exit_code, disabled_gpu_policy, _ = _run_json(["gpus", "none"], capsys)
+    assert no_gpus_exit_code == 0
+    assert disabled_gpu_policy["configured_gpu_ids"] == []
+
+    all_gpus_exit_code, automatic_gpu_policy, _ = _run_json(["gpus", "all"], capsys)
+    assert all_gpus_exit_code == 0
+    assert automatic_gpu_policy["mode"] == "auto"
+
+    zero_cpu_exit_code, zero_cpu_capacity, _ = _run_json(["cpus", "0"], capsys)
+    assert zero_cpu_exit_code == 0
+    assert zero_cpu_capacity["cpu_lane"]["capacity"] == 0
+
+    four_cpu_exit_code, four_cpu_capacity, _ = _run_json(["cpus", "4"], capsys)
+    assert four_cpu_exit_code == 0
+    assert four_cpu_capacity["cpu_lane"]["capacity"] == 4
+
+    # `notify`: default global scope vs explicit project scope, and effective scope in output.
+    global_scope_exit_code, global_notifications, _ = _run_json(["notify", "show"], capsys)
+    assert global_scope_exit_code == 0
+    assert global_notifications["scope"] == "global"
+
+    project_scope_exit_code, project_notifications, _ = _run_json(["notify", "show", "-p", str(project_root)], capsys)
+    assert project_scope_exit_code == 0
+    assert project_notifications["scope"] == "project"
+
+    attached_exit_code, attached_scope, _ = _run_json(["notify", "show", f"-p{project_root}"], capsys)
+    assert attached_exit_code == 0
+    assert attached_scope["scope"] == "project"
+
+    bad_scope_exit_code, _, _ = _run_json(["notify", "show", "--scope", "global", "-p", str(project_root)], capsys)
+    assert bad_scope_exit_code == 2
+
+
+def test_last_task_pointer_tracks_local_commits_per_project(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    workspace = _setup_cli_workspace(tmp_path, monkeypatch, with_project=True)
+    cfg = workspace["cfg"]
+    project_root = workspace["project_root"]
+
+    # Initialize secondary project & secondary MachineRuntime to test double isolation.
+    second_project = tmp_path / "proj2"
+    second_project.mkdir()
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        assert main(["project", "init", str(second_project), "--machine", "g1"]) == 0
+    register_projects(workspace["runtime_root"], [second_project])
+    second_project_config = load_root_config(
+        second_project / ".qexp", machine_name="g1", runtime_root=workspace["runtime_root"]
+    )
+
+    # Fresh commit sets `@last`; replay after newer submission keeps newer `@last`; dry-run leaves `@last` alone.
+    _submit_k1 = [
+        "submit",
+        "-p",
+        str(project_root),
+        "--no-activate",
+        "--idempotency-key",
+        "k1",
+        "--task-id",
+        "t_a",
+        "--",
+        "echo",
+        "a",
+    ]
+    assert main(_submit_k1) == 0
+    capsys.readouterr()
+    assert read_last_task_id(workspace["runtime_root"], cfg, project_id=project_id(cfg.shared_root)) == "t_a"
+
+    assert main(["submit", "-p", str(project_root), "--no-activate", "--task-id", "t_b", "--", "echo", "b"]) == 0
+    capsys.readouterr()
+    assert read_last_task_id(workspace["runtime_root"], cfg, project_id=project_id(cfg.shared_root)) == "t_b"
+
+    # Dry-run does not update `@last`.
+    assert main(["submit", "-p", str(project_root), "--dry-run", "--task-id", "t_dry", "--", "echo", "dry"]) == 0
+    capsys.readouterr()
+    assert read_last_task_id(workspace["runtime_root"], cfg, project_id=project_id(cfg.shared_root)) == "t_b"
+
+    # Same-key replay after newer submission leaves `@last` at `t_b`.
+    assert main(_submit_k1) == 0
+    capsys.readouterr()
+    assert read_last_task_id(workspace["runtime_root"], cfg, project_id=project_id(cfg.shared_root)) == "t_b"
+
+    # Second Project has its own independent `@last` (or unset until submitted there).
+    _submit_task(second_project, capsys, task_id="p2_task")
+    assert (
+        read_last_task_id(
+            workspace["runtime_root"], second_project_config, project_id=project_id(second_project_config.shared_root)
+        )
+        == "p2_task"
+    )
+    assert read_last_task_id(workspace["runtime_root"], cfg, project_id=project_id(cfg.shared_root)) == "t_b"
+
+    # Second MachineRuntime has independent `@last`.
+    second_runtime_root = tmp_path / "machine-runtime-2"
+    initialize_machine(second_runtime_root, "g2", agent_mode="on_demand")
+    assert pointer_path(second_runtime_root, project_id(cfg.shared_root)).exists() is False
+
+    # Manifest batch sets `@last` to the last Task in input order.
+    manifest = tmp_path / "batch.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "tasks": [
+                    {"name": "first", "command": ["echo", "1"], "requested_gpus": 1},
+                    {"name": "second_last", "command": ["echo", "2"], "requested_gpus": 1},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    batch_exit_code, batch_out, _ = _run_json(
+        ["run", "-p", str(project_root), "--no-activate", "-f", str(manifest)], capsys
+    )
+    assert batch_exit_code == 0
+    assert (
+        read_last_task_id(workspace["runtime_root"], cfg, project_id=project_id(cfg.shared_root))
+        == batch_out["task_ids"][-1]
+    )
+
+    # Local pointer write failure warns on stderr without failing committed submission.
+    monkeypatch.setattr(
+        "qqtools.plugins.qexp.commands.last_pointer.atomic_replace",
+        lambda *_a, **_kw: (_ for _ in ()).throw(OSError("disk full")),
+    )
+    warn_exit_code, warn_out, warn_err = _run_cli(
+        ["run", "-p", str(project_root), "--no-activate", "--task-id", "t_commit_warn", "echo", "ok"],
+        capsys,
+    )
+    assert warn_exit_code == 0
+    assert "t_comm" in warn_out
+    assert "warning:" in warn_err
+
+    # Cleaned `@last` Task fails cleanly with `target_unavailable`.
+    pointer_path(workspace["runtime_root"], project_id(cfg.shared_root)).unlink(missing_ok=True)
+    unavailable_target_exit_code, unavail_payload, _ = _run_json(["show", "@last", "-p", str(project_root)], capsys)
+    assert unavailable_target_exit_code == 1
+    assert unavail_payload["error"]["code"] == "target_unavailable"
+
+
+def test_run_resolves_submission_options_before_forwarding_command_arguments(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Auto-name derivation unit cases.
+    assert derive_task_name(["python", "scripts/finetune_lora.py", "--lr", "1e-4"]) == "finetune_lora"
+    assert derive_task_name(["torchrun", "--nproc_per_node=4", "train.py", "--epochs", "3"]) == "train"
+    assert derive_task_name(["uv", "run", "accelerate", "launch", "run_eval.py"]) == "run_eval"
+
+    workspace = _setup_cli_workspace(tmp_path, monkeypatch, with_project=True)
+    cfg = workspace["cfg"]
+    project_a = workspace["project_root"]
+    project_b = tmp_path / "proj_b"
+    project_c = tmp_path / "proj_c"
+    for p in (project_b, project_c):
+        p.mkdir()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            assert main(["project", "init", str(p), "--machine", "g1"]) == 0
+        register_projects(workspace["runtime_root"], [p])
+
+    # Stop-at-first-positional: payload `--project`, `--format`, `--machine` stay literal without `--`.
+    forwarded_command_exit_code, command_preview, _ = _run_json(
+        [
+            "run",
+            "-p",
+            str(project_a),
+            "--dry-run",
+            "python",
+            "scripts/finetune_lora.py",
+            "--project",
+            "foo",
+            "--format",
+            "bar",
+            "--machine",
+            "baz",
+        ],
+        capsys,
+    )
+    assert forwarded_command_exit_code == 0
+    task_spec = command_preview["preview"]["tasks"][0]
+    assert task_spec["name"] == "finetune_lora"
+    assert task_spec["command"] == [
+        "python",
+        "scripts/finetune_lora.py",
+        "--project",
+        "foo",
+        "--format",
+        "bar",
+        "--machine",
+        "baz",
+    ]
+
+    # Project resolution parity: manifest in B invoked from C (or cwd A), QEXP_SHARED_ROOT=C overrides manifest parent.
+    manifest_b = project_b / "sweep.json"
+    manifest_b.write_text(json.dumps({"tasks": [{"name": "t_b", "command": ["echo", "b"], "requested_gpus": 1}]}))
+    invalid_code, invalid_payload, _ = _run_json(["run", "-f", str(manifest_b), "-nunused", "--dry-run"], capsys)
+    assert invalid_code == 2
+    assert "--name" in invalid_payload["error"]["message"]
+
+    code, out, _ = _run_cli([f"-p{project_a}", "run", "--json", "--dry-run", "echo", "--project", "app"], capsys)
+    assert code == 0
+    assert json.loads(out)["preview"]["tasks"][0]["command"] == ["echo", "--project", "app"]
+    monkeypatch.chdir(project_a)
+    manifest_project_exit_code, manifest_project_result, _ = _run_json(
+        ["run", "-f", str(manifest_b), "--dry-run"], capsys
+    )
+    assert manifest_project_exit_code == 0
+    assert Path(manifest_project_result["project"]["path"]).resolve() == project_b.resolve()
+
+    monkeypatch.setenv("QEXP_SHARED_ROOT", str(project_c / ".qexp"))
+    environment_project_exit_code, environment_project_result, _ = _run_json(
+        ["run", "-f", str(manifest_b), "--dry-run"], capsys
+    )
+    assert environment_project_exit_code == 0
+    assert Path(environment_project_result["project"]["path"]).resolve() == project_c.resolve()
+    monkeypatch.delenv("QEXP_SHARED_ROOT")
+
+    # `--cpu` sets `requested_cpus=1, requested_gpus=0` when `cpu-lane-v1` is active, and fails exit 2 otherwise.
+    cpu_ok_exit_code, cpu_ok_payload, _ = _run_json(
+        ["run", "-p", str(project_a), "--cpu", "--dry-run", "echo", "cpu"], capsys
+    )
+    assert cpu_ok_exit_code == 0
+    assert cpu_ok_payload["preview"]["tasks"][0]["requested_cpus"] == 1
+    assert cpu_ok_payload["preview"]["tasks"][0]["requested_gpus"] == 0
+
+    ver_b = project_b / ".qexp" / "schema" / "version.json"
+    ver_data = json.loads(ver_b.read_text(encoding="utf-8"))
+    ver_data["schema"]["required_capabilities"] = [
+        c for c in ver_data["schema"].get("required_capabilities", []) if c != "cpu-lane-v1"
+    ]
+    atomic_replace(ver_b, ver_data)
+    cpu_err_exit_code, cpu_err_payload, _ = _run_json(
+        ["run", "-p", str(project_b), "--cpu", "--no-activate", "echo", "cpu"], capsys
+    )
+    assert cpu_err_exit_code == 2
+    assert "cpu-lane-v1" in cpu_err_payload["error"]["message"]
+
+    # `--after @last` and `--after <unique_prefix>` resolution.
+    parent_exit_code, parent_out, _ = _run_json(
+        ["run", "-p", str(project_a), "--no-activate", "--task-id", "parent_job_01", "echo", "p1"],
+        capsys,
+    )
+    assert parent_exit_code == 0
+    child_exit_code, child_out, _ = _run_json(
+        ["run", "-p", str(project_a), "--no-activate", "--after", "@last", "--dry-run", "echo", "child"],
+        capsys,
+    )
+    assert child_exit_code == 0
+    assert child_out["preview"]["tasks"][0]["depends_on_task_ids"] == ["parent_job_01"]
+    assert load_task(cfg, parent_out["task_ids"][0]).name == "echo"
+
+
+def test_target_picker_is_available_only_for_read_commands(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    workspace = _setup_cli_workspace(tmp_path, monkeypatch, with_project=True)
+    project_root = workspace["project_root"]
+
+    # Create full Task ID literally named `train`, plus 2 prefix-ambiguous tasks named `train` / `train_v2`.
+    _submit_task(project_root, capsys, task_id="train", name="custom_id_task")
+    _submit_task(project_root, capsys, task_id="pfx_dup_01", name="shared_train")
+    _submit_task(project_root, capsys, task_id="pfx_dup_02", name="shared_train")
+
+    # Exact full `task_id` precedence allows `cancel train`!
+    cancel_exact_exit_code, exact_id_result, _ = _run_json(["cancel", "-p", str(project_root), "train"], capsys)
+    assert cancel_exact_exit_code == 0
+    assert exact_id_result["accepted"] == [{"task_id": "train", "reason": "cancelled"}]
+
+    # Ambiguous prefix on write fails exit 2 even on TTY.
+    monkeypatch.setattr(sys, "stdin", _FakeTty("1\n"))
+    monkeypatch.setattr(sys, "stdout", _FakeTty())
+    ambiguous_prefix_exit_code = main(["cancel", "-p", str(project_root), "--json", "pfx_dup_"])
+    capsys.readouterr()
+    assert ambiguous_prefix_exit_code == 2
+
+    # Name/glob passed to mutation (`cancel` or `retry`) exits 2 EVEN ON INTERACTIVE TTY!
+    for selector in ("shared_train", "shared_*"):
+        monkeypatch.setattr(sys, "stdin", _FakeTty("1\n"))
+        monkeypatch.setattr(sys, "stdout", _FakeTty())
+        name_selector_exit_code = main(["cancel", "-p", str(project_root), selector])
+        capsys.readouterr()
+        assert name_selector_exit_code == 2
+
+    # Read-only `show` on TTY with ambiguous name opens numbered picker and resolves chosen choice (2).
+    monkeypatch.setattr(sys, "stdin", _FakeTty("2\n"))
+    tty_out = _FakeTty()
+    monkeypatch.setattr(sys, "stdout", tty_out)
+    pick_exit_code = main(["show", "-p", str(project_root), "shared_train"])
+    assert pick_exit_code == 0
+    assert "pfx_dup_02" in tty_out.getvalue() or "pfx_du" in tty_out.getvalue()
+
+
+def test_batch_mutations_apply_only_to_eligible_frozen_targets(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    workspace = _setup_cli_workspace(tmp_path, monkeypatch, with_project=True)
+    cfg = workspace["cfg"]
+    project_root = workspace["project_root"]
+
+    # Acceptance case: `cancel @last` previews Task A, submits Task B before confirmation -> cancels ONLY Task A!
+    _submit_task(project_root, capsys, task_id="task_a", name="alpha")
+    _mark_task_phase(cfg, "task_a", phase="running")
+
+    def prompt_and_submit_b(_prompt: str) -> str:
+        # While confirmation is waiting, submit Task B (`@last` now points to `task_b`!).
+        assert main(["submit", "-p", str(project_root), "--no-activate", "--task-id", "task_b", "--", "echo", "b"]) == 0
+        capsys.readouterr()
+        assert read_last_task_id(workspace["runtime_root"], cfg, project_id=project_id(cfg.shared_root)) == "task_b"
+        return "y"
+
+    orig_stdin = sys.stdin
+    orig_stdout = sys.stdout
+    monkeypatch.setattr(sys, "stdin", _FakeTty())
+    tty_out = _FakeTty()
+    monkeypatch.setattr(sys, "stdout", tty_out)
+    monkeypatch.setattr(
+        "qqtools.plugins.qexp.cli.porcelain_handlers._prompt_confirm", lambda p, **kw: prompt_and_submit_b(p) == "y"
+    )
+    race_exit_code = main(["cancel", "@last", "-p", str(project_root)])
+    monkeypatch.setattr(sys, "stdin", orig_stdin)
+    monkeypatch.setattr(sys, "stdout", orig_stdout)
+    capsys.readouterr()
+    assert race_exit_code == 0
+    assert load_task(cfg, "task_a").control.get("cancellation_requested_at") is not None
+    assert load_task(cfg, "task_b").control.get("cancellation_requested_at") is None
+    assert load_task(cfg, "task_b").state["projection"] == "queued"
+
+    # Non-interactive bulk cancel without `--yes` exits 2.
+    monkeypatch.setattr(sys, "stdin", io.StringIO(""))
+    buf_no_yes = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", buf_no_yes)
+    no_yes_exit_code = main(["cancel", "--queued", "-p", str(project_root), "--json"])
+    monkeypatch.setattr(sys, "stdin", orig_stdin)
+    monkeypatch.setattr(sys, "stdout", orig_stdout)
+    assert no_yes_exit_code == 2
+
+    # Bulk cancel: Task `q_keep` starts running & Task `q_new` arrives between preview and confirmation.
+    _submit_task(project_root, capsys, task_id="q_stay_queued")
+    _submit_task(project_root, capsys, task_id="q_starts_running")
+
+    from qqtools.plugins.qexp.cli import porcelain_handlers
+    from qqtools.plugins.qexp.commands.batch_mutations import collect_cancel_targets
+
+    frozen, _ = collect_cancel_targets(cfg, workspace["runtime_root"], [], queued_only=True)
+    # Simulate q_starts_running transitioning to running AND new task q_arrived_late submitted after preview.
+    _mark_task_phase(cfg, "q_starts_running", phase="running")
+    _submit_task(project_root, capsys, task_id="q_arrived_late")
+
+    from qqtools.plugins.qexp.commands.batch_mutations import execute_guarded_cancel
+
+    exec_ctx = workspace["runtime"].verified_execution_context(cfg.shared_root)
+    cancel_payload, cancel_exit = execute_guarded_cancel(cfg, exec_ctx, frozen)
+    assert cancel_exit == 1
+    assert {item["task_id"] for item in cancel_payload["accepted"]} == {"task_b", "q_stay_queued"}
+    assert cancel_payload["skipped"] == [{"task_id": "q_starts_running", "reason": "state_changed_since_preview"}]
+    assert load_task(cfg, "q_arrived_late").state["projection"] == "queued"
+    assert porcelain_handlers is not None
+
+    # `retry --failed` skips ineligible tasks when mixed, preserves refusal reasons, and retries eligible failed tasks.
+    _submit_task(project_root, capsys, task_id="t_failed_ok")
+    _mark_task_phase(cfg, "t_failed_ok", phase="failed")
+    _submit_task(project_root, capsys, task_id="t_cancelled_hist")
+    _mark_task_phase(cfg, "t_cancelled_hist", phase="cancelled")
+    _submit_task(project_root, capsys, task_id="t_active_run")
+    _mark_task_phase(cfg, "t_active_run", phase="running")
+
+    mixed_retry_exit_code, retry_result, _ = _run_json(
+        ["retry", "-p", str(project_root), "-y", "t_failed_ok", "t_cancelled_hist", "t_active_run"],
+        capsys,
+    )
+    assert mixed_retry_exit_code == 1
+    assert retry_result["accepted"] == [{"task_id": "t_failed_ok", "reason": "queued_next_attempt"}]
+    skipped_map = {item["task_id"]: item["reason"] for item in retry_result["skipped"]}
+    assert "t_cancelled_hist" in skipped_map
+    assert "t_active_run" in skipped_map
+
+
+def test_wait_recognizes_prelaunch_cancellation_without_attempt(tmp_path, monkeypatch, capsys):
+    from qqtools.plugins.qexp.commands.wait import wait_for_targets
+
+    workspace = _setup_cli_workspace(tmp_path, monkeypatch)
+    cfg = workspace["cfg"]
+    task_id = "prelaunch"
+    _submit_task(workspace["project_root"], capsys, task_id=task_id)
+
+    def cancel_before_attempt_record(_delay):
+        task = load_task(cfg, task_id)
+        task.state.update(projection="cancelled", reason="cancelled_by_user")
+        task.attempt_control.update(current_attempt_number=1, current_attempt_id=None)
+        save_task(cfg, task)
+
+    payload, code = wait_for_targets(cfg, [task_id], timeout_seconds=5, sleep=cancel_before_attempt_record)
+    assert code == 1
+    assert payload["results"][0]["outcome"] == "cancelled"
+    code, result, _ = _run_json(["wait", task_id, "-p", str(workspace["project_root"]), "--timeout", "0"], capsys)
+    assert code == 1
+    assert result["outcome"] == "cancelled"
+
+
+def test_multi_target_wait_reports_outcomes_for_the_initial_selection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    workspace = _setup_cli_workspace(tmp_path, monkeypatch, with_project=True)
+    cfg = workspace["cfg"]
+    project_root = workspace["project_root"]
+
+    _submit_task(project_root, capsys, task_id="w_ok", group="grp_w")
+    _submit_task(project_root, capsys, task_id="w_fail", group="grp_w")
+    _submit_task(project_root, capsys, task_id="w_blocked", group="grp_w")
+    _submit_task(project_root, capsys, task_id="w_late_member", group="grp_w")
+    _mark_task_phase(cfg, "w_ok", phase="succeeded")
+    _mark_task_phase(cfg, "w_fail", phase="failed")
+    _mark_task_phase(cfg, "w_blocked", phase="blocked", reason="dependency_failed")
+
+    # Precedence `3 > 1 > 0`: mixed succeeded (0) + failed (1) + blocked (3) -> aggregate 3.
+    wait_exit_code, wait_result, _ = _run_json(
+        ["wait", "-p", str(project_root), "--timeout", "0s", "w_ok", "w_fail", "w_blocked"], capsys
+    )
+    assert wait_exit_code == 3
+    assert wait_result["aggregate_exit_code"] == 3
+    assert len(wait_result["results"]) == 3
+
+    # Group snapshot pins current members and ignores new Group arrivals + timeout exit 4.
+    from qqtools.plugins.qexp.commands.wait import wait_for_targets
+
+    ticks = [0.0]
+    mutated: list[bool] = []
+
+    def fake_monotonic() -> float:
+        return ticks[0]
+
+    def fake_sleep(dt: float) -> None:
+        ticks[0] += max(dt, 1.0)
+        if not mutated:
+            mutated.append(True)
+            # Transition the running task and also submit a new Group member mid-wait;
+            # new Group arrivals stay excluded from the pinned snapshot.
+            _mark_task_phase(cfg, "w_late_member", phase="running")
+            _submit_task(project_root, capsys, task_id="w_new_arrived", group="grp_w")
+
+    wait_res, wait_code = wait_for_targets(
+        cfg,
+        ["w_ok", "w_late_member"],
+        timeout_seconds=1.5,
+        poll_interval_seconds=1.0,
+        monotonic=fake_monotonic,
+        sleep=fake_sleep,
+    )
+    assert wait_code == 4
+    assert wait_res["aggregate_exit_code"] == 4
+
+    # Empty Group snapshot returns exit 0 with empty results.
+    from qqtools.plugins.qexp.commands.group import create_group
+
+    create_group(cfg, "empty_grp", workers=["g1"])
+    empty_exit_code, empty_payload, _ = _run_json(
+        ["wait", "-p", str(project_root), "--group", "empty_grp", "--timeout", "1s"], capsys
+    )
+    assert empty_exit_code == 0
+    assert empty_payload["results"] == []
+
+    # KeyboardInterrupt yields 130.
+    _submit_task(project_root, capsys, task_id="w_queued_intr")
+
+    def raise_interrupt(_dt: float) -> None:
+        raise KeyboardInterrupt()
+
+    intr_res, intr_code = wait_for_targets(
+        cfg,
+        ["w_queued_intr"],
+        timeout_seconds=10.0,
+        poll_interval_seconds=1.0,
+        sleep=raise_interrupt,
+    )
+    assert intr_code == 130
+    assert intr_res["aggregate_exit_code"] == 130
+
+
+def test_observation_commands_render_details_and_report_unavailable_projects(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    workspace = _setup_cli_workspace(tmp_path, monkeypatch, with_project=True)
+    cfg = workspace["cfg"]
+    project_root = workspace["project_root"]
+
+    _submit_task(project_root, capsys, task_id="t_why_01", name="ablation_lr3", cmd=["echo", "color\x1b[31m"])
+    _mark_task_phase(cfg, "t_why_01", phase="failed")
+    log_path = shared_attempt_log_path(cfg, "t_why_01", "att-001")
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_path.write_text("line 1\ntorch.cuda.OutOfMemoryError: CUDA out of memory.\n", encoding="utf-8")
+
+    # `ps` vs `ps --details`: identical JSON contract; human `--details` reveals Plumbing commands.
+    ps_exit_code, ps_plain_json, _ = _run_json(["ps", "-p", str(project_root)], capsys)
+    detailed_ps_exit_code, detailed_ps_json, _ = _run_json(["ps", "-p", str(project_root), "--details"], capsys)
+    assert ps_exit_code == 0 and detailed_ps_exit_code == 0
+    assert ps_plain_json == detailed_ps_json
+
+    ps_text_exit_code, detailed_ps_text, _ = _run_cli(["ps", "-p", str(project_root), "--details"], capsys)
+    assert ps_text_exit_code == 0
+    assert "qexp agent reservations" in detailed_ps_text
+    next_line = next(line for line in detailed_ps_text.splitlines() if line.startswith("Next:"))
+    for part in next_line.removeprefix("Next:").split("|"):
+        _assert_cli_command_parses(part.strip())
+
+    # `why` vs `why --details`: identical JSON + parses Next actions.
+    why_exit_code, why_plain_json, _ = _run_json(["why", "t_why_01", "-p", str(project_root)], capsys)
+    detailed_why_exit_code, detailed_why_json, _ = _run_json(
+        ["why", "t_why_01", "-p", str(project_root), "--details"], capsys
+    )
+    assert why_exit_code == 0 and detailed_why_exit_code == 0
+    assert why_plain_json == detailed_why_json
+    assert ["qexp", "retry", "t_why_01", "--project", str(project_root)] in [
+        shlex.split(command) for command in why_plain_json["next_actions"]
+    ]
+    why_text_exit_code, why_human, _ = _run_cli(["why", "t_why_01", "-p", str(project_root), "--details"], capsys)
+    assert why_text_exit_code == 0
+    assert "\x1b" not in why_human
+    assert "CUDA out of memory" in why_human
+    assert "Plumbing Diagnostics" in why_human
+
+    # `show` vs `show --details` JSON parity + concise vs detailed human view.
+    show_exit_code, show_plain_json, _ = _run_json(["show", "t_why_01", "-p", str(project_root)], capsys)
+    detailed_show_exit_code, detailed_show_json, _ = _run_json(
+        ["show", "t_why_01", "-p", str(project_root), "--details"], capsys
+    )
+    assert show_exit_code == 0 and detailed_show_exit_code == 0
+    assert show_plain_json == detailed_show_json
+    show_text_exit_code, show_human, _ = _run_cli(["show", "t_why_01", "-p", str(project_root), "--details"], capsys)
+    assert show_text_exit_code == 0
+    assert "qexp task attempts t_why_01" in show_human
+
+    # `ps -a` missing mount reports `unavailable` without failing healthy projects.
+    missing_proj = tmp_path / "missing-mount"
+    missing_proj.mkdir()
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        assert main(["project", "init", str(missing_proj), "--machine", "g1"]) == 0
+    register_projects(workspace["runtime_root"], [missing_proj])
+    import shutil
+
+    shutil.rmtree(missing_proj)
+    first_project_page_exit_code, first_project_page, _ = _run_json(["ps", "-a", "--limit", "1"], capsys)
+    assert first_project_page_exit_code == 0
+    assert first_project_page["next_cursor"]
+    second_project_page_exit_code, second_project_page, _ = _run_json(
+        ["ps", "-a", "--limit", "1", "--cursor", first_project_page["next_cursor"]], capsys
+    )
+    assert second_project_page_exit_code == 0
+    combined_statuses = {
+        p["project_root"]: p["status"] for p in [*first_project_page["projects"], *second_project_page["projects"]]
+    }
+    assert combined_statuses[str(missing_proj)] == "unavailable"
+
+
+@pytest.mark.parametrize("answers", ["", "y\n"])
+def test_interactive_setup_eof_preserves_fresh_machine(tmp_path, monkeypatch, answers):
+    monkeypatch.setattr(sys, "stdin", _FakeTty(answers))
+    runtime_root = tmp_path / "rt"
+    with pytest.raises(CliUsageError, match="EOF"):
+        maybe_bootstrap_for_porcelain(
+            explicit_project=None,
+            runtime_root=runtime_root,
+            invocation_cwd=tmp_path,
+            interactive=True,
+        )
+    assert not runtime_root.exists()
+
+
+def test_interactive_setup_initializes_fresh_state_and_rejects_damaged_state(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runtime_root = tmp_path / "rt"
+    proj_dir = tmp_path / "fresh_proj"
+    proj_dir.mkdir()
+    answers = iter(["y", "node-99", "y"])
+    bootstrap_activations: list[str] = []
+    monkeypatch.setattr(
+        "qqtools.plugins.qexp.activation.ensure_local_agent_active",
+        lambda *_a, **_kw: bootstrap_activations.append("called") or False,
+    )
+
+    # Fresh machine + fresh project directory -> initializes & registers without starting agent.
+    ok = maybe_bootstrap_for_porcelain(
+        explicit_project=None,
+        runtime_root=runtime_root,
+        invocation_cwd=proj_dir,
+        interactive=True,
+        prompt_fn=lambda _p: next(answers),
+    )
+    assert ok is True
+    assert (runtime_root / "identity.json").is_file()
+    assert (proj_dir / ".qexp").is_dir()
+    assert bootstrap_activations == []
+
+    # Valid unregistered `.qexp` prompts ONLY register (never init).
+    rt_unreg = tmp_path / "rt-unreg"
+    initialize_machine(rt_unreg, "g-unreg", agent_mode="on_demand")
+    existing_proj = tmp_path / "existing_proj"
+    existing_proj.mkdir()
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        assert main(["project", "init", str(existing_proj), "--machine", "g-unreg"]) == 0
+    seen_prompts: list[str] = []
+    assert maybe_bootstrap_for_porcelain(
+        explicit_project=None,
+        runtime_root=rt_unreg,
+        invocation_cwd=existing_proj,
+        interactive=True,
+        prompt_fn=lambda p: seen_prompts.append(p) or "y",
+    )
+    assert len(seen_prompts) == 1 and "Register it now" in seen_prompts[0]
+
+    # Damaged identity fails closed.
+    (runtime_root / "identity.json").write_text("{broken", encoding="utf-8")
+    with pytest.raises(CliOperationalError) as dmg_exc:
+        maybe_bootstrap_for_porcelain(
+            explicit_project=None,
+            runtime_root=runtime_root,
+            invocation_cwd=proj_dir,
+            interactive=True,
+            prompt_fn=lambda _p: "y",
+        )
+    assert dmg_exc.value.code == "damaged_machine_runtime"
+
+    # Residual runtime directory without identity fails closed.
+    rt_residue = tmp_path / "rt-residue"
+    rt_residue.mkdir()
+    (rt_residue / "registry.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(CliOperationalError) as res_exc:
+        maybe_bootstrap_for_porcelain(
+            explicit_project=None,
+            runtime_root=rt_residue,
+            invocation_cwd=proj_dir,
+            interactive=True,
+            prompt_fn=lambda _p: "y",
+        )
+    assert res_exc.value.code == "residual_machine_runtime"
+
+
+@pytest.mark.parametrize("argv", [["cpus"], ["cpus", "0"], ["gpus"], ["gpus", "all"]])
+def test_capacity_shortcuts_preserve_runtime_with_missing_identity(tmp_path, monkeypatch, capsys, argv):
+    workspace = _setup_cli_workspace(tmp_path, monkeypatch, with_project=False)
+    root = workspace["runtime_root"]
+    root.mkdir()
+    config = root / "config.json"
+    config.write_bytes(b"{}")
+    code, _, _ = _run_json(argv, capsys)
+    assert code == 1
+    assert list(root.iterdir()) == [config]
+    assert config.read_bytes() == b"{}"
+
+
+def test_filtered_cancel_preserves_phase_between_scan_and_freeze(tmp_path, monkeypatch, capsys):
+    from qqtools.plugins.qexp.commands import batch_mutations
+
+    workspace = _setup_cli_workspace(tmp_path, monkeypatch)
+    project = workspace["project_root"]
+    _submit_task(project, capsys, task_id="changing")
+    scan = batch_mutations._scan_phase_ids
+
+    def start_after_scan(cfg, phase, *, budget):
+        ids = scan(cfg, phase, budget=budget)
+        assert ids == ["changing"]
+        _mark_task_phase(cfg, "changing", phase="running")
+        return ids
+
+    monkeypatch.setattr(batch_mutations, "_scan_phase_ids", start_after_scan)
+    code, payload, _ = _run_json(["cancel", "--queued", "--yes", "-p", str(project)], capsys)
+    assert code == 1
+    assert payload["accepted"] == []
+    assert payload["skipped"] == [{"task_id": "changing", "reason": "state_changed_since_preview"}]
+    assert load_task(workspace["cfg"], "changing").control.get("cancellation_requested_at") is None
+
+
+def test_concurrent_submission_replay_preserves_newer_last_task(tmp_path, monkeypatch, capsys):
+    from qqtools.plugins.qexp.commands import task
+
+    workspace = _setup_cli_workspace(tmp_path, monkeypatch)
+    project = workspace["project_root"]
+    argv = [
+        "submit",
+        "-p",
+        str(project),
+        "--no-activate",
+        "--idempotency-key",
+        "same",
+        "--task-id",
+        "first",
+        "--",
+        "echo",
+        "one",
+    ]
+    submit = task.submit_request
+
+    def interleave(cfg, request, **kwargs):
+        monkeypatch.setattr(task, "submit_request", submit)
+        assert main(argv) == 0
+        capsys.readouterr()
+        _submit_task(project, capsys, task_id="newer")
+        return submit(cfg, request, **kwargs)
+
+    monkeypatch.setattr(task, "submit_request", interleave)
+    assert main(argv) == 0
+    cfg = workspace["cfg"]
+    assert read_last_task_id(workspace["runtime_root"], cfg, project_id=project_id(cfg.shared_root)) == "newer"
+
+
+@pytest.mark.parametrize("args", [["cancel", "--queued", "--yes"], ["retry", "--failed"]])
+def test_batch_index_failure_returns_observation_status(tmp_path, monkeypatch, capsys, args):
+    from qqtools.plugins.qexp import observer
+    from qqtools.plugins.qexp.runtime.observation.api import ObservationError
+
+    workspace = _setup_cli_workspace(tmp_path, monkeypatch)
+
+    def unavailable(*args, **kwargs):
+        raise ObservationError("index_not_ready", "index is rebuilding")
+
+    monkeypatch.setattr(observer, "list_tasks_page", unavailable)
+    code, result, _ = _run_json([*args, "-p", str(workspace["project_root"])], capsys)
+    assert code == 6
+    assert result["action"] == args[0]
+    assert result["error"]["code"] == "index_not_ready"
+    assert result["accepted"] == result["skipped"] == result["failed"] == []
+
+
+@pytest.mark.parametrize("rebuilding", [False, True])
+def test_ps_reads_elapsed_and_exit_code_for_selected_attempt(tmp_path, monkeypatch, capsys, rebuilding):
+    from qqtools.plugins.qexp import observer
+    from qqtools.plugins.qexp.runtime.observation.api import ObservationError
+
+    ws = _setup_cli_workspace(tmp_path, monkeypatch)
+    _submit_task(ws["project_root"], capsys, task_id="failed_run")
+    attempt = _mark_task_phase(ws["cfg"], "failed_run", phase="failed", exit_code=17)
+    if rebuilding:
+
+        def unavailable(*args, **kwargs):
+            raise ObservationError("index_not_ready", "index is rebuilding")
+
+        monkeypatch.setattr(observer, "list_tasks_page", unavailable)
+    code, payload, _ = _run_json(["ps", "-p", str(ws["project_root"])], capsys)
+    assert code == 0
+    (row,) = payload["projects"][0]["tasks"]
+    assert row["started_at"] == attempt.timestamps["running_at"]
+    assert row["finished_at"] == attempt.timestamps["finished_at"]
+    assert row["exit_code"] == 17
+
+
+def test_summary_reports_cpu_requests_and_limits_fallback_scans(tmp_path, monkeypatch, capsys):
+    from qqtools.plugins.qexp import observer
+    from qqtools.plugins.qexp.cli.porcelain_handlers import _snapshot_group_task_ids
+    from qqtools.plugins.qexp.commands.summary import _summarize_project_tasks
+    from qqtools.plugins.qexp.runtime.observation.api import ObservationError
+
+    workspace = _setup_cli_workspace(tmp_path, monkeypatch)
+    project = workspace["project_root"]
+    cfg = workspace["cfg"]
+    assert main(["run", "-p", str(project), "--task-id", "cpu", "--no-activate", "--cpu", "echo"]) == 0
+    capsys.readouterr()
+
+    def forbid_fallback(*args):
+        pytest.fail("CPU summary must come from the observation index")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("qqtools.plugins.qexp.commands.summary.bounded_json_files", forbid_fallback)
+        code, payload, _ = _run_json(["ps", "-p", str(project)], capsys)
+        (row,) = payload["projects"][0]["tasks"]
+        assert code == 0 and (row["lane"], row["requested_cpus"], row["requested_gpus"]) == ("cpu", 1, 0)
+    _submit_task(project, capsys, task_id="other")
+
+    def unavailable(*args, **kwargs):
+        raise ObservationError("index_not_ready", "index is rebuilding")
+
+    monkeypatch.setattr(observer, "list_tasks_page", unavailable)
+    summary = _summarize_project_tasks(cfg, selected_project_id=project_id(cfg.shared_root), task_limit=1)
+    assert summary["status"] == "partial" and len(summary["tasks"]) == 1
+    with pytest.raises(ObservationError, match="budget exhausted"):
+        _snapshot_group_task_ids(cfg, "absent", limit=1)
+
+
+def test_numbered_attempt_streams_tail_of_selected_log(tmp_path, monkeypatch, capsys):
+    workspace = _setup_cli_workspace(tmp_path, monkeypatch)
+    cfg, project = workspace["cfg"], workspace["project_root"]
+    _submit_task(project, capsys, task_id="logs_task")
+    for number in (1, 2):
+        attempt = _mark_task_phase(cfg, "logs_task", phase="failed", attempt_number=number)
+        path = shared_attempt_log_path(cfg, "logs_task", attempt.attempt_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"first\n" * 100_000 + f"last-{number}\n".encode())
+
+    def forbid_full_read(self):
+        pytest.fail("tail must stream the selected Attempt")
+
+    monkeypatch.setattr(Path, "read_bytes", forbid_full_read)
+    code, out, _ = _run_cli(["logs", "-p", str(project), "logs_task", "--attempt", "1", "--tail", "1"], capsys)
+    assert code == 0 and out == "last-1\n"
+
+
+def test_batch_observation_error_preserves_accepted_tasks(tmp_path, monkeypatch, capsys):
+    from qqtools.plugins.qexp.commands import batch_mutations
+    from qqtools.plugins.qexp.runtime.observation.api import ObservationError
+
+    workspace = _setup_cli_workspace(tmp_path, monkeypatch)
+    project = workspace["project_root"]
+    for task_id in ("first", "second"):
+        _submit_task(project, capsys, task_id=task_id)
+    cancel = batch_mutations.cancel_task
+
+    def fail_second(cfg, task_id, **kwargs):
+        if task_id == "second":
+            raise ObservationError("index_unavailable", "Task observation failed")
+        return cancel(cfg, task_id, **kwargs)
+
+    monkeypatch.setattr(batch_mutations, "cancel_task", fail_second)
+    code, result, _ = _run_json(["cancel", "--yes", "-p", str(project), "first", "second"], capsys)
+    assert code == 6
+    assert [row["task_id"] for row in result["accepted"]] == ["first"]
+    assert result["failed"] == [{"task_id": "second", "reason": "index_unavailable"}]
+    assert load_task(workspace["cfg"], "second").state["projection"] == "queued"

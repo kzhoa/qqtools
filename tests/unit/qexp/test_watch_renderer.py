@@ -90,3 +90,79 @@ def test_append_viewer_redraws_overall_only_changes(monkeypatch):
     before = output.getvalue()
     renderer.render(second, "Overall: 2 step")
     assert output.getvalue() == before
+
+
+class _FakeTty(StringIO):
+    def isatty(self) -> bool:
+        return True
+
+
+def test_ansi_tty_watch_renderer_sanitizes_before_semantic_coloring(monkeypatch):
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    monkeypatch.setenv("TERM", "xterm-256color")
+    monkeypatch.setattr(watch_renderer, "_terminal_size", lambda: (80, 12))
+    monkeypatch.setattr(watch_renderer, "_cursor_capabilities", lambda _stdout: ("\x1b[A", "\x1b[K"))
+    output = _FakeTty()
+    renderer = watch_renderer.WatchRenderer(output)
+    renderer._backend = "ansi"
+    renderer.render(
+        {"revision": 1, "phase": "running"},
+        "Task ID: task-1\nName: evil\x1b[31m_name\nState: running\nNext: qexp task logs task-1",
+    )
+    rendered = output.getvalue()
+    assert "Name: evil [31m_name" in rendered
+    assert "State: \x1b[36mrunning\x1b[0m" in rendered
+    assert "\x1b[2mNext: qexp task logs task-1\x1b[0m" in rendered
+
+
+def test_rich_tty_watch_renderer_renders_untrusted_markup_literally(monkeypatch):
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    monkeypatch.setenv("TERM", "xterm-256color")
+    monkeypatch.setattr(watch_renderer, "_terminal_size", lambda: (80, 12))
+    monkeypatch.setattr(watch_renderer, "_cursor_capabilities", lambda _stdout: ("\x1b[A", "\x1b[K"))
+    output = _FakeTty()
+    renderer = watch_renderer.WatchRenderer(output)
+    if renderer._backend != "rich":
+        return
+    captured_rows = []
+
+    class _DummyTable:
+        def add_column(self, **_kwargs):
+            pass
+
+        def add_row(self, item):
+            captured_rows.append(item)
+
+    class _DummyLive:
+        def start(self, **_kwargs):
+            pass
+
+        def update(self, _table, **_kwargs):
+            pass
+
+        def stop(self):
+            pass
+
+    monkeypatch.setattr(renderer._rich_table, "grid", lambda **_kwargs: _DummyTable())
+    renderer._rich_live = _DummyLive()
+    renderer.render(
+        {"revision": 1, "phase": "failed"},
+        "Name: [red]evil[/red]\x1b[32m\nState: failed",
+    )
+    assert renderer._color_enabled is True
+    assert captured_rows[0].plain == "Name: [red]evil[/red] [32m"
+    assert captured_rows[1].plain == "State: failed"
+    assert any(span.style == "red" for span in captured_rows[1].spans)
+
+
+def test_watch_renderer_disables_color_when_no_color_set(monkeypatch):
+    monkeypatch.setenv("TERM", "xterm-256color")
+    monkeypatch.setenv("NO_COLOR", "1")
+    monkeypatch.setattr(watch_renderer, "_terminal_size", lambda: (80, 12))
+    monkeypatch.setattr(watch_renderer, "_cursor_capabilities", lambda _stdout: ("\x1b[A", "\x1b[K"))
+    output = _FakeTty()
+    renderer = watch_renderer.WatchRenderer(output)
+    assert renderer._color_enabled is False
+    renderer._backend = "ansi"
+    renderer.render({"revision": 1, "phase": "running"}, "State: running")
+    assert "\x1b[36m" not in output.getvalue()

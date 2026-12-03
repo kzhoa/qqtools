@@ -354,6 +354,19 @@ def cas_update(path: Path, expected_revision: int, value: dict[str, Any]) -> Non
     atomic_replace(path, value)
 
 
+def bounded_json_files(directory: Path, limit: int) -> tuple[list[Path], bool]:
+    """Inspect at most limit entries and one lookahead; return files and whether more entries exist."""
+    files = []
+    with os.scandir(directory) as entries:
+        for index, entry in enumerate(entries):
+            diagnostic_increment("store.inventory_entries")
+            if index == limit:
+                return sorted(files), True
+            if entry.name.endswith(".json") and entry.is_file(follow_symlinks=False):
+                files.append(directory / entry.name)
+    return sorted(files), False
+
+
 @diagnostic_span("store.iter_json")
 def iter_json(directory: Path) -> list[Path]:
     """Return sorted regular JSON files without following filesystem symlinks."""

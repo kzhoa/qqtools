@@ -53,6 +53,7 @@ from ..agent.takeover_requests import (
 )
 from ..commands import configuration as configuration_commands
 from ..commands import context as context_commands
+from ..commands import plumbing as plumbing_commands
 from ..gpu_policy import parse_gpu_id_list, reset_gpu_policy, set_gpu_policy, show_gpu_policy
 from ..layout import (
     clear_context,
@@ -86,14 +87,17 @@ LOCAL_HANDLERS = frozenset(
         "project_takeover",
         "project_recover",
         "project_list",
+        "project_binding",
         "project_enable",
         "project_disable",
         "project_remove",
+        "resolve",
         "use",
         "agent_start",
         "agent_run",
         "agent_name",
         "agent_status",
+        "agent_reservations",
         "agent_diagnostics_active",
         "agent_diagnostics_history",
         "agent_diagnostics_repair",
@@ -509,6 +513,16 @@ def dispatch_local(
     """Dispatch a command that does not use ordinary Project selection."""
     if handler not in LOCAL_HANDLERS:
         raise ValueError(f"unsupported local handler {handler!r}.")
+    if handler == "resolve":
+        try:
+            result, exit_code = plumbing_commands.resolve_context(
+                explicit_project=getattr(args, "project", None),
+                target=args.target,
+                machine_runtime_root=getattr(args, "machine_runtime_root", None),
+            )
+        except (context_commands.ProjectSelectionError, ValueError) as exc:
+            raise CliUsageError(str(exc)) from exc
+        return CommandOutcome(exit_code, CliOutput(OutputKind.RESOLVE, result))
     if handler == "admin_repair" and getattr(args, "repair_target", None) == "identity":
         if not args.dry_run:
             raise CliUsageError("automatic restoration is unavailable; pass --dry-run for identity diagnosis.")
@@ -752,6 +766,18 @@ def dispatch_local(
                 exit_code = 0 if not statuses or all(item in {"registered", "disabled"} for item in statuses) else 2
             return CommandOutcome(exit_code, CliOutput(OutputKind.PROJECT_REGISTER, result))
         try:
+            if handler == "project_binding":
+                try:
+                    result = plumbing_commands.inspect_project_binding(
+                        runtime,
+                        args.selector,
+                        explicit_project=getattr(args, "project", None),
+                    )
+                except (context_commands.ProjectSelectionError, ValueError) as exc:
+                    raise CliUsageError(str(exc)) from exc
+                except (MachineRuntimeUninitializedError, MachineRuntimeIdentityError, OSError, RuntimeError) as exc:
+                    raise CliOperationalError(str(exc)) from exc
+                return CommandOutcome(0, CliOutput(OutputKind.PROJECT_BINDING, result))
             if handler == "project_list":
                 return CommandOutcome(0, CliOutput(OutputKind.PROJECT_LIST, list_projects(runtime)))
             if handler == "project_remove":
@@ -853,12 +879,19 @@ def dispatch_local(
         }
         return CommandOutcome(0, CliOutput(OutputKind.AGENT_OPERATION, operation))
     if handler == "use":
-        use_project = args.use_project if args.use_project is not None else getattr(args, "project", None)
+        use_path = getattr(args, "use_path", None)
+        use_flag_project = args.use_project if args.use_project is not None else getattr(args, "project", None)
+        if use_path is not None and (use_flag_project is not None or args.show or args.clear):
+            raise CliUsageError("positional PATH cannot be combined with --project, --show, or --clear.")
+        use_project = use_path if use_path is not None else use_flag_project
         is_selecting = use_project is not None
-        if sum((is_selecting, args.show, args.clear)) != 1:
-            raise CliUsageError("use requires exactly one of --project, --show, or --clear.")
+        selected_count = sum((is_selecting, args.show, args.clear))
+        if selected_count > 1:
+            raise CliUsageError("Choose exactly one of PATH, --project, --show, or --clear.")
         if args.machine is not None or args.runtime_root is not None or args.machine_runtime_root is not None:
-            raise CliUsageError("qexp use accepts only --project, --show, or --clear.")
+            raise CliUsageError(
+                "qexp use accepts only --project, --show, or --clear options. A positional PATH also selects a Project."
+            )
         if args.clear:
             changed = clear_context()
             return CommandOutcome(
@@ -868,7 +901,7 @@ def dispatch_local(
                     {"action": "cleared", "shared_root": None, "changed": changed},
                 ),
             )
-        if args.show:
+        if args.show or selected_count == 0:
             context = load_context()
             return CommandOutcome(
                 0,
@@ -899,6 +932,25 @@ def dispatch_local(
                 },
             ),
         )
+    if handler == "agent_reservations":
+        runtime = MachineRuntime(args.machine_runtime_root)
+        try:
+            result = plumbing_commands.inspect_agent_reservations(
+                runtime,
+                lane=args.lane,
+                project_id_filter=args.project_id,
+            )
+        except ValueError as exc:
+            raise CliUsageError(str(exc)) from exc
+        except (
+            MachineRuntimeUninitializedError,
+            MachineRuntimeIdentityError,
+            BlockingIOError,
+            OSError,
+            RuntimeError,
+        ) as exc:
+            raise CliOperationalError(str(exc)) from exc
+        return CommandOutcome(0, CliOutput(OutputKind.AGENT_RESERVATIONS, result))
     if handler == "agent_diagnostics_repair":
         runtime = MachineRuntime(args.machine_runtime_root)
         report = repair_scheduler_diagnostics(runtime, apply=args.apply)

@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
-from typing import Any
+from datetime import datetime
 
 from ...task_list_fields import FIELD_HEADINGS
+from .primitives import _EM_DASH, _display_width, _pad, _parse_iso_timestamp, _sanitize, _truncate_text, _wrap_text
 from .readiness import task_readiness_fields
+from .style import state_ansi, style_dim, style_key_value_line, style_padded_state, style_text
 
 try:
     from ...progress_selection import selected_progress_observation as _select_progress_observation
@@ -17,8 +17,6 @@ except ImportError:
     _select_progress_observation = None
 
 
-_EM_DASH = "—"
-_ELLIPSIS = "…"
 _TERMINAL_PHASES = frozenset({"succeeded", "failed", "cancelled", "completed"})
 _UNAVAILABLE_EXPLANATIONS = {
     "cleanup": "Cleanup in progress",
@@ -96,112 +94,11 @@ def _bounded_reason(value: object) -> str:
     return "read_failed"
 
 
-def _sanitize(value: object) -> str:
-    """Return printable text with line separators and terminal controls escaped."""
-    if value is None or value == "":
-        return _EM_DASH
-    text = str(value).replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
-    text = text.replace("\u2028", " ").replace("\u2029", " ")
-    output: list[str] = []
-    for char in text:
-        codepoint = ord(char)
-        category = unicodedata.category(char)
-        if char == "\t":
-            output.append("\\t")
-        elif codepoint == 0x1B:
-            output.append("\\x1b")
-        elif char == "\u200d" or unicodedata.combining(char) or _is_variation_selector(char):
-            output.append(char)
-        elif codepoint < 0x20 or 0x7F <= codepoint <= 0x9F or category.startswith("C"):
-            output.append(f"\\x{codepoint:02x}")
-        else:
-            output.append(char)
-    return "".join(output)
-
-
-def _is_variation_selector(char: str) -> bool:
-    codepoint = ord(char)
-    return 0xFE00 <= codepoint <= 0xFE0F or 0xE0100 <= codepoint <= 0xE01EF
-
-
-def _is_emoji_modifier(char: str) -> bool:
-    return 0x1F3FB <= ord(char) <= 0x1F3FF
-
-
-def _graphemes(text: str) -> list[str]:
-    """Group combining marks, variation selectors, and ZWJ sequences."""
-    clusters: list[str] = []
-    current = ""
-    joined = False
-    regional_count = 0
-    for char in text:
-        if not current:
-            current = char
-            joined = False
-            regional_count = 1 if 0x1F1E6 <= ord(char) <= 0x1F1FF else 0
-            continue
-        if joined:
-            current += char
-            joined = False
-            continue
-        if char == "\u200d":
-            current += char
-            joined = True
-            continue
-        if (
-            unicodedata.combining(char)
-            or _is_variation_selector(char)
-            or _is_emoji_modifier(char)
-            or unicodedata.category(char) in {"Mn", "Mc", "Me"}
-        ):
-            current += char
-            continue
-        if 0x1F1E6 <= ord(char) <= 0x1F1FF and regional_count == 1:
-            current += char
-            regional_count = 2
-            continue
-        clusters.append(current)
-        current = char
-        regional_count = 1 if 0x1F1E6 <= ord(char) <= 0x1F1FF else 0
-    if current:
-        clusters.append(current)
-    return clusters
-
-
-def _char_width(char: str) -> int:
-    if char == "\u200d" or unicodedata.combining(char) or _is_variation_selector(char) or _is_emoji_modifier(char):
-        return 0
-    if unicodedata.category(char).startswith("C"):
-        return 0
-    return 2 if unicodedata.east_asian_width(char) in {"W", "F"} else 1
-
-
-def _cluster_width(cluster: str) -> int:
-    if "\u200d" in cluster:
-        return max((_char_width(char) for char in cluster), default=1)
-    return sum(_char_width(char) for char in cluster)
-
-
-def _display_width(text: str) -> int:
-    return sum(_cluster_width(cluster) for cluster in _graphemes(text))
-
-
 def _limit_text(text: str, limit: int, context: _RenderContext) -> str:
-    if _display_width(text) <= limit:
-        return text
-    context.shortened = True
-    if limit <= _display_width(_ELLIPSIS):
-        return _ELLIPSIS
-    remaining = limit - _display_width(_ELLIPSIS)
-    selected: list[str] = []
-    used = 0
-    for cluster in _graphemes(text):
-        width = _cluster_width(cluster)
-        if used + width > remaining:
-            break
-        selected.append(cluster)
-        used += width
-    return "".join(selected) + _ELLIPSIS
+    truncated, was_truncated = _truncate_text(text, limit)
+    if was_truncated:
+        context.shortened = True
+    return truncated
 
 
 def _human(value: object) -> str:
@@ -320,15 +217,7 @@ def _dependency_value(row: Mapping[str, object]) -> str:
 
 
 def _parse_timestamp(value: object) -> datetime | None:
-    if not isinstance(value, str):
-        return None
-    try:
-        stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except (TypeError, ValueError, OverflowError):
-        return None
-    if stamp.tzinfo is None or stamp.utcoffset() is None:
-        return None
-    return stamp.astimezone(timezone.utc)
+    return _parse_iso_timestamp(value)
 
 
 def _observation_status(observation: Mapping[str, object] | None) -> str:
@@ -592,40 +481,6 @@ def _render_rows(
     return rendered
 
 
-def _wrap_text(text: str, width: int) -> list[str]:
-    if width <= 0:
-        return [text]
-    if _display_width(text) <= width:
-        return [text]
-    lines: list[str] = []
-    current = ""
-    for word in text.split(" "):
-        candidate = f"{current} {word}" if current else word
-        if _display_width(candidate) <= width:
-            current = candidate
-            continue
-        if current:
-            lines.append(current)
-        current = word
-        while _display_width(current) > width:
-            clusters = _graphemes(current)
-            used = 0
-            split_at = 0
-            for index, cluster in enumerate(clusters):
-                cluster_width = _cluster_width(cluster)
-                if used + cluster_width > width:
-                    break
-                used += cluster_width
-                split_at = index + 1
-            if split_at == 0:
-                split_at = 1
-            lines.append("".join(clusters[:split_at]))
-            current = "".join(clusters[split_at:])
-    if current or not lines:
-        lines.append(current)
-    return lines
-
-
 def _identity_lines(row: _RenderedRow, width: int) -> list[str]:
     name, task_id = row.identity
     if name is None:
@@ -640,10 +495,6 @@ def _table_width(widths: Sequence[int]) -> int:
     return sum(widths) + 2 * max(0, len(widths) - 1)
 
 
-def _pad(value: str, width: int) -> str:
-    return value + (" " * max(0, width - _display_width(value)))
-
-
 def _continuation_lines(row: _RenderedRow, width: int | None = None) -> list[str]:
     lines = [f"{label}: {value}" for label, value in row.continuation]
     if width is None:
@@ -651,7 +502,7 @@ def _continuation_lines(row: _RenderedRow, width: int | None = None) -> list[str
     return [part for line in lines for part in _wrap_text(line, width)]
 
 
-def _render_plain_table(fields: tuple[str, ...], rows: Sequence[_RenderedRow]) -> str:
+def _render_plain_table(fields: tuple[str, ...], rows: Sequence[_RenderedRow], *, color: bool = False) -> str:
     if not rows:
         return "No Tasks."
     headers = [FIELD_HEADINGS.get(field_name, field_name) for field_name in fields]
@@ -659,18 +510,30 @@ def _render_plain_table(fields: tuple[str, ...], rows: Sequence[_RenderedRow]) -
     for row in rows:
         for index, value in enumerate(row.values):
             widths[index] = max(widths[index], _display_width(value))
+    state_indices = {index for index, field_name in enumerate(fields) if field_name == "state"}
 
-    def render_line(values: Sequence[str]) -> str:
-        return "  ".join(_pad(value, widths[index]) for index, value in enumerate(values)).rstrip()
+    def render_line(values: Sequence[str], *, style_cells: bool = False) -> str:
+        cells: list[str] = []
+        for index, value in enumerate(values):
+            if style_cells and color and index in state_indices:
+                cells.append(style_padded_state(value, widths[index], color=True))
+            else:
+                cells.append(_pad(value, widths[index]))
+        return "  ".join(cells).rstrip()
 
-    lines = [render_line(headers), render_line(["-" * width for width in widths])]
+    divider = render_line(["-" * width for width in widths])
+    if color:
+        divider = style_dim(divider, color=True)
+    lines = [render_line(headers), divider]
     for row in rows:
-        lines.append(render_line(row.values))
+        lines.append(render_line(row.values, style_cells=True))
         lines.extend(_continuation_lines(row))
     return "\n".join(lines)
 
 
-def _render_wrapped_table(fields: tuple[str, ...], rows: Sequence[_RenderedRow], widths: Sequence[int]) -> str:
+def _render_wrapped_table(
+    fields: tuple[str, ...], rows: Sequence[_RenderedRow], widths: Sequence[int], *, color: bool = False
+) -> str:
     headers = [FIELD_HEADINGS.get(field_name, field_name) for field_name in fields]
     wrapped_headers = [_wrap_text(header, widths[index]) for index, header in enumerate(headers)]
     lines = [
@@ -679,20 +542,30 @@ def _render_wrapped_table(fields: tuple[str, ...], rows: Sequence[_RenderedRow],
         ).rstrip()
         for line in range(max(map(len, wrapped_headers)))
     ]
-    lines.append("  ".join("-" * widths[index] for index in range(len(headers))).rstrip())
+    divider = "  ".join("-" * widths[index] for index in range(len(headers))).rstrip()
+    lines.append(style_dim(divider, color=True) if color else divider)
+    state_indices = {index for index, field_name in enumerate(fields) if field_name == "state"}
     for row in rows:
         wrapped: list[list[str]] = []
         for index, value in enumerate(row.values):
             wrapped.append(_identity_lines(row, widths[index]) if index == 0 else _wrap_text(value, widths[index]))
         height = max(len(value) for value in wrapped)
         for line_index in range(height):
-            cells = [value[line_index] if line_index < len(value) else "" for value in wrapped]
-            lines.append("  ".join(_pad(cells[index], widths[index]) for index in range(len(cells))).rstrip())
+            cells: list[str] = []
+            for index in range(len(wrapped)):
+                cell_value = wrapped[index][line_index] if line_index < len(wrapped[index]) else ""
+                if color and index in state_indices and cell_value:
+                    cells.append(style_padded_state(cell_value, widths[index], color=True))
+                else:
+                    cells.append(_pad(cell_value, widths[index]))
+            lines.append("  ".join(cells).rstrip())
         lines.extend(_continuation_lines(row, _table_width(widths)))
     return "\n".join(lines)
 
 
-def _render_blocks(fields: tuple[str, ...], rows: Sequence[_RenderedRow], terminal_width: int) -> str:
+def _render_blocks(
+    fields: tuple[str, ...], rows: Sequence[_RenderedRow], terminal_width: int, *, color: bool = False
+) -> str:
     blocks: list[str] = []
     for row in rows:
         lines: list[str] = []
@@ -703,18 +576,23 @@ def _render_blocks(fields: tuple[str, ...], rows: Sequence[_RenderedRow], termin
                 value_lines = _identity_lines(row, available)
             else:
                 value_lines = _wrap_text(value, available)
-            lines.append(f"{label}: {value_lines[0]}")
+            first_line = value_lines[0]
+            if color and field_name == "state":
+                first_line = style_text(first_line, state_ansi(first_line), color=True)
+            lines.append(f"{label}: {first_line}")
             lines.extend(f"{' ' * (_display_width(label) + 2)}{part}" for part in value_lines[1:])
         lines.extend(_continuation_lines(row, terminal_width))
         blocks.append("\n".join(lines))
     return "\n\n".join(blocks)
 
 
-def _render_table_or_blocks(fields: tuple[str, ...], rows: Sequence[_RenderedRow], terminal_width: int | None) -> str:
+def _render_table_or_blocks(
+    fields: tuple[str, ...], rows: Sequence[_RenderedRow], terminal_width: int | None, *, color: bool = False
+) -> str:
     if not rows:
         return "No Tasks."
     if terminal_width is None or terminal_width < 1:
-        return _render_plain_table(fields, rows)
+        return _render_plain_table(fields, rows, color=color)
     headers = [FIELD_HEADINGS.get(field_name, field_name) for field_name in fields]
     widths = [_display_width(header) for header in headers]
     for row in rows:
@@ -729,11 +607,11 @@ def _render_table_or_blocks(fields: tuple[str, ...], rows: Sequence[_RenderedRow
         index = max(candidates, key=lambda item: widths[item])
         widths[index] -= 1
     if _table_width(widths) > terminal_width:
-        return _render_blocks(fields, rows, terminal_width)
-    return _render_wrapped_table(fields, rows, widths)
+        return _render_blocks(fields, rows, terminal_width, color=color)
+    return _render_wrapped_table(fields, rows, widths, color=color)
 
 
-def _footer(context: _RenderContext) -> list[str]:
+def _footer(context: _RenderContext, *, color: bool = False) -> list[str]:
     lines: list[str] = []
     if context.diagnostics:
         lines.append("Diagnostics:")
@@ -745,6 +623,8 @@ def _footer(context: _RenderContext) -> list[str]:
     lines.extend(context.notes)
     if context.shortened or context.diagnostics:
         lines.append(f"Details: {context.details_command}")
+    if color:
+        return [style_key_value_line(line, color=True) for line in lines]
     return lines
 
 
@@ -754,12 +634,13 @@ def render_task_list(tasks: Sequence[Mapping[str, object]], presentation: Mappin
     fields = (
         tuple(fields_value) if isinstance(fields_value, Sequence) and not isinstance(fields_value, str) else ("task",)
     )
+    color = bool(presentation.get("color", False))
     context = _RenderContext(presentation)
     rows = _render_rows(tasks, fields, context)
     if "report-age" in fields:
         context.add_note("report_age", "Report age: since agent acceptance; not a heartbeat.")
-    rendered = _render_table_or_blocks(fields, rows, presentation.get("terminal_width"))
-    footer = _footer(context)
+    rendered = _render_table_or_blocks(fields, rows, presentation.get("terminal_width"), color=color)
+    footer = _footer(context, color=color)
     return "\n".join([rendered, *footer]) if footer else rendered
 
 
@@ -772,15 +653,16 @@ def render_task_page(page: Mapping[str, object], presentation: Mapping[str, obje
         rendered = "No matches in this page; more candidates remain."
     else:
         rendered = render_task_list(items, presentation)
+    color = bool(presentation.get("color", False))
     stop_reason = page.get("stop_reason")
     lines = [rendered]
     if page.get("next_cursor") is not None or stop_reason not in {"exhausted", "complete", "completed"}:
-        lines.append(f"Stop reason: {_sanitize(stop_reason)}")
+        lines.append(style_key_value_line(f"Stop reason: {_sanitize(stop_reason)}", color=color))
     elif not items:
         lines.append("End of results.")
     command = presentation.get("continuation_command")
     if command is not None:
-        lines.append(f"Continue with: {_human(command)}")
+        lines.append(style_key_value_line(f"Continue with: {_human(command)}", color=color))
     return "\n".join(lines)
 
 

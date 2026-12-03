@@ -59,6 +59,17 @@ class OutputKind(str, Enum):
     STATUS = "status"
     MACHINE_SHOW = "machine-show"
     OPERATION = "operation"
+    RESOLVE = "resolve"
+    TASK_ATTEMPTS = "task-attempts"
+    TASK_ATTEMPT_SHOW = "task-attempt-show"
+    TASK_LOG_READ = "task-log-read"
+    AGENT_RESERVATIONS = "agent-reservations"
+    READY_INSPECT = "ready-inspect"
+    PROJECT_BINDING = "project-binding"
+    SUMMARY = "summary"
+    TASK_WHY = "task-why"
+    BATCH_MUTATION = "batch-mutation"
+    MULTI_WAIT = "multi-wait"
 
 
 T = TypeVar("T")
@@ -110,7 +121,7 @@ def _build_registry(*contract_maps: Mapping[OutputKind, OutputContract]) -> dict
     return registry
 
 
-from . import admin, agent, config, group, machine, setup, submission, task
+from . import admin, agent, config, group, machine, plumbing, porcelain, setup, submission, task
 
 _REGISTRY: dict[OutputKind, OutputContract] = _build_registry(
     task.CONTRACTS,
@@ -121,6 +132,8 @@ _REGISTRY: dict[OutputKind, OutputContract] = _build_registry(
     config.CONTRACTS,
     admin.CONTRACTS,
     submission.CONTRACTS,
+    plumbing.CONTRACTS,
+    porcelain.CONTRACTS,
 )
 
 

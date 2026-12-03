@@ -18,6 +18,7 @@ from ..commands import configuration as configuration_commands
 from ..commands import group as group_commands
 from ..commands import logs as log_commands
 from ..commands import operation as operation_commands
+from ..commands import plumbing as plumbing_commands
 from ..commands import status as status_commands
 from ..commands import task as task_commands
 from ..commands import wait as wait_commands
@@ -209,6 +210,22 @@ def _validate_continuous_options(args: argparse.Namespace) -> None:
         if not callable(isatty) or not isatty():
             raise ValueError("--watch requires terminal stdout.")
         return
+    if handler == "porcelain_ps":
+        if not args.all and (args.limit is not None or args.cursor is not None):
+            raise ValueError("--limit and --cursor require --all.")
+        if args.limit is not None and args.limit > 16:
+            raise ValueError("--limit must be an integer from 1 through 16.")
+    if handler in {"porcelain_ps", "porcelain_show"} and args.interval is not None and not args.watch:
+        raise ValueError("--interval requires --watch.")
+    if handler == "porcelain_logs":
+        if args.tail is not None:
+            args.tail = _parse_follow_tail_argument(args.tail)
+        if args.interval is not None:
+            if not args.follow:
+                raise ValueError("--interval requires --follow.")
+            _parse_continuous_interval_argument(args.interval)
+        if args.follow and args.attempt is not None:
+            raise ValueError("--attempt cannot be combined with --follow.")
     if handler != "task_logs":
         return
     follow = bool(getattr(args, "follow", False))
@@ -421,6 +438,131 @@ def dispatch_project(
             payload = result.to_dict()
             payload["outcome"] = "no_change" if payload["idempotent"] else "completed"
             return CommandOutcome(0, CliOutput(OutputKind.AVAILABILITY, payload))
+        elif handler == "task_availability_set":
+            has_fallback = args.fallback_machines is not None or args.fallback_group
+            has_offer = args.offer_after is not None or args.offer_now
+            if args.sharing is None and not has_offer and not has_fallback:
+                raise CliUsageError(
+                    "task availability set requires at least one setting "
+                    "(--sharing, --offer-after, --offer-now, --fallback-machines, or --fallback-group)."
+                )
+            if args.offer_now and args.offer_after is not None:
+                raise CliUsageError("--offer-now and --offer-after are mutually exclusive.")
+            if args.sharing == "private" and (has_offer or has_fallback):
+                raise CliUsageError(
+                    "--sharing private cannot be combined with offer timing or fallback machine options."
+                )
+            if has_fallback and args.sharing != "spillover" and args.offer_after is None:
+                raise CliUsageError(
+                    "--fallback-machines and --fallback-group require --sharing spillover or --offer-after."
+                )
+            try:
+                after_seconds = (
+                    plumbing_commands.parse_duration_seconds(args.offer_after) if args.offer_after is not None else None
+                )
+            except ValueError as exc:
+                raise CliUsageError(str(exc)) from exc
+            helper_machines = None if args.fallback_group else _split_machine_list(args.fallback_machines)
+            if not args.no_activate:
+                ensure_local_agent_active(cfg, reason="task-availability-set", **get_lifecycle_kwargs())
+            try:
+                if args.sharing == "private":
+                    result = task_commands.keep_local(cfg, args.task_id)
+                elif args.offer_now and args.sharing is None and not has_fallback:
+                    result = task_commands.offer(cfg, args.task_id)
+                else:
+                    result = task_commands.share(
+                        cfg,
+                        args.task_id,
+                        after_seconds=after_seconds,
+                        helper_machines=helper_machines,
+                    )
+            except FileNotFoundError as exc:
+                raise CliOperationalError(str(exc), code="task_not_found") from exc
+            except ValueError as exc:
+                raise CliOperationalError(str(exc), code="availability_rejected") from exc
+            payload = result.to_dict()
+            payload["outcome"] = "no_change" if payload["idempotent"] else "completed"
+            return CommandOutcome(0, CliOutput(OutputKind.AVAILABILITY, payload))
+        elif handler == "task_attempts":
+            try:
+                result = plumbing_commands.list_task_attempts(
+                    cfg,
+                    args.task_id,
+                    limit=args.limit,
+                    cursor=args.cursor,
+                )
+            except FileNotFoundError as exc:
+                raise CliOperationalError(str(exc), code="task_not_found") from exc
+            except ValueError as exc:
+                raise CliUsageError(str(exc)) from exc
+            presentation: dict[str, object] = {}
+            if args.format == "human" and result["next_cursor"] is not None:
+                presentation["continuation_command"] = shlex.join(
+                    [
+                        "qexp",
+                        "--project",
+                        str(cfg.shared_root),
+                        "task",
+                        "attempts",
+                        args.task_id,
+                        "--limit",
+                        str(args.limit),
+                        "--cursor",
+                        str(result["next_cursor"]),
+                    ]
+                )
+            return CommandOutcome(0, CliOutput(OutputKind.TASK_ATTEMPTS, result, presentation))
+        elif handler == "task_attempt_show":
+            try:
+                result = plumbing_commands.show_task_attempt(cfg, args.task_id, args.attempt_number)
+            except FileNotFoundError as exc:
+                raise CliOperationalError(
+                    str(exc),
+                    code="attempt_not_found",
+                    next_action=shlex.join(
+                        ["qexp", "task", "attempts", args.task_id, "--project", str(cfg.project_root)]
+                    ),
+                ) from exc
+            except ValueError as exc:
+                raise CliUsageError(str(exc)) from exc
+            return CommandOutcome(0, CliOutput(OutputKind.TASK_ATTEMPT_SHOW, result))
+        elif handler == "task_log_read":
+            try:
+                result = plumbing_commands.read_task_log_range(
+                    cfg,
+                    args.task_id,
+                    offset=args.offset,
+                    max_bytes=args.max_bytes,
+                    attempt_number=args.attempt_number,
+                )
+            except (log_commands.LogUnavailableError, FileNotFoundError) as exc:
+                code = exc.code if isinstance(exc, log_commands.LogUnavailableError) else "log_unavailable"
+                raise CliOperationalError(
+                    str(exc),
+                    code=code,
+                    next_action=shlex.join(["qexp", "task", "show", args.task_id, "--project", str(cfg.project_root)]),
+                ) from exc
+            except ValueError as exc:
+                raise CliUsageError(str(exc)) from exc
+            presentation = {}
+            if args.format == "human" and not result["eof"]:
+                cmd = [
+                    "qexp",
+                    "--project",
+                    str(cfg.shared_root),
+                    "task",
+                    "log-read",
+                    args.task_id,
+                    "--offset",
+                    str(result["next_offset"]),
+                    "--bytes",
+                    str(args.max_bytes),
+                ]
+                if args.attempt_number is not None:
+                    cmd.extend(("--attempt", str(args.attempt_number)))
+                presentation["continuation_command"] = shlex.join(cmd)
+            return CommandOutcome(0, CliOutput(OutputKind.TASK_LOG_READ, result, presentation))
         elif handler == "task_share":
             after_seconds = _duration_seconds(args.after) if args.after is not None else None
             ensure_local_agent_active(cfg, reason="task-share", **get_lifecycle_kwargs())
@@ -546,7 +688,14 @@ def dispatch_project(
                     return CommandOutcome(130)
                 except BrokenPipeError:
                     return CommandOutcome(0)
-            log_commands.write_log_to_stream(cfg, args.task_id, tail_lines=args.tail)
+            try:
+                log_commands.write_log_to_stream(cfg, args.task_id, tail_lines=args.tail)
+            except log_commands.LogUnavailableError as exc:
+                raise CliOperationalError(
+                    str(exc),
+                    code=exc.code,
+                    next_action=shlex.join(["qexp", "task", "show", args.task_id, "--project", str(cfg.project_root)]),
+                ) from exc
             return CommandOutcome(0)
         elif handler == "task_wait":
             timeout = wait_commands.parse_wait_timeout(args.timeout)
@@ -763,6 +912,14 @@ def dispatch_project(
             raise CliUsageError("admin operation show requires explicit --project PATH.")
         result, operation_exit = operation_commands.inspect_operation(cfg, args.reference)
         return CommandOutcome(operation_exit, CliOutput(OutputKind.OPERATION, result))
+    if handler == "admin_ready_inspect":
+        if args.project is None:
+            raise CliUsageError("admin ready inspect requires explicit --project PATH.")
+        try:
+            result = plumbing_commands.inspect_ready_index(cfg, cursor_limit=args.limit)
+        except ValueError as exc:
+            raise CliUsageError(str(exc)) from exc
+        return CommandOutcome(0, CliOutput(OutputKind.READY_INSPECT, result))
     if handler == "admin_clean":
         context = get_execution_context()
         result = cleanup.clean(

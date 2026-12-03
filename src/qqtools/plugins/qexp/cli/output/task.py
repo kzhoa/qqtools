@@ -4,30 +4,73 @@ from __future__ import annotations
 
 import shlex
 from collections.abc import Mapping, Sequence
+from datetime import datetime, timezone
 from typing import Any
 
 from ...progress_format import format_progress_compact, format_progress_details, select_progress_observation
 from ...progress_selection import selected_progress_observation
 from .core import OutputContract, OutputKind
 from .primitives import (
+    _EM_DASH,
     _details,
+    _display_width,
+    _format_bounded_list,
+    _format_duration,
     _mapping,
     _operation,
-    _queue_summary,
+    _parse_iso_timestamp,
+    _present,
     _required,
     _required_bool,
     _required_mapping,
     _required_sequence,
+    _sanitize,
     _section,
     _sequence,
     _table,
-    _task_summary,
     _value,
 )
 from .readiness import candidate_readiness_fields, task_confirmation_fields, task_readiness_fields
+from .style import style_dim, style_key_value_line, style_lines, style_padded_state
 from .task_list import _prelaunch_summary
 from .task_list import render_task_list as _render_selected_task_list
 from .task_list import render_task_page as _render_selected_task_page
+
+
+def _sanitize_optional(value: object) -> object:
+    if not _present(value):
+        return value
+    if isinstance(value, str):
+        return _sanitize(value, empty=_EM_DASH)
+    return value
+
+
+def _attempt_elapsed_seconds(attempt: Mapping[str, Any], *, now: datetime | None = None) -> float | None:
+    timestamps = attempt.get("timestamps")
+    if not isinstance(timestamps, Mapping):
+        timestamps = {}
+    lease = attempt.get("lease")
+    if not isinstance(lease, Mapping):
+        lease = {}
+    start: datetime | None = None
+    for candidate in (
+        timestamps.get("running_at"),
+        timestamps.get("process_created_at"),
+        timestamps.get("launch_authorized_at"),
+        lease.get("claimed_at"),
+    ):
+        start = _parse_iso_timestamp(candidate)
+        if start is not None:
+            break
+    if start is None:
+        return None
+    end = _parse_iso_timestamp(timestamps.get("finished_at"))
+    if end is None:
+        if attempt.get("phase") not in {"claimed", "starting", "running", "orphaned"}:
+            return None
+        end = now if now is not None else datetime.now(timezone.utc)
+    delta = (end - start).total_seconds()
+    return delta if delta >= 0 else None
 
 
 def _task_rows(tasks: Sequence[Mapping[str, Any]]) -> list[tuple[Any, ...]]:
@@ -52,16 +95,20 @@ def _task_rows(tasks: Sequence[Mapping[str, Any]]) -> list[tuple[Any, ...]]:
         if include_machine:
             row.append(item.get("claim_machine"))
         if include_dependency:
-            dependency_state = item.get("dependency_state")
+            dependency_state = _sanitize(item.get("dependency_state"), empty=_EM_DASH)
             dependencies = item.get("depends_on_task_ids") or []
-            row.append(dependency_state if not dependencies else f"{dependency_state}: {dependencies}")
+            row.append(
+                dependency_state
+                if not dependencies
+                else f"{dependency_state}: {_format_bounded_list(dependencies, limit=5)}"
+            )
         if include_reason:
             row.append(item.get("reason"))
         rows.append(tuple(row))
     return rows
 
 
-def _render_task_table(tasks: Sequence[Mapping[str, Any]]) -> str:
+def _render_task_table(tasks: Sequence[Mapping[str, Any]], *, color: bool = False) -> str:
     include_queue = any(item.get("queue_scope") not in {None, "", "home"} for item in tasks)
     include_machine = any(item.get("claim_machine") not in {None, ""} for item in tasks)
     include_dependency = any(
@@ -77,31 +124,45 @@ def _render_task_table(tasks: Sequence[Mapping[str, Any]]) -> str:
         headers.append("Dependency")
     if include_reason:
         headers.append("Reason")
-    return _table(headers, _task_rows(tasks), empty_message="No Tasks.")
+    cell_styler = (
+        (lambda col, raw, padded: style_padded_state(raw, _display_width(padded), color=True) if col == 2 else padded)
+        if color
+        else None
+    )
+    divider_styler = (lambda line: style_dim(line, color=True)) if color else None
+    return _table(
+        headers,
+        _task_rows(tasks),
+        empty_message="No Tasks.",
+        value_formatter=lambda value: _sanitize(value, empty=_EM_DASH),
+        cell_styler=cell_styler,
+        divider_styler=divider_styler,
+    )
 
 
 def _render_task_list(result: Any, presentation: Mapping[str, object]) -> str:
     if isinstance(presentation.get("fields"), tuple):
         return _render_selected_task_list(result, presentation)
-    return _render_task_table(result)
+    return _render_task_table(result, color=bool(presentation.get("color", False)))
 
 
 def _render_task_page(result: Mapping[str, Any], presentation: Mapping[str, object]) -> str:
     if isinstance(presentation.get("fields"), tuple):
         return _render_selected_task_page(result, presentation)
+    color = bool(presentation.get("color", False))
     if not result["items"] and result.get("next_cursor") is not None:
         rendered = "No matches in this page; more candidates remain."
     else:
-        rendered = _render_task_table(result["items"])
+        rendered = _render_task_table(result["items"], color=color)
     stop_reason = result["stop_reason"]
     lines = [rendered]
     if result.get("next_cursor") is not None or stop_reason not in {"exhausted", "complete", "completed"}:
-        lines.append(f"Stop reason: {stop_reason}")
+        lines.append(style_key_value_line(f"Stop reason: {_sanitize(stop_reason)}", color=color))
     elif not result["items"]:
         lines.append("End of results.")
     command = presentation.get("continuation_command")
     if command is not None:
-        lines.append(f"Continue with: {_value(command)}")
+        lines.append(style_key_value_line(f"Continue with: {_value(command)}", color=color))
     return "\n".join(lines)
 
 
@@ -180,13 +241,15 @@ def _render_task_show(result: Mapping[str, Any], presentation: Mapping[str, obje
     control = task.get("control", {})
     attempts = result.get("attempts", ())
     submission = result.get("submission", {})
+    color = bool(presentation.get("color", False))
     execution_machines = [
-        f"#{attempt.get('attempt', {}).get('attempt_number')}:{attempt.get('attempt', {}).get('machine_name')}"
+        f"#{attempt.get('attempt', {}).get('attempt_number')}:{_sanitize(attempt.get('attempt', {}).get('machine_name'))}"
         for attempt in attempts
     ]
     command = spec.get("command")
     if isinstance(command, Sequence) and not isinstance(command, (str, bytes)):
         command = shlex.join(str(item) for item in command)
+    command_text = _sanitize(command) if _present(command) else ""
     attempt_records = [
         item.get("attempt", {})
         for item in attempts
@@ -203,8 +266,44 @@ def _render_task_show(result: Mapping[str, Any], presentation: Mapping[str, obje
             key=lambda attempt: attempt.get("attempt_number") if type(attempt.get("attempt_number")) is int else -1,
             default={},
         )
+    obs_now = _parse_iso_timestamp(presentation.get("observation_time") or result.get("observation_time"))
+    elapsed_seconds = _attempt_elapsed_seconds(current_attempt, now=obs_now) if current_attempt else None
+    elapsed_text = _format_duration(elapsed_seconds) if elapsed_seconds is not None else None
+    deps = task.get("depends_on_task_ids")
+    deps_text = (
+        _format_bounded_list(deps, limit=10)
+        if isinstance(deps, Sequence) and not isinstance(deps, (str, bytes, bytearray)) and deps
+        else None
+    )
     terminal = state.get("projection") in {"succeeded", "failed", "cancelled"}
     progress_observation, progress_version = _task_progress(result)
+    if presentation.get("porcelain") and not presentation.get("details"):
+        task_id = _sanitize(task.get("task_id"))
+        short_id = task_id[:6] if len(task_id) > 6 and task_id != _EM_DASH else task_id
+        name = _sanitize_optional(task.get("name"))
+        header_title = f"{short_id} ({name})" if name else short_id
+        res_text = (
+            f"{spec.get('requested_cpus')} CPU" if spec.get("lane") == "cpu" else f"{spec.get('requested_gpus')} GPU"
+        )
+        compact_progress = format_progress_compact(progress_observation, progress_version=progress_version)
+        compact_lines = [
+            ("Task", header_title),
+            ("State", _sanitize_optional(state.get("projection"))),
+            ("Reason", _sanitize_optional(state.get("reason"))),
+            ("Resources", res_text),
+            ("Machine", _sanitize_optional(current_attempt.get("machine_name") or placement.get("home_machine"))),
+            ("Elapsed", elapsed_text),
+            ("Dependencies", deps_text),
+            *compact_progress,
+        ]
+        rendered = _section("Task", tuple(compact_lines))
+        project_args = ["--project", str(presentation["project_root"])] if presentation.get("project_root") else []
+        next_cmds = [
+            shlex.join(["qexp", "logs", task_id, "-f", *project_args]),
+            shlex.join(["qexp", "show", task_id, "--details", *project_args]),
+        ]
+        rendered = f"{rendered}\n\nNext:     {'   |   '.join(next_cmds)}"
+        return style_lines(rendered, color=color)
     if presentation.get("details"):
         progress_fields = format_progress_details(
             progress_observation,
@@ -221,23 +320,24 @@ def _render_task_show(result: Mapping[str, Any], presentation: Mapping[str, obje
         _section(
             "Task",
             (
-                ("Task ID", task.get("task_id")),
-                ("Name", task.get("name")),
-                ("State", state.get("projection")),
-                ("Reason", state.get("reason")),
-                ("Group", task.get("group_name")),
+                ("Task ID", _sanitize_optional(task.get("task_id"))),
+                ("Name", _sanitize_optional(task.get("name"))),
+                ("State", _sanitize_optional(state.get("projection"))),
+                ("Reason", _sanitize_optional(state.get("reason"))),
+                ("Group", _sanitize_optional(task.get("group_name"))),
             ),
         ),
         _section(
             "Execution",
             (
-                ("Original submitting machine", submission.get("original_submitting_machine")),
-                ("Home machine", placement.get("home_machine")),
+                ("Original submitting machine", _sanitize_optional(submission.get("original_submitting_machine"))),
+                ("Home machine", _sanitize_optional(placement.get("home_machine"))),
                 ("Current Attempt", current_attempt.get("attempt_number") if current_attempt else None),
-                ("Attempt phase", current_attempt.get("phase") if current_attempt else None),
+                ("Attempt phase", _sanitize_optional(current_attempt.get("phase")) if current_attempt else None),
+                ("Elapsed", elapsed_text),
                 ("Execution machines", execution_machines if terminal else None),
-                ("Queue scope", runtime.get("queue_scope")),
-                ("Control", control.get("cancellation_operation_id")),
+                ("Queue scope", _sanitize_optional(runtime.get("queue_scope"))),
+                ("Control", _sanitize_optional(control.get("cancellation_operation_id"))),
                 ("Attempts", len(attempts)),
                 ("Exit code", current_attempt.get("exit_code") if terminal else None),
             ),
@@ -246,14 +346,14 @@ def _render_task_show(result: Mapping[str, Any], presentation: Mapping[str, obje
             "Configuration",
             (
                 ("GPUs", spec.get("requested_gpus")),
-                ("Dependencies", task.get("depends_on_task_ids")),
+                ("Dependencies", deps_text),
                 ("Dependency gate", result.get("dependency_gate")),
                 ("TMUX observer override", result.get("observation", {}).get("tmux_override")),
             ),
         ),
         _section("Progress", progress_fields),
         _section("Progress diagnostics", diagnostics),
-        f"Command\n  {command}" if command else "",
+        f"Command\n  {command_text}" if command_text else "",
     ]
     scheduling = result.get("scheduling_readiness")
     if isinstance(scheduling, Mapping):
@@ -273,39 +373,58 @@ def _render_task_show(result: Mapping[str, Any], presentation: Mapping[str, obje
                 "Pre-launch reservation",
                 (
                     ("Capacity", _prelaunch_summary(reservation)),
-                    ("Reservation ID", reservation.get("reservation_id")),
-                    ("Attempt ID", reservation.get("attempt_id")),
-                    ("Attempt phase", reservation.get("attempt_phase")),
-                    ("Owning machine", reservation.get("machine_name")),
-                    ("Owning MachineRuntime", reservation.get("runtime_id")),
+                    ("Reservation ID", _sanitize_optional(reservation.get("reservation_id"))),
+                    ("Attempt ID", _sanitize_optional(reservation.get("attempt_id"))),
+                    ("Attempt phase", _sanitize_optional(reservation.get("attempt_phase"))),
+                    ("Owning machine", _sanitize_optional(reservation.get("machine_name"))),
+                    ("Owning MachineRuntime", _sanitize_optional(reservation.get("runtime_id"))),
                     ("Claim age", f"{age:.0f}s" if type(age) in {int, float} else None),
-                    ("Safe reconciliation time", reservation.get("safe_at")),
+                    ("Safe reconciliation time", _sanitize_optional(reservation.get("safe_at"))),
                     ("Launch evidence", reservation.get("launch_evidence")),
-                    ("Project outcome", reservation.get("project_outcome")),
-                    ("Machine outcome", reservation.get("machine_outcome")),
+                    ("Project outcome", _sanitize_optional(reservation.get("project_outcome"))),
+                    ("Machine outcome", _sanitize_optional(reservation.get("machine_outcome"))),
                 ),
             ),
         )
-    return "\n\n".join(section for section in sections if section)
+    if presentation.get("porcelain") and presentation.get("details"):
+        task_id = str(task.get("task_id") or "")
+        proj_root = presentation.get("project_root")
+        attempt_num = current_attempt.get("attempt_number") if isinstance(current_attempt, Mapping) else None
+        next_cmds = [shlex.join(["qexp", "task", "attempts", task_id])]
+        if type(attempt_num) is int and attempt_num >= 1:
+            next_cmds.append(shlex.join(["qexp", "task", "attempt", "show", task_id, str(attempt_num)]))
+        next_cmds.append(shlex.join(["qexp", "agent", "reservations"]))
+        if isinstance(proj_root, str) and proj_root:
+            next_cmds.append(shlex.join(["qexp", "admin", "ready", "inspect", "--project", proj_root]))
+        sections.append(f"Next:     {'   |   '.join(next_cmds)}")
+    rendered = "\n\n".join(section for section in sections if section)
+    return style_lines(rendered, color=color)
 
 
 def _render_task_watch(result: Mapping[str, Any], presentation: Mapping[str, object]) -> str:
     """Render one compact current Task frame without performing reads."""
+    color = bool(presentation.get("color", False))
     attempt = result.get("selected_attempt")
     attempt_values = (
         (
-            ("Attempt ID", attempt.get("attempt_id")),
+            ("Attempt ID", _sanitize_optional(attempt.get("attempt_id"))),
             ("Attempt number", attempt.get("attempt_number")),
-            ("Attempt phase", attempt.get("phase")),
-            ("Machine", attempt.get("machine_name")),
+            ("Attempt phase", _sanitize_optional(attempt.get("phase"))),
+            ("Machine", _sanitize_optional(attempt.get("machine_name"))),
         )
         if isinstance(attempt, Mapping)
         else (("Attempt", "none"),)
     )
-    observation = result.get("observation_state")
-    observation_reason = result.get("observation_reason")
+    observation = _sanitize_optional(result.get("observation_state"))
+    observation_reason = _sanitize_optional(result.get("observation_reason"))
     if observation_reason is not None:
         observation = f"{observation} ({observation_reason})"
+    elapsed_value = presentation.get("elapsed_seconds")
+    elapsed_text = (
+        _format_duration(elapsed_value)
+        if isinstance(elapsed_value, (int, float)) and not isinstance(elapsed_value, bool)
+        else None
+    )
     progress_observation, progress_version = _task_progress(result)
     if presentation.get("details"):
         progress_fields = format_progress_details(
@@ -322,7 +441,7 @@ def _render_task_watch(result: Mapping[str, Any], presentation: Mapping[str, obj
     project_line = presentation.get("project_line")
     project_value = None
     if isinstance(project_line, str):
-        project_value = project_line.removeprefix("Project: ")
+        project_value = _sanitize(project_line.removeprefix("Project: "), empty=_EM_DASH)
     scheduling = result.get("scheduling_readiness")
     scheduling_fields = (
         (*task_readiness_fields(scheduling), *task_confirmation_fields(scheduling))
@@ -334,13 +453,14 @@ def _render_task_watch(result: Mapping[str, Any], presentation: Mapping[str, obj
         if presentation.get("details") and isinstance(scheduling, Mapping)
         else []
     )
-    return _details(
+    rendered = _details(
         (
             ("Project", project_value),
-            ("Task ID", result.get("task_id")),
-            ("Name", result.get("name")),
-            ("Phase", result.get("phase")),
-            ("Reason", result.get("reason")),
+            ("Task ID", _sanitize_optional(result.get("task_id"))),
+            ("Name", _sanitize_optional(result.get("name"))),
+            ("State", _sanitize_optional(result.get("phase"))),
+            ("Reason", _sanitize_optional(result.get("reason"))),
+            ("Elapsed", elapsed_text),
         ),
         scheduling_fields,
         attempt_values,
@@ -349,6 +469,7 @@ def _render_task_watch(result: Mapping[str, Any], presentation: Mapping[str, obj
         diagnostics,
         *candidate_fields,
     )
+    return style_lines(rendered, color=color)
 
 
 def _render_task_operation(result: Mapping[str, Any], _presentation: Mapping[str, object]) -> str:

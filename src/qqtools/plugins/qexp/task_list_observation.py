@@ -17,7 +17,7 @@ from typing import Any
 
 from qqtools.qexp._progress_protocol import read_advisory_snapshot
 
-from .progress_selection import select_progress_protocol
+from .progress_selection import select_progress_protocol, selected_progress_observation
 from .runtime.paths import attempt_path, submission_path
 from .runtime.progress import _running_registration_generation, _validate_projection, shared_progress_path
 from .runtime.progress_v2 import _shared_path as shared_progress_v2_path
@@ -34,7 +34,8 @@ MAX_POLICY_BYTES = 8 * 1024 * 1024
 _MAX_SNAPSHOT_BYTES = 16 * 1024
 _TERMINAL_PHASES = frozenset({"succeeded", "failed", "cancelled"})
 _PROGRESS_FIELDS = frozenset({"overall-progress", "activity", "report-age"})
-_ENRICHED_FIELDS = _PROGRESS_FIELDS | {"location"}
+_SUMMARY_FIELDS = frozenset({"summary"})
+_ENRICHED_FIELDS = _PROGRESS_FIELDS | _SUMMARY_FIELDS | {"location"}
 _IDENTITY_FIELDS = (
     "task_id",
     "attempt_id",
@@ -336,6 +337,47 @@ def _attempt_identity(task: TaskRecord, attempt: AttemptRecord) -> dict[str, Any
     }
 
 
+def _summary_timestamp(value: object) -> str | None:
+    """Return one timezone-aware summary timestamp, or no evidence."""
+    if not isinstance(value, str):
+        return None
+    try:
+        stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except (TypeError, ValueError, OverflowError):
+        return None
+    try:
+        if stamp.tzinfo is None or stamp.utcoffset() is None:
+            return None
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return value
+
+
+def _summary_fields(
+    task: TaskRecord,
+    attempt: AttemptRecord | None,
+) -> dict[str, Any]:
+    """Return bounded Task/Attempt timing and result evidence for ``ps``."""
+    result: dict[str, Any] = {
+        "created_at": _summary_timestamp(task.meta.get("created_at")),
+        "started_at": None,
+        "finished_at": None,
+        "exit_code": None,
+    }
+    if attempt is None:
+        return result
+
+    timestamps = attempt.timestamps if isinstance(attempt.timestamps, Mapping) else {}
+    result["started_at"] = _summary_timestamp(timestamps.get("process_created_at")) or _summary_timestamp(
+        timestamps.get("running_at")
+    )
+    result["finished_at"] = _summary_timestamp(timestamps.get("finished_at"))
+    attempt_result = attempt.result if isinstance(attempt.result, Mapping) else {}
+    exit_code = attempt_result.get("exit_code")
+    result["exit_code"] = exit_code if type(exit_code) is int else None
+    return result
+
+
 def _channel_result(
     cfg: Any,
     path: Path,
@@ -480,6 +522,8 @@ def _mark_progress_unavailable(row: dict[str, Any], reason: str) -> None:
 
 def _mark_changed(row: dict[str, Any], fields: set[str]) -> None:
     reason = "changed_during_read"
+    if "summary" in fields:
+        row.update(started_at=None, finished_at=None, exit_code=None, selected_progress=None)
     if "location" in fields:
         row["location"] = _observation("unavailable", reason)
     if fields & _PROGRESS_FIELDS:
@@ -538,7 +582,9 @@ def _enrich_one(
     attempt, selection_reason = _read_attempt(cfg, task)
     if "location" in fields:
         row["location"] = _location(task, attempt, selection_reason)
-    if fields & _PROGRESS_FIELDS:
+    if "summary" in fields:
+        row.update(_summary_fields(task, attempt))
+    if fields & (_PROGRESS_FIELDS | _SUMMARY_FIELDS):
         effective_policy = policy or _policy_result("unknown", "policy_reference_missing")
         row["reporting_policy"] = dict(effective_policy)
         progress, progress_extended, progress_scoped, selected_version = _progress_observations(
@@ -548,6 +594,19 @@ def _enrich_one(
         row["progress_extended"] = progress_extended
         row["progress_scoped"] = progress_scoped
         row["selected_progress_protocol_version"] = selected_version
+        if "summary" in fields:
+            row["selected_progress"] = selected_progress_observation(
+                progress,
+                progress_extended,
+                progress_scoped,
+                selected_version,
+                attempt_id=attempt.attempt_id
+                if attempt is not None
+                else task.attempt_control.get("current_attempt_id"),
+                attempt_number=attempt.attempt_number
+                if attempt is not None
+                else task.attempt_control.get("current_attempt_number"),
+            )
     if scheduling_observer is not None:
         scheduling = scheduling_observer.inspect(task)
         if scheduling is not None:
@@ -565,7 +624,7 @@ def enrich_task_rows(
     """Enrich bounded returned rows with only their selected observations."""
     selected = {field for field in fields if isinstance(field, str)}
     has_enrichment = bool(selected & _ENRICHED_FIELDS)
-    needs_progress = bool(selected & _PROGRESS_FIELDS)
+    needs_progress = bool(selected & (_PROGRESS_FIELDS | _SUMMARY_FIELDS))
     policies = observe_reporting_policies(cfg, tasks) if needs_progress else {}
     scheduling_observer = TaskSchedulingObserver(cfg) if needs_progress else None
     registrations = _ProgressRegistrations(cfg)

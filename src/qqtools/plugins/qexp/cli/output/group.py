@@ -7,7 +7,7 @@ from typing import Any
 
 from .core import OutputContract, OutputKind
 from .primitives import (
-    _details,
+    _format_bounded_list,
     _mapping,
     _operation,
     _queue_summary,
@@ -244,7 +244,7 @@ def _render_group_retry(result: Mapping[str, Any], _presentation: Mapping[str, o
         f"Group retry: {str(result['outcome']).replace('_', ' ')}",
         f"Group: {result['group']}",
         f"Retried: {count}",
-        f"Task IDs: {result['retried_task_ids'][:10]}",
+        f"Task IDs: {_format_bounded_list(result['retried_task_ids'], limit=10)}",
         f"Blocked: {len(skipped['blocked'])}",
         f"Orphaned: {len(skipped['orphaned'])}",
         f"Other skipped: {len(skipped['other'])}",

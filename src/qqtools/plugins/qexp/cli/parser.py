@@ -20,7 +20,59 @@ from .output import OutputKind
 
 _MACHINE_ASSERTION_OPTIONS = frozenset({"--expect-machine", "--machine"})
 _ORDINARY_COMMANDS = frozenset(
-    {"status", "task", "group", "machine", "agent", "notifications", "config", "admin", "submit"}
+    {
+        "status",
+        "task",
+        "group",
+        "machine",
+        "agent",
+        "notifications",
+        "config",
+        "admin",
+        "submit",
+        "resolve",
+        "ps",
+        "top",
+        "run",
+        "logs",
+        "show",
+        "why",
+        "cancel",
+        "retry",
+        "wait",
+        "gpus",
+        "cpus",
+        "notify",
+    }
+)
+_PORCELAIN_COMMANDS_ORDER = (
+    "ps",
+    "top",
+    "run",
+    "logs",
+    "show",
+    "why",
+    "cancel",
+    "retry",
+    "wait",
+    "gpus",
+    "cpus",
+    "notify",
+    "use",
+)
+_PLUMBING_COMMANDS_ORDER = (
+    "resolve",
+    "submit",
+    "status",
+    "task",
+    "group",
+    "machine",
+    "agent",
+    "notifications",
+    "config",
+    "admin",
+    "init",
+    "project",
 )
 _SETUP_HANDLERS = frozenset(
     {
@@ -76,7 +128,14 @@ class _QexpArgumentParser(argparse.ArgumentParser):
         conflict = _common_option_conflict(raw)
         if conflict is not None:
             self.error(conflict)
-        parsed = super().parse_args(raw, namespace)
+        prefix, payload = _split_run_argv(raw)
+        parse_argv = [*prefix, "--", *payload] if payload and payload[0] != "--" else raw
+        parsed = super().parse_args(parse_argv, namespace)
+        parsed.explicit_format = hasattr(parsed, "format") or parsed.json_flag
+        if parsed.json_flag:
+            parsed.format = "json"
+        elif not hasattr(parsed, "format"):
+            parsed.format = "human"
         setup_error = _setup_machine_assertion_error(parsed)
         if setup_error is not None:
             self.error(setup_error)
@@ -86,13 +145,85 @@ class _QexpArgumentParser(argparse.ArgumentParser):
         return _normalize_machine_assertion(parsed)
 
 
-_COMMON_OPTIONS = frozenset(
-    {"--project", "--expect-machine", "--machine", "--runtime-root", "--machine-runtime-root", "--format"}
+class _RootQexpArgumentParser(_QexpArgumentParser):
+    """Root parser rendering Porcelain and Plumbing commands in distinct help sections."""
+
+    def format_help(self) -> str:
+        formatter = self._get_formatter()
+        formatter.add_usage(self.usage, self._actions, self._mutually_exclusive_groups)
+        formatter.add_text(self.description)
+        regular_actions = [action for action in self._actions if not isinstance(action, argparse._SubParsersAction)]
+        formatter.start_section("options")
+        formatter.add_arguments(regular_actions)
+        formatter.end_section()
+
+        subparsers_action = next(
+            (action for action in self._actions if isinstance(action, argparse._SubParsersAction)),
+            None,
+        )
+        if subparsers_action is not None:
+            choice_help = {item.dest: (item.help or "") for item in subparsers_action._choices_actions}
+            for title, names in (
+                ("Everyday Commands (Porcelain)", _PORCELAIN_COMMANDS_ORDER),
+                ("Imperative, Debug & Ops Commands (Plumbing)", _PLUMBING_COMMANDS_ORDER),
+            ):
+                rows = [(name, choice_help[name]) for name in names if name in choice_help]
+                if not rows:
+                    continue
+                formatter.start_section(title)
+                sub_items = [
+                    argparse._SubParsersAction._ChoicesPseudoAction(name, (), help_text) for name, help_text in rows
+                ]
+                formatter.add_arguments(sub_items)
+                formatter.end_section()
+
+        formatter.add_text(self.epilog)
+        return formatter.format_help()
+
+
+_COMMON_VALUE_OPTIONS = frozenset(
+    {"--project", "-p", "--expect-machine", "--machine", "--runtime-root", "--machine-runtime-root", "--format"}
+)
+_COMMON_OPTIONS = _COMMON_VALUE_OPTIONS | frozenset({"--json"})
+_RUN_VALUE_OPTIONS = _COMMON_VALUE_OPTIONS | frozenset(
+    {
+        "-f",
+        "--file",
+        "--task-id",
+        "-n",
+        "--name",
+        "--group",
+        "--gpus",
+        "--cpus",
+        "--cwd",
+        "--home-machine",
+        "--sharing",
+        "--offer-after-seconds",
+        "--idempotency-key",
+        "--after",
+    }
+)
+_RUN_BOOL_FLAGS = frozenset(
+    {
+        "--json",
+        "--cpu",
+        "--no-activate",
+        "--dry-run",
+        "-q",
+        "--quiet",
+        "--tmux",
+        "--no-tmux",
+        "--live-progress",
+        "--no-live-progress",
+        "--no-input",
+        "-h",
+        "--help",
+    }
 )
 
 
 def _normalized_common_value(name: str, value: str) -> str:
-    if name == "--project":
+    if name in {"--project", "-p"}:
         return str(context_commands.normalize_project_path(value))
     if name in {"--runtime-root", "--machine-runtime-root"}:
         return str(Path(value).expanduser().resolve())
@@ -104,13 +235,47 @@ def _root_command_index(argv: list[str], start: int = 0) -> int:
     index = start
     while index < len(argv):
         option, equals, _ = argv[index].partition("=")
-        if not option.startswith("--") or option == "--":
+        if not option.startswith("-") or option == "--":
             break
-        matches = [name for name in _COMMON_OPTIONS if name.startswith(option)]
-        if option not in _COMMON_OPTIONS and len(matches) != 1:
+        if option == "--json" and not equals:
+            index += 1
+            continue
+        if option.startswith("-p") and option != "-p":
+            index += 1
+            continue
+        if option == "-p":
+            index += 1 if equals else 2
+            continue
+        if not option.startswith("--"):
+            break
+        matches = [name for name in _COMMON_VALUE_OPTIONS if name.startswith(option)]
+        if option not in _COMMON_VALUE_OPTIONS and len(matches) != 1:
             break
         index += 1 if equals else 2
     return index
+
+
+def _split_run_argv(argv: list[str]) -> tuple[list[str], list[str]]:
+    """Split `qexp ... run ...` at `--` or the first positional executable token."""
+    index = _root_command_index(argv)
+    if argv[index : index + 1] != ["run"]:
+        return argv, []
+    cur = index + 1
+    while cur < len(argv):
+        tok = argv[cur]
+        if tok == "--":
+            return argv[:cur], argv[cur:]
+        if not tok.startswith("-") or tok == "-":
+            return argv[:cur], argv[cur:]
+        head, eq, _ = tok.partition("=")
+        if head in _RUN_BOOL_FLAGS:
+            cur += 1
+            continue
+        if head in _RUN_VALUE_OPTIONS:
+            cur += 1 if eq else 2
+            continue
+        cur += 1
+    return argv, []
 
 
 def _cli_arguments(argv: list[str]) -> list[str]:
@@ -118,6 +283,9 @@ def _cli_arguments(argv: list[str]) -> list[str]:
     index = _root_command_index(argv)
     if argv[index : index + 1] == ["submit"] and "--" in argv[index + 1 :]:
         return argv[: argv.index("--", index + 1)]
+    if argv[index : index + 1] == ["run"]:
+        prefix, _ = _split_run_argv(argv)
+        return prefix
     return argv
 
 
@@ -136,9 +304,18 @@ def _common_option_conflict(argv: list[str]) -> str | None:
     while index < stop:
         token = argv[index]
         name = token.split("=", 1)[0]
+        if name.startswith("-p") and name != "-p":
+            name, token = "-p", "-p=" + token[2:]
         if name.startswith("--") and len(name) > 2 and "--expect-machine".startswith(name):
             name = "--expect-machine"
-        if name not in _COMMON_OPTIONS:
+        if name == "--json":
+            previous = values.get("--format")
+            if previous is not None and previous != "json":
+                return f"conflicting values for --format: {previous!r} and 'json'."
+            values["--format"] = "json"
+            index += 1
+            continue
+        if name not in _COMMON_VALUE_OPTIONS:
             index += 1
             continue
         is_takeover_target = index > takeover_action and name == "--machine"
@@ -151,7 +328,13 @@ def _common_option_conflict(argv: list[str]) -> str | None:
             index += 1
             continue
         normalized = _normalized_common_value(name, value)
-        conflict_name = "--expect-machine" if name in _MACHINE_ASSERTION_OPTIONS else name
+        conflict_name = (
+            "--project"
+            if name in {"-p", "--project"}
+            else "--expect-machine"
+            if name in _MACHINE_ASSERTION_OPTIONS
+            else name
+        )
         if is_takeover_target:
             conflict_name = "project takeover --machine"
         previous = values.get(conflict_name)
@@ -233,7 +416,8 @@ def _is_json_argv(argv: list[str]) -> bool:
     """Return whether a pre-payload option requests JSON diagnostics."""
     argv = _cli_arguments(argv)
     return any(
-        item == "--format=json" or (item == "--format" and index + 1 < len(argv) and argv[index + 1] == "json")
+        item in {"--format=json", "--json"}
+        or (item == "--format" and index + 1 < len(argv) and argv[index + 1] == "json")
         for index, item in enumerate(argv)
     )
 
@@ -253,19 +437,37 @@ def parse_error_mode(argv: list[str]) -> Iterator[None]:
 
 
 def _add_output_format(parser: argparse.ArgumentParser) -> None:
-    """Add a leaf format option without overwriting a root-level value."""
+    """Add leaf format options without overwriting a root-level value."""
     if "--format" not in parser._option_string_actions:
-        parser.add_argument("--format", choices=("human", "json"), default=argparse.SUPPRESS)
+        parser.add_argument(
+            "--format",
+            choices=("human", "json"),
+            default=argparse.SUPPRESS,
+            help="Output format (human or json).",
+        )
+    if "--json" not in parser._option_string_actions:
+        parser.add_argument(
+            "--json",
+            dest="json_flag",
+            action="store_true",
+            default=argparse.SUPPRESS,
+            help="Emit finite JSON output (equivalent to --format json).",
+        )
 
 
 def _add_common_options(parser: argparse.ArgumentParser, *, include_format: bool = True) -> None:
     """Allow common context options at every ordinary command level."""
-    options = (
-        ("--project", {"help": "Project directory or its .qexp control directory."}),
+    if "--project" not in parser._option_string_actions and "-p" not in parser._option_string_actions:
+        parser.add_argument(
+            "-p",
+            "--project",
+            default=argparse.SUPPRESS,
+            help="Project directory or its .qexp control directory.",
+        )
+    for option, kwargs in (
         ("--runtime-root", {"help": "Override the project-local runtime root."}),
         ("--machine-runtime-root", {"help": "Override the machine-global runtime root."}),
-    )
-    for option, kwargs in options:
+    ):
         if option not in parser._option_string_actions:
             parser.add_argument(option, default=argparse.SUPPRESS, **kwargs)
     command_spec = parser.get_default("command_spec")
@@ -290,9 +492,9 @@ def _add_common_options(parser: argparse.ArgumentParser, *, include_format: bool
     # Foreground debugging intentionally has no finite structured result.
     # Keep the option absent even when this recursive helper visits the leaf.
     path = parser.prog.rsplit(" ", 2)[-2:]
-    is_nonfinite_leaf = path in (["agent", "run"], ["task", "logs"])
-    if include_format and not is_nonfinite_leaf and "--format" not in parser._option_string_actions:
-        parser.add_argument("--format", choices=("human", "json"), default=argparse.SUPPRESS)
+    is_nonfinite_leaf = path in (["agent", "run"], ["task", "logs"], ["qexp", "top"], ["qexp", "logs"])
+    if include_format and not is_nonfinite_leaf:
+        _add_output_format(parser)
     for action in parser._actions:
         if isinstance(action, argparse._SubParsersAction):
             for child in action.choices.values():
@@ -321,9 +523,19 @@ def _group_name(value: str) -> str:
     return value
 
 
+def _positive_int(value: str) -> int:
+    try:
+        parsed = int(value, 10)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("value must be a positive integer.") from exc
+    if parsed < 1:
+        raise argparse.ArgumentTypeError("value must be a positive integer.")
+    return parsed
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the canonical qexp resource/action command tree."""
-    parser = _QexpArgumentParser(
+    parser = _RootQexpArgumentParser(
         prog="qexp",
         description=(
             "qexp schema-6 experiment queue. Task placement uses --home-machine NAME and does not remotely start "
@@ -337,7 +549,7 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.set_defaults(_expect_machine_explicit=False)
-    parser.add_argument("--project", help="Project directory or its .qexp control directory.")
+    parser.add_argument("-p", "--project", help="Project directory or its .qexp control directory.")
     parser.add_argument(
         "--expect-machine",
         action=_StoreMachineAssertion,
@@ -351,7 +563,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--runtime-root", help="Override the project-local runtime root.")
     parser.add_argument("--machine-runtime-root", help="Override the machine-global runtime root.")
-    parser.add_argument("--format", choices=("human", "json"), default="human")
+    parser.add_argument(
+        "--format", choices=("human", "json"), default=argparse.SUPPRESS, help="Output format (human or json)."
+    )
+    parser.add_argument(
+        "--json",
+        dest="json_flag",
+        action="store_true",
+        default=False,
+        help="Emit finite JSON output (equivalent to --format json).",
+    )
     commands = parser.add_subparsers(dest="command", required=True)
 
     init = commands.add_parser(
@@ -369,9 +590,17 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="NAME",
         help="Local machine identity to create or replace during setup.",
     )
-    init.add_argument("--agent-mode", choices=("on_demand", "daemon"))
-    init.add_argument("--detach-old-runtime", action="store_true")
-    init.add_argument("--yes", action="store_true")
+    init.add_argument(
+        "--agent-mode",
+        choices=("on_demand", "daemon"),
+        help="Default lifecycle mode for the local machine agent.",
+    )
+    init.add_argument(
+        "--detach-old-runtime",
+        action="store_true",
+        help="Detach an existing registered runtime identity when replacing.",
+    )
+    init.add_argument("-y", "--yes", action="store_true", help="Confirm non-interactive initialization or replacement.")
     _add_output_format(init)
     bind_command(
         init,
@@ -388,7 +617,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     project_sub = project.add_subparsers(dest="project_action", required=True)
     project_init = project_sub.add_parser("init", help="Create shared Project truth without enrollment.")
-    project_init.add_argument("path", nargs="?")
+    project_init.add_argument("path", nargs="?", help="Project directory path (defaults to current directory).")
     _add_output_format(project_init)
     bind_command(
         project_init,
@@ -405,15 +634,23 @@ def build_parser() -> argparse.ArgumentParser:
             "Project registration name; it is a setup name, not an identity assertion."
         ),
     )
-    project_register.add_argument("paths", nargs="*")
-    project_register.add_argument("--from-pool", action="store_true")
+    project_register.add_argument("paths", nargs="*", help="Project directories or .qexp roots to register.")
+    project_register.add_argument(
+        "--from-pool",
+        action="store_true",
+        help="Register Projects listed in the local saved inventory pool.",
+    )
     project_register.add_argument(
         "--machine",
         dest="project_machine",
         metavar="NAME",
         help="Local Project registration name selected during setup.",
     )
-    project_register.add_argument("--name-source", choices=("default", "explicit"))
+    project_register.add_argument(
+        "--name-source",
+        choices=("default", "explicit"),
+        help="Record whether the registration name was explicit or defaulted.",
+    )
     project_register.add_argument(
         "--adopt-existing",
         action="store_true",
@@ -442,7 +679,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Plan or manage takeover of an existing Project machine name.",
         description="Plan, apply, cancel, or inspect a takeover of one explicit Project machine name.",
     )
-    project_takeover.add_argument("path", metavar="PATH")
+    project_takeover.add_argument("path", metavar="PATH", help="Project directory or .qexp root.")
     project_takeover.add_argument(
         "--machine",
         dest="project_machine",
@@ -519,7 +756,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     for project_action in ("enable", "disable", "remove"):
         selector = project_sub.add_parser(project_action, help=f"{project_action.capitalize()} a Project registration.")
-        selector.add_argument("selector")
+        selector.add_argument("selector", help="Registered Project ID or path.")
         _add_output_format(selector)
         bind_command(
             selector,
@@ -528,16 +765,322 @@ def build_parser() -> argparse.ArgumentParser:
             modes=OutputMode.FINITE,
             output_kinds=OutputKind.PROJECT_OPERATION,
         )
+    project_binding = project_sub.add_parser(
+        "binding",
+        help="Inspect local registry, local inventory, and shared registration convergence.",
+    )
+    project_binding.add_argument(
+        "selector",
+        nargs="?",
+        default=None,
+        help="Optional Project ID or path (defaults to --project or discovered Project).",
+    )
+    project_binding.add_argument(
+        "-p",
+        "--project",
+        dest="project",
+        default=argparse.SUPPRESS,
+        help="Project directory or its .qexp control directory.",
+    )
+    _add_output_format(project_binding)
+    bind_command(
+        project_binding,
+        handler="project_binding",
+        context=ContextKind.MACHINE,
+        modes=OutputMode.FINITE,
+        output_kinds=OutputKind.PROJECT_BINDING,
+    )
+
+    resolve_parser = commands.add_parser(
+        "resolve",
+        help="Resolve active MachineRuntime, Project, and optional target selector.",
+    )
+    resolve_parser.add_argument(
+        "target",
+        nargs="?",
+        default=None,
+        help="Optional Task ID, prefix, or exact Task name to resolve.",
+    )
+    _add_output_format(resolve_parser)
+    bind_command(
+        resolve_parser,
+        handler="resolve",
+        context=ContextKind.NONE,
+        modes=OutputMode.FINITE,
+        output_kinds=OutputKind.RESOLVE,
+    )
+
+    ps_parser = commands.add_parser("ps", help="Show a one-screen summary of GPUs, CPUs, and active Tasks.")
+    ps_parser.add_argument(
+        "-a", "--all", action="store_true", help="Summarize all registered Projects on this machine."
+    )
+    ps_parser.add_argument("-w", "--watch", action="store_true", help="Continuously refresh the terminal overview.")
+    ps_parser.add_argument(
+        "--details", action="store_true", help="Include full Task IDs and Plumbing follow-up commands."
+    )
+    ps_parser.add_argument(
+        "--limit", type=_positive_int, default=None, help="Projects per page when --all is set (1-16)."
+    )
+    ps_parser.add_argument("--cursor", default=None, help="Opaque continuation cursor for --all Project paging.")
+    ps_parser.add_argument("--interval", default=None, help="Refresh interval in seconds when --watch is set.")
+    ps_parser.add_argument("--no-input", action="store_true", help="Disable interactive TTY bootstrap prompts.")
+    _add_output_format(ps_parser)
+    bind_command(
+        ps_parser,
+        handler="porcelain_ps",
+        context=ContextKind.PROJECT_READ,
+        modes={OutputMode.FINITE, OutputMode.CONTINUOUS},
+        output_kinds=OutputKind.SUMMARY,
+    )
+
+    top_parser = commands.add_parser("top", help="Live-refresh the machine and Project overview.")
+    top_parser.add_argument("-a", "--all", action="store_true", help="Watch all registered Projects on this machine.")
+    top_parser.add_argument("--interval", default=None, help="Refresh interval in seconds.")
+    top_parser.add_argument("--no-input", action="store_true", help="Disable interactive TTY bootstrap prompts.")
+    bind_command(
+        top_parser,
+        handler="porcelain_top",
+        context=ContextKind.PROJECT_READ,
+        modes=OutputMode.CONTINUOUS,
+        output_kinds=(),
+    )
+
+    run_parser = commands.add_parser("run", help="Submit a command or manifest with inferred defaults.")
+    run_parser.add_argument(
+        "-p", "--project", dest="project", default=argparse.SUPPRESS, help="Project directory or .qexp root."
+    )
+    run_parser.add_argument("-f", "--file", dest="manifest_file", help="YAML/JSON batch submission manifest path.")
+    run_parser.add_argument("--task-id", help="Explicit Task identifier (single command mode only).")
+    run_parser.add_argument("-n", "--name", help="Human-readable Task name (derived from CMD if omitted).")
+    run_parser.add_argument("--group", help="Group name to attach the submitted Task(s) to.")
+    run_parser.add_argument("--gpus", type=int, default=None, help="Number of GPUs requested per Task.")
+    run_parser.add_argument("--cpus", type=int, default=None, help="Number of CPU slots requested.")
+    run_parser.add_argument("--cpu", action="store_true", help="Run on the CPU lane with 1 CPU slot and 0 GPUs.")
+    run_parser.add_argument(
+        "--after",
+        action="append",
+        default=None,
+        metavar="TARGET",
+        help="Upstream dependency (@last, full Task ID, or unique prefix; repeatable).",
+    )
+    run_parser.add_argument("--cwd", help="Working directory for the submitted Task(s).")
+    run_parser.add_argument("--home-machine", default=None, help="Target home machine name for scheduling.")
+    run_parser.add_argument(
+        "--sharing",
+        choices=("private", "spillover"),
+        default=None,
+        help="Placement sharing mode (private or spillover).",
+    )
+    run_parser.add_argument(
+        "--offer-after-seconds", type=int, default=None, help="Delay before offering spillover work."
+    )
+    run_parser.add_argument("--idempotency-key", help="Client key to deduplicate retried submissions.")
+    run_parser.add_argument("--no-activate", action="store_true", help="Submit without activating the local agent.")
+    run_parser.add_argument("--dry-run", action="store_true", help="Validate and preview submission without writing.")
+    run_parser.add_argument("-q", "--quiet", action="store_true", help="Print only committed Task ID(s) to stdout.")
+    run_parser.add_argument("--no-input", action="store_true", help="Disable interactive TTY bootstrap prompts.")
+    run_tmux = run_parser.add_mutually_exclusive_group()
+    run_tmux.add_argument("--tmux", dest="tmux_override", action="store_true", help="Run in a read-only tmux pane.")
+    run_tmux.add_argument(
+        "--no-tmux", dest="tmux_override", action="store_false", help="Disable tmux observer wrapping."
+    )
+    run_parser.set_defaults(tmux_override=None)
+    run_prog = run_parser.add_mutually_exclusive_group()
+    run_prog.add_argument(
+        "--live-progress", dest="live_progress_override", action="store_true", help="Enable live progress."
+    )
+    run_prog.add_argument(
+        "--no-live-progress", dest="live_progress_override", action="store_false", help="Disable live progress."
+    )
+    run_parser.set_defaults(live_progress_override=None)
+    run_parser.add_argument("argv", nargs=argparse.REMAINDER, help="Command to execute (with or without --).")
+    _add_output_format(run_parser)
+    bind_command(
+        run_parser,
+        handler="porcelain_run",
+        context=ContextKind.PROJECT_WRITE,
+        modes={OutputMode.FINITE, OutputMode.RAW},
+        output_kinds=OutputKind.SUBMISSION,
+    )
+
+    logs_parser = commands.add_parser("logs", help="View or stream logs for @last or a target Task.")
+    logs_parser.add_argument(
+        "target", nargs="?", default=None, help="Task selector (@last, ID, prefix, or name; defaults to @last)."
+    )
+    logs_parser.add_argument("-f", "--follow", action="store_true", help="Stream live log output as it grows.")
+    logs_parser.add_argument("-n", "--tail", default=None, help="Number of trailing lines to display.")
+    logs_parser.add_argument("--attempt", type=_positive_int, default=None, help="Specific Attempt number (1-based).")
+    logs_parser.add_argument("--interval", default=None, help="Polling interval in seconds when --follow is set.")
+    logs_parser.add_argument("--no-input", action="store_true", help="Fail deterministically instead of prompting.")
+    bind_command(
+        logs_parser,
+        handler="porcelain_logs",
+        context=ContextKind.PROJECT_READ,
+        modes={OutputMode.RAW, OutputMode.CONTINUOUS},
+        output_kinds=(),
+    )
+
+    show_parser = commands.add_parser("show", help="Inspect one Task summary (--details for full evidence).")
+    show_parser.add_argument(
+        "target", nargs="?", default=None, help="Task selector (@last, ID, prefix, or name; defaults to @last)."
+    )
+    show_parser.add_argument(
+        "--details", action="store_true", help="Show full Plumbing/control-plane evidence and commands."
+    )
+    show_parser.add_argument("-w", "--watch", action="store_true", help="Continuously watch this Task in the terminal.")
+    show_parser.add_argument("--interval", default=None, help="Polling interval in seconds when --watch is set.")
+    show_parser.add_argument("--no-input", action="store_true", help="Fail deterministically instead of prompting.")
+    _add_output_format(show_parser)
+    bind_command(
+        show_parser,
+        handler="porcelain_show",
+        context=ContextKind.PROJECT_READ,
+        modes={OutputMode.FINITE, OutputMode.CONTINUOUS},
+        output_kinds={OutputKind.TASK_SHOW, OutputKind.TASK_WATCH},
+    )
+
+    why_parser = commands.add_parser("why", help="Diagnose why a Task is waiting, blocked, or failed.")
+    why_parser.add_argument(
+        "target", nargs="?", default=None, help="Task selector (@last, ID, prefix, or name; defaults to @last)."
+    )
+    why_parser.add_argument(
+        "--details", action="store_true", help="Include full IDs, fencing/ready diagnostics, and Plumbing commands."
+    )
+    why_parser.add_argument("--no-input", action="store_true", help="Fail deterministically instead of prompting.")
+    _add_output_format(why_parser)
+    bind_command(
+        why_parser,
+        handler="porcelain_why",
+        context=ContextKind.PROJECT_READ,
+        modes=OutputMode.FINITE,
+        output_kinds=OutputKind.TASK_WHY,
+    )
+
+    cancel_parser = commands.add_parser("cancel", help="Cancel one or more Tasks safely with snapshot guards.")
+    cancel_parser.add_argument("targets", nargs="*", help="Task IDs, unique prefixes, @last, @running, or @queued.")
+    cancel_parser.add_argument("--queued", action="store_true", help="Select all queued Tasks in this Project.")
+    cancel_parser.add_argument("--all", action="store_true", help="Select all queued, running, and blocked Tasks.")
+    cancel_parser.add_argument("-y", "--yes", action="store_true", help="Confirm cancellation non-interactively.")
+    cancel_parser.add_argument("--no-input", action="store_true", help="Disable interactive confirmation prompts.")
+    _add_output_format(cancel_parser)
+    bind_command(
+        cancel_parser,
+        handler="porcelain_cancel",
+        context=ContextKind.PROJECT_WRITE,
+        modes=OutputMode.FINITE,
+        output_kinds=OutputKind.BATCH_MUTATION,
+    )
+
+    retry_parser = commands.add_parser("retry", help="Retry failed Tasks with or without a Group.")
+    retry_parser.add_argument("targets", nargs="*", help="Task IDs, unique prefixes, @last, or @failed.")
+    retry_parser.add_argument("--failed", action="store_true", help="Retry all failed Tasks in this Project.")
+    retry_parser.add_argument("-y", "--yes", action="store_true", help="Confirm retry non-interactively.")
+    retry_parser.add_argument("--no-input", action="store_true", help="Disable interactive confirmation prompts.")
+    _add_output_format(retry_parser)
+    bind_command(
+        retry_parser,
+        handler="porcelain_retry",
+        context=ContextKind.PROJECT_WRITE,
+        modes=OutputMode.FINITE,
+        output_kinds=OutputKind.BATCH_MUTATION,
+    )
+
+    wait_parser = commands.add_parser("wait", help="Wait for one or more Tasks or a Group snapshot to finish.")
+    wait_parser.add_argument(
+        "targets", nargs="*", help="Task targets (@last, @running, @queued, IDs, prefixes, or names)."
+    )
+    wait_parser.add_argument("--group", default=None, help="Wait for a Group snapshot captured at start.")
+    wait_parser.add_argument("--timeout", default=None, help="Maximum wait duration (e.g. 30s, 5m, 1h).")
+    wait_parser.add_argument("--interval", default=None, help="Polling interval in seconds.")
+    wait_parser.add_argument("--no-input", action="store_true", help="Disable interactive disambiguation prompts.")
+    _add_output_format(wait_parser)
+    bind_command(
+        wait_parser,
+        handler="porcelain_wait",
+        context=ContextKind.PROJECT_READ,
+        modes=OutputMode.FINITE,
+        output_kinds={OutputKind.TASK_WAIT, OutputKind.MULTI_WAIT},
+    )
+
+    gpus_parser = commands.add_parser("gpus", help="View or set visible GPUs on this machine.")
+    gpus_parser.add_argument("spec", nargs="?", default=None, help="GPU list (e.g. 0,1), 'all', or 'none'.")
+    gpus_parser.add_argument("--no-input", action="store_true", help="Disable interactive TTY bootstrap prompts.")
+    _add_output_format(gpus_parser)
+    bind_command(
+        gpus_parser,
+        handler="porcelain_gpus",
+        context=ContextKind.MACHINE,
+        modes=OutputMode.FINITE,
+        output_kinds=OutputKind.GPU_POLICY,
+    )
+
+    cpus_parser = commands.add_parser("cpus", help="View or set CPU slot capacity on this machine.")
+    cpus_parser.add_argument(
+        "capacity", nargs="?", default=None, help="Non-negative integer CPU slot capacity (including 0)."
+    )
+    cpus_parser.add_argument("--no-input", action="store_true", help="Disable interactive TTY bootstrap prompts.")
+    _add_output_format(cpus_parser)
+    bind_command(
+        cpus_parser,
+        handler="porcelain_cpus",
+        context=ContextKind.MACHINE,
+        modes=OutputMode.FINITE,
+        output_kinds=OutputKind.CPU_LANE,
+    )
+
+    notify_parser = commands.add_parser(
+        "notify", help="Configure Feishu notifications (global default or Project scope)."
+    )
+    notify_sub = notify_parser.add_subparsers(dest="notify_action", required=True)
+    for action_name, action_help in (
+        ("setup", "Configure and enable notifications."),
+        ("show", "Show current notification settings."),
+        ("test", "Send a test notification."),
+        ("enable", "Enable notifications."),
+        ("disable", "Disable notifications."),
+    ):
+        sub_p = notify_sub.add_parser(action_name, help=action_help)
+        sub_p.add_argument(
+            "--scope",
+            choices=("global", "project"),
+            default=None,
+            help="Notification scope (defaults to global unless -p/--project is passed).",
+        )
+        sub_p.add_argument("--no-input", action="store_true", help="Disable interactive prompts.")
+        if action_name == "setup":
+            wh_group = sub_p.add_mutually_exclusive_group()
+            wh_group.add_argument("--webhook", type=str, metavar="URL", help="Notification webhook URL.")
+            wh_group.add_argument("--webhook-stdin", action="store_true", help="Read webhook URL from stdin.")
+            wh_group.add_argument("--webhook-env", metavar="NAME", help="Environment variable supplying webhook URL.")
+            sign_group = sub_p.add_mutually_exclusive_group()
+            sign_group.add_argument(
+                "--secret-env", metavar="NAME", help="Environment variable supplying signing secret."
+            )
+            sign_group.add_argument("--unsigned", action="store_true", help="Store webhook without a signing secret.")
+        _add_output_format(sub_p)
+        bind_command(
+            sub_p,
+            handler=f"porcelain_notify_{action_name}",
+            context=ContextKind.SECTION,
+            modes=OutputMode.FINITE,
+            output_kinds=OutputKind.CONFIG,
+        )
 
     use = commands.add_parser(
         "use",
         help="Save or inspect fallback Project context without initialization.",
         description=(
-            "Use --project to save a fallback locator, or --show/--clear to inspect or clear it. "
-            "This does not initialize a shared root or register the project with the local machine agent."
+            "Pass PATH or --project PATH to save a fallback locator, or --show/--clear to inspect or clear it. "
+            "Running bare `qexp use` shows the saved fallback Project. This command does not initialize a shared root "
+            "or register the project with the local machine agent."
         ),
     )
-    use.add_argument("--project", dest="use_project", help="Project directory or .qexp control directory to save.")
+    use.add_argument(
+        "use_path", nargs="?", metavar="PATH", help="Project directory or .qexp control directory to save."
+    )
+    use.add_argument(
+        "-p", "--project", dest="use_project", help="Project directory or .qexp control directory to save."
+    )
     use.add_argument("--show", action="store_true", help="Show the saved fallback Project.")
     use.add_argument("--clear", action="store_true", help="Clear the saved fallback Project.")
     _add_output_format(use)
@@ -558,39 +1101,72 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     _add_output_format(submit)
-    submit.add_argument("--project", dest="project", default=argparse.SUPPRESS)
-    submit.add_argument("-f", "--file", dest="manifest_file")
-    submit.add_argument("--task-id")
-    submit.add_argument("--name")
-    submit.add_argument("--group")
-    submit.add_argument("--gpus", type=int, default=None)
-    submit.add_argument("--cpus", type=int, default=None)
-    submit.add_argument("--cwd")
-    submit.add_argument("--home-machine", default=None)
-    submit.add_argument("--sharing", choices=["private", "spillover"], default=None)
-    submit.add_argument("--offer-after-seconds", type=int, default=None)
-    submit.add_argument("--idempotency-key")
-    submit.add_argument("--depends-on", action="append", default=None)
+    submit.add_argument(
+        "-p",
+        "--project",
+        dest="project",
+        default=argparse.SUPPRESS,
+        help="Project directory or its .qexp control directory.",
+    )
+    submit.add_argument("-f", "--file", dest="manifest_file", help="YAML/JSON batch submission manifest path.")
+    submit.add_argument("--task-id", help="Explicit Task identifier (single command submission only).")
+    submit.add_argument("--name", help="Human-readable Task name.")
+    submit.add_argument("--group", help="Group name to attach the submitted Task(s) to.")
+    submit.add_argument("--gpus", type=int, default=None, help="Number of GPUs requested per Task.")
+    submit.add_argument("--cpus", type=int, default=None, help="Number of CPU slots requested (requires --gpus 0).")
+    submit.add_argument("--cwd", help="Working directory for the submitted Task(s).")
+    submit.add_argument("--home-machine", default=None, help="Target home machine name for scheduling.")
+    submit.add_argument(
+        "--sharing",
+        choices=["private", "spillover"],
+        default=None,
+        help="Placement sharing mode (private or spillover).",
+    )
+    submit.add_argument(
+        "--offer-after-seconds",
+        type=int,
+        default=None,
+        help="Delay in seconds before offering queued spillover work.",
+    )
+    submit.add_argument("--idempotency-key", help="Client key to deduplicate retried submissions.")
+    submit.add_argument(
+        "--depends-on",
+        action="append",
+        default=None,
+        help="Upstream Task ID dependency (repeatable).",
+    )
     submit.add_argument("--no-activate", action="store_true", help="Submit without activating the local agent.")
-    submit.add_argument("--dry-run", action="store_true")
-    submit.add_argument("--quiet", action="store_true")
+    submit.add_argument("--dry-run", action="store_true", help="Validate and preview submission without writing.")
+    submit.add_argument("-q", "--quiet", action="store_true", help="Print only committed Task ID(s) to stdout.")
     tmux_values = submit.add_mutually_exclusive_group()
-    tmux_values.add_argument("--tmux", dest="tmux_override", action="store_true")
-    tmux_values.add_argument("--no-tmux", dest="tmux_override", action="store_false")
+    tmux_values.add_argument(
+        "--tmux",
+        dest="tmux_override",
+        action="store_true",
+        help="Run this Task inside a read-only tmux observer pane.",
+    )
+    tmux_values.add_argument(
+        "--no-tmux",
+        dest="tmux_override",
+        action="store_false",
+        help="Disable tmux observer wrapping for this Task.",
+    )
     submit.set_defaults(tmux_override=None)
     live_progress_values = submit.add_mutually_exclusive_group()
     live_progress_values.add_argument(
         "--live-progress",
         dest="live_progress_override",
         action="store_true",
+        help="Enable live progress reporting for this submission.",
     )
     live_progress_values.add_argument(
         "--no-live-progress",
         dest="live_progress_override",
         action="store_false",
+        help="Disable live progress reporting for this submission.",
     )
     submit.set_defaults(live_progress_override=None)
-    submit.add_argument("argv", nargs=argparse.REMAINDER)
+    submit.add_argument("argv", nargs=argparse.REMAINDER, help="Command to execute (prefix with -- when needed).")
     bind_command(
         submit,
         handler="submit",
@@ -612,7 +1188,7 @@ def build_parser() -> argparse.ArgumentParser:
     task = commands.add_parser("task", help="Inspect and operate on Tasks in the selected Project.")
     task_sub = task.add_subparsers(dest="task_action", required=True)
     cancel = task_sub.add_parser("cancel", help="Cancel one Task and preserve its lifecycle identity.")
-    cancel.add_argument("task_id")
+    cancel.add_argument("task_id", help="Task identifier to cancel.")
     _add_output_format(cancel)
     bind_command(
         cancel,
@@ -625,7 +1201,7 @@ def build_parser() -> argparse.ArgumentParser:
         "recover-prelaunch",
         help="Recover an exact expired pre-launch claim or finish its reservation cleanup.",
     )
-    recover_prelaunch.add_argument("task_id", metavar="TASK")
+    recover_prelaunch.add_argument("task_id", metavar="TASK", help="Task identifier with expired pre-launch claim.")
     recover_prelaunch.add_argument(
         "--expected-target",
         metavar="TOKEN",
@@ -644,7 +1220,7 @@ def build_parser() -> argparse.ArgumentParser:
         "retry",
         help="Queue the next Attempt, or explicitly abandon one active Attempt without stopping it.",
     )
-    retry.add_argument("task_id")
+    retry.add_argument("task_id", help="Task identifier to retry.")
     retry.add_argument(
         "--supersede-attempt",
         metavar="ATTEMPT_ID",
@@ -663,9 +1239,14 @@ def build_parser() -> argparse.ArgumentParser:
         output_kinds=OutputKind.TASK_RETRY,
     )
     share = task_sub.add_parser("share", help="Enable immediate or delayed Task sharing.")
-    share.add_argument("task_id")
-    share.add_argument("--after")
-    share.add_argument("--with", dest="helper_machines", action="append")
+    share.add_argument("task_id", help="Task identifier to share.")
+    share.add_argument("--after", help="Delay before offering work (e.g. 10m, 30s, 2h).")
+    share.add_argument(
+        "--with",
+        dest="helper_machines",
+        action="append",
+        help="Allowed helper machine name(s), comma-separated or repeated.",
+    )
     _add_output_format(share)
     bind_command(
         share,
@@ -675,7 +1256,7 @@ def build_parser() -> argparse.ArgumentParser:
         output_kinds=OutputKind.AVAILABILITY,
     )
     unshare = task_sub.add_parser("unshare", help="Return a queued Task to private home placement.")
-    unshare.add_argument("task_id")
+    unshare.add_argument("task_id", help="Task identifier to keep private on its home machine.")
     _add_output_format(unshare)
     bind_command(
         unshare,
@@ -685,7 +1266,7 @@ def build_parser() -> argparse.ArgumentParser:
         output_kinds=OutputKind.AVAILABILITY,
     )
     offer = task_sub.add_parser("offer", help="Offer eligible spillover work immediately.")
-    offer.add_argument("task_id")
+    offer.add_argument("task_id", help="Spillover Task identifier to offer now.")
     _add_output_format(offer)
     bind_command(
         offer,
@@ -693,6 +1274,122 @@ def build_parser() -> argparse.ArgumentParser:
         context=ContextKind.PROJECT_WRITE,
         modes=OutputMode.FINITE,
         output_kinds=OutputKind.AVAILABILITY,
+    )
+    availability = task_sub.add_parser("availability", help="Atomically update Task spillover availability settings.")
+    availability_sub = availability.add_subparsers(dest="availability_action", required=True)
+    availability_set = availability_sub.add_parser(
+        "set",
+        help="Atomically mutate sharing mode, offer delay, and fallback machines.",
+    )
+    availability_set.add_argument("task_id", help="Task identifier to update.")
+    availability_set.add_argument(
+        "--sharing",
+        choices=("private", "spillover"),
+        default=None,
+        help="Target sharing mode (private or spillover).",
+    )
+    availability_offer = availability_set.add_mutually_exclusive_group()
+    availability_offer.add_argument(
+        "--offer-after",
+        default=None,
+        help="Delay before offering spillover work (e.g. 10m, 30s, 2h, 1d).",
+    )
+    availability_offer.add_argument(
+        "--offer-now",
+        action="store_true",
+        help="Offer eligible spillover work immediately.",
+    )
+    availability_fallback = availability_set.add_mutually_exclusive_group()
+    availability_fallback.add_argument(
+        "--fallback-machines",
+        action="append",
+        default=None,
+        help="Allowed helper machine name(s), comma-separated or repeated.",
+    )
+    availability_fallback.add_argument(
+        "--fallback-group",
+        action="store_true",
+        help="Allow any active worker in the Task's Group as a fallback machine.",
+    )
+    availability_set.add_argument(
+        "--no-activate",
+        action="store_true",
+        help="Commit availability changes without activating the local agent.",
+    )
+    _add_output_format(availability_set)
+    bind_command(
+        availability_set,
+        handler="task_availability_set",
+        context=ContextKind.PROJECT_WRITE,
+        modes=OutputMode.FINITE,
+        output_kinds=OutputKind.AVAILABILITY,
+    )
+    attempts = task_sub.add_parser("attempts", help="List bounded Attempt records for a Task.")
+    attempts.add_argument("task_id", help="Task identifier to inspect.")
+    attempts.add_argument(
+        "--limit",
+        type=_positive_int,
+        default=20,
+        help="Maximum Attempts per page (1..100, default: 20).",
+    )
+    attempts.add_argument(
+        "--cursor",
+        default=None,
+        help="Opaque continuation cursor from a previous Attempt page.",
+    )
+    _add_output_format(attempts)
+    bind_command(
+        attempts,
+        handler="task_attempts",
+        context=ContextKind.PROJECT_READ,
+        modes=OutputMode.FINITE,
+        output_kinds=OutputKind.TASK_ATTEMPTS,
+    )
+    attempt = task_sub.add_parser("attempt", help="Inspect one numbered Task Attempt record.")
+    attempt_sub = attempt.add_subparsers(dest="attempt_action", required=True)
+    attempt_show = attempt_sub.add_parser(
+        "show",
+        help="Show one Task Attempt by integer Attempt number (O(1) lookup).",
+    )
+    attempt_show.add_argument("task_id", help="Task identifier.")
+    attempt_show.add_argument(
+        "attempt_number",
+        metavar="NUMBER",
+        type=_positive_int,
+        help="Positive integer Attempt number.",
+    )
+    _add_output_format(attempt_show)
+    bind_command(
+        attempt_show,
+        handler="task_attempt_show",
+        context=ContextKind.PROJECT_READ,
+        modes=OutputMode.FINITE,
+        output_kinds=OutputKind.TASK_ATTEMPT_SHOW,
+    )
+    log_read = task_sub.add_parser("log-read", help="Read a bounded byte range from a Task Attempt log.")
+    log_read.add_argument("task_id", help="Task identifier.")
+    log_read.add_argument("--offset", type=int, default=0, help="Byte offset to start reading from (default: 0).")
+    log_read.add_argument(
+        "--bytes",
+        dest="max_bytes",
+        type=_positive_int,
+        default=65536,
+        help="Maximum bytes to read (default: 65536, max: 1048576).",
+    )
+    log_read.add_argument(
+        "--attempt",
+        dest="attempt_number",
+        type=_positive_int,
+        default=None,
+        help="Optional Attempt number (defaults to current or latest Attempt).",
+    )
+    _add_output_format(log_read)
+    bind_command(
+        log_read,
+        handler="task_log_read",
+        context=ContextKind.PROJECT_READ,
+        modes=OutputMode.FINITE,
+        output_kinds=OutputKind.TASK_LOG_READ,
     )
     listing = task_sub.add_parser(
         "list",
@@ -731,13 +1428,18 @@ def build_parser() -> argparse.ArgumentParser:
             "opt into live progress with --live-progress; this does not retrofit an existing process."
         ),
     )
-    listing.add_argument("--phase")
-    listing.add_argument("--group")
+    listing.add_argument("--phase", help="Filter Tasks by current lifecycle phase.")
+    listing.add_argument("--group", help="Filter Tasks by Group name.")
     listing.add_argument("--name", help="Exact, case-sensitive Task name filter.")
-    listing.add_argument("--limit", type=int, default=None)
-    listing.add_argument("--page-size", default=None)
-    listing.add_argument("--cursor", default=None)
-    listing.add_argument("--view", choices=("default", "progress", "placement", "overall"), default=None)
+    listing.add_argument("--limit", type=int, default=None, help="Maximum Tasks to return in non-paginated mode.")
+    listing.add_argument("--page-size", default=None, help="Tasks per page, from 1 through 1000 (default: 50).")
+    listing.add_argument("--cursor", default=None, help="Opaque continuation cursor from a previous Task page.")
+    listing.add_argument(
+        "--view",
+        choices=("default", "progress", "placement", "overall"),
+        default=None,
+        help="Human table preset (default, progress, placement, overall).",
+    )
     listing.add_argument("--fields", default=None, help="Comma-separated human fields; task is inserted first.")
     _add_output_format(listing)
     bind_command(
@@ -755,11 +1457,15 @@ def build_parser() -> argparse.ArgumentParser:
             "--follow-retries continues onto a later retry."
         ),
     )
-    show.add_argument("task_id")
-    show.add_argument("--watch", action="store_true")
+    show.add_argument("task_id", help="Task identifier to inspect.")
+    show.add_argument("-w", "--watch", action="store_true", help="Continuously refresh this Task in the terminal.")
     show.add_argument("--details", action="store_true", help="Show all available current progress metrics.")
-    show.add_argument("--interval-seconds", default=None)
-    show.add_argument("--follow-retries", action="store_true")
+    show.add_argument("--interval-seconds", default=None, help="Polling interval in seconds when using --watch.")
+    show.add_argument(
+        "--follow-retries",
+        action="store_true",
+        help="Keep watching after termination to follow subsequent retries.",
+    )
     show.add_argument("--observer-attempt-id", default=None, help=argparse.SUPPRESS)
     _add_output_format(show)
     bind_command(
@@ -770,7 +1476,7 @@ def build_parser() -> argparse.ArgumentParser:
         output_kinds={OutputKind.TASK_SHOW, OutputKind.TASK_WATCH},
     )
     attach = task_sub.add_parser("attach", help="Join a Task observer pane read-only without affecting training.")
-    attach.add_argument("task_id")
+    attach.add_argument("task_id", help="Task identifier to attach to.")
     bind_command(
         attach,
         handler="task_attach",
@@ -786,11 +1492,15 @@ def build_parser() -> argparse.ArgumentParser:
             "retry."
         ),
     )
-    logs.add_argument("task_id")
-    logs.add_argument("-f", "--follow", action="store_true")
-    logs.add_argument("-n", "--tail", default=None)
-    logs.add_argument("--interval-seconds", default=None)
-    logs.add_argument("--follow-retries", action="store_true")
+    logs.add_argument("task_id", help="Task identifier whose log to read.")
+    logs.add_argument("-f", "--follow", action="store_true", help="Stream live log output as it grows.")
+    logs.add_argument("-n", "--tail", default=None, help="Number of trailing lines to display.")
+    logs.add_argument("--interval-seconds", default=None, help="Polling interval in seconds when using --follow.")
+    logs.add_argument(
+        "--follow-retries",
+        action="store_true",
+        help="Keep following after termination onto a later retry Attempt.",
+    )
     bind_command(
         logs,
         handler="task_logs",
@@ -799,8 +1509,8 @@ def build_parser() -> argparse.ArgumentParser:
         output_kinds=(),
     )
     wait = task_sub.add_parser("wait", help="Wait for one selected Task lifecycle without mutating it.")
-    wait.add_argument("task_id")
-    wait.add_argument("--timeout", default=None)
+    wait.add_argument("task_id", help="Task identifier to wait on.")
+    wait.add_argument("--timeout", default=None, help="Maximum wait duration (e.g. 30s, 5m, 1h).")
     _add_output_format(wait)
     bind_command(
         wait,
@@ -813,9 +1523,14 @@ def build_parser() -> argparse.ArgumentParser:
     dependencies_sub = dependencies.add_subparsers(dest="dependencies_action", required=True)
     for name in ("show", "replace", "add", "remove"):
         action = dependencies_sub.add_parser(name, help=f"{name.capitalize()} Task dependencies.")
-        action.add_argument("task_id")
+        action.add_argument("task_id", help="Target Task identifier.")
         if name != "show":
-            action.add_argument("--depends-on", action="append", default=[])
+            action.add_argument(
+                "--depends-on",
+                action="append",
+                default=[],
+                help="Upstream Task ID dependency (repeatable).",
+            )
         _add_output_format(action)
         bind_command(
             action,
@@ -828,8 +1543,8 @@ def build_parser() -> argparse.ArgumentParser:
     group = commands.add_parser("group", help="Inspect Groups and control admission, dispatch, and workers.")
     group_sub = group.add_subparsers(dest="group_action", required=True)
     create = group_sub.add_parser("create", help="Create a Group and its initial Worker Set.")
-    create.add_argument("name")
-    create.add_argument("--workers", nargs="*", default=None)
+    create.add_argument("name", help="Group name.")
+    create.add_argument("--workers", nargs="*", default=None, help="Initial worker machine names.")
     _add_output_format(create)
     bind_command(
         create,
@@ -864,7 +1579,7 @@ def build_parser() -> argparse.ArgumentParser:
         output_kinds=OutputKind.GROUP_LIST,
     )
     show_group = group_sub.add_parser("show", help="Show one Group and its Worker Set.")
-    show_group.add_argument("name", type=_group_name)
+    show_group.add_argument("name", type=_group_name, help="Group name.")
     _add_output_format(show_group)
     bind_command(
         show_group,
@@ -876,8 +1591,8 @@ def build_parser() -> argparse.ArgumentParser:
     group_config = group_sub.add_parser("config", help="Inspect or set Group defaults for new submissions.")
     group_config_sub = group_config.add_subparsers(dest="group_config_action", required=True)
     group_config_show = group_config_sub.add_parser("show", help="Show a Group submission policy.")
-    group_config_show.add_argument("group_name")
-    group_config_show.add_argument("resource", choices=("progress",))
+    group_config_show.add_argument("group_name", help="Target Group name.")
+    group_config_show.add_argument("resource", choices=("progress",), help="Group policy resource to inspect.")
     _add_output_format(group_config_show)
     bind_command(
         group_config_show,
@@ -887,11 +1602,21 @@ def build_parser() -> argparse.ArgumentParser:
         output_kinds=OutputKind.GROUP_PROGRESS_POLICY,
     )
     group_config_set = group_config_sub.add_parser("set", help="Set a Group submission policy.")
-    group_config_set.add_argument("group_name")
-    group_config_set.add_argument("resource", choices=("progress",))
+    group_config_set.add_argument("group_name", help="Target Group name.")
+    group_config_set.add_argument("resource", choices=("progress",), help="Group policy resource to configure.")
     group_live_progress = group_config_set.add_mutually_exclusive_group(required=True)
-    group_live_progress.add_argument("--live-progress", dest="live_progress_choice", action="store_true")
-    group_live_progress.add_argument("--no-live-progress", dest="live_progress_choice", action="store_false")
+    group_live_progress.add_argument(
+        "--live-progress",
+        dest="live_progress_choice",
+        action="store_true",
+        help="Enable live progress by default for new submissions in this Group.",
+    )
+    group_live_progress.add_argument(
+        "--no-live-progress",
+        dest="live_progress_choice",
+        action="store_false",
+        help="Disable live progress by default for new submissions in this Group.",
+    )
     group_config_set.set_defaults(live_progress_choice=None)
     _add_output_format(group_config_set)
     bind_command(
@@ -906,7 +1631,7 @@ def build_parser() -> argparse.ArgumentParser:
             "Return a Group to the working set." if name == "wake" else f"{name.capitalize()} Group control state."
         )
         action = group_sub.add_parser(name, help=help_text, allow_abbrev=name != "cancel")
-        action.add_argument("name", type=_group_name if name == "wake" else str)
+        action.add_argument("name", type=_group_name if name == "wake" else str, help="Group name.")
         if name == "cancel":
             action.add_argument("--all", action="store_true", help="Include launch-authorized and running Tasks.")
         _add_output_format(action)
@@ -927,12 +1652,18 @@ def build_parser() -> argparse.ArgumentParser:
     worker_sub = worker.add_subparsers(dest="worker_action", required=True)
     for name in ("list", "add", "set", "drain", "resume", "remove"):
         action = worker_sub.add_parser(name, help=f"{name.capitalize()} a Group worker.", allow_abbrev=name != "remove")
-        action.add_argument("group_name")
+        action.add_argument("group_name", help="Target Group name.")
         if name != "list":
-            action.add_argument("worker_machine")
+            action.add_argument("worker_machine", help="Worker machine name.")
         if name in {"add", "set"}:
-            action.add_argument("--role", choices=("primary", "borrow"))
-            action.add_argument("--gpu-limit-gpus", type=_gpu_limit_gpus)
+            action.add_argument(
+                "--role", choices=("primary", "borrow"), help="Worker scheduling role (primary or borrow)."
+            )
+            action.add_argument(
+                "--gpu-limit-gpus",
+                type=_gpu_limit_gpus,
+                help="Per-worker concurrent GPU cap (positive integer or 'unlimited').",
+            )
         if name == "remove":
             action.add_argument("--all", action="store_true", help="Terminate running work while removing.")
         _add_output_format(action)
@@ -956,7 +1687,7 @@ def build_parser() -> argparse.ArgumentParser:
         output_kinds=OutputKind.MACHINES,
     )
     machine_show = machine_sub.add_parser("show", help="Show one machine declaration and observations.")
-    machine_show.add_argument("name")
+    machine_show.add_argument("name", help="Machine name to inspect.")
     _add_output_format(machine_show)
     bind_command(
         machine_show,
@@ -1000,7 +1731,12 @@ def build_parser() -> argparse.ArgumentParser:
                     else OutputKind.AGENT_OPERATION
                 ),
             )
-    agent_sub.choices["start"].add_argument("--timeout", type=float, default=30.0)
+    agent_sub.choices["start"].add_argument(
+        "--timeout",
+        type=float,
+        default=30.0,
+        help="Seconds to wait for the local agent to become ready.",
+    )
     agent_diagnostics = agent_sub.add_parser(
         "diagnostics", help="Inspect or repair machine-local scheduler diagnostics."
     )
@@ -1012,14 +1748,14 @@ def build_parser() -> argparse.ArgumentParser:
                 "List current scheduler findings." if name == "active" else "List retained resolved scheduler findings."
             ),
         )
-        diagnostic.add_argument("--project-id")
+        diagnostic.add_argument("--project-id", help="Filter findings by stable Project ID.")
         if name == "active":
-            diagnostic.add_argument("--reason")
-            diagnostic.add_argument("--producer")
-            diagnostic.add_argument("--scope")
-        diagnostic.add_argument("--limit", type=int, default=32)
+            diagnostic.add_argument("--reason", help="Filter active findings by reason code.")
+            diagnostic.add_argument("--producer", help="Filter active findings by producer name.")
+            diagnostic.add_argument("--scope", help="Filter active findings by scope.")
+        diagnostic.add_argument("--limit", type=int, default=32, help="Maximum findings to return.")
         if name == "history":
-            diagnostic.add_argument("--cursor")
+            diagnostic.add_argument("--cursor", help="Opaque continuation cursor from a previous history page.")
         _add_output_format(diagnostic)
         bind_command(
             diagnostic,
@@ -1041,7 +1777,7 @@ def build_parser() -> argparse.ArgumentParser:
         output_kinds=OutputKind.SCHEDULER_DIAGNOSTICS,
     )
     agent_name = agent_sub.add_parser("name", help="Show or change the machine-global agent name.")
-    agent_name.add_argument("--set-to", dest="set_to")
+    agent_name.add_argument("--set-to", dest="set_to", help="New machine-global agent name.")
     _add_output_format(agent_name)
     bind_command(
         agent_name,
@@ -1049,6 +1785,25 @@ def build_parser() -> argparse.ArgumentParser:
         context=ContextKind.MACHINE,
         modes=OutputMode.FINITE,
         output_kinds=OutputKind.AGENT_CONFIG,
+    )
+    reservations = agent_sub.add_parser(
+        "reservations",
+        help="Inspect active, provisional, and draining local GPU and CPU reservations.",
+    )
+    reservations.add_argument(
+        "--lane",
+        choices=("all", "gpu", "cpu"),
+        default="all",
+        help="Resource lane filter (all, gpu, or cpu).",
+    )
+    reservations.add_argument("--project-id", default=None, help="Optional stable Project ID filter.")
+    _add_output_format(reservations)
+    bind_command(
+        reservations,
+        handler="agent_reservations",
+        context=ContextKind.MACHINE,
+        modes=OutputMode.FINITE,
+        output_kinds=OutputKind.AGENT_RESERVATIONS,
     )
     agent_config = agent_sub.add_parser("config", help="Inspect or set machine-wide agent resources.")
     agent_config_sub = agent_config.add_subparsers(dest="agent_config_resource", required=True)
@@ -1065,9 +1820,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     gpu_set = gpus_sub.add_parser("set", help="Set visible GPU IDs or disable GPU admission.")
     gpu_set_values = gpu_set.add_mutually_exclusive_group(required=True)
-    gpu_set_values.add_argument("--visible")
-    gpu_set_values.add_argument("--none", action="store_true")
-    gpu_set.add_argument("--expected-revision", type=int)
+    gpu_set_values.add_argument("--visible", help="Comma-separated visible GPU indices (e.g. 0,1).")
+    gpu_set_values.add_argument("--none", action="store_true", help="Disable GPU admission on this machine.")
+    gpu_set.add_argument("--expected-revision", type=int, help="Expected GPU policy revision for compare-and-set.")
     _add_output_format(gpu_set)
     bind_command(
         gpu_set,
@@ -1077,7 +1832,7 @@ def build_parser() -> argparse.ArgumentParser:
         output_kinds=OutputKind.GPU_POLICY,
     )
     gpu_reset = gpus_sub.add_parser("reset", help="Reset GPU admission policy.")
-    gpu_reset.add_argument("--expected-revision", type=int)
+    gpu_reset.add_argument("--expected-revision", type=int, help="Expected GPU policy revision for compare-and-set.")
     _add_output_format(gpu_reset)
     bind_command(
         gpu_reset,
@@ -1098,7 +1853,7 @@ def build_parser() -> argparse.ArgumentParser:
         output_kinds=OutputKind.CPU_LANE,
     )
     cpu_set = cpu_sub.add_parser("set", help="Set CPU lane capacity.")
-    cpu_set.add_argument("--capacity", type=int, required=True)
+    cpu_set.add_argument("--capacity", type=int, required=True, help="Total CPU task slots available for admission.")
     _add_output_format(cpu_set)
     bind_command(
         cpu_set,
@@ -1120,13 +1875,25 @@ def build_parser() -> argparse.ArgumentParser:
     )
     idle_job_set = idle_job_sub.add_parser("set", help="Update Idle Job configuration fields.")
     idle_job_enabled = idle_job_set.add_mutually_exclusive_group()
-    idle_job_enabled.add_argument("--enable", action="store_true", default=None)
-    idle_job_enabled.add_argument("--disable", action="store_true", default=None)
-    idle_job_set.add_argument("--command", dest="idle_job_command")
-    idle_job_set.add_argument("--gpu-ids", type=_idle_job_gpu_ids)
-    idle_job_set.add_argument("--working-directory")
-    idle_job_set.add_argument("--idle-delay-seconds", type=float)
-    idle_job_set.add_argument("--stop-timeout-seconds", type=float)
+    idle_job_enabled.add_argument("--enable", action="store_true", default=None, help="Enable the machine Idle Job.")
+    idle_job_enabled.add_argument("--disable", action="store_true", default=None, help="Disable the machine Idle Job.")
+    idle_job_set.add_argument("--command", dest="idle_job_command", help="Command string to run when GPUs are idle.")
+    idle_job_set.add_argument(
+        "--gpu-ids",
+        type=_idle_job_gpu_ids,
+        help="Comma-separated signed GPU IDs for Idle Job execution.",
+    )
+    idle_job_set.add_argument("--working-directory", help="Working directory for the Idle Job.")
+    idle_job_set.add_argument(
+        "--idle-delay-seconds",
+        type=float,
+        help="Seconds a GPU must stay idle before launching the Idle Job.",
+    )
+    idle_job_set.add_argument(
+        "--stop-timeout-seconds",
+        type=float,
+        help="Seconds to wait before force-stopping an Idle Job on preemption.",
+    )
     _add_output_format(idle_job_set)
     bind_command(
         idle_job_set,
@@ -1164,12 +1931,28 @@ def build_parser() -> argparse.ArgumentParser:
         help=notification_scope_help,
     )
     notification_webhook = notification_setup.add_mutually_exclusive_group()
-    notification_webhook.add_argument("--webhook", type=str, metavar="URL")
-    notification_webhook.add_argument("--webhook-stdin", action="store_true")
-    notification_webhook.add_argument("--webhook-env", metavar="NAME")
+    notification_webhook.add_argument("--webhook", type=str, metavar="URL", help="Notification webhook URL.")
+    notification_webhook.add_argument(
+        "--webhook-stdin",
+        action="store_true",
+        help="Read the notification webhook URL from stdin.",
+    )
+    notification_webhook.add_argument(
+        "--webhook-env",
+        metavar="NAME",
+        help="Environment variable name supplying the webhook URL.",
+    )
     notification_signing = notification_setup.add_mutually_exclusive_group()
-    notification_signing.add_argument("--secret-env", metavar="NAME")
-    notification_signing.add_argument("--unsigned", action="store_true")
+    notification_signing.add_argument(
+        "--secret-env",
+        metavar="NAME",
+        help="Environment variable name supplying the signing secret.",
+    )
+    notification_signing.add_argument(
+        "--unsigned",
+        action="store_true",
+        help="Store webhook destination without a signing secret.",
+    )
     _add_output_format(notification_setup)
     bind_command(
         notification_setup,
@@ -1219,13 +2002,25 @@ def build_parser() -> argparse.ArgumentParser:
         help=notification_scope_help,
     )
     notification_enabled = notification_set.add_mutually_exclusive_group()
-    notification_enabled.add_argument("--enabled", action="store_true", default=None)
-    notification_enabled.add_argument("--disabled", action="store_true", default=None)
-    notification_set.add_argument("--webhook-env", metavar="NAME")
+    notification_enabled.add_argument("--enabled", action="store_true", default=None, help="Enable notifications.")
+    notification_enabled.add_argument("--disabled", action="store_true", default=None, help="Disable notifications.")
+    notification_set.add_argument(
+        "--webhook-env",
+        metavar="NAME",
+        help="Environment variable name supplying the webhook URL.",
+    )
     notification_set_signing = notification_set.add_mutually_exclusive_group()
-    notification_set_signing.add_argument("--secret-env", metavar="NAME")
-    notification_set_signing.add_argument("--unsigned", action="store_true")
-    notification_set.add_argument("--timeout-seconds", type=float)
+    notification_set_signing.add_argument(
+        "--secret-env",
+        metavar="NAME",
+        help="Environment variable name supplying the signing secret.",
+    )
+    notification_set_signing.add_argument(
+        "--unsigned",
+        action="store_true",
+        help="Clear signing secret requirement on the destination.",
+    )
+    notification_set.add_argument("--timeout-seconds", type=float, help="HTTP request timeout in seconds.")
     _add_output_format(notification_set)
     bind_command(
         notification_set,
@@ -1257,8 +2052,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     config_sub = config.add_subparsers(dest="config_action", required=True)
     config_show = config_sub.add_parser("show", help="Show all Project sections or one typed section.")
-    config_show.add_argument("section", nargs="?", choices=configuration_commands.CONFIG_SECTIONS)
-    config_show.add_argument("--scope", choices=("global", "project"), default="project")
+    config_show.add_argument(
+        "section",
+        nargs="?",
+        choices=configuration_commands.CONFIG_SECTIONS,
+        help="Configuration section name to inspect.",
+    )
+    config_show.add_argument(
+        "--scope",
+        choices=("global", "project"),
+        default="project",
+        help="Configuration scope (global or project).",
+    )
     _add_output_format(config_show)
     bind_command(
         config_show,
@@ -1268,32 +2073,57 @@ def build_parser() -> argparse.ArgumentParser:
         output_kinds=OutputKind.CONFIG,
     )
     config_set = config_sub.add_parser("set", help="Set typed options in one configuration section.")
-    config_set.add_argument("section", choices=configuration_commands.CONFIG_SECTIONS)
-    config_set.add_argument("--scope", choices=("global", "project"), default="project")
-    config_set.add_argument("--provider")
-    config_set.add_argument("--name")
-    config_set.add_argument("--agent-mode", choices=("daemon", "on_demand"))
+    config_set.add_argument(
+        "section",
+        choices=configuration_commands.CONFIG_SECTIONS,
+        help="Configuration section name to update.",
+    )
+    config_set.add_argument(
+        "--scope",
+        choices=("global", "project"),
+        default="project",
+        help="Configuration scope (global or project).",
+    )
+    config_set.add_argument("--provider", help="Provider name (for notification or clock providers).")
+    config_set.add_argument("--name", help="Machine or section display name.")
+    config_set.add_argument(
+        "--agent-mode",
+        choices=("daemon", "on_demand"),
+        help="Local machine agent lifecycle mode.",
+    )
     config_set.add_argument(
         "--log-max-size",
         type=parse_log_size,
         help=("Set the next agent instance's log rotation trigger (not a strict cap; arbitrary output may overshoot)."),
     )
     config_boolean = config_set.add_mutually_exclusive_group()
-    config_boolean.add_argument("--enabled", action="store_true", default=None)
-    config_boolean.add_argument("--disabled", action="store_true", default=None)
-    config_set.add_argument("--interval-seconds", type=float)
-    config_set.add_argument("--timeout-seconds", type=float)
-    config_set.add_argument("--ttl-seconds", type=int)
-    config_set.add_argument("--renew-interval-seconds", type=float)
-    config_set.add_argument("--max-clock-skew-seconds", type=float)
-    config_set.add_argument("--clock-observation-max-age-seconds", type=float)
-    config_set.add_argument("--clock-provider-margin-seconds", type=float)
-    config_set.add_argument("--clock-provider-priority")
-    config_set.add_argument("--renewal-commit-margin-seconds", type=float)
-    config_set.add_argument("--webhook-env")
-    config_set.add_argument("--webhook-stdin", action="store_true")
-    config_set.add_argument("--secret-env")
-    config_set.add_argument("--unset-secret-env", action="store_true")
+    config_boolean.add_argument("--enabled", action="store_true", default=None, help="Enable this feature/policy.")
+    config_boolean.add_argument("--disabled", action="store_true", default=None, help="Disable this feature/policy.")
+    config_set.add_argument("--interval-seconds", type=float, help="Polling or heartbeat interval in seconds.")
+    config_set.add_argument("--timeout-seconds", type=float, help="Operation or request timeout in seconds.")
+    config_set.add_argument("--ttl-seconds", type=int, help="Claim lease time-to-live in seconds.")
+    config_set.add_argument("--renew-interval-seconds", type=float, help="Lease renewal interval in seconds.")
+    config_set.add_argument("--max-clock-skew-seconds", type=float, help="Maximum tolerated clock skew in seconds.")
+    config_set.add_argument(
+        "--clock-observation-max-age-seconds",
+        type=float,
+        help="Maximum acceptable age of clock observations in seconds.",
+    )
+    config_set.add_argument(
+        "--clock-provider-margin-seconds",
+        type=float,
+        help="Safety margin added to clock provider bounds in seconds.",
+    )
+    config_set.add_argument("--clock-provider-priority", help="Ordered priority list of clock providers.")
+    config_set.add_argument(
+        "--renewal-commit-margin-seconds",
+        type=float,
+        help="Safety margin before lease expiry to commit renewals in seconds.",
+    )
+    config_set.add_argument("--webhook-env", help="Environment variable name supplying the webhook URL.")
+    config_set.add_argument("--webhook-stdin", action="store_true", help="Read webhook URL from stdin.")
+    config_set.add_argument("--secret-env", help="Environment variable name supplying the signing secret.")
+    config_set.add_argument("--unset-secret-env", action="store_true", help="Clear configured signing secret.")
     _add_output_format(config_set)
     bind_command(
         config_set,
@@ -1303,9 +2133,18 @@ def build_parser() -> argparse.ArgumentParser:
         output_kinds=OutputKind.CONFIG,
     )
     config_reset = config_sub.add_parser("reset", help="Reset one typed configuration override.")
-    config_reset.add_argument("section", choices=configuration_commands.CONFIG_SECTIONS)
-    config_reset.add_argument("--scope", choices=("global", "project"), default="project")
-    config_reset.add_argument("--provider")
+    config_reset.add_argument(
+        "section",
+        choices=configuration_commands.CONFIG_SECTIONS,
+        help="Configuration section name to reset.",
+    )
+    config_reset.add_argument(
+        "--scope",
+        choices=("global", "project"),
+        default="project",
+        help="Configuration scope (global or project).",
+    )
+    config_reset.add_argument("--provider", help="Provider name to reset within the section.")
     _add_output_format(config_reset)
     bind_command(
         config_reset,
@@ -1331,14 +2170,19 @@ def build_parser() -> argparse.ArgumentParser:
                 choices=("identity",),
                 help="Diagnose MachineRuntime identity; automatic restoration is unavailable and --dry-run is required.",
             )
-            action.add_argument("--dry-run", action="store_true")
+            action.add_argument("--dry-run", action="store_true", help="Preview repair or identity diagnosis safely.")
             action.add_argument(
                 "--retry-intervention",
                 action="store_true",
                 help="Start a new captured full-audit generation after an intervention.",
             )
-        action.add_argument("--strict", action="store_true")
-        action.add_argument("--max-work-items", type=int, default=64)
+        action.add_argument("--strict", action="store_true", help="Exit non-zero on partial or degraded findings.")
+        action.add_argument(
+            "--max-work-items",
+            type=int,
+            default=64,
+            help="Maximum bounded audit items to inspect per invocation.",
+        )
         _add_output_format(action)
         bind_command(
             action,
@@ -1357,12 +2201,17 @@ def build_parser() -> argparse.ArgumentParser:
         description="Clean retained qexp metadata while preserving experiment work directories.",
     )
     clean_scope = clean.add_mutually_exclusive_group()
-    clean_scope.add_argument("--task-id")
-    clean_scope.add_argument("--group")
-    clean.add_argument("--older-than-days", type=int, default=30)
-    clean.add_argument("--limit", type=int, default=100)
-    clean.add_argument("--max-work-items", type=int, default=64)
-    clean.add_argument("--dry-run", action="store_true")
+    clean_scope.add_argument("--task-id", help="Clean metadata for one specific terminal Task ID.")
+    clean_scope.add_argument("--group", help="Clean terminal Task metadata within one Group.")
+    clean.add_argument("--older-than-days", type=int, default=30, help="Retention age threshold in days.")
+    clean.add_argument("--limit", type=int, default=100, help="Maximum terminal Tasks to process in this run.")
+    clean.add_argument(
+        "--max-work-items",
+        type=int,
+        default=64,
+        help="Maximum bounded cleanup work items per invocation.",
+    )
+    clean.add_argument("--dry-run", action="store_true", help="Preview cleanup candidates without deleting metadata.")
     _add_output_format(clean)
     bind_command(
         clean,
@@ -1374,7 +2223,7 @@ def build_parser() -> argparse.ArgumentParser:
     operation = admin_sub.add_parser("operation", help="Inspect one durable asynchronous operation reference.")
     operation_sub = operation.add_subparsers(dest="operation_action", required=True)
     operation_show = operation_sub.add_parser("show", help="Inspect a Group, worker, or cleanup operation reference.")
-    operation_show.add_argument("reference")
+    operation_show.add_argument("reference", help="Opaque asynchronous operation reference.")
     _add_output_format(operation_show)
     bind_command(
         operation_show,
@@ -1382,6 +2231,26 @@ def build_parser() -> argparse.ArgumentParser:
         context=ContextKind.PROJECT_READ,
         modes=OutputMode.FINITE,
         output_kinds=OutputKind.OPERATION,
+    )
+    ready = admin_sub.add_parser("ready", help="Inspect durable Ready scheduling index diagnostics.")
+    ready_sub = ready.add_subparsers(dest="ready_action", required=True)
+    ready_inspect = ready_sub.add_parser(
+        "inspect",
+        help="Inspect Ready index state, projections, and bounded route cursors.",
+    )
+    ready_inspect.add_argument(
+        "--limit",
+        type=_positive_int,
+        default=50,
+        help="Maximum route cursor files to inspect (1..200, default: 50).",
+    )
+    _add_output_format(ready_inspect)
+    bind_command(
+        ready_inspect,
+        handler="admin_ready_inspect",
+        context=ContextKind.PROJECT_READ,
+        modes=OutputMode.FINITE,
+        output_kinds=OutputKind.READY_INSPECT,
     )
     admin_upgrade = admin_sub.add_parser("upgrade", help="Inspect or advance machine-global Project upgrades.")
     admin_upgrade_sub = admin_upgrade.add_subparsers(dest="admin_upgrade_action", required=True)
@@ -1402,7 +2271,7 @@ def build_parser() -> argparse.ArgumentParser:
             output_kinds={OutputKind.UPGRADE_REGISTRY_STATUS, OutputKind.UPGRADE_ADVANCE, OutputKind.UPGRADE_PROJECT},
         )
     pause = admin_upgrade_sub.add_parser("pause", help="Pause a registered Project upgrade.")
-    pause.add_argument("--reason", required=True)
+    pause.add_argument("--reason", required=True, help="Human-readable reason for pausing the upgrade.")
     _add_output_format(pause)
     bind_command(
         pause,
@@ -1412,7 +2281,7 @@ def build_parser() -> argparse.ArgumentParser:
         output_kinds=OutputKind.UPGRADE_PROJECT,
     )
     plan = admin_upgrade_sub.add_parser("plan", help="Plan a registered Project upgrade repair.")
-    plan.add_argument("--target", required=True)
+    plan.add_argument("--target", required=True, help="Target upgrade component or Project ID to plan repair for.")
     _add_output_format(plan)
     bind_command(
         plan,
@@ -1423,7 +2292,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     for name in ("apply", "validate"):
         action = admin_upgrade_sub.add_parser(name, help=f"{name.capitalize()} a registered Project upgrade repair.")
-        action.add_argument("--repair-id", required=True)
+        action.add_argument("--repair-id", required=True, help="Planned upgrade repair identifier.")
         _add_output_format(action)
         bind_command(
             action,
@@ -1444,7 +2313,7 @@ def build_parser() -> argparse.ArgumentParser:
     migrate = admin_sub.add_parser("migrate", help="Run explicit schema and legacy-agent migrations.")
     migrate_sub = migrate.add_subparsers(dest="migrate_action", required=True)
     schema = migrate_sub.add_parser("schema", help="Convert an explicit Project to schema 6.")
-    schema.add_argument("--to-schema", type=int, required=True)
+    schema.add_argument("--to-schema", type=int, required=True, help="Target schema version (must be 6).")
     _add_output_format(schema)
     bind_command(
         schema,
@@ -1459,7 +2328,11 @@ def build_parser() -> argparse.ArgumentParser:
         action = schema6_sub.add_parser(name, help=f"Schema-6 upgrade {name}.")
         if name != "status":
             action.add_argument(
-                "--capability", action="append", dest="capabilities", choices=("cpu-lane-v1", "task-dependencies-v1")
+                "--capability",
+                action="append",
+                dest="capabilities",
+                choices=("cpu-lane-v1", "task-dependencies-v1"),
+                help="Schema-6 capability to activate (repeatable).",
             )
         _add_output_format(action)
         bind_command(
@@ -1470,8 +2343,12 @@ def build_parser() -> argparse.ArgumentParser:
             output_kinds=OutputKind.SCHEMA6_UPGRADE,
         )
     attest = schema6_sub.add_parser("attest", help="Attest stopped clients for schema-6 activation.")
-    attest.add_argument("--activation-id", required=True)
-    attest.add_argument("--confirm-clients-stopped", action="store_true")
+    attest.add_argument("--activation-id", required=True, help="Schema-6 capability activation identifier.")
+    attest.add_argument(
+        "--confirm-clients-stopped",
+        action="store_true",
+        help="Confirm all older writers on the shared Project have stopped.",
+    )
     _add_output_format(attest)
     bind_command(
         attest,
@@ -1481,7 +2358,7 @@ def build_parser() -> argparse.ArgumentParser:
         output_kinds=OutputKind.SCHEMA6_UPGRADE,
     )
     resume_schema6 = schema6_sub.add_parser("resume", help="Resume schema-6 activation.")
-    resume_schema6.add_argument("--activation-id", required=True)
+    resume_schema6.add_argument("--activation-id", required=True, help="Schema-6 capability activation identifier.")
     _add_output_format(resume_schema6)
     bind_command(
         resume_schema6,
@@ -1503,8 +2380,7 @@ def build_parser() -> argparse.ArgumentParser:
     # Add common options to every ordinary parser level so options can appear
     # before or after a command path.  Setup parsers retain their feature-owned
     # explicit options; ``use`` has its own --project selector.
-    ordinary = {"status", "task", "group", "machine", "agent", "notifications", "config", "admin", "submit"}
-    for name in ordinary:
+    for name in _ORDINARY_COMMANDS:
         _add_common_options(commands.choices[name], include_format=True)
     _add_common_options(parser, include_format=False)
     return parser

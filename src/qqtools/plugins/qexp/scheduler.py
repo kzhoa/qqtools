@@ -1383,18 +1383,31 @@ def _cancel_prelaunch_locked(cfg: RootConfig, task: TaskRecord, reason: str, att
     )
 
 
+class ConditionalMutationSkipped(RuntimeError):
+    """Raised when a locked pre-mutation check detects state changed since preview."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
 def cancel_task(
     cfg: RootConfig,
     task_id: str,
     *,
     terminate_running: bool = True,
     reservation_runtime_root: Path | None = None,
+    expected_check: Any = None,
 ) -> TaskRecord:
     reservation_runtime_root = _reservation_root(cfg, reservation_runtime_root)
     task = load_task(cfg, task_id)
     cancel_result = None
     with authority_locks(cfg, task):
         task = load_task(cfg, task_id)
+        if expected_check is not None:
+            skip_reason = expected_check(task)
+            if skip_reason is not None:
+                raise ConditionalMutationSkipped(skip_reason)
         if (
             task.control.get("cleanup_operation_id")
             or task.control.get("cleanup_state")

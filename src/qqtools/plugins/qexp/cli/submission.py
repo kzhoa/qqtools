@@ -503,6 +503,8 @@ def dispatch_submission(
     args: argparse.Namespace,
     cfg: RootConfig,
     execution_context: ExecutionContext,
+    *,
+    porcelain_run: bool = False,
 ) -> CommandOutcome:
     """Execute a prepared submission and preserve its output/activation policy."""
 
@@ -535,7 +537,41 @@ def dispatch_submission(
     exit_code = 0
     presentation: dict[str, object] = {}
     if payload["outcome"] == "committed":
+        from ..commands.last_pointer import record_last_task
+        from ..layout import project_id
+
         runtime = execution_context.machine_runtime
+        task_ids = list(payload.get("task_ids") or ())
+        if task_ids and isinstance(values, RuntimeSubmissionResult) and not values.is_replay:
+            pointer_warning = record_last_task(runtime.root, project_id(cfg.shared_root), str(task_ids[-1]))
+            if pointer_warning:
+                print(pointer_warning, file=sys.stderr)
+                presentation["pointer_warning"] = pointer_warning
+        if porcelain_run and request.normalized_specs:
+            first_task_spec = request.normalized_specs[0]
+            if first_task_spec.get("lane") == "cpu":
+                resource_summary = f"{first_task_spec.get('requested_cpus', 1)} CPU"
+            else:
+                resource_summary = f"{first_task_spec.get('requested_gpus', 1)} GPU"
+            machine_name = first_task_spec.get("home_machine")
+            if machine_name == "current":
+                machine_name = execution_context.machine_runtime.root.name
+                try:
+                    from ..agent.config import load_agent_config
+
+                    machine_name = load_agent_config(
+                        execution_context.machine_runtime,
+                        require_initialized=True,
+                    ).name
+                except (OSError, ValueError, RuntimeError):
+                    pass
+            presentation.update(
+                {
+                    "porcelain_run": True,
+                    "resource_summary": resource_summary,
+                    "machine_name": machine_name,
+                }
+            )
         if request.no_activate:
             payload["activation"] = {"outcome": "not_requested", "follow_up_command": None}
         else:
@@ -570,7 +606,7 @@ def dispatch_submission(
                 print(f"Next: {payload['activation']['follow_up_command']}", file=sys.stderr)
             return CommandOutcome(exit_code)
 
-        presentation = _submission_presentation(args, runtime.root)
+        presentation = {**_submission_presentation(args, runtime.root), **presentation}
         if isinstance(values, RuntimeSubmissionResult):
             payload["scheduling_readiness"] = TaskSchedulingObserver(cfg).inspect_submission(values)
 

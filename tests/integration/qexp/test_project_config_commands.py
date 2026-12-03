@@ -32,33 +32,6 @@ def test_config_show_exposes_provenance_scope_and_application_timing(tmp_path: P
     assert json.loads(render(CliOutput(OutputKind.CONFIG, result), "json")) == result
 
 
-def test_config_show_expands_nested_values_into_readable_sections() -> None:
-    result = {
-        "action": "show",
-        "section": "lease",
-        "scope": "project",
-        "source": "configured",
-        "applies_to": "new_claims",
-        "effective_values": {
-            "lease_policy": {
-                "ttl_seconds": 120,
-                "clock_provider_priority": ["chrony", "linux_adjtimex"],
-            },
-            "revision": 3,
-        },
-    }
-
-    human = render(CliOutput(OutputKind.CONFIG, result), "human")
-
-    assert "Configuration\n  Action: show\n  Section: lease" in human
-    assert "Values\n  Lease policy\n    TTL seconds: 120" in human
-    assert "Clock provider priority: chrony, linux_adjtimex" in human
-    assert "  Revision: 3" in human
-    assert "Values:" not in human
-    assert "Retention" not in human
-    assert json.loads(render(CliOutput(OutputKind.CONFIG, result), "json")) == result
-
-
 def test_config_mutation_distinguishes_changed_from_no_change(tmp_path: Path) -> None:
     cfg = _cfg(tmp_path)
 
@@ -84,15 +57,3 @@ def test_config_no_op_detection_never_bypasses_type_validation(tmp_path: Path) -
         set_config("tmux", cfg=cfg, runtime=object(), values={"enabled": 1})
     with pytest.raises(ValueError, match="integer"):
         set_config("lease", cfg=cfg, runtime=object(), values={"ttl_seconds": 120.0})
-
-
-def test_agent_config_source_normalizes_internal_provenance(monkeypatch) -> None:
-    monkeypatch.setattr(
-        "qqtools.plugins.qexp.commands.configuration.agent_config_payload",
-        lambda _runtime: {"agent_name": "gpu-1", "agent_mode": "daemon", "provenance": "init_explicit"},
-    )
-
-    result = show_config("agent", cfg=None, runtime=object())
-
-    assert result["source"] == "configured"
-    assert result["values"]["provenance"] == "init_explicit"

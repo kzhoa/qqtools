@@ -11,6 +11,8 @@ from datetime import datetime, timezone
 from errno import EPIPE
 from typing import Any, TextIO
 
+from ..cli.output.style import should_use_color, split_styled_segments, style_key_value_line
+
 
 class WatchRenderer:
     """Render accepted Task frames using the best available terminal backend."""
@@ -21,6 +23,7 @@ class WatchRenderer:
         self._cursor_up: str | None = None
         self._clear_line: str | None = None
         self._backend = "append"
+        self._color_enabled = should_use_color(stream=stdout, output_format="human")
         self._rich_console: Any = None
         self._rich_live: Any = None
         self._rich_table: Any = None
@@ -48,7 +51,7 @@ class WatchRenderer:
                 file=stdout,
                 force_terminal=True,
                 highlight=False,
-                no_color=True,
+                no_color=not self._color_enabled,
                 soft_wrap=True,
             )
             self._rich_live = Live(
@@ -117,7 +120,13 @@ class WatchRenderer:
         table = self._rich_table.grid(padding=0, expand=True)
         table.add_column(no_wrap=True, overflow="crop")
         for line in lines:
-            table.add_row(self._rich_text(line, no_wrap=True, overflow="crop"))
+            if self._color_enabled:
+                rich_line = self._rich_text(no_wrap=True, overflow="crop")
+                for segment, style_name in split_styled_segments(line):
+                    rich_line.append(segment, style=style_name)
+                table.add_row(rich_line)
+            else:
+                table.add_row(self._rich_text(line, no_wrap=True, overflow="crop"))
         if not self._rich_started:
             self._rich_started = True
             self._rich_live.start(refresh=False)
@@ -131,7 +140,8 @@ class WatchRenderer:
                 self.stdout.write(self._cursor_up or "")
                 self.stdout.write("\r")
                 self.stdout.write(self._clear_line or "")
-        self.stdout.write("\r\n".join(lines))
+        rendered = [style_key_value_line(line, color=True) for line in lines] if self._color_enabled else list(lines)
+        self.stdout.write("\r\n".join(rendered))
         self.stdout.flush()
         self._ansi_rows = len(lines)
         self._last_dimensions = dimensions

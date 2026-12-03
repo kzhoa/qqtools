@@ -242,6 +242,7 @@ def list_tasks_page(
     page_size: int = 50,
     cursor: str | None = None,
     fields: tuple[str, ...] | None = None,
+    candidate_limit: int | None = None,
 ) -> dict[str, Any]:
     """Return one live, indexed page of Task views.
 
@@ -284,7 +285,7 @@ def list_tasks_page(
             group,
             after,
             expected_generation,
-            max(page_size, 256),
+            max(page_size, 256) if candidate_limit is None else _validate_page_size(candidate_limit),
         )
     except ObservationError:
         raise
@@ -327,6 +328,8 @@ def list_tasks_page(
                 continue
             if name is not None and view["name"] != name:
                 continue
+            if fields and "resources" in fields:
+                view.update(lane=task.spec.lane or "gpu", cpus=task.spec.requested_cpus)
             if fields is None or "dependency" in set(fields):
                 view["depends_on_task_ids"] = task.depends_on_task_ids
                 gate = dependency_observation.gate(task)
@@ -355,7 +358,7 @@ def list_tasks_page(
     except (OSError, KeyError, TypeError, ValueError) as exc:
         raise _index_unavailable("Task index changed while the page was being read.", exc) from exc
 
-    if fields is not None and set(fields) & {"location", "overall-progress", "activity", "report-age"}:
+    if fields is not None and set(fields) & {"location", "overall-progress", "activity", "report-age", "summary"}:
         from ...task_list_observation import enrich_task_rows
 
         items = enrich_task_rows(cfg, tasks, items, fields)

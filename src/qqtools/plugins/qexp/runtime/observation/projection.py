@@ -485,6 +485,61 @@ def read_candidates(
         return CandidateRead(state["generation"], keys, exhausted, state["revision"])
 
 
+def read_prefix_candidates(
+    cfg: object,
+    prefix: str,
+    *,
+    phase: str | None = None,
+    group: str | None = None,
+    max_candidates: int = 20,
+) -> CandidateRead:
+    """Read bounded Task ID prefix matches under a nonblocking observation fence."""
+    try:
+        has_capability = _schema_has_capability(cfg)
+    except (OSError, TypeError, ValueError) as exc:
+        raise _observation_error("index_unavailable", "Task observation schema is unreadable.", exc) from exc
+    if not has_capability:
+        raise _observation_error("index_not_ready", "Task observation capability is not active.")
+    if not isinstance(prefix, str) or not prefix:
+        raise _observation_error("invalid_argument", "prefix must be a non-empty string.")
+    if type(max_candidates) is not int or max_candidates <= 0:
+        raise _observation_error("invalid_argument", "max_candidates must be a positive integer.")
+
+    with exclusive(_observation_lock_path(cfg), blocking=False) as acquired:
+        if not acquired:
+            raise _observation_error("index_unavailable", "Task observation publication is in progress.")
+        state = _read_query_state(cfg)
+        base = observation_path(cfg) / "generations" / state["generation"]
+        catalog = _catalog_tree(base)
+        catalog_root = _tree_root(catalog)
+        if not catalog_root.exists():
+            raise _observation_error("index_unavailable", "Task observation catalog root is missing.")
+        key = _partition_key(phase, group)
+        try:
+            contains = catalog.contains(key)
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
+            raise _observation_error("index_unavailable", "Task observation catalog is unreadable.", exc) from exc
+        if not contains:
+            return CandidateRead(state["generation"], (), True, state["revision"])
+        tree = _partition_tree(base, (phase, group))
+        if not _tree_root(tree).exists():
+            raise _observation_error("index_unavailable", "Task observation partition root is missing.")
+        try:
+            page = tree.prefix_candidates(
+                prefix,
+                max_candidates=max_candidates,
+                max_pages=MAX_CANDIDATE_PAGES,
+                max_bytes=MAX_CANDIDATE_BYTES,
+            )
+            keys = tuple(page.keys)
+            exhausted = page.exhausted
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
+            raise _observation_error("index_unavailable", "Task observation partition is unreadable.", exc) from exc
+        if type(exhausted) is not bool or any(not isinstance(item, str) for item in keys):
+            raise _observation_error("index_unavailable", "Task observation partition returned invalid candidates.")
+        return CandidateRead(state["generation"], keys, exhausted, state["revision"])
+
+
 def _read_query_state(cfg: object) -> dict[str, Any]:
     try:
         state = read_state(cfg)
@@ -543,6 +598,7 @@ __all__ = [
     "observation_path",
     "publish_task",
     "read_candidates",
+    "read_prefix_candidates",
     "read_state",
     "sync_task",
     "write_state",

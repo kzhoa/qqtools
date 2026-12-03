@@ -1,0 +1,775 @@
+"""Handlers for the flat Porcelain CLI surface."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import shlex
+import sys
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from .. import observer
+from ..activation import ensure_local_agent_active
+from ..agent.context import ExecutionContext, MachineRuntime
+from ..commands import logs as log_commands
+from ..commands import notifications as notification_commands
+from ..commands import wait as wait_commands
+from ..commands import watch as watch_commands
+from ..commands.batch_mutations import (
+    collect_cancel_targets,
+    collect_retry_targets,
+    execute_guarded_cancel,
+    execute_guarded_retry,
+)
+from ..commands.last_pointer import TargetUnavailableError, read_last_task_id
+from ..commands.summary import build_ps_summary, build_task_why
+from ..config_types import RootConfig
+from ..gpu_policy import parse_gpu_id_list, reset_gpu_policy, set_gpu_policy, show_gpu_policy
+from ..layout import is_cpu_lane_root, load_context, project_id
+from ..manifest import UNSET, normalize_command_submission, parse_submission_manifest
+from ..project_resolution import resolve_submission_project
+from ..runtime.observation.api import ObservationError
+from ..runtime.paths import shared_paths
+from ..runtime.records import TaskRecord
+from ..runtime.resources.cpu_lane import get_cpu_lane_policy, set_cpu_lane_capacity
+from ..runtime.store import bounded_json_files, read_json
+from ..submission_contracts import ProjectSelection, SubmissionRequest
+from .bootstrap import _ask_yes_no as _prompt_confirm
+from .errors import CliOperationalError, CliUsageError
+from .naming import derive_task_name
+from .notification_handlers import _webhook_input
+from .outcome import CommandOutcome
+from .output import CliOutput, OutputKind, render
+from .output.primitives import _sanitize
+from .output.style import should_use_color
+from .submission import SubmissionInputError, dispatch_submission
+from .target_resolver import PHASE_HANDLES, resolve_target
+
+PORCELAIN_LOCAL_HANDLERS = frozenset({"porcelain_gpus", "porcelain_cpus"})
+
+
+def is_interactive_session(args: argparse.Namespace) -> bool:
+    return bool(
+        sys.stdin.isatty()
+        and sys.stdout.isatty()
+        and not getattr(args, "no_input", False)
+        and not getattr(args, "yes", False)
+        and getattr(args, "format", "human") == "human"
+    )
+
+
+def _parse_positive_interval(raw: object) -> float:
+    if raw is None:
+        return 2.0
+    try:
+        value = float(str(raw).strip())
+    except ValueError as exc:
+        raise CliUsageError("--interval must be a positive finite number of seconds.") from exc
+    if value <= 0 or value != value or value == float("inf"):
+        raise CliUsageError("--interval must be a positive finite number of seconds.")
+    return value
+
+
+def _ps_continuation(args: argparse.Namespace, next_cursor: str | None) -> str | None:
+    if not next_cursor:
+        return None
+    cmd = ["qexp", "ps", "-a"]
+    if getattr(args, "limit", None) is not None:
+        cmd.extend(["--limit", str(args.limit)])
+    cmd.extend(["--cursor", next_cursor])
+    return shlex.join(cmd)
+
+
+def _watch_ps_loop(
+    args: argparse.Namespace,
+    runtime: MachineRuntime,
+    cfg: RootConfig | None,
+) -> CommandOutcome:
+    interval = _parse_positive_interval(getattr(args, "interval", None))
+    all_projects = bool(getattr(args, "all", False))
+    details = bool(getattr(args, "details", False))
+    limit = int(getattr(args, "limit", None) or 16)
+    cursor = getattr(args, "cursor", None)
+    color = should_use_color(stream=sys.stdout)
+    is_tty = sys.stdout.isatty() and os.environ.get("TERM") != "dumb"
+    rendered_first = False
+    try:
+        while True:
+            payload = build_ps_summary(
+                runtime,
+                cfg=cfg,
+                all_projects=all_projects,
+                limit=limit,
+                cursor=cursor,
+            )
+            continuation_command = _ps_continuation(args, payload.get("next_cursor"))
+            presentation: dict[str, object] = {"color": color, "details": details}
+            if continuation_command is not None:
+                presentation["continuation_command"] = continuation_command
+            frame = render(CliOutput(OutputKind.SUMMARY, payload, presentation), "human")
+            if is_tty:
+                if rendered_first:
+                    sys.stdout.write("\x1b[H\x1b[J")
+                sys.stdout.write(frame + "\n")
+                sys.stdout.flush()
+            else:
+                if rendered_first:
+                    sys.stdout.write("\n---\n")
+                sys.stdout.write(frame + "\n")
+                sys.stdout.flush()
+            rendered_first = True
+            time.sleep(interval)
+    except KeyboardInterrupt:
+        return CommandOutcome(130)
+
+
+def prepare_porcelain_run_request(
+    args: argparse.Namespace,
+    *,
+    invocation_cwd: Path,
+    on_project_resolved: Callable[[ProjectSelection], None] | None = None,
+) -> SubmissionRequest:
+    """Build a canonical SubmissionRequest for `qexp run` using submit's Project resolution."""
+    if getattr(args, "manifest_file", None) and getattr(args, "argv", None):
+        raise SubmissionInputError("-f/--file cannot be combined with an inline COMMAND.")
+
+    if getattr(args, "manifest_file", None):
+        mode = "file"
+        command: list[str] = []
+    else:
+        raw_cmd = list(getattr(args, "argv", None) or ())
+        if raw_cmd and raw_cmd[0] == "--":
+            raw_cmd = raw_cmd[1:]
+        if not raw_cmd:
+            raise SubmissionInputError("qexp run requires either -f MANIFEST or COMMAND.")
+        mode = "command"
+        command = raw_cmd
+
+    if mode == "file":
+        for value, option in (
+            (args.task_id, "--task-id"),
+            (args.name, "-n/--name"),
+            (args.after, "--after"),
+            (args.sharing, "--sharing"),
+            (args.offer_after_seconds, "--offer-after-seconds"),
+        ):
+            if value is not None:
+                raise SubmissionInputError(f"{option} is only valid in command mode.")
+
+    if getattr(args, "quiet", False) and getattr(args, "format", "human") == "json":
+        raise SubmissionInputError("--quiet cannot be combined with JSON output.")
+    if getattr(args, "quiet", False) and getattr(args, "dry_run", False):
+        raise SubmissionInputError("--quiet cannot be combined with --dry-run.")
+
+    requested_gpus = getattr(args, "gpus", None)
+    requested_cpus = getattr(args, "cpus", None)
+    use_cpu_flag = bool(getattr(args, "cpu", False))
+    if use_cpu_flag:
+        if requested_gpus is not None and requested_gpus != 0:
+            raise SubmissionInputError("--cpu cannot be combined with non-zero --gpus.")
+        if requested_cpus is not None and requested_cpus != 1:
+            raise SubmissionInputError("--cpu cannot be combined with --cpus other than 1.")
+        requested_gpus = 0
+        requested_cpus = 1
+
+    manifest_path: Path | None = None
+    if mode == "file":
+        manifest_path = Path(args.manifest_file).expanduser()
+        if not manifest_path.is_absolute():
+            manifest_path = invocation_cwd / manifest_path
+        manifest_path = manifest_path.resolve()
+
+    explicit_project = getattr(args, "project", None)
+    environment_value = os.environ.get("QEXP_SHARED_ROOT")
+    try:
+        saved_context = load_context() if explicit_project is None and environment_value is None else None
+    except (OSError, TypeError, ValueError) as exc:
+        raise SubmissionInputError(str(exc)) from exc
+    try:
+        selection = resolve_submission_project(
+            explicit_project=explicit_project,
+            manifest_path=manifest_path,
+            invocation_cwd=invocation_cwd,
+            environment_value=environment_value,
+            saved_context=saved_context,
+        )
+    except ValueError as exc:
+        raise SubmissionInputError(str(exc)) from exc
+    if on_project_resolved is not None:
+        on_project_resolved(selection)
+
+    runtime_root = (
+        Path(getattr(args, "machine_runtime_root", None) or "").expanduser()
+        if getattr(args, "machine_runtime_root", None)
+        else None
+    )
+    if runtime_root is None:
+        runtime_root = MachineRuntime(None).root
+
+    if mode == "command":
+        effective_name = args.name if args.name is not None else derive_task_name(command)
+        after_tokens = list(getattr(args, "after", None) or ())
+        resolved_deps: list[str] = []
+        if after_tokens:
+            from ..agent.config import load_agent_config
+            from ..layout import load_root_config
+
+            machine_name = load_agent_config(MachineRuntime(runtime_root), require_initialized=True).name
+            project_config = load_root_config(
+                selection.control_root, machine_name=machine_name, runtime_root=runtime_root
+            )
+            for token in after_tokens:
+                try:
+                    resolved_deps.append(resolve_target(project_config, runtime_root, token, mode="write"))
+                except (CliUsageError, CliOperationalError) as exc:
+                    raise SubmissionInputError(str(exc)) from exc
+        if use_cpu_flag:
+            from ..agent.config import load_agent_config
+            from ..layout import load_root_config
+
+            machine_name = load_agent_config(MachineRuntime(runtime_root), require_initialized=True).name
+            project_config = load_root_config(
+                selection.control_root, machine_name=machine_name, runtime_root=runtime_root
+            )
+            try:
+                has_cpu_lane = is_cpu_lane_root(project_config)
+            except RuntimeError as exc:
+                if "cpu-lane-v1" in str(exc):
+                    has_cpu_lane = False
+                else:
+                    raise
+            if not has_cpu_lane:
+                raise SubmissionInputError(
+                    "--cpu requires the cpu-lane-v1 capability; activate it with "
+                    f"`qexp admin migrate schema6 start --project {selection.path} --capability cpu-lane-v1`."
+                )
+
+        try:
+            item, field_sources = normalize_command_submission(
+                command,
+                requested_gpus=1 if requested_gpus is None else requested_gpus,
+                requested_cpus=requested_cpus,
+                task_id=args.task_id,
+                name=effective_name,
+                group=args.group,
+                working_directory=args.cwd,
+                home_machine="current" if args.home_machine is None else args.home_machine,
+                sharing_mode="private" if args.sharing is None else args.sharing,
+                offer_after_seconds=args.offer_after_seconds,
+                depends_on_task_ids=resolved_deps,
+                tmux_override=args.tmux_override,
+                live_progress_override=args.live_progress_override,
+                invocation_cwd=invocation_cwd,
+                project_directory=selection.path,
+            )
+        except ValueError as exc:
+            raise SubmissionInputError(str(exc)) from exc
+        group_name = args.group
+        group_source = "cli" if group_name is not None else "none"
+        workers: dict[str, dict[str, Any]] = {}
+        workers_declared = False
+        specs = (item,)
+        command_sources = dict(field_sources)
+        if requested_gpus is None:
+            command_sources["requested_gpus"] = "builtin"
+        if args.name is None:
+            command_sources["name"] = "derived"
+        if args.home_machine is None:
+            command_sources["home_machine"] = "builtin"
+        if args.sharing is None:
+            command_sources["sharing_mode"] = "builtin"
+        field_sources = (command_sources,)
+    else:
+        try:
+            result = parse_submission_manifest(
+                manifest_path,
+                group_name=args.group if args.group is not None else UNSET,
+                tmux_override=args.tmux_override if args.tmux_override is not None else UNSET,
+                live_progress_override=args.live_progress_override
+                if args.live_progress_override is not None
+                else UNSET,
+                requested_gpus=requested_gpus if requested_gpus is not None else UNSET,
+                requested_cpus=requested_cpus if requested_cpus is not None else UNSET,
+                home_machine=args.home_machine if args.home_machine is not None else UNSET,
+                working_directory=args.cwd if args.cwd is not None else UNSET,
+                project_directory=selection.path,
+                invocation_cwd=invocation_cwd,
+            )
+        except (OSError, ValueError) as exc:
+            raise SubmissionInputError(str(exc)) from exc
+        group_name = result.group_name
+        group_source = result.group_source
+        workers = result.workers
+        workers_declared = result.workers_declared
+        specs = result.specs
+        field_sources = result.field_sources
+        args.manifest_file = (
+            str(result.manifest_file) if hasattr(result, "manifest_file") else str(result.manifest_path)
+        )
+
+    request = SubmissionRequest(
+        mode=mode,
+        specs=tuple(specs),
+        group_name=group_name,
+        group_source=group_source,
+        workers=workers,
+        workers_declared=workers_declared,
+        project=selection,
+        invocation_cwd=invocation_cwd,
+        manifest_path=manifest_path,
+        idempotency_key=args.idempotency_key,
+        no_activate=args.no_activate,
+        dry_run=args.dry_run,
+        output_format=args.format,
+        quiet=args.quiet,
+        field_sources=tuple(field_sources),
+        group_existed=(
+            (selection.control_root / "groups" / f"{group_name}.json").exists() if group_name is not None else None
+        ),
+    )
+    args._submission_project = selection.control_root
+    args._submission_mode = mode
+    args._submission_request = request
+    return request
+
+
+def dispatch_porcelain_local(handler: str, args: argparse.Namespace) -> CommandOutcome:
+    """Dispatch Porcelain handlers that operate without an active Project authority."""
+    runtime = MachineRuntime(getattr(args, "machine_runtime_root", None))
+    if handler in PORCELAIN_LOCAL_HANDLERS:
+        try:
+            runtime.require_initialized()
+        except (ValueError, RuntimeError, OSError) as exc:
+            raise CliOperationalError(str(exc)) from exc
+    if handler == "porcelain_gpus":
+        spec = getattr(args, "spec", None)
+        if spec is None:
+            result = show_gpu_policy(runtime)
+            action = "shown"
+        elif spec == "all":
+            result = reset_gpu_policy(runtime)
+            action = "reset"
+        elif spec == "none":
+            result = set_gpu_policy(runtime, ())
+            action = "updated"
+        else:
+            try:
+                configured = parse_gpu_id_list(spec)
+            except ValueError as exc:
+                raise CliUsageError(str(exc)) from exc
+            result = set_gpu_policy(runtime, configured)
+            action = "updated"
+        result["machine_runtime_root"] = str(runtime.root)
+        result["action"] = action
+        return CommandOutcome(0, CliOutput(OutputKind.GPU_POLICY, result))
+
+    if handler == "porcelain_cpus":
+        capacity_argument = getattr(args, "capacity", None)
+        if capacity_argument is None:
+            policy = get_cpu_lane_policy(runtime.root)
+            action = "shown"
+        else:
+            try:
+                parsed = int(capacity_argument, 10)
+                if parsed < 0:
+                    raise ValueError("CPU capacity must be a non-negative integer.")
+            except ValueError as exc:
+                raise CliUsageError(str(exc)) from exc
+            policy = set_cpu_lane_capacity(runtime.root, capacity=parsed)
+            action = "updated"
+        return CommandOutcome(
+            0,
+            CliOutput(
+                OutputKind.CPU_LANE,
+                {
+                    "machine_runtime_root": str(runtime.root),
+                    "cpu_lane": policy.to_dict,
+                    "action": action,
+                },
+            ),
+        )
+
+    if handler == "porcelain_ps" and bool(getattr(args, "all", False)):
+        if getattr(args, "watch", False):
+            return _watch_ps_loop(args, runtime, None)
+        limit = int(getattr(args, "limit", None) or 16)
+        try:
+            payload = build_ps_summary(
+                runtime,
+                cfg=None,
+                all_projects=True,
+                limit=limit,
+                cursor=getattr(args, "cursor", None),
+            )
+        except ValueError as exc:
+            raise CliUsageError(str(exc)) from exc
+        continuation_command = _ps_continuation(args, payload.get("next_cursor"))
+        presentation: dict[str, object] = {"details": bool(getattr(args, "details", False))}
+        if continuation_command is not None:
+            presentation["continuation_command"] = continuation_command
+        return CommandOutcome(0, CliOutput(OutputKind.SUMMARY, payload, presentation))
+
+    if handler == "porcelain_top" and bool(getattr(args, "all", False)):
+        return _watch_ps_loop(args, runtime, None)
+
+    raise ValueError(f"unsupported local porcelain handler {handler!r}.")
+
+
+def _resolve_read_target(
+    cfg: RootConfig,
+    runtime: MachineRuntime,
+    selector: str | None,
+    *,
+    allow_interactive: bool,
+) -> str:
+    if selector is None:
+        try:
+            return read_last_task_id(runtime.root, cfg, project_id=project_id(cfg.shared_root))
+        except TargetUnavailableError as exc:
+            raise CliOperationalError(str(exc), code="target_unavailable", next_action="qexp ps") from exc
+    return resolve_target(
+        cfg,
+        runtime.root,
+        selector,
+        mode="read",
+        allow_interactive=allow_interactive,
+    )
+
+
+def _snapshot_group_task_ids(cfg: RootConfig, group_name: str, *, limit: int = 200) -> list[str]:
+    try:
+        page = observer.list_tasks_page(cfg, group=group_name, page_size=limit)
+        if page.get("next_cursor") is not None:
+            raise CliUsageError(f"Group {group_name!r} has more than {limit} Tasks; wait on explicit targets instead.")
+        return [
+            str(item["task_id"]) for item in page.get("items", ()) if isinstance(item, dict) and item.get("task_id")
+        ]
+    except ObservationError as exc:
+        if exc.code != "index_not_ready":
+            raise
+        tasks_dir = shared_paths(cfg.shared_root)["tasks"]
+        if not tasks_dir.is_dir():
+            return []
+        ids: list[str] = []
+        files, truncated = bounded_json_files(tasks_dir, limit)
+        if truncated:
+            raise ObservationError(
+                "incomplete_group_snapshot", "Group scan budget exhausted; pass explicit Task IDs.", 6
+            )
+        for path in files:
+            try:
+                task_record = TaskRecord.from_dict(read_json(path))
+            except (OSError, TypeError, ValueError, KeyError) as error:
+                raise ObservationError("index_unavailable", f"Cannot observe Task at {path}.", 6) from error
+            if task_record.group_name == group_name:
+                ids.append(task_record.task_id)
+        return ids
+
+
+def dispatch_porcelain_project(
+    args: argparse.Namespace,
+    cfg: RootConfig,
+    execution_context: ExecutionContext,
+    *,
+    project_line: str | None = None,
+    on_project_presented: Callable[[], None] | None = None,
+) -> CommandOutcome:
+    """Dispatch Porcelain handlers backed by one resolved Project."""
+    handler = args.command_spec.handler
+    runtime = execution_context.machine_runtime
+    allow_interactive = is_interactive_session(args)
+
+    if handler == "porcelain_ps":
+        if getattr(args, "watch", False):
+            return _watch_ps_loop(args, runtime, cfg)
+        try:
+            payload = build_ps_summary(runtime, cfg=cfg, all_projects=False)
+        except ValueError as exc:
+            raise CliUsageError(str(exc)) from exc
+        return CommandOutcome(
+            0,
+            CliOutput(OutputKind.SUMMARY, payload, {"details": bool(getattr(args, "details", False))}),
+        )
+
+    if handler == "porcelain_top":
+        return _watch_ps_loop(args, runtime, cfg)
+
+    if handler == "porcelain_run":
+        return dispatch_submission(args, cfg, execution_context, porcelain_run=True)
+
+    if handler == "porcelain_logs":
+        task_id = _resolve_read_target(cfg, runtime, args.target, allow_interactive=allow_interactive)
+        attempt_number = getattr(args, "attempt", None)
+        tail_arg = getattr(args, "tail", None)
+        tail = int(tail_arg) if tail_arg is not None else (20 if args.follow else None)
+        interval = _parse_positive_interval(getattr(args, "interval", None))
+        try:
+            if args.follow:
+                if attempt_number is not None:
+                    raise CliUsageError("--attempt cannot be combined with -f/--follow.")
+                return CommandOutcome(
+                    log_commands.follow_logs(
+                        cfg,
+                        task_id,
+                        tail_lines=tail if tail is not None else 20,
+                        interval_seconds=interval,
+                        follow_retries=True,
+                        confine_reference=True,
+                    )
+                )
+            log_commands.write_log_to_stream(
+                cfg,
+                task_id,
+                tail_lines=tail,
+                attempt_number=attempt_number,
+                confine_reference=True,
+            )
+            return CommandOutcome(0)
+        except KeyboardInterrupt:
+            return CommandOutcome(130)
+        except BrokenPipeError:
+            return CommandOutcome(0)
+        except log_commands.LogUnavailableError as exc:
+            raise CliOperationalError(
+                str(exc),
+                code=exc.code,
+                next_action=shlex.join(["qexp", "show", task_id, "--details", "--project", str(cfg.project_root)]),
+            ) from exc
+
+    if handler == "porcelain_show":
+        task_id = _resolve_read_target(cfg, runtime, args.target, allow_interactive=allow_interactive)
+        if getattr(args, "watch", False):
+            interval = _parse_positive_interval(getattr(args, "interval", None))
+            return CommandOutcome(
+                watch_commands.watch_task(
+                    cfg,
+                    task_id,
+                    interval_seconds=interval,
+                    follow_retries=True,
+                    details=args.details,
+                    project_line=project_line,
+                    on_first_frame_rendered=on_project_presented,
+                    stdout=sys.stdout,
+                )
+            )
+        result = observer.inspect_task(
+            cfg,
+            task_id,
+            machine_runtime=execution_context.machine_runtime,
+            binding=execution_context.binding,
+        )
+        return CommandOutcome(
+            0,
+            CliOutput(
+                OutputKind.TASK_SHOW,
+                result,
+                {
+                    "porcelain": True,
+                    "details": bool(getattr(args, "details", False)),
+                    "project_root": str(cfg.project_root),
+                },
+            ),
+        )
+
+    if handler == "porcelain_why":
+        task_id = _resolve_read_target(cfg, runtime, args.target, allow_interactive=allow_interactive)
+        result = build_task_why(cfg, runtime, task_id)
+        return CommandOutcome(
+            0,
+            CliOutput(OutputKind.TASK_WHY, result, {"details": bool(getattr(args, "details", False))}),
+        )
+
+    if handler == "porcelain_cancel":
+        frozen_targets, is_bulk = collect_cancel_targets(
+            cfg,
+            runtime.root,
+            args.targets,
+            queued_only=bool(args.queued),
+            all_active=bool(args.all),
+        )
+        if not frozen_targets:
+            payload = {
+                "schema_version": 1,
+                "project_id": project_id(cfg.shared_root),
+                "action": "cancel",
+                "accepted": [],
+                "skipped": [],
+                "failed": [],
+            }
+            return CommandOutcome(0, CliOutput(OutputKind.BATCH_MUTATION, payload))
+
+        yes = bool(getattr(args, "yes", False))
+        high_impact = is_bulk or any(item.is_running_or_claimed for item in frozen_targets)
+        if is_bulk and not yes and not allow_interactive:
+            raise CliUsageError("Bulk cancellation in non-interactive mode requires --yes.")
+        if high_impact and not yes and allow_interactive:
+            sys.stderr.write("Tasks selected for cancellation:\n")
+            for item in frozen_targets:
+                label = f" ({_sanitize(item.name)})" if item.name else ""
+                sys.stderr.write(f"  {_sanitize(item.task_id)}{label} [{_sanitize(item.expected_projection)}]\n")
+            running_count = sum(1 for item in frozen_targets if item.is_running_or_claimed)
+            other_task_count = len(frozen_targets) - running_count
+            prompt = f"Cancel {running_count} running and {other_task_count} other tasks? [y/N] "
+            if not _prompt_confirm(prompt, default_yes=False):
+                raise CliUsageError("Cancellation aborted by user.")
+        payload, code = execute_guarded_cancel(cfg, execution_context, frozen_targets)
+        return CommandOutcome(code, CliOutput(OutputKind.BATCH_MUTATION, payload))
+
+    if handler == "porcelain_retry":
+        frozen_targets, is_bulk = collect_retry_targets(
+            cfg,
+            runtime.root,
+            args.targets,
+            failed_only=bool(args.failed),
+        )
+        if not frozen_targets:
+            payload = {
+                "schema_version": 1,
+                "project_id": project_id(cfg.shared_root),
+                "action": "retry",
+                "accepted": [],
+                "skipped": [],
+                "failed": [],
+            }
+            return CommandOutcome(0, CliOutput(OutputKind.BATCH_MUTATION, payload))
+        yes = bool(getattr(args, "yes", False))
+        if is_bulk and not yes and allow_interactive:
+            sys.stderr.write("Tasks selected for retry:\n")
+            for item in frozen_targets:
+                label = f" ({_sanitize(item.name)})" if item.name else ""
+                sys.stderr.write(f"  {_sanitize(item.task_id)}{label} [{_sanitize(item.expected_projection)}]\n")
+            if not _prompt_confirm(f"Retry {len(frozen_targets)} tasks? [Y/n] ", default_yes=True):
+                raise CliUsageError("Retry aborted by user.")
+        payload, code = execute_guarded_retry(cfg, frozen_targets, is_bulk=is_bulk)
+        if payload["accepted"]:
+            ensure_local_agent_active(cfg, reason="retry", machine_runtime=runtime)
+        return CommandOutcome(code, CliOutput(OutputKind.BATCH_MUTATION, payload))
+
+    if handler == "porcelain_wait":
+        group_name = getattr(args, "group", None)
+        targets = list(args.targets or ())
+        if group_name and targets:
+            raise CliUsageError("--group cannot be combined with positional Task targets.")
+        if not group_name and not targets:
+            targets = ["@last"]
+
+        timeout_seconds = (
+            wait_commands.parse_wait_timeout(args.timeout) if getattr(args, "timeout", None) is not None else None
+        )
+        poll_interval = _parse_positive_interval(getattr(args, "interval", None))
+
+        if group_name is None and len(targets) == 1 and targets[0] not in PHASE_HANDLES:
+            task_id = _resolve_read_target(cfg, runtime, targets[0], allow_interactive=allow_interactive)
+            result, code = wait_commands.wait_for_task(
+                cfg,
+                task_id,
+                timeout_seconds=timeout_seconds,
+                poll_interval_seconds=poll_interval,
+            )
+            return CommandOutcome(code, CliOutput(OutputKind.TASK_WAIT, result))
+
+        resolved_ids: list[str] = []
+        if group_name is not None:
+            resolved_ids = _snapshot_group_task_ids(cfg, group_name)
+        else:
+            for selector in targets:
+                token = selector.strip()
+                if token in PHASE_HANDLES:
+                    phase = token.removeprefix("@")
+                    page = observer.list_tasks_page(cfg, phase=phase, page_size=200)
+                    if page.get("next_cursor") is not None:
+                        raise CliUsageError(f"Selection {token!r} exceeds 200 Tasks; pass explicit Task IDs.")
+                    resolved_ids.extend(
+                        str(item["task_id"])
+                        for item in page.get("items", ())
+                        if isinstance(item, dict) and item.get("task_id")
+                    )
+                else:
+                    resolved_ids.append(
+                        resolve_target(cfg, runtime.root, token, mode="read", allow_interactive=allow_interactive)
+                    )
+        result, code = wait_commands.wait_for_targets(
+            cfg,
+            resolved_ids,
+            timeout_seconds=timeout_seconds,
+            poll_interval_seconds=poll_interval,
+        )
+        return CommandOutcome(code, CliOutput(OutputKind.MULTI_WAIT, result))
+
+    if handler.startswith("porcelain_notify_"):
+        return dispatch_porcelain_notify(args, cfg=cfg, runtime=runtime)
+
+    raise ValueError(f"unsupported project porcelain handler {handler!r}.")
+
+
+def dispatch_porcelain_notify(
+    args: argparse.Namespace,
+    *,
+    cfg: RootConfig | None = None,
+    runtime: MachineRuntime | None = None,
+) -> CommandOutcome:
+    """Dispatch `qexp notify <action>` with global or explicit/inferred project scope."""
+    selected_runtime = runtime or MachineRuntime(getattr(args, "machine_runtime_root", None))
+    try:
+        selected_runtime.require_initialized()
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise CliOperationalError(str(exc)) from exc
+    action = args.command_spec.handler.removeprefix("porcelain_notify_")
+    scope = getattr(args, "effective_scope", getattr(args, "scope", None) or "global")
+    if scope == "project" and cfg is None:
+        raise CliUsageError("Project notify scope requires a selected Project.")
+    try:
+        if action == "setup":
+            result = notification_commands.setup_notifications(
+                selected_runtime,
+                scope,
+                cfg=cfg if scope == "project" else None,
+                webhook=_webhook_input(args),
+                webhook_env=args.webhook_env,
+                secret_env=args.secret_env,
+                unsigned=args.unsigned,
+            )
+        elif action == "show":
+            result = notification_commands.show_notifications(
+                selected_runtime,
+                scope,
+                cfg=cfg if scope == "project" else None,
+            )
+        elif action == "test":
+            result = notification_commands.test_notifications(
+                selected_runtime,
+                scope,
+                cfg=cfg if scope == "project" else None,
+            )
+        elif action == "enable":
+            result = notification_commands.set_notifications(
+                selected_runtime,
+                scope,
+                cfg=cfg if scope == "project" else None,
+                enabled=True,
+            )
+        elif action == "disable":
+            result = notification_commands.set_notifications(
+                selected_runtime,
+                scope,
+                cfg=cfg if scope == "project" else None,
+                enabled=False,
+            )
+        else:
+            raise CliUsageError("Unknown notify operation.")
+    except ValueError as exc:
+        raise CliUsageError(str(exc)) from exc
+    return CommandOutcome(0, CliOutput(OutputKind.CONFIG, result))
+
+
+__all__ = [
+    "PORCELAIN_LOCAL_HANDLERS",
+    "dispatch_porcelain_local",
+    "dispatch_porcelain_notify",
+    "dispatch_porcelain_project",
+    "is_interactive_session",
+    "prepare_porcelain_run_request",
+]

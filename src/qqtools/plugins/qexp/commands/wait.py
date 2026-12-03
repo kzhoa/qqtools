@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import re
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -108,6 +108,28 @@ def _selection_values(selection: _Selection | None) -> tuple[int | None, str | N
     if selection is None:
         return None, None
     return selection.attempt_number, selection.attempt_id
+
+
+def _settle_pending_timeouts(
+    cfg: RootConfig,
+    pending: list[str],
+    selections: Mapping[str, _Selection | None],
+    settled: dict[str, dict[str, object]],
+) -> None:
+    for task_id in pending:
+        attempt_number, attempt_id = _selection_values(selections[task_id])
+        settled[task_id] = {
+            **_result(
+                cfg,
+                task_id,
+                selected_attempt_number=attempt_number,
+                selected_attempt_id=attempt_id,
+                outcome="timeout",
+                reason="timeout",
+            ),
+            "exit_code": 4,
+        }
+    pending.clear()
 
 
 def _problem_result(
@@ -399,15 +421,12 @@ def _initial_observation(
     )
     if should_read_attempt and selection.attempt_number is not None:
         attempt = _load_attempt(cfg, task_id, selection.attempt_number)
-        if attempt is None:
-            if phase in _TERMINAL_PHASES and current_id is None and current_number is None:
-                attempt = None
-            else:
-                raise _ObservationProblem(
-                    "attempt_missing",
-                    f"Attempt {task_id!r} number {selection.attempt_number} was not found.",
-                )
-        elif current_id is not None and attempt.attempt_id != current_id:
+        if attempt is None and (phase != "cancelled" or current_id is not None):
+            raise _ObservationProblem(
+                "attempt_missing",
+                f"Attempt {task_id!r} number {selection.attempt_number} was not found.",
+            )
+        if attempt is not None and current_id is not None and attempt.attempt_id != current_id:
             raise _ObservationProblem(
                 "identity_mismatch",
                 f"Task {task_id!r} does not match its current Attempt.",
@@ -539,7 +558,12 @@ def _observe_selected(
         if terminal is not None:
             selection.attempt_id = retained.attempt_id
             return terminal
-    if phase == "cancelled" and selection.attempt_id is None and current_number is None:
+    if (
+        phase == "cancelled"
+        and current_id is None
+        and selection.attempt_id is None
+        and current_number in {None, expected_number}
+    ):
         return _task_result(cfg, selection.task_id, selection, task)
     if phase in {"queued", "blocked"} and current_id is None and next_number == expected_number:
         if phase == "queued" and task.control.get("cancellation_requested_at"):
@@ -687,4 +711,167 @@ def _exit_code(outcome: object) -> int:
     }.get(outcome, 6)
 
 
-__all__ = ["make_wait_result", "parse_wait_timeout", "wait_for_task"]
+def _aggregate_exit_code(codes: Sequence[int]) -> int:
+    # Severity precedence: 130 (interrupted) > 2 > 6 > 5 > 4 > 3 > 1 > 0.
+    order = {130: 8, 2: 7, 6: 6, 5: 5, 4: 4, 3: 3, 1: 2, 0: 1}
+    best = 0
+    best_rank = 0
+    for code in codes:
+        rank = order.get(code, 6)
+        if rank > best_rank:
+            best = code
+            best_rank = rank
+    return best
+
+
+def wait_for_targets(
+    cfg: RootConfig,
+    task_ids: Sequence[str],
+    *,
+    timeout_seconds: float | None = None,
+    poll_interval_seconds: float = 2.0,
+    monotonic: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> tuple[dict[str, object], int]:
+    """Wait for a frozen list of Task IDs under one shared invocation deadline."""
+    from ..layout import project_id
+
+    selected_project_id = project_id(cfg.shared_root)
+    ordered_ids: list[str] = []
+    seen: set[str] = set()
+    for task_id in task_ids:
+        if task_id not in seen:
+            seen.add(task_id)
+            ordered_ids.append(task_id)
+
+    timeout_error = None if timeout_seconds is None else _validate_seconds(timeout_seconds, "timeout_seconds")
+    interval_error = _validate_seconds(poll_interval_seconds, "poll_interval_seconds")
+    if timeout_error is not None or interval_error is not None:
+        message = timeout_error or interval_error or "wait options are invalid."
+        results = [
+            {
+                **_result(
+                    cfg,
+                    task_id,
+                    selected_attempt_number=None,
+                    selected_attempt_id=None,
+                    outcome="invalid_input",
+                    reason="invalid_input",
+                    error=_error("invalid_input", message),
+                ),
+                "exit_code": 2,
+            }
+            for task_id in ordered_ids
+        ]
+        return {"schema_version": 1, "project_id": selected_project_id, "results": results, "aggregate_exit_code": 2}, 2
+
+    if not ordered_ids:
+        return {"schema_version": 1, "project_id": selected_project_id, "results": [], "aggregate_exit_code": 0}, 0
+
+    selections: dict[str, _Selection | None] = {task_id: None for task_id in ordered_ids}
+    settled: dict[str, dict[str, object]] = {}
+    pending: list[str] = []
+
+    try:
+        started = monotonic()
+        deadline = None if timeout_seconds is None else started + float(timeout_seconds)
+
+        for task_id in ordered_ids:
+            if not _valid_task_id(task_id):
+                task_result = _result(
+                    cfg,
+                    task_id,
+                    selected_attempt_number=None,
+                    selected_attempt_id=None,
+                    outcome="invalid_input",
+                    reason="invalid_task_id",
+                    error=_error("invalid_input", "task_id is invalid."),
+                )
+                settled[task_id] = {**task_result, "exit_code": 2}
+                continue
+            try:
+                selection, initial = _initial_observation(cfg, task_id)
+                selections[task_id] = selection
+                if initial is not None:
+                    settled[task_id] = {**initial, "exit_code": _exit_code(initial["outcome"])}
+                else:
+                    pending.append(task_id)
+            except _ObservationProblem as problem:
+                task_result = _problem_result(cfg, task_id, problem, selections[task_id])
+                settled[task_id] = {**task_result, "exit_code": 6}
+            except (OSError, TypeError, ValueError, AttributeError, UnicodeError, RuntimeError, IndexError) as exc:
+                problem = _ObservationProblem("observation_error", f"Task observation failed: {exc}")
+                task_result = _problem_result(cfg, task_id, problem, selections[task_id])
+                settled[task_id] = {**task_result, "exit_code": 6}
+
+        if pending and timeout_seconds == 0:
+            _settle_pending_timeouts(cfg, pending, selections, settled)
+
+        while pending:
+            now = monotonic()
+            if deadline is not None and now >= deadline:
+                _settle_pending_timeouts(cfg, pending, selections, settled)
+                break
+            delay = float(poll_interval_seconds)
+            if deadline is not None:
+                delay = min(delay, max(0.0, deadline - now))
+            if delay <= 0:
+                _settle_pending_timeouts(cfg, pending, selections, settled)
+                break
+            sleep(delay)
+            if deadline is not None and monotonic() >= deadline:
+                _settle_pending_timeouts(cfg, pending, selections, settled)
+                break
+            still_pending: list[str] = []
+            for task_id in pending:
+                selection = selections[task_id]
+                assert selection is not None
+                try:
+                    observed = _observe_selected(cfg, selection)
+                    if observed is not None:
+                        settled[task_id] = {**observed, "exit_code": _exit_code(observed["outcome"])}
+                    else:
+                        still_pending.append(task_id)
+                except _ObservationProblem as problem:
+                    task_result = _problem_result(cfg, task_id, problem, selection)
+                    settled[task_id] = {**task_result, "exit_code": 6}
+                except (OSError, TypeError, ValueError, AttributeError, UnicodeError, RuntimeError, IndexError) as exc:
+                    problem = _ObservationProblem("observation_error", f"Task observation failed: {exc}")
+                    task_result = _problem_result(cfg, task_id, problem, selection)
+                    settled[task_id] = {**task_result, "exit_code": 6}
+            pending = still_pending
+    except KeyboardInterrupt:
+        for task_id in ordered_ids:
+            if task_id not in settled:
+                attempt_number, attempt_id = _selection_values(selections[task_id])
+                settled[task_id] = {
+                    **_result(
+                        cfg,
+                        task_id,
+                        selected_attempt_number=attempt_number,
+                        selected_attempt_id=attempt_id,
+                        outcome="interrupted",
+                        reason="interrupted",
+                        error=_error("interrupted", "wait interrupted."),
+                    ),
+                    "exit_code": 130,
+                }
+        results = [settled[task_id] for task_id in ordered_ids]
+        return {
+            "schema_version": 1,
+            "project_id": selected_project_id,
+            "results": results,
+            "aggregate_exit_code": 130,
+        }, 130
+
+    results = [settled[task_id] for task_id in ordered_ids]
+    aggregate_exit_code = _aggregate_exit_code([int(item["exit_code"]) for item in results])
+    return {
+        "schema_version": 1,
+        "project_id": selected_project_id,
+        "results": results,
+        "aggregate_exit_code": aggregate_exit_code,
+    }, aggregate_exit_code
+
+
+__all__ = ["make_wait_result", "parse_wait_timeout", "wait_for_targets", "wait_for_task"]

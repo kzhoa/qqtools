@@ -65,15 +65,6 @@ def _singular_word(value: object) -> str:
     return text
 
 
-def _truncate_upgrade_text(value: object, limit: int) -> str:
-    text = _value(value)
-    if len(text) <= limit:
-        return text
-    if limit <= 1:
-        return text[:limit]
-    return f"{text[: limit - 1]}…"
-
-
 def _wrap_upgrade_detail(text: str) -> list[str]:
     return textwrap.wrap(
         text,
@@ -195,14 +186,7 @@ def _upgrade_table(projects: Sequence[Mapping[str, Any]], *, nested: bool) -> st
     headers = ("Project", "Phase", "State", "Progress", "Pending", "Admission blocked", "Blockers")
     limits = (20, 14, 16, 36, 7, 17, 24)
     rows = _upgrade_rows(projects, nested=nested)
-    text_rows = [[_truncate_upgrade_text(value, limits[index]) for index, value in enumerate(row)] for row in rows]
-    widths = [len(header) for header in headers]
-    for index, limit in enumerate(limits):
-        widths[index] = (
-            min(limit, max(widths[index], *(len(row[index]) for row in text_rows))) if text_rows else widths[index]
-        )
-    render_row = lambda row: "  ".join(value.ljust(widths[index]) for index, value in enumerate(row)).rstrip()
-    return "\n".join([render_row(headers), render_row(["-" * width for width in widths]), *map(render_row, text_rows)])
+    return _table(headers, rows, column_limits=limits)
 
 
 def _upgrade_detail_lines(projects: Sequence[Mapping[str, Any]], *, nested: bool) -> list[str]:

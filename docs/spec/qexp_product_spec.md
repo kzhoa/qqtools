@@ -2409,11 +2409,13 @@ The command rule is:
 
 > Create work with `submit`; operate an existing object with resource then action.
 
-Attempt and Submission Operation are internal diagnostic objects. The daily CLI does not
-provide `qexp attempt ...` or `qexp submission-operation ...` resource trees. Their facts
-are exposed through Task/Group JSON, events, and `admin check` only. Control operations for
-Group cancellation, worker removal, and cleanup have a bounded read-only diagnostic view through
-`admin operation show`; this does not make them general execution objects.
+Attempt and Submission Operation remain internal objects: the daily CLI does not provide
+top-level `qexp attempt ...` or `qexp submission-operation ...` resource trees. Task-scoped
+Attempt facts are available through the bounded `task attempts`, `task attempt show`, and
+`task log-read` reads; Submission Operation facts remain exposed through Task/Group JSON,
+events, and `admin check`. Control operations for Group cancellation, worker removal, and
+cleanup have a bounded read-only diagnostic view through `admin operation show`; this does
+not make them general execution objects.
 
 ### 16.1 Submission and Project Commands
 
@@ -2495,6 +2497,11 @@ they never rewrite policies frozen into existing Attempts.
 - `qexp task share`
 - `qexp task unshare`
 - `qexp task offer`
+- `qexp task availability set TASK_ID`
+- `qexp task attempts TASK_ID [--limit N] [--cursor TOKEN]`
+- `qexp task attempt show TASK_ID NUMBER`
+- `qexp task log-read TASK_ID [--offset N] [--bytes N] [--attempt NUMBER]`
+- `qexp task attach TASK_ID`
 - `qexp task dependencies show TASK_ID`
 - `qexp task dependencies add TASK_ID --depends-on TASK_ID...`
 - `qexp task dependencies remove TASK_ID --depends-on TASK_ID...`
@@ -2667,13 +2674,15 @@ diagnostic store. It reports the backup path, verification result, and any defer
 work. Both modes support human and JSON output. Repair can run while training
 continues and touches only scheduling diagnostics.
 
-The 1.3.22 CLI consolidation is an approved direct cutover. Retired `top`, `machines`, `doctor`,
-`clean`, `lease-policy`, `task keep-local`, `group retry-failed`, `group machines`, flat agent
-resource configuration, and previous upgrade/migration spellings do not forward to the new
-operations. No temporary compatibility implementation is retained for these spellings, so they
-have no compatibility-registry lifecycle. Legacy Batch inspection and retry commands remain
-owned by the submission cutover. The target CLI also does not promise aliases for the old flat
-`list`, `inspect`, `retry`, `cancel`, or hyphenated Group command spellings.
+The 1.3.22 CLI consolidation is an approved direct cutover. Retired `machines`, `doctor`,
+flat `clean`, `lease-policy`, `task keep-local`, `group retry-failed`, `group machines`, flat
+agent resource configuration, and previous upgrade/migration spellings do not forward to the
+new operations. No temporary compatibility implementation is retained for these spellings, so
+they have no compatibility-registry lifecycle. Legacy Batch inspection and retry commands remain
+owned by the submission cutover. The canonical flat Porcelain `retry` and `cancel` commands
+use the guarded mutation contract described below; they are not forwards for retired legacy
+spellings. The target CLI does not promise aliases for the old flat `list`, `inspect`, or
+hyphenated Group command spellings.
 
 ### Upgrade progress and contention
 
@@ -2764,10 +2773,11 @@ validation-failed and admission-blocked states retain precedence and next action
 - [ ] Existing Task and Group operations use resource-first command namespaces; `show` is the
   structured single-resource observation verb, `logs` is the specialized application-log byte
   stream, and there is no parallel `inspect` spelling.
-- [ ] Continuous Task and log viewers remain read-only, exit after validated terminal observation
-  by default, and cross retries only when `--follow-retries` is explicit.
-- [ ] Attempt and Submission Operation remain diagnostic internals without daily CLI
-  resource trees.
+- [ ] Resource/action Task and log viewers remain read-only, exit after validated terminal
+      observation by default, and cross retries only when `--follow-retries` is explicit;
+      flat Porcelain viewers cross retries by their documented default.
+- [ ] Attempt and Submission Operation remain diagnostic internals without top-level daily CLI
+      resource trees; bounded Task-scoped Attempt reads expose the supported inspection surface.
 - [ ] Every CLI leaf is classified as finite, raw, continuous, or compatibility diagnostic;
       raw and continuous leaves reject structured format selection before domain work begins.
 - [ ] Finite JSON and human output use the same canonical result and preserve the same exit code.
@@ -2852,9 +2862,11 @@ build/recovery for an unavailable index. Doctor exposes its lifecycle state and
 can request a rebuild after underlying damaged truth is repaired.
 
 The bounded path never falls back to scanning historical Tasks. Legacy unlimited
-listing, `top` and full Attempt detail retain their existing costs. Complete
-Task/dependency records can be large; index budgets do not promise a fixed latency
-independent of dependency fan-out or blocking storage I/O.
+listing and the continuous `top` view retain their existing costs. Task-scoped Attempt
+listing is bounded; `task attempt show` reads one numbered record directly, while
+`task log-read` bounds each byte range. Complete Task/dependency records can be large;
+index budgets do not promise a fixed latency independent of dependency fan-out or blocking
+storage I/O.
 
 ## Task list presentations and scoped progress
 
@@ -3019,3 +3031,67 @@ commands after enabling. Existing queued Tasks retain their identifiers and sche
 
 See the [operator recovery procedure](../qexp-project-recovery.md) for the preview,
 rebind, resume, confirmation and agent startup commands.
+
+## Dual-surface CLI, local submission pointer, and Task-scoped Attempt diagnostics
+
+`qexp` preserves its imperative Plumbing command surface (`submit`, `status`,
+`resolve`, `task`, `group`, `project`, `machine`, `agent`, `notifications`,
+`config`, `admin`, `init`) alongside a flat Porcelain command surface (`ps`,
+`top`, `run`, `logs`, `show`, `why`, `cancel`, `retry`, `wait`, `gpus`, `cpus`,
+`notify`, `use`). Bare `qexp` prints grouped help split between Porcelain and
+Plumbing commands without side effects. Common aliases are command-local: `--json`
+is equivalent to `--format json`, `-p` aliases `--project`, `-q` aliases `--quiet`
+where the submission commands support quiet IDs, `-y` aliases `--yes` on confirming
+mutations and initialization, and `-w` aliases `--watch` on the supported viewers.
+Raw/continuous commands (`logs`, `task logs`,
+`show --watch`, `task show --watch`, `ps --watch`, `top`, `agent run`) reject
+both `--format` and `--json` before performing domain work, while redirected
+log output preserves application bytes verbatim including non-UTF-8 sequences.
+
+After a freshly committed `submit` or `run` (never on `--dry-run`, failed
+submissions, or idempotent key replays), `qexp` serializes and atomically records
+a machine-local `@last` pointer keyed by `(MachineRuntime, project_id)` to the
+committed `task_id` (the last Task in input order for manifest batches). A local
+pointer write error warns on stderr without failing or un-committing the
+submission; resolving a missing or cleaned `@last` Task fails with
+`target_unavailable` (exit 1).
+
+Task-scoped Attempt inspection (`qexp task attempts TASK_ID`, `qexp task attempt
+show TASK_ID NUMBER`) performs bounded numeric paging and direct O(1) lookup of
+`<shared-root>/attempts/<task-id>/<number>.json`. Bounded log-range reads
+(`qexp task log-read`), read-only local reservation inspection
+(`qexp agent reservations`), explicit-Project Ready index inspection
+(`qexp admin ready inspect --project PATH`), binding convergence inspection
+(`qexp project binding`), atomic availability configuration
+(`qexp task availability set`), and context/target resolution (`qexp resolve`)
+expose stable finite JSON contracts.
+
+The flat `logs` command, `task log-read`, and the log tail in `why` read regular
+files within the selected Project’s shared `logs/` directory. They reject symlink
+references. The existing `task logs` and library readers retain support for
+custom persisted log locations.
+
+Passing `--details` on finite human observations (`show`, `ps`, `why`) adds
+Plumbing evidence and copyable Plumbing follow-up commands while emitting
+identical finite JSON to non-`--details` calls. Target resolution distinguishes
+read-only lookups (interactive TTY numbered picker for `logs`, `show`, `why`,
+`wait`) from mutations (`cancel`, `retry`, which accept exact full ID, `@last`,
+or a proven-unique ID prefix; phase handles are available for their bulk selections)
+and rejects names, substrings, globs, or incomplete/ambiguous lookups with exit 2,
+even on TTY.
+Guarded mutations freeze full IDs,
+Task revisions, and Attempt identities before confirmation, recheck them under
+authority locks, report `accepted`, `skipped`, and `failed` arrays, and exit 1
+when any target is skipped or failed (or 6 on observation failure). Multi-target
+`wait` snapshots Tasks or Group members at start under one shared deadline and
+aggregates exit codes by precedence `130 > 2 > 6 > 5 > 4 > 3 > 1 > 0`.
+
+A phase-filtered cancellation skips a Task that leaves the selected phase
+before preview or commit. If the initial batch observation fails, the command
+returns exit 6 with an `error` object and empty outcome arrays. If observation
+fails during execution, the result retains earlier outcomes and identifies
+the affected Task in `failed`.
+
+When the Task index is rebuilding, `ps` reports partial counts if the directory
+scan reaches its budget. Group wait requires a complete selection and returns
+exit 6 if its fallback scan cannot establish membership within budget.

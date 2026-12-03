@@ -839,13 +839,14 @@ def retry(
     *,
     supersede_attempt: str | None = None,
     group_selection: _GroupRetrySelection | None = None,
+    expected_check: Any = None,
 ) -> TaskRecord:
     """Queue the next Attempt after a failed or orphaned current Attempt."""
     if supersede_attempt is not None:
         if group_selection is not None:
             raise ValueError("Group retry cannot supersede an active Attempt.")
         return _retry_superseded_attempt(cfg, task_id, supersede_attempt)
-    from ..scheduler import authority_locks
+    from ..scheduler import ConditionalMutationSkipped, authority_locks
 
     initial = load_task(cfg, task_id)
     if group_selection is not None:
@@ -894,14 +895,28 @@ def retry(
             task = load_task(cfg, task_id)
             if group_selection is not None:
                 group_selection.require_current_task(task)
+            number = task.attempt_control.get("current_attempt_number")
+            current = None
+            current_error: Exception | None = None
+            if type(number) is int and number > 0:
+                try:
+                    current = AttemptRecord.from_dict(read_json(attempt_path(cfg.shared_root, task_id, number)))
+                except (FileNotFoundError, OSError, KeyError, TypeError, ValueError) as exc:
+                    current_error = exc
+            if expected_check is not None:
+                skip_reason = expected_check(task, current)
+                if skip_reason is not None:
+                    raise ConditionalMutationSkipped(skip_reason)
             reject_cleanup_blocked(cfg, task, "retried")
             if task.claim_control.get("active_claim"):
                 raise ValueError("a Task with an active claim cannot be retried.")
-            number = task.attempt_control.get("current_attempt_number")
             if number is None:
                 raise ValueError("Task has no current Attempt to retry.")
-            current_path = attempt_path(cfg.shared_root, task_id, number)
-            current = AttemptRecord.from_dict(read_json(current_path))
+            if current_error is not None:
+                raise current_error
+            if current is None:
+                current_path = attempt_path(cfg.shared_root, task_id, number)
+                current = AttemptRecord.from_dict(read_json(current_path))
             if group_selection is not None:
                 group_selection.require_current_attempt(current)
             if task.state["projection"] == "failed" and current.phase == "failed":

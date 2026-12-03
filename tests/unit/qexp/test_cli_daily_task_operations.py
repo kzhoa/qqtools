@@ -203,7 +203,7 @@ def test_finite_log_tail_handles_zero_and_last_lines(monkeypatch, tmp_path: Path
     cfg = _cfg(tmp_path)
     path = tmp_path / "attempt.log"
     path.write_bytes(b"first\nsecond\nthird\n")
-    monkeypatch.setattr(logs, "get_log_path", lambda _cfg, _task_id: path)
+    monkeypatch.setattr(logs, "get_log_path", lambda _cfg, _task_id, **kwargs: path)
 
     assert logs.read_logs(cfg, "task-1", tail_lines=0) == ""
     assert logs.read_logs(cfg, "task-1", tail_lines=2) == "second\nthird\n"
@@ -217,7 +217,7 @@ def test_finite_log_writer_preserves_invalid_utf8_for_binary_stdout(monkeypatch,
     path = tmp_path / "attempt.log"
     payload = b"before\xffafter\n"
     path.write_bytes(payload)
-    monkeypatch.setattr(logs, "get_log_path", lambda _cfg, _task_id: path)
+    monkeypatch.setattr(logs, "get_log_path", lambda _cfg, _task_id, **kwargs: path)
     stdout = BytesIO()
 
     write_log_to_stream(cfg, "task-1", stdout=stdout)
@@ -229,7 +229,7 @@ def test_public_log_writer_outputs_the_selected_log_to_stdout(monkeypatch, tmp_p
     path = tmp_path / "attempt.log"
     payload = b"first line\n" * 20 + b"last line\xff"
     path.write_bytes(payload)
-    monkeypatch.setattr(logs, "get_log_path", lambda _cfg, _task_id: path)
+    monkeypatch.setattr(logs, "get_log_path", lambda _cfg, _task_id, **kwargs: path)
 
     cfg = _cfg(tmp_path)
     write_log_to_stream(cfg, "task-1")
@@ -244,7 +244,7 @@ def test_log_writer_preserves_bytes_in_a_wrapped_binary_file(monkeypatch, tmp_pa
     path = tmp_path / "attempt.log"
     payload = b"first line\nlast line\xff"
     path.write_bytes(payload)
-    monkeypatch.setattr(logs, "get_log_path", lambda *_: path)
+    monkeypatch.setattr(logs, "get_log_path", lambda *_, **kwargs: path)
 
     with NamedTemporaryFile("w+b", dir=tmp_path) as output:
         write_log_to_stream(_cfg(tmp_path), "task-1", stdout=output)
@@ -257,7 +257,7 @@ def test_log_writer_reads_bounded_chunks_and_decodes_split_utf8(monkeypatch, tmp
     path = tmp_path / "attempt.log"
     payload = b"abc" + "雪".encode() + b"def\xe2"
     path.write_bytes(payload)
-    monkeypatch.setattr(logs, "get_log_path", lambda *_: path)
+    monkeypatch.setattr(logs, "get_log_path", lambda *_, **kwargs: path)
     monkeypatch.setattr(logs, "_LOG_CHUNK_SIZE", 4)
     original_open = Path.open
 
