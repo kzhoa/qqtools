@@ -95,6 +95,24 @@ class ProjectInventoryEntry:
 InventoryEntry = ProjectInventoryEntry
 
 
+class BindingIndex:
+    """Match only when ID and canonical root each identify the same unique row."""
+
+    def __init__(self, bindings: Iterable[Any]) -> None:
+        self._by_id: dict[str, Any] = {}
+        self._by_root: dict[Path, Any] = {}
+        for binding in bindings:
+            key, root = binding.project_id, binding.shared_root
+            self._by_id[key] = None if key in self._by_id else binding
+            self._by_root[root] = None if root in self._by_root else binding
+
+    def match(self, entry: ProjectInventoryEntry) -> tuple[Any | None, bool]:
+        binding = self._by_id.get(entry.project_id)
+        if binding is not None and self._by_root.get(entry.shared_root) is binding:
+            return binding, False
+        return None, entry.project_id in self._by_id or entry.shared_root in self._by_root
+
+
 @dataclass(frozen=True, slots=True)
 class InventoryReconciliation:
     """Observed registry and inventory view after exact-binding repair."""
@@ -109,19 +127,8 @@ class InventoryReconciliation:
 
 
 def exact_binding_for_entry(entry: ProjectInventoryEntry, bindings: Iterable[Any]) -> tuple[Any | None, bool]:
-    """Match one binding only when both Project ID and canonical root agree uniquely."""
-    values = tuple(bindings)
-    id_matches = [binding for binding in values if binding.project_id == entry.project_id]
-    root_matches = [binding for binding in values if binding.shared_root == entry.shared_root]
-    exact_matches = [
-        binding
-        for binding in values
-        if binding.project_id == entry.project_id and binding.shared_root == entry.shared_root
-    ]
-    has_conflict = bool(id_matches or root_matches) and (
-        len(exact_matches) != 1 or len(id_matches) != 1 or len(root_matches) != 1
-    )
-    return (exact_matches[0] if len(exact_matches) == 1 and not has_conflict else None), has_conflict
+    """Match one entry against a single observation of the registry."""
+    return BindingIndex(bindings).match(entry)
 
 
 def _as_runtime(runtime: Any):
@@ -252,18 +259,14 @@ def _reconcile_live_bindings(machine_runtime: Any, *, repair: bool, runtime_id: 
     blockers = ["project_registration_transition_pending"] if not repair and pending_project is not None else []
     runtime_root = str(machine_runtime.root)
 
+    # decode_inventory enforces uniqueness of both IDs and roots.
+    positions = {entry.project_id: i for i, entry in enumerate(entries)}
+    roots = {entry.shared_root for entry in entries}
     for binding in bindings:
-        id_matches = [entry for entry in entries if entry.project_id == binding.project_id]
-        root_matches = [entry for entry in entries if entry.shared_root == binding.shared_root]
-        exact_matches = [
-            entry
-            for entry in entries
-            if entry.project_id == binding.project_id and entry.shared_root == binding.shared_root
-        ]
-        if len(exact_matches) != 1 or len(id_matches) != 1 or len(root_matches) != 1:
-            blockers.append(
-                "inventory_identity_path_conflict" if id_matches or root_matches else "inventory_entry_missing"
-            )
+        position = positions.get(binding.project_id)
+        if position is None or entries[position].shared_root != binding.shared_root:
+            conflict = position is not None or binding.shared_root in roots
+            blockers.append("inventory_identity_path_conflict" if conflict else "inventory_entry_missing")
             continue
         if (
             binding.runtime_instance_id != runtime_id
@@ -273,7 +276,7 @@ def _reconcile_live_bindings(machine_runtime: Any, *, repair: bool, runtime_id: 
         ):
             blockers.append("binding_identity_changed")
             continue
-        entry = exact_matches[0]
+        entry = entries[position]
         if binding.project_id == pending_project:
             continue
         if entry.enabled == binding.enabled:
@@ -286,7 +289,7 @@ def _reconcile_live_bindings(machine_runtime: Any, *, repair: bool, runtime_id: 
             entry.name_override,
             _canonical_paths=True,
         )
-        next_entries[next_entries.index(entry)] = updated
+        next_entries[position] = updated
 
     changed = next_entries != entries
     if changed and not repair:
@@ -307,13 +310,7 @@ def _reconcile_live_bindings(machine_runtime: Any, *, repair: bool, runtime_id: 
                 pass
 
     is_converged = not blockers and all(
-        (binding.project_id, binding.shared_root) in {(entry.project_id, entry.shared_root) for entry in entries}
-        and next(
-            entry.enabled
-            for entry in entries
-            if entry.project_id == binding.project_id and entry.shared_root == binding.shared_root
-        )
-        == binding.enabled
+        entries[positions[binding.project_id]].enabled == binding.enabled
         for binding in bindings
         if binding.project_id != pending_project
     )
@@ -371,8 +368,9 @@ def inventory_status(runtime: Any) -> dict[str, Any]:
             revision, entries = load_inventory(machine_runtime)
             registry_revision, bindings = machine_runtime.load_registry_uncached()
     result: list[dict[str, Any]] = []
+    binding_index = BindingIndex(bindings)
     for entry in entries:
-        binding, conflict = exact_binding_for_entry(entry, bindings)
+        binding, conflict = binding_index.match(entry)
         mount_available = entry.shared_root.is_dir()
         if conflict:
             state = "conflicting"
@@ -432,6 +430,7 @@ __all__ = [
     "ProjectInventoryEntry",
     "canonical_shared_root",
     "ensure_inventory",
+    "BindingIndex",
     "exact_binding_for_entry",
     "find_inventory_entries",
     "inventory_payload",

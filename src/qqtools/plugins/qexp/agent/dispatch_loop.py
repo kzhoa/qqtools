@@ -74,7 +74,7 @@ from .helpers import (
     _working_directory_reason,
 )
 from .idle_job_demand import idle_job_capacity_key
-from .inventory import InventoryReconciliation, exact_binding_for_entry
+from .inventory import BindingIndex, InventoryReconciliation
 from .launch_handoff import _LaunchHandoffBatch
 from .launch_handoff import _PendingLaunchHandoff as _PendingLaunchHandoff
 from .primary_demand import PrimaryDemandProbe, probe_primary_demand
@@ -153,12 +153,11 @@ def _enablement_reconciliation_probe(
     findings: list[dict[str, object]] = []
     mirror_incomplete = "inventory_mirror_incomplete" in reconciliation.blockers
     mirror_reason = "inventory_mirror_incomplete" if mirror_incomplete else "enablement_mirror_diverged"
+    binding_index = BindingIndex(reconciliation.bindings)
     entries_by_exact_binding = {(entry.project_id, entry.shared_root): entry for entry in reconciliation.entries}
     for binding in reconciliation.bindings:
         entry = entries_by_exact_binding.get((binding.project_id, binding.shared_root))
-        _exact_binding, conflict = (
-            exact_binding_for_entry(entry, reconciliation.bindings) if entry is not None else (None, True)
-        )
+        _exact_binding, conflict = binding_index.match(entry) if entry is not None else (None, True)
         if entry is not None and not conflict and entry.enabled == binding.enabled:
             continue
         identity: dict[str, object] = {
@@ -587,8 +586,16 @@ def dispatch_machine_cycle_locked(
         try:
             store = SchedulerDiagnosticStore(runtime)
             store.recover()
+            snapshot = diagnostics.snapshot()
+            executor_transport = getattr(runtime, "project_io_executor", None)
+            if isinstance(executor_transport, ProjectIOExecutor):
+                # Startup metrics cover all turns since executor creation, including
+                # launches between the sampled scheduler diagnostic publications.
+                startup = executor_transport.start_diagnostics.snapshot()
+                for key in ("counters", "timings"):
+                    snapshot[key] = {**startup[key], **snapshot[key]}
             checkpoint = store.publish_cycle(
-                counters=diagnostics.snapshot(),
+                counters=snapshot,
                 timings=None,
                 probes=runtime.last_scheduler_diagnostic_probes,
                 working_set=runtime.working_set.snapshot(),
@@ -1742,7 +1749,6 @@ def _dispatch_machine_cycle_locked(
         registered = service_filter
     _activate_due_maintenance_retries(runtime, registered)
     resident_bindings = runtime.working_set.resident_bindings(service_filter)
-    isolated_mode = project_io_controller is not None
     validated_configs = (
         project_io_controller.advance_binding_validation(resident_bindings, registry_revision)
         if project_io_controller is not None
@@ -1771,9 +1777,7 @@ def _dispatch_machine_cycle_locked(
         launch_batch.poll(isolated=True)
         if getattr(runtime, "pending_launch_handoffs", {}):
             runtime.last_cycle_had_demand = True
-    if isolated_mode:
         runtime.last_cycle_validated_project_ids = frozenset(validated_configs)
-    if isolated_mode:
         resident_supervised = list(resident_bindings)
     else:
         resident_supervised = [
@@ -1822,21 +1826,6 @@ def _dispatch_machine_cycle_locked(
         binding.project_id: runtime.working_set.begin_turn(binding, "maintenance") for binding in supervised
     }
     for binding in supervised:
-        if isolated_mode:
-            cfg = validated_configs.get(binding.project_id)
-            if cfg is None:
-                results.append(
-                    {
-                        "project_id": binding.project_id,
-                        "launched": [],
-                        "status": "binding_validation_pending",
-                    }
-                )
-                continue
-            readable[binding.project_id] = cfg
-            readable_bindings[binding.project_id] = binding
-            runtime.last_cycle_consumed_binding = True
-            continue
         if not binding.enabled and runtime.binding_state(binding) != "draining":
             continue
         if not runtime.binding_write_eligible(binding, renew=True):

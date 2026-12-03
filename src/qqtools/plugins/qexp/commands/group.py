@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import errno
+import json
 import os
-from collections.abc import Callable
+import stat
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import nullcontext
+from itertools import islice
 from pathlib import Path
 from typing import Any, Literal
 
@@ -21,6 +25,7 @@ from ..runtime.claims import archive_claim
 from ..runtime.directory_capture import read_directory_entry
 from ..runtime.group_activity import record_group_activity, require_activity_writer, wake_group
 from ..runtime.group_discovery.changes import record_task_change
+from ..runtime.group_discovery.coverage import GroupCoverage
 from ..runtime.group_namespace import (
     GroupNotPublished,
     group_visibility,
@@ -36,7 +41,7 @@ from ..runtime.operation_store import (
     locate_operation_path,
     write_active_operation,
 )
-from ..runtime.paths import attempt_path, group_path, shared_paths, submission_path
+from ..runtime.paths import attempt_path, group_path, shared_paths, submission_path, task_path
 from ..runtime.project_activation import project_activation_transaction
 from ..runtime.ready import (
     primary_projection_routes_for_group,
@@ -64,7 +69,7 @@ from ..runtime.store import atomic_replace, check_mutation_fence, iter_json, rea
 from ..runtime.submission import finalize_submission_group, reconcile_submission
 from ..runtime.tasks import load_task, save_task
 from .group_cancel import advance_indexed_cancel, initialize_cancel_discovery
-from .task import has_cleanup_operation, is_cleanup_blocked, retry
+from .task import _GroupRetrySelection, has_cleanup_operation, is_cleanup_blocked, retry
 from .worker_removal import (
     WORKER_REMOVE_TYPE,
     begin_worker_removal_locked,
@@ -1254,13 +1259,148 @@ def add_confirmed_primary_worker(
         return "applied"
 
 
+# Certifying a locator revalidates its source receipt and several backing files.
+# Prefer sequential Task reads unless the Project is much larger than the Group.
+_TASKS_PER_CERTIFIED_RETRY_MEMBER = 64
+
+
+def _read_retry_task(path: Path) -> TaskRecord | None:
+    """Select the same regular Task files through both membership paths."""
+    try:
+        with open(path, encoding="utf-8", opener=_open_retry_task) as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                return None
+            value = json.load(handle)
+    except (FileNotFoundError, IsADirectoryError):
+        return None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return None
+        raise
+    if not isinstance(value, dict):
+        raise ValueError(f"Expected JSON object at {path}.")
+    return TaskRecord.from_dict(value)
+
+
+def _open_retry_task(path: str, flags: int) -> int:
+    return os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+
+
+class _GroupRetryCoverageUnavailable(Exception):
+    """The authoritative Task scan is needed for Group retry selection."""
+
+
+def _covered_group_retry_tasks(cfg: RootConfig, name: str, high_watermark: int) -> Iterator[TaskRecord]:
+    if high_watermark == 0:
+        return
+    try:
+        # Sample names only. Large Projects stop as soon as the index is worthwhile.
+        threshold = high_watermark * _TASKS_PER_CERTIFIED_RETRY_MEMBER
+        with os.scandir(shared_paths(cfg.shared_root)["tasks"]) as entries:
+            if next(islice(entries, threshold - 1, threshold), None) is None:
+                raise _GroupRetryCoverageUnavailable
+        coverage = GroupCoverage(cfg.shared_root, name)
+        # Binding rejects legacy namespaces before opening the coverage lock.
+        # An absent directory needs a Task scan without initializing coverage.
+        if not coverage.directory.is_dir():
+            raise _GroupRetryCoverageUnavailable
+        status = coverage.status()
+        if not status.is_complete or status.tail != high_watermark or status.prefix != high_watermark:
+            raise _GroupRetryCoverageUnavailable
+        for sequence in range(1, high_watermark + 1):
+            member = coverage.read_member(sequence)
+            if member.sequence != sequence:
+                raise _GroupRetryCoverageUnavailable
+            task = _read_retry_task(task_path(cfg.shared_root, member.task_id))
+            if task is None:
+                # Cleaned Tasks leave their certified membership locators behind.
+                continue
+            if (
+                task.task_id != member.task_id
+                or task.group_name != name
+                or type(task.group_membership_sequence) is not int
+                or task.group_membership_sequence != sequence
+                or task.submission_operation_id != member.operation_id
+            ):
+                raise _GroupRetryCoverageUnavailable
+            yield task
+    except (OSError, KeyError, TypeError, ValueError, RuntimeError, AttributeError) as exc:
+        raise _GroupRetryCoverageUnavailable from exc
+
+
+def _scan_group_retry_tasks(cfg: RootConfig) -> Iterator[TaskRecord]:
+    for task_file in iter_json(shared_paths(cfg.shared_root)["tasks"]):
+        task = _read_retry_task(task_file)
+        if task is not None:
+            yield task
+
+
+def _select_group_retries(
+    cfg: RootConfig, name: str, high_watermark: int, tasks: Iterable[TaskRecord]
+) -> tuple[list[_GroupRetrySelection], dict[str, list[str]]]:
+    selected: list[_GroupRetrySelection] = []
+    skipped: dict[str, list[str]] = {"blocked": [], "orphaned": [], "other": []}
+    for task in tasks:
+        membership_sequence = task.group_membership_sequence
+        if (
+            task.group_name != name
+            or type(membership_sequence) is not int
+            or membership_sequence < 1
+            or membership_sequence > high_watermark
+        ):
+            continue
+        projection = task.state["projection"]
+        if projection not in {"failed", "blocked"}:
+            skipped["other"].append(task.task_id)
+            continue
+        current_attempt = None
+        current_attempt_number = task.attempt_control.get("current_attempt_number")
+        current_attempt_id = task.attempt_control.get("current_attempt_id")
+        if type(current_attempt_number) is int and current_attempt_number > 0:
+            try:
+                attempt = AttemptRecord.from_dict(
+                    read_json(attempt_path(cfg.shared_root, task.task_id, current_attempt_number))
+                )
+            except (OSError, KeyError, TypeError, ValueError):
+                pass
+            else:
+                if (
+                    attempt.task_id == task.task_id
+                    and type(attempt.attempt_number) is int
+                    and attempt.attempt_number == current_attempt_number
+                    and current_attempt_id in (None, attempt.attempt_id)
+                ):
+                    current_attempt = attempt
+
+        if projection == "blocked":
+            classification = (
+                "orphaned" if current_attempt is not None and current_attempt.phase == "orphaned" else "blocked"
+            )
+            skipped[classification].append(task.task_id)
+        elif current_attempt is not None and current_attempt.phase == "failed":
+            selected.append(
+                _GroupRetrySelection(
+                    task_id=task.task_id,
+                    group_name=name,
+                    membership_sequence=membership_sequence,
+                    submission_operation_id=task.submission_operation_id,
+                    task_revision=task.meta["revision"],
+                    attempt_number=current_attempt.attempt_number,
+                    attempt_id=current_attempt.attempt_id,
+                    task_attempt_id=current_attempt_id,
+                )
+            )
+        else:
+            skipped["other"].append(task.task_id)
+    return selected, skipped
+
+
 def group_retry_failed(cfg: RootConfig, name: str) -> dict[str, Any]:
     """Retry the current failed Tasks in a Group and classify skipped work.
 
-    Group membership is selected while the Group writer fence is held.  The
-    selected Task and Attempt revisions are then rechecked after releasing the
-    Group fence, because ``retry`` owns the complete schema/Group/Task lock
-    sequence and must not be called while a Group lock is held.
+    Group membership is selected under the Group writer fence. Each retry
+    revalidates the selected Task revision and Attempt identity under the
+    retry transaction's authority locks.
     """
     name = validate_group_name(name) or name
     _finalize_pending_submission_before_group_mutation(cfg, name, group_path(cfg.shared_root, name))
@@ -1268,96 +1408,34 @@ def group_retry_failed(cfg: RootConfig, name: str) -> dict[str, Any]:
     # Each entry is the authoritative snapshot at one Group revision.  The
     # snapshot keeps retry from expanding to Tasks added after selection and
     # lets a concurrent Task transition be reported as ``other``.
-    selected: list[dict[str, Any]] = []
     retried_task_ids: list[str] = []
-    skipped: dict[str, list[str]] = {"blocked": [], "orphaned": [], "other": []}
     with group_record_writer_lock(cfg, name):
         group_data = read_group(cfg.shared_root, name)
         normalize_group_record(group_data)
         group = group_data["group"]
         if group.get("name") != name:
             raise ValueError(f"Group record name does not match requested Group {name!r}.")
-        selection_revision = group_data["meta"].get("revision")
-        if type(selection_revision) is not int or selection_revision < 1:
+        group_revision = group_data["meta"].get("revision")
+        if type(group_revision) is not int or group_revision < 1:
             raise ValueError("Group revision is invalid.")
         next_membership_sequence = group.get("next_membership_sequence")
         if type(next_membership_sequence) is not int or next_membership_sequence < 1:
             raise ValueError("Group membership sequence is invalid.")
         membership_high_watermark = next_membership_sequence - 1
 
-        for task_file in iter_json(shared_paths(cfg.shared_root)["tasks"]):
-            task = TaskRecord.from_dict(read_json(task_file))
-            membership_sequence = task.group_membership_sequence
-            if (
-                task.group_name != name
-                or type(membership_sequence) is not int
-                or membership_sequence < 1
-                or membership_sequence > membership_high_watermark
-            ):
-                continue
-            current_attempt = None
-            current_attempt_number = task.attempt_control.get("current_attempt_number")
-            current_attempt_id = task.attempt_control.get("current_attempt_id")
-            if current_attempt_number is not None:
-                try:
-                    current_attempt = AttemptRecord.from_dict(
-                        read_json(attempt_path(cfg.shared_root, task.task_id, current_attempt_number))
-                    )
-                except (FileNotFoundError, OSError, KeyError, TypeError, ValueError):
-                    current_attempt = None
-
-            if task.state["projection"] == "blocked":
-                if (
-                    current_attempt is not None
-                    and (current_attempt_id is None or current_attempt_id == current_attempt.attempt_id)
-                    and current_attempt.phase == "orphaned"
-                ):
-                    skipped["orphaned"].append(task.task_id)
-                else:
-                    skipped["blocked"].append(task.task_id)
-                continue
-            if (
-                task.state["projection"] != "failed"
-                or current_attempt is None
-                or (current_attempt_id is not None and current_attempt_id != current_attempt.attempt_id)
-                or current_attempt.phase != "failed"
-            ):
-                skipped["other"].append(task.task_id)
-                continue
-            selected.append(
-                {
-                    "task_id": task.task_id,
-                    "task_revision": task.meta["revision"],
-                    "group_membership_sequence": membership_sequence,
-                    "attempt_number": current_attempt_number,
-                    "attempt_id": current_attempt.attempt_id,
-                    "group_revision": selection_revision,
-                }
-            )
-
-    for selection in sorted(selected, key=lambda item: item["task_id"]):
-        task_id = selection["task_id"]
         try:
-            current_task = load_task(cfg, task_id)
-            current_attempt_number = current_task.attempt_control.get("current_attempt_number")
-            current_attempt_id = current_task.attempt_control.get("current_attempt_id")
-            if (
-                current_task.group_name != name
-                or current_task.group_membership_sequence != selection["group_membership_sequence"]
-                or current_task.meta["revision"] != selection["task_revision"]
-                or current_task.state["projection"] != "failed"
-                or current_attempt_number != selection["attempt_number"]
-                or (current_attempt_id is not None and current_attempt_id != selection["attempt_id"])
-            ):
-                skipped["other"].append(task_id)
-                continue
-            current_attempt = AttemptRecord.from_dict(
-                read_json(attempt_path(cfg.shared_root, task_id, current_attempt_number))
+            selected, skipped = _select_group_retries(
+                cfg, name, membership_high_watermark, _covered_group_retry_tasks(cfg, name, membership_high_watermark)
             )
-            if current_attempt.attempt_id != selection["attempt_id"] or current_attempt.phase != "failed":
-                skipped["other"].append(task_id)
-                continue
-            retry(cfg, task_id)
+        except _GroupRetryCoverageUnavailable:
+            selected, skipped = _select_group_retries(
+                cfg, name, membership_high_watermark, _scan_group_retry_tasks(cfg)
+            )
+
+    for selection in sorted(selected, key=lambda item: item.task_id):
+        task_id = selection.task_id
+        try:
+            retry(cfg, task_id, group_selection=selection)
         except (FileNotFoundError, OSError, KeyError, TypeError, ValueError, RuntimeError):
             # A concurrent transition is deliberately not reclassified as a
             # newly eligible blocked/orphaned Task.
@@ -1365,9 +1443,7 @@ def group_retry_failed(cfg: RootConfig, name: str) -> dict[str, Any]:
         else:
             # ``retry`` only returns after its own authoritative transition.
             # Keep the result deterministic even if the Task list was not.
-            selected_task_id = task_id
-            if selected_task_id not in retried_task_ids:
-                retried_task_ids.append(selected_task_id)
+            retried_task_ids.append(task_id)
 
     retried_task_ids.sort()
     for task_ids in skipped.values():

@@ -100,12 +100,43 @@ def _require_migration_json_io_authorization() -> None:
         raise RuntimeError("migration callbacks must use UpgradeContext.storage for JSON I/O")
 
 
+def persisted_json_bytes(value: dict[str, Any]) -> bytes:
+    """Encode one JSON record exactly as ``atomic_replace`` persists it."""
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2).encode("utf-8")
+
+
 @diagnostic_span("store.atomic_replace")
 def atomic_replace(
     path: Path,
     value: dict[str, Any],
     *,
     before_replace: Callable[[os.stat_result], None] | None = None,
+    on_persisted_bytes: Callable[[bytes], None] | None = None,
+    io_step_observer: Callable[[str], None] | None = None,
+) -> os.stat_result | None:
+    return _atomic_replace_json(
+        path,
+        lambda: persisted_json_bytes(value),
+        before_replace=before_replace,
+        on_persisted_bytes=on_persisted_bytes,
+        io_step_observer=io_step_observer,
+    )
+
+
+@diagnostic_span("store.atomic_replace")
+def atomic_replace_encoded_json(
+    path: Path, encoded: bytes, *, before_replace: Callable[[os.stat_result], None] | None = None
+) -> os.stat_result | None:
+    """Persist bytes from persisted_json_bytes after the caller has admitted their exact size."""
+    return _atomic_replace_json(path, lambda: encoded, before_replace=before_replace)
+
+
+def _atomic_replace_json(
+    path: Path,
+    encode: Callable[[], bytes],
+    *,
+    before_replace: Callable[[os.stat_result], None] | None = None,
+    on_persisted_bytes: Callable[[bytes], None] | None = None,
     io_step_observer: Callable[[str], None] | None = None,
 ) -> os.stat_result | None:
     _require_migration_json_io_authorization()
@@ -119,7 +150,7 @@ def atomic_replace(
     try:
         check_mutation_fence(path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2).encode("utf-8")
+        encoded = encode()
         fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
         with os.fdopen(fd, "wb") as handle:
             if io_step_observer is not None:
@@ -176,6 +207,8 @@ def atomic_replace(
             )
             raise AtomicReplaceError(stage, failure).with_traceback(failure_traceback) from failure
         raise failure.with_traceback(failure_traceback)
+    if result is not None and on_persisted_bytes is not None:
+        on_persisted_bytes(encoded)
     return result
 
 
@@ -268,7 +301,7 @@ def read_json_limited(
 
 def json_encoded_size(value: dict[str, Any]) -> int:
     """Return the exact byte size used by atomic JSON persistence."""
-    return len(json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2).encode("utf-8"))
+    return len(persisted_json_bytes(value))
 
 
 def require_json_size(value: dict[str, Any], *, max_bytes: int, record_type: str) -> None:
@@ -295,7 +328,7 @@ def create_if_absent(path: Path, value: dict[str, Any]) -> None:
     except FileExistsError as exc:
         raise CASConflict(f"Record already exists: {path}") from exc
     try:
-        encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2).encode("utf-8")
+        encoded = persisted_json_bytes(value)
         os.write(fd, encoded)
         with diagnostic_span("store.fsync"):
             os.fsync(fd)

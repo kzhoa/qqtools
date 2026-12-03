@@ -15,12 +15,7 @@ from ..runtime.store import read_json, read_json_limited
 from .config import load_agent_config
 from .context import MachineRuntime
 from .helpers import _active_machine_identity
-from .inventory import (
-    InventoryReconciliation,
-    ProjectInventoryEntry,
-    exact_binding_for_entry,
-    reconcile_live_bindings_locked,
-)
+from .inventory import BindingIndex, InventoryReconciliation, ProjectInventoryEntry, reconcile_live_bindings_locked
 from .snapshot_publication_health import observation_freshness
 
 DEFAULT_START_TIMEOUT_SECONDS = 30.0
@@ -183,9 +178,10 @@ def capture_readiness_snapshot(runtime: MachineRuntime | str | Path | None) -> d
             "inventory_converged": False,
         }
     bindings = reconciliation.bindings
+    binding_index = BindingIndex(bindings)
     enabled_ids = {binding.project_id for binding in bindings if binding.enabled}
     for entry in reconciliation.entries:
-        binding, conflict = exact_binding_for_entry(entry, bindings)
+        binding, conflict = binding_index.match(entry)
         if conflict and entry.enabled:
             enabled_ids.add(entry.project_id)
         elif binding is None and entry.enabled:
@@ -320,6 +316,7 @@ def evaluate_readiness(runtime: MachineRuntime | str | Path | None, snapshot: di
         reconciled = []
     reconciled_ids = set(item for item in reconciled if isinstance(item, str))
     bindings = reconciliation.bindings
+    binding_index = BindingIndex(bindings)
     bindings_by_project = {binding.project_id: binding for binding in bindings}
     for project_id in snapshot.get("project_ids", []):
         entry = entry_map.get(project_id)
@@ -328,13 +325,13 @@ def evaluate_readiness(runtime: MachineRuntime | str | Path | None, snapshot: di
         if entry is None:
             project.update(status="conflicting", reason="inventory_entry_removed")
         elif binding is None:
-            _binding, conflict = exact_binding_for_entry(entry, bindings)
+            _binding, conflict = binding_index.match(entry)
             project.update(
                 status="conflicting" if conflict else "inventory_only",
                 reason="identity_path_conflict" if conflict else "not_registered",
             )
         else:
-            exact_binding, conflict = exact_binding_for_entry(entry, bindings)
+            exact_binding, conflict = binding_index.match(entry)
             if conflict or exact_binding != binding:
                 project.update(status="conflicting", reason="identity_path_conflict")
                 projects.append(project)

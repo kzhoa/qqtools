@@ -89,6 +89,7 @@ from .state import (
 from .traversal import (
     ReadyCursor,
     ReadyPeek,
+    ReadyTraversalBatch,
     compare_and_commit_ready_cursor,
     iter_ready_marker_refs,
     load_ready_cursor,
@@ -120,6 +121,7 @@ __all__ = [
     "ReadyPeek",
     "ReadyProbeBudgetExhausted",
     "ReadyScope",
+    "ReadyTraversalBatch",
     "DIAGNOSTIC_VERSION",
     "CHECK_REGISTRY",
     "MAX_REASON_BYTES",

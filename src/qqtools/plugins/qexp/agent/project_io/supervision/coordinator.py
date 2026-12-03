@@ -3446,6 +3446,106 @@ class AttemptSupervisionCoordinator:
         """Advance the machine-local orphan recovery lane."""
         return self._orphan_recovery.advance(bindings, registry_revision)
 
+    def _advance_termination_commit_proofs(
+        self,
+        selected_candidates: Mapping[tuple[str, str], _TerminationCandidate],
+        selected_projects: set[str],
+        registry_revision: int,
+    ) -> None:
+        commit_requests: dict[str, Mapping[str, Any]] = {}
+        commit_candidates: dict[str, _TerminationCandidate] = {}
+        for key, candidate in selected_candidates.items():
+            if (
+                candidate.binding.project_id not in selected_projects
+                or candidate.decision is None
+                or is_deadline_only_decision(candidate.decision)
+            ):
+                continue
+            has_durable_commit = candidate.decision.get("shared_commitment") == "committed"
+            if candidate.pending_commit is None and (candidate.commit_evidence is not None or has_durable_commit):
+                continue
+            request = _termination_commit_parameters(candidate)
+            if request is None:
+                continue
+            if candidate.pending_commit is not None and dict(candidate.pending_commit) != dict(request):
+                self._termination_candidates.pop(key, None)
+                continue
+            commit_requests[candidate.binding.project_id] = request
+            commit_candidates[candidate.binding.project_id] = candidate
+        commit_results: Mapping[str, Mapping[str, Any]] = {}
+        if commit_requests:
+            commit_bindings = [commit_candidates[project_id].binding for project_id in commit_requests]
+            try:
+                commit_results = self.controller.advance_authority_termination_commits(
+                    commit_bindings,
+                    registry_revision,
+                    commit_requests,
+                )
+            except _TERMINATION_SOURCE_ERRORS:
+                commit_results = {}
+        for project_id, evidence in commit_results.items():
+            candidate = commit_candidates.get(project_id)
+            if candidate is None:
+                continue
+            if _termination_commit_proof(evidence, candidate):
+                candidate.commit_evidence = dict(evidence)
+                candidate.pending_commit = None
+            elif isinstance(evidence, Mapping) and evidence.get("outcome") in {"stale", "invalid"}:
+                self._termination_candidates.pop(self._termination_key(candidate), None)
+
+    def _advance_termination_retirement_proofs(
+        self,
+        selected_candidates: Mapping[tuple[str, str], _TerminationCandidate],
+        registry_revision: int,
+    ) -> None:
+        retirement_requests: dict[str, Mapping[str, Any]] = {}
+        retirement_candidates: dict[str, _TerminationCandidate] = {}
+        for key, candidate in selected_candidates.items():
+            if (
+                key not in self._termination_candidates
+                or not is_deadline_only_decision(candidate.decision)
+                or candidate.retirement is None
+                or candidate.retirement.get("state") == "retired"
+            ):
+                continue
+            request = _termination_retirement_parameters(candidate)
+            if request is None:
+                continue
+            retirement_requests[candidate.binding.project_id] = request
+            retirement_candidates[candidate.binding.project_id] = candidate
+        retirement_results: Mapping[str, Mapping[str, Any]] = {}
+        if retirement_requests:
+            try:
+                retirement_results = self.controller.advance_authority_termination_commits(
+                    [candidate.binding for candidate in retirement_candidates.values()],
+                    registry_revision,
+                    retirement_requests,
+                )
+            except _TERMINATION_SOURCE_ERRORS:
+                retirement_results = {}
+        for project_id, evidence in retirement_results.items():
+            candidate = retirement_candidates.get(project_id)
+            if candidate is None:
+                continue
+            if _termination_retirement_proof(evidence, candidate):
+                paths = machine_project_paths(self.runtime.root, candidate.binding.project_id)
+                outcome = self._finish_timeout_decision_retirement(candidate, paths, evidence)
+                if outcome == "invalid":
+                    self._termination_candidates.pop(self._termination_key(candidate), None)
+                elif outcome == "applied":
+                    self._termination_candidates.pop(self._termination_key(candidate), None)
+            elif isinstance(evidence, Mapping) and evidence.get("outcome") in {"stale", "invalid"}:
+                # Keep an exact suppressed receipt for replay diagnostics; a
+                # stale shared result is not permission to touch successors.
+                candidate.source_revisions = None
+                candidate.convergence = TerminationConvergence(
+                    "repairable",
+                    "timeout_decision_retirement_pending",
+                    None,
+                    process_absent=False,
+                    reservation_settled=False,
+                )
+
     def advance_terminations(
         self,
         bindings: Sequence[ProjectBinding],
@@ -3459,11 +3559,10 @@ class AttemptSupervisionCoordinator:
         signatures = [_authority_binding_signature(binding, registry_revision) for binding in eligible]
         current_signatures = set(signatures)
         binding_by_project = {binding.project_id: binding for binding in eligible}
+        candidate_signatures = {candidate.binding_signature for candidate in self._termination_candidates.values()}
         for signature in tuple(self._termination_states):
             state = self._termination_states[signature]
-            has_candidate = any(
-                candidate.binding_signature == signature for candidate in self._termination_candidates.values()
-            )
+            has_candidate = signature in candidate_signatures
             if signature not in current_signatures or (state.process_scan_complete and not has_candidate):
                 self._termination_states.pop(signature).close()
         for key, candidate in tuple(self._termination_candidates.items()):
@@ -3505,13 +3604,8 @@ class AttemptSupervisionCoordinator:
             candidate.binding = binding
 
         # Recover executor requests first so a restart can pin an exact process.
-        selected_candidates: dict[tuple[str, str], _TerminationCandidate] = {
-            key: candidate
-            for key, candidate in self._termination_candidates.items()
-            if candidate.binding.project_id in selected_projects
-        }
         self._recover_termination_requests(self._termination_candidates, binding_by_project, registry_revision)
-        selected_candidates = {
+        selected_candidates: dict[tuple[str, str], _TerminationCandidate] = {
             key: candidate
             for key, candidate in self._termination_candidates.items()
             if candidate.binding.project_id in selected_projects
@@ -3863,94 +3957,8 @@ class AttemptSupervisionCoordinator:
             elif result == "deferred":
                 continue
 
-        commit_requests: dict[str, Mapping[str, Any]] = {}
-        commit_candidates: dict[str, _TerminationCandidate] = {}
-        for key, candidate in selected_candidates.items():
-            if (
-                candidate.binding.project_id not in selected_projects
-                or candidate.decision is None
-                or is_deadline_only_decision(candidate.decision)
-            ):
-                continue
-            has_durable_commit = candidate.decision.get("shared_commitment") == "committed"
-            if candidate.pending_commit is None and (candidate.commit_evidence is not None or has_durable_commit):
-                continue
-            request = _termination_commit_parameters(candidate)
-            if request is None:
-                continue
-            if candidate.pending_commit is not None and dict(candidate.pending_commit) != dict(request):
-                self._termination_candidates.pop(key, None)
-                continue
-            commit_requests[candidate.binding.project_id] = request
-            commit_candidates[candidate.binding.project_id] = candidate
-        commit_results: Mapping[str, Mapping[str, Any]] = {}
-        if commit_requests:
-            commit_bindings = [commit_candidates[project_id].binding for project_id in commit_requests]
-            try:
-                commit_results = self.controller.advance_authority_termination_commits(
-                    commit_bindings,
-                    registry_revision,
-                    commit_requests,
-                )
-            except _TERMINATION_SOURCE_ERRORS:
-                commit_results = {}
-        for project_id, evidence in commit_results.items():
-            candidate = commit_candidates.get(project_id)
-            if candidate is None:
-                continue
-            if _termination_commit_proof(evidence, candidate):
-                candidate.commit_evidence = dict(evidence)
-                candidate.pending_commit = None
-            elif isinstance(evidence, Mapping) and evidence.get("outcome") in {"stale", "invalid"}:
-                self._termination_candidates.pop(self._termination_key(candidate), None)
-
-        retirement_requests: dict[str, Mapping[str, Any]] = {}
-        retirement_candidates: dict[str, _TerminationCandidate] = {}
-        for key, candidate in selected_candidates.items():
-            if (
-                key not in self._termination_candidates
-                or not is_deadline_only_decision(candidate.decision)
-                or candidate.retirement is None
-                or candidate.retirement.get("state") == "retired"
-            ):
-                continue
-            request = _termination_retirement_parameters(candidate)
-            if request is None:
-                continue
-            retirement_requests[candidate.binding.project_id] = request
-            retirement_candidates[candidate.binding.project_id] = candidate
-        retirement_results: Mapping[str, Mapping[str, Any]] = {}
-        if retirement_requests:
-            try:
-                retirement_results = self.controller.advance_authority_termination_commits(
-                    [candidate.binding for candidate in retirement_candidates.values()],
-                    registry_revision,
-                    retirement_requests,
-                )
-            except _TERMINATION_SOURCE_ERRORS:
-                retirement_results = {}
-        for project_id, evidence in retirement_results.items():
-            candidate = retirement_candidates.get(project_id)
-            if candidate is None:
-                continue
-            if _termination_retirement_proof(evidence, candidate):
-                paths = machine_project_paths(self.runtime.root, candidate.binding.project_id)
-                outcome = self._finish_timeout_decision_retirement(candidate, paths, evidence)
-                if outcome == "invalid":
-                    self._termination_candidates.pop(self._termination_key(candidate), None)
-                elif outcome == "applied":
-                    self._termination_candidates.pop(self._termination_key(candidate), None)
-            elif isinstance(evidence, Mapping) and evidence.get("outcome") in {"stale", "invalid"}:
-                # Keep an exact suppressed receipt for replay diagnostics; a
-                # stale shared result is not permission to touch successors.
-                candidate.source_revisions = None
-                candidate.convergence = TerminationConvergence(
-                    "repairable",
-                    "timeout_decision_retirement_pending",
-                    None,
-                    process_absent=False,
-                    reservation_settled=False,
-                )
+        self._advance_termination_commit_proofs(selected_candidates, selected_projects, registry_revision)
+        self._advance_termination_retirement_proofs(selected_candidates, registry_revision)
 
         # Advance one nonblocking local signal step only after exact commit proof.
         for key, candidate in tuple(selected_candidates.items()):

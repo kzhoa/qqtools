@@ -362,6 +362,27 @@ def maintain_scheduler_diagnostics(
         current_identity = _verified_agent(runtime, runtime_id)
         return instance_id if current_identity == identity and not stop_event.is_set() else None
 
+    _maintain_recovery(runtime, instance_id, runtime_id, stop_event, owner)
+
+    # The existing machine-local maintenance thread can now service immutable history.
+    from .scheduler_history_compaction import compact, migrate_history
+
+    store = SchedulerDiagnosticStore(runtime)
+    try:
+        migrate_history(store, lambda: owner() == instance_id)
+    except _READ_ERRORS:
+        pass
+    while not stop_event.is_set():
+        try:
+            progressed = compact(store, lambda: owner() == instance_id)
+        except _READ_ERRORS:
+            progressed = False
+        stop_event.wait(1.0 if progressed else 60.0)
+
+
+def _maintain_recovery(
+    runtime: MachineRuntime, instance_id: str, runtime_id: str, stop_event: Event, owner: Callable[[], str | None]
+) -> None:
     blocked_delay = 1.0
     lock_misses = 0
     unpublished_retired = 0

@@ -10,6 +10,26 @@ archived_at:
 This guide is for an existing qexp project rooted at `PROJECT_ROOT` (for example,
 `/mnt/share/myproject/.qexp`). Run commands with its explicit Project path.
 
+## Machine-local diagnostic history upgrade in 1.3.35
+
+Upgrade qqtools on one machine and run `qexp agent restart` there. Restart
+stops the previous local agent before starting the patched agent. Continue to
+the next machine as soon as restart succeeds. Each agent packs only its own
+MachineRuntime history, so other machines can continue running 1.3.34 and
+using the same shared Project while the rollout proceeds.
+
+Use the upgraded CLI for diagnostics against a converted MachineRuntime. An
+older history reader targeting that same runtime can report `store_corrupt`
+when continuing a page inside a packed segment.
+
+After local startup recovery, background maintenance packs
+existing history in bounded transactions, including the partial final window.
+Each batch releases the writer lock. Interruptions resume from the pending
+record or the last committed index. Read `layout_version` in the machine's
+`diagnostics/scheduler-v1/history/index.json` to verify completion: it is
+`2` after the last eligible run is packed. New stores start at version 2.
+Space pressure or lock contention can defer completion until a later turn.
+
 ## Release 1.3.30 from 1.3.29
 
 Upgrade the package and restart each machine's agent. Running Attempts retain

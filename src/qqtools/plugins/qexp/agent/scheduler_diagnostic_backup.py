@@ -10,13 +10,15 @@ import uuid
 from collections.abc import Mapping
 from pathlib import Path
 
+from .scheduler_diagnostic_limits import MAX_HISTORY_INDEX_BYTES
+
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 _ATOMIC_TEMP_NAME = re.compile(r"\.(.+\.json)\.[a-z0-9_]{8}")
 FIXED_DIAGNOSTIC_FILES = {
     Path("metadata.json"): 64 * 1024,
     Path("summary.json"): 256 * 1024,
-    Path("history/index.json"): 256 * 1024,
+    Path("history/index.json"): MAX_HISTORY_INDEX_BYTES,
 }
 MAX_DIAGNOSTIC_TEMPORARIES = 16
 

@@ -165,14 +165,12 @@ def _primary_member_machines(
 
 def sync_member_candidate_under_lock(
     cfg: object,
-    group_name: str,
     reference: ReadyMarkerRef,
+    *,
     previous_workers: dict[str, dict[str, Any]],
+    current_workers: dict[str, dict[str, Any]],
 ) -> None:
     """Refresh a member candidate while the caller holds the projection lock."""
-    group = read_group(cfg.shared_root, group_name)
-    normalize_group_record(group)
-    current_workers = group["group"]["worker_set"]
     previous_machines = _primary_member_machines(reference, previous_workers)
     current_machines = _primary_member_machines(reference, current_workers)
     _remove_candidate_from_machines_under_lock(cfg, reference, previous_machines - current_machines)

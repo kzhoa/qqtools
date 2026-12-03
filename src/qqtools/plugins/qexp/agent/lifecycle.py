@@ -113,7 +113,7 @@ from .idle_job import IdleJobSupervisor
 from .idle_job_diagnostics import display_demand_detail
 from .idle_job_integration import advance_machine_idle_job
 from .idle_job_status import idle_job_status
-from .inventory import exact_binding_for_entry, load_inventory, observe_live_bindings, reconcile_live_bindings_locked
+from .inventory import BindingIndex, load_inventory, observe_live_bindings, reconcile_live_bindings_locked
 from .project_admin import _stop_verified_legacy_agent, migrate_project
 from .project_io.controller import ProjectIOController
 from .project_io.executor import ProjectIOExecutor
@@ -202,11 +202,15 @@ def get_machine_agent_status(
         diagnostics = None
     waiting_for_first_registration = bool(process_status.get("waiting_for_first_registration")) if running else False
     inventory_by_binding = {(entry.project_id, entry.shared_root): entry for entry in inventory_entries}
+    binding_index = BindingIndex(bindings)
+    upgrades_by_project = {}
+    for project in upgrade["projects"]:
+        upgrades_by_project.setdefault(project.get("project_id"), project.get("upgrade", {}))
     projects = []
     for binding in bindings:
         inventory_entry = inventory_by_binding.get((binding.project_id, binding.shared_root))
         exact_binding, binding_conflict = (
-            exact_binding_for_entry(inventory_entry, bindings) if inventory_entry is not None else (None, True)
+            binding_index.match(inventory_entry) if inventory_entry is not None else (None, True)
         )
         binding_inventory_converged = (
             exact_binding == binding
@@ -239,14 +243,7 @@ def get_machine_agent_status(
             "recovery_capture": inspect_recovery_capture(machine_runtime, binding),
             "group_authority": group_authority,
             "write_eligible": eligibility.get("write_eligible", False),
-            "upgrade": next(
-                (
-                    project.get("upgrade", {})
-                    for project in upgrade["projects"]
-                    if project.get("project_id") == binding.project_id
-                ),
-                {},
-            ),
+            "upgrade": upgrades_by_project.get(binding.project_id, {}),
         }
         if isinstance(pending_replacement, dict) and pending_replacement.get("project_id") == binding.project_id:
             project["replacement"] = {
@@ -275,7 +272,7 @@ def get_machine_agent_status(
     for inventory_entry in inventory_entries:
         if (inventory_entry.project_id, inventory_entry.shared_root) in bound_pairs:
             continue
-        _binding, conflict = exact_binding_for_entry(inventory_entry, bindings)
+        _binding, conflict = binding_index.match(inventory_entry)
         try:
             mount_available = inventory_entry.shared_root.is_dir()
         except OSError:
@@ -549,6 +546,14 @@ def run_machine_agent_loop(
         except Exception:
             return
 
+    observation_retry_log_at: dict[str, float] = {}
+
+    def log_observation_failure(stage: str, exc: Exception) -> None:
+        now = time.monotonic()
+        if now >= observation_retry_log_at.get(stage, 0.0):
+            observation_retry_log_at[stage] = now + 60
+            write_managed_log(f"machine agent {stage} failed: {type(exc).__name__}\n")
+
     def request_stop(signum: int, _frame: object) -> None:
         nonlocal stop, stop_reason, handled_signal
         stop = True
@@ -703,29 +708,29 @@ def run_machine_agent_loop(
                     break
                 try:
                     control_plane.monitor_health()
-                except Exception:
+                except Exception as exc:
                     # Health persistence and scheduler diagnostics are advisory;
                     # their failure must not stop the advancing lifecycle loop.
-                    pass
+                    log_observation_failure("control_plane_health", exc)
                 try:
                     project_io_executor.poll()
-                except (OSError, RuntimeError, ValueError, KeyError, TypeError):
-                    pass
+                except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
+                    log_observation_failure("project_io_poll", exc)
                 try:
                     agent_config = load_agent_config(machine_runtime)
                     policy_revision_requested = agent_config.revision
                     observed_agent_mode = agent_config.agent_mode
-                except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+                except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
                     # Keep the last valid policy observation while the durable
                     # config is being repaired or published by another actor.
-                    pass
+                    log_observation_failure("agent_config", exc)
                 cycle_completed = False
                 try:
                     recovery_enrollment.poll()
-                except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+                except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
                     # Local registry failure is retried without occupying the
                     # independent authority and heartbeat control loops.
-                    pass
+                    log_observation_failure("recovery_enrollment", exc)
                 if time.monotonic() >= machine_runtime.notification_next_pass_at:
                     cleanup_credentials(machine_runtime.root, limit=8, blocking=False)
                     machine_runtime.notification_next_pass_at = time.monotonic() + 5.0
@@ -750,9 +755,9 @@ def run_machine_agent_loop(
                                     machine_runtime
                                 ):
                                     has_consumed_binding = True
-                except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+                except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
                     # A transient shared-root failure must not stop supervision of other projects.
-                    pass
+                    log_observation_failure("dispatch", exc)
                 try:
                     gpu_status = show_gpu_policy(machine_runtime)
                     gpu_warnings = gpu_status.get("warnings", [])
@@ -771,8 +776,8 @@ def run_machine_agent_loop(
                                 print(f"Warning: {message}", file=sys.stderr, flush=True)
                                 write_managed_log(f"Warning: {message}\n")
                             emitted_gpu_warning_fingerprint = fingerprint
-                except (OSError, RuntimeError, ValueError, KeyError, TypeError):
-                    pass
+                except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
+                    log_observation_failure("gpu_policy", exc)
                 enablement_view_converged = False
                 try:
                     reconciliation = None
@@ -809,13 +814,14 @@ def run_machine_agent_loop(
                             enabled_project_ids = {
                                 binding.project_id for binding in observed_bindings if binding.enabled
                             }
+                            observed_binding_index = BindingIndex(observed_bindings)
+                            matched_project_ids = set()
                             for entry in observed_entries:
-                                binding, conflict = exact_binding_for_entry(entry, observed_bindings)
-                                if (binding is None or conflict) and entry.enabled:
+                                binding, _conflict = observed_binding_index.match(entry)
+                                if binding is not None:
+                                    matched_project_ids.add(binding.project_id)
+                                elif entry.enabled:
                                     enabled_project_ids.add(entry.project_id)
-                            entry_by_binding = {
-                                (entry.project_id, entry.shared_root): entry for entry in observed_entries
-                            }
                             project_io_controller = getattr(machine_runtime, "project_io_controller", None)
                             if project_io_executor is not None and isinstance(
                                 project_io_controller, ProjectIOController
@@ -824,9 +830,7 @@ def run_machine_agent_loop(
                                     binding.project_id
                                     for binding in observed_bindings
                                     if binding.enabled
-                                    and (entry := entry_by_binding.get((binding.project_id, binding.shared_root)))
-                                    is not None
-                                    and not exact_binding_for_entry(entry, observed_bindings)[1]
+                                    and binding.project_id in matched_project_ids
                                     and project_io_controller.validated_config(binding, registry_revision) is not None
                                 ]
                             else:
@@ -834,9 +838,7 @@ def run_machine_agent_loop(
                                     binding.project_id
                                     for binding in observed_bindings
                                     if binding.enabled
-                                    and (entry := entry_by_binding.get((binding.project_id, binding.shared_root)))
-                                    is not None
-                                    and not exact_binding_for_entry(entry, observed_bindings)[1]
+                                    and binding.project_id in matched_project_ids
                                     and machine_runtime.registration_status(binding).get("write_eligible", False)
                                 ]
                             enabled_projects_reconciled = enablement_view_converged and enabled_project_ids.issubset(
@@ -955,7 +957,8 @@ def run_machine_agent_loop(
                     # service's latest completion before deciding to stay alive.
                     recovery_enrollment.poll()
                     is_idle = idle_exit.can_exit_when_idle(machine_runtime, has_consumed_binding=has_consumed_binding)
-                except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+                except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
+                    log_observation_failure("idle_exit", exc)
                     is_idle = False
                 if is_idle:
                     if idle_since is None:

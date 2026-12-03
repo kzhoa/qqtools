@@ -125,7 +125,13 @@ def sync_primary_ready_group(
         if not primary_candidates.can_update_projection_under_lock(cfg):
             return
         if group_ready_members_state(cfg) in {"building", "active"}:
-            for entry in read_group_ready_members(cfg, group_name):
+            entries = read_group_ready_members(cfg, group_name)
+            if not entries:
+                return
+            group = read_group(cfg.shared_root, group_name)
+            normalize_group_record(group)
+            current_workers = group["group"]["worker_set"]
+            for entry in entries:
                 reference = ReadyMarkerRef(
                     entry["task_id"],
                     entry["generation"],
@@ -135,7 +141,9 @@ def sync_primary_ready_group(
                     entry["catalog_page"],
                     entry["marker_name"],
                 )
-                primary_candidates.sync_member_candidate_under_lock(cfg, group_name, reference, previous_workers)
+                primary_candidates.sync_member_candidate_under_lock(
+                    cfg, reference, previous_workers=previous_workers, current_workers=current_workers
+                )
             return
         for path in iter_json(shared_paths(cfg.shared_root)["tasks"]):
             task = TaskRecord.from_dict(read_json(path))
@@ -534,8 +542,12 @@ def classify_ready_marker(
     reference: ReadyMarkerRef,
     *,
     read_only: bool = False,
+    locked_task: TaskRecord | None = None,
 ) -> ReadyClassificationResult:
-    """Classify one advisory marker against authoritative Task and Submission truth."""
+    """Classify one advisory marker against authoritative Task and Submission truth.
+
+    A supplied ``locked_task`` must be read under the Task lock, held throughout classification.
+    """
     if reference.generation <= 0 or not reference.task_id:
         return _classification_result(cfg, reference, "corrupt", "marker_identity_invalid")
     marker_path = routes.marker_path(cfg.shared_root, reference)
@@ -663,10 +675,15 @@ def classify_ready_marker(
     task_file = task_path(cfg.shared_root, reference.task_id)
     if not task_file.exists():
         return _classification_result(cfg, reference, "permanently_stale", "task_missing")
-    try:
-        task = TaskRecord.from_dict(read_json(task_file))
-    except (KeyError, OSError, TypeError, ValueError) as exc:
-        return _classification_result(cfg, reference, "corrupt", "task_invalid", exception=exc)
+    if locked_task is None:
+        try:
+            task = TaskRecord.from_dict(read_json(task_file))
+        except (KeyError, OSError, TypeError, ValueError) as exc:
+            return _classification_result(cfg, reference, "corrupt", "task_invalid", exception=exc)
+    else:
+        if locked_task.task_id != reference.task_id:
+            return _classification_result(cfg, reference, "corrupt", "task_invalid")
+        task = locked_task
     if _is_ready_publication_pending(cfg, reference, task):
         return _classification_result(cfg, reference, "temporarily_unavailable", "marker_publication_pending", task)
     if _publication_commit_pending(cfg, reference, task):

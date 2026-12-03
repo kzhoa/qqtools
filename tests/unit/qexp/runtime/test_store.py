@@ -84,3 +84,14 @@ def test_mutation_fence_is_scoped_and_checked_after_temporary_write(tmp_path: Pa
     atomic_replace(path, {"value": "current"})
     assert read_json(path) == {"value": "current"}
     assert sorted(item.name for item in shared.iterdir()) == ["record.json"]
+
+
+def test_atomic_replace_reports_exact_bytes_only_with_a_witness(tmp_path: Path, monkeypatch):
+    observed: list[bytes] = []
+    path = tmp_path / "record.json"
+    assert atomic_replace(path, {"unicode": "值", "value": 1}, on_persisted_bytes=observed.append) is not None
+    assert observed == [path.read_bytes()]
+    observed.clear()
+    monkeypatch.setattr("qqtools.plugins.qexp.runtime.store._same_inode_witness", lambda *_: False)
+    assert atomic_replace(path, {"value": 2}, on_persisted_bytes=observed.append) is None
+    assert observed == []

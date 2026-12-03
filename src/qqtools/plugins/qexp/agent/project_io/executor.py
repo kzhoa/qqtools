@@ -30,6 +30,7 @@ from ...runtime.resources.reservations import (
     release_executor_offer,
 )
 from ...runtime.store import atomic_replace, read_json_bytes_limited, read_json_limited, require_json_size
+from ...runtime.work_budget import RuntimeDiagnostics
 from ..group_service_transport import GroupServiceRequestSpec
 from ..takeover_intent import TakeoverIntent
 from ..takeover_transport import takeover_registration_parameters
@@ -176,6 +177,7 @@ class ProjectIOExecutor:
         self.root = Path(root_value).expanduser().resolve()
         self.paths = machine_runtime_paths(self.root)
         self.runtime_id = runtime_id or _resolve_runtime_id(self.root)
+        self.start_diagnostics = RuntimeDiagnostics()
         self._children: dict[str, subprocess.Popen[bytes]] = {}
         self._reconciliation_unknown = False
         self._idle_guard_response: tuple[str, float] | None = None
@@ -2034,8 +2036,7 @@ class ProjectIOExecutor:
             epoch = self._load_epoch()
             if not epoch.active:
                 raise ProjectIOProtocolError("executor epoch is fenced.")
-            self._reconcile_locked()
-            requests, _processes, _results = self._scan_records()
+            requests, _processes, _results = self._reconcile_locked()
             if len(requests) >= PROJECT_IO_CAPACITY:
                 raise ProjectIOProtocolError("executor capacity is saturated.")
             identity = (self.runtime_id, project_id, registration_generation)
@@ -2093,8 +2094,7 @@ class ProjectIOExecutor:
             epoch = self._load_epoch()
             if not epoch.active:
                 raise ProjectIOProtocolError("executor epoch is fenced.")
-            self._reconcile_locked()
-            requests, processes, results = self._scan_records()
+            requests, processes, results = self._reconcile_locked()
             request = requests.get(request_id)
             if request is None:
                 raise ProjectIOProtocolError("prepared request does not exist.")
@@ -2180,26 +2180,30 @@ class ProjectIOExecutor:
                 guard_fd = idle_guard_socket.fileno()
                 command.extend(("--idle-guard-fd", str(guard_fd)))
                 pass_fds = (guard_fd,)
-            child = subprocess.Popen(
-                command,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-                pass_fds=pass_fds,
-            )
-            # Retain the child before any later identity or record operation can
-            # fail. A retry may then observe this exact process instead of
-            # spawning an unbounded replacement with no ownership evidence.
-            self._children[request_id] = child
+            with self.start_diagnostics.measure("project_io.start.popen"):
+                child = subprocess.Popen(
+                    command,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                    pass_fds=pass_fds,
+                )
+                # Retain the child before any later identity or record operation can
+                # fail. A retry may then observe this exact process instead of
+                # spawning an unbounded replacement with no ownership evidence.
+                self._children[request_id] = child
             deadline = time.monotonic() + _START_IDENTITY_SECONDS
             ticks = _process_start_time_ticks(child.pid)
-            while ticks is None and time.monotonic() < deadline:
-                if child.poll() is not None:
-                    self._children.pop(request_id, None)
-                    return None
-                time.sleep(0.01)
-                ticks = _process_start_time_ticks(child.pid)
+            if ticks is None:
+                with self.start_diagnostics.measure("project_io.start.tick_retry"):
+                    while ticks is None and time.monotonic() < deadline:
+                        if child.poll() is not None:
+                            self._children.pop(request_id, None)
+                            return None
+                        self.start_diagnostics.increment("project_io.start.tick_retries")
+                        time.sleep(0.01)
+                        ticks = _process_start_time_ticks(child.pid)
             if ticks is None:
                 return None
             process = ProjectIOProcess(
@@ -2222,12 +2226,14 @@ class ProjectIOExecutor:
             with exclusive(self.paths["project_io_lock"], blocking=False) as acquired:
                 if not acquired:
                     return self._unknown_status()
-                self._reconcile_locked()
-                self._reconciliation_unknown = False
+                records = self._reconcile_locked()
+                try:
+                    return self._status_from_records(self._load_epoch(), *records)
+                except (OSError, RuntimeError, ValueError, KeyError, TypeError, ProjectIOProtocolError):
+                    return self._unknown_status()
         except (OSError, RuntimeError, ValueError, KeyError, TypeError, ProjectIOProtocolError):
             self._reconciliation_unknown = True
             return self._unknown_status()
-        return self.status_view()
 
     def note_idle_guard_response(self, request_id: str) -> None:
         """Refresh this controller's health baseline after an exact verified guard response."""

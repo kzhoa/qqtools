@@ -1249,7 +1249,9 @@ class MachineRuntime:
         earliest: float | None = None
         for pending in self.pending_launch_handoffs.values():
             handoff = getattr(pending, "handoff", pending)
-            deadline = getattr(handoff, "deadline", None)
+            deadline = getattr(pending, "deadline", None)
+            if deadline is None:
+                deadline = getattr(handoff, "deadline", None)
             if isinstance(deadline, (int, float)):
                 retry_not_before = getattr(pending, "retry_not_before", 0.0)
                 wake_at = max(deadline, retry_not_before) if isinstance(retry_not_before, (int, float)) else deadline

@@ -11,6 +11,7 @@ from typing import Any
 
 from .cli.project_presentation import encode_display_text
 from .config_types import RootConfig
+from .infrastructure.filesystem import fsync_directory
 from .lease import default_lease_policy_document
 from .runtime.group_namespace import group_directory
 from .runtime.locks import exclusive, schema_lock
@@ -394,7 +395,7 @@ def _migrate_schema5_to_schema6_locked(cfg: RootConfig) -> None:
         if phase == "staging":
             # The source root is untouched. Keep the incomplete stage for forensics, then retry.
             journal.unlink()
-            _fsync_directory(journal.parent)
+            fsync_directory(journal.parent)
         elif phase == "ready_to_promote":
             _promote_staged_root(cfg, plan)
             return
@@ -543,7 +544,7 @@ def _recover_parked_schema5_root(cfg: RootConfig) -> bool:
     if cfg.shared_root.exists() or not stage.is_dir() or not backup.is_dir():
         raise RuntimeError("schema migration recovery found inconsistent parked-root state.")
     os.rename(stage, cfg.shared_root)
-    _fsync_directory(cfg.shared_root.parent)
+    fsync_directory(cfg.shared_root.parent)
     plan["migration"]["phase"] = "committed"
     atomic_replace(journal, plan)
     _validate_root_contract(cfg, should_require_cpu_lane=False)
@@ -559,11 +560,11 @@ def _promote_staged_root(cfg: RootConfig, plan: dict[str, Any]) -> None:
     if _tree_manifest(stage) != migration.get("stage_manifest"):
         raise RuntimeError("schema migration staged root no longer matches its verified manifest.")
     os.rename(cfg.shared_root, backup)
-    _fsync_directory(cfg.shared_root.parent)
+    fsync_directory(cfg.shared_root.parent)
     migration["phase"] = "source_parked"
     atomic_replace(_migration_journal_path(cfg), plan)
     os.rename(stage, cfg.shared_root)
-    _fsync_directory(cfg.shared_root.parent)
+    fsync_directory(cfg.shared_root.parent)
     migration["phase"] = "committed"
     atomic_replace(_migration_journal_path(cfg), plan)
 
@@ -623,14 +624,6 @@ def _validate_staged_records(stage: Path) -> None:
                 AttemptRecord.from_dict(read_json(attempt_path))
 
 
-def _fsync_directory(path: Path) -> None:
-    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
-
-
 def _fsync_tree(root: Path) -> None:
     """Make the migration backup durable before the schema commit point."""
     directories = [root]
@@ -641,11 +634,7 @@ def _fsync_tree(root: Path) -> None:
         elif path.is_dir():
             directories.append(path)
     for path in directories:
-        descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(descriptor)
-        finally:
-            os.close(descriptor)
+        fsync_directory(path)
 
 
 def load_machine_record(cfg: RootConfig) -> dict[str, Any] | None:

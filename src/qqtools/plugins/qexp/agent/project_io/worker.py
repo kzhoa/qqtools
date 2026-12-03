@@ -3571,60 +3571,24 @@ def _run(
                 shared_write_possible=write_possible,
             )
             return 0 if published else 1
-        if request.operation_kind == "authority_renewal":
-            status = "outcome_unknown" if authority_renewal_write_possible[0] else "retryable_error"
-            reason_code = (
-                "project_io_outcome_unknown"
-                if authority_renewal_write_possible[0]
-                else "project_io_authority_renewal_failed"
-            )
+        authority_writes = {
+            "authority_renewal": authority_renewal_write_possible,
+            "authority_orphan_recovery": authority_orphan_recovery_write_possible,
+            "authority_termination_commit": authority_termination_write_possible,
+            "authority_terminal_publish": authority_terminal_write_possible,
+        }
+        if request.operation_kind in authority_writes:
+            write_possible = authority_writes[request.operation_kind][0]
             published = _publish_result(
                 root,
                 paths,
                 request,
                 process,
-                status,
-                reason_code,
-                {} if authority_renewal_write_possible[0] else {"exception_type": _safe_exception_type(exc)},
+                "outcome_unknown" if write_possible else "retryable_error",
+                "project_io_outcome_unknown" if write_possible else f"project_io_{request.operation_kind}_failed",
+                {} if write_possible else {"exception_type": _safe_exception_type(exc)},
                 reconcile_authority_renewal=reconcile_authority_renewal,
-                reconciliation_epoch=epoch.executor_epoch,
-                shared_write_possible=authority_renewal_write_possible[0],
-            )
-            return 0 if published else 1
-        if request.operation_kind == "authority_orphan_recovery":
-            write_possible = authority_orphan_recovery_write_possible[0]
-            published = _publish_result(
-                root,
-                paths,
-                request,
-                process,
-                "outcome_unknown" if write_possible else "retryable_error",
-                "project_io_outcome_unknown" if write_possible else "project_io_authority_orphan_recovery_failed",
-                {} if write_possible else {"exception_type": _safe_exception_type(exc)},
                 reconcile_authority_orphan_recovery=reconcile_authority_orphan_recovery,
-                reconciliation_epoch=epoch.executor_epoch,
-                shared_write_possible=write_possible,
-            )
-            return 0 if published else 1
-        if request.operation_kind in {
-            "authority_termination_commit",
-            "authority_terminal_publish",
-        }:
-            write_possible = authority_termination_write_possible[0] or authority_terminal_write_possible[0]
-            published = _publish_result(
-                root,
-                paths,
-                request,
-                process,
-                "outcome_unknown" if write_possible else "retryable_error",
-                "project_io_outcome_unknown"
-                if write_possible
-                else (
-                    "project_io_authority_termination_commit_failed"
-                    if request.operation_kind == "authority_termination_commit"
-                    else "project_io_authority_terminal_publish_failed"
-                ),
-                {} if write_possible else {"exception_type": _safe_exception_type(exc)},
                 reconcile_authority_termination_commit=reconcile_authority_termination_commit,
                 reconcile_authority_terminal_publish=reconcile_authority_terminal_publish,
                 reconciliation_epoch=epoch.executor_epoch,
@@ -3825,17 +3789,10 @@ def _run(
             "scheduler_primary_probe": "project_io_scheduler_observation_failed",
             "scheduler_quiescence_probe": "project_io_scheduler_observation_failed",
             "idle_job_probe": "project_io_idle_job_probe_failed",
-            "scheduler_claim": "project_io_scheduler_claim_failed_before_commit",
             "scheduler_due_offer": "project_io_scheduler_due_offer_failed",
             "scheduler_ready_index_build": "project_io_scheduler_ready_index_build_failed",
-            "machine_snapshot_publish": "project_io_machine_snapshot_publish_failed",
-            "registration_renew": "project_io_registration_renew_failed",
             "activation_observe": "project_io_activation_observe_failed",
-            "activation_consumer_retire": "project_io_activation_consumer_retire_failed",
             "authority_service": "project_io_authority_service_failed",
-            "authority_renewal": "project_io_authority_renewal_failed",
-            "authority_orphan_recovery": "project_io_authority_orphan_recovery_failed",
-            "authority_running_publish": "project_io_authority_running_publish_failed",
             "legacy_capture_read": "project_io_legacy_capture_read_failed",
             "legacy_capture_scan": "project_io_legacy_capture_scan_failed",
         }.get(request.operation_kind, "project_io_binding_validation_failed")

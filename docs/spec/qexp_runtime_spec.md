@@ -1712,6 +1712,29 @@ and cannot clear until each omitted producer scope is reconciled through its
 captured watermark. History evicts oldest complete segments and never treats
 eviction as resolution.
 
+After startup recovery the machine-local maintenance thread packs consecutive
+history records into immutable segments of up to 16 entries and 64 KiB. Each
+maintenance turn takes the nonblocking writer lock and combines at most eight
+source segments from one completed sequence window. New indexes carry
+`layout_version: 2`. During the 1.3.x upgrade, an unmarked index also packs its
+partial final window; the owner writes the version only after no eligible run
+remains. Restarted maintenance resumes from the durable index and pending record. A pending compaction
+records the source ranges and a digest of the combined contents. The atomic
+history index replacement commits the new layout. Recovery validates the
+indexed contents and makes the index durable before deleting the redundant
+files. Live and physical admission includes the pending record, the combined
+segment, the old index and its replacement temporary. A constrained store
+keeps its existing layout. Retention uses the oldest resolution in each
+segment for age eviction and counts every evicted entry.
+
+The scheduler diagnostics counters `project_io.start.popen.calls`,
+`project_io.start.tick_retry.calls` and `project_io.start.tick_retries`
+count child spawn attempts, starts entering the retry loop and subsequent
+start-clock probes. The corresponding `project_io.start.popen` and
+`project_io.start.tick_retry` timings expose total and maximum nanoseconds.
+These startup metrics accumulate over the executor instance, including
+dispatch turns between diagnostic publications.
+
 An active query holds the shared diagnostic lock, examines at most 256 records /
 1 MiB plus metadata, and returns at most 128 KiB. History reads at most four
 files / 512 KiB and returns at most 128 KiB including envelope and cursor. Its
@@ -3734,6 +3757,14 @@ including stale, corrupt, temporarily ineligible, and claim-race records. This p
 candidate from pinning progress. Cursor writes are advisory and may repeat work after a crash;
 authoritative claim fencing prevents duplicate execution.
 
+Each direct dispatch invocation may buffer the current catalog page and partition for each route.
+An absent initial catalog is also cached for that invocation; the next invocation probes again
+so newly published routes remain discoverable.
+It charges each examined slot to its record budget, including retired or previously inspected
+candidates. On exit it conditionally persists the last examined position for each route, provided
+the projection and observed cursor still match. A crash can replay an examined prefix. Failure to
+persist advisory progress preserves the dispatch result for tasks already launched.
+
 The project index state gates discovery before any candidate scan:
 
 - `absent` and `building` retain bounded legacy Task discovery so pre-cutover queued work remains
@@ -4318,7 +4349,10 @@ count do not change.
 `qexp group retry <group>` acquires the Group lock to establish a stable selection
 revision, then applies the same Task retry transition only to Tasks whose current
 projection and current Attempt are failed. A historical failure behind a newer Attempt is
-never selected.
+never selected. For sparse Groups, a complete certified membership prefix through the selection
+high watermark can locate Tasks. A busy, partial or unusable prefix falls back to the Project Task
+scan. Retry verifies the selected Task revision, membership and failed Attempt identity under the
+Task authority locks before applying the transition.
 
 For a blocked Task whose current Attempt is orphaned, the same manual retry command is the
 explicit operator decision. Under the Task lock it atomically:
@@ -5087,8 +5121,14 @@ Read at most 8 MiB plus one byte before decode; cache success/failure once per
 Operation per command, retaining only returned Task selections. No Group reads.
 Disabled skips v2/v3; unknown keeps authorized channels eligible.
 
-List enrichment shares one Attempt read, at most three snapshot reads, two
-registration reads around active collection and one final Task reread. Across
+Dependency fields in a list or page share prerequisite Task reads and the dependency schema
+capability within that query. Cleanup operation checks and the indexed page revision check remain live.
+
+List enrichment shares one Attempt read and at most three snapshot reads per row. A successful
+registration read opens an observation window for active rows on that machine. One registration
+reread closes the window after snapshot collection. An opening failure applies to that row and a
+later row may retry. A changed or unreadable closing generation invalidates participating progress
+observations. Each enriched row retains its final Task reread. Across
 N rows and U referenced Operations this is at most 7N+U <= 8N record reads beyond
 initial query and separately requested dependency checks. Basic/location-only
 views do no Operation reads. Cleanup/no-Attempt truth skips unnecessary reads.

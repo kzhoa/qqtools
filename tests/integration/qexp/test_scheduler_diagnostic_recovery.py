@@ -55,6 +55,18 @@ def _cli_json(capsys, *args):
     return json.loads(capsys.readouterr().out)
 
 
+def _read_available(query):
+    result = {}
+
+    def available():
+        nonlocal result
+        result = query()
+        return result.get("reason") != "store_unavailable"
+
+    wait_until("diagnostic store readable", available, on_timeout=lambda: result)
+    return result
+
+
 def _recovery_record(runtime):
     try:
         return read_json(runtime.paths["agent"] / "scheduler-recovery.json")
@@ -100,7 +112,10 @@ def test_restart_from_project_recovers_full_store_without_foreground_repair(proj
     # drives the backlogged agent while it performs the bounded work.
     wait_until("all former findings retired", background_finished, timeout=45, stage="diagnostic recovery")
     assert lab.process.poll() is None
-    assert store.active_view(project_id=binding.project_id, reason="project_snapshot_overdue")["total"] == 0
+    active = _read_available(
+        lambda: store.active_view(project_id=binding.project_id, reason="project_snapshot_overdue")
+    )
+    assert active["total"] == 0
     history = first_project_history(store, binding.project_id)
     assert history["disposition"] == "superseded"
 
@@ -183,3 +198,54 @@ def test_restart_blocker_gives_direct_preview_and_committed_queue_outcome(projec
     assert submitted["outcome"] == "committed"
     assert submitted["activation"]["outcome"] == "not_requested"
     assert submitted["diagnostic_recovery"]["next_action"] == blocker["next_action"]
+
+
+def test_running_agent_packs_existing_history_and_reports_worker_start_cost(project_machine, capsys, monkeypatch):
+    runtime, binding, lab = project_machine
+    store = SchedulerDiagnosticStore(runtime)
+    with monkeypatch.context() as setup:
+        setup.setattr(diagnostics, "time", SimpleNamespace(monotonic_ns=lambda: 0))
+        for sequence in range(16):
+            identity = overdue_identity(runtime, binding.project_id, binding.registration_generation, sequence)
+            finding = store.observe_finding(
+                identity=identity, severity="fault", source_revision={"registry_revision": 1}
+            )
+            assert store.resolve_finding(
+                identity=identity,
+                episode=finding["episode"],
+                observation_revision=finding["observation_revision"],
+                source_revision={"registry_revision": 1},
+                maintenance=True,
+            )
+
+    # QQTOOLS-COMPAT-0026: restart with the unmarked index written by 1.3.34.
+    index_path = store.paths["scheduler_diagnostics_history_index"]
+    index = read_json(index_path)
+    del index["diagnostics"]["layout_version"]
+    index_path.write_text(json.dumps(index))
+    page = store.history_view(limit=1)
+    _cli_json(capsys, "agent", "restart")
+    directory = store.paths["scheduler_diagnostics_history_segments"]
+    wait_until(
+        "background history compaction",
+        lambda: (
+            (directory / "1-16.json").is_file()
+            and not (directory / "1-1.json").exists()
+            and read_json(index_path)["diagnostics"].get("layout_version") == diagnostics.HISTORY_LAYOUT_VERSION
+        ),
+        timeout=80,
+        stage="diagnostic recovery",
+    )
+    assert lab.process.poll() is None
+    resumed = _read_available(lambda: store.history_view(cursor=page["next_cursor"]))
+    assert [item["sequence"] for item in resumed["items"]] == list(range(2, 17))
+    assert resumed["captured_at"] == page["captured_at"]
+
+    def published():
+        summary = store.summary_view()
+        return (
+            summary.get("counters", {}).get("project_io.start.popen.calls", 0) > 0
+            and summary.get("timings", {}).get("project_io.start.popen", {}).get("total_ns", 0) > 0
+        )
+
+    wait_until("worker startup timing published", published, timeout=35, stage="scheduler diagnostics")

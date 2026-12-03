@@ -139,7 +139,7 @@ def test_basic_fields_skip_dependencies_and_all_enrichment(cfg, monkeypatch):
     def forbidden(*args, **kwargs):
         raise AssertionError("unselected optional source read")
 
-    monkeypatch.setattr(observer, "dependency_gate", forbidden)
+    monkeypatch.setattr(observer.DependencyObservation, "gate", forbidden)
     monkeypatch.setattr(observation, "load_task", forbidden)
     monkeypatch.setattr(observation, "observe_reporting_policies", forbidden)
     assert len(observer.list_tasks(cfg, fields=("task", "state"), limit=2)) == 2
@@ -256,7 +256,7 @@ def test_combined_enrichment_read_budget_counts_all_sources(cfg, monkeypatch, sh
         cfg, tasks, [observer._task_view(t) for t in tasks], ("task", "location", "activity", "overall-progress")
     )
     unique = 1 if shared else 3
-    assert counts == {"policy": unique, "attempt": 3, "snapshot": 3 if disabled else 9, "registration": 6, "task": 3}
+    assert counts == {"policy": unique, "attempt": 3, "snapshot": 3 if disabled else 9, "registration": 2, "task": 3}
     assert sum(counts.values()) <= 7 * len(tasks) + unique
     assert all(r["location"]["assigned_gpus"] == [0, 2] for r in rows)
     assert len({r["observation_time"] for r in rows}) == 1
@@ -290,3 +290,39 @@ def test_registration_change_invalidates_only_progress(cfg, monkeypatch):
     )[0]
     assert result["location"]["status"] == "available"
     assert result["progress"]["reason"] == "identity_mismatch"
+
+
+def test_basic_enrichment_copies_rows_without_task_or_attempt_reads(cfg, monkeypatch):
+    current = task()
+    row = observer._task_view(current)
+    monkeypatch.setattr(observation, "_read_attempt", lambda *_: pytest.fail("unexpected Attempt read"))
+    monkeypatch.setattr(observation, "load_task", lambda *_: pytest.fail("unexpected Task read"))
+    rows = observation.enrich_task_rows(cfg, [current], [row], ("task", "state"))
+    assert rows == [row]
+    assert rows[0] is not row
+
+
+def test_shared_registration_failure_and_task_change_have_row_local_reasons(cfg, monkeypatch):
+    pairs = [running_task(f"task-{i}") for i in range(3)]
+    tasks = [item[0] for item in pairs]
+    attempts = {task.task_id: attempt for task, attempt in pairs}
+    later = deepcopy(tasks[1])
+    later.meta["revision"] += 1
+    generations = iter([OSError("read failed"), "old", "new"])
+
+    def registration(*_):
+        generation = next(generations)
+        if isinstance(generation, OSError):
+            raise generation
+        return generation
+
+    monkeypatch.setattr(observation, "_running_registration_generation", registration)
+    monkeypatch.setattr(observation, "read_json", lambda path: attempts[path.parent.name].to_dict())
+    monkeypatch.setattr(
+        observation,
+        "load_task",
+        lambda _, key: later if key == later.task_id else next(t for t in tasks if t.task_id == key),
+    )
+    rows = observation.enrich_task_rows(cfg, tasks, [observer._task_view(t) for t in tasks], ("location", "activity"))
+    assert [r["progress"]["reason"] for r in rows] == ["read_failed", "changed_during_read", "identity_mismatch"]
+    assert [r["location"]["status"] for r in rows] == ["available", "unavailable", "available"]

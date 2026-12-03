@@ -532,3 +532,27 @@ def test_active_operation_legacy_discovery_never_repeats_active_truth(tmp_path, 
     found = list(iter_active_operation_paths(cfg, kind, include_legacy=True))
 
     assert found == [active, legacy]
+
+
+def test_locked_candidate_classification_reuses_task_and_reads_publication(tmp_path, monkeypatch):
+    from qqtools.plugins.qexp.runtime.authority_lock import authority_locks
+    from qqtools.plugins.qexp.runtime.ready import index
+
+    cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
+    initial = submit(cfg, ["true"])
+    reference = _ready_reference(cfg, initial.task_id, initial.ready_generation)
+    path = index.task_path(cfg.shared_root, initial.task_id)
+    original = index.read_json
+
+    def check_reads(candidate):
+        assert candidate != path, "classification reread the locked Task"
+        return original(candidate)
+
+    monkeypatch.setattr(index, "read_json", check_reads)
+    with authority_locks(cfg, initial):
+        locked = load_task(cfg, initial.task_id)
+        classified = classify_ready_marker(cfg, reference, read_only=True, locked_task=locked)
+        assert classified.classification == "claimable" and classified.task is locked
+        index.routes.marker_path(cfg.shared_root, reference).unlink()
+        result = classify_ready_marker(cfg, reference, read_only=True, locked_task=locked)
+        assert result.reason == "marker_unavailable"

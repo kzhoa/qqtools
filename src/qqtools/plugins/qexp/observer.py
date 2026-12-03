@@ -15,7 +15,7 @@ from .config_types import RootConfig
 from .prelaunch_observation import observe_prelaunch, observe_task_prelaunch
 from .progress_selection import select_progress_protocol, selected_progress_observation
 from .runtime import group_working_set, group_working_set_migration
-from .runtime.dependencies import dependency_gate
+from .runtime.dependencies import DependencyObservation, dependency_gate
 from .runtime.group_namespace import GroupNotPublished, iter_published_groups, read_group
 from .runtime.locks import schema_reader_lock
 from .runtime.paths import (
@@ -463,6 +463,7 @@ def list_tasks(
     result: list[dict[str, Any]] = []
     tasks: list[TaskRecord] = []
     dependency_requested = fields is None or "dependency" in selected_fields
+    dependency_observation = DependencyObservation(cfg)
     for path in iter_json(shared_paths(cfg.shared_root)["tasks"]):
         task = TaskRecord.from_dict(read_json(path))
         view = _task_view(task)
@@ -472,7 +473,7 @@ def list_tasks(
             continue
         if dependency_requested:
             view["depends_on_task_ids"] = task.depends_on_task_ids
-            gate = dependency_gate(cfg, task)
+            gate = dependency_observation.gate(task)
             view["dependency_state"] = gate.state
             view["dependency_reasons"] = list(gate.reasons)
         result.append(view)

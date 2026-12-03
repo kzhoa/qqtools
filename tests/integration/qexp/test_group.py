@@ -1,3 +1,5 @@
+import json
+import os
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -174,3 +176,85 @@ def test_group_machine_usage_includes_unexpired_provisional_reservation(tmp_path
 
     assert machine["machines"][0]["gpu_usage"] == 1
     assert machine["machines"][0]["state"] == "full"
+
+
+@pytest.mark.parametrize("damage", [None, "locator", "symlink", "fifo"])
+def test_group_retry_uses_complete_coverage_or_falls_back_without_duplicate_selection(tmp_path, monkeypatch, damage):
+    from qqtools.plugins.qexp.runtime.group_discovery.coverage import GroupCoverage
+    from qqtools.plugins.qexp.runtime.paths import attempt_path, shared_paths
+    from tests.helpers.qexp_discovery import discover_group, isolated_group
+
+    cfg = isolated_group(tmp_path, tail=0)
+    failed = submit(cfg, ["false"], task_id="failed", group="experiment")
+    running = submit(cfg, ["true"], task_id="running", group="experiment")
+    for t, gpu in ((failed, 0), (running, 1)):
+        att = claim_task(cfg, t.task_id, [gpu])
+        assert att is not None
+        if t is failed:
+            assert fail_attempt(cfg, t.task_id, att.attempt_id, att.current_fencing_token, "failure")
+    unrelated = submit(cfg, ["true"], task_id="unrelated")
+    # Populate unrelated Task files so the sparse Group takes the indexed path.
+    for num in range(160):
+        unrelated.task_id = f"unrelated-{num}"
+        path = shared_paths(cfg.shared_root)["tasks"] / f"{unrelated.task_id}.json"
+        path.write_text(json.dumps(unrelated.to_dict()), encoding="utf-8")
+    discover_group(cfg)
+    coverage = GroupCoverage(cfg.shared_root, "experiment")
+    assert coverage.status().is_complete
+    if damage == "locator":
+        (coverage.directory / "members" / "2.json").unlink()
+    elif damage in ("symlink", "fifo"):
+        path = shared_paths(cfg.shared_root)["tasks"] / "failed.json"
+        target = path.rename(tmp_path / "parked-task.json")
+        if damage == "symlink":
+            path.symlink_to(target)
+        else:
+            os.mkfifo(path)
+    scans = []
+    original_iter = group_commands.iter_json
+
+    def counted(path):
+        if path == shared_paths(cfg.shared_root)["tasks"]:
+            scans.append(path)
+        return original_iter(path)
+
+    original_read = group_commands.read_json
+    forbidden_attempt = attempt_path(cfg.shared_root, running.task_id, 1)
+
+    def read(path):
+        assert path != forbidden_attempt
+        return original_read(path)
+
+    monkeypatch.setattr(group_commands, "iter_json", counted)
+    monkeypatch.setattr(group_commands, "read_json", read)
+    result = group_retry_failed(cfg, "experiment")
+    assert result["retried_task_ids"] == ([] if damage in ("symlink", "fifo") else ["failed"])
+    assert result["skipped"] == {"blocked": [], "orphaned": [], "other": ["running"]}
+    assert len(scans) == int(damage == "locator")
+
+
+def test_group_retry_rejects_new_failed_attempt_at_retry_boundary(tmp_path, monkeypatch):
+    cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
+    create_group(cfg, "exp")
+    task = submit(cfg, ["false"], group="exp")
+
+    def fail_current():
+        att = claim_task(cfg, task.task_id, [0])
+        assert att is not None
+        assert fail_attempt(cfg, task.task_id, att.attempt_id, att.current_fencing_token, "failure")
+
+    fail_current()
+    from qqtools.plugins.qexp.commands import task as task_commands
+
+    reserve_generation = task_commands.reserve_ready_generation
+
+    def racing_reserve(*args, **kwargs):
+        monkeypatch.setattr(task_commands, "reserve_ready_generation", reserve_generation)
+        group_commands.retry(cfg, task.task_id)
+        fail_current()
+        return reserve_generation(*args, **kwargs)
+
+    monkeypatch.setattr(task_commands, "reserve_ready_generation", racing_reserve)
+    result = group_retry_failed(cfg, "exp")
+    assert result["retried_count"] == 0
+    assert result["skipped"]["other"] == [task.task_id]

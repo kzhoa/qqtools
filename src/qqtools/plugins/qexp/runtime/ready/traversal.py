@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import logging
+import os
 import time
-from dataclasses import dataclass
+from bisect import bisect_right
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable, Literal
 
@@ -39,6 +41,7 @@ class ReadyPeek:
     exhausted: bool = False
     unresolved: bool = False
     diagnostic: ReadyDiagnostic | None = None
+    examined_slot: bool = False
 
 
 _CATALOG_FIELDS = frozenset({"schema_version", "route", "page", "partitions", "successor", "revision"})
@@ -324,7 +327,8 @@ def load_ready_cursor(
             page,
             record["partition"],
             record["after_name"],
-            record["revision"],
+            # Normalize revisions accepted by the legacy integer check for the commit fence.
+            int(record["revision"]),
         )
     except (KeyError, TypeError, ValueError):
         return _default_cursor(project_id, cfg.machine_name, queue_scope)
@@ -354,12 +358,6 @@ def _write_ready_cursor_locked(
     )
     if result is None:
         raise OSError("ready cursor durability could not be established.")
-
-
-def _save_ready_cursor(cfg: object, cursor: ReadyCursor) -> None:
-    lock_path = _cursor_lock_path(cfg.shared_root, cursor.project_id, cursor.machine_name, cursor.queue_scope)
-    with exclusive(lock_path):
-        _write_ready_cursor_locked(cfg, cursor)
 
 
 def compare_and_commit_ready_cursor(
@@ -480,176 +478,248 @@ def _is_partition_referenced_under_route_lock(
             return True
 
 
+class _ProjectionReplaced(Exception):
+    pass
+
+
+class ReadyTraversalBatch:
+    """Examine one ready route lazily for the duration of a caller's work slice.
+
+    Each next() processes one traversal step and keeps at most one validated
+    catalog and partition in memory. Callers bound the number of steps and
+    commit once at the end of the slice. Candidate classification still reads
+    authoritative records independently of the batch.
+    """
+
+    def __init__(self, cfg: object, project_id: str, queue_scope: ReadyScope) -> None:
+        self._cfg = cfg
+        self._project_id = project_id
+        self._queue_scope = queue_scope
+        self._route_key = routes.route_key(queue_scope, cfg.machine_name)
+        self._observed: ReadyCursor | None = None
+        self._cursor: ReadyCursor | None = None
+        self._catalog: tuple[int, list[str], int | None] | None = None
+        self._partition: tuple[int, str, list[str]] | None = None
+        self._is_closed = False
+        self._is_initial_catalog_absent = False
+        self._catalog_root = shared_paths(cfg.shared_root)["ready_catalogs"]
+        self._observed_root: os.stat_result | None = None
+
+    def next(self, excluded_identities: set[str] | None = None) -> ReadyPeek:
+        """Advance one step and return the candidate and wrap signal.
+
+        Args:
+            excluded_identities: Marker identities already visited in this slice.
+
+        Returns:
+            The position reached, the candidate if available, and whether a slot was examined.
+
+        Raises:
+            RuntimeError: The batch is closed.
+        """
+        if self._is_closed:
+            raise RuntimeError("ready traversal batch is closed.")
+        cursor = self._cursor
+        if cursor is None:
+            try:
+                self._observed_root = self._catalog_root.stat()
+            except OSError:
+                # Actual page access provides the storage diagnostic. Without a witness, suppress the commit.
+                pass
+            cursor = self._observed = load_ready_cursor(self._cfg, self._project_id, self._queue_scope)
+        step = self._step(cursor, excluded_identities)
+        self._cursor = step.cursor
+        if step.wrapped and step.cursor.after_name is None:
+            self._catalog = None
+            self._partition = None
+        return step
+
+    def commit(self) -> None:
+        """Close the batch and try to persist examined progress once.
+
+        Concurrent cursor changes take precedence. An unused batch, unchanged
+        cursor, or repeated commit requires no storage operation.
+
+        Raises:
+            OSError: The cursor commit encountered a storage failure.
+        """
+        if self._is_closed:
+            return
+        self._is_closed = True
+        if (
+            self._observed_root is None
+            or self._observed is None
+            or self._cursor is None
+            or self._cursor == self._observed
+        ):
+            return
+
+        def require_same_projection() -> None:
+            # Repair archives the catalogs before moving the cursor directory.
+            # The temporary cursor is already in its target directory at this fence.
+            try:
+                current_root = self._catalog_root.stat()
+            except FileNotFoundError:
+                raise _ProjectionReplaced from None
+            if not os.path.samestat(current_root, self._observed_root):
+                raise _ProjectionReplaced
+
+        try:
+            compare_and_commit_ready_cursor(
+                self._cfg,
+                self._project_id,
+                self._queue_scope,
+                self._observed,
+                self._cursor,
+                mutation_guard=require_same_projection,
+            )
+        except _ProjectionReplaced:
+            return
+
+    def _step(self, cursor: ReadyCursor, excluded_identities: set[str] | None) -> ReadyPeek:
+        cfg = self._cfg
+        page_number = cursor.catalog_page or 0
+        if page_number == 0 and self._is_initial_catalog_absent:
+            return ReadyPeek(None, cursor)
+        page_path = routes.catalog_path(cfg.shared_root, self._route_key, page_number)
+        if self._catalog is not None and self._catalog[0] == page_number:
+            _, partitions, successor = self._catalog
+        else:
+            try:
+                page_path.stat()
+            except FileNotFoundError:
+                if page_number == 0:
+                    self._is_initial_catalog_absent = True
+                    return ReadyPeek(None, cursor)
+                return ReadyPeek(
+                    None,
+                    replace(cursor, catalog_page=0, partition=None, after_name=None, revision=cursor.revision + 1),
+                    wrapped=True,
+                )
+            except OSError as exc:
+                state.mark_ready_index_degraded(
+                    cfg,
+                    storage_diagnostic(
+                        "catalog_invalid",
+                        route=self._route_key,
+                        location=page_number,
+                        stage="catalog_read",
+                        exception=exc,
+                    ),
+                )
+                return ReadyPeek(None, cursor)
+            try:
+                partitions, successor = _read_and_validate_catalog(page_path, self._route_key, page_number)
+            except (KeyError, OSError, TypeError, ValueError) as exc:
+                state.mark_ready_index_degraded(
+                    cfg,
+                    _catalog_diagnostic(self._route_key, page_number, "catalog_schema", exc),
+                )
+                return ReadyPeek(None, cursor)
+            self._catalog = (page_number, partitions, successor)
+
+        if partitions:
+            partition_index = partitions.index(cursor.partition) if cursor.partition in partitions else 0
+            partition_name = partitions[partition_index]
+            after_name = cursor.after_name if cursor.partition == partition_name else None
+            names = self._partition_names(page_path, page_number, partition_name)
+            if names is None:
+                return ReadyPeek(None, cursor)
+            slot_index = 0 if after_name is None else bisect_right(names, after_name)
+            if slot_index < len(names):
+                return self._examine_slot(cursor, page_number, partition_name, names[slot_index], excluded_identities)
+            if partition_index + 1 < len(partitions):
+                return ReadyPeek(
+                    None,
+                    replace(
+                        cursor,
+                        catalog_page=page_number,
+                        partition=partitions[partition_index + 1],
+                        after_name=None,
+                        revision=cursor.revision + 1,
+                    ),
+                )
+
+        return ReadyPeek(
+            None,
+            replace(cursor, catalog_page=successor or 0, partition=None, after_name=None, revision=cursor.revision + 1),
+            wrapped=successor is None,
+        )
+
+    def _partition_names(self, page_path: Path, page_number: int, partition_name: str) -> list[str] | None:
+        if self._partition is not None and self._partition[:2] == (page_number, partition_name):
+            return self._partition[2]
+        cfg = self._cfg
+        partition_path = routes.partition_record_path(
+            cfg.shared_root, self._queue_scope, cfg.machine_name, partition_name
+        )
+        try:
+            names = sorted(_read_and_validate_partition(partition_path, self._route_key, page_number, partition_name))
+        except FileNotFoundError as exc:
+            if not _is_partition_referenced_under_route_lock(
+                cfg, self._route_key, page_path, page_number, partition_name
+            ):
+                self._catalog = None
+                return []
+            state.mark_ready_index_degraded(
+                cfg,
+                storage_diagnostic(
+                    "partition_missing",
+                    route=self._route_key,
+                    location=partition_name,
+                    stage="partition_read",
+                    exception=exc,
+                ),
+            )
+            return None
+        except (KeyError, OSError, TypeError, ValueError) as exc:
+            state.mark_ready_index_degraded(cfg, _partition_diagnostic(self._route_key, partition_name, exc))
+            return None
+        self._partition = (page_number, partition_name, names)
+        return names
+
+    def _examine_slot(
+        self,
+        cursor: ReadyCursor,
+        page_number: int,
+        partition_name: str,
+        marker_name: str,
+        excluded_identities: set[str] | None,
+    ) -> ReadyPeek:
+        reference, marker_diagnostic = _reference_from_slot(
+            self._cfg, self._queue_scope, page_number, partition_name, marker_name
+        )
+        if marker_diagnostic is not None:
+            task_id, generation, _suffix = marker_name.rsplit(".", 2)
+            _LOGGER.warning(
+                "ready marker unresolved task_id=%s generation=%s fields=%s",
+                task_id,
+                generation,
+                marker_diagnostic.as_dict(),
+            )
+        progress = replace(
+            cursor,
+            catalog_page=page_number,
+            partition=partition_name,
+            after_name=marker_name,
+            revision=cursor.revision + 1,
+        )
+        if reference is not None and excluded_identities is not None and reference.identity in excluded_identities:
+            return ReadyPeek(None, progress, wrapped=True, examined_slot=True)
+        return ReadyPeek(reference, progress, examined_slot=True)
+
+
 def next_ready_marker(
     cfg: object,
     project_id: str,
     queue_scope: ReadyScope,
     excluded_identities: set[str] | None = None,
 ) -> tuple[ReadyMarkerRef | None, bool]:
-    """Return and durably advance past one marker without unbounded enumeration."""
-    cursor = load_ready_cursor(cfg, project_id, queue_scope)
-    route_key = routes.route_key(queue_scope, cfg.machine_name)
-    page_number = cursor.catalog_page or 0
-    page_path = routes.catalog_path(cfg.shared_root, route_key, page_number)
-    try:
-        page_path.stat()
-    except FileNotFoundError:
-        if page_number == 0:
-            return None, False
-        _save_ready_cursor(
-            cfg,
-            ReadyCursor(
-                project_id,
-                cfg.machine_name,
-                queue_scope,
-                0,
-                None,
-                None,
-                cursor.revision + 1,
-            ),
-        )
-        return None, True
-    except OSError as exc:
-        state.mark_ready_index_degraded(
-            cfg,
-            storage_diagnostic(
-                "catalog_invalid",
-                route=route_key,
-                location=page_number,
-                stage="catalog_read",
-                exception=exc,
-            ),
-        )
-        return None, False
-    try:
-        partitions, successor = _read_and_validate_catalog(page_path, route_key, page_number)
-    except (KeyError, OSError, TypeError, ValueError) as exc:
-        state.mark_ready_index_degraded(
-            cfg,
-            _catalog_diagnostic(route_key, page_number, "catalog_schema", exc),
-        )
-        return None, False
-    if cursor.partition in partitions:
-        partition_index = partitions.index(cursor.partition)
-        partition_name = cursor.partition
-        after_name = cursor.after_name
-    elif partitions:
-        partition_index = 0
-        partition_name = partitions[0]
-        after_name = None
-    else:
-        next_page = successor if successor is not None else 0
-        has_wrapped = successor is None
-        _save_ready_cursor(
-            cfg,
-            ReadyCursor(
-                project_id,
-                cfg.machine_name,
-                queue_scope,
-                next_page,
-                None,
-                None,
-                cursor.revision + 1,
-            ),
-        )
-        return None, has_wrapped
-    partition_path = routes.partition_record_path(cfg.shared_root, queue_scope, cfg.machine_name, partition_name)
-    try:
-        names = sorted(_read_and_validate_partition(partition_path, route_key, page_number, partition_name))
-    except FileNotFoundError as exc:
-        if _is_partition_referenced_under_route_lock(cfg, route_key, page_path, page_number, partition_name):
-            state.mark_ready_index_degraded(
-                cfg,
-                storage_diagnostic(
-                    "partition_missing",
-                    route=route_key,
-                    location=partition_name,
-                    stage="partition_read",
-                    exception=exc,
-                ),
-            )
-            return None, False
-        names = []
-    except (KeyError, OSError, TypeError, ValueError) as exc:
-        state.mark_ready_index_degraded(cfg, _partition_diagnostic(route_key, partition_name, exc))
-        return None, False
-    for marker_name in names:
-        if after_name is not None and marker_name <= after_name:
-            continue
-        reference, _diagnostic = _reference_from_slot(cfg, queue_scope, page_number, partition_name, marker_name)
-        if reference is None:
-            if _diagnostic is not None:
-                _LOGGER.warning(
-                    "ready marker unresolved task_id=%s generation=%s fields=%s",
-                    marker_name.rsplit(".", 2)[0],
-                    marker_name.rsplit(".", 2)[1],
-                    _diagnostic.as_dict(),
-                )
-            _save_ready_cursor(
-                cfg,
-                ReadyCursor(
-                    project_id,
-                    cfg.machine_name,
-                    queue_scope,
-                    page_number,
-                    partition_name,
-                    marker_name,
-                    cursor.revision + 1,
-                ),
-            )
-            return None, False
-        if excluded_identities is not None and reference.identity in excluded_identities:
-            _save_ready_cursor(
-                cfg,
-                ReadyCursor(
-                    project_id,
-                    cfg.machine_name,
-                    queue_scope,
-                    page_number,
-                    partition_name,
-                    marker_name,
-                    cursor.revision + 1,
-                ),
-            )
-            return None, True
-        _save_ready_cursor(
-            cfg,
-            ReadyCursor(
-                project_id,
-                cfg.machine_name,
-                queue_scope,
-                page_number,
-                partition_name,
-                marker_name,
-                cursor.revision + 1,
-            ),
-        )
-        return reference, False
-    if partition_index + 1 < len(partitions):
-        next_page = page_number
-        next_partition = partitions[partition_index + 1]
-        has_wrapped = False
-    elif successor is not None:
-        next_page = successor
-        next_partition = None
-        has_wrapped = False
-    else:
-        next_page = 0
-        next_partition = None
-        has_wrapped = True
-    _save_ready_cursor(
-        cfg,
-        ReadyCursor(
-            project_id,
-            cfg.machine_name,
-            queue_scope,
-            next_page,
-            next_partition,
-            None,
-            cursor.revision + 1,
-        ),
-    )
-    return None, has_wrapped
+    """Examine one traversal step and attempt its advisory cursor commit."""
+    batch = ReadyTraversalBatch(cfg, project_id, queue_scope)
+    result = batch.next(excluded_identities)
+    batch.commit()
+    return result.reference, result.wrapped
 
 
 def peek_ready_marker(

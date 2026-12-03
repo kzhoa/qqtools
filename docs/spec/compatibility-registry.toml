@@ -1,4 +1,28 @@
-next_id = 26
+next_id = 27
+
+[[items]]
+id = "QQTOOLS-COMPAT-0026"
+component = "qexp.scheduler-diagnostics"
+kind = "local_state"
+status = "compatibility_active"
+summary = "Convert unmarked machine-local diagnostic history indexes, including their partial final window, on agent restart."
+introduced_in = "1.3.35"
+legacy_removed_in = "1.4.0"
+transition_purged_in = "1.4.0"
+marker = "QQTOOLS-COMPAT-0026"
+owner = "qexp.agent.scheduler_history_compaction"
+verification = ["tests/unit/qexp/test_scheduler_diagnostics.py", "tests/integration/qexp/test_scheduler_diagnostic_recovery.py"]
+normal_level = "L1"
+recovery_level = "L1"
+source_versions = ["1.3.34 unmarked scheduler-v1 history index"]
+target_version = "1.3.35"
+mixed_version_range = ["1.3.34 and 1.3.35 agents may coexist on distinct MachineRuntime roots. Use upgraded diagnostic clients for each converted root."]
+normal_commands = ["Upgrade qqtools on one machine", "qexp agent restart", "Repeat on the next machine"]
+machine_status_command = "qexp agent status"
+recovery_command = "qexp agent restart"
+workload_continuity = true
+# The agent starts under the existing readiness budget; compaction continues in the background.
+interruption_budget_seconds = 30.0
 
 [[items]]
 id = "QQTOOLS-COMPAT-0024"

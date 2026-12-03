@@ -5,6 +5,9 @@ from __future__ import annotations
 import argparse
 import re
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 
 from ..agent.diagnostics import parse_log_size
@@ -15,8 +18,6 @@ from ..runtime.records import validate_group_name
 from .command_spec import CommandAudience, ContextKind, OutputMode, bind_command
 from .output import OutputKind
 
-_SUBMISSION_JSON_PARSE_MODE = False
-_JSON_PARSE_MODE = False
 _MACHINE_ASSERTION_OPTIONS = frozenset({"--expect-machine", "--machine"})
 _ORDINARY_COMMANDS = frozenset(
     {"status", "task", "group", "machine", "agent", "notifications", "config", "admin", "submit"}
@@ -56,14 +57,16 @@ class _JsonParseError(RuntimeError):
     """An argparse error that belongs to another finite JSON invocation."""
 
 
+_PARSE_ERROR_TYPE: ContextVar[type[RuntimeError] | None] = ContextVar("qexp_parse_error_type", default=None)
+
+
 class _QexpArgumentParser(argparse.ArgumentParser):
     """Route parse errors to the selected JSON command contract."""
 
     def error(self, message: str) -> None:
-        if _SUBMISSION_JSON_PARSE_MODE:
-            raise _SubmissionParseError(message)
-        if _JSON_PARSE_MODE:
-            raise _JsonParseError(message)
+        error_type = _PARSE_ERROR_TYPE.get()
+        if error_type is not None:
+            raise error_type(message)
         super().error(message)
 
     def parse_args(
@@ -235,16 +238,18 @@ def _is_json_argv(argv: list[str]) -> bool:
     )
 
 
-def _set_parse_modes(argv: list[str] | None) -> None:
-    """Install or reset raw-argv parse diagnostics for one invocation."""
-    global _SUBMISSION_JSON_PARSE_MODE, _JSON_PARSE_MODE
-    if argv is None:
-        _SUBMISSION_JSON_PARSE_MODE = False
-        _JSON_PARSE_MODE = False
-        return
-    index = _root_command_index(argv)
-    _JSON_PARSE_MODE = _is_json_argv(argv)
-    _SUBMISSION_JSON_PARSE_MODE = argv[index : index + 1] == ["submit"] and _JSON_PARSE_MODE
+@contextmanager
+def parse_error_mode(argv: list[str]) -> Iterator[None]:
+    """Share one invocation's diagnostic contract with its child parsers."""
+    error_type = None
+    if _is_json_argv(argv):
+        index = _root_command_index(argv)
+        error_type = _SubmissionParseError if argv[index : index + 1] == ["submit"] else _JsonParseError
+    token = _PARSE_ERROR_TYPE.set(error_type)
+    try:
+        yield
+    finally:
+        _PARSE_ERROR_TYPE.reset(token)
 
 
 def _add_output_format(parser: argparse.ArgumentParser) -> None:

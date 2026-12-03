@@ -233,7 +233,7 @@ def test_repair_backs_up_then_cleans_abandoned_atomic_temporary_files(store):
 def test_recovery_shutdown_fences_a_pending_atomic_publication(store, monkeypatch):
     runtime = MachineRuntime(store.runtime_root)
     _observe(store, overdue_identity(runtime, "selected", "generation", 1))
-    replace = diagnostics.atomic_replace
+    replace = diagnostics.atomic_replace_encoded_json
     allowed = True
 
     def stop_before_replace(path, value, *, before_replace):
@@ -245,7 +245,7 @@ def test_recovery_shutdown_fences_a_pending_atomic_publication(store, monkeypatc
         return replace(path, value, before_replace=stop_then_check)
 
     with monkeypatch.context() as stopping:
-        stopping.setattr(diagnostics, "atomic_replace", stop_before_replace)
+        stopping.setattr(diagnostics, "atomic_replace_encoded_json", stop_before_replace)
         stopped = store.repair(
             runtime_id=runtime.instance_id,
             owner=lambda: "successor",

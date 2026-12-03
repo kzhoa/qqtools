@@ -5,6 +5,7 @@ import time
 from collections import Counter
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -20,6 +21,7 @@ from qqtools.plugins.qexp.commands import group as group_commands
 from qqtools.plugins.qexp.commands.group import change_worker, create_group
 from qqtools.plugins.qexp.commands.task import cancel, edit_dependencies, share
 from qqtools.plugins.qexp.executor import LaunchHandoff
+from qqtools.plugins.qexp.runtime import group_namespace
 from qqtools.plugins.qexp.runtime.paths import ready_state_path, shared_paths
 from qqtools.plugins.qexp.runtime.ready import (
     ReadyClassificationResult,
@@ -30,6 +32,7 @@ from qqtools.plugins.qexp.runtime.ready import (
     load_ready_cursor,
     next_ready_marker,
     peek_primary_ready_marker,
+    primary_candidates,
     ready_index_route_revision,
     rebuild_primary_ready_index,
     write_ready_marker,
@@ -686,6 +689,32 @@ def test_group_role_sync_closes_every_affected_primary_route(
 
     monkeypatch.setattr(group_commands, "sync_primary_ready_group", assert_routes_are_closed)
     change_worker(cfg, "workers", "gpu-b", "set", role="borrow")
+
+
+@pytest.mark.parametrize("member_count", [0, 3])
+def test_role_change_reads_group_once_for_all_ready_members(tmp_path, monkeypatch, member_count):
+    cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-a", runtime_root=tmp_path / "runtime")
+    create_group(cfg, "workers", workers=["gpu-a", "gpu-b"])
+    tasks = [submit(cfg, ["echo", "primary"], group="workers", task_id=f"task-{i}") for i in range(member_count)]
+    _activate_ready(cfg)
+    candidates = [
+        primary_candidates.candidate_path(cfg, "home.gpu-a", f"{task.task_id}.{task.ready_generation}")
+        for task in tasks
+    ]
+    assert all(path.is_file() for path in candidates)
+
+    sync = group_commands.sync_primary_ready_group
+    reads = []
+
+    def measured_sync(*args, **kwargs):
+        with patch.object(group_namespace, "read_group_raw", wraps=group_namespace.read_group_raw) as read:
+            sync(*args, **kwargs)
+            reads.append(read.call_count)
+
+    monkeypatch.setattr(group_commands, "sync_primary_ready_group", measured_sync)
+    change_worker(cfg, "workers", "gpu-a", "set", role="borrow")
+    assert reads == [int(member_count > 0)]
+    assert all(not path.exists() for path in candidates)
 
 
 def test_borrow_admission_grant_is_invalidated_by_primary_revision(
@@ -1352,6 +1381,208 @@ def test_ready_cursor_advances_past_temporarily_unavailable_candidate(tmp_path: 
     assert paused.task_id not in launched
 
 
+def test_direct_dispatch_batches_only_examined_slots(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from qqtools.plugins.qexp.runtime.ready import traversal
+
+    cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
+    for letter in "abc":
+        submit(cfg, ["echo", letter], task_id=f"task-{letter}")
+    _activate_ready(cfg)
+    reads = Counter()
+    writes = []
+    original_partition = traversal._read_and_validate_partition
+    original_write = traversal._write_ready_cursor_locked
+
+    def read_partition(path, *args):
+        reads[path] += 1
+        return original_partition(path, *args)
+
+    def write_cursor(cfg, cursor, **kwargs):
+        writes.append(cursor)
+        return original_write(cfg, cursor, **kwargs)
+
+    monkeypatch.setattr(traversal, "_read_and_validate_partition", read_partition)
+    monkeypatch.setattr(traversal, "_write_ready_cursor_locked", write_cursor)
+    launched = run_dispatch_cycle(
+        cfg,
+        available_gpus=[0, 1],
+        executor=_RecordingExecutor(),
+        should_recover_starting=False,
+        max_new_claims=2,
+        work_budget=SliceBudget(WorkBudgetPolicy(soft_deadline_ms=60_000)),
+    )
+    assert launched == ["task-a", "task-b"]
+    home = load_ready_cursor(cfg, "standalone", "home")
+    assert home.after_name == "task-b.1.json"
+    assert [cursor for cursor in writes if cursor.queue_scope == "home"] == [home]
+    assert list(reads.values()) == [1]
+
+
+def test_direct_batch_caches_absent_catalog_only_for_one_invocation(tmp_path, monkeypatch):
+    from qqtools.plugins.qexp.runtime.ready import routes, traversal
+
+    cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
+    for letter in "abc":
+        submit(cfg, ["echo", letter], task_id=f"task-{letter}")
+    _activate_ready(cfg)
+    page = routes.catalog_path(cfg.shared_root, routes.route_key("shared", cfg.machine_name), 0)
+    assert not page.exists()
+    original_stat = Path.stat
+    reads = []
+
+    def stat(path, *args, **kwargs):
+        if path == page:
+            reads.append(path)
+        return original_stat(path, *args, **kwargs)
+
+    with monkeypatch.context() as observe:
+        observe.setattr(Path, "stat", stat)
+        assert run_dispatch_cycle(
+            cfg,
+            available_gpus=[0, 1, 2],
+            executor=_RecordingExecutor(),
+            should_recover_starting=False,
+            max_new_claims=3,
+            work_budget=SliceBudget(WorkBudgetPolicy(soft_deadline_ms=60_000)),
+        ) == ["task-a", "task-b", "task-c"]
+    assert len(reads) == 1
+
+    batch = traversal.ReadyTraversalBatch(cfg, "standalone", "shared")
+    assert batch.next().reference is None
+    create_group(cfg, "shared-workers")
+    task = submit(cfg, ["echo", "shared"], task_id="task-shared", group="shared-workers", sharing_mode="spillover")
+    share(cfg, task.task_id)
+    assert page.exists()
+    assert batch.next().reference is None
+    batch.commit()
+    fresh = traversal.ReadyTraversalBatch(cfg, "standalone", "shared")
+    assert fresh.next().reference.task_id == task.task_id
+    fresh.commit()
+
+
+def test_direct_dispatch_reports_launch_after_cursor_write_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from qqtools.plugins.qexp.runtime.ready import traversal
+
+    cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
+    task = submit(cfg, ["echo", "ready"], task_id="task-ready")
+    _activate_ready(cfg)
+
+    def fail_write(*args, **kwargs):
+        raise OSError("simulated cursor write failure")
+
+    monkeypatch.setattr(traversal, "_write_ready_cursor_locked", fail_write)
+    executor = _RecordingExecutor()
+    launched = run_dispatch_cycle(
+        cfg,
+        available_gpus=[0],
+        executor=executor,
+        should_recover_starting=False,
+        max_new_claims=1,
+        work_budget=SliceBudget(WorkBudgetPolicy(soft_deadline_ms=60_000)),
+    )
+    assert launched == executor.launched == [task.task_id]
+    assert "Could not save ready cursor" in caplog.text
+    assert load_ready_cursor(cfg, "standalone", "home").revision == 0
+
+
+def test_direct_dispatch_with_unavailable_projection_witness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
+    task = submit(cfg, ["echo", "ready"], task_id="task-a")
+    _activate_ready(cfg)
+    catalogs = shared_paths(cfg.shared_root)["ready_catalogs"]
+    original_stat = Path.stat
+
+    def stat(path, *args, **kwargs):
+        if path == catalogs:
+            raise OSError("projection witness unavailable")
+        return original_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", stat)
+    assert run_dispatch_cycle(
+        cfg,
+        available_gpus=[0],
+        executor=_RecordingExecutor(),
+        should_recover_starting=False,
+        max_new_claims=1,
+        work_budget=SliceBudget(WorkBudgetPolicy(soft_deadline_ms=60_000)),
+    ) == [task.task_id]
+    assert load_ready_cursor(cfg, "standalone", "home").revision == 0
+
+
+def test_direct_batch_counts_previously_inspected_slot(tmp_path: Path) -> None:
+    cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
+    for letter in "ab":
+        submit(cfg, ["echo", letter], task_id=f"task-{letter}")
+    _activate_ready(cfg)
+    budget = SliceBudget(WorkBudgetPolicy(record_hard_limit=1, initial_batch_size=1, soft_deadline_ms=60_000))
+    assert (
+        run_dispatch_cycle(
+            cfg,
+            available_gpus=[0],
+            executor=_RecordingExecutor(),
+            should_recover_starting=False,
+            inspected_ready={("standalone", "home", "task-a.1")},
+            work_budget=budget,
+        )
+        == []
+    )
+    assert budget.records_used == 1
+    assert load_ready_cursor(cfg, "standalone", "home").after_name == "task-a.1.json"
+
+
+def test_direct_batch_continues_after_cached_slot_is_retired(tmp_path: Path) -> None:
+    cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
+    for letter in "abc":
+        submit(cfg, ["echo", letter], task_id=f"task-{letter}")
+    _activate_ready(cfg)
+
+    def retire_second(task_id):
+        if task_id == "task-a":
+            cancel(cfg, "task-b")
+
+    assert run_dispatch_cycle(
+        cfg,
+        available_gpus=[0, 1],
+        executor=_RecordingExecutor(),
+        should_recover_starting=False,
+        on_claim=retire_second,
+        max_new_claims=2,
+        work_budget=SliceBudget(WorkBudgetPolicy(soft_deadline_ms=60_000)),
+    ) == ["task-a", "task-c"]
+
+
+def test_direct_batch_discards_position_after_projection_replacement(tmp_path: Path) -> None:
+    from qqtools.plugins.qexp.runtime.ready import ReadyTraversalBatch
+    from qqtools.plugins.qexp.runtime.ready.rebuild import _reset_ready_projection_for_repair
+
+    cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
+    submit(cfg, ["echo", "ready"], task_id="task-a")
+    batch = ReadyTraversalBatch(cfg, "project-one", "home")
+    assert batch.next().reference is not None
+    _reset_ready_projection_for_repair(cfg, "replacement")
+    batch.commit()
+    assert load_ready_cursor(cfg, "project-one", "home").revision == 0
+
+
+def test_direct_batch_preserves_concurrent_cursor_advance(tmp_path: Path) -> None:
+    from qqtools.plugins.qexp.runtime.ready import ReadyTraversalBatch
+
+    cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
+    for letter in "abc":
+        submit(cfg, ["echo", letter], task_id=f"task-{letter}")
+    batch = ReadyTraversalBatch(cfg, "project-one", "home")
+    first = batch.next().reference
+    assert first is not None and first.task_id == "task-a"
+    for _ in range(2):
+        next_ready_marker(cfg, "project-one", "home")
+    concurrent = load_ready_cursor(cfg, "project-one", "home")
+    assert concurrent.after_name == "task-b.1.json"
+    batch.commit()
+    assert load_ready_cursor(cfg, "project-one", "home") == concurrent
+
+
 def test_damaged_ready_cursor_retains_legacy_conservative_fallback(tmp_path: Path) -> None:
     cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
     cursor_path = shared_paths(cfg.shared_root)["ready_cursors"] / "project-a.gpu-1.home.json"
@@ -1572,7 +1803,7 @@ def test_full_capacity_machine_cycle_reads_no_ready_candidates(
     )
     attach(runtime.root, reservation["reservation"]["reservation_id"], "occupied-attempt", 1)
     monkeypatch.setattr(
-        "qqtools.plugins.qexp.scheduler.next_ready_marker",
+        "qqtools.plugins.qexp.scheduler.ReadyTraversalBatch.next",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(
             AssertionError("ready candidates must not be read at full capacity")
         ),

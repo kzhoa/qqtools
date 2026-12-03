@@ -295,11 +295,12 @@ def list_tasks_page(
         raise ObservationError("cursor_expired", "cursor index generation has expired.", 1)
 
     from ...observer import _task_view
-    from ..dependencies import dependency_gate
+    from ..dependencies import DependencyObservation
     from ..tasks import load_task
 
     items: list[dict[str, Any]] = []
     tasks: list[Any] = []
+    dependency_observation = DependencyObservation(cfg)
     last_inspected = after
     previous_key = after
     stop_reason: str | None = None
@@ -328,7 +329,7 @@ def list_tasks_page(
                 continue
             if fields is None or "dependency" in set(fields):
                 view["depends_on_task_ids"] = task.depends_on_task_ids
-                gate = dependency_gate(cfg, task)
+                gate = dependency_observation.gate(task)
                 view["dependency_state"] = gate.state
                 view["dependency_reasons"] = list(gate.reasons)
             items.append(view)

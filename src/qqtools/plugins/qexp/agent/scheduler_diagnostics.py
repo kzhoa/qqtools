@@ -22,7 +22,13 @@ from typing import Any, Iterator
 from ..runtime.locks import exclusive
 from ..runtime.paths import machine_runtime_paths
 from ..runtime.records import utc_now
-from ..runtime.store import JSONRecordSizeError, atomic_replace, json_encoded_size, read_json_limited
+from ..runtime.store import (
+    JSONRecordSizeError,
+    atomic_replace_encoded_json,
+    json_encoded_size,
+    persisted_json_bytes,
+    read_json_limited,
+)
 from .context import MachineRuntime
 from .scheduler_diagnostic_backup import (
     FIXED_DIAGNOSTIC_FILES,
@@ -30,6 +36,7 @@ from .scheduler_diagnostic_backup import (
     create_scheduler_diagnostic_backup,
     temporary_target,
 )
+from .scheduler_diagnostic_limits import MAX_HISTORY_INDEX_BYTES, MAX_PENDING_RECORD_BYTES
 from .scheduler_diagnostic_policy import (
     FindingObservationOmission,
     IgnoredFindingObservation,
@@ -41,6 +48,7 @@ from .scheduler_diagnostic_policy import (
 )
 
 SCHEMA_VERSION = 1
+HISTORY_LAYOUT_VERSION = 2
 
 MAX_FINDING_BYTES = 4 * 1024
 MAX_DECISION_BYTES = 4 * 1024
@@ -140,7 +148,7 @@ _SEGMENT_NAME_RE = re.compile(r"^([1-9][0-9]*)-([1-9][0-9]*)\.json$")
 _RECOVERY_RECORD_LIMITS = {
     Path("active"): (_RECORD_NAME_RE, MAX_ACTIVE_RECORDS, MAX_FINDING_BYTES),
     Path("decisions"): (_RECORD_NAME_RE, MAX_DECISIONS, MAX_DECISION_BYTES),
-    Path("pending"): (_PENDING_NAME_RE, MAX_ACTIVE_RECORDS + 1, 16 * 1024),
+    Path("pending"): (_PENDING_NAME_RE, MAX_ACTIVE_RECORDS + 1, MAX_PENDING_RECORD_BYTES),
     Path("history/segments"): (_SEGMENT_NAME_RE, MAX_HISTORY_ENTRIES + 5, MAX_SEGMENT_BYTES),
 }
 
@@ -256,7 +264,11 @@ class SchedulerDiagnosticStore:
         )
 
     def _write(self, path: Path, value: dict[str, Any], budget: _WriteBudget, *, final: bool = False) -> None:
-        encoded_bytes = json_encoded_size(value)
+        self._write_encoded(path, persisted_json_bytes(value), budget, final=final)
+
+    def _write_encoded(self, path: Path, encoded: bytes, budget: _WriteBudget, *, final: bool = False) -> None:
+        """Admit and persist an already encoded JSON record through the same write fences."""
+        encoded_bytes = len(encoded)
         try:
             previous_size = path.lstat().st_size if _is_regular_file(path) else 0
         except OSError:
@@ -266,10 +278,10 @@ class SchedulerDiagnosticStore:
             raise _StoreCapacityError("store_capacity")
         budget.admit(encoded_bytes, final=final)
         if budget.mutation_allowed is None:
-            atomic_replace(path, value)
+            atomic_replace_encoded_json(path, encoded)
         else:
             budget.require_mutation()
-            atomic_replace(path, value, before_replace=budget.require_mutation)
+            atomic_replace_encoded_json(path, encoded, before_replace=budget.require_mutation)
         budget.live_bytes = next_live
 
     def _unlink(self, path: Path, budget: _WriteBudget, *, final: bool = False) -> None:
@@ -341,14 +353,14 @@ class SchedulerDiagnosticStore:
         index = self._read_envelope(
             self.paths["scheduler_diagnostics_history_index"],
             kind="history_index",
-            max_bytes=256 * 1024,
+            max_bytes=MAX_HISTORY_INDEX_BYTES,
             epoch=epoch,
         )
         if not _valid_index(index):
             raise _StoreReadError("store_corrupt")
         return index
 
-    def _ensure_initialized(self, budget: _WriteBudget, observed_at: str) -> dict[str, Any]:
+    def _ensure_initialized(self, budget: _WriteBudget, observed_at: str) -> tuple[dict[str, Any], dict[str, Any]]:
         for name in (
             "scheduler_diagnostics",
             "scheduler_diagnostics_active",
@@ -367,9 +379,9 @@ class SchedulerDiagnosticStore:
             metadata = self._load_metadata()
             if not has_index:
                 raise _StoreReadError("store_corrupt")
-            self._load_index(metadata["epoch"])
+            index = self._load_index(metadata["epoch"])
         elif has_index:
-            index = self._read_envelope(index_path, kind="history_index", max_bytes=256 * 1024)
+            index = self._read_envelope(index_path, kind="history_index", max_bytes=MAX_HISTORY_INDEX_BYTES)
             if not _valid_index(index) or index.get("segments"):
                 raise _StoreReadError("store_corrupt")
             metadata = _initial_metadata(index["epoch"], observed_at)
@@ -401,7 +413,7 @@ class SchedulerDiagnosticStore:
                 self._envelope("summary", metadata["epoch"], **_without_kind(summary)),
                 budget,
             )
-        return metadata
+        return metadata, index
 
     def _read_summary_locked(self, epoch: str) -> dict[str, Any]:
         path = self.paths["scheduler_diagnostics_summary"]
@@ -706,7 +718,7 @@ class SchedulerDiagnosticStore:
         safe_time = _validated_timestamp(observed_at)
         with self._writer_lock():
             budget = self._new_budget()
-            metadata = self._ensure_initialized(budget, safe_time)
+            metadata, _ = self._ensure_initialized(budget, safe_time)
             summary = self._read_summary_locked(metadata["epoch"])
             next_metadata, next_summary, record = self._observe_finding_locked(
                 identity=identity,
@@ -745,7 +757,7 @@ class SchedulerDiagnosticStore:
         safe_time = _validated_timestamp(observed_at)
         with self._writer_lock():
             budget = self._new_budget()
-            metadata = self._ensure_initialized(budget, safe_time)
+            metadata, _ = self._ensure_initialized(budget, safe_time)
             summary = self._read_summary_locked(metadata["epoch"])
             safe_identity, _incomplete = canonicalize_diagnostic_identity(identity)
             digest = diagnostic_identity_digest(safe_identity)
@@ -896,7 +908,7 @@ class SchedulerDiagnosticStore:
             resolved_at=safe_time,
             entry=entry,
         )
-        if _encoded_size(pending) > 16 * 1024:
+        if _encoded_size(pending) > MAX_PENDING_RECORD_BYTES:
             return False
         self._write(pending_path, pending, budget)
 
@@ -920,7 +932,7 @@ class SchedulerDiagnosticStore:
             observed_at=safe_time,
         )
         if json_encoded_size(self._envelope("history_index", metadata["epoch"], **_without_kind(next_index))) > (
-            256 * 1024
+            MAX_HISTORY_INDEX_BYTES
         ):
             return False
         # The index is the history commit point. Active removal always follows it.
@@ -934,7 +946,7 @@ class SchedulerDiagnosticStore:
         next_metadata = dict(metadata)
         next_metadata["next_history_sequence"] = sequence + 1
         next_metadata["eviction_count"] = min(
-            _SATURATING_COUNT, next_metadata["eviction_count"] + len(evicted_segments)
+            _SATURATING_COUNT, next_metadata["eviction_count"] + sum(row["entry_count"] for row in evicted_segments)
         )
         _apply_retained_window(next_metadata, next_index)
         next_metadata["active_count"] = max(0, next_metadata["active_count"] - 1)
@@ -1113,6 +1125,24 @@ class SchedulerDiagnosticStore:
         except (OSError, RuntimeError, TypeError, ValueError):
             return {"items": [], "total": 0, "reason": "store_corrupt"}
 
+    def _read_history_entries(self, descriptor: Mapping[str, Any], epoch: str) -> list[dict[str, Any]]:
+        path = self.paths["scheduler_diagnostics_history_segments"] / descriptor["name"]
+        record = self._read_envelope(path, kind="history_segment", epoch=epoch, max_bytes=MAX_SEGMENT_BYTES)
+        entries = record.get("entries")
+        if not isinstance(entries, list) or len(entries) != descriptor["entry_count"]:
+            raise _StoreReadError("store_corrupt")
+        for sequence, entry in enumerate(entries, descriptor["first_sequence"]):
+            if (
+                not isinstance(entry, dict)
+                or type(entry.get("sequence")) is not int
+                or entry["sequence"] != sequence
+                or not isinstance(entry.get("identity"), dict)
+                or not isinstance(entry.get("resolved_at"), str)
+            ):
+                raise _StoreReadError("store_corrupt")
+            _validated_timestamp(entry["resolved_at"])
+        return entries
+
     def history_view(
         self,
         *,
@@ -1166,7 +1196,7 @@ class SchedulerDiagnosticStore:
                 if decoded_cursor is not None and captured_max > 0:
                     if retained_min is None or retained_max is None:
                         return _expired_history(base)
-                    if last_examined < retained_min - 1 and captured_max >= retained_min:
+                    if last_examined < min(retained_min - 1, captured_max):
                         return _expired_history(base)
                     if retained_max < captured_max:
                         return _expired_history(base)
@@ -1179,52 +1209,68 @@ class SchedulerDiagnosticStore:
                     if item["last_sequence"] > last_examined and item["first_sequence"] <= captured_max
                 ]
                 items: list[dict[str, Any]] = []
+                checkpoints: list[tuple[int, int]] = []
+                items_bytes = 0
                 examined = last_examined
                 file_reads = 2
                 bytes_read = _file_size(self.paths["scheduler_diagnostics_metadata"]) + _file_size(
                     self.paths["scheduler_diagnostics_history_index"]
                 )
+                # A cursor issued before packing can end inside an immutable segment.
+                # Charge its timestamp lookup to this page and reuse the same bytes on traversal.
+                capture_rows = None
+                capture_segment = next(
+                    (
+                        row
+                        for row in reversed(index["segments"])
+                        if row["first_sequence"] <= captured_max <= row["last_sequence"]
+                    ),
+                    None,
+                )
+                if capture_segment is not None and capture_segment["entry_count"] > 1:
+                    if captured_max == index["max_sequence"]:
+                        base["captured_at"] = (
+                            _validated_timestamp(index["updated_at"])
+                            if isinstance(index.get("updated_at"), str)
+                            else None
+                        )
+                    else:
+                        path = self.paths["scheduler_diagnostics_history_segments"] / capture_segment["name"]
+                        bytes_read += _file_size(path)
+                        if bytes_read > MAX_HISTORY_READ_BYTES:
+                            raise _StoreReadError("store_oversized")
+                        capture_rows = self._read_history_entries(capture_segment, metadata["epoch"])
+                        file_reads += 1
+                        base["captured_at"] = capture_rows[captured_max - capture_segment["first_sequence"]][
+                            "resolved_at"
+                        ]
                 stop_for_output = False
                 for segment_meta in segments:
-                    if file_reads >= MAX_HISTORY_READ_FILES:
-                        break
-                    segment_path = self.paths["scheduler_diagnostics_history_segments"] / segment_meta["name"]
-                    size = _file_size(segment_path)
-                    if size > MAX_SEGMENT_BYTES or bytes_read + size > MAX_HISTORY_READ_BYTES:
-                        break
-                    file_reads += 1
-                    bytes_read += size
-                    segment = self._read_envelope(
-                        segment_path,
-                        kind="history_segment",
-                        max_bytes=MAX_SEGMENT_BYTES,
-                        epoch=metadata["epoch"],
-                    )
-                    entries = segment.get("entries")
-                    if not isinstance(entries, list) or not entries:
-                        raise _StoreReadError("store_corrupt")
+                    if capture_rows is not None and segment_meta is capture_segment:
+                        entries = capture_rows
+                    else:
+                        if file_reads >= MAX_HISTORY_READ_FILES:
+                            break
+                        segment_path = self.paths["scheduler_diagnostics_history_segments"] / segment_meta["name"]
+                        size = _file_size(segment_path)
+                        if size > MAX_SEGMENT_BYTES or bytes_read + size > MAX_HISTORY_READ_BYTES:
+                            break
+                        file_reads += 1
+                        bytes_read += size
+                        entries = self._read_history_entries(segment_meta, metadata["epoch"])
                     for entry in entries:
-                        if not isinstance(entry, dict):
-                            raise _StoreReadError("store_corrupt")
-                        sequence = entry.get("sequence")
-                        if type(sequence) is not int or sequence <= examined:
-                            raise _StoreReadError("store_corrupt")
+                        sequence = entry["sequence"]
+                        if sequence <= last_examined:
+                            continue
                         if sequence > captured_max:
                             break
-                        identity = entry.get("identity")
-                        if not isinstance(identity, dict):
-                            raise _StoreReadError("store_corrupt")
+                        identity = entry["identity"]
                         if project_id is not None and identity.get("project_id") != project_id:
                             examined = sequence
                             continue
                         candidate = _history_item(entry)
-                        trial = dict(base)
-                        trial["items"] = [*items, candidate]
-                        trial["end_of_capture"] = False
-                        trial["truncated"] = True
-                        if _query_size(trial) > MAX_QUERY_RESULT_BYTES:
-                            stop_for_output = True
-                            break
+                        checkpoints.append((examined, items_bytes))
+                        items_bytes += _query_size(candidate) + int(bool(items))
                         items.append(candidate)
                         examined = sequence
                         if len(items) >= limit:
@@ -1239,28 +1285,33 @@ class SchedulerDiagnosticStore:
                     for segment in index["segments"]
                 )
                 end_of_capture = not has_more or examined >= captured_max
-                next_cursor = None
-                if not end_of_capture:
-                    next_cursor = _encode_cursor(
-                        {
-                            "version": 1,
-                            "epoch": metadata["epoch"],
-                            "project_id": project_id,
-                            "captured_max_sequence": captured_max,
-                            "last_examined_sequence": examined,
-                        }
+                # Size the empty envelope with the actual continuation token. If it
+                # overflows, rewind to immediately before the last included row.
+                while True:
+                    base.update(truncated=not end_of_capture, end_of_capture=end_of_capture)
+                    base["next_cursor"] = (
+                        None
+                        if end_of_capture
+                        else _encode_cursor(
+                            {
+                                "version": 1,
+                                "epoch": metadata["epoch"],
+                                "project_id": project_id,
+                                "captured_max_sequence": captured_max,
+                                "last_examined_sequence": examined,
+                            }
+                        )
                     )
-                base.update(
-                    {
-                        "items": items,
-                        "truncated": not end_of_capture,
-                        "end_of_capture": end_of_capture,
-                        "next_cursor": next_cursor,
-                    }
-                )
-                if _query_size(base) > MAX_QUERY_RESULT_BYTES:
-                    return _history_empty(self.runtime_root, project_id, reason="result_oversized")
-                return base
+                    if _query_size(base) + items_bytes <= MAX_QUERY_RESULT_BYTES:
+                        base["items"] = items
+                        return base
+                    if not items:
+                        return _history_empty(self.runtime_root, project_id, reason="result_oversized")
+                    items.pop()
+                    examined, items_bytes = checkpoints.pop()
+                    if not items and examined == last_examined:
+                        return _history_empty(self.runtime_root, project_id, reason="result_oversized")
+                    end_of_capture = False
         except _InvalidCursor:
             raise
         except _StoreReadError as exc:
@@ -1365,7 +1416,7 @@ class SchedulerDiagnosticStore:
                         "omitted_scopes": record.get("omitted_scopes", []),
                         "latest_observed_at": record.get("latest_overflow_at"),
                     },
-                    "retention": record.get("retention", {}),
+                    "retention": _retention_summary(index) if index["entry_count"] else record.get("retention", {}),
                 }
         except _StoreReadError as exc:
             return unavailable_summary(self.runtime_root, exc.reason)
@@ -1385,7 +1436,7 @@ class SchedulerDiagnosticStore:
         try:
             with self._writer_lock():
                 budget = self._new_budget()
-                metadata = self._ensure_initialized(budget, safe_time)
+                metadata, index = self._ensure_initialized(budget, safe_time)
                 summary = self._read_summary_locked(metadata["epoch"])
                 raw_counters = counters if isinstance(counters, Mapping) else {}
                 if isinstance(raw_counters.get("counters"), Mapping):
@@ -1489,7 +1540,7 @@ class SchedulerDiagnosticStore:
                     or next_metadata["active_count"] > len(next_summary.get("active_samples", ()))
                     or next_metadata["decision_count"] > len(next_summary.get("decision_samples", ()))
                 )
-                next_summary["retention"] = _retention_summary(self._load_index(next_metadata["epoch"]))
+                next_summary["retention"] = _retention_summary(index)
                 next_metadata["cycle_published_at"] = safe_time
                 next_metadata["cycle_findings_written"] = findings_written
                 next_metadata["cycle_decisions_written"] = decisions_written
@@ -1772,9 +1823,13 @@ class SchedulerDiagnosticStore:
         safe_time = utc_now()
         metadata = self._load_metadata()
         index = self._load_index(metadata["epoch"])
+        from .scheduler_history_compaction import COMPACTION_MARKER, recover_compaction
+
+        if pending_path.name == COMPACTION_MARKER:
+            return recover_compaction(self, index, budget)
         indexed_names = {item["name"] for item in index["segments"]}
         pending = self._read_envelope(
-            pending_path, kind="pending_resolution", max_bytes=16 * 1024, epoch=metadata["epoch"]
+            pending_path, kind="pending_resolution", max_bytes=MAX_PENDING_RECORD_BYTES, epoch=metadata["epoch"]
         )
         segment_name = pending.get("segment_name")
         sequence = pending.get("history_sequence")
@@ -2108,6 +2163,7 @@ def _initial_index(epoch: str, observed_at: str) -> dict[str, Any]:
     return {
         "schema_version": SCHEMA_VERSION,
         "kind": "history_index",
+        "layout_version": HISTORY_LAYOUT_VERSION,
         "epoch": epoch,
         "updated_at": observed_at,
         "segments": [],
@@ -2180,6 +2236,11 @@ def _valid_metadata(value: object) -> bool:
 def _valid_index(value: object) -> bool:
     if not isinstance(value, dict) or value.get("kind") != "history_index":
         return False
+    # QQTOOLS-COMPAT-0026: the 1.3.x startup pass accepts unmarked history indexes.
+    if "layout_version" in value and (
+        type(value["layout_version"]) is not int or value["layout_version"] != HISTORY_LAYOUT_VERSION
+    ):
+        return False
     if not isinstance(value.get("epoch"), str) or not _EPOCH_RE.fullmatch(value["epoch"]):
         return False
     for key in ("entry_count", "byte_count", "max_sequence", "evicted_entries"):
@@ -2206,7 +2267,7 @@ def _valid_index(value: object) -> bool:
         last = segment["last_sequence"]
         if (
             not isinstance(segment["name"], str)
-            or not _SEGMENT_NAME_RE.fullmatch(segment["name"])
+            or segment["name"] != f"{first}-{last}.json"
             or type(first) is not int
             or type(last) is not int
             or first <= previous

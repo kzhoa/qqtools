@@ -170,18 +170,46 @@ def _load_gate_task(cfg: object, task_id: str) -> TaskRecord | None:
         return None
 
 
+class DependencyObservation:
+    """Reuse prerequisite Task reads within a single observation query."""
+
+    def __init__(self, cfg: object) -> None:
+        self._cfg = cfg
+        self._is_v2: bool | None = None
+        self._tasks: dict[str, TaskRecord | None] = {}
+
+    @property
+    def _is_v2_root(self) -> bool:
+        if self._is_v2 is None:
+            self._is_v2 = is_task_dependencies_v2_root(self._cfg)
+        return self._is_v2
+
+    def _load_task(self, task_id: str) -> TaskRecord | None:
+        if task_id not in self._tasks:
+            self._tasks[task_id] = _load_gate_task(self._cfg, task_id)
+        return self._tasks[task_id]
+
+    def gate(self, task: TaskRecord) -> DependencyGate:
+        """Derive a gate using the query's prerequisite Task reads."""
+        return _dependency_gate(self._cfg, task, self)
+
+
 def dependency_gate(cfg: object, task: TaskRecord) -> DependencyGate:
-    """Derive the scheduling state from direct prerequisite Task truth."""
+    """Derive the scheduling state from fresh direct prerequisite Task truth."""
+    return _dependency_gate(cfg, task, None)
+
+
+def _dependency_gate(cfg: object, task: TaskRecord, observation: DependencyObservation | None) -> DependencyGate:
     if not task.depends_on_task_ids:
         return DependencyGate("ready")
-    is_v2 = is_task_dependencies_v2_root(cfg)
+    is_v2 = is_task_dependencies_v2_root(cfg) if observation is None else observation._is_v2_root
     if not is_v2 and task.group_name is None:
         return DependencyGate("invalid", ({"reason": "dependencies_without_group"},))
     invalid: list[dict[str, str]] = []
     blocked: list[dict[str, str]] = []
     waiting: list[dict[str, str]] = []
     for task_id in task.depends_on_task_ids:
-        dependency = _load_gate_task(cfg, task_id)
+        dependency = _load_gate_task(cfg, task_id) if observation is None else observation._load_task(task_id)
         base = {"task_id": task_id}
         if dependency is None:
             invalid.append({**base, "reason": "missing_or_invalid"})
@@ -262,6 +290,7 @@ def dependency_locks(cfg: object, task: TaskRecord) -> Iterator[None]:
 
 __all__ = [
     "DependencyGate",
+    "DependencyObservation",
     "dependency_gate",
     "dependency_locks",
     "is_committed_submission_task",

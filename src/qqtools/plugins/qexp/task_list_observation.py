@@ -382,6 +382,8 @@ def _progress_observations(
     attempt: AttemptRecord | None,
     selection_reason: str | None,
     policy: dict[str, Any],
+    registrations: _ProgressRegistrations,
+    row: dict[str, Any],
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], int | None]:
     if _is_cleanup(task):
         unavailable = _observation("unavailable", "cleanup")
@@ -416,18 +418,10 @@ def _progress_observations(
         return unavailable, dict(unavailable), dict(unavailable), None
 
     identity = _attempt_identity(task, attempt)
-    generation: str | None = None
     if not terminal:
-        try:
-            generation = _running_registration_generation(cfg, attempt.machine_name)
-        except (FileNotFoundError, OSError, PermissionError):
-            unavailable = _observation("unavailable", "read_failed")
-            return unavailable, dict(unavailable), dict(unavailable), None
-        except (TypeError, ValueError, KeyError):
-            unavailable = _observation("unavailable", "identity_mismatch")
-            return unavailable, dict(unavailable), dict(unavailable), None
-        except Exception:
-            unavailable = _observation("unavailable", "read_failed")
+        generation, reason = registrations.observe(attempt.machine_name, row)
+        if generation is None:
+            unavailable = _observation("unavailable", reason)
             return unavailable, dict(unavailable), dict(unavailable), None
         identity["registration_generation"] = generation
 
@@ -466,21 +460,6 @@ def _progress_observations(
     progress_extended = candidates.get(2, _observation("no_report", "no_snapshot"))
     progress_scoped = candidates.get(3, _observation("no_report", "no_snapshot"))
 
-    if not terminal and generation is not None:
-        try:
-            if _running_registration_generation(cfg, attempt.machine_name) != generation:
-                unavailable = _observation("unavailable", "identity_mismatch")
-                return unavailable, unavailable, unavailable, None
-        except (FileNotFoundError, OSError, PermissionError):
-            unavailable = _observation("unavailable", "read_failed")
-            return unavailable, unavailable, unavailable, None
-        except (TypeError, ValueError, KeyError):
-            unavailable = _observation("unavailable", "identity_mismatch")
-            return unavailable, unavailable, unavailable, None
-        except Exception:
-            unavailable = _observation("unavailable", "read_failed")
-            return unavailable, unavailable, unavailable, None
-
     selected_version = select_progress_protocol(
         progress,
         progress_extended,
@@ -491,17 +470,57 @@ def _progress_observations(
     return progress, progress_extended, progress_scoped, selected_version
 
 
+def _mark_progress_unavailable(row: dict[str, Any], reason: str) -> None:
+    unavailable = _observation("unavailable", reason)
+    row["progress"] = dict(unavailable)
+    row["progress_extended"] = dict(unavailable)
+    row["progress_scoped"] = dict(unavailable)
+    row["selected_progress_protocol_version"] = None
+
+
 def _mark_changed(row: dict[str, Any], fields: set[str]) -> None:
-    unavailable = _observation("unavailable", "changed_during_read")
-    if fields & {"location"}:
-        row["location"] = dict(unavailable)
+    reason = "changed_during_read"
+    if "location" in fields:
+        row["location"] = _observation("unavailable", reason)
     if fields & _PROGRESS_FIELDS:
-        row["progress"] = dict(unavailable)
-        row["progress_extended"] = dict(unavailable)
-        row["progress_scoped"] = dict(unavailable)
-        row["selected_progress_protocol_version"] = None
-        row["reporting_policy"] = _policy_result("unknown", "changed_during_read")
+        _mark_progress_unavailable(row, reason)
+        row["reporting_policy"] = _policy_result("unknown", reason)
         row.pop("scheduling_readiness", None)
+
+
+def _observe_registration(cfg: Any, machine_name: str) -> tuple[str | None, str | None]:
+    try:
+        return _running_registration_generation(cfg, machine_name), None
+    except (TypeError, ValueError, KeyError):
+        return None, "identity_mismatch"
+    except Exception:
+        return None, "read_failed"
+
+
+class _ProgressRegistrations:
+    """Fence the channels collected with the same Machine registration evidence."""
+
+    def __init__(self, cfg: Any) -> None:
+        self._cfg = cfg
+        self._machines: dict[str, tuple[str, list[dict[str, Any]]]] = {}
+
+    def observe(self, machine_name: str, row: dict[str, Any]) -> tuple[str | None, str | None]:
+        machine = self._machines.get(machine_name)
+        if machine is None:
+            generation, reason = _observe_registration(self._cfg, machine_name)
+            if generation is None:
+                return None, reason
+            machine = self._machines[machine_name] = (generation, [])
+        generation, participants = machine
+        participants.append(row)
+        return generation, None
+
+    def validate(self) -> None:
+        for machine_name, (expected, participants) in self._machines.items():
+            observed, reason = _observe_registration(self._cfg, machine_name)
+            if observed != expected:
+                for row in participants:
+                    _mark_progress_unavailable(row, reason or "identity_mismatch")
 
 
 def _enrich_one(
@@ -511,8 +530,11 @@ def _enrich_one(
     fields: set[str],
     policy: dict[str, Any] | None,
     scheduling_observer: TaskSchedulingObserver | None,
+    registrations: _ProgressRegistrations,
 ) -> dict[str, Any]:
-    first_signature = _task_signature(task)
+    if not fields & _ENRICHED_FIELDS:
+        return row
+
     attempt, selection_reason = _read_attempt(cfg, task)
     if "location" in fields:
         row["location"] = _location(task, attempt, selection_reason)
@@ -520,7 +542,7 @@ def _enrich_one(
         effective_policy = policy or _policy_result("unknown", "policy_reference_missing")
         row["reporting_policy"] = dict(effective_policy)
         progress, progress_extended, progress_scoped, selected_version = _progress_observations(
-            cfg, task, attempt, selection_reason, effective_policy
+            cfg, task, attempt, selection_reason, effective_policy, registrations, row
         )
         row["progress"] = progress
         row["progress_extended"] = progress_extended
@@ -531,11 +553,6 @@ def _enrich_one(
         if scheduling is not None:
             row["scheduling_readiness"] = scheduling
 
-    # A final Task truth read is the sole transition fence for every enriched
-    # row.  Required Task failures intentionally escape as command failures.
-    latest = load_task(cfg, task.task_id)
-    if _task_signature(latest) != first_signature:
-        _mark_changed(row, fields)
     return row
 
 
@@ -547,17 +564,27 @@ def enrich_task_rows(
 ) -> list[dict[str, Any]]:
     """Enrich bounded returned rows with only their selected observations."""
     selected = {field for field in fields if isinstance(field, str)}
+    has_enrichment = bool(selected & _ENRICHED_FIELDS)
     needs_progress = bool(selected & _PROGRESS_FIELDS)
     policies = observe_reporting_policies(cfg, tasks) if needs_progress else {}
     scheduling_observer = TaskSchedulingObserver(cfg) if needs_progress else None
-    enriched: list[dict[str, Any]] = []
-    for task, row in zip(tasks, rows, strict=True):
-        copied = dict(row)
-        enriched.append(_enrich_one(cfg, task, copied, selected, policies.get(task.task_id), scheduling_observer))
-    if selected & _ENRICHED_FIELDS:
-        observation_time = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-        for row in enriched:
-            row["observation_time"] = observation_time
+    registrations = _ProgressRegistrations(cfg)
+    signatures = [_task_signature(task) for task in tasks] if has_enrichment else []
+    enriched = [
+        _enrich_one(cfg, task, dict(row), selected, policies.get(task.task_id), scheduling_observer, registrations)
+        for task, row in zip(tasks, rows, strict=True)
+    ]
+    if not has_enrichment:
+        return enriched
+
+    registrations.validate()
+    # The final Task truth read fences each row after all advisory read checks.
+    for task, row, signature in zip(tasks, enriched, signatures, strict=True):
+        if _task_signature(load_task(cfg, task.task_id)) != signature:
+            _mark_changed(row, selected)
+    observation_time = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    for row in enriched:
+        row["observation_time"] = observation_time
     return enriched
 
 

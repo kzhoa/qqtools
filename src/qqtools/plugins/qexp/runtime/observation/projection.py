@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
+from ...infrastructure.filesystem import fsync_directory
 from ..locks import exclusive
 from ..paths import shared_paths, task_path
 from ..protocol_compatibility import OBSERVATION_CAPABILITY
@@ -107,19 +108,11 @@ def read_state(cfg: object) -> dict[str, Any] | None:
     return _validate_state(cfg, value)
 
 
-def _fsync_directory(path: Path) -> None:
-    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
-
-
 def _fsync_directory_chain(path: Path, stop: Path) -> None:
     current = path
     stop = stop.resolve()
     while True:
-        _fsync_directory(current)
+        fsync_directory(current)
         if current.resolve() == stop or current.parent == current:
             return
         current = current.parent
@@ -288,7 +281,7 @@ def _retire_empty_partition(base: Path, tree: Any, catalog: Any, catalog_key: st
     if parent != base and parent.exists():
         check_mutation_fence(parent)
         parent.rmdir()
-        _fsync_directory(parent.parent)
+        fsync_directory(parent.parent)
     catalog.discard(catalog_key)
     catalog.ensure_root()
 

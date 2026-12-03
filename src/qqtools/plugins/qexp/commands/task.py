@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
@@ -794,14 +795,63 @@ def _retry_superseded_attempt(cfg: RootConfig, task_id: str, requested_attempt_i
                 pass
 
 
-def retry(cfg: RootConfig, task_id: str, *, supersede_attempt: str | None = None) -> TaskRecord:
+@dataclass(frozen=True, slots=True)
+class _GroupRetrySelection:
+    task_id: str
+    group_name: str
+    membership_sequence: int
+    submission_operation_id: str | None
+    task_revision: int
+    attempt_number: int
+    attempt_id: str
+    task_attempt_id: str | None
+
+    def require_current_task(self, task: TaskRecord) -> None:
+        attempt_number = task.attempt_control.get("current_attempt_number")
+        if (
+            task.task_id != self.task_id
+            or task.group_name != self.group_name
+            or type(task.group_membership_sequence) is not int
+            or task.group_membership_sequence != self.membership_sequence
+            or task.submission_operation_id != self.submission_operation_id
+            or task.meta["revision"] != self.task_revision
+            or task.state["projection"] != "failed"
+            or type(attempt_number) is not int
+            or attempt_number != self.attempt_number
+            or task.attempt_control.get("current_attempt_id") != self.task_attempt_id
+        ):
+            raise ValueError(f"Task {self.task_id!r} changed after Group retry selection.")
+
+    def require_current_attempt(self, attempt: AttemptRecord) -> None:
+        if (
+            attempt.task_id != self.task_id
+            or type(attempt.attempt_number) is not int
+            or attempt.attempt_number != self.attempt_number
+            or attempt.attempt_id != self.attempt_id
+            or attempt.phase != "failed"
+        ):
+            raise ValueError(f"Task {self.task_id!r} Attempt changed after Group retry selection.")
+
+
+def retry(
+    cfg: RootConfig,
+    task_id: str,
+    *,
+    supersede_attempt: str | None = None,
+    group_selection: _GroupRetrySelection | None = None,
+) -> TaskRecord:
     """Queue the next Attempt after a failed or orphaned current Attempt."""
     if supersede_attempt is not None:
+        if group_selection is not None:
+            raise ValueError("Group retry cannot supersede an active Attempt.")
         return _retry_superseded_attempt(cfg, task_id, supersede_attempt)
     from ..scheduler import authority_locks
 
     initial = load_task(cfg, task_id)
-    if initial.state["projection"] == "cancelled":
+    if group_selection is not None:
+        # Avoid reserving ready capacity for a selection already known to be stale.
+        group_selection.require_current_task(initial)
+    elif initial.state["projection"] == "cancelled":
         with authority_locks(cfg, initial):
             task = load_task(cfg, task_id)
             if task.state["projection"] == "cancelled":
@@ -842,6 +892,8 @@ def retry(cfg: RootConfig, task_id: str, *, supersede_attempt: str | None = None
     try:
         with authority_locks(cfg, initial):
             task = load_task(cfg, task_id)
+            if group_selection is not None:
+                group_selection.require_current_task(task)
             reject_cleanup_blocked(cfg, task, "retried")
             if task.claim_control.get("active_claim"):
                 raise ValueError("a Task with an active claim cannot be retried.")
@@ -850,6 +902,8 @@ def retry(cfg: RootConfig, task_id: str, *, supersede_attempt: str | None = None
                 raise ValueError("Task has no current Attempt to retry.")
             current_path = attempt_path(cfg.shared_root, task_id, number)
             current = AttemptRecord.from_dict(read_json(current_path))
+            if group_selection is not None:
+                group_selection.require_current_attempt(current)
             if task.state["projection"] == "failed" and current.phase == "failed":
                 retry_mode = "failed"
             elif task.state["projection"] == "blocked" and current.phase == "orphaned":

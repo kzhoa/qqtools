@@ -865,3 +865,28 @@ def test_machine_runtime_wait_is_bounded_by_earliest_pending_deadline(tmp_path: 
     monkeypatch.setattr(context.time, "monotonic", lambda: 100.0)
 
     assert runtime.pending_launch_wait_seconds(5.0) == 3.0
+
+
+@pytest.mark.parametrize("deadline", [None, float("nan"), float("-inf"), "soon", 10**400])
+def test_invalid_adapter_deadline_keeps_ownership_until_intent(tmp_path, monkeypatch, deadline):
+    from qqtools.plugins.qexp.agent import launch_handoff
+
+    cfg = RootConfig(tmp_path / ".qexp", tmp_path, "gpu-1", tmp_path / "rt")
+    runtime = MachineRuntime(tmp_path / "machine")
+    intent = tmp_path / "intent"
+    reported = []
+    monkeypatch.setattr(launch_handoff, "diagnostic_increment", reported.append)
+    monkeypatch.setattr(launch_handoff, "fail_attempt", lambda *args, **kwargs: pytest.fail("unexpected compensation"))
+    batch = launch_handoff._LaunchHandoffBatch(Executor(), runtime)
+    pending = launch_handoff._PendingLaunchHandoff(
+        cfg, "task", "attempt", 1, "project", LaunchHandoff("attempt", intent, deadline)
+    )
+    batch._remember(pending)
+    for _ in range(3):
+        batch.poll()
+    assert batch.has_pending("project", "attempt")
+    assert runtime.pending_launch_wait_seconds(5.0) == 5.0
+    assert reported == ["scheduler.launch_handoff.invalid_deadline"]
+    intent.touch()
+    batch.poll()
+    assert not batch.has_pending("project", "attempt")

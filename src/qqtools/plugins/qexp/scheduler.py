@@ -5,11 +5,12 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import logging
 import math
 import re
 import time
 import uuid
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -57,13 +58,13 @@ from .runtime.paths import attempt_path, group_path, local_paths, shared_paths, 
 from .runtime.process_evidence import inspect_group_identity, inspect_wrapper_identity
 from .runtime.ready import (
     ReadyMarkerRef,
+    ReadyTraversalBatch,
     advance_ready_index_build,
     classification_diagnostic,
     classify_ready_marker,
     commit_ready_publication,
     delete_stale_ready_marker,
     mark_ready_index_degraded,
-    next_ready_marker,
     prepare_ready_transition,
     read_ready_index_state,
     read_ready_index_status,
@@ -78,6 +79,8 @@ from .runtime.store import atomic_replace, iter_json, read_json
 from .runtime.submission_control import SubmissionControlUnavailable, read_submission_state
 from .runtime.tasks import load_task, save_task
 from .runtime.work_budget import AdaptiveBatchSizer, SliceBudget, diagnostic_increment, diagnostic_span
+
+_LOGGER = logging.getLogger(__name__)
 
 LEASE_SECONDS = 120
 TERMINATION_GRACE_SECONDS = 5.0
@@ -620,7 +623,7 @@ def claim_project_io_candidate(
             or reference.home_machine != task.placement_policy.get("home_machine")
         ):
             return no_claim("ready_changed")
-        classification = classify_ready_marker(cfg, reference, read_only=True)
+        classification = classify_ready_marker(cfg, reference, read_only=True, locked_task=task)
         if classification.classification != "claimable" or classification.task is None:
             return no_claim(
                 "dependency_not_ready" if classification.reason.startswith("dependency_") else "ready_changed"
@@ -1541,6 +1544,86 @@ def _run_dispatch_cycle(
     new_claims = 0
     if admission_role == "borrow" and borrow_admission_grant is None:
         raise BorrowAdmissionRequired("borrow dispatch requires a current machine-agent admission grant.")
+
+    def record_launch_failure(task: TaskRecord, attempt: AttemptRecord, exc: Exception) -> None:
+        reason = launch_failure_reason(exc)
+        append_launch_failure_diagnostic(cfg, task.task_id, attempt.attempt_id, exc)
+        if fail_attempt(
+            cfg,
+            task.task_id,
+            attempt.attempt_id,
+            attempt.current_fencing_token,
+            reason,
+            should_require_unstarted=True,
+            reservation_runtime_root=reservation_runtime_root,
+        ):
+            handle = launch_failure_handle(exc)
+            if handle is not None:
+                try:
+                    executor.cleanup_launch(handle)
+                except Exception as cleanup_error:
+                    append_launch_failure_diagnostic(
+                        cfg,
+                        task.task_id,
+                        attempt.attempt_id,
+                        cleanup_error,
+                    )
+
+    def claim_and_launch(task: TaskRecord, *, indexed: bool) -> bool:
+        """Return False when the admission guard stops this dispatch."""
+        nonlocal available_cpu_slots, available, new_claims
+        gpus = [] if task.spec.is_cpu_only else available[: task.spec.requested_gpus]
+        try:
+            guard = claim_guard() if claim_guard is not None else nullcontext(before_claim is None or before_claim())
+            with guard as permitted:
+                if not permitted:
+                    return False
+                with diagnostic_span("scheduler.claim") if indexed else nullcontext():
+                    attempt = claim_task(
+                        cfg,
+                        task.task_id,
+                        gpus,
+                        reservation_runtime_root=reservation_runtime_root,
+                        project_id=project_id,
+                        admission_role=admission_role,
+                        borrow_admission_grant=borrow_admission_grant,
+                        gpu_policy=gpu_policy,
+                    )
+        except ValueError:
+            return True
+        if attempt is None:
+            if indexed:
+                diagnostic_increment("scheduler.ready.claim_races")
+            return True
+        new_claims += 1
+        if on_claim is not None:
+            on_claim(task.task_id)
+        try:
+            with diagnostic_span("scheduler.authorize") if indexed else nullcontext():
+                is_authorized = authorize_launch(
+                    cfg,
+                    task.task_id,
+                    attempt.attempt_id,
+                    attempt.current_fencing_token,
+                    reservation_runtime_root=reservation_runtime_root,
+                    write_guard=claim_guard,
+                )
+            if not is_authorized:
+                return True
+            authorized = _load_current_attempt(cfg, load_task(cfg, task.task_id))
+            if authorized is None:
+                return True
+            executor.launch_attempt(cfg, task.task_id, authorized)
+            launched.append(task.task_id)
+        except Exception as exc:
+            record_launch_failure(task, attempt, exc)
+        # A failed or ambiguous launch still consumes this cycle's local allowance.
+        if task.spec.is_cpu_only:
+            available_cpu_slots -= task.spec.requested_cpus or 0
+        else:
+            available = available[len(gpus) :]
+        return True
+
     if should_recover_starting:
         for path in iter_json(shared_paths(cfg.shared_root)["tasks"]):
             task = load_task(cfg, path.stem)
@@ -1551,28 +1634,7 @@ def _run_dispatch_cycle(
                 executor.launch_attempt(cfg, task.task_id, attempt)
                 launched.append(task.task_id)
             except Exception as exc:
-                reason = launch_failure_reason(exc)
-                append_launch_failure_diagnostic(cfg, task.task_id, attempt.attempt_id, exc)
-                if fail_attempt(
-                    cfg,
-                    task.task_id,
-                    attempt.attempt_id,
-                    attempt.current_fencing_token,
-                    reason,
-                    should_require_unstarted=True,
-                    reservation_runtime_root=reservation_runtime_root,
-                ):
-                    handle = launch_failure_handle(exc)
-                    if handle is not None:
-                        try:
-                            executor.cleanup_launch(handle)
-                        except Exception as cleanup_error:
-                            append_launch_failure_diagnostic(
-                                cfg,
-                                task.task_id,
-                                attempt.attempt_id,
-                                cleanup_error,
-                            )
+                record_launch_failure(task, attempt, exc)
     ready_state = read_ready_index_state(cfg)
     if (available or available_cpu_slots) and project_id is None and ready_state in {"absent", "building"}:
         advance_ready_index_build(cfg)
@@ -1589,203 +1651,102 @@ def _run_dispatch_cycle(
         scope_identities: dict[str, set[str]] = {scope: set() for scope in scopes}
         batch_limit = sizer.batch_size
 
-        def iter_candidates() -> Iterator[tuple[ReadyMarkerRef, str]]:
-            # Advance the durable cursor only when the caller is ready to process a candidate.
+        def commit_examined(batch: ReadyTraversalBatch, scope: str) -> None:
+            try:
+                batch.commit()
+            except OSError:
+                # Claims may already be durable. Cursor replay is safe on the next dispatch.
+                _LOGGER.warning("Could not save ready cursor for %s/%s", cursor_project_id, scope, exc_info=True)
+
+        def iter_candidates(commits: ExitStack) -> Iterator[tuple[ReadyMarkerRef, str]]:
+            batches: dict[str, ReadyTraversalBatch] = {}
             candidate_count = 0
             while candidate_count < batch_limit and budget.can_start_record(operations=3):
                 made_progress = False
                 for scope in scopes:
                     if candidate_count >= batch_limit or not budget.can_start_record(operations=3):
                         break
-                    reference, has_wrapped = next_ready_marker(
-                        cfg,
-                        cursor_project_id,
-                        scope,
-                        scope_identities[scope],
-                    )
-                    if has_wrapped:
+                    if scope not in batches:
+                        batch = ReadyTraversalBatch(cfg, cursor_project_id, scope)
+                        batches[scope] = batch
+                        commits.callback(commit_examined, batch, scope)
+                    step = batches[scope].next(scope_identities[scope])
+                    if step.wrapped:
                         diagnostic_increment("scheduler.ready.cursor_wraps")
+                    if step.examined_slot:
+                        budget.consume_record(operations=3)
+                        candidate_count += 1
+                        made_progress = made_progress or not step.wrapped
+                    reference = step.reference
                     if reference is None:
                         continue
                     identity = (cursor_project_id, scope, reference.identity)
                     if identity in inspected:
-                        made_progress = True
                         continue
                     scope_identities[scope].add(reference.identity)
-                    budget.consume_record(operations=3)
-                    candidate_count += 1
-                    made_progress = True
                     yield reference, scope
                 if not made_progress:
                     break
 
-        for reference, _scope in iter_candidates():
-            inspected.add((cursor_project_id, _scope, reference.identity))
-            started_ns = time.monotonic_ns()
-            diagnostic_increment("scheduler.ready.markers_inspected")
-            result = classify_ready_marker(cfg, reference)
-            if result.classification == "corrupt":
-                diagnostic_increment("scheduler.ready.corrupt")
-                mark_ready_index_degraded(
-                    cfg,
-                    result.diagnostic or classification_diagnostic(result.reason, reference, task=result.task),
-                )
-                break
-            if result.classification == "permanently_stale":
-                diagnostic_increment("scheduler.ready.stale")
-                delete_stale_ready_marker(cfg, reference)
-                sizer.observe(max(1, time.monotonic_ns() - started_ns))
-                continue
-            task = result.task
-            if result.classification == "temporarily_unavailable" or task is None:
-                diagnostic_increment("scheduler.ready.temporarily_unavailable")
-                sizer.observe(max(1, time.monotonic_ns() - started_ns))
-                continue
-            if not _eligible(cfg, task):
-                diagnostic_increment("scheduler.ready.machine_ineligible")
-                sizer.observe(max(1, time.monotonic_ns() - started_ns))
-                continue
-            if lane == "cpu" and not task.spec.is_cpu_only:
-                continue
-            if lane == "gpu" and task.spec.is_cpu_only:
-                continue
-            if not _admission_role_matches(cfg, task, admission_role):
-                sizer.observe(max(1, time.monotonic_ns() - started_ns))
-                continue
-            if borrow_admission_grant is None and task.group_name and _task_worker_role(cfg, task) == "borrow":
-                diagnostic_increment("scheduler.borrow.skipped_without_admission")
-                raise BorrowAdmissionRequired("borrow dispatch requires a current machine-agent admission grant.")
-            if preflight is not None and not preflight(task.spec):
-                if preflight_rejected is not None:
-                    preflight_rejected(task)
-                sizer.observe(max(1, time.monotonic_ns() - started_ns))
-                continue
-            if task.spec.is_cpu_only:
-                if available_cpu_slots < (task.spec.requested_cpus or 0):
-                    diagnostic_increment("scheduler.ready.insufficient_cpu_capacity")
+        with ExitStack() as cursor_commits:
+            for reference, _scope in iter_candidates(cursor_commits):
+                inspected.add((cursor_project_id, _scope, reference.identity))
+                started_ns = time.monotonic_ns()
+                diagnostic_increment("scheduler.ready.markers_inspected")
+                result = classify_ready_marker(cfg, reference)
+                if result.classification == "corrupt":
+                    diagnostic_increment("scheduler.ready.corrupt")
+                    mark_ready_index_degraded(
+                        cfg,
+                        result.diagnostic or classification_diagnostic(result.reason, reference, task=result.task),
+                    )
+                    break
+                if result.classification == "permanently_stale":
+                    diagnostic_increment("scheduler.ready.stale")
+                    delete_stale_ready_marker(cfg, reference)
                     sizer.observe(max(1, time.monotonic_ns() - started_ns))
                     continue
-            elif len(available) < task.spec.requested_gpus:
-                diagnostic_increment("scheduler.ready.insufficient_capacity")
-                sizer.observe(max(1, time.monotonic_ns() - started_ns))
-                continue
-            if max_new_claims is not None and new_claims >= max_new_claims:
-                sizer.observe(max(1, time.monotonic_ns() - started_ns))
-                continue
-            if task.spec.is_cpu_only:
-                gpus = []
-                available_cpu_slots -= task.spec.requested_cpus or 0
-            else:
-                gpus, available = (
-                    available[: task.spec.requested_gpus],
-                    available[task.spec.requested_gpus :],
-                )
-            try:
-                if claim_guard is not None:
-                    with claim_guard() as is_permitted:
-                        if not is_permitted:
-                            if task.spec.is_cpu_only:
-                                available_cpu_slots += task.spec.requested_cpus or 0
-                            else:
-                                available = gpus + available
-                            break
-                        with diagnostic_span("scheduler.claim"):
-                            attempt = claim_task(
-                                cfg,
-                                task.task_id,
-                                gpus,
-                                reservation_runtime_root=reservation_runtime_root,
-                                project_id=project_id,
-                                admission_role=admission_role,
-                                borrow_admission_grant=borrow_admission_grant,
-                                gpu_policy=gpu_policy,
-                            )
-                else:
-                    if before_claim is not None and not before_claim():
-                        if task.spec.is_cpu_only:
-                            available_cpu_slots += task.spec.requested_cpus or 0
-                        else:
-                            available = gpus + available
-                        break
-                    with diagnostic_span("scheduler.claim"):
-                        attempt = claim_task(
-                            cfg,
-                            task.task_id,
-                            gpus,
-                            reservation_runtime_root=reservation_runtime_root,
-                            project_id=project_id,
-                            admission_role=admission_role,
-                            borrow_admission_grant=borrow_admission_grant,
-                            gpu_policy=gpu_policy,
-                        )
-            except ValueError:
+                task = result.task
+                if result.classification == "temporarily_unavailable" or task is None:
+                    diagnostic_increment("scheduler.ready.temporarily_unavailable")
+                    sizer.observe(max(1, time.monotonic_ns() - started_ns))
+                    continue
+                if not _eligible(cfg, task):
+                    diagnostic_increment("scheduler.ready.machine_ineligible")
+                    sizer.observe(max(1, time.monotonic_ns() - started_ns))
+                    continue
+                if lane == "cpu" and not task.spec.is_cpu_only:
+                    continue
+                if lane == "gpu" and task.spec.is_cpu_only:
+                    continue
+                if not _admission_role_matches(cfg, task, admission_role):
+                    sizer.observe(max(1, time.monotonic_ns() - started_ns))
+                    continue
+                if borrow_admission_grant is None and task.group_name and _task_worker_role(cfg, task) == "borrow":
+                    diagnostic_increment("scheduler.borrow.skipped_without_admission")
+                    raise BorrowAdmissionRequired("borrow dispatch requires a current machine-agent admission grant.")
+                if preflight is not None and not preflight(task.spec):
+                    if preflight_rejected is not None:
+                        preflight_rejected(task)
+                    sizer.observe(max(1, time.monotonic_ns() - started_ns))
+                    continue
                 if task.spec.is_cpu_only:
-                    available_cpu_slots += task.spec.requested_cpus or 0
-                else:
-                    available = gpus + available
+                    if available_cpu_slots < (task.spec.requested_cpus or 0):
+                        diagnostic_increment("scheduler.ready.insufficient_cpu_capacity")
+                        sizer.observe(max(1, time.monotonic_ns() - started_ns))
+                        continue
+                elif len(available) < task.spec.requested_gpus:
+                    diagnostic_increment("scheduler.ready.insufficient_capacity")
+                    sizer.observe(max(1, time.monotonic_ns() - started_ns))
+                    continue
+                if max_new_claims is not None and new_claims >= max_new_claims:
+                    sizer.observe(max(1, time.monotonic_ns() - started_ns))
+                    continue
+                if not claim_and_launch(task, indexed=True):
+                    break
                 sizer.observe(max(1, time.monotonic_ns() - started_ns))
-                continue
-            if attempt is None:
-                if task.spec.is_cpu_only:
-                    available_cpu_slots += task.spec.requested_cpus or 0
-                else:
-                    available = gpus + available
-                diagnostic_increment("scheduler.ready.claim_races")
-                sizer.observe(max(1, time.monotonic_ns() - started_ns))
-                continue
-            new_claims += 1
-            if on_claim is not None:
-                on_claim(task.task_id)
-            try:
-                with diagnostic_span("scheduler.authorize"):
-                    is_authorized = authorize_launch(
-                        cfg,
-                        task.task_id,
-                        attempt.attempt_id,
-                        attempt.current_fencing_token,
-                        reservation_runtime_root=reservation_runtime_root,
-                        write_guard=claim_guard,
-                    )
-                if is_authorized:
-                    authorized = _load_current_attempt(cfg, load_task(cfg, task.task_id))
-                    if authorized is not None:
-                        executor.launch_attempt(cfg, task.task_id, authorized)
-                        launched.append(task.task_id)
-                    elif task.spec.is_cpu_only:
-                        available_cpu_slots += task.spec.requested_cpus or 0
-                    else:
-                        available = gpus + available
-                else:
-                    if task.spec.is_cpu_only:
-                        available_cpu_slots += task.spec.requested_cpus or 0
-                    else:
-                        available = gpus + available
-            except Exception as exc:
-                reason = launch_failure_reason(exc)
-                append_launch_failure_diagnostic(cfg, task.task_id, attempt.attempt_id, exc)
-                if fail_attempt(
-                    cfg,
-                    task.task_id,
-                    attempt.attempt_id,
-                    attempt.current_fencing_token,
-                    reason,
-                    should_require_unstarted=True,
-                    reservation_runtime_root=reservation_runtime_root,
-                ):
-                    handle = launch_failure_handle(exc)
-                    if handle is not None:
-                        try:
-                            executor.cleanup_launch(handle)
-                        except Exception as cleanup_error:
-                            append_launch_failure_diagnostic(
-                                cfg,
-                                task.task_id,
-                                attempt.attempt_id,
-                                cleanup_error,
-                            )
-            sizer.observe(max(1, time.monotonic_ns() - started_ns))
-            if max_new_claims is not None and new_claims >= max_new_claims:
-                break
+                if max_new_claims is not None and new_claims >= max_new_claims:
+                    break
         return launched
 
     for path in iter_json(shared_paths(cfg.shared_root)["tasks"]):
@@ -1812,108 +1773,8 @@ def _run_dispatch_cycle(
                 continue
         elif len(available) < task.spec.requested_gpus:
             continue
-        if task.spec.is_cpu_only:
-            gpus = []
-            available_cpu_slots -= task.spec.requested_cpus or 0
-        else:
-            gpus, available = available[: task.spec.requested_gpus], available[task.spec.requested_gpus :]
-        try:
-            if claim_guard is not None:
-                with claim_guard() as is_permitted:
-                    if not is_permitted:
-                        if task.spec.is_cpu_only:
-                            available_cpu_slots += task.spec.requested_cpus or 0
-                        else:
-                            available = gpus + available
-                        break
-                    attempt = claim_task(
-                        cfg,
-                        task.task_id,
-                        gpus,
-                        reservation_runtime_root=reservation_runtime_root,
-                        project_id=project_id,
-                        admission_role=admission_role,
-                        borrow_admission_grant=borrow_admission_grant,
-                        gpu_policy=gpu_policy,
-                    )
-            else:
-                if before_claim is not None and not before_claim():
-                    if task.spec.is_cpu_only:
-                        available_cpu_slots += task.spec.requested_cpus or 0
-                    else:
-                        available = gpus + available
-                    break
-                attempt = claim_task(
-                    cfg,
-                    task.task_id,
-                    gpus,
-                    reservation_runtime_root=reservation_runtime_root,
-                    project_id=project_id,
-                    admission_role=admission_role,
-                    borrow_admission_grant=borrow_admission_grant,
-                    gpu_policy=gpu_policy,
-                )
-        except ValueError:
-            if task.spec.is_cpu_only:
-                available_cpu_slots += task.spec.requested_cpus or 0
-            else:
-                available = gpus + available
-            continue
-        if attempt is None:
-            if task.spec.is_cpu_only:
-                available_cpu_slots += task.spec.requested_cpus or 0
-            else:
-                available = gpus + available
-            continue
-        new_claims += 1
-        if on_claim is not None:
-            on_claim(task.task_id)
-        try:
-            if not authorize_launch(
-                cfg,
-                task.task_id,
-                attempt.attempt_id,
-                attempt.current_fencing_token,
-                reservation_runtime_root=reservation_runtime_root,
-                write_guard=claim_guard,
-            ):
-                if task.spec.is_cpu_only:
-                    available_cpu_slots += task.spec.requested_cpus or 0
-                else:
-                    available = gpus + available
-                continue
-            authorized = _load_current_attempt(cfg, load_task(cfg, task.task_id))
-            if authorized is None:
-                if task.spec.is_cpu_only:
-                    available_cpu_slots += task.spec.requested_cpus or 0
-                else:
-                    available = gpus + available
-                continue
-            executor.launch_attempt(cfg, task.task_id, authorized)
-            launched.append(task.task_id)
-        except Exception as exc:
-            reason = launch_failure_reason(exc)
-            append_launch_failure_diagnostic(cfg, task.task_id, attempt.attempt_id, exc)
-            if fail_attempt(
-                cfg,
-                task.task_id,
-                attempt.attempt_id,
-                attempt.current_fencing_token,
-                reason,
-                should_require_unstarted=True,
-                reservation_runtime_root=reservation_runtime_root,
-            ):
-                handle = launch_failure_handle(exc)
-                if handle is not None:
-                    try:
-                        executor.cleanup_launch(handle)
-                    except Exception as cleanup_error:
-                        append_launch_failure_diagnostic(
-                            cfg,
-                            task.task_id,
-                            attempt.attempt_id,
-                            cleanup_error,
-                        )
+        if not claim_and_launch(task, indexed=False):
+            break
     return launched
 
 
@@ -2102,10 +1963,9 @@ def renew_project_io_attempt_lease(
             "committed_revisions": {"task": task_revision, "attempt_digest": attempt_digest},
         }
 
-    def read_attempt() -> tuple[AttemptRecord | None, str | None]:
-        path = attempt_path(cfg.shared_root, task_id, attempt_number)
+    def read_attempt(attempt_file: Path) -> tuple[AttemptRecord | None, str | None]:
         try:
-            raw = path.read_bytes()
+            raw = attempt_file.read_bytes()
         except FileNotFoundError:
             return None, None
         value = json.loads(raw.decode("utf-8"))
@@ -2169,7 +2029,8 @@ def renew_project_io_attempt_lease(
     initial = load_task(cfg, task_id)
     with authority_locks(cfg, initial):
         task = load_task(cfg, task_id)
-        attempt, attempt_digest = read_attempt()
+        attempt_file = attempt_path(cfg.shared_root, task_id, attempt_number)
+        attempt, attempt_digest = read_attempt(attempt_file)
         task_revision = task.meta.get("revision")
         if type(task_revision) is not int or task_revision < 0:
             raise ValueError("Task revision is malformed.")
@@ -2238,14 +2099,20 @@ def renew_project_io_attempt_lease(
         ):
 
             def write_task(value: TaskRecord) -> None:
-                atomic_replace(
+                task_stat = atomic_replace(
                     task_path(cfg.shared_root, task_id),
                     value.to_dict(),
                     before_replace=lambda _stat: mutation_fence(),
                 )
+                if task_stat is None:
+                    raise OSError("Could not verify durable Task ownership publication.")
+
+            def write_attempt(value: AttemptRecord) -> None:
+                if atomic_replace(attempt_file, value.to_dict()) is None:
+                    raise OSError("Could not verify durable Attempt ownership publication.")
 
             try:
-                transition_attempt_ownership(
+                transition = transition_attempt_ownership(
                     cfg,
                     task,
                     attempt,
@@ -2254,26 +2121,21 @@ def renew_project_io_attempt_lease(
                     authorized_at=claim["launch_authorized_at"],
                     mutation_fence=mutation_fence,
                     task_writer=write_task,
-                    attempt_writer=lambda value: atomic_replace(
-                        attempt_path(cfg.shared_root, value.task_id, value.attempt_number), value.to_dict()
-                    ),
+                    attempt_writer=write_attempt,
                     replay_only=replay_only,
                     expected_task_revision=expected_task_revision,
                     expected_attempt_digest=expected_attempt_digest,
                 )
             except OwnershipTransitionConflict:
                 return stale("attempt_changed", task_revision=task_revision, attempt_digest=attempt_digest)
-            committed_task = load_task(cfg, task_id)
-            committed_attempt_file = attempt_path(cfg.shared_root, task_id, attempt_number)
-            committed_attempt_digest = hashlib.sha256(committed_attempt_file.read_bytes()).hexdigest()
             return {
                 "outcome": "not_required",
                 "reason": None,
                 "lease_expires_at": None,
                 "renew_after_seconds": None,
                 "committed_revisions": {
-                    "task": committed_task.meta["revision"],
-                    "attempt_digest": committed_attempt_digest,
+                    "task": transition.task_revision,
+                    "attempt_digest": transition.attempt_digest,
                 },
             }
 
@@ -2351,9 +2213,10 @@ def renew_project_io_attempt_lease(
         else:
             attempt.lease.update({"renewed_at": renewed_at, "expires_at": expires, "clock_evidence": evidence})
             mutation_fence()
-            attempt_file = attempt_path(cfg.shared_root, task_id, attempt_number)
-            atomic_replace(attempt_file, attempt.to_dict())
-            attempt_digest = hashlib.sha256(attempt_file.read_bytes()).hexdigest()
+            digest = hashlib.sha256()
+            if atomic_replace(attempt_file, attempt.to_dict(), on_persisted_bytes=digest.update) is None:
+                raise OSError("Could not verify durable Attempt renewal publication.")
+            attempt_digest = digest.hexdigest()
         return {
             "outcome": "renewed",
             "reason": None,

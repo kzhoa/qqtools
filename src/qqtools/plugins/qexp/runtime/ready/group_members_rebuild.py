@@ -9,6 +9,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from ...infrastructure.filesystem import fsync_directory
 from ..locks import exclusive
 from ..paths import shared_paths
 from ..records import TaskRecord, utc_now, validate_identifier
@@ -132,14 +133,6 @@ def _archive_cleanup_lock_path(cfg: object) -> Path:
     return shared_paths(cfg.shared_root)["ready_locks"] / "group-members-archive-cleanup.lock"
 
 
-def _fsync_directory(path: Path) -> None:
-    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
-
-
 def _park_groups_under_lock(cfg: object, value: dict[str, Any]) -> dict[str, Any]:
     """Finish one prepared Group-tree cutover without enumerating old files."""
     record = value["group_ready_members"]
@@ -172,18 +165,18 @@ def _park_groups_under_lock(cfg: object, value: dict[str, Any]) -> dict[str, Any
     ):
         raise ValueError("Group ready-member park path is invalid.")
     replaced_root.mkdir(parents=True, exist_ok=True)
-    _fsync_directory(root)
-    _fsync_directory(replaced_root)
+    fsync_directory(root)
+    fsync_directory(replaced_root)
     if not archive.exists() and groups.exists():
         if groups.stat().st_dev != replaced_root.stat().st_dev:
             raise ValueError("Group ready-member park requires one filesystem.")
         os.replace(groups, archive)
-        _fsync_directory(root)
-        _fsync_directory(replaced_root)
+        fsync_directory(root)
+        fsync_directory(replaced_root)
     if archive.exists() and not archive.is_dir():
         raise ValueError("Group ready-member archive is invalid.")
     groups.mkdir(parents=True, exist_ok=True)
-    _fsync_directory(root)
+    fsync_directory(root)
     record["state"] = "building"
     record["projection_id"] = next_projection_id
     if archive.exists():

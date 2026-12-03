@@ -24,7 +24,7 @@ from typing import Any, Callable, Literal, Mapping
 from ..config_types import RootConfig
 from .paths import attempt_path, task_path
 from .records import AttemptRecord, TaskRecord, utc_now
-from .store import atomic_replace
+from .store import atomic_replace, persisted_json_bytes
 
 OwnershipTargetPhase = Literal["starting", "running"]
 _LEASE_CLAIM_FIELDS = (
@@ -65,11 +65,6 @@ def _canonical_bytes(value: object) -> bytes:
         sort_keys=True,
         separators=(",", ":"),
     ).encode("utf-8")
-
-
-def _persisted_json_bytes(value: dict[str, Any]) -> bytes:
-    """Encode the same JSON representation used by ``atomic_replace``."""
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2).encode("utf-8")
 
 
 def _digest(value: bytes) -> str:
@@ -480,7 +475,7 @@ def transition_attempt_ownership(
             attempt_work,
             receipt["operation_id"],
             task_work.meta["revision"],
-            _digest(_persisted_json_bytes(attempt_work.to_dict())),
+            _digest(persisted_json_bytes(attempt_work.to_dict())),
             "repaired",
         )
 
@@ -570,7 +565,7 @@ def transition_attempt_ownership(
         attempt,
         receipt["operation_id"],
         task_work.meta["revision"],
-        _digest(_persisted_json_bytes(attempt_work.to_dict())),
+        _digest(persisted_json_bytes(attempt_work.to_dict())),
         "committed",
     )
 

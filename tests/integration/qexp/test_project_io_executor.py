@@ -10,6 +10,7 @@ import uuid
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -110,6 +111,71 @@ def test_executor_rereads_live_evidence_after_same_path_replacement(tmp_path: Pa
         executor.unresolved_requests()
     atomic_replace(path, request.to_dict())
     assert executor.unresolved_requests() == (request,)
+
+
+def test_prepare_start_and_poll_scan_live_records_once(tmp_path: Path) -> None:
+    runtime = MachineRuntime(tmp_path / "machine")
+    initialize_machine(runtime, "gpu-1")
+    _, binding, revision = _registered(tmp_path, "project", runtime)
+    executor = ProjectIOExecutor(runtime)
+    epoch = executor.begin_epoch()
+    try:
+        with patch.object(executor, "_scan_records", wraps=executor._scan_records) as scan:
+            request = executor.prepare_validate_binding(binding, revision)
+            assert scan.call_count == 1
+            scan.reset_mock()
+            with exclusive(executor.paths["project_io_lock"]):
+                busy = executor.poll()
+            assert busy["envelope"] == "unknown" and busy["free_slot_count"] == 0
+            assert scan.call_count == 0
+            status = executor.poll()
+            assert status["executor_epoch"] == epoch
+            assert status["free_slot_count"] == status["capacity"] - 1
+            assert scan.call_count == 1
+            scan.reset_mock()
+            process = executor.start(request.request_id)
+            assert process is not None and process.request == request
+            assert scan.call_count == 1
+    finally:
+        executor.shutdown()
+
+
+def test_poll_reports_capacity_reclaimed_by_archive_replay(tmp_path: Path) -> None:
+    runtime = MachineRuntime(tmp_path / "machine")
+    initialize_machine(runtime, "gpu-1")
+    _, binding, revision = _registered(tmp_path, "project", runtime)
+    executor = ProjectIOExecutor(runtime)
+    epoch = executor.begin_epoch()
+    request = executor.prepare_validate_binding(binding, revision)
+    with exclusive(executor.paths["project_io_lock"]):
+        # A crash after the archive commit can leave the live request on disk.
+        executor._commit_resolution(request.request_id, "stale", request, None)
+
+    before = executor.status_view()
+    assert before["free_slot_count"] == before["capacity"] - 1
+    polled = executor.poll()
+
+    assert not executor._record_path("requests", request.request_id).exists()
+    assert polled["executor_epoch"] == epoch
+    assert polled["free_slot_count"] == before["capacity"]
+    assert polled == executor.status_view()
+
+
+def test_poll_projection_failure_allows_immediate_status_read(tmp_path: Path) -> None:
+    runtime = MachineRuntime(tmp_path / "machine")
+    initialize_machine(runtime, "gpu-1")
+    executor = ProjectIOExecutor(runtime)
+    epoch = executor.begin_epoch()
+
+    with patch.object(executor, "_status_from_records", side_effect=OSError("status unavailable")):
+        failed = executor.poll()
+    assert failed["envelope"] == "unknown"
+    assert failed["free_slot_count"] == 0
+
+    status = executor.status_view()
+    assert status["executor_epoch"] == epoch
+    assert status["envelope"] == "healthy"
+    assert status["free_slot_count"] == status["capacity"]
 
 
 def _wait_for_result(executor: ProjectIOExecutor, request_id: str, timeout: float = 5.0):
@@ -423,6 +489,9 @@ def test_inactive_epoch_with_unresolved_request_is_degraded_and_non_quiescent(tm
 
     assert status["envelope"] == "degraded"
     assert status["blocking_project_ids"] == [binding.project_id]
+    polled = executor.poll()
+    assert polled["envelope"] == "degraded"
+    assert polled["blocking_project_ids"] == [binding.project_id]
     assert executor.has_unfinished_work()
 
 
@@ -3356,3 +3425,100 @@ def test_admission_denies_worker_exit_during_projection_and_epoch_replacement(tm
     status, requests = executor.admission_snapshot(replay_archives=False)
     assert status["envelope"] == "unknown"
     assert not requests
+
+
+def test_start_publication_failure_retains_child_and_prevents_duplicate_launch(tmp_path, monkeypatch):
+    runtime = MachineRuntime(tmp_path / "machine")
+    initialize_machine(runtime, "gpu-1")
+    _, binding, revision = _registered(tmp_path, "project", runtime)
+    executor = ProjectIOExecutor(runtime)
+    executor.begin_epoch()
+    request = executor.prepare_validate_binding(binding, revision)
+
+    class LiveChild:
+        pid = 1234
+
+        def poll(self):
+            return None
+
+    child = LiveChild()
+    monkeypatch.setattr(project_io_executor_module, "_process_start_time_ticks", lambda pid: 42)
+    with patch.object(project_io_executor_module.subprocess, "Popen", return_value=child) as spawn:
+        with patch.object(executor, "_write_record", side_effect=OSError("injected process publication failure")):
+            with pytest.raises(OSError, match="publication failure"):
+                executor.start(request.request_id)
+        assert executor.start(request.request_id) is None
+    spawn.assert_called_once()
+    assert executor._children[request.request_id] is child
+    assert executor.unresolved_requests() == (request,)
+    assert executor.poll()["free_slot_count"] == executor.status_view()["capacity"] - 1
+
+
+def test_concurrent_start_waits_for_exact_worker_identity(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    runtime = MachineRuntime(tmp_path / "machine")
+    initialize_machine(runtime, "gpu-1")
+    _, binding, revision = _registered(tmp_path, "project", runtime)
+    executor = ProjectIOExecutor(runtime)
+    executor.begin_epoch()
+    request = executor.prepare_validate_binding(binding, revision)
+    peer = ProjectIOExecutor(runtime)
+    child_started = threading.Event()
+    publish = threading.Event()
+
+    class LiveChild:
+        pid = os.getpid()
+
+        def poll(self):
+            return None
+
+    def observe_ticks(pid):
+        child_started.set()
+        assert publish.wait(5)
+        return project_io_worker_module._process_start_time_ticks(pid)
+
+    monkeypatch.setattr(project_io_executor_module, "_process_start_time_ticks", observe_ticks)
+    with patch.object(project_io_executor_module.subprocess, "Popen", return_value=LiveChild()) as spawn:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(executor.start, request.request_id)
+            try:
+                assert child_started.wait(5)
+                second = pool.submit(peer.start, request.request_id)
+                assert peer.poll()["envelope"] == "unknown"
+            finally:
+                publish.set()
+            process = first.result(timeout=5)
+            assert process is not None and process == second.result(timeout=5)
+        spawn.assert_called_once()
+        assert peer.begin_epoch() != request.executor_epoch
+        with pytest.raises(ProjectIOProtocolError, match="fenced"):
+            peer.start(request.request_id)
+        spawn.assert_called_once()
+
+
+def test_worker_start_measures_spawn_and_delayed_ticks_separately(tmp_path, monkeypatch):
+    runtime = MachineRuntime(tmp_path / "machine")
+    initialize_machine(runtime, "gpu-1")
+    _, binding, revision = _registered(tmp_path, "project", runtime)
+    executor = ProjectIOExecutor(runtime)
+    executor.begin_epoch()
+    original = project_io_executor_module._process_start_time_ticks
+    misses = iter([True, True, False])
+
+    def ticks(pid):
+        return None if next(misses, False) else original(pid)
+
+    diagnostics = executor.start_diagnostics
+    try:
+        for delayed in (False, True):
+            request = executor.prepare_validate_binding(binding, revision)
+            monkeypatch.setattr(project_io_executor_module, "_process_start_time_ticks", ticks if delayed else original)
+            assert executor.start(request.request_id)
+            assert _wait_for_consumed(executor, request).status == "completed"
+        assert diagnostics.counters["project_io.start.popen.calls"] == 2
+        assert diagnostics.counters["project_io.start.tick_retry.calls"] == 1
+        assert diagnostics.counters["project_io.start.tick_retries"] == 2
+        assert diagnostics.elapsed_ns["project_io.start.tick_retry"] >= 20_000_000
+    finally:
+        executor.shutdown()

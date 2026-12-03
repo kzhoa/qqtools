@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -868,3 +869,304 @@ def test_reconcile_cycle_rejects_candidate_updated_after_bounded_read(
     active = store.active_view()
     assert active["total"] == 1
     assert active["items"][0]["observation_revision"] == first["observation_revision"] + 1
+
+
+def test_history_cursor_fits_exact_page_budget_without_losing_a_row(tmp_path, monkeypatch):
+    store = SchedulerDiagnosticStore(MachineRuntime(tmp_path / "机器"))
+    for index in range(1, 4):
+        finding = _observe(store, index)
+        assert store.resolve_finding(
+            identity=_identity(index),
+            episode=finding["episode"],
+            observation_revision=finding["observation_revision"],
+            source_revision={"registry_revision": index},
+        )
+    first = store.history_view(limit=1)
+    assert first["next_cursor"]
+    budget = diagnostic_module._query_size(first)
+    monkeypatch.setattr(diagnostic_module, "MAX_QUERY_RESULT_BYTES", budget)
+    assert store.history_view(limit=3) == first
+    page = store.history_view(cursor=first["next_cursor"])
+    assert page["items"][0]["sequence"] == first["items"][0]["sequence"] + 1
+    assert diagnostic_module._query_size(page) <= budget
+    monkeypatch.setattr(diagnostic_module, "MAX_QUERY_RESULT_BYTES", budget - 1)
+    assert store.history_view(limit=1)["reason"] == "result_oversized"
+
+
+def test_publish_cycle_reads_initialized_history_index_once(tmp_path, monkeypatch):
+    store = SchedulerDiagnosticStore(MachineRuntime(tmp_path))
+    _observe(store)
+    calls = []
+    load_index = store._load_index
+
+    def load(epoch):
+        calls.append(epoch)
+        return load_index(epoch)
+
+    monkeypatch.setattr(store, "_load_index", load)
+    store.publish_cycle(counters={}, timings={}, probes=(), working_set={})
+    assert len(calls) == 1
+    assert store.summary_view()["retention"]["entry_count"] == 0
+
+
+def test_roster_match_requires_unique_id_and_root(tmp_path):
+    from qqtools.plugins.qexp.agent.inventory import BindingIndex
+
+    entry = ProjectInventoryEntry("p", tmp_path / "project")
+    exact = SimpleNamespace(project_id=entry.project_id, shared_root=entry.shared_root)
+    other_id = SimpleNamespace(project_id="q", shared_root=entry.shared_root)
+    other_root = SimpleNamespace(project_id="p", shared_root=tmp_path / "other")
+    assert BindingIndex([]).match(entry) == (None, False)
+    assert BindingIndex([exact]).match(entry) == (exact, False)
+    for rows in ([exact, exact], [exact, other_id], [exact, other_root], [other_id, other_root]):
+        assert BindingIndex(rows).match(entry) == (None, True)
+
+
+def test_compaction_recovery_requires_durable_index_before_cleanup(tmp_path, monkeypatch):
+    from qqtools.plugins.qexp.agent import scheduler_history_compaction as packing
+    from qqtools.plugins.qexp.runtime.store import AtomicReplaceError
+
+    store = SchedulerDiagnosticStore(tmp_path)
+    _archive_sequences(store, 1, 16)
+    index_path = store.paths["scheduler_diagnostics_history_index"]
+    directory = store.paths["scheduler_diagnostics_history_segments"]
+    marker = store.paths["scheduler_diagnostics_pending"] / packing.COMPACTION_MARKER
+    parent_stat = index_path.parent.stat()
+    fsync = os.fsync
+
+    def fail_index_fsync(fd):
+        if os.path.samestat(os.fstat(fd), parent_stat):
+            raise OSError("index directory fsync failed")
+        fsync(fd)
+
+    with monkeypatch.context() as crash:
+        crash.setattr(os, "fsync", fail_index_fsync)
+        with pytest.raises(AtomicReplaceError, match="index directory fsync failed"):
+            packing.compact(store, lambda: True)
+    # The index rename is visible, but its directory has not been synchronized.
+    assert json.loads(index_path.read_text())["diagnostics"]["segments"][0]["name"] == "1-8.json"
+    before = {path.name: path.read_bytes() for path in directory.iterdir()}
+    assert len(before) == 17
+    assert marker.exists()
+
+    def fail_recovery_fsync(path):
+        assert path == index_path.parent
+        raise OSError("recovery directory fsync failed")
+
+    reopened = SchedulerDiagnosticStore(tmp_path)
+    with monkeypatch.context() as crash:
+        crash.setattr(packing, "fsync_directory", fail_recovery_fsync)
+        with pytest.raises(OSError, match="recovery directory fsync failed"):
+            reopened.recover()
+    assert {path.name: path.read_bytes() for path in directory.iterdir()} == before
+    assert marker.exists()
+    assert reopened.recover() == {"recovered": 1, "discarded": 0}
+    assert not marker.exists()
+    assert len(list(directory.iterdir())) == 9
+    page = reopened.history_view(limit=32)
+    sequences = [row["sequence"] for row in page["items"]]
+    while page["next_cursor"] is not None:
+        page = reopened.history_view(cursor=page["next_cursor"], limit=32)
+        sequences.extend(row["sequence"] for row in page["items"])
+    assert sequences == list(range(1, 17))
+    assert reopened.recover() == {"recovered": 0, "discarded": 0}
+
+
+@pytest.mark.parametrize("cap", ["MAX_LIVE_BYTES", "MAX_PHYSICAL_PEAK_BYTES"])
+def test_writer_rejects_oversized_replace_before_creating_temporary(tmp_path, monkeypatch, cap):
+    store = SchedulerDiagnosticStore(tmp_path)
+    path = tmp_path / "record.json"
+    path.write_bytes(b"{}")
+    budget = diagnostic_module._WriteBudget(2)
+    value = {"value": "记录"}
+    encoded = diagnostic_module.persisted_json_bytes(value)
+    limit = len(encoded) if cap == "MAX_LIVE_BYTES" else len(encoded) + 2
+    monkeypatch.setattr(diagnostic_module, cap, limit - 1)
+    with pytest.raises(OSError, match="store_capacity"):
+        store._write(path, value, budget)
+    assert path.read_bytes() == b"{}"
+    assert budget.operations == 0
+    monkeypatch.setattr(diagnostic_module, cap, limit)
+    store._write(path, value, budget)
+    assert budget.live_bytes == len(encoded)
+    assert path.read_bytes() == encoded
+
+
+def _archive_sequences(store, start, stop):
+    for sequence in range(start, stop + 1):
+        record = _observe(store, sequence)
+        assert store.resolve_finding(
+            identity=_identity(sequence),
+            episode=record["episode"],
+            observation_revision=record["observation_revision"],
+            source_revision={"registry_revision": sequence},
+            resolved_at=f"2026-09-28T01:00:{sequence:02d}Z",
+            maintenance=True,
+        )
+
+
+def test_compaction_preserves_old_capture_and_rewinds_within_a_segment(tmp_path, monkeypatch):
+    from qqtools.plugins.qexp.agent.scheduler_history_compaction import compact
+
+    store = SchedulerDiagnosticStore(tmp_path)
+    _archive_sequences(store, 1, 25)
+    first = store.history_view(limit=1)
+    _archive_sequences(store, 26, 48)
+    while compact(store, lambda: True):
+        pass
+    names = {p.name for p in store.paths["scheduler_diagnostics_history_segments"].iterdir()}
+    assert names == {"1-16.json", "17-32.json", "33-48.json"}
+    read = store._read_envelope
+    reads = []
+
+    def count(path, **kwargs):
+        reads.append(path)
+        return read(path, **kwargs)
+
+    monkeypatch.setattr(store, "_read_envelope", count)
+    cursor = first["next_cursor"]
+    seen = list(first["items"])
+    while cursor:
+        reads.clear()
+        page = store.history_view(cursor=cursor, limit=3)
+        assert len(reads) <= 4
+        assert page["captured_max_sequence"] == 25
+        assert page["captured_at"] == first["captured_at"]
+        seen.extend(page["items"])
+        cursor = page["next_cursor"]
+    assert [r["sequence"] for r in seen] == list(range(1, 26))
+    assert store.history_view()["retention"]["byte_count"] == store.summary_view()["retention"]["byte_count"]
+    assert store.history_view()["captured_at"] == "2026-09-28T01:00:48Z"
+
+
+def test_startup_migrates_unmarked_history_once_and_resumes_after_interrupt(tmp_path, monkeypatch):
+    # QQTOOLS-COMPAT-0026
+    from qqtools.plugins.qexp.agent.scheduler_history_compaction import migrate_history
+
+    store = SchedulerDiagnosticStore(tmp_path)
+    _archive_sequences(store, 1, 19)
+    index_path = store.paths["scheduler_diagnostics_history_index"]
+    document = json.loads(index_path.read_bytes())
+    del document["diagnostics"]["layout_version"]
+    index_path.write_text(json.dumps(document))
+    cursor = store.history_view(limit=2)["next_cursor"]
+
+    write = store._write_encoded
+
+    def interrupt(path, encoded, budget):
+        write(path, encoded, budget)
+        if path == index_path:
+            raise OSError("restart")
+
+    with monkeypatch.context() as crash:
+        crash.setattr(store, "_write_encoded", interrupt)
+        with pytest.raises(OSError, match="restart"):
+            migrate_history(store, lambda: True)
+    assert "layout_version" not in json.loads(index_path.read_bytes())["diagnostics"]
+    store = SchedulerDiagnosticStore(tmp_path)
+    migrate_history(store, lambda: True)
+    index = json.loads(index_path.read_bytes())["diagnostics"]
+    assert index["layout_version"] == diagnostic_module.HISTORY_LAYOUT_VERSION
+    assert [row["name"] for row in index["segments"]] == ["1-16.json", "17-19.json"]
+    assert [row["sequence"] for row in store.history_view(cursor=cursor)["items"]] == list(range(3, 20))
+
+    _archive_sequences(store, 20, 20)
+    before = index_path.stat()
+    migrate_history(store, lambda: True)
+    assert os.path.samestat(before, index_path.stat())
+
+
+@pytest.mark.parametrize("boundary", ["intent", "segment", "index", "unlink"])
+def test_interrupted_compaction_recovers_from_committed_index(tmp_path, monkeypatch, boundary):
+    from qqtools.plugins.qexp.agent.scheduler_history_compaction import COMPACTION_MARKER, compact
+
+    store = SchedulerDiagnosticStore(tmp_path)
+    _archive_sequences(store, 1, 16)
+    write, unlink = store._write_encoded, store._unlink
+
+    def interrupt_write(path, value, budget, **kwargs):
+        write(path, value, budget, **kwargs)
+        if path.name == {"intent": COMPACTION_MARKER, "segment": "1-8.json", "index": "index.json"}.get(boundary):
+            raise OSError("interrupted")
+
+    def interrupt_unlink(path, budget, **kwargs):
+        unlink(path, budget, **kwargs)
+        if boundary == "unlink" and path.name == "2-2.json":
+            raise OSError("interrupted")
+
+    with monkeypatch.context() as crash:
+        crash.setattr(store, "_write_encoded", interrupt_write)
+        crash.setattr(store, "_unlink", interrupt_unlink)
+        with pytest.raises(OSError, match="interrupted"):
+            compact(store, lambda: True)
+    reopened = SchedulerDiagnosticStore(tmp_path)
+    assert reopened.recover()["recovered"] == 1
+    assert reopened.recover() == {"recovered": 0, "discarded": 0}
+    directory = reopened.paths["scheduler_diagnostics_history_segments"]
+    assert (directory / "1-8.json").exists() == (boundary in {"index", "unlink"})
+    assert len(list(directory.iterdir())) == (9 if boundary in {"index", "unlink"} else 16)
+    while compact(reopened, lambda: True):
+        pass
+    assert [r["sequence"] for r in reopened.history_view()["items"]] == list(range(1, 17))
+
+
+@pytest.mark.parametrize("cap", ["MAX_LIVE_BYTES", "MAX_PHYSICAL_PEAK_BYTES"])
+def test_compaction_defers_before_staging_when_space_is_tight(tmp_path, monkeypatch, cap):
+    from qqtools.plugins.qexp.agent import scheduler_history_compaction as packing
+
+    store = SchedulerDiagnosticStore(tmp_path)
+    _archive_sequences(store, 1, 16)
+    before = {p: p.read_bytes() for p in tmp_path.rglob("*.json")}
+    current = store._new_budget().live_bytes
+    # For the peak check allow the new segment and marker but not the index temporary.
+    source_sizes = sum(
+        (store.paths["scheduler_diagnostics_history_segments"] / f"{n}-{n}.json").stat().st_size for n in range(1, 9)
+    )
+    monkeypatch.setattr(packing, cap, current + (source_sizes if cap == "MAX_PHYSICAL_PEAK_BYTES" else 1))
+    assert not packing.compact(store, lambda: True)
+    assert {p: p.read_bytes() for p in tmp_path.rglob("*.json")} == before
+
+
+def test_compacted_retention_evicts_whole_segment_at_oldest_entry_deadline(tmp_path, monkeypatch):
+    from qqtools.plugins.qexp.agent.scheduler_history_compaction import compact
+
+    store = SchedulerDiagnosticStore(tmp_path)
+    _archive_sequences(store, 1, 16)
+    first = store.history_view(limit=1)
+    while compact(store, lambda: True):
+        pass
+    # The cutoff falls between entries 1 and 2.
+    monkeypatch.setattr(diagnostic_module, "MAX_HISTORY_AGE_SECONDS", 11 * 3600 - 2)
+    _archive_sequences(store, 17, 17)
+    page = store.history_view()
+    assert [entry["sequence"] for entry in page["items"]] == [17]
+    assert page["retention"]["evicted_entries"] == page["retention"]["eviction_count"] == 16
+    assert store.history_view(cursor=first["next_cursor"])["reason"] == "cursor_expired"
+
+
+@pytest.mark.parametrize("committed", [False, True])
+def test_compaction_recovery_retains_other_layout_if_indexed_evidence_is_damaged(tmp_path, monkeypatch, committed):
+    from qqtools.plugins.qexp.agent.scheduler_history_compaction import COMPACTION_MARKER, compact
+
+    store = SchedulerDiagnosticStore(tmp_path)
+    _archive_sequences(store, 1, 16)
+    write = store._write_encoded
+
+    def interrupt(path, value, budget):
+        write(path, value, budget)
+        if path.name == ("index.json" if committed else "1-8.json"):
+            raise OSError("stopped")
+
+    with monkeypatch.context() as crash:
+        crash.setattr(store, "_write_encoded", interrupt)
+        with pytest.raises(OSError, match="stopped"):
+            compact(store, lambda: True)
+    directory = store.paths["scheduler_diagnostics_history_segments"]
+    path = directory / ("1-8.json" if committed else "1-1.json")
+    value = json.loads(path.read_bytes())
+    value["diagnostics"]["entries"][0]["details"] = {}
+    path.write_text(json.dumps(value))
+    with pytest.raises(ValueError, match="pending_history_mismatch"):
+        store.recover()
+    assert (directory / "1-1.json").exists() and (directory / "1-8.json").exists()
+    assert (store.paths["scheduler_diagnostics_pending"] / COMPACTION_MARKER).exists()

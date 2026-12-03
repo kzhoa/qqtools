@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
@@ -17,6 +18,7 @@ from ..executor import (
     append_launch_failure_diagnostic,
     launch_failure_handle,
 )
+from ..launch_policy import validate_launch_handoff_timeout_seconds
 from ..observer_provisioning import submit_observer_job
 from ..runtime.paths import local_paths
 from ..runtime.resources.reservations import ReservationIdentity, reservation_snapshot
@@ -38,6 +40,22 @@ class _PendingLaunchHandoff:
     retry_not_before: float = 0.0
     retry_failures: int = 0
     reservation_id: str | None = None
+    deadline: float | None = None
+
+    def __post_init__(self) -> None:
+        # Retried handoffs keep their original observation, including a quarantined deadline.
+        if self.deadline is not None:
+            return
+        try:
+            value = self.handoff.deadline
+            deadline = float(value) if type(value) in (int, float) else math.nan
+        except Exception:
+            deadline = math.nan
+        if math.isnan(deadline) or deadline == -math.inf:
+            diagnostic_increment("scheduler.launch_handoff.invalid_deadline")
+            # The adapter may already own a child. Only a published intent can clear it.
+            deadline = math.inf
+        object.__setattr__(self, "deadline", deadline)
 
 
 def _launch_intent_exists(path: Path) -> bool:
@@ -226,6 +244,7 @@ class _LaunchHandoffBatch:
         if type(fencing_token) is not int or fencing_token < 1:
             raise ValueError("authorized launch fencing_token must be a positive integer.")
 
+        timeout = validate_launch_handoff_timeout_seconds(evidence["launch_handoff_timeout_seconds"])
         key = (project_id, attempt_id)
         if self.has_pending(*key):
             raise RuntimeError(f"launch handoff is already pending for {key!r}")
@@ -239,12 +258,11 @@ class _LaunchHandoffBatch:
                     cfg,
                     claim_identity=claim_identity,
                     launch_id=evidence["launch_id"],
-                    launch_handoff_timeout_seconds=evidence["launch_handoff_timeout_seconds"],
+                    launch_handoff_timeout_seconds=timeout,
                 )
         except Exception as exc:
             handle = launch_failure_handle(exc)
             if handle is not None:
-                timeout = float(evidence["launch_handoff_timeout_seconds"])
                 intent_path = local_paths(cfg.runtime_root)["launch_intents"] / f"{attempt_id}.json"
                 self._remember(
                     _PendingLaunchHandoff(
@@ -330,12 +348,7 @@ class _LaunchHandoffBatch:
                     _queue_isolated_observer_provisioning(self._executor, pending)
                     self._remove(pending)
                     continue
-                try:
-                    is_expired = now >= pending.handoff.deadline
-                except Exception:
-                    self._defer_retry(pending, now)
-                    continue
-                if not is_expired:
+                if now < pending.deadline:
                     continue
                 handle = pending.handle
                 process = None
@@ -397,13 +410,7 @@ class _LaunchHandoffBatch:
                 self._remove(pending)
                 continue
 
-            try:
-                is_expired = now >= pending.handoff.deadline
-            except Exception as exc:
-                append_launch_failure_diagnostic(pending.cfg, pending.task_id, pending.attempt_id, exc)
-                self._defer_retry(pending, now)
-                continue
-            if not is_expired:
+            if now < pending.deadline:
                 continue
 
             handle = pending.handle

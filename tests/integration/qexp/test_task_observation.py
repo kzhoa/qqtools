@@ -595,3 +595,31 @@ def test_publisher_finishing_before_maintenance_lock_does_not_restart_history(tm
         assert read_state(cfg) == before
     finally:
         worker.close()
+
+
+@pytest.mark.parametrize("indexed", [False, True])
+def test_shared_prerequisite_read_once_per_query(tmp_path, monkeypatch, indexed):
+    from qqtools.plugins.qexp.runtime import dependencies
+
+    cfg = isolated_group(tmp_path, tail=0)
+    parent = submit(cfg, ["true"], task_id="parent", group="experiment")
+    for key in ("child-a", "child-b"):
+        submit(cfg, ["true"], task_id=key, group="experiment", depends_on_task_ids=[parent.task_id])
+    reads = []
+    original = dependencies._load_gate_task
+
+    def counted(cfg, key):
+        reads.append(key)
+        return original(cfg, key)
+
+    monkeypatch.setattr(dependencies, "_load_gate_task", counted)
+
+    def query():
+        rows = observer.list_tasks_page(cfg)["items"] if indexed else observer.list_tasks(cfg)
+        return [row["dependency_state"] for row in rows if row["task_id"].startswith("child-")]
+
+    assert query() == ["waiting", "waiting"]
+    assert reads == ["parent"]
+    change(cfg, "parent", "succeeded")
+    assert query() == ["ready", "ready"]
+    assert reads == ["parent", "parent"]

@@ -65,7 +65,9 @@ def test_renewal_error_is_classified_without_fencing(tmp_path: Path, monkeypatch
     assert result.error and result.error.error_type == "OSError"
 
 
+@pytest.mark.parametrize("failed_write", [None, "before", "after"])
 def test_project_io_renewal_replays_after_task_commit_without_old_revision_rejection(
+    failed_write,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -146,9 +148,27 @@ def test_project_io_renewal_replays_after_task_commit_without_old_revision_rejec
     atomic_replace(task_file, task_after_other_update)
     atomic_replace(lease_policy_path(cfg), {"lease_policy": {"malformed": True}})
 
+    if failed_write:
+
+        def fail_repair(path, value, **kwargs):
+            assert path == attempt_file
+            if failed_write == "before":
+                raise OSError("Attempt replace failed")
+            atomic_replace(path, value)
+            return None  # Replacement completed, but its durability witness was unavailable.
+
+        with monkeypatch.context() as scoped:
+            scoped.setattr("qqtools.plugins.qexp.scheduler.atomic_replace", fail_repair)
+            with pytest.raises(OSError):
+                renew_project_io_attempt_lease(cfg, mutation_fence=lambda: None, **parameters)
+
     replayed = renew_project_io_attempt_lease(cfg, mutation_fence=lambda: None, **parameters)
 
     assert replayed["outcome"] == "renewed"
+    assert replayed["committed_revisions"] == {
+        "task": read_json(task_file)["meta"]["revision"],
+        "attempt_digest": hashlib.sha256(attempt_file.read_bytes()).hexdigest(),
+    }
     renewed_task = read_json(task_file)["task"]
     renewed_attempt = AttemptRecord.from_dict(read_json(attempt_file))
     assert renewed_task["claim_control"]["active_claim"]["clock_observation_id"] == request_id
@@ -253,7 +273,10 @@ def test_unqualified_clock_creates_local_safe_claim_and_blocks_expiry(tmp_path: 
 
 
 @pytest.mark.parametrize("has_wrapper", [False, True])
-def test_exact_legacy_running_execution_is_adopted_without_lease_renewal(tmp_path: Path, has_wrapper: bool):
+@pytest.mark.parametrize("isolated", [False, True])
+def test_exact_legacy_running_execution_is_adopted_without_lease_renewal(
+    tmp_path: Path, has_wrapper: bool, isolated: bool
+):
     cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
     task = submit(cfg, ["echo", "ok"])
     attempt = claim_task(cfg, task.task_id, [0])
@@ -295,15 +318,35 @@ def test_exact_legacy_running_execution_is_adopted_without_lease_renewal(tmp_pat
     assert task_path.read_bytes() == task_before
     assert path.read_bytes() == attempt_before
 
-    renewal = renew_attempt_lease(
-        cfg,
-        task.task_id,
-        attempt.attempt_id,
-        attempt.current_fencing_token,
-        process_identity=process_identity,
-    )
+    if isolated:
+        result = renew_project_io_attempt_lease(
+            cfg,
+            request_id="b" * 32,
+            task_id=task.task_id,
+            attempt_id=attempt.attempt_id,
+            attempt_number=attempt.attempt_number,
+            fencing_token=attempt.current_fencing_token,
+            reservation_id=attempt.reservation_id,
+            process_identity=process_identity,
+            expected_task_revision=running_task.meta["revision"],
+            expected_attempt_digest=hashlib.sha256(attempt_before).hexdigest(),
+            mutation_fence=lambda: None,
+        )
+        assert result["outcome"] == "not_required"
+        assert result["committed_revisions"] == {
+            "task": read_json(task_path)["meta"]["revision"],
+            "attempt_digest": hashlib.sha256(path.read_bytes()).hexdigest(),
+        }
+    else:
+        renewal = renew_attempt_lease(
+            cfg,
+            task.task_id,
+            attempt.attempt_id,
+            attempt.current_fencing_token,
+            process_identity=process_identity,
+        )
 
-    assert renewal.outcome is LeaseRenewalOutcome.NOT_REQUIRED
+        assert renewal.outcome is LeaseRenewalOutcome.NOT_REQUIRED
     adopted_task = load_task(cfg, task.task_id)
     adopted_attempt = AttemptRecord.from_dict(read_json(path))
     assert adopted_task.claim_control["active_claim"]["authority_mode"] == "holder_bound"

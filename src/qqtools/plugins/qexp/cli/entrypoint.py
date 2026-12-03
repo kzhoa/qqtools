@@ -29,7 +29,7 @@ from .local_handlers import LOCAL_HANDLERS, dispatch_local
 from .notification_handlers import dispatch_config_notifications, dispatch_notifications
 from .outcome import CommandOutcome, validate_command_outcome
 from .output import CliOutput, OutputKind, render
-from .parser import _JsonParseError, _set_parse_modes, _SubmissionParseError, _wait_arguments, build_parser
+from .parser import _JsonParseError, _SubmissionParseError, _wait_arguments, build_parser, parse_error_mode
 from .project_handlers import _validate_continuous_options, dispatch_project
 from .project_presentation import ProjectPresentationState, format_project_line
 from .submission import (
@@ -388,9 +388,9 @@ def _print_committed_submission_error(
 
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
-    _set_parse_modes(raw_argv)
     try:
-        args = build_parser().parse_args(raw_argv)
+        with parse_error_mode(raw_argv):
+            args = build_parser().parse_args(raw_argv)
     except _SubmissionParseError as exc:
         payload = _submission_parse_failure_payload(raw_argv, str(exc))
         print(json.dumps(payload))
@@ -410,8 +410,6 @@ def main(argv: list[str] | None = None) -> int:
             )
         print(json.dumps({"error": {"code": "invalid_argument", "message": str(exc)}}))
         return 2
-    finally:
-        _set_parse_modes(None)
     execution_context: ExecutionContext | None = None
     resolved_cfg: RootConfig | None = None
     project_presentation: ProjectPresentationState | None = None
