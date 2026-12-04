@@ -581,6 +581,8 @@ def test_registry_lock_open_timeout_releases_projects_before_open_returns(decisi
     now[0] = 60
     writer = multiprocessing.get_context("spawn").Process(target=_submit_during_local_read, args=(configs,))
     try:
+        # Allow both project checks to reach the stalled open on a busy runner.
+        monkeypatch.setattr(idle_job_integration, "IDLE_DECISION_SECONDS", 1)
         monkeypatch.setattr(Path, "open", slow_open)
         status = tick()
         assert entered.is_set()

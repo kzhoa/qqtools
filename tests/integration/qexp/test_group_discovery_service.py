@@ -221,7 +221,10 @@ def test_agent_lifecycle_uses_typed_group_service_and_exits_when_idle(tmp_path):
     import sys
     from pathlib import Path
 
-    cfg = isolated_group(tmp_path, tail=0)
+    cfg = isolated_group(tmp_path, tail=1)
+    source_file(submission_path(cfg.shared_root, "batch"), operation="batch")
+    coverage = GroupCoverage(cfg.shared_root, "experiment")
+    assert not coverage.status().is_complete
     runtime = MachineRuntime(tmp_path / "machine")
     initialize_machine(runtime, "gpu-1", agent_mode="on_demand")
     runtime.add_binding(cfg.shared_root, cfg.machine_name)
@@ -244,21 +247,16 @@ lifecycle.run_machine_agent_loop(sys.argv[1], loop_interval=0.05, available_gpus
         stderr=subprocess.PIPE,
     )
     try:
-        deadline = time.monotonic() + 15
-        while time.monotonic() < deadline:
-            if GroupCoverage(cfg.shared_root, "experiment").status().is_complete:
-                break
-            if child.poll() is not None:
-                raise AssertionError(child.stderr.read().decode())
-            time.sleep(0.02)
-        else:
-            raise AssertionError("typed Group service did not complete")
-        _stdout, stderr = child.communicate(timeout=15)
+        _stdout, stderr = child.communicate(timeout=60)
         assert child.returncode == 0, stderr.decode()
     finally:
         if child.poll() is None:
             child.kill()
             child.wait()
+    stopped = read_json(runtime.paths["agent"] / "status.json")["machine_agent"]
+    assert (stopped["state"], stopped["stop_reason"]) == ("stopped", "idle")
+    assert coverage.status().is_complete
+    assert coverage.read_member(1).task_id == "task-a"
     assert not runtime.paths["pid"].exists()
 
 

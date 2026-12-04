@@ -81,6 +81,41 @@ def test_empty_queue_fault_delivery_once_per_generation(retired, monkeypatch, de
         assert sends[0][0].event_id == first["fault_event_id"] and sends[0][1] == url
 
 
+def test_failed_snapshot_retry_reuses_incident_across_utc_days(retired, monkeypatch):
+    _, cfg, identity = retired
+    first = datetime.now(timezone.utc)
+
+    def fail_snapshot(*args, **kwargs):
+        assert store.read_project_readiness(cfg, "g3")["status"] != "blocked"
+        raise OSError("snapshot unavailable")
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(store, "_persist_snapshot", fail_snapshot)
+        with pytest.raises(OSError, match="snapshot unavailable"):
+            publish_fault(cfg, identity)
+    incidents = shared_paths(cfg.shared_root)["events"]
+    (incident,) = incidents.glob("*/*.json")
+    original = json.loads(incident.read_text())
+    later = first + timedelta(days=1)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return later
+
+    monkeypatch.setattr(store, "datetime", Clock)
+    snapshot = store.publish_project_readiness(
+        cfg,
+        identity,
+        status="blocked",
+        reason=store.RETIRED_REASON,
+        confirmed_at=later.isoformat(),
+        before_write=lambda: None,
+    )
+    assert snapshot["first_detected_at"] == original["timestamp"]
+    assert list(incidents.glob(f"*/{incident.name}")) == [incident]
+
+
 def test_expired_confirmation_survives_republication(retired, monkeypatch):
     _, cfg, identity = retired
     first = publish_fault(cfg, identity)

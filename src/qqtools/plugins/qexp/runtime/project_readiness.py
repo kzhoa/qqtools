@@ -8,7 +8,7 @@ import re
 import stat
 from collections.abc import Callable
 from contextlib import nullcontext
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -339,7 +339,14 @@ def _readiness_event(
     )
 
 
-def _persist_event(cfg: RootConfig, event: ProjectReadinessEvent) -> None:
+def _persist_event(cfg: RootConfig, event: ProjectReadinessEvent) -> ProjectReadinessEvent:
+    # A retry after a failed snapshot write can cross the UTC partition boundary.
+    receipt = _directory(cfg) / "event-times" / f"{event.event_id}.json"
+    recorded = _read_json(receipt)
+    if recorded is None:
+        atomic_replace(receipt, {"timestamp": event.timestamp})
+    else:
+        event = replace(event, timestamp=recorded["timestamp"])
     day = _timestamp(event.timestamp).date().isoformat()
     path = shared_paths(cfg.shared_root)["events"] / day / f"{event.event_id}.json"
     if _read_json(path) is None:
@@ -354,6 +361,7 @@ def _persist_event(cfg: RootConfig, event: ProjectReadinessEvent) -> None:
                 "details": asdict(event),
             },
         )
+    return event
 
 
 def _persist_snapshot(
@@ -552,10 +560,11 @@ def publish_project_readiness(
                 previous_generation=previous_generation,
                 process_fence=process_fence,
             )
-            _persist_snapshot(cfg, identity, updated, update_pointer=True)
             event = _readiness_event(cfg, identity, updated, previous_generation)
             if event is not None:
-                _persist_event(cfg, event)
+                event = _persist_event(cfg, event)
+                updated["first_detected_at" if status == "blocked" else "recovery_verified_at"] = event.timestamp
+            _persist_snapshot(cfg, identity, updated, update_pointer=True)
     if event is not None:
         _deliver_event(cfg, identity, event, process_fence, before_write)
     return updated
