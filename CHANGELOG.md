@@ -23,6 +23,8 @@
   on the first guarded operation.
 - qexp records scheduling incidents before publishing Project readiness and
   preserves the original incident time if publication is interrupted.
+- Release validation exercises qexp idle-job launch after a renewed idle
+  interval and recovery of an interrupted prelaunch reservation.
 - qneighbor adds the `neighbor_matrix` API and optimizes its CUDA neighbor
   searches. The performance suite covers the Warp and Triton backends.
 
