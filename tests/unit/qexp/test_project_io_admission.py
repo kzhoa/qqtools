@@ -1102,3 +1102,17 @@ def test_idle_guard_yields_last_worker_slot_to_waiting_training():
     assert not admission.has_idle_guard_capacity(already_occupied=False)
     admission.finish()
     assert executed == [training]
+
+
+def test_settled_terminal_observation_yields_then_receives_background_service():
+    admission = ProjectIOAdmission()
+    owner = _intent("project").owner
+    recheck = ServiceIntent(owner, "background", "authority_terminal_observe", ())
+    observe = ServiceIntent(owner, "primary", "scheduler_observe", (), "gpu_primary")
+    executed = []
+    for _ in range(12):
+        admission.begin([owner], blocked=(), free_slots=1)
+        _offer_all(admission, [recheck, observe], executed)
+        admission.finish()
+    assert executed[0] == observe
+    assert recheck in executed[1:]

@@ -842,6 +842,7 @@ class ProjectIOController:
         action: Callable[[], None],
         *parts: str,
         deadline: float | None = None,
+        is_settled_recheck: bool = False,
     ) -> None:
         if identity.request_owner == self._takeover_frozen_owner:
             return
@@ -851,7 +852,7 @@ class ProjectIOController:
         self._admission.offer(
             ServiceIntent(
                 owner=identity.request_owner,
-                service_class=service_class,
+                service_class="background" if is_settled_recheck else service_class,
                 operation_kind=kind,
                 deadline=deadline,
                 work_family=(
@@ -4621,6 +4622,8 @@ class ProjectIOController:
         bindings: Sequence[ProjectBinding],
         registry_revision: int,
         attempts: Mapping[str, Mapping[str, Any]],
+        *,
+        settled_rechecks: frozenset[str] = frozenset(),
     ) -> dict[str, Mapping[str, Any]]:
         """Observe exact terminal authority state without granting authority."""
         if not isinstance(attempts, Mapping):
@@ -4646,6 +4649,7 @@ class ProjectIOController:
             registry_revision,
             parameters,
             require_validated=True,
+            settled_rechecks=settled_rechecks,
         )
 
     def advance_authority_running_publications(
@@ -4961,6 +4965,7 @@ class ProjectIOController:
         parameters_by_project: Mapping[str, Mapping[str, Any]],
         *,
         require_validated: bool,
+        settled_rechecks: frozenset[str] = frozenset(),
     ) -> dict[str, Mapping[str, Any]]:
         if type(registry_revision) is not int or registry_revision < 0:
             raise ValueError("registry_revision must be a nonnegative integer.")
@@ -5325,6 +5330,7 @@ class ProjectIOController:
                     if operation_kind == "progress_projection"
                     else ()
                 ),
+                is_settled_recheck=binding.project_id in settled_rechecks,
                 deadline=(
                     self.runtime.working_set.scheduling_readiness_deadline(binding)
                     if operation_kind == "scheduling_readiness_publish"

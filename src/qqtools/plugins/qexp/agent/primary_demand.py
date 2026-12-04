@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
 from ..config_types import RootConfig
 from ..machine_dispatch_plan import PrimaryCandidateObservation, evaluate_primary_candidate
+from ..runtime.dependencies import DependencyGate
 from ..runtime.group_namespace import read_group
 from ..runtime.ready import (
     ReadyProbeBudgetExhausted,
@@ -17,7 +18,7 @@ from ..runtime.ready import (
     ready_index_route_revision,
 )
 from ..runtime.ready.group_members import is_group_ready_member_projection_usable
-from ..runtime.records import normalize_group_record
+from ..runtime.records import TaskRecord, normalize_group_record
 from ..runtime.work_budget import SliceBudget
 from ..scheduler import _eligible
 from .dispatch_probe import PrimaryProbeSession
@@ -43,6 +44,7 @@ def probe_primary_demand(
     lane: str = "gpu",
     excluded_project_ids: set[str] | frozenset[str] = frozenset(),
     group_gpu_usage: Mapping[str, int] | None = None,
+    scan_dependencies: Callable[[TaskRecord], DependencyGate] | None = None,
 ) -> PrimaryDemandProbe:
     """Scan primary candidates through an independent bounded ready cursor."""
     diagnostics: list[dict[str, str]] = []
@@ -195,7 +197,11 @@ def probe_primary_demand(
                     return PrimaryDemandProbe("unresolved", tuple(diagnostics[-32:]))
                 budget.consume_record(operations=3)
                 try:
-                    result = classify_ready_marker(cfg, reference)
+                    result = (
+                        classify_ready_marker(cfg, reference)
+                        if scan_dependencies is None
+                        else classify_ready_marker(cfg, reference, scan_dependencies=scan_dependencies)
+                    )
                 except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
                     session.record_progress(cursor_key, cursor_before)
                     diagnostics.append(
@@ -208,6 +214,9 @@ def probe_primary_demand(
                             "exception_type": type(exc).__name__,
                         }
                     )
+                    return PrimaryDemandProbe("unresolved", tuple(diagnostics[-32:]))
+                if result.classification == "temporarily_unavailable" and result.reason == "dependency_pending":
+                    session.record_progress(cursor_key, cursor_before)
                     return PrimaryDemandProbe("unresolved", tuple(diagnostics[-32:]))
                 if result.classification == "corrupt":
                     corrupt_diagnostic: dict[str, Any] = {

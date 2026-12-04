@@ -352,12 +352,15 @@ def test_running_agent_launches_original_queued_task_once_after_confirmation(
         process.wait(timeout=10)
 
 
-def test_budget_exhaustion_after_route_wrap_resumes_final_verification(retired, monkeypatch):
+def test_budget_exhaustion_after_route_wrap_resumes_final_verification(retired, monkeypatch, tmp_path):
     from qqtools.plugins.qexp.agent.project_io import worker
 
     _, cfg, identity = retired
     request = SimpleNamespace(
         operation_kind="scheduling_readiness_publish",
+        executor_epoch="epoch",
+        registration_generation="generation",
+        registry_revision=1,
         canonical_shared_root=str(cfg.shared_root),
         project_id=identity.project_id,
         parameters={"machine_name": cfg.machine_name},
@@ -381,10 +384,12 @@ def test_budget_exhaustion_after_route_wrap_resumes_final_verification(retired, 
     monkeypatch.setattr(worker, "peek_ready_marker", peek)
     with monkeypatch.context() as patch:
         patch.setattr(worker.ready_routes, "ready_index_route_revision", bounded_revision)
-        first = worker._scheduler_quiescence_probe(request, probe_state=probe)
+        first = worker._scheduler_quiescence_probe(request, tmp_path, probe_state=probe)
     assert first["state"] == "pending"
     assert first["probe_state"]["routes"]["home"]["is_complete"]
-    assert worker._scheduler_quiescence_probe(request, probe_state=first["probe_state"])["state"] == "quiescent"
+    assert (
+        worker._scheduler_quiescence_probe(request, tmp_path, probe_state=first["probe_state"])["state"] == "quiescent"
+    )
     assert seen == ["home", "shared"]
 
 

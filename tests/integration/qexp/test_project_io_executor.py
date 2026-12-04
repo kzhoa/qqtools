@@ -3523,3 +3523,92 @@ def test_worker_start_measures_spawn_and_delayed_ticks_separately(tmp_path, monk
         assert diagnostics.elapsed_ns["project_io.start.tick_retry"] >= 20_000_000
     finally:
         executor.shutdown()
+
+
+def test_dependency_scan_advances_dispatch_and_keeps_incomplete_probes_open(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from qqtools.plugins.qexp.agent.project_io.scheduling import dependency_scan
+    from qqtools.plugins.qexp.runtime.tasks import save_task
+    from qqtools.plugins.qexp.runtime.work_budget import SliceBudget
+
+    runtime = MachineRuntime(tmp_path / "machine")
+    initialize_machine(runtime, "gpu-1")
+    cfg, binding, revision = _registered(tmp_path, "dependency-scan", runtime)
+    parents = [submit(cfg, ["true"], task_id=f"z-parent-{idx}", working_dir=tmp_path) for idx in range(2)]
+    child = submit(
+        cfg, ["true"], task_id="a-child", depends_on_task_ids=[p.task_id for p in parents], working_dir=tmp_path
+    )
+    other = submit(cfg, ["true"], task_id="b-independent", working_dir=tmp_path)
+    for parent in parents:
+        parent.state.update(projection="succeeded", reason="completed")
+        parent.meta["revision"] += 1
+        save_task(cfg, parent)
+    repair_ready_index(cfg)
+    now = 0
+    read_edge = dependency_scan._dependency_edge
+
+    def slow_read(*args):
+        nonlocal now
+        now += 60_000_000
+        return read_edge(*args)
+
+    worker = project_io_worker_module
+    monkeypatch.setattr(dependency_scan, "_dependency_edge", slow_read)
+    monkeypatch.setattr(worker, "SliceBudget", lambda: SliceBudget(clock_ns=lambda: now))
+    executor = ProjectIOExecutor(runtime)
+    executor.begin_epoch()
+    namespace = "scheduler-primary-gpu"
+    request = executor.prepare_scheduler_observe(
+        binding, revision, lane="gpu", admission_role="primary", cursor_namespace=namespace
+    )
+    first = worker._scheduler_observe(request, runtime.root)
+    assert first["reason"] == "slice_exhausted"
+    positions = first["cursor"]["routes"]["home"]
+    assert positions["next"]["after_name"] == f"{child.task_id}.{child.ready_generation}.json"
+    observed = worker._cursor_from_position(namespace, cfg.machine_name, "home", positions["observed"])
+    advanced = worker._cursor_from_position(namespace, cfg.machine_name, "home", positions["next"])
+    compare_and_commit_ready_cursor(cfg, namespace, "home", observed, advanced, mutation_guard=lambda: None)
+    assert worker._scheduler_observe(request, runtime.root)["candidate"]["task_id"] == other.task_id
+
+    # Probe continuations are independent of the dispatch prefix and cannot close
+    # a census while the first Task's prerequisites are only partially checked.
+    state = encode_probe_session(PrimaryProbeSession(), binding.project_id, "gpu")
+
+    def probe_request(kind, **parameters):
+        return SimpleNamespace(
+            operation_kind=kind,
+            project_id=binding.project_id,
+            canonical_shared_root=str(cfg.shared_root),
+            registry_revision=revision,
+            registration_generation=binding.registration_generation,
+            executor_epoch=request.executor_epoch,
+            parameters={"probe_state": state, "machine_name": cfg.machine_name, **parameters},
+        )
+
+    primary = probe_request(
+        "scheduler_primary_probe", phase="scan", lane="gpu", free_capacity=1, visible_capacity=1, group_gpu_usage={}
+    )
+    partial = worker._scheduler_primary_probe(primary, runtime.root)
+    assert partial["demand"] == "unresolved"
+    primary.parameters["probe_state"] = partial["probe_state"]
+    assert worker._scheduler_primary_probe(primary, runtime.root)["demand"] == "runnable_now"
+    for kind in ("idle_job_probe", "scheduler_quiescence_probe"):
+        probe = probe_request(kind, gpu_capacity=1, cpu_capacity=1)
+        partial = worker._scheduler_quiescence_probe(probe, runtime.root)
+        assert partial["state"] == "pending"
+        probe.parameters["probe_state"] = partial["probe_state"]
+        assert worker._scheduler_quiescence_probe(probe, runtime.root)["state"] == "active"
+
+    # The already-read prerequisite can change before the child is revisited.
+    # Even a completed advisory prefix never authorizes a stale claim.
+    from qqtools.plugins.qexp.scheduler import claim_task
+
+    parents[0].state.update(projection="queued", reason="retry")
+    parents[0].meta["revision"] += 1
+    save_task(cfg, parents[0])
+    assert (
+        claim_task(cfg, child.task_id, [0], reservation_runtime_root=runtime.root, project_id=binding.project_id)
+        is None
+    )
+    executor.shutdown()

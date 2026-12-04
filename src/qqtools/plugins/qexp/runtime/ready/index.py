@@ -5,12 +5,14 @@ from __future__ import annotations
 import os
 import time
 import uuid
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
+from ..dependencies import DependencyGate, dependency_gate
 from ..group_namespace import read_group
 from ..locks import exclusive, schema_lock, schema_writer_lock
 from ..paths import group_path, ready_state_path, shared_paths, task_path
@@ -543,6 +545,7 @@ def classify_ready_marker(
     *,
     read_only: bool = False,
     locked_task: TaskRecord | None = None,
+    scan_dependencies: Callable[[TaskRecord], DependencyGate] | None = None,
 ) -> ReadyClassificationResult:
     """Classify one advisory marker against authoritative Task and Submission truth.
 
@@ -758,10 +761,8 @@ def classify_ready_marker(
             return _classification_result(cfg, reference, "corrupt", "group_invalid", task, exception=exc)
         if group.get("dispatch_state") != "active":
             return _classification_result(cfg, reference, "temporarily_unavailable", "group_paused", task)
-    from ..dependencies import dependency_gate
-
     try:
-        gate = dependency_gate(cfg, task)
+        gate = dependency_gate(cfg, task) if scan_dependencies is None else scan_dependencies(task)
     except (KeyError, OSError, TypeError, ValueError) as exc:
         return _classification_result(cfg, reference, "corrupt", "dependency_invalid", task, exception=exc)
     if gate.state == "invalid":

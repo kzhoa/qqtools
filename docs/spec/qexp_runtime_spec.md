@@ -3883,6 +3883,22 @@ record, the scheduler checks both count allowances and `monotonic_ns() < deadlin
 another record after either boundary is reached. The deadline cannot interrupt one synchronous I/O
 already in progress. Heartbeat and authority renewal remain on their independent control threads.
 
+Isolated ready-candidate and demand scans charge prerequisite reads to the slice. Each visit
+checks at most eight dependency edges before yielding to other candidates. A disposable
+machine-local cursor binds partial progress to the binding, scan purpose, Task revision,
+ready generation, and ordered dependency IDs. An incomplete check cannot prove absence of
+demand or authorize a claim. Claim still checks all direct prerequisites under the existing
+locks. The first prerequisite record reserves its schema lookup with its edge reads. A slow
+schema lookup can finish that admitted record, and subsequent records require fresh budget.
+New partial progress incrementally expires machine-local cursors untouched for more than
+24 hours. Loss of a cursor restarts the advisory scan.
+
+An initial terminal observation, changed evidence, and pending publication retain authority
+priority. After exact shared proof and local convergence, identical evidence is rechecked
+with exponential spacing from five seconds to five minutes. A due repeat enters background
+admission and yields one grant to pending dispatch on the same binding. It then
+participates in ordinary background rotation even under continuous dispatch demand.
+
 The disposable in-process adaptive batch state starts at 4 records, has minimum 1 and maximum 64,
 and is not persisted. For positive record duration `sample`, it maintains:
 

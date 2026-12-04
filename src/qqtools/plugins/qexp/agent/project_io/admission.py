@@ -136,6 +136,7 @@ class ProjectIOAdmission:
         "_seen",
         "_seen_families",
         "_work_cursors",
+        "_yielded_rechecks",
         "_urgent_families",
         "_monotonic",
         "_pass_time",
@@ -165,6 +166,7 @@ class ProjectIOAdmission:
         self._seen_families: set[tuple[BindingOwner, ServiceClass, tuple[str, str]]] = set()
         self._work_cursors: dict[tuple[BindingOwner, ServiceClass], tuple[str, str]] = {}
         self._urgent_families: dict[tuple[BindingOwner, ServiceClass], tuple[str, str]] = {}
+        self._yielded_rechecks: set[BindingOwner] = set()
         self._monotonic = monotonic
         self._pass_time = 0.0
         self._blocked: set[BindingOwner] = set()
@@ -263,6 +265,7 @@ class ProjectIOAdmission:
             raise ValueError(f"free_slots must be an integer from 0 to {PROJECT_IO_CAPACITY}.")
 
         self._arbiter.reconcile(owner_tuple)
+        self._yielded_rechecks.intersection_update(seen_owners)
         self._work_cursors = {key: cursor for key, cursor in self._work_cursors.items() if key[0] in seen_owners}
         self._urgent_families = {key: family for key, family in self._urgent_families.items() if key[0] in seen_owners}
         self._critical_chain_grants = {
@@ -553,10 +556,19 @@ class ProjectIOAdmission:
                         )
                     )
                 }
+                dispatch_owners = {
+                    intent.owner for intent, _ in self._collected.values() if intent.service_class == "primary"
+                }
                 eligible = tuple(
                     intent
                     for intent, _action in self._collected.values()
                     if intent.owner not in self._blocked
+                    and not (
+                        intent.owner in dispatch_owners
+                        and intent.operation_kind == "authority_terminal_observe"
+                        and intent.service_class == "background"
+                        and intent.owner not in self._yielded_rechecks
+                    )
                     and (
                         intent.operation_kind != "scheduler_due_offer"
                         or (not scheduler_due_offer_granted and intent.owner not in owners_with_priority_work)
@@ -618,6 +630,14 @@ class ProjectIOAdmission:
                 self._blocked.add(intent.owner)
                 background_key = (intent.owner, "background")
                 background = self._collected.get(background_key)
+                if intent.service_class == "background" and intent.operation_kind == "authority_terminal_observe":
+                    self._yielded_rechecks.discard(intent.owner)
+                elif (
+                    intent.service_class == "primary"
+                    and background
+                    and background[0].operation_kind == "authority_terminal_observe"
+                ):
+                    self._yielded_rechecks.add(intent.owner)
                 if (
                     background is not None
                     and background[0].operation_kind == "scheduler_due_offer"

@@ -209,23 +209,13 @@ def _dependency_gate(cfg: object, task: TaskRecord, observation: DependencyObser
     blocked: list[dict[str, str]] = []
     waiting: list[dict[str, str]] = []
     for task_id in task.depends_on_task_ids:
-        dependency = _load_gate_task(cfg, task_id) if observation is None else observation._load_task(task_id)
-        base = {"task_id": task_id}
-        if dependency is None:
-            invalid.append({**base, "reason": "missing_or_invalid"})
-            continue
-        if not is_v2 and dependency.group_name != task.group_name:
-            invalid.append({**base, "reason": "cross_group"})
-        elif (
-            dependency.control.get("cleanup_operation_id")
-            or dependency.control.get("cleanup_state")
-            or operation_exists(cfg, "cleanup", task_id)
-        ):
-            invalid.append({**base, "reason": "cleanup_in_progress"})
-        elif dependency.state["projection"] in {"failed", "cancelled"}:
-            blocked.append({**base, "reason": dependency.state["projection"]})
-        elif dependency.state["projection"] != "succeeded":
-            waiting.append({**base, "reason": dependency.state["projection"]})
+        edge = _dependency_edge(cfg, task, task_id, is_v2, observation)
+        if edge.state == "invalid":
+            invalid.extend(edge.reasons)
+        elif edge.state == "blocked":
+            blocked.extend(edge.reasons)
+        elif edge.state == "waiting":
+            waiting.extend(edge.reasons)
     if invalid:
         return DependencyGate("invalid", tuple(invalid))
     if blocked:
@@ -233,6 +223,29 @@ def _dependency_gate(cfg: object, task: TaskRecord, observation: DependencyObser
     if waiting:
         return DependencyGate("waiting", tuple(waiting))
     return DependencyGate("ready")
+
+
+def _dependency_edge(
+    cfg: object, task: TaskRecord, task_id: str, is_v2: bool, observation: DependencyObservation | None = None
+) -> DependencyGate:
+    dependency = _load_gate_task(cfg, task_id) if observation is None else observation._load_task(task_id)
+    if dependency is None:
+        state, reason = "invalid", "missing_or_invalid"
+    elif not is_v2 and dependency.group_name != task.group_name:
+        state, reason = "invalid", "cross_group"
+    elif (
+        dependency.control.get("cleanup_operation_id")
+        or dependency.control.get("cleanup_state")
+        or operation_exists(cfg, "cleanup", task_id)
+    ):
+        state, reason = "invalid", "cleanup_in_progress"
+    elif (reason := dependency.state["projection"]) in {"failed", "cancelled"}:
+        state = "blocked"
+    elif reason != "succeeded":
+        state = "waiting"
+    else:
+        return DependencyGate("ready")
+    return DependencyGate(state, ({"task_id": task_id, "reason": reason},))
 
 
 def resolve_affected_dependency_locks(

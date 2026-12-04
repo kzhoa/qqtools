@@ -863,3 +863,49 @@ def test_terminal_coordinator_retries_interrupted_local_effects_without_changing
     finally:
         coordinator.close()
         executor.shutdown()
+
+
+def test_only_identical_proven_exit_is_offered_as_background_recheck(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    runtime, _, binding, revision, _, _, _, _, observation = _case(tmp_path, exit_code=0)
+    executor = ProjectIOExecutor(runtime)
+    executor.begin_epoch()
+    controller = ProjectIOController(runtime, executor)
+    coordinator = AttemptSupervisionCoordinator(runtime, controller)
+    now = 100.0
+    monkeypatch.setattr(project_io_supervision, "time", SimpleNamespace(monotonic=lambda: now))
+    offers = []
+    offer = controller._offer_new_request
+
+    def record_offer(identity, kind, action, *parts, **kwargs):
+        if kind == "authority_terminal_observe":
+            offers.append(kwargs["is_settled_recheck"])
+        return offer(identity, kind, action, *parts, **kwargs)
+
+    monkeypatch.setattr(controller, "_offer_new_request", record_offer)
+
+    def advance():
+        return coordinator.advance_terminal_completions([binding], revision)
+
+    try:
+        _until(lambda: controller.advance_binding_validation([binding], revision), bool)
+        _until(advance, lambda _: bool(coordinator._settled_terminal_rechecks))
+        assert offers and not any(offers)
+        now += 5
+        offers.clear()
+        _until(advance, bool)
+        assert offers and all(offers)
+        offers.clear()
+        now += 5
+        for _ in range(4):
+            advance()
+        assert not offers
+        changed = read_json(observation)
+        changed["exit_observation"]["observed_at"] = "2026-01-02T00:00:00+00:00"
+        atomic_replace(observation, changed)
+        _until(advance, bool)
+        assert offers and not any(offers)
+    finally:
+        coordinator.close()
+        executor.shutdown()

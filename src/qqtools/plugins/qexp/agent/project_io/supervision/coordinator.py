@@ -526,6 +526,7 @@ def advance_authority_renewals(
 
 _MAX_CACHED_TERMINAL_CANDIDATES = 256
 _SETTLED_TERMINAL_RECHECK_SECONDS = 5.0
+_MAX_SETTLED_TERMINAL_RECHECK_SECONDS = 300.0
 _MAX_TERMINAL_BINDINGS = 64
 _MAX_TERMINAL_STATES = 256
 _MAX_TERMINATION_BINDINGS = 64
@@ -1672,7 +1673,7 @@ class AttemptSupervisionCoordinator:
         self.running_publications = RunningPublications(runtime, controller)
         self._terminal_states: dict[tuple[str, ...], _TerminalBindingState] = {}
         self._terminal_candidates: dict[str, _TerminalCandidate] = {}
-        self._settled_terminal_rechecks: dict[tuple[tuple[str, ...], str, str], float] = {}
+        self._settled_terminal_rechecks: dict[tuple[tuple[str, ...], str, str], tuple[float, float]] = {}
         self._terminal_binding_offset = 0
         self._termination_states: dict[tuple[str, ...], _TerminationBindingState] = {}
         self._termination_candidates: dict[tuple[str, str], _TerminationCandidate] = {}
@@ -2651,7 +2652,7 @@ class AttemptSupervisionCoordinator:
             if candidate is None:
                 continue
             recheck_key = (signature, candidate.process_identity, candidate.observation_identity)
-            if self._settled_terminal_rechecks.get(recheck_key, 0.0) > time.monotonic():
+            if self._settled_terminal_rechecks.get(recheck_key, (0.0, 0.0))[0] > time.monotonic():
                 # Local capacity repair remains eligible even while repeated
                 # shared observations of this exact settled image are paced.
                 try:
@@ -2693,10 +2694,16 @@ class AttemptSupervisionCoordinator:
         if candidates:
             observation_bindings = [candidate.binding for _, candidate in candidates]
             attempts = {project_id: candidate.parameters for project_id, candidate in candidates}
+            rechecks = set()
+            for project_id, candidate in candidates:
+                key = (candidate.binding_signature, candidate.process_identity, candidate.observation_identity)
+                if key in self._settled_terminal_rechecks and candidate.pending_transition is None:
+                    rechecks.add(project_id)
             observation_results = self.controller.advance_authority_terminal_observations(
                 observation_bindings,
                 registry_revision,
                 attempts,
+                settled_rechecks=frozenset(rechecks),
             )
 
         for project_id, candidate in candidates:
@@ -2879,10 +2886,13 @@ class AttemptSupervisionCoordinator:
         return deferred
 
     def _pace_settled_terminal_recheck(self, key: tuple[tuple[str, ...], str, str]) -> None:
-        self._settled_terminal_rechecks.pop(key, None)
+        _, previous_interval = self._settled_terminal_rechecks.pop(key, (0.0, 0.0))
+        interval = min(
+            _MAX_SETTLED_TERMINAL_RECHECK_SECONDS, max(_SETTLED_TERMINAL_RECHECK_SECONDS, 2 * previous_interval)
+        )
         if len(self._settled_terminal_rechecks) >= _MAX_CACHED_TERMINAL_CANDIDATES:
             self._settled_terminal_rechecks.pop(next(iter(self._settled_terminal_rechecks)))
-        self._settled_terminal_rechecks[key] = time.monotonic() + _SETTLED_TERMINAL_RECHECK_SECONDS
+        self._settled_terminal_rechecks[key] = (time.monotonic() + interval, interval)
 
     @staticmethod
     def _termination_key(candidate: _TerminationCandidate) -> tuple[str, str]:
@@ -3813,7 +3823,7 @@ class AttemptSupervisionCoordinator:
                     candidate.process_identity,
                     termination_decision_digest(candidate.decision),
                 )
-                if self._settled_terminal_rechecks.get(recheck_key, 0.0) > time.monotonic():
+                if self._settled_terminal_rechecks.get(recheck_key, (0.0, 0.0))[0] > time.monotonic():
                     self._termination_candidates.pop(key, None)
                     selected_candidates.pop(key, None)
                     continue
@@ -3988,6 +3998,16 @@ class AttemptSupervisionCoordinator:
             if candidate.pending_publication is None
         }
         if needs_post_signal_observation:
+            rechecks = set()
+            for project_id, candidate in needs_post_signal_observation.items():
+                if candidate.convergence is not None and candidate.convergence.state == "converged":
+                    key = (
+                        candidate.binding_signature,
+                        candidate.process_identity,
+                        termination_decision_digest(candidate.decision),
+                    )
+                    if key in self._settled_terminal_rechecks:
+                        rechecks.add(project_id)
             try:
                 post_signal_observations = self.controller.advance_authority_terminal_observations(
                     [candidate.binding for candidate in needs_post_signal_observation.values()],
@@ -3996,6 +4016,7 @@ class AttemptSupervisionCoordinator:
                         project_id: candidate.parameters
                         for project_id, candidate in needs_post_signal_observation.items()
                     },
+                    settled_rechecks=frozenset(rechecks),
                 )
             except _TERMINATION_SOURCE_ERRORS:
                 post_signal_observations = {}

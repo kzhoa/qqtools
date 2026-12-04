@@ -71,7 +71,7 @@ from ...runtime.store import (
     require_json_size,
 )
 from ...runtime.tasks import load_task
-from ...runtime.work_budget import SliceBudget, WorkBudgetPolicy
+from ...runtime.work_budget import SliceBudget
 from ..bindings import ProjectBinding, decode_registry
 from ..dispatch_probe import PrimaryProbeSession
 from ..primary_probe_transport import decode_probe_session, encode_probe_session
@@ -93,6 +93,7 @@ from .protocol import (
 )
 from .protocol.scheduler import OPERATIONS as SCHEDULER_WORK_OPERATIONS
 from .scheduling import execution as scheduler_execution
+from .scheduling.dependency_scan import DependencyScan
 from .transport import ProjectIOProtocolError, _process_start_time_ticks, _resolve_runtime_id
 
 _REQUEST_ID = re.compile(r"^[0-9a-f]{32}$")
@@ -1725,7 +1726,7 @@ def _verify_scheduling_path(request: ProjectIORequest, runtime_root: Path) -> tu
     probe_state = request.parameters["probe_state"] or encode_probe_session(
         PrimaryProbeSession(), request.project_id, "gpu"
     )
-    scan = _scheduler_quiescence_probe(request, probe_state=probe_state)
+    scan = _scheduler_quiescence_probe(request, runtime_root, probe_state=probe_state)
     if not is_activation_current():
         return False, None
     if scan["state"] == "pending":
@@ -1935,16 +1936,38 @@ def _ready_reference_revisions(cfg: object, reference: ReadyMarkerRef) -> tuple[
     return catalog["revision"], partition["revision"]
 
 
+def _dependency_scan(
+    request: ProjectIORequest, cfg: RootConfig, runtime_root: Path, budget: SliceBudget
+) -> DependencyScan:
+    namespace = "-".join(str(request.parameters.get(key, "default")) for key in ("lane", "admission_role"))
+    directory = (
+        machine_project_paths(runtime_root, request.project_id)["root"]
+        / "dependency-scans"
+        / request.operation_kind
+        / namespace
+    )
+    binding = json.dumps(
+        [
+            request.canonical_shared_root,
+            request.registration_generation,
+            request.executor_epoch,
+            request.registry_revision,
+        ]
+    )
+    return DependencyScan(cfg, directory, binding, budget)
+
+
 def _scheduler_candidate(
     request: ProjectIORequest,
     cfg: object,
     reference: ReadyMarkerRef,
     cursor: ReadyCursor,
     *,
+    scan_dependencies: DependencyScan,
     is_quiescence_probe: bool = False,
 ) -> tuple[dict[str, Any] | None, dict[str, int], str | None]:
     """Project exact eligible Task and Group truth into a bounded candidate record."""
-    classification = classify_ready_marker(cfg, reference, read_only=True)
+    classification = classify_ready_marker(cfg, reference, read_only=True, scan_dependencies=scan_dependencies)
     if classification.classification == "permanently_stale":
         return None, {}, None
     if classification.classification == "temporarily_unavailable":
@@ -2076,7 +2099,7 @@ def _scheduler_candidate(
 
 
 def _scheduler_quiescence_probe(
-    request: ProjectIORequest, *, probe_state: dict[str, Any] | None = None
+    request: ProjectIORequest, runtime_root: Path, *, probe_state: dict[str, Any] | None = None
 ) -> dict[str, Any]:
     """Prove complete ready-route absence independently of dispatch positions."""
     cfg = load_root_config(Path(request.canonical_shared_root), request.parameters["machine_name"])
@@ -2090,16 +2113,9 @@ def _scheduler_quiescence_probe(
     is_idle_job_probe = request.operation_kind == "idle_job_probe"
     gpu_capacity = request.parameters.get("gpu_capacity") if is_idle_job_probe else None
     cpu_capacity = request.parameters.get("cpu_capacity") if is_idle_job_probe else None
-    budget = SliceBudget(
-        WorkBudgetPolicy(
-            record_hard_limit=64,
-            operation_hard_limit=256,
-            soft_deadline_ms=50,
-            minimum_batch_size=1,
-            initial_batch_size=4,
-            growth_observations=3,
-        )
-    )
+    budget = SliceBudget()
+
+    scan_dependencies = _dependency_scan(request, cfg, runtime_root, budget)
 
     def result(state: str) -> dict[str, Any]:
         return {"state": state, "probe_state": encode_probe_session(session, request.project_id, "gpu")}
@@ -2139,7 +2155,7 @@ def _scheduler_quiescence_probe(
                     return result("pending")
                 budget.consume_record()
                 candidate, _revisions, reason = _scheduler_candidate(
-                    request, cfg, peek.reference, cursor, is_quiescence_probe=True
+                    request, cfg, peek.reference, cursor, scan_dependencies=scan_dependencies, is_quiescence_probe=True
                 )
                 if candidate is not None:
                     if is_idle_job_probe and (
@@ -2195,8 +2211,8 @@ def _group_service_mutation_fence(
     return before_shared_mutation
 
 
-def _scheduler_primary_probe(request: ProjectIORequest) -> dict[str, Any]:
-    """Scan primary truth without dispatch cursors or MachineRuntime effects."""
+def _scheduler_primary_probe(request: ProjectIORequest, runtime_root: Path) -> dict[str, Any]:
+    """Scan primary truth independently of dispatch cursors."""
     from ..primary_demand import probe_primary_demand
 
     parameters = request.parameters
@@ -2204,16 +2220,7 @@ def _scheduler_primary_probe(request: ProjectIORequest) -> dict[str, Any]:
     project_id, lane = request.project_id, parameters["lane"]
     session = decode_probe_session(parameters["probe_state"], project_id, parameters["machine_name"], lane)
     keys = [(project_id, scope, lane) for scope in ("shared", "home")]
-    budget = SliceBudget(
-        WorkBudgetPolicy(
-            record_hard_limit=64,
-            operation_hard_limit=256,
-            soft_deadline_ms=50,
-            minimum_batch_size=1,
-            initial_batch_size=4,
-            growth_observations=3,
-        )
-    )
+    budget = SliceBudget()
     demand = "unresolved"
     revisions = None
     if parameters["phase"] != "verify" or session.completed_revisions(lane, keys) is not None:
@@ -2227,6 +2234,7 @@ def _scheduler_primary_probe(request: ProjectIORequest) -> dict[str, Any]:
             budget,
             lane=lane,
             group_gpu_usage=parameters["group_gpu_usage"],
+            scan_dependencies=_dependency_scan(request, cfg, runtime_root, budget),
         ).state
     if demand == "no_primary_demand":
         completed = session.completed_revisions(lane, keys)
@@ -2253,7 +2261,7 @@ def _scheduler_primary_probe(request: ProjectIORequest) -> dict[str, Any]:
     }
 
 
-def _scheduler_observe(request: ProjectIORequest) -> dict[str, Any]:
+def _scheduler_observe(request: ProjectIORequest, runtime_root: Path) -> dict[str, Any]:
     """Observe one bounded candidate slice without changing Project data."""
     machine_name = request.parameters["machine_name"]
     cfg = load_root_config(Path(request.canonical_shared_root), machine_name)
@@ -2261,16 +2269,7 @@ def _scheduler_observe(request: ProjectIORequest) -> dict[str, Any]:
     state_revision = status.get("revision")
     if type(state_revision) is not int or state_revision < 0:
         raise ValueError("ready index revision is invalid.")
-    budget = SliceBudget(
-        WorkBudgetPolicy(
-            record_hard_limit=64,
-            operation_hard_limit=256,
-            soft_deadline_ms=50,
-            minimum_batch_size=1,
-            initial_batch_size=4,
-            growth_observations=3,
-        )
-    )
+    budget = SliceBudget()
     observed: dict[str, ReadyCursor] = {}
     next_positions: dict[str, ReadyCursor] = {}
     cursor_namespace = request.parameters["cursor_namespace"]
@@ -2302,6 +2301,7 @@ def _scheduler_observe(request: ProjectIORequest) -> dict[str, Any]:
     if status.get("state") != "active":
         return evidence("none", "ready_index_inactive", None, {})
 
+    scan_dependencies = _dependency_scan(request, cfg, runtime_root, budget)
     encountered: set[str] = set()
     for scope in ("home", "shared"):
         cursor = next_positions[scope]
@@ -2309,6 +2309,7 @@ def _scheduler_observe(request: ProjectIORequest) -> dict[str, Any]:
             if not budget.can_start_operation():
                 return evidence("none", "slice_exhausted", None, {})
             peek = peek_ready_marker(cfg, cursor_namespace, scope, cursor, budget, read_only=True)
+            before = cursor
             cursor = peek.cursor
             next_positions[scope] = cursor
             if peek.exhausted:
@@ -2318,9 +2319,12 @@ def _scheduler_observe(request: ProjectIORequest) -> dict[str, Any]:
             if peek.reference is None:
                 break
             if not budget.can_start_record():
+                next_positions[scope] = before
                 return evidence("none", "slice_exhausted", None, {})
             budget.consume_record()
-            candidate, revisions, skip_reason = _scheduler_candidate(request, cfg, peek.reference, cursor)
+            candidate, revisions, skip_reason = _scheduler_candidate(
+                request, cfg, peek.reference, cursor, scan_dependencies=scan_dependencies
+            )
             if skip_reason == "candidate_unresolved":
                 return evidence("none", "candidate_unresolved", None, {})
             if skip_reason is not None:
@@ -3157,11 +3161,11 @@ def _run(
             elif request.operation_kind == "scheduling_readiness_publish":
                 evidence = _scheduling_readiness_publish(request, root, paths, readiness_write_possible)
             elif request.operation_kind == "scheduler_observe":
-                evidence = _scheduler_observe(request)
+                evidence = _scheduler_observe(request, root)
             elif request.operation_kind == "scheduler_primary_probe":
-                evidence = _scheduler_primary_probe(request)
+                evidence = _scheduler_primary_probe(request, root)
             elif request.operation_kind in {"scheduler_quiescence_probe", "idle_job_probe"}:
-                evidence = _scheduler_quiescence_probe(request)
+                evidence = _scheduler_quiescence_probe(request, root)
             elif request.operation_kind == "scheduler_claim":
                 # This last check deliberately takes no MachineRuntime lock:
                 # fencing may race after it, in which case result publication
