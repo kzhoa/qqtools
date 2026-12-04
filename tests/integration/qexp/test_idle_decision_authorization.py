@@ -111,16 +111,23 @@ def decision(tmp_path, monkeypatch, request):
         executor.shutdown()
 
 
+def wait_for_running(tick, now, *, timeout):
+    deadline = time.monotonic() + timeout
+    while (status := tick())["state"] != "running":
+        # A transient unknown census restarts the simulated idle interval.
+        if status["reason"] == "idle_delay":
+            now[0] += 60
+        assert time.monotonic() < deadline, status
+        time.sleep(0.01)
+
+
 @pytest.mark.parametrize("running", [False, True])
 @pytest.mark.parametrize("pulse", [False, True])
 def test_handoff_after_census_invalidates_the_actual_decision(decision, monkeypatch, running, pulse):
     runtime, _, supervisor, now, tick = decision
     now[0] = 60
     if running:
-        deadline = time.monotonic() + 10
-        while tick()["state"] != "running":
-            assert time.monotonic() < deadline
-            time.sleep(0.02)
+        wait_for_running(tick, now, timeout=10)
     original = supervisor.tick
 
     def interleave(*args, **kwargs):
@@ -280,10 +287,7 @@ def test_lock_miss_uses_one_turn_budget(decision, monkeypatch, running, sustaine
     now[0] = 60
     pid = None
     if running:
-        end = time.monotonic() + 10
-        while tick()["state"] != "running":
-            assert time.monotonic() < end
-            time.sleep(0.02)
+        wait_for_running(tick, now, timeout=10)
         pid = supervisor._process["pid"]
     missed = threading.Event()
     locked = threading.Event()
@@ -319,10 +323,7 @@ def test_lock_miss_uses_one_turn_budget(decision, monkeypatch, running, sustaine
             assert supervisor._process["pid"] == pid
         else:
             assert (status["state"], status["reason"]) == ("waiting", "preparing"), status
-            deadline = time.monotonic() + 5
-            while tick()["state"] != "running":
-                assert time.monotonic() < deadline
-                time.sleep(0.01)
+            wait_for_running(tick, now, timeout=5)
     finally:
         thread.join(3)
         assert not thread.is_alive()
@@ -338,10 +339,7 @@ def test_real_submission_pulse_after_idle_census_rejects_stale_interval(decision
     runtime, _, supervisor, now, tick = decision
     now[0] = 60
     if running:
-        deadline = time.monotonic() + 5
-        while tick()["state"] != "running":
-            assert time.monotonic() < deadline
-            time.sleep(0.02)
+        wait_for_running(tick, now, timeout=5)
     cfg = runtime.load_registry()[1][0].root_config()
     original = supervisor.tick
     local_revision = read_idle_job_demand(runtime.root)
@@ -431,10 +429,7 @@ def test_contended_final_machine_fence_returns_without_waiting(decision, running
     runtime, _, supervisor, now, tick = decision
     now[0] = 60
     if running:
-        deadline = time.monotonic() + 5
-        while tick()["state"] != "running":
-            assert time.monotonic() < deadline
-            time.sleep(0.01)
+        wait_for_running(tick, now, timeout=5)
     with held_briefly(idle_job_guard(runtime.root)):
         started = time.monotonic()
         status = tick()
@@ -490,10 +485,7 @@ def test_executor_timeout_cannot_block_again_on_machine_guard(decision, running)
     runtime, executor, supervisor, now, tick = decision
     now[0] = 60
     if running:
-        end = time.monotonic() + 5
-        while tick()["state"] != "running":
-            assert time.monotonic() < end
-            time.sleep(0.01)
+        wait_for_running(tick, now, timeout=5)
 
     with (
         held_briefly(exclusive(executor.paths["project_io_lock"]), timeout=0.32),
@@ -1196,10 +1188,7 @@ def test_deferred_stop_survives_transient_failure_on_idle_retry(decision, monkey
 
     runtime, _, supervisor, now, tick = decision
     now[0] = 60
-    end = time.monotonic() + 10
-    while tick()["state"] != "running":
-        assert time.monotonic() < end
-        time.sleep(0.02)
+    wait_for_running(tick, now, timeout=10)
     instance = idle_job_instance_path(runtime.root, supervisor._instance_id)
     with idle_job_guard(runtime.root):
         assert supervisor.tick(demand="busy")["state"] == "blocked"
@@ -1225,10 +1214,7 @@ def test_stalled_running_ownership_read_defers_stop_without_late_mutation(decisi
 
     runtime, _, supervisor, now, tick = decision
     now[0] = 60
-    end = time.monotonic() + 10
-    while tick()["state"] != "running":
-        assert time.monotonic() < end
-        time.sleep(0.02)
+    wait_for_running(tick, now, timeout=10)
     instance = idle_job_instance_path(runtime.root, supervisor._instance_id)
     started, release, finished = threading.Event(), threading.Event(), threading.Event()
     original = getattr(idle_job, source)

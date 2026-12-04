@@ -837,7 +837,11 @@ def test_dispatch_uses_isolated_validation_and_services_healthy_peer(
         )
         assert time.monotonic() - cycle_started < 1.0
         healthy_result = next((item for item in results if item["project_id"] == healthy.project_id), None)
-        if healthy_result is not None and healthy_result["status"] == "dispatched":
+        blocked_validation = any(
+            request.project_id == blocked.project_id and request.operation_kind == "validate_binding"
+            for request in executor.unresolved_requests()
+        )
+        if blocked_validation and healthy_result is not None and healthy_result["status"] == "dispatched":
             break
         time.sleep(0.02)
 
@@ -845,11 +849,7 @@ def test_dispatch_uses_isolated_validation_and_services_healthy_peer(
         "binding_validation_pending"
     )
     assert next(item for item in results if item["project_id"] == healthy.project_id)["status"] == "dispatched"
-    unresolved = executor.unresolved_requests()
-    assert any(
-        request.project_id == blocked.project_id and request.operation_kind == "validate_binding"
-        for request in unresolved
-    )
+    assert blocked_validation
     assert executor.status_view()["active_worker_count"] <= 2
     executor.shutdown()
 
@@ -5041,8 +5041,16 @@ def test_finished_scheduler_observation_does_not_block_fresh_activation(tmp_path
             _prime_activation_consumers(runtime, bindings, revision)
             assert not runtime.working_set.has_current_activation(binding)
         selected = [] if invalidation == "selection" else bindings
-        assert controller.advance_scheduler_observations(selected, revision, lane="gpu", admission_role="primary") == {}
-        assert all(item.request_id != request.request_id for item in executor.unresolved_requests())
+        deadline = time.monotonic() + 5
+        while True:
+            assert (
+                controller.advance_scheduler_observations(selected, revision, lane="gpu", admission_role="primary")
+                == {}
+            )
+            if all(item.request_id != request.request_id for item in executor.unresolved_requests()):
+                break
+            assert time.monotonic() < deadline, "stale observation retained after activation changed"
+            time.sleep(0.02)
         assert load_task(cfg, task.task_id).claim_control.get("active_claim") is None
         # The completed read owns no durable cursor or claim. Fresh activation
         # can use its slot and rediscover the exact candidate without skipping it.

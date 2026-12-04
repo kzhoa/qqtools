@@ -642,8 +642,20 @@ def test_public_recovery_allows_exactly_one_replacement_through_machine_dispatch
             return False
 
         wait_until("owner offers manual recovery", read_recovery_command, timeout=30, poll_interval=0.2)
-        result = cli(capsys, command)
-        assert (result["project_outcome"], result["machine_outcome"]) == ("requeued", "released"), result
+
+        def recover_original():
+            result = cli(capsys, command)
+            if result["reason"] == "owner_runtime_unavailable":
+                assert (result["outcome"], result["project_outcome"], result["machine_outcome"]) == (
+                    "deferred",
+                    "retained",
+                    "retained",
+                )
+                return False
+            assert (result["project_outcome"], result["machine_outcome"]) == ("requeued", "released"), result
+            return True
+
+        wait_until("owner recovers original reservation", recover_original, timeout=30, poll_interval=0.2)
         wait_until(
             "replacement execution", lambda: load_task(cfg, task.task_id).state["projection"] == "succeeded", timeout=30
         )
