@@ -5391,7 +5391,11 @@ separates those commits from potentially stalled Project filesystem access.
 
 The bridge first pins each verified owner at registration protocol
 `qexp-registration-replacement-v1+standard-logs`. Replacement preserves the
-slot protocol. Enrollment starts after earlier migrations have completed. The
+slot protocol. In Projects that already require `standard-attempt-logs-v1`,
+new registrations publish the pinned protocol on acquisition. An interrupted
+first acquisition can roll back its unpublished local binding while the shared
+schema continues to fence old writers. On historical Projects, enrollment
+starts after earlier migrations have completed. The
 bridge checkpoint occupies an extension field in the canonical upgrade journal.
 Released coordinators preserve that field and continue to own the same cursors
 for historical migrations as upgraded coordinators. A 1.3.34 process cannot renew a pinned slot even within the

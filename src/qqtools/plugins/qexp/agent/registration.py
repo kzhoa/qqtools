@@ -36,6 +36,7 @@ from ..runtime.paths import (
 )
 from ..runtime.project_activation import project_activation_transaction
 from ..runtime.project_activation_consumers import read_consumer_progress
+from ..runtime.protocol_compatibility import STANDARD_ATTEMPT_LOGS_CAPABILITY
 from ..runtime.records import utc_now
 from ..runtime.registration_authority import (
     RECOVERY_REGISTRATION_PROTOCOL,
@@ -60,6 +61,11 @@ from ..runtime.registration_protocol import (
 from ..runtime.responsibility_store import DurableIO
 from ..runtime.store import atomic_replace, read_json
 from .bindings import RECOVERY_REGISTRY_VERSION, REGISTRY_VERSION, MachineRegistryError, ProjectBinding, decode_registry
+
+
+def _project_fences_standard_logs(cfg: RootConfig) -> bool:
+    schema = read_json(cfg.shared_root / "schema/version.json")["schema"]
+    return STANDARD_ATTEMPT_LOGS_CAPABILITY in schema.get("required_capabilities", [])
 
 
 def _is_path_present(path: Path) -> bool:
@@ -461,7 +467,14 @@ class MachineRegistration:
                     and current["runtime_root"] == str(self.root)
                 )
                 if converted is None and current and current["registration_protocol"] == BRIDGE_REGISTRATION_PROTOCOL:
-                    raise RuntimeError("registration rollback cannot remove a committed machine writer fence")
+                    # Before Project-wide cutover the slot itself is the only
+                    # writer fence. After cutover a partial local acquisition
+                    # can roll back while the schema still excludes old writers.
+                    already_bound = any(
+                        old.project_id == stable_id and old.machine_name == cfg.machine_name for old in bindings
+                    )
+                    if already_bound or not is_partial_owner or not _project_fences_standard_logs(cfg):
+                        raise RuntimeError("registration rollback cannot remove a committed machine writer fence")
                 if current is not None and not has_same_snapshot and not is_partial_owner:
                     raise RuntimeError("registration rollback would overwrite a successor; journal retained.")
                 if has_same_snapshot and has_recovery_protocol(current):
@@ -732,6 +745,9 @@ class MachineRegistration:
         # The protocol floor belongs to the logical name, including an explicit
         # ownership replacement. Returning old agents must remain fenced.
         version = TARGET_REGISTRATION_VERSION
+        protocol = registration["registration_protocol"] if registration else REGISTRATION_PROTOCOL
+        if _project_fences_standard_logs(cfg):
+            protocol = BRIDGE_REGISTRATION_PROTOCOL
         value = {
             "version": version,
             "project_id": project_id,
@@ -739,7 +755,7 @@ class MachineRegistration:
             "machine_name": cfg.machine_name,
             "generation": generation,
             "protocol_version": version,
-            "registration_protocol": REGISTRATION_PROTOCOL,
+            "registration_protocol": protocol,
             "recovery_protocol": registration.get("recovery_protocol") if registration else None,
             "client_version": __version__,
             "runtime_instance_id": runtime_instance_id,

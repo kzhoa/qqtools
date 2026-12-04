@@ -257,12 +257,7 @@ def test_controller_rotates_backlogged_projects_with_one_slot(tmp_path, monkeypa
     executor = ProjectIOExecutor(runtime)
     executor.begin_epoch()
     controller = ProjectIOController(runtime, executor, monotonic=lambda: time.monotonic() + 10)
-    original_view = executor.status_view
-
-    def view():
-        return {**original_view(), "capacity": 1}
-
-    monkeypatch.setattr(executor, "status_view", view)
+    monkeypatch.setattr("qqtools.plugins.qexp.agent.project_io.executor.PROJECT_IO_CAPACITY", 1)
     _instrument_children(
         monkeypatch,
         tmp_path,

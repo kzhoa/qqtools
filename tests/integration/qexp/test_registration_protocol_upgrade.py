@@ -58,8 +58,9 @@ def test_source_registration_requires_conversion_before_publication(registered, 
 
     _runtime, binding, cfg = registered
     path = machine_registration_path(cfg.shared_root, cfg.machine_name)
-    before = path.read_bytes()
     source = source_record(load_machine_registration(cfg)["registration"], version)
+    atomic_replace(path, {"registration": source})
+    before = path.read_bytes()
     with pytest.raises(ValueError, match="convert the source first"):
         save_machine_registration(cfg, {"registration": source})
     assert path.read_bytes() == before
@@ -270,7 +271,9 @@ def test_new_root_is_target_ready_without_source_conversion(registered):
 
     _runtime, _binding, cfg = registered
     assert not RegistrationV3Migration().is_applicable(cfg)
-    assert load_machine_registration(cfg)["registration"]["version"] == 3
+    record = load_machine_registration(cfg)["registration"]
+    assert record["version"] == 3
+    assert record["registration_protocol"] == "qexp-registration-replacement-v1+standard-logs"
 
 
 @pytest.mark.parametrize("phase", ["backfill", "activation"])
