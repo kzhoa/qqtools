@@ -15,7 +15,7 @@ from qqtools.qexp._progress_protocol import read_advisory_snapshot
 from .agent.bindings import ProjectBinding
 from .agent.context import MachineRuntime
 from .agent.control_plane_health import HEALTH_FILENAME, HEALTH_SCHEMA_VERSION, MAX_HEALTH_BYTES
-from .agent.snapshot_publication_health import observation_freshness
+from .agent.machine_snapshot_publication_health import observation_freshness
 from .config_types import RootConfig
 from .prelaunch_recovery import expected_target, reconcile_prelaunch
 from .runtime.paths import attempt_path, task_path

@@ -791,13 +791,12 @@ def test_log_read_pages_selected_attempt_bytes_and_reports_missing_logs(
     )
     assert first_chunk_text_exit_code == 0
     continue_line = next(line for line in first_chunk_text.splitlines() if line.startswith("Continue with:"))
-    _assert_cli_command_parses(continue_line.removeprefix("Continue with:").strip())
-
-    # Bounded read chunk 2 to EOF.
-    final_chunk_exit_code, final_chunk, _ = _run_json(
-        ["task", "log-read", task_id, "--offset", "10", "--bytes", "64", "--project", str(project_root)],
-        capsys,
-    )
+    continuation = shlex.split(continue_line.removeprefix("Continue with:"))
+    retry_log = shared_attempt_log_path(cfg, task_id, "att-003")
+    retry_log.write_bytes(b"replacement-attempt-log")
+    _write_attempt(cfg, task_id, 3, phase="running", log_path=retry_log)
+    final_chunk_exit_code, final_chunk, _ = _run_json(continuation[1:], capsys)
+    assert final_chunk["attempt_number"] == 2
     assert final_chunk_exit_code == 0
     assert final_chunk["eof"] is True
     assert final_chunk["next_offset"] == len(raw_content)

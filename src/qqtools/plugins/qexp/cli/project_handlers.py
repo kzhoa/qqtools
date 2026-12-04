@@ -558,9 +558,9 @@ def dispatch_project(
                     str(result["next_offset"]),
                     "--bytes",
                     str(args.max_bytes),
+                    "--attempt",
+                    str(result["attempt_number"]),
                 ]
-                if args.attempt_number is not None:
-                    cmd.extend(("--attempt", str(args.attempt_number)))
                 presentation["continuation_command"] = shlex.join(cmd)
             return CommandOutcome(0, CliOutput(OutputKind.TASK_LOG_READ, result, presentation))
         elif handler == "task_share":

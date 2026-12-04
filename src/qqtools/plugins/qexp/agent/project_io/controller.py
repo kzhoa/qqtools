@@ -49,13 +49,13 @@ from ..idle_guard_client import IdleGuardClient
 from ..idle_job_config import load_idle_job_config
 from ..idle_job_demand import IdleJobCensus, IdleJobDemandCoordinator
 from ..machine_snapshot_publication import MachineSnapshotPublication, SnapshotInputs
+from ..machine_snapshot_publication_health import SNAPSHOT_HEALTH_ITEM_LIMIT, SnapshotPublicationHealth
 from ..primary_probe_transport import encode_probe_session
 from ..process_reservation_recovery import registration_reservation
 from ..progress_coordinator import ProgressObservationCoordinator
 from ..ready_cursor_validation import validate_ready_cursor_transition
 from ..registration_renewal_health import REGISTRATION_RENEWAL_HEALTH_ITEM_LIMIT, RegistrationRenewalHealth
 from ..scheduler_diagnostics import ProducerCoverageCheckpoint
-from ..snapshot_publication_health import SNAPSHOT_HEALTH_ITEM_LIMIT, SnapshotPublicationHealth
 from ..takeover_coordinator import TakeoverCoordinator, takeover_frozen_owner
 from ..takeover_intent import TakeoverIntent, read_takeover_intent, takeover_issue_path
 from ..working_set import BindingTurn
@@ -71,6 +71,7 @@ from .protocol import (
     ProjectIORequest,
 )
 from .scheduling.due_offers import DueOfferPolicy
+from .scheduling.quiescence import SchedulerQuiescenceRound, SchedulerQuiescenceRounds
 from .scheduling.ready_index import ReadyIndexBuildPolicy
 from .scheduling.rotation import BindingRotation
 
@@ -283,14 +284,6 @@ class _PrimaryProbeRound:
     phase: str = "scan"
 
 
-@dataclass(slots=True)
-class _SchedulerQuiescenceRound:
-    turn: BindingTurn
-    probe_state: Mapping[str, Any]
-    is_quiescent: bool = False
-    retry_at: float = 0.0
-
-
 @dataclass(frozen=True, slots=True)
 class _PendingClaimOffer:
     identity: ValidationIdentity
@@ -352,8 +345,7 @@ class ProjectIOController:
         )
         self._activation_offsets: dict[str, int] = {}
         self._primary_rounds: dict[str, _PrimaryProbeRound] = {}
-        self._scheduler_quiescence_rounds: dict[ValidationIdentity, _SchedulerQuiescenceRound] = {}
-        self._scheduler_quiescence_requests: dict[str, _SchedulerQuiescenceRound] = {}
+        self._scheduler_quiescence = SchedulerQuiescenceRounds()
         self._idle_job_demand = IdleJobDemandCoordinator(monotonic=monotonic)
         self._idle_job_guard = IdleGuardClient(executor)
         self._idle_guard_request: tuple[int, tuple[ProjectBinding, ...]] | None = None
@@ -1200,12 +1192,7 @@ class ProjectIOController:
             else:
                 self._ready_index_build_policy.clear_need(identity)
             if evidence["outcome"] == "candidate":
-                quiescence = self._scheduler_quiescence_rounds.pop(identity, None)
-                if quiescence is not None and (
-                    self.runtime.working_set.is_current_turn(quiescence.turn)
-                    or self.runtime.working_set.is_turn_observation_pending(quiescence.turn)
-                ):
-                    self.runtime.working_set.activate(binding, "scheduler_candidate")
+                self._scheduler_quiescence.candidate_discovered(identity, binding, self.runtime.working_set)
                 self._empty_observations.pop(service_key, None)
                 if service_key not in self._observations and retained_candidate_count() >= (
                     _MAX_RETAINED_SCHEDULER_INTENTS
@@ -1565,12 +1552,7 @@ class ProjectIOController:
         return self._scheduler_quiescence_is_current(identity)
 
     def _scheduler_quiescence_is_current(self, identity: ValidationIdentity | None, *, blocking: bool = True) -> bool:
-        round_state = self._scheduler_quiescence_rounds.get(identity)
-        return bool(
-            round_state is not None
-            and round_state.is_quiescent
-            and self.runtime.working_set.is_current_turn(round_state.turn, blocking=blocking)
-        )
+        return self._scheduler_quiescence.is_quiescent(identity, self.runtime.working_set, blocking=blocking)
 
     def group_service_is_quiescent(self, binding: ProjectBinding, registry_revision: int) -> bool:
         """Check one cached activation-bound Group-service census locally."""
@@ -1931,27 +1913,10 @@ class ProjectIOController:
             and identity in self._validated
             and identity not in census_dependencies
         }
-        self._scheduler_quiescence_rounds = {
-            identity: round_state
-            for identity, round_state in self._scheduler_quiescence_rounds.items()
-            if identity in current
-            and (
-                self.runtime.working_set.is_current_turn(round_state.turn)
-                or self.runtime.working_set.is_turn_observation_pending(round_state.turn)
-            )
-            or (
-                identity in self._validated
-                and round_state.is_quiescent
-                and self.runtime.working_set.retains_dormant_turn(round_state.turn)
-            )
-        }
-
-        unresolved_ids = {request.request_id for request in unresolved}
-        self._scheduler_quiescence_requests = {
-            request_id: round_state
-            for request_id, round_state in self._scheduler_quiescence_requests.items()
-            if request_id in unresolved_ids
-        }
+        rounds = self._scheduler_quiescence
+        rounds.reconcile(
+            current, self._validated, {request.request_id for request in unresolved}, self.runtime.working_set
+        )
         for request in unresolved:
             if request.operation_kind != "scheduler_quiescence_probe":
                 continue
@@ -1960,7 +1925,7 @@ class ProjectIOController:
             if identity not in current:
                 if self.executor.resolve_stale_scheduler_quiescence_probe(request.request_id, request):
                     self._started_requests.discard(request.request_id)
-                    self._scheduler_quiescence_requests.pop(request.request_id, None)
+                    rounds.take_request(identity, request.request_id)
                 continue
             result = self.executor.consume(request.request_id, request)
             if result is None:
@@ -1968,26 +1933,18 @@ class ProjectIOController:
                     self._start_observation_request(request, key)
                 continue
             self._started_requests.discard(request.request_id)
-            round_state = self._scheduler_quiescence_requests.pop(request.request_id, None)
+            round_state = rounds.take_request(identity, request.request_id)
             if result.request != request:
                 raise ProjectIOProtocolError("scheduler quiescence result differs from its exact request.")
-            if round_state is None or self._scheduler_quiescence_rounds.get(identity) is not round_state:
+            if round_state is None:
                 continue
             if result.status != "completed":
                 self._record_service_failure(key)
                 continue
             self._service_backoff.pop(key, None)
-            evidence = result.evidence
-            round_state.probe_state = copy_json_data(evidence["probe_state"])
-            round_state.is_quiescent = evidence["state"] == "quiescent"
-            if not round_state.is_quiescent:
-                self.runtime.working_set.acknowledge(round_state.turn, quiescent=False)
-                if evidence["state"] == "active" or evidence["probe_state"] == request.parameters["probe_state"]:
-                    round_state.retry_at = self._monotonic() + 1.0
-            elif self.runtime.working_set.is_current_turn(round_state.turn):
-                self.runtime.working_set.acknowledge(round_state.turn, quiescent=True)
+            round_state.apply_evidence(result.evidence, request, self.runtime.working_set, self._monotonic)
         for identity, binding in current.items():
-            round_state = self._scheduler_quiescence_rounds.get(identity)
+            round_state = rounds.round_for(identity)
             key = (identity, "scheduler_quiescence_probe", "scheduler", "quiescence")
             if round_state is not None and (round_state.is_quiescent or round_state.retry_at > self._monotonic()):
                 continue
@@ -2006,10 +1963,10 @@ class ProjectIOController:
         identity: ValidationIdentity,
         binding: ProjectBinding,
         registry_revision: int,
-        round_state: _SchedulerQuiescenceRound | None,
+        round_state: SchedulerQuiescenceRound | None,
         key: tuple[ValidationIdentity, str, str, str],
     ) -> None:
-        if self._scheduler_quiescence_rounds.get(identity) is not round_state:
+        if self._scheduler_quiescence.round_for(identity) is not round_state:
             return
         state = (
             encode_probe_session(PrimaryProbeSession(), binding.project_id, "gpu")
@@ -2021,10 +1978,7 @@ class ProjectIOController:
         except (OSError, RuntimeError, ValueError):
             self._record_service_failure(key)
             return
-        if round_state is None:
-            round_state = _SchedulerQuiescenceRound(self.runtime.working_set.begin_turn(binding, "scheduler"), state)
-            self._scheduler_quiescence_rounds[identity] = round_state
-        self._scheduler_quiescence_requests[request.request_id] = round_state
+        self._scheduler_quiescence.track_request(request, identity, round_state, binding, self.runtime.working_set)
         self._start_observation_request(request, key)
 
     @_admission_operation
@@ -3946,101 +3900,11 @@ class ProjectIOController:
                     self._started_requests.discard(request.request_id)
                 continue
             processed_projects.add(binding.project_id)
-            service_key = self._snapshot_service_key(identity)
-            heartbeat_interval = float(request.parameters.get("heartbeat_interval_seconds", heartbeat_interval_seconds))
-            stage = self._snapshots.health.stage(identity, instance_id)
-            retry_is_due = self._service_retry_is_due(service_key)
-            if stage != "backoff" or retry_is_due:
-                self._snapshots.health.report_request(
-                    identity,
-                    instance_id,
-                    heartbeat_interval,
-                    request.request_id,
-                    stage="queued",
-                )
-            try:
-                self.executor._load_process(request.request_id)
-            except FileNotFoundError:
-                self._started_requests.discard(request.request_id)
-            else:
-                self._started_requests.add(request.request_id)
-                self._snapshots.health.report_request(
-                    identity,
-                    instance_id,
-                    heartbeat_interval,
-                    request.request_id,
-                    stage="started",
-                )
-                continue
-            result = self.executor.load_result(request.request_id)
-            if result is None:
-                if retry_is_due:
-                    self._start_machine_snapshot_request(request, service_key)
-                continue
-            if result.request != request:
-                raise ProjectIOProtocolError("machine snapshot result changed request identity.")
-            self._snapshots.health.report_request(
-                identity,
-                instance_id,
-                heartbeat_interval,
-                request.request_id,
-                stage="result_ready",
-                reason=result.reason_code,
+            completion = self._advance_machine_snapshot_request(
+                identity, request, instance_id, observed_registry_revision
             )
-            if result.status == "outcome_unknown":
-                if self.executor.reset_ambiguous_machine_snapshot_for_retry(request.request_id, request):
-                    self._record_service_failure(service_key)
-                    self._snapshot_record_failure(
-                        identity,
-                        instance_id,
-                        heartbeat_interval,
-                        reason="outcome_unknown",
-                        request_id=request.request_id,
-                        service_key=service_key,
-                    )
-                    if self._service_retry_is_due(service_key):
-                        self._start_machine_snapshot_request(request, service_key)
-                continue
-            consumed = self.executor.consume(request.request_id, request)
-            if consumed is None:
-                continue
-            self._snapshots.health.report_request(
-                identity,
-                instance_id,
-                heartbeat_interval,
-                request.request_id,
-                stage="consumed",
-            )
-            self._started_requests.discard(request.request_id)
-            if consumed.status == "completed":
-                evidence = dict(consumed.evidence)
-                completions[binding.project_id] = evidence
-                if evidence.get("outcome") == "published":
-                    self._service_backoff.pop(service_key, None)
-                    self._snapshots.accept_publication(
-                        identity, request, instance_id, evidence, heartbeat_interval, observed_registry_revision
-                    )
-                else:
-                    self._validated.discard(identity)
-                    self._record_service_failure(service_key)
-                    self._snapshot_record_failure(
-                        identity,
-                        instance_id,
-                        heartbeat_interval,
-                        reason="publication_failed",
-                        request_id=request.request_id,
-                        service_key=service_key,
-                    )
-            else:
-                self._record_service_failure(service_key)
-                self._snapshot_record_failure(
-                    identity,
-                    instance_id,
-                    heartbeat_interval,
-                    reason=consumed.reason_code,
-                    request_id=request.request_id,
-                    service_key=service_key,
-                )
+            if completion is not None:
+                completions[binding.project_id] = completion
 
         can_start = executor_status.get("envelope") != "unknown" and executor_status.get(
             "overdue_worker_count", 0
@@ -4066,6 +3930,55 @@ class ProjectIOController:
             )
         return completions
 
+    def _advance_machine_snapshot_request(
+        self,
+        identity: ValidationIdentity,
+        request: ProjectIORequest,
+        instance_id: str,
+        observed_registry_revision: int | None,
+    ) -> Mapping[str, Any] | None:
+        service_key = self._snapshot_service_key(identity)
+        retry_is_due = self._service_retry_is_due(service_key)
+        self._snapshots.observe_pending(identity, request, instance_id, retry_is_due=retry_is_due)
+        try:
+            self.executor._load_process(request.request_id)
+        except FileNotFoundError:
+            self._started_requests.discard(request.request_id)
+        else:
+            self._started_requests.add(request.request_id)
+            self._snapshots.report_stage(identity, request, "started", instance_id=instance_id)
+            return None
+        result = self.executor.load_result(request.request_id)
+        if result is None:
+            if retry_is_due:
+                self._start_machine_snapshot_request(request, service_key)
+            return None
+        if result.request != request:
+            raise ProjectIOProtocolError("machine snapshot result changed request identity.")
+        self._snapshots.report_stage(
+            identity, request, "result_ready", instance_id=instance_id, reason=result.reason_code
+        )
+        if result.status == "outcome_unknown":
+            if self.executor.reset_ambiguous_machine_snapshot_for_retry(request.request_id, request):
+                self._back_off_snapshot_request(service_key, request, instance_id, "outcome_unknown")
+                if self._service_retry_is_due(service_key):
+                    self._start_machine_snapshot_request(request, service_key)
+            return None
+        consumed = self.executor.consume(request.request_id, request)
+        if consumed is None:
+            return None
+        self._started_requests.discard(request.request_id)
+        disposition = self._snapshots.record_consumed_result(
+            identity, consumed, instance_id=instance_id, observed_registry_revision=observed_registry_revision
+        )
+        if disposition.kind == "published":
+            self._service_backoff.pop(service_key, None)
+        else:
+            if disposition.kind == "stale":
+                self._validated.discard(identity)
+            self._back_off_snapshot_request(service_key, request, instance_id, disposition.failure_reason)
+        return disposition.completion
+
     def machine_snapshot_health_view(self, *, limit: int = SNAPSHOT_HEALTH_ITEM_LIMIT) -> dict[str, object]:
         """Return a detached worst-first view of current snapshot publication progress."""
         return self._snapshots.health.view(limit=limit)
@@ -4089,24 +4002,21 @@ class ProjectIOController:
         """Persist a bounded, rotating slice of covered Project snapshot receipts."""
         self._snapshots.record_scheduler_coverage(checkpoint, instance_id=instance_id)
 
-    def _snapshot_record_failure(
+    def _back_off_snapshot_request(
         self,
-        identity: ValidationIdentity,
-        instance_id: str,
-        heartbeat_interval_seconds: int | float,
-        *,
-        reason: object,
-        request_id: str | None = None,
         service_key: tuple[ValidationIdentity, str, str, str],
+        request: ProjectIORequest,
+        instance_id: str,
+        reason: str | None,
     ) -> None:
-        failure = self._service_backoff.get(service_key)
-        self._snapshots.health.report_failure(
-            identity,
+        self._record_service_failure(service_key)
+        self._snapshots.report_failure(
+            self._request_identity(request),
+            request.parameters,
             instance_id,
-            heartbeat_interval_seconds,
             reason=reason,
-            request_id=request_id,
-            retry_deadline=failure.retry_at if failure is not None else None,
+            request_id=request.request_id,
+            retry_at=self._service_backoff[service_key].retry_at,
         )
 
     def _prepare_machine_snapshot_publish_request(
@@ -4117,20 +4027,8 @@ class ProjectIOController:
         service_key: tuple[ValidationIdentity, str, str, str],
     ) -> None:
         instance_id = parameters["instance_id"]
-        heartbeat_interval_seconds = parameters["heartbeat_interval_seconds"]
-        # A recurring heartbeat must not keep an on-demand agent alive after
-        # this binding has completed every service lane. Shutdown publishes
-        # the authoritative stop snapshot after the executor is fenced.
-        from ..config import load_agent_config
-
-        try:
-            is_on_demand = load_agent_config(self.runtime).exit_when_idle
-        except (OSError, RuntimeError, ValueError, KeyError, TypeError):
-            is_on_demand = False
-        if is_on_demand and binding not in self.runtime.working_set.resident_bindings():
-            identity = self._binding_identity(binding, registry_revision, self._observed_executor_epoch)
-            if identity is not None:
-                self._snapshots.health.discard_progress(identity, instance_id)
+        identity = self._binding_identity(binding, registry_revision, self._observed_executor_epoch)
+        if not self._snapshots.can_prepare(binding, identity, instance_id):
             return
         try:
             request = self.executor.prepare_machine_snapshot_publish(
@@ -4140,26 +4038,36 @@ class ProjectIOController:
             )
         except (OSError, RuntimeError, ValueError):
             self._record_service_failure(service_key)
-            identity = self._binding_identity(binding, registry_revision, self._observed_executor_epoch)
             if identity is not None:
-                self._snapshot_record_failure(
+                self._snapshots.report_failure(
                     identity,
+                    parameters,
                     instance_id,
-                    heartbeat_interval_seconds,
                     reason="request_prepare_failed",
-                    service_key=service_key,
+                    retry_at=self._service_backoff[service_key].retry_at,
                 )
             return
         identity = self._binding_identity(binding, registry_revision, request.executor_epoch)
         if identity is not None:
-            self._snapshots.health.report_request(
-                identity,
-                instance_id,
-                heartbeat_interval_seconds,
-                request.request_id,
-                stage="queued",
-            )
+            self._snapshots.report_stage(identity, request, "queued", instance_id=instance_id)
         self._start_machine_snapshot_request(request, service_key)
+
+    def _start_machine_snapshot_request(
+        self,
+        request: ProjectIORequest,
+        service_key: tuple[ValidationIdentity, str, str, str],
+    ) -> None:
+        instance_id = request.parameters["instance_id"]
+        try:
+            process = self.executor.start(request.request_id)
+        except (OSError, RuntimeError, ValueError):
+            process = None
+        if process is None:
+            self._back_off_snapshot_request(service_key, request, instance_id, "worker_start_failed")
+            return
+        self._started_requests.add(request.request_id)
+        self._service_backoff.pop(service_key, None)
+        self._snapshots.report_stage(self._request_identity(request), request, "started", instance_id=instance_id)
 
     def _reconcile_registration_renewal_health(
         self,
@@ -5647,42 +5555,6 @@ class ProjectIOController:
         operation_kind: str = "authority_service",
     ) -> tuple[ValidationIdentity, str, str, str]:
         return (identity, operation_kind, "authority", "attempt")
-
-    def _start_machine_snapshot_request(
-        self,
-        request: ProjectIORequest,
-        service_key: tuple[ValidationIdentity, str, str, str],
-    ) -> None:
-        identity = self._request_identity(request)
-        instance_id = request.parameters.get("instance_id")
-        heartbeat_interval = request.parameters.get("heartbeat_interval_seconds")
-        has_progress_identity = isinstance(instance_id, str) and type(heartbeat_interval) in {int, float}
-        try:
-            process = self.executor.start(request.request_id)
-        except (OSError, RuntimeError, ValueError):
-            process = None
-        if process is None:
-            self._record_service_failure(service_key)
-            if has_progress_identity:
-                self._snapshot_record_failure(
-                    identity,
-                    instance_id,
-                    heartbeat_interval,
-                    reason="worker_start_failed",
-                    request_id=request.request_id,
-                    service_key=service_key,
-                )
-            return
-        self._started_requests.add(request.request_id)
-        self._service_backoff.pop(service_key, None)
-        if has_progress_identity:
-            self._snapshots.health.report_request(
-                identity,
-                instance_id,
-                heartbeat_interval,
-                request.request_id,
-                stage="started",
-            )
 
     def _start_registration_renew_request(
         self,

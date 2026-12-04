@@ -19,7 +19,9 @@ from qqtools.plugins.qexp import project_maintenance as project_maintenance_modu
 from qqtools.plugins.qexp.agent import dispatch_loop, project_io_process
 from qqtools.plugins.qexp.agent.context import MachineRuntime
 from qqtools.plugins.qexp.agent.dispatch_loop import dispatch_machine_cycle_locked
+from qqtools.plugins.qexp.agent.dispatch_probe import PrimaryProbeSession
 from qqtools.plugins.qexp.agent.idle_exit import can_exit_when_idle
+from qqtools.plugins.qexp.agent.primary_probe_transport import encode_probe_session
 from qqtools.plugins.qexp.agent.project_io import admission as project_io_admission_module
 from qqtools.plugins.qexp.agent.project_io import controller as project_io_controller_module
 from qqtools.plugins.qexp.agent.project_io import executor as project_io_executor_module
@@ -5395,19 +5397,22 @@ def test_scheduler_quiescence_acknowledges_only_its_captured_complete_scan(tmp_p
     try:
         _advance_until_validated(controller, bindings, revision, binding.project_id)
         _observe_working_set_activation(runtime, controller, bindings, revision)
-        controller.advance_scheduler_quiescence(bindings, revision)
-        request = next(
-            item for item in executor.unresolved_requests() if item.operation_kind == "scheduler_quiescence_probe"
-        )
-        turn = controller._scheduler_quiescence_requests[request.request_id].turn
-        assert not turn.unknown
-        state = runtime.working_set._states[turn.identity]
+        if fence == "lost_turn":
+            # Replay a durable request for which the controller has no in-memory turn.
+            request = executor.prepare_scheduler_quiescence_probe(
+                binding, revision, probe_state=encode_probe_session(PrimaryProbeSession(), binding.project_id, "gpu")
+            )
+            assert executor.start(request.request_id) is not None
+        else:
+            controller.advance_scheduler_quiescence(bindings, revision)
+            request = next(
+                item for item in executor.unresolved_requests() if item.operation_kind == "scheduler_quiescence_probe"
+            )
+        state = runtime.working_set._states[runtime.working_set._identity(binding)]
+        assert not state.unknown
         assert "scheduler" not in state.acknowledged_lanes
         if fence == "wake":
             runtime.working_set.activate(binding, "new_local_work")
-        elif fence == "lost_turn":
-            controller._scheduler_quiescence_rounds.clear()
-            controller._scheduler_quiescence_requests.clear()
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
             controller.advance_scheduler_quiescence(bindings, revision)
@@ -8234,6 +8239,199 @@ def test_dispatch_cycle_revalidates_and_renews_after_stale_terminal_observation(
         if coordinator is not None:
             coordinator.close()
         executor.shutdown()
+
+
+@pytest.fixture
+def machine_snapshot_controller(tmp_path):
+    runtime = MachineRuntime(tmp_path / "machine")
+    initialize_machine(runtime, "gpu-1")
+    _, binding, revision, bindings = _registered(tmp_path, "project-a", runtime)
+    executor = ProjectIOExecutor(runtime)
+    executor.begin_epoch()
+    controller = ProjectIOController(runtime, executor, monotonic=lambda: 100.0)
+    try:
+        _advance_until_validated(controller, bindings, revision, binding.project_id)
+        yield (
+            controller,
+            binding,
+            revision,
+            dict(
+                instance_id="agent-1",
+                pid=123,
+                visible_gpu_ids=[],
+                reservations=[],
+                heartbeat_interval_seconds=5.0,
+                started_at="2026-10-21T00:00:00Z",
+                gpu_policy={},
+            ),
+        )
+    finally:
+        executor.shutdown()
+
+
+def _pending_snapshot_result(controller, binding, revision, inputs, outcome, monkeypatch):
+    executor = controller.executor
+    monkeypatch.setattr(executor, "start", lambda _request_id: None)
+    controller.advance_machine_snapshot_publications([binding], revision, **inputs)
+    (request,) = executor.unresolved_requests()
+    failed = outcome == "retryable_error"
+    evidence = (
+        {}
+        if failed
+        else {
+            "outcome": outcome,
+            "reason": "binding_fence" if outcome == "stale" else None,
+            "snapshot_at": request.parameters["snapshot_at"],
+        }
+    )
+    result = ProjectIOResult(
+        request,
+        "retryable_error" if failed else "completed",
+        "project_io_machine_snapshot_publish_failed" if failed else None,
+        request.parameters["snapshot_at"],
+        evidence,
+    )
+    atomic_replace(executor.paths["project_io_results"] / f"{request.request_id}.json", result.to_dict())
+    return result
+
+
+@pytest.mark.parametrize("outcome", ["stale", "retryable_error"])
+def test_machine_snapshot_unsuccessful_result(machine_snapshot_controller, monkeypatch, outcome):
+    controller, binding, revision, inputs = machine_snapshot_controller
+    result = _pending_snapshot_result(controller, binding, revision, inputs, outcome, monkeypatch)
+    completion = controller.advance_machine_snapshot_publications([binding], revision, **inputs)
+    (progress,) = controller.machine_snapshot_health_view()["items"]
+    assert progress["stage"] == "backoff"
+    if outcome == "stale":
+        assert completion == {binding.project_id: dict(result.evidence)}
+        assert controller.validated_config(binding, revision) is None
+        assert progress["reason_code"] == "publication_failed"
+    else:
+        assert completion == {}
+        assert controller.validated_config(binding, revision) is not None
+        assert progress["reason_code"] == result.reason_code
+
+
+@pytest.mark.parametrize("fault", ["revision_changed", "receipt_write_failed"])
+def test_machine_snapshot_published_result(machine_snapshot_controller, monkeypatch, fault):
+    from qqtools.plugins.qexp.agent import machine_snapshot_publication
+
+    controller, binding, revision, inputs = machine_snapshot_controller
+    result = _pending_snapshot_result(controller, binding, revision, inputs, "published", monkeypatch)
+    identity = controller._request_identity(result.request)
+    key = controller._snapshot_service_key(identity)
+    assert not controller._service_retry_is_due(key)
+    receipt = controller.runtime.project_paths(binding.project_id)["root"] / "snapshot-observation.json"
+    attempted_writes = []
+    if fault == "receipt_write_failed":
+
+        def fail_receipt_write(path, record):
+            attempted_writes.append(path)
+            raise OSError("receipt unavailable")
+
+        monkeypatch.setattr(machine_snapshot_publication, "atomic_replace", fail_receipt_write)
+    completion = controller.advance_machine_snapshot_publications(
+        [binding], revision, observed_registry_revision=revision + (fault == "revision_changed"), **inputs
+    )
+    assert completion == {binding.project_id: dict(result.evidence)}
+    assert key not in controller._service_backoff
+    (progress,) = controller.machine_snapshot_health_view()["items"]
+    assert progress["publication_sequence"] == (1 if fault == "receipt_write_failed" else 0)
+    assert attempted_writes == ([receipt] if fault == "receipt_write_failed" else [])
+    assert not receipt.exists()
+    assert (
+        controller._snapshots.health.snapshot_evidence(
+            runtime_id=identity.runtime_id,
+            project_id=binding.project_id,
+            registration_generation=identity.registration_generation,
+            agent_instance_id=inputs["instance_id"],
+        )
+        is None
+    )
+    # An identical heartbeat is suppressed even without a durable receipt.
+    controller.advance_machine_snapshot_publications([binding], revision, **inputs)
+    assert controller.executor.unresolved_requests() == ()
+
+
+def test_machine_snapshot_checks_request_identity_before_consumption(machine_snapshot_controller, monkeypatch):
+    controller, binding, revision, inputs = machine_snapshot_controller
+    executor = controller.executor
+    result = _pending_snapshot_result(controller, binding, revision, inputs, "published", monkeypatch)
+    other = replace(result.request, registry_revision=revision + 1)
+    monkeypatch.setattr(executor, "load_result", lambda _: replace(result, request=other))
+    monkeypatch.setattr(executor, "consume", lambda *_: pytest.fail("consumed another request's result"))
+    with pytest.raises(project_io_executor_module.ProjectIOProtocolError, match="changed request identity"):
+        controller.advance_machine_snapshot_publications([binding], revision, **inputs)
+    (progress,) = controller.machine_snapshot_health_view()["items"]
+    assert progress["stage"] == "backoff"
+    assert executor.unresolved_requests() == (result.request,)
+
+
+@pytest.mark.parametrize("ambiguous", [False, True], ids=["consume_unavailable", "reset_unavailable"])
+def test_machine_snapshot_retains_unconsumed_result(machine_snapshot_controller, monkeypatch, ambiguous):
+    controller, binding, revision, inputs = machine_snapshot_controller
+    executor = controller.executor
+    result = _pending_snapshot_result(controller, binding, revision, inputs, "published", monkeypatch)
+    request = result.request
+    attempted = []
+
+    def unavailable(request_id, current_request):
+        attempted.append((request_id, current_request))
+        return False if ambiguous else None
+
+    if ambiguous:
+        result = replace(result, status="outcome_unknown", reason_code="project_io_outcome_unknown", evidence={})
+        atomic_replace(executor.paths["project_io_results"] / f"{request.request_id}.json", result.to_dict())
+        monkeypatch.setattr(executor, "reset_ambiguous_machine_snapshot_for_retry", unavailable)
+        monkeypatch.setattr(executor, "consume", lambda *_: pytest.fail("consumed an ambiguous result"))
+    else:
+        monkeypatch.setattr(executor, "consume", unavailable)
+    (before,) = controller.machine_snapshot_health_view()["items"]
+    assert controller.advance_machine_snapshot_publications([binding], revision, **inputs) == {}
+    (after,) = controller.machine_snapshot_health_view()["items"]
+    assert attempted == [(request.request_id, request)]
+    assert after["stage"] == "result_ready"
+    assert after["consecutive_failures"] == before["consecutive_failures"]
+    assert after["publication_sequence"] == 0
+    assert executor.unresolved_requests() == (request,)
+
+
+def test_machine_snapshot_offer_loses_residency_before_grant(machine_snapshot_controller, monkeypatch):
+    from qqtools.plugins.qexp.agent import config
+
+    controller, binding, revision, inputs = machine_snapshot_controller
+    residents = [binding]
+    monkeypatch.setattr(config, "load_agent_config", lambda runtime: SimpleNamespace(exit_when_idle=True))
+    monkeypatch.setattr(controller.runtime.working_set, "resident_bindings", lambda: residents)
+    monkeypatch.setattr(
+        controller.executor,
+        "prepare_machine_snapshot_publish",
+        lambda *args, **kwargs: pytest.fail("prepared for a nonresident binding"),
+    )
+    with controller.admission_turn():
+        controller.advance_machine_snapshot_publications(residents, revision, **inputs)
+        assert controller.machine_snapshot_health_view()["items"][0]["stage"] == "intent"
+        residents.clear()
+    assert controller.machine_snapshot_health_view()["items"] == []
+    assert controller.executor.unresolved_requests() == ()
+
+
+def test_machine_snapshot_recovery_intent_consumes_dormant_request(machine_snapshot_controller, monkeypatch):
+    controller, binding, revision, inputs = machine_snapshot_controller
+    runtime = controller.runtime
+    result = _pending_snapshot_result(controller, binding, revision, inputs, "published", monkeypatch)
+    runtime.publish_registration_renewal_intent(
+        bindings=[binding], registry_revision=revision, renewal_horizon_seconds=10, heartbeat_interval_seconds=5
+    )
+    runtime.request_recovery_snapshots(datetime.now(timezone.utc).isoformat())
+    runtime.publish_machine_snapshot_intent(bindings=[], registry_revision=revision, **inputs)
+    intent = runtime.machine_snapshot_intent()
+    assert intent.bindings == (binding,)
+    controller.advance_binding_validation([], revision)
+    assert controller.executor.unresolved_requests() == (result.request,)
+    completion = controller.advance_machine_snapshot_publications(intent.bindings, revision, **inputs)
+    assert completion == {binding.project_id: dict(result.evidence)}
+    assert controller.executor.unresolved_requests() == ()
 
 
 def test_deferred_snapshot_keeps_original_admission_deadline_and_then_publishes(tmp_path, monkeypatch):

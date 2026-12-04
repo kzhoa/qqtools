@@ -243,20 +243,19 @@ def _primary_probe_request(tmp_path: Path) -> ProjectIORequest:
     )
 
 
-def _scheduler_quiescence_request(tmp_path: Path) -> ProjectIORequest:
-    return replace(
-        _request(tmp_path),
-        operation_kind="scheduler_quiescence_probe",
-        source_revisions={},
-        parameters={
-            "machine_name": "gpu-1",
-            "probe_state": encode_probe_session(PrimaryProbeSession(), "project-a", "gpu"),
-        },
-    )
+def _quiescence_request(tmp_path: Path, kind: str) -> ProjectIORequest:
+    parameters = {
+        "machine_name": "gpu-1",
+        "probe_state": encode_probe_session(PrimaryProbeSession(), "project-a", "gpu"),
+    }
+    if kind == "idle_job_probe":
+        parameters.update(gpu_capacity=0, cpu_capacity=2)
+    return replace(_request(tmp_path), operation_kind=kind, source_revisions={}, parameters=parameters)
 
 
-def test_scheduler_quiescence_probe_has_closed_non_authorizing_parameters(tmp_path):
-    request = _scheduler_quiescence_request(tmp_path)
+@pytest.mark.parametrize("kind", ["scheduler_quiescence_probe", "idle_job_probe"])
+def test_quiescence_probe_has_closed_non_authorizing_parameters(tmp_path, kind):
+    request = _quiescence_request(tmp_path, kind)
     assert ProjectIORequest.from_dict(request.to_dict()) == request
     with pytest.raises(ValueError, match="source_revisions"):
         replace(request, source_revisions={"task": 1})
@@ -266,17 +265,48 @@ def test_scheduler_quiescence_probe_has_closed_non_authorizing_parameters(tmp_pa
         replace(request, parameters={**request.parameters, "lane": "gpu"})
 
 
-def test_scheduler_quiescence_probe_rejects_incomplete_absence_proof(tmp_path):
-    request = _scheduler_quiescence_request(tmp_path)
-    state = request.parameters["probe_state"]
-    with pytest.raises(ValueError, match="both complete routes"):
-        ProjectIOResult(
-            request, "completed", None, "2026-09-28T00:00:01Z", {"state": "quiescent", "probe_state": state}
+@pytest.mark.parametrize("kind", ["scheduler_quiescence_probe", "idle_job_probe"])
+def test_quiescence_probe_rejects_primary_rechecks_in_requests_and_results(tmp_path, kind):
+    request = _quiescence_request(tmp_path, kind)
+    parameters = request.to_dict()["project_io_request"]["parameters"]
+    state = parameters["probe_state"]
+    state["routes"]["home"]["recheck"] = {"cursor": None, "is_active": True, "started_at_route_start": True}
+    with pytest.raises(ValueError, match="dependency rechecks"):
+        replace(request, parameters=parameters)
+    with pytest.raises(ValueError, match="dependency rechecks"):
+        ProjectIOResult(request, "completed", None, "2026-09-28T00:00:01Z", {"state": "pending", "probe_state": state})
+
+
+@pytest.mark.parametrize("kind", ["scheduler_quiescence_probe", "idle_job_probe"])
+def test_quiescence_proof_requires_both_routes_and_no_pending_scopes(tmp_path, kind):
+    request = _quiescence_request(tmp_path, kind)
+    state = request.to_dict()["project_io_request"]["parameters"]["probe_state"]
+
+    def result(status):
+        return ProjectIOResult(
+            request, "completed", None, "2026-09-28T00:00:01Z", {"state": status, "probe_state": state}
         )
-    result = ProjectIOResult(
-        request, "completed", None, "2026-09-28T00:00:01Z", {"state": "pending", "probe_state": state}
-    )
-    assert ProjectIOResult.from_dict(result.to_dict()) == result
+
+    pending = result("pending")
+    assert ProjectIOResult.from_dict(pending.to_dict()) == pending
+    state["routes"]["home"].update(is_complete=True, revision=1)
+    state["pending_scopes"] = []
+    with pytest.raises(ValueError, match="both complete routes"):
+        result("quiescent")
+    state["routes"]["shared"].update(is_complete=True, revision=2)
+    state["pending_scopes"] = ["home"]
+    with pytest.raises(ValueError, match="both complete routes"):
+        result("quiescent")
+    state["pending_scopes"] = []
+    complete = result("quiescent")
+    assert ProjectIOResult.from_dict(complete.to_dict()) == complete
+
+
+@pytest.mark.parametrize("field,value", [("gpu_capacity", True), ("cpu_capacity", -1)])
+def test_idle_job_probe_requires_nonnegative_integer_capacity(tmp_path, field, value):
+    request = _quiescence_request(tmp_path, "idle_job_probe")
+    with pytest.raises(ValueError, match=field):
+        replace(request, parameters={**request.parameters, field: value})
 
 
 def test_primary_probe_request_round_trips_with_closed_continuation(tmp_path):

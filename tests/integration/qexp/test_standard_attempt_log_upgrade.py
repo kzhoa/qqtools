@@ -90,6 +90,71 @@ def test_log_inventory_fences_all_historical_references_and_invalidates_before_p
     assert log_readiness(cfg.shared_root)["state"] == "ready"
 
 
+def test_inventory_continues_when_cleanup_unlinks_a_selected_attempt(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from qqtools.plugins.qexp.runtime.cleanup_maintenance import _advance_cleanup_finalization_step
+    from qqtools.plugins.qexp.runtime.registration_protocol import BRIDGE_REGISTRATION_PROTOCOL
+    from qqtools.plugins.qexp.runtime.upgrade.contracts import UpgradeStorage
+
+    cfg = init_shared_root(tmp_path / ".qexp", "owner", runtime_root=tmp_path / "runtime")
+    MachineRuntime(tmp_path / "machine").add_binding(cfg.shared_root, cfg.machine_name)
+    registration = cfg.shared_root / "machines/owner/registration.json"
+    document = read_json(registration)
+    document["registration"]["registration_protocol"] = BRIDGE_REGISTRATION_PROTOCOL
+    atomic_replace(registration, document)
+    task = submit(cfg, ["true"])
+    attempt = claim_task(cfg, task.task_id, [0])
+    first = attempt_path(cfg.shared_root, task.task_id, attempt.attempt_number)
+    record = read_json(first)
+    for number in (1, 2):
+        record["attempt"].update(attempt_number=number, attempt_id=f"attempt-{number}", phase="failed")
+        record["attempt"]["process"]["log_references"] = [str(tmp_path / "legacy.log")]
+        atomic_replace(attempt_path(cfg.shared_root, task.task_id, number), record)
+
+    monkeypatch.setattr(attempt_logs, "__version__", "1.3.35")
+    coordinator = UpgradeCoordinator(cfg, registry=MigrationRegistry([StandardAttemptLogsMigration()]))
+    read = UpgradeStorage.read_json_limited
+    deleted = []
+
+    def read_after_cleanup(self, path, *, max_bytes):
+        if path.parent == first.parent and not deleted:
+            with ThreadPoolExecutor(max_workers=1) as worker:
+                step = worker.submit(
+                    _advance_cleanup_finalization_step,
+                    cfg,
+                    tmp_path / "operation.json",
+                    {},
+                    {"task_id": task.task_id},
+                    {"stage": "attempts_delete"},
+                ).result()
+            assert step["state"] == "in_progress"
+            assert not path.exists()
+            deleted.append(path)
+        return read(self, path, max_bytes=max_bytes)
+
+    monkeypatch.setattr(UpgradeStorage, "read_json_limited", read_after_cleanup)
+    for _ in range(32):
+        status = coordinator.advance(force_retry=True)
+        assert status["state"] != "repair_required", status["migrations"][0]["error"]
+        if "nonstandard_or_machine_local_log_reference" in str(status["blockers"]):
+            break
+    else:
+        pytest.fail(str(status))
+
+    assert len(deleted) == 1
+    (survivor,) = first.parent.glob("*.json")
+    record = read_json(survivor)
+    assert status["migrations"][0]["detail"]["attempt_id"] == record["attempt"]["attempt_id"]
+    assert log_readiness(cfg.shared_root)["state"] == "pending"
+    record["attempt"]["process"]["log_references"] = []
+    atomic_replace(survivor, record)
+    for _ in range(16):
+        if coordinator.advance(force_retry=True)["state"] == "completed":
+            break
+    assert log_readiness(cfg.shared_root)["state"] == "ready"
+
+
 def test_owner_recovers_terminal_log_without_overwriting_conflicts(tmp_path, monkeypatch):
     import hashlib
     import json

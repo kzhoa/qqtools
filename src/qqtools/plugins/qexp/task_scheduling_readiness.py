@@ -6,7 +6,7 @@ import shlex
 from datetime import datetime, timezone
 from typing import Any
 
-from .agent.snapshot_publication_health import observation_freshness
+from .agent.machine_snapshot_publication_health import observation_freshness
 from .config_types import RootConfig
 from .domain.policies import group_worker_allows, task_machine_matches
 from .layout import project_id

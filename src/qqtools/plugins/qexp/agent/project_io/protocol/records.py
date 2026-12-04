@@ -39,8 +39,8 @@ from ...recovery_transport import (
     source_hold_parameters,
 )
 from ...takeover_transport import takeover_registration_evidence, takeover_registration_parameters
-from . import scheduler
-from .fields import _require_exact_keys, _require_identifier, _require_text
+from . import quiescence, scheduler
+from .fields import _require_exact_keys, _require_identifier, _require_nonnegative_int, _require_text
 
 RESERVATION_RECONCILE_RELEASE_REASONS = frozenset({"task_missing", "claim_missing", "lease_expired_before_launch"})
 
@@ -72,8 +72,7 @@ PROJECT_IO_OPERATIONS = frozenset(
         "recovery_capture_transition",
         "scheduler_observe",
         "scheduler_primary_probe",
-        "scheduler_quiescence_probe",
-        "idle_job_probe",
+        *quiescence.OPERATIONS,
         "idle_decision_guard",
         "scheduler_claim",
         "scheduler_cursor_commit",
@@ -356,13 +355,6 @@ def _require_timestamp(value: object, label: str) -> str:
     if parsed.tzinfo is None or parsed.utcoffset() != timezone.utc.utcoffset(parsed):
         raise ValueError(f"{label} must use UTC.")
     return text
-
-
-def _require_nonnegative_int(value: object, label: str, *, positive: bool = False) -> int:
-    minimum = 1 if positive else 0
-    if type(value) is not int or value < minimum:
-        raise ValueError(f"{label} is invalid.")
-    return value
 
 
 def _validate_supervised_process_identity(value: object, label: str) -> dict[str, int | None]:
@@ -1227,26 +1219,8 @@ def _request_parameters(operation_kind: str, value: object) -> dict[str, Any]:
     elif operation_kind == "maintenance_descriptor_advance":
         _require_exact_keys(parameters, frozenset({"machine_name"}), "maintenance_descriptor_advance parameters")
         parameters["machine_name"] = _require_identifier(parameters["machine_name"], "machine_name")
-    elif operation_kind == "scheduler_quiescence_probe":
-        _require_exact_keys(
-            parameters, frozenset({"machine_name", "probe_state"}), "scheduler_quiescence_probe parameters"
-        )
-        parameters["machine_name"] = _require_identifier(parameters["machine_name"], "machine_name")
-        parameters["probe_state"] = validate_probe_state(parameters["probe_state"])
-        if any(route["recheck"] is not None for route in parameters["probe_state"]["routes"].values()):
-            raise ValueError("scheduler quiescence probe cannot carry primary dependency rechecks.")
-    elif operation_kind == "idle_job_probe":
-        _require_exact_keys(
-            parameters,
-            frozenset({"machine_name", "probe_state", "gpu_capacity", "cpu_capacity"}),
-            "idle_job_probe parameters",
-        )
-        parameters["machine_name"] = _require_identifier(parameters["machine_name"], "machine_name")
-        parameters["probe_state"] = validate_probe_state(parameters["probe_state"])
-        if any(route["recheck"] is not None for route in parameters["probe_state"]["routes"].values()):
-            raise ValueError("idle job probe cannot carry primary dependency rechecks.")
-        parameters["gpu_capacity"] = _require_nonnegative_int(parameters["gpu_capacity"], "gpu_capacity")
-        parameters["cpu_capacity"] = _require_nonnegative_int(parameters["cpu_capacity"], "cpu_capacity")
+    elif operation_kind in quiescence.OPERATIONS:
+        quiescence.validate_parameters(operation_kind, parameters)
     elif operation_kind == "scheduler_primary_probe":
         _require_exact_keys(
             parameters,
@@ -1578,14 +1552,8 @@ def _request_fields(value: object) -> dict[str, Any]:
         )
     if operation_kind == "scheduler_primary_probe":
         _require_exact_keys(revisions, frozenset(), "scheduler_primary_probe source_revisions")
-    if operation_kind == "scheduler_quiescence_probe":
-        _require_exact_keys(revisions, frozenset(), "scheduler_quiescence_probe source_revisions")
-        if offer_id is not None:
-            raise ValueError("scheduler quiescence probe cannot name a provisional offer.")
-    if operation_kind == "idle_job_probe":
-        _require_exact_keys(revisions, frozenset(), "idle_job_probe source_revisions")
-        if offer_id is not None:
-            raise ValueError("idle job probe cannot name a provisional offer.")
+    if operation_kind in quiescence.OPERATIONS:
+        quiescence.validate_source(operation_kind, revisions, offer_id)
     if operation_kind == "idle_decision_guard":
         _require_exact_keys(revisions, frozenset(), "idle_decision_guard source_revisions")
         if registration_generation != runtime_id or offer_id is not None:
@@ -2026,18 +1994,8 @@ def _validate_evidence(request: ProjectIORequest, status: str, value: Mapping[st
             _require_exact_keys(evidence, frozenset({"closed"}), "idle_decision_guard evidence")
             if evidence["closed"] is not True:
                 raise ValueError("idle_decision_guard durable evidence only describes session closure.")
-        elif request.operation_kind in {"scheduler_quiescence_probe", "idle_job_probe"}:
-            _require_exact_keys(evidence, frozenset({"state", "probe_state"}), "scheduler quiescence evidence")
-            if evidence["state"] not in {"quiescent", "active", "pending"}:
-                raise ValueError("scheduler quiescence state is invalid.")
-            state = validate_probe_state(evidence["probe_state"])
-            if any(route["recheck"] is not None for route in state["routes"].values()):
-                raise ValueError("scheduler quiescence evidence cannot carry dependency rechecks.")
-            if evidence["state"] == "quiescent" and (
-                state["pending_scopes"] or any(not route["is_complete"] for route in state["routes"].values())
-            ):
-                raise ValueError("scheduler quiescence requires both complete routes.")
-            evidence["probe_state"] = state
+        elif request.operation_kind in quiescence.OPERATIONS:
+            quiescence.validate_evidence(evidence)
         elif request.operation_kind == "scheduler_primary_probe":
             _require_exact_keys(
                 evidence, frozenset({"demand", "probe_state", "route_revisions"}), "scheduler_primary_probe evidence"

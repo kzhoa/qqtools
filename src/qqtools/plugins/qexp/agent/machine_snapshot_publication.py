@@ -9,18 +9,18 @@ from bisect import bisect_right
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from ..runtime.records import validate_identifier
 from ..runtime.store import atomic_replace
+from .machine_snapshot_publication_health import SNAPSHOT_COVERAGE_FILENAME, SnapshotPublicationHealth
 from .project_io.json_data import copy_json_data
-from .snapshot_publication_health import SNAPSHOT_COVERAGE_FILENAME, SnapshotPublicationHealth
 
 if TYPE_CHECKING:
     from .bindings import ProjectBinding
     from .context import MachineRuntime
     from .project_io.identity import ValidationIdentity
-    from .project_io.protocol import ProjectIORequest
+    from .project_io.protocol import ProjectIORequest, ProjectIOResult
     from .scheduler_diagnostics import ProducerCoverageCheckpoint
 
 
@@ -187,6 +187,13 @@ class SnapshotInputs:
         }
 
 
+@dataclass(frozen=True, slots=True)
+class SnapshotDisposition:
+    kind: Literal["published", "stale", "failed"]
+    completion: dict[str, Any] | None
+    failure_reason: str | None
+
+
 class MachineSnapshotPublication:
     """Own heartbeat scheduling, publication health, and recovery coverage receipts."""
 
@@ -224,7 +231,90 @@ class MachineSnapshotPublication:
             # Leave one heartbeat for publication before the three-interval stale diagnostic.
             yield identity, parameters, started + 2 * interval
 
-    def accept_publication(
+    def can_prepare(self, binding: ProjectBinding, identity: ValidationIdentity | None, instance_id: str) -> bool:
+        """Check residency at grant time so a heartbeat cannot keep an idle agent alive."""
+        from .config import load_agent_config
+
+        try:
+            is_on_demand = load_agent_config(self.runtime).exit_when_idle
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+            is_on_demand = False
+        if is_on_demand and binding not in self.runtime.working_set.resident_bindings():
+            if identity is not None:
+                self.health.discard_progress(identity, instance_id)
+            return False
+        return True
+
+    def observe_pending(
+        self, identity: ValidationIdentity, request: ProjectIORequest, instance_id: str, *, retry_is_due: bool
+    ) -> None:
+        if retry_is_due or self.health.stage(identity, instance_id) != "backoff":
+            self.report_stage(identity, request, "queued", instance_id=instance_id)
+
+    def report_stage(
+        self,
+        identity: ValidationIdentity,
+        request: ProjectIORequest,
+        stage: Literal["queued", "started", "result_ready", "consumed"],
+        *,
+        instance_id: str,
+        reason: str | None = None,
+    ) -> None:
+        self.health.report_request(
+            identity,
+            instance_id,
+            request.parameters["heartbeat_interval_seconds"],
+            request.request_id,
+            stage=stage,
+            reason=reason,
+        )
+
+    def report_failure(
+        self,
+        identity: ValidationIdentity,
+        parameters: Mapping[str, Any],
+        instance_id: str,
+        *,
+        reason: str | None,
+        retry_at: float,
+        request_id: str | None = None,
+    ) -> None:
+        self.health.report_failure(
+            identity,
+            instance_id,
+            parameters["heartbeat_interval_seconds"],
+            reason=reason,
+            request_id=request_id,
+            retry_deadline=retry_at,
+        )
+
+    def record_consumed_result(
+        self,
+        identity: ValidationIdentity,
+        result: ProjectIOResult,
+        *,
+        instance_id: str,
+        observed_registry_revision: int | None,
+    ) -> SnapshotDisposition:
+        """Interpret the consumed worker result and record any accepted publication."""
+        request = result.request
+        self.report_stage(identity, request, "consumed", instance_id=instance_id)
+        if result.status != "completed":
+            return SnapshotDisposition("failed", None, result.reason_code)
+        evidence = dict(result.evidence)
+        if evidence["outcome"] == "stale":
+            return SnapshotDisposition("stale", evidence, "publication_failed")
+        self._accept_publication(
+            identity,
+            request,
+            instance_id,
+            evidence,
+            request.parameters["heartbeat_interval_seconds"],
+            observed_registry_revision,
+        )
+        return SnapshotDisposition("published", evidence, None)
+
+    def _accept_publication(
         self,
         identity: ValidationIdentity,
         request: ProjectIORequest,

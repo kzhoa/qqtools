@@ -42,7 +42,7 @@ def _health(tmp_path, clock: _Clock, **kwargs) -> ControlPlaneHealth:
 
 def test_persisted_heartbeat_preserves_subsecond_freshness(tmp_path, monkeypatch) -> None:
     from qqtools.plugins.qexp.agent import control_plane_health
-    from qqtools.plugins.qexp.agent.snapshot_publication_health import observation_freshness
+    from qqtools.plugins.qexp.agent.machine_snapshot_publication_health import observation_freshness
 
     observed = datetime(2026, 10, 16, microsecond=875000, tzinfo=timezone.utc)
 

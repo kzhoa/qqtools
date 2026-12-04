@@ -2,8 +2,8 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
+from qqtools.plugins.qexp.agent.machine_snapshot_publication_health import SnapshotPublicationHealth
 from qqtools.plugins.qexp.agent.project_io.identity import ValidationIdentity
-from qqtools.plugins.qexp.agent.snapshot_publication_health import SnapshotPublicationHealth
 
 
 class _Clock:

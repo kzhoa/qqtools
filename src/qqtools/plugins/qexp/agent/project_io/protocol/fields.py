@@ -23,3 +23,10 @@ def _require_identifier(value: object, label: str, *, maximum: int = 128) -> str
     except ValueError as exc:
         raise ValueError(f"{label} is invalid.") from exc
     return text
+
+
+def _require_nonnegative_int(value: object, label: str, *, positive: bool = False) -> int:
+    minimum = 1 if positive else 0
+    if type(value) is not int or value < minimum:
+        raise ValueError(f"{label} is invalid.")
+    return value

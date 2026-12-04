@@ -714,6 +714,51 @@ def test_wait_recognizes_prelaunch_cancellation_without_attempt(tmp_path, monkey
     assert result["outcome"] == "cancelled"
 
 
+def test_wait_indexed_selection_limit(tmp_path, monkeypatch, capsys):
+    from dataclasses import replace
+
+    workspace = _setup_cli_workspace(tmp_path, monkeypatch)
+    cfg = workspace["cfg"]
+    project = workspace["project_root"]
+    _submit_task(project, capsys, task_id="task-001", group="workers")
+    seed = load_task(cfg, "task-001")
+    task_ids = [seed.task_id]
+    for size in (199, 200, 201):
+        while len(task_ids) < size:
+            task_id = f"task-{len(task_ids) + 1:03}"
+            save_task(cfg, replace(seed, task_id=task_id))
+            task_ids.append(task_id)
+        for selector in (["--group", "workers"], ["@queued"]):
+            code, payload, _ = _run_json(["wait", "-p", str(project), "--timeout", "0s", *selector], capsys)
+            if size <= 200:
+                assert code == 4
+                assert [row["task_id"] for row in payload["results"]] == task_ids
+            else:
+                assert code == 2
+                assert "exceeds 200 Tasks" in payload["error"]["message"]
+
+
+@pytest.mark.parametrize("selector", [("@queued",), ("--group", "workers")], ids=["phase", "group"])
+def test_wait_rejects_incomplete_index_snapshot(tmp_path, monkeypatch, capsys, selector):
+    from functools import partial
+
+    from qqtools.plugins.qexp import observer
+    from qqtools.plugins.qexp.commands import wait
+
+    project = _setup_cli_workspace(tmp_path, monkeypatch)["project_root"]
+    for task_id in ("task-001", "task-002"):
+        _submit_task(project, capsys, task_id=task_id, group="workers")
+    monkeypatch.setattr(observer, "list_tasks_page", partial(observer.list_tasks_page, candidate_limit=1))
+
+    def unexpected_wait(*args, **kwargs):
+        pytest.fail("wait_for_targets received an incomplete selection")
+
+    monkeypatch.setattr(wait, "wait_for_targets", unexpected_wait)
+    code, payload, _ = _run_json(["wait", "-p", str(project), *selector], capsys)
+    assert code == 6
+    assert payload["error"]["code"] == "incomplete_wait_snapshot"
+
+
 def test_multi_target_wait_reports_outcomes_for_the_initial_selection(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

@@ -253,30 +253,34 @@ class StandardAttemptLogsMigration(MigrationPlugin):
             name = None
         if name is None:
             cursor.pop("task")
-        elif name.endswith(".json"):
+        next_cursor = cursor if name is None else {**cursor, "inner": position}
+        progress = {"state": "progressed", "cursor": json.dumps(next_cursor), "meaningful_progress": True}
+        if name is None or not name.endswith(".json"):
+            return progress
+        try:
             attempt = read(directory / name)["attempt"]
-            context.slice_budget.consume_records()
-            if task != attempt["task_id"] or name != f"{attempt['attempt_number']}.json":
-                raise ValueError(f"Attempt identity does not match {task}/{name}")
-            blocker = shared_log_blocker(
-                root,
-                task,
-                attempt["attempt_id"],
-                attempt["process"].get("log_references"),
-                was_executed=attempt_may_have_output(attempt["phase"], attempt["timestamps"], attempt["process"]),
-            )
-            if blocker:
-                return {
-                    "state": "waiting",
-                    "blocker": blocker,
-                    "cursor": json.dumps(cursor),
-                    "detail": {
-                        "task_id": task,
-                        "attempt_id": attempt["attempt_id"],
-                        "machine": attempt["machine_name"],
-                    },
-                }
-            cursor["inner"] = position
-        else:
-            cursor["inner"] = position
-        return {"state": "progressed", "cursor": json.dumps(cursor), "meaningful_progress": True}
+        except FileNotFoundError:
+            # Cleanup can unlink an entry already buffered by the directory stream.
+            return progress
+        context.slice_budget.consume_records()
+        if task != attempt["task_id"] or name != f"{attempt['attempt_number']}.json":
+            raise ValueError(f"Attempt identity does not match {task}/{name}")
+        blocker = shared_log_blocker(
+            root,
+            task,
+            attempt["attempt_id"],
+            attempt["process"].get("log_references"),
+            was_executed=attempt_may_have_output(attempt["phase"], attempt["timestamps"], attempt["process"]),
+        )
+        if blocker:
+            return {
+                "state": "waiting",
+                "blocker": blocker,
+                "cursor": json.dumps(cursor),
+                "detail": {
+                    "task_id": task,
+                    "attempt_id": attempt["attempt_id"],
+                    "machine": attempt["machine_name"],
+                },
+            }
+        return progress

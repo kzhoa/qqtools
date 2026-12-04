@@ -16,7 +16,7 @@ from .config import load_agent_config
 from .context import MachineRuntime
 from .helpers import _active_machine_identity
 from .inventory import BindingIndex, InventoryReconciliation, ProjectInventoryEntry, reconcile_live_bindings_locked
-from .snapshot_publication_health import observation_freshness
+from .machine_snapshot_publication_health import observation_freshness
 
 DEFAULT_START_TIMEOUT_SECONDS = 30.0
 _PROJECT_STATUS_SAMPLE = 8

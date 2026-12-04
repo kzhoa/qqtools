@@ -10,7 +10,7 @@ from heapq import nsmallest
 from threading import Lock
 from typing import TYPE_CHECKING
 
-from .snapshot_publication_health import observation_timestamp
+from .machine_snapshot_publication_health import observation_timestamp
 
 if TYPE_CHECKING:
     from .project_io.identity import ValidationIdentity

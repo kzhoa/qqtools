@@ -23,8 +23,12 @@ from ..agent.control_plane_health import (
 from ..agent.diagnostic_recovery import diagnostics_repair_command, read_scheduler_recovery
 from ..agent.identity import decode_identity_record
 from ..agent.inventory import ProjectInventoryEntry, decode_inventory
+from ..agent.machine_snapshot_publication_health import (
+    SNAPSHOT_COVERAGE_FILENAME,
+    observation_freshness,
+    observation_timestamp,
+)
 from ..agent.scheduler_diagnostics import SchedulerDiagnosticStore, unavailable_summary
-from ..agent.snapshot_publication_health import SNAPSHOT_COVERAGE_FILENAME, observation_freshness, observation_timestamp
 from ..agent.takeover_intent import (
     _CANCELLABLE_PHASES,
     _INTENT_NAME,

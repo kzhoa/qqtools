@@ -439,14 +439,27 @@ def _resolve_read_target(
     )
 
 
-def _snapshot_group_task_ids(cfg: RootConfig, group_name: str, *, limit: int = 200) -> list[str]:
+_WAIT_SELECTION_LIMIT = 200
+
+
+def _indexed_wait_task_ids(
+    cfg: RootConfig, *, group: str | None = None, phase: str | None = None, limit: int = _WAIT_SELECTION_LIMIT
+) -> list[str]:
+    page = observer.list_tasks_page(cfg, group=group, phase=phase, page_size=limit + 1, fields=())
+    items = page["items"]
+    selection = f"Group {group!r}" if group is not None else f"Selection '@{phase}'"
+    if len(items) > limit:
+        raise CliUsageError(f"{selection} exceeds {limit} Tasks; pass explicit Task IDs.")
+    if page.get("next_cursor") is not None:
+        raise ObservationError(
+            "incomplete_wait_snapshot", f"{selection} scan budget exhausted; pass explicit Task IDs.", 6
+        )
+    return [item["task_id"] for item in items]
+
+
+def _snapshot_group_task_ids(cfg: RootConfig, group_name: str, *, limit: int = _WAIT_SELECTION_LIMIT) -> list[str]:
     try:
-        page = observer.list_tasks_page(cfg, group=group_name, page_size=limit)
-        if page.get("next_cursor") is not None:
-            raise CliUsageError(f"Group {group_name!r} has more than {limit} Tasks; wait on explicit targets instead.")
-        return [
-            str(item["task_id"]) for item in page.get("items", ()) if isinstance(item, dict) and item.get("task_id")
-        ]
+        return _indexed_wait_task_ids(cfg, group=group_name, limit=limit)
     except ObservationError as exc:
         if exc.code != "index_not_ready":
             raise
@@ -679,14 +692,7 @@ def dispatch_porcelain_project(
                 token = selector.strip()
                 if token in PHASE_HANDLES:
                     phase = token.removeprefix("@")
-                    page = observer.list_tasks_page(cfg, phase=phase, page_size=200)
-                    if page.get("next_cursor") is not None:
-                        raise CliUsageError(f"Selection {token!r} exceeds 200 Tasks; pass explicit Task IDs.")
-                    resolved_ids.extend(
-                        str(item["task_id"])
-                        for item in page.get("items", ())
-                        if isinstance(item, dict) and item.get("task_id")
-                    )
+                    resolved_ids.extend(_indexed_wait_task_ids(cfg, phase=phase))
                 else:
                     resolved_ids.append(
                         resolve_target(cfg, runtime.root, token, mode="read", allow_interactive=allow_interactive)
