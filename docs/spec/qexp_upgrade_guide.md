@@ -10,6 +10,10 @@ archived_at:
 This guide is for an existing qexp project rooted at `PROJECT_ROOT` (for example,
 `/mnt/share/myproject/.qexp`). Run commands with its explicit Project path.
 
+Projects created with 1.3.35 start with a verified empty Attempt log inventory.
+Existing Projects acquire the writer fence and verify their historical Attempts
+through the upgrade coordinator.
+
 ## Machine-local diagnostic history upgrade in 1.3.35
 
 Upgrade qqtools on one machine and run `qexp agent restart` there. Restart

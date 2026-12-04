@@ -980,8 +980,11 @@ def test_training_commit_to_reservation_timeline(decision, tmp_path, monkeypatch
     runtime, _, supervisor, now, tick = decision
     now[0] = 60
     timeout = time.monotonic() + 8
-    while tick()["state"] != "running":
-        assert time.monotonic() < timeout
+    while (status := tick())["state"] != "running":
+        # A refreshed census can restart the idle interval before launch.
+        if status["reason"] == "idle_delay":
+            now[0] += 60
+        assert time.monotonic() < timeout, status
         time.sleep(0.01)
     marks = {}
     write = submission._submission_atomic_writer

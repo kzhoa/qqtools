@@ -1258,8 +1258,8 @@ def test_group_cancel_replays_after_crash_before_first_task(
     write_operation = group_commands.write_active_operation
     replace = group_commands.atomic_replace
 
-    def fail_after_operation(cfg, kind, operation_id, value):
-        result = write_operation(cfg, kind, operation_id, value)
+    def fail_after_operation(cfg, kind, operation_id, value, *, checkpoint=False):
+        result = write_operation(cfg, kind, operation_id, value, checkpoint=checkpoint)
         if crash_point == "converging" and value["group_control"]["state"] == "converging":
             raise OSError("interrupted before first Group member")
         return result
@@ -1336,8 +1336,8 @@ def test_replaying_default_group_cancel_preserves_later_termination(tmp_path, mo
     assert authorize_launch(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token)
     write_operation = group_commands.write_active_operation
 
-    def interrupted(cfg, kind, operation_id, value):
-        result = write_operation(cfg, kind, operation_id, value)
+    def interrupted(cfg, kind, operation_id, value, *, checkpoint=False):
+        result = write_operation(cfg, kind, operation_id, value, checkpoint=checkpoint)
         if value["group_control"]["state"] == "converging":
             raise OSError("before default cancellation converged")
         return result
@@ -1416,8 +1416,8 @@ def test_worker_remove_recovers_crash_before_draining_publication(tmp_path, monk
     write_operation = group_commands.write_active_operation
     operation_ids = []
 
-    def interrupted(cfg, kind, operation_id, value):
-        result = write_operation(cfg, kind, operation_id, value)
+    def interrupted(cfg, kind, operation_id, value, *, checkpoint=False):
+        result = write_operation(cfg, kind, operation_id, value, checkpoint=checkpoint)
         if value["group_control"]["operation_type"] == "worker_remove_v2":
             operation_ids.append(operation_id)
             raise OSError("before draining Group publication")
@@ -1518,8 +1518,8 @@ def test_group_replay_maintenance_uses_explicit_reservation_backend(tmp_path, mo
     assert attempt is not None
     write_operation = group_commands.write_active_operation
 
-    def interrupted(cfg, kind, operation_id, value):
-        result = write_operation(cfg, kind, operation_id, value)
+    def interrupted(cfg, kind, operation_id, value, *, checkpoint=False):
+        result = write_operation(cfg, kind, operation_id, value, checkpoint=checkpoint)
         if value["group_control"]["state"] == "converging":
             raise OSError("before member cancellation")
         return result
@@ -1556,8 +1556,8 @@ def test_bound_worker_remove_replays_each_durable_boundary(tmp_path, monkeypatch
         if path == group_file and value["group"]["worker_set"]["g1"]["state"] == cut:
             raise OSError("after durable boundary")
 
-    def interrupted_operation(cfg, kind, operation_id, value):
-        result = write(cfg, kind, operation_id, value)
+    def interrupted_operation(cfg, kind, operation_id, value, *, checkpoint=False):
+        result = write(cfg, kind, operation_id, value, checkpoint=checkpoint)
         if cut == value["group_control"]["state"]:
             raise OSError("after durable boundary")
         return result

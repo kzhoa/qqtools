@@ -371,7 +371,9 @@ def migrate_project(runtime: MachineRuntime | str | Path | None, cfg: RootConfig
     with machine_runtime.inventory_guard():
         try:
             revision, entries = decode_inventory(read_json(machine_runtime.paths["inventory"]))
+            has_inventory = True
         except FileNotFoundError:
+            has_inventory = False
             revision = 0
             entries = [
                 ProjectInventoryEntry(
@@ -394,8 +396,12 @@ def migrate_project(runtime: MachineRuntime | str | Path | None, cfg: RootConfig
                 or (entry.name_source == "explicit" and entry.name_override != cfg.machine_name)
             ):
                 raise ValueError("legacy Project conflicts with the machine inventory")
-        binding = _migrate_project_binding(machine_runtime, cfg, enabled=candidates[0].enabled if candidates else True)
-        if not candidates:
+        # A disabled provisional registry binding fences an interrupted import.
+        # Only a persisted inventory entry carries independent enrollment intent.
+        enabled = candidates[0].enabled if candidates and has_inventory else True
+        binding = _migrate_project_binding(machine_runtime, cfg, enabled=enabled)
+        if not candidates or not has_inventory:
+            entries = [old for old in entries if old.project_id != binding.project_id]
             entry = ProjectInventoryEntry(
                 binding.project_id,
                 binding.shared_root,
@@ -404,7 +410,6 @@ def migrate_project(runtime: MachineRuntime | str | Path | None, cfg: RootConfig
                 name_override=binding.machine_name,
             )
             entries.append(entry)
-        if not candidates or not machine_runtime.paths["inventory"].exists():
             save_inventory_locked(machine_runtime, revision + 1, entries)
         return binding
 

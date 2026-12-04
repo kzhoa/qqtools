@@ -25,6 +25,7 @@ from .runtime.protocol_compatibility import (
     OBSERVATION_CAPABILITY,
     READY_WRITER_CAPABILITY,
     REGISTRATION_REPLACEMENT_CAPABILITY,
+    STANDARD_ATTEMPT_LOGS_CAPABILITY,
     SUBMISSION_GROUP_PUBLICATION_CAPABILITY,
     SUPPORTED_REQUIRED_CAPABILITIES,
     TASK_DEPENDENCIES_CAPABILITY,
@@ -355,8 +356,11 @@ def initialize_shared_root(cfg: RootConfig) -> None:
                     "writer_capabilities": [READY_WRITER_CAPABILITY],
                 }
             }
+            from .runtime.attempt_logs import initialize_empty_log_inventory
             from .runtime.group_working_set_migration import initialize_fresh as initialize_group_working_set
 
+            if initialize_empty_log_inventory(cfg.shared_root, project_id(cfg.shared_root)):
+                schema["schema"]["required_capabilities"].append(STANDARD_ATTEMPT_LOGS_CAPABILITY)
             initialize_group_working_set(cfg.shared_root)
             atomic_replace(_schema_path(cfg), schema)
             from .runtime.upgrade.production import initialize_upgrade_journal_manifest

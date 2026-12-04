@@ -56,8 +56,8 @@ def test_group_cancel_preserves_cleanup_membership_boundary(tmp_path: Path, monk
 
         original_write = group_commands.write_active_operation
 
-        def fail_before_first_task(cfg_, kind, operation_id_, value):
-            result = original_write(cfg_, kind, operation_id_, value)
+        def fail_before_first_task(cfg_, kind, operation_id_, value, *, checkpoint=False):
+            result = original_write(cfg_, kind, operation_id_, value, checkpoint=checkpoint)
             if kind == "group_control" and value["group_control"]["state"] == "converging":
                 raise OSError("interrupted before first Group member")
             return result

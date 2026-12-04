@@ -58,6 +58,28 @@ def new_generation():
     return {"attempt_log_generation": {"generation": uuid.uuid4().hex}}
 
 
+def initialize_empty_log_inventory(root: Path, project_id: str) -> bool:
+    """Establish an empty inventory before publishing a new Project schema."""
+    from .store import atomic_replace
+
+    if any((root / "attempts").iterdir()) or any((root / "machines").iterdir()):
+        return False
+    generation = new_generation()
+    atomic_replace(root / "schema/attempt-log-enrollment.json", {"project_id": project_id})
+    atomic_replace(root / "schema/attempt-log-generation.json", generation)
+    atomic_replace(
+        root / "schema/attempt-log-readiness.json",
+        {
+            "attempt_logs": {
+                "project_id": project_id,
+                "generation": generation["attempt_log_generation"]["generation"],
+                "state": "ready",
+            }
+        },
+    )
+    return True
+
+
 def log_readiness(root: Path, *, read=None) -> dict:
     """Verify the immutable writer fence, Project identity and completed inventory generation."""
     from functools import partial

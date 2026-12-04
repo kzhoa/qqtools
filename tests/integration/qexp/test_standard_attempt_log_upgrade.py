@@ -12,13 +12,30 @@ from qqtools.plugins.qexp.runtime.upgrade import attempt_logs, task_dependencies
 from qqtools.plugins.qexp.runtime.upgrade.attempt_logs import StandardAttemptLogsMigration
 from qqtools.plugins.qexp.runtime.upgrade.framework import MigrationRegistry, UpgradeCoordinator
 from qqtools.plugins.qexp.scheduler import claim_task
+from tests.helpers.qexp.legacy_attempt_logs import restore_pre_bridge_log_layout
 
 pytestmark = pytest.mark.integration
+
+
+def test_new_project_log_inventory_starts_ready_and_reinit_preserves_invalidation(tmp_path):
+    cfg = init_shared_root(tmp_path / ".qexp", "owner", runtime_root=tmp_path / "runtime")
+    proof = log_readiness(cfg.shared_root)
+    assert proof["state"] == "ready"
+    task = submit(cfg, ["true"])
+    attempt = claim_task(cfg, task.task_id, [0])
+    path = attempt_path(cfg.shared_root, task.task_id, attempt.attempt_number)
+    record = read_json(path)
+    record["attempt"]["process"]["log_references"] = [str(tmp_path / "private.log")]
+    atomic_replace(path, record)
+
+    init_shared_root(cfg.shared_root, cfg.machine_name, runtime_root=cfg.runtime_root)
+    assert log_readiness(cfg.shared_root)["reason"] == "inventory_generation_mismatch"
 
 
 def test_log_inventory_fences_all_historical_references_and_invalidates_before_publication(tmp_path, monkeypatch):
     # QQTOOLS-COMPAT-0028: mixed source and bridge registrations.
     cfg = init_shared_root(tmp_path / ".qexp", "owner", runtime_root=tmp_path / "runtime")
+    restore_pre_bridge_log_layout(cfg)
     runtime = MachineRuntime(tmp_path / "machine")
     binding = runtime.add_binding(cfg.shared_root, cfg.machine_name)
     task = submit(cfg, ["true"])
@@ -98,6 +115,7 @@ def test_inventory_continues_when_cleanup_unlinks_a_selected_attempt(tmp_path, m
     from qqtools.plugins.qexp.runtime.upgrade.contracts import UpgradeStorage
 
     cfg = init_shared_root(tmp_path / ".qexp", "owner", runtime_root=tmp_path / "runtime")
+    restore_pre_bridge_log_layout(cfg)
     MachineRuntime(tmp_path / "machine").add_binding(cfg.shared_root, cfg.machine_name)
     registration = cfg.shared_root / "machines/owner/registration.json"
     document = read_json(registration)
@@ -164,6 +182,7 @@ def test_owner_recovers_terminal_log_without_overwriting_conflicts(tmp_path, mon
     from qqtools.plugins.qexp.legacy_standard_logs import migrate_terminal_standard_log
 
     cfg = init_shared_root(tmp_path / ".qexp", "owner", runtime_root=tmp_path / "runtime")
+    restore_pre_bridge_log_layout(cfg)
     task = submit(cfg, ["true"])
     attempt = claim_task(cfg, task.task_id, [0])
     path = attempt_path(cfg.shared_root, task.task_id, attempt.attempt_number)
@@ -259,6 +278,7 @@ def test_writer_floor_rescans_a_large_roster_and_blocks_unverified_new_slots(tmp
     from qqtools.plugins.qexp.runtime.registration_protocol import BRIDGE_REGISTRATION_PROTOCOL
 
     cfg = init_shared_root(tmp_path / ".qexp", "owner", runtime_root=tmp_path / "runtime")
+    restore_pre_bridge_log_layout(cfg)
     runtime = MachineRuntime(tmp_path / "machine")
     runtime.add_binding(cfg.shared_root, cfg.machine_name)
     machines = cfg.shared_root / "machines"

@@ -22,7 +22,7 @@ from qqtools.plugins.qexp.cli.entrypoint import main
 from qqtools.plugins.qexp.cli.parser import build_parser
 from qqtools.plugins.qexp.commands import plumbing as plumbing_commands
 from qqtools.plugins.qexp.commands.group import create_group
-from qqtools.plugins.qexp.gpu_policy import set_gpu_policy
+from qqtools.plugins.qexp.gpu_policy import GpuDiscovery, set_gpu_policy
 from qqtools.plugins.qexp.layout import load_root_config, project_id, shared_attempt_log_path
 from qqtools.plugins.qexp.lease import ClockObservation
 from qqtools.plugins.qexp.runtime.observation.projection import inspect_observation, observation_path
@@ -438,6 +438,10 @@ def test_reservations_report_gpu_and_cpu_occupancy_without_writes(
     runtime_root = workspace["runtime_root"]
     selected_project_id = project_id(cfg.shared_root)
 
+    monkeypatch.setattr(
+        "qqtools.plugins.qexp.gpu_policy.discover_gpu_inventory", lambda: GpuDiscovery((0, 1, 2), "available")
+    )
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     set_gpu_policy(workspace["runtime"], (0, 1, 2))
     active_reservation = reserve(
         runtime_root,

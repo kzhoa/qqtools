@@ -30,6 +30,7 @@ from qqtools.plugins.qexp.runtime.upgrade.machine import (
     discover_registered_upgrades,
     inspect_registered_upgrades,
 )
+from tests.helpers.qexp.legacy_attempt_logs import restore_pre_bridge_log_layout
 from tests.helpers.qexp_discovery import isolated_group
 
 pytestmark = pytest.mark.integration
@@ -740,6 +741,7 @@ def test_released_manifest_before_ready_bootstrap_is_recognized_exactly(tmp_path
             "registration-replacement-v1",
             "group-working-set-v1",
             "idle-job-activation-writers-v1",
+            "standard-attempt-logs-v1",
         }
     ]
     path = cfg.shared_root / "operations/upgrades/protocol-manifest.json"
@@ -795,6 +797,7 @@ def test_released_false_positive_journal_reconciles_only_proven_terminal_state(t
             "registration-replacement-v1",
             "group-working-set-v1",
             "idle-job-activation-writers-v1",
+            "standard-attempt-logs-v1",
         }
     ]
     manifest["upgrade_protocol_manifest"]["schema_digest"] = production._digest(original)
@@ -1043,6 +1046,7 @@ def test_late_legacy_migration_keeps_its_canonical_journal_during_log_enrollment
     from qqtools.plugins.qexp.runtime.upgrade.attempt_logs import StandardAttemptLogsMigration
 
     cfg = _config(tmp_path)
+    restore_pre_bridge_log_layout(cfg)
     monkeypatch.setattr(attempt_logs, "__version__", "1.3.35")
     registry = MigrationRegistry([StandardAttemptLogsMigration()])
     coordinator = UpgradeCoordinator(cfg, registry=registry)
