@@ -125,6 +125,7 @@ def test_legacy_metadata_requires_migration_without_touching_unrelated_resources
         initialize_machine_project(bootstrap_common, env=env)
         record = json.loads(record_path.read_text(encoding="utf-8"))
         record["machine"].pop("agent_runtime")
+        record["machine"]["runtime_root"] = str(runtime_root)
         record_path.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
         original_legacy_record = record_path.read_bytes()
         legacy_reservation_path.parent.mkdir(parents=True, exist_ok=True)
@@ -186,23 +187,32 @@ def test_legacy_metadata_requires_migration_without_touching_unrelated_resources
         assert record_path.read_bytes() == original_legacy_record
         assert not (shared_root / "machines" / "gpu-2" / "machine.json").exists()
 
-        migrated = jrun(
-            [
-                "qexp",
-                "admin",
-                "migrate",
-                "agent",
-                "--project",
-                str(shared_root),
-                "--machine",
-                "gpu-1",
-                "--runtime-root",
-                str(runtime_root),
-                "--machine-runtime-root",
-                str(machine_runtime_root),
-            ],
-            env=env,
-        )
+        migrate_args = [
+            "qexp",
+            "admin",
+            "migrate",
+            "agent",
+            "--project",
+            str(shared_root),
+            "--machine",
+            "gpu-1",
+            "--runtime-root",
+            str(runtime_root),
+            "--machine-runtime-root",
+            str(machine_runtime_root),
+        ]
+        registration_path = record_path.with_name("registration.json")
+        competing = run([*migrate_args, "--format=json"], env=env, check=False)
+        assert competing.returncode != 0
+        assert "active competing authority" in json.loads(competing.stdout)["error"]["message"]
+        assert record_path.read_bytes() == original_legacy_record
+        assert legacy_reservation_path.exists() and legacy_evidence_path.exists()
+        assert unrelated_reservation_path.read_bytes() == original_unrelated_reservation
+
+        registration = json.loads(registration_path.read_text(encoding="utf-8"))
+        registration["registration"]["eligibility_expires_at"] = "2000-01-01T00:00:00Z"
+        registration_path.write_text(json.dumps(registration), encoding="utf-8")
+        migrated = jrun(migrate_args, env=env)
         assert migrated["action"] == "project_migrated"
         assert migrated["enabled"] is True
         assert record_path.read_bytes() != original_legacy_record

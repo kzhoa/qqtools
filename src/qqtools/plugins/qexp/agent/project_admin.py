@@ -6,31 +6,23 @@ import os
 import shlex
 import signal
 import time
-import uuid
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 from ..config_types import RootConfig
-from ..layout import (
-    load_machine_record,
-    load_machine_registration,
-    load_root_config,
-    runtime_pid_path,
-    save_machine_registration,
-)
+from ..layout import load_machine_record, load_machine_registration, load_root_config, runtime_pid_path
 from ..legacy_agent import get_agent_status
 from ..machine_config import is_legacy_agent_project, save_machine_config
 from ..runtime.authority_scan import is_path_present, iter_evidence_files, validate_evidence_path
 from ..runtime.locks import exclusive
 from ..runtime.paths import local_paths
 from ..runtime.records import utc_now, validate_identifier
-from ..runtime.registration_protocol import assert_name_unreserved, convert_registration
 from ..runtime.resources.idle_job import advance_idle_job_demand, idle_job_guard
 from ..runtime.responsibility_store import DurableIO
 from ..runtime.store import atomic_replace, read_json
 from .context import MachineRuntime, ProjectBinding, default_machine_runtime_root
-from .helpers import _active_machine_identity, _pid_start_time_ticks
+from .helpers import _pid_start_time_ticks
 
 
 @dataclass(frozen=True, slots=True)
@@ -457,58 +449,13 @@ def _migrate_project_binding(machine_runtime: MachineRuntime, cfg: RootConfig, *
                 _save_migration_state(
                     machine_runtime, provisional, cfg, state="preparing_binding", prepared_at=prepared_at
                 )
-        try:
-            binding = machine_runtime.add_binding(
-                cfg.shared_root,
-                cfg.machine_name,
-                enabled=False,
-                adopt_existing=True,
-                is_legacy_import=True,
-            )
-        except ValueError as exc:
-            # A bootstrap runtime may have registered this legacy project before
-            # migration selected the machine runtime used today.  If that owner
-            # has no verified live agent, fence its stale registration and retry
-            # adoption.  A live owner remains a competing authority and is
-            # rejected by the normal registration guard.
-            if "active competing authority" not in str(exc):
-                raise
-            # The rejected binding attempt deliberately retains its transaction so the
-            # next registration mutation can restore the exact pre-attempt state. Complete
-            # that rollback before fencing the stale owner; otherwise the retry below would
-            # restore the active registration after we supersede it.
-            with machine_runtime.registry_guard():
-                machine_runtime._rollback_registration_transaction()
-            registration = load_machine_registration(cfg).get("registration", {})
-            owner_root = registration.get("runtime_root") if isinstance(registration, dict) else None
-            generation = registration.get("generation") if isinstance(registration, dict) else None
-            if not isinstance(owner_root, str) or not isinstance(generation, str):
-                raise
-            owner_runtime = MachineRuntime(owner_root)
-            if _active_machine_identity(owner_runtime) is not None:
-                raise
-            with machine_runtime._registration_guard(cfg):
-                raw_current = load_machine_registration(cfg)
-                current = raw_current.get("registration") if isinstance(raw_current, dict) else None
-                if not isinstance(current, dict) or current.get("generation") != generation:
-                    raise
-                assert_name_unreserved(cfg)
-                current = convert_registration(current, current["project_id"], cfg)
-                current.update(
-                    {
-                        "state": "superseded",
-                        "superseded_by_generation": uuid.uuid4().hex,
-                        "updated_at": utc_now(),
-                    }
-                )
-                save_machine_registration(cfg, {"registration": current})
-            binding = machine_runtime.add_binding(
-                cfg.shared_root,
-                cfg.machine_name,
-                enabled=False,
-                adopt_existing=True,
-                is_legacy_import=True,
-            )
+        binding = machine_runtime.add_binding(
+            cfg.shared_root,
+            cfg.machine_name,
+            enabled=False,
+            adopt_existing=True,
+            is_legacy_import=True,
+        )
         _save_migration_state(machine_runtime, binding, cfg, state="prepared", prepared_at=prepared_at)
     else:
         binding = existing

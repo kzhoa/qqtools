@@ -77,6 +77,10 @@ def _is_path_present(path: Path) -> bool:
     return True
 
 
+class _CompetingRegistration(ValueError):
+    """Refused a new binding before changing the existing registration."""
+
+
 class MachineRegistration:
     """Own durable machine registration and project binding mutations."""
 
@@ -646,9 +650,9 @@ class MachineRegistration:
                     raise ValueError(f"project root {binding.shared_root} is already registered.")
                 self.save_registry_locked(revision + 1, [*bindings, binding])
                 self.paths["registration_transaction"].unlink(missing_ok=True)
-            except Exception:
-                # Keep the durable transaction for the next registration attempt to
-                # inspect and roll back after all nested locks have been released.
+            except _CompetingRegistration:
+                # No mutation needs rollback. A later retry must see the owner's current lease.
+                self.paths["registration_transaction"].unlink(missing_ok=True)
                 raise
         return binding, True
 
@@ -730,7 +734,7 @@ class MachineRegistration:
                     f"generation {registration['generation']!r} ({state}); explicit --adopt-existing is required."
                 )
             if state == "eligible":
-                raise ValueError(
+                raise _CompetingRegistration(
                     f"logical machine name {cfg.machine_name!r} still has active competing authority "
                     f"in generation {registration['generation']!r}; adoption is not safe."
                 )

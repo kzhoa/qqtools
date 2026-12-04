@@ -549,7 +549,13 @@ def test_decisive_check_survives_optional_write_failure_and_recovery(tmp_path, m
         supervisor.tick(gpu_policy=POLICY)
         clock[0] = 60 if running else 59
         if running:
-            _until(supervisor, lambda status: status["state"] == "running")
+
+            def reached_running(status):
+                if status["reason"] == "idle_delay":
+                    clock[0] += 60
+                return status["state"] == "running"
+
+            _until(supervisor, reached_running)
         supervisor.set_demand_observation(
             "unknown", build_demand_observation("launch_handoff_pending"), agent_instance_id="agent-a"
         )

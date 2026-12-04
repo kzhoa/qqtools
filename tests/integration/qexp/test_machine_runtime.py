@@ -700,7 +700,7 @@ def test_migrate_project_imports_legacy_reservation_and_marks_machine_runtime(tm
     assert read_json(record_path)["machine"]["agent_runtime"] == "machine"
 
 
-def test_migrate_project_rolls_back_failed_adoption_before_fencing_stale_owner(
+def test_migrate_project_retries_adoption_only_after_bootstrap_lease_expires(
     tmp_path: Path,
 ) -> None:
     cfg = init_shared_root(
@@ -716,6 +716,14 @@ def test_migrate_project_rolls_back_failed_adoption_before_fencing_stale_owner(
     bootstrap_binding = bootstrap_runtime.add_binding(cfg.shared_root, cfg.machine_name)
     runtime = MachineRuntime(tmp_path / "machine-runtime")
 
+    path = record_path.with_name("registration.json")
+    active = read_json(path)
+    with pytest.raises(ValueError, match="active competing authority"):
+        migrate_project(runtime, cfg)
+    assert read_json(path) == active
+    assert not runtime.paths["registration_transaction"].exists()
+    active["registration"]["eligibility_expires_at"] = "2000-01-01T00:00:00Z"
+    atomic_replace(path, active)
     binding = migrate_project(runtime, cfg)
 
     assert binding.enabled

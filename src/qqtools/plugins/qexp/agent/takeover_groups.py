@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Literal
 
-from ..commands.group import add_confirmed_primary_worker
 from ..config_types import RootConfig
 from ..runtime.paths import machine_project_paths
 from ..runtime.takeover_registration import TakeoverRegistration, takeover_successor_guard
@@ -21,6 +20,8 @@ def apply_takeover_group(
     before_mutation: Callable[[], None],
 ) -> Literal["applied", "stale"]:
     """Apply a Group approval for the observed successor under a current mutation fence."""
+    from ..commands.group import add_confirmed_primary_worker
+
     machine = transition.target.machine_name
     if approval.machine_name != machine:
         raise ValueError("Project takeover Group approval names a different target machine.")

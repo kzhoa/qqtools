@@ -55,7 +55,7 @@ from qqtools.plugins.qexp.runtime.resources.reservations import (
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
 
 
-def test_fresh_worker_import_does_not_load_executor() -> None:
+def test_fresh_worker_import_does_not_load_executor_or_group_commands() -> None:
     source_root = Path(project_io_worker_module.__file__).parents[5]
     script = f"""
 import importlib.abc
@@ -72,6 +72,7 @@ class RejectExecutor(importlib.abc.MetaPathFinder):
 sys.meta_path.insert(0, RejectExecutor())
 import qqtools.plugins.qexp.agent.project_io.worker
 assert "qqtools.plugins.qexp.agent.project_io.executor" not in sys.modules
+assert "qqtools.plugins.qexp.commands.group" not in sys.modules
 """
 
     result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=10, check=False)
