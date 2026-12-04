@@ -18,6 +18,9 @@
 - New qexp Projects start with verified empty Attempt log history. Retrying an
   interrupted legacy agent migration now enables the recovered binding once
   reservation import completes and preserves explicitly disabled inventory entries.
+- qexp now records the required Attempt log writer protocol when a machine
+  first registers with an upgraded Project, avoiding an extra lease publication
+  on the first guarded operation.
 - qneighbor adds the `neighbor_matrix` API and optimizes its CUDA neighbor
   searches. The performance suite covers the Warp and Triton backends.
 
