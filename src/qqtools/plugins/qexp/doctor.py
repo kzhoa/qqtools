@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from .config_types import RootConfig
-from .layout import is_group_ready_members_root, is_task_dependencies_v2_root, validate_root_contract
+from .layout import is_group_ready_members_root, validate_root_contract
 from .lease import clock_capability
 from .runtime.attempt_logs import attempt_may_have_output, shared_log_blocker
 from .runtime.availability import rebuild_deadline_indexes
@@ -19,14 +19,7 @@ from .runtime.locks import schema_lock, schema_reader_lock
 from .runtime.observation.projection import inspect_observation, observation_path
 from .runtime.paths import attempt_path, local_paths, shared_paths, task_path
 from .runtime.process_evidence import ProcessEvidence, inspect_group_identity
-from .runtime.ready import (
-    READY_BUILD_PAGE_SIZE,
-    mark_ready_index_degraded,
-    parse_ready_reason,
-    read_ready_index_state,
-    read_ready_index_status,
-    ready_task_projection_issue,
-)
+from .runtime.ready import read_ready_index_state, read_ready_index_status, ready_task_projection_issue
 from .runtime.ready.group_members import (
     GROUP_MEMBER_PAGE_SIZE,
     group_ready_members_state,
@@ -48,19 +41,6 @@ _TASK_OBSERVATION_INSTRUCTIONS = (
     "Paginated list unavailable until the global agent completes the background build; "
     "qexp admin repair --project PATH requests a rebuild on a damaged index."
 )
-
-
-def _cleaned_task_ids(cfg: RootConfig) -> set[str]:
-    cleaned: set[str] = set()
-    for path in iter_json(shared_paths(cfg.shared_root)["cleanup"]):
-        try:
-            operation = read_json(path).get("cleanup", {})
-        except (OSError, ValueError):
-            continue
-        task_id = operation.get("task_id")
-        if task_id and operation.get("state") in {"preparing", "waiting_ack", "completed"}:
-            cleaned.add(task_id)
-    return cleaned
 
 
 def _issue(issues: list[dict[str, Any]], code: str, path: Any, severity: str, message: str | None = None) -> None:
@@ -89,6 +69,12 @@ def _records_by_stem(
         except (OSError, ValueError) as exc:
             _issue(issues, invalid_code, path, "high", str(exc))
     return records
+
+
+def _operation_paths(paths: dict[str, Path], kind: str) -> list[Path]:
+    records = {path.name: path for path in iter_json(paths[kind])}
+    records.update((path.name, path) for path in iter_json(paths[f"{kind}_active"]))
+    return list(records.values())
 
 
 def verify_integrity(
@@ -139,7 +125,7 @@ def verify_integrity(
             shared_paths(cfg.shared_root)["ready_group_members"] / "state.json",
             "high",
         )
-    dependency_projection = inspect_projection(cfg) if is_task_dependencies_v2_root(cfg) else {"state": "legacy"}
+    dependency_projection = inspect_projection(cfg)
     if dependency_projection.get("state") in {"missing", "degraded", "malformed", "building"}:
         _issue(
             issues,
@@ -149,7 +135,6 @@ def verify_integrity(
             dependency_projection.get("failure_reason") or dependency_projection.get("reason"),
         )
     paths = shared_paths(cfg.shared_root)
-    cleaned = _cleaned_task_ids(cfg)
     submissions = _records_by_stem(paths["submissions"], "submission", issues, "submission_invalid")
     with schema_reader_lock(cfg.shared_root):
         groups_root = group_directory(cfg.shared_root)
@@ -219,12 +204,22 @@ def verify_integrity(
     elif member_state == "building":
         member_verification = {"state": "building", "reason": "projection_rebuild"}
     deadline_task_ids: set[str] = set()
-    for deadline_path in iter_json(paths["offer_deadlines"]):
+    for deadline_path in paths["offer_deadlines"].glob("*.json"):
         if deadline_path == paths["offer_deadlines_migration"]:
             continue
         try:
-            deadline = read_json(deadline_path).get("offer_deadline", {})
-        except (OSError, ValueError) as exc:
+            source = deadline_path
+            if deadline_path.is_symlink():
+                source = deadline_path.resolve(strict=True)
+                relative = source.relative_to(paths["offer_deadlines_active"])
+                if len(relative.parts) != 3 or source.name != deadline_path.name:
+                    raise ValueError("deadline locator does not identify its active record")
+            if not source.is_file():
+                continue
+            deadline = read_json(source).get("offer_deadline")
+            if not isinstance(deadline, dict):
+                raise ValueError("missing offer_deadline object")
+        except (OSError, RuntimeError, ValueError) as exc:
             _issue(issues, "offer_deadline_index_invalid", deadline_path, "high", str(exc))
             continue
         task_id = deadline.get("task_id")
@@ -232,18 +227,23 @@ def verify_integrity(
             deadline_task_ids.add(task_id)
         if task_id != deadline_path.stem or not task_path(cfg.shared_root, str(task_id)).exists():
             _issue(issues, "offer_deadline_index_stale", deadline_path, "high")
-    for cleanup_path in iter_json(paths["cleanup"]):
+    cleaned: set[str] = set()
+    for cleanup_path in _operation_paths(paths, "cleanup"):
         try:
-            cleanup = read_json(cleanup_path).get("cleanup", {})
+            cleanup = read_json(cleanup_path).get("cleanup")
+            if not isinstance(cleanup, dict):
+                raise ValueError("missing cleanup object")
         except (OSError, ValueError) as exc:
             _issue(issues, "cleanup_operation_invalid", cleanup_path, "high", str(exc))
             continue
         task_id = cleanup.get("task_id")
-        if not task_id:
+        if not isinstance(task_id, str) or not task_id:
             _issue(issues, "cleanup_operation_invalid", cleanup_path, "high")
             continue
         task_exists = task_path(cfg.shared_root, task_id).exists()
-        if cleanup.get("state") == "preparing" and not task_exists:
+        if cleanup.get("state") in {"preparing", "waiting_ack", "completed"}:
+            cleaned.add(task_id)
+        if cleanup.get("state") in {"preparing", "waiting_ack"} and not task_exists:
             _issue(issues, "cleanup_operation_incomplete", cleanup_path, "high")
         elif cleanup.get("state") == "completed" and task_exists:
             _issue(issues, "cleanup_completed_task_present", cleanup_path, "critical")
@@ -368,9 +368,11 @@ def verify_integrity(
             operation_file = paths["group_control"] / f"{barrier['operation_id']}.json"
             if not operation_file.exists():
                 _issue(issues, "group_barrier_operation_missing", operation_file, "critical", name)
-    for operation_path in iter_json(paths["group_control"]):
+    for operation_path in _operation_paths(paths, "group_control"):
         try:
-            control = read_json(operation_path).get("group_control", {})
+            control = read_json(operation_path).get("group_control")
+            if not isinstance(control, dict):
+                raise ValueError("missing group_control object")
         except (OSError, ValueError) as exc:
             _issue(issues, "group_control_invalid", operation_path, "high", str(exc))
             continue
@@ -380,9 +382,11 @@ def verify_integrity(
         barriers = group_data["group"].get("cancellation_barriers", []) if group_data else []
         if not any(item.get("operation_id") == control.get("operation_id") for item in barriers):
             _issue(issues, "cancellation_operation_barrier_missing", operation_path, "critical")
-    for operation_path in iter_json(paths["availability"]):
+    for operation_path in _operation_paths(paths, "availability"):
         try:
-            operation = read_json(operation_path).get("availability_operation", {})
+            operation = read_json(operation_path).get("availability_operation")
+            if not isinstance(operation, dict):
+                raise ValueError("missing availability_operation object")
         except (OSError, ValueError) as exc:
             _issue(issues, "availability_operation_invalid", operation_path, "high", str(exc))
             continue

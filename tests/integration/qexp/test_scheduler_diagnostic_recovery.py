@@ -218,11 +218,7 @@ def test_running_agent_packs_existing_history_and_reports_worker_start_cost(proj
                 maintenance=True,
             )
 
-    # QQTOOLS-COMPAT-0026: restart with the unmarked index written by 1.3.34.
     index_path = store.paths["scheduler_diagnostics_history_index"]
-    index = read_json(index_path)
-    del index["diagnostics"]["layout_version"]
-    index_path.write_text(json.dumps(index))
     page = store.history_view(limit=1)
     _cli_json(capsys, "agent", "restart")
     directory = store.paths["scheduler_diagnostics_history_segments"]

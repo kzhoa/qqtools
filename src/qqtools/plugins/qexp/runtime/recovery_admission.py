@@ -23,7 +23,7 @@ from .registration_protocol import RECOVERY_PROTOCOL, has_recovery_protocol
 from .responsibility_store import DurableIO
 from .store import atomic_replace, read_json
 from .upgrade.framework import UpgradeCoordinator, pending_upgrade_requires_completion
-from .upgrade.production import UpgradeJournalMigration
+from .upgrade.production import upgrade_journal_manifest_ready
 
 if TYPE_CHECKING:
     from ..agent.bindings import ProjectBinding
@@ -43,7 +43,7 @@ class RecoveryPreparation:
 
 
 def _upgrade_blocker(cfg: RootConfig) -> str | None:
-    if UpgradeJournalMigration().is_applicable(cfg):
+    if not upgrade_journal_manifest_ready(cfg):
         return "upgrade_manifest_not_ready"
     status = UpgradeCoordinator(cfg).status()
     if pending_upgrade_requires_completion(status):

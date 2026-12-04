@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
-import os
 import stat
 from pathlib import Path
 from typing import Any, Iterator, Literal
 
 from .directory_capture import read_directory_entry
-from .locks import schema_lock
 from .paths import local_paths, shared_paths
 from .store import atomic_replace, read_json
 
@@ -153,15 +151,13 @@ def iter_active_operation_paths(
     kind: ActiveOperationKind,
     *,
     limit: int = 64,
-    include_legacy: bool = False,
     cursor: dict[str, Any] | None = None,
     strict_active_files: bool = False,
 ) -> Iterator[Path]:
-    """Stream a bounded page of active truths and retained legacy operations."""
+    """Stream a bounded page of active operations and checkpoint the directory cursor."""
     if type(limit) is not int or limit <= 0:
         raise ValueError("active operation limit must be a positive integer.")
     active = shared_paths(cfg.shared_root)[_active_key(kind)]
-    archive = shared_paths(cfg.shared_root)[kind]
     if cursor is None:
         cursor_path = local_paths(cfg.runtime_root)["maintenance_cursors"] / f"{kind}.json"
         try:
@@ -172,25 +168,17 @@ def iter_active_operation_paths(
         cursor_record = cursor
     if not isinstance(cursor_record, dict) or cursor_record.get("kind") not in {None, kind}:
         cursor_record = {}
-    lane = cursor_record.get("lane", "active")
-    if lane not in {"active", "legacy"}:
-        lane = "active"
     active_offset = cursor_record.get("active_offset", 0)
-    legacy_offset = cursor_record.get("legacy_offset", 0)
     cycle = cursor_record.get("cycle", 0)
     if type(active_offset) is not int or active_offset < 0:
         active_offset = 0
-    if type(legacy_offset) is not int or legacy_offset < 0:
-        legacy_offset = 0
     if type(cycle) is not int or cycle < 0:
         cycle = 0
 
     def save_cursor() -> None:
         value = {
             "kind": kind,
-            "lane": lane,
             "active_offset": active_offset,
-            "legacy_offset": legacy_offset,
             "cycle": cycle,
         }
         if cursor is None:
@@ -199,71 +187,30 @@ def iter_active_operation_paths(
             cursor.clear()
             cursor.update(value)
 
-    yielded = 0
-    examined_entries = 0
-    lane_transitions = 0
-    while yielded < limit and examined_entries < limit:
-        directory = active if lane == "active" else archive
-        offset = active_offset if lane == "active" else legacy_offset
-        if not directory.is_dir():
-            name, next_offset = None, offset
+    for index in range(limit):
+        if active.is_dir():
+            name, next_offset = read_directory_entry(active, active_offset)
         else:
-            name, next_offset = read_directory_entry(directory, offset)
+            name = None
         if name is None:
-            if lane == "active" and include_legacy:
-                lane = "legacy"
-                legacy_offset = 0
-                save_cursor()
-                lane_transitions += 1
-                if lane_transitions <= 1:
-                    continue
-                break
-            if lane == "legacy":
-                lane = "active"
-                active_offset = 0
-                cycle += 1
-                save_cursor()
-                lane_transitions += 1
-                if yielded == 0 and lane_transitions <= 2:
-                    continue
-                break
+            restart = cursor is None and index == 0 and active_offset != 0
             active_offset = 0
             cycle += 1
             save_cursor()
-            lane_transitions += 1
-            if yielded == 0 and lane_transitions <= 1:
-                continue
-            break
+            if restart:
+                name, next_offset = read_directory_entry(active, 0) if active.is_dir() else (None, 0)
+            if name is None:
+                break
 
-        examined_entries += 1
-        if lane == "active":
-            active_offset = next_offset
-        else:
-            legacy_offset = next_offset
+        active_offset = next_offset
         save_cursor()
         if not name.endswith(".json"):
             continue
-        path = directory / name
-        if lane == "active":
-            if strict_active_files and not stat.S_ISREG(path.lstat().st_mode):
-                raise ValueError("active operation must be a regular non-symlink file")
-            if path.is_file():
-                yielded += 1
-                yield path
-            continue
-        if path.is_symlink() or not path.is_file():
-            continue
-        # Stable aliases and interrupted-import copies refer to active truth.
-        if (active / name).exists():
-            continue
-        try:
-            record = read_json(path)
-        except (OSError, KeyError, TypeError, ValueError):
-            continue
-        if _operation_is_terminal(kind, record):
-            continue
-        yielded += 1
-        yield path
+        path = active / name
+        if strict_active_files and not stat.S_ISREG(path.lstat().st_mode):
+            raise ValueError("active operation must be a regular non-symlink file")
+        if path.is_file():
+            yield path
 
 
 def _operation_state(kind: ActiveOperationKind, record: dict) -> object:
@@ -295,30 +242,3 @@ def _operation_is_terminal(kind: ActiveOperationKind, record: dict) -> bool:
     if kind == "group_control" and record.get(kind, {}).get("operation_type") == "worker_remove_v2":
         return state == "superseded"
     return False
-
-
-def migrate_legacy_active_operations(cfg: object) -> None:
-    """Perform the one-time schema-6 active-layout split under the schema lock."""
-    migration = shared_paths(cfg.shared_root)["operations_migration"]
-    if migration.exists():
-        return
-    with schema_lock(cfg.shared_root):
-        if migration.exists():
-            return
-        for kind in ("availability", "group_control", "cleanup"):
-            directory = shared_paths(cfg.shared_root)[kind]
-            with os.scandir(directory) as entries:
-                for entry in entries:
-                    if entry.is_symlink() or not entry.is_file() or not entry.name.endswith(".json"):
-                        continue
-                    path = Path(entry.path)
-                    try:
-                        record = read_json(path)
-                    except (OSError, KeyError, TypeError, ValueError):
-                        continue
-                    if _operation_is_terminal(kind, record):
-                        continue
-                    active = active_operation_path(cfg, kind, path.stem)
-                    atomic_replace(active, record)
-                    path.unlink(missing_ok=True)
-        atomic_replace(migration, {"active_operations": {"version": 1}})

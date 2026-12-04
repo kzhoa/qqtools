@@ -16,18 +16,6 @@ from tests.helpers.qexp_discovery import isolated_group
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
 
 
-@pytest.fixture(autouse=True)
-def target_writer(monkeypatch):
-    monkeypatch.setattr(activation, "__version__", "1.3.22")
-
-
-def activate(cfg) -> None:
-    for _ in range(20_000):
-        if activation.advance_group_service_activation(cfg)["state"] == "active":
-            return
-    raise AssertionError("Group service activation did not converge")
-
-
 @pytest.mark.parametrize(
     "history",
     [
@@ -39,7 +27,7 @@ def activate(cfg) -> None:
 )
 def test_active_locator_work_is_independent_of_retained_group_history(tmp_path, history):
     cfg = isolated_group(tmp_path, tail=0)
-    activate(cfg)
+    assert activation.is_group_service_active(cfg.shared_root)
     populate_settled_group_history(cfg, history)
     before = process_resources()
     with group_writer_lock(cfg, "experiment"):
@@ -54,7 +42,7 @@ def test_active_locator_work_is_independent_of_retained_group_history(tmp_path, 
 @pytest.mark.stress
 def test_one_hundred_thousand_locator_lifecycles_keep_process_resources_bounded(tmp_path):
     cfg = isolated_group(tmp_path, tail=0)
-    activate(cfg)
+    assert activation.is_group_service_active(cfg.shared_root)
     baseline = process_resources()
     samples = []
     with group_writer_lock(cfg, "experiment"):

@@ -10,7 +10,7 @@ from qqtools.plugins.qexp import batch_submit, init_shared_root, submit
 from qqtools.plugins.qexp.commands.group import create_group
 from qqtools.plugins.qexp.commands.task import retry
 from qqtools.plugins.qexp.observer import inspect_task
-from qqtools.plugins.qexp.runtime.paths import submission_path, task_path
+from qqtools.plugins.qexp.runtime.paths import group_path, submission_path, task_path
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
 from qqtools.plugins.qexp.runtime.submission import IdempotencyConflict
 from qqtools.plugins.qexp.scheduler import claim_task, fail_attempt
@@ -88,7 +88,7 @@ tasks:
         {"task_id": "task-cli-default", "tmux_override": True},
         {"task_id": "task-explicit-true", "tmux_override": True},
     ]
-    group = read_json(cfg.shared_root / "groups" / "study.json")["group"]
+    group = read_json(group_path(cfg.shared_root, "study"))["group"]
     assert "tmux" not in group
     assert "tmux_override" not in group
 

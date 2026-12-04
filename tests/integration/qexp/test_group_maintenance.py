@@ -13,9 +13,18 @@ from qqtools.plugins.qexp.runtime.group_namespace import group_authority_identit
 from qqtools.plugins.qexp.runtime.operation_store import archive_operation, write_active_operation
 from qqtools.plugins.qexp.runtime.paths import shared_paths, submission_path
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
-from tests.helpers.qexp_discovery import discover_group, isolated_group, source_file
+from tests.helpers.qexp_discovery import discover_group, isolated_group
+from tests.helpers.qexp_discovery import source_file as write_source_file
 
 pytestmark = pytest.mark.integration
+
+
+def source_file(path, **fields):
+    from qqtools.plugins.qexp.runtime.group_discovery.discovery import publish_submission_debt
+
+    write_source_file(path, **fields)
+    publish_submission_debt(path.parents[2], "experiment", fields["operation"])
+    return path
 
 
 def journal_with_events(cfg, count=4, *, unresolved=None):
@@ -297,11 +306,11 @@ def test_confirmed_source_audit_reclaimed_but_member_proof_survives_restart(tmp_
 
 def test_source_cleanup_handoff_failure_keeps_recovery_locator(tmp_path, monkeypatch):
     from qqtools.plugins.qexp.runtime.group_discovery import maintenance as module
-    from qqtools.plugins.qexp.runtime.group_discovery.service import GroupDiscoveryService
+    from qqtools.plugins.qexp.runtime.group_discovery.discovery import GroupDiscoveryService
 
     cfg = isolated_group(tmp_path)
     source_file(submission_path(cfg.shared_root, "batch"), operation="batch")
-    owner = GroupDiscoveryService(cfg.shared_root, "experiment")
+    owner = GroupDiscoveryService(cfg.shared_root, "experiment", locator_generation=1)
     original = module.enqueue_source_cleanup
 
     def crash(*args, **kwargs):
@@ -379,7 +388,7 @@ def test_real_cancel_then_removal_converge_while_maintenance_runs(tmp_path, adva
     try:
         for _ in range(500):
             owner.advance()
-            reconcile_group_cancel_operations(cfg, "experiment", include_legacy=False)
+            reconcile_group_cancel_operations(cfg, "experiment")
             controls = [
                 read_json(locate_operation_path(cfg, "group_control", key))["group_control"]
                 for key in (removal, cancellation)

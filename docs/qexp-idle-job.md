@@ -65,7 +65,7 @@ then forces termination after the configured timeout. Uncertain cleanup keeps
 training blocked; it does not silently release ownership.
 
 ```sh
-qexp agent config idle-job disable
+qexp agent config idle-job set --disable
 qexp agent stop
 ```
 

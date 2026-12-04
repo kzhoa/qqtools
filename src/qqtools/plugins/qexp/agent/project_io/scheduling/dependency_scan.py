@@ -10,7 +10,6 @@ from contextlib import closing
 from pathlib import Path
 
 from ....config_types import RootConfig
-from ....layout import is_task_dependencies_v2_root
 from ....runtime.dependencies import DependencyGate, _dependency_edge
 from ....runtime.records import TaskRecord
 from ....runtime.work_budget import SliceBudget
@@ -76,19 +75,14 @@ class DependencyScan:
         ids = task.depends_on_task_ids
         if not ids:
             return DependencyGate("ready")
-        # The first edge needs the schema lookup as well as prerequisite truth.
-        # Admit that complete record before starting its shared I/O.
-        if not self.budget.can_start_record(operations=3):
-            return DependencyGate("pending")
-        self.budget.consume_record(operations=3)
-        is_v2 = is_task_dependencies_v2_root(self.cfg)
-        if not is_v2 and task.group_name is None:
-            return DependencyGate("invalid")
         # Charge both the Task read and its potential cleanup lookup.
+        if not self.budget.can_start_record(operations=2):
+            return DependencyGate("pending")
+        self.budget.consume_record(operations=2)
         if len(ids) == 1:
-            return _dependency_edge(self.cfg, task, ids[0], is_v2)
+            return _dependency_edge(self.cfg, ids[0])
         signature = hashlib.sha256(
-            json.dumps([self.binding, task.task_id, task.meta["revision"], task.ready_generation, is_v2, ids]).encode()
+            json.dumps([self.binding, task.task_id, task.meta["revision"], task.ready_generation, ids]).encode()
         ).hexdigest()
         offset, witness = self.cursors.load(signature, len(ids))
         has_saved_progress = offset > 0
@@ -96,11 +90,11 @@ class DependencyScan:
             if offset == len(ids):
                 # The prefix contains a negative witness. Only fresh negative
                 # evidence can close a demand census.
-                gate = _dependency_edge(self.cfg, task, ids[witness], is_v2)
+                gate = _dependency_edge(self.cfg, ids[witness])
                 if gate.is_ready:
                     gate = DependencyGate("pending")
                 break
-            gate = _dependency_edge(self.cfg, task, ids[offset], is_v2)
+            gate = _dependency_edge(self.cfg, ids[offset])
             offset += 1
             if gate.state == "invalid" or (offset == len(ids) and not gate.is_ready):
                 break

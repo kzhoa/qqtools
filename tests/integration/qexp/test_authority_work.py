@@ -7,6 +7,7 @@ import pytest
 from qqtools.plugins.qexp import init_shared_root, submit
 from qqtools.plugins.qexp.authority import AuthoritySupervisor
 from qqtools.plugins.qexp.runtime import local_exit_reconciliation
+from qqtools.plugins.qexp.runtime.authority_scan import EvidenceScan
 from qqtools.plugins.qexp.runtime.paths import attempt_path, local_paths
 from qqtools.plugins.qexp.runtime.process_evidence import ProcessEvidence
 from qqtools.plugins.qexp.runtime.records import utc_now
@@ -649,8 +650,6 @@ def test_capacity_discovery_progresses_across_more_than_256_attempts(tmp_path, m
 
 @pytest.mark.parametrize("is_outage", [False, True])
 def test_capacity_discovery_keeps_cpu_progress_when_gpu_scan_fails(tmp_path, monkeypatch, is_outage):
-    from qqtools.plugins.qexp import authority
-
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
     _task, attempt = _registration(cfg)
     _finish(cfg, attempt)
@@ -666,14 +665,14 @@ def test_capacity_discovery_keeps_cpu_progress_when_gpu_scan_fails(tmp_path, mon
         atomic_replace(paths["cpu_active"] / f"malformed-{number}.json", {"reservation": {}})
     supervisor = AuthoritySupervisor(cfg, work_limit=64)
     supervisor.recover_startup()
-    original_take = authority.EvidenceScan.take
+    original_take = EvidenceScan.take
 
     def failed_gpu(scan, limit):
         if scan.directory == paths["active"]:
             raise OSError("GPU inventory unavailable")
         return original_take(scan, limit)
 
-    monkeypatch.setattr(authority.EvidenceScan, "take", failed_gpu)
+    monkeypatch.setattr(EvidenceScan, "take", failed_gpu)
     try:
         for _ in range(8):
             if is_outage:
@@ -985,7 +984,7 @@ def test_outage_capacity_discovery_ignores_history_and_serves_both_lanes(tmp_pat
     for number in range(history_count):
         atomic_replace(paths["observations"] / f"settled-{number}.json", {"exit_observation": {}})
     supervisor = AuthoritySupervisor(cfg)
-    original_take = authority.EvidenceScan.take
+    original_take = EvidenceScan.take
     original_scandir = os.scandir
     visited = []
 
@@ -1004,7 +1003,7 @@ def test_outage_capacity_discovery_ignores_history_and_serves_both_lanes(tmp_pat
     try:
         with monkeypatch.context() as guarded:
             guarded.setattr(os, "scandir", active_only)
-            guarded.setattr(authority.EvidenceScan, "take", counted_take)
+            guarded.setattr(EvidenceScan, "take", counted_take)
             guarded.setattr(authority, "load_task", unexpected_shared_access)
             for _ in range(2):
                 visited.clear()

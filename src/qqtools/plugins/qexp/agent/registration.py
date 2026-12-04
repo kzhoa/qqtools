@@ -9,7 +9,6 @@ from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import replace
-from datetime import datetime, timezone
 from pathlib import Path
 from threading import RLock
 from typing import Any
@@ -23,7 +22,6 @@ from ..layout import (
     load_root_config,
     save_machine_record,
     save_machine_registration,
-    validate_legacy_agent_import,
 )
 from ..lease import lease_expiry, load_lease_policy
 from ..runtime.locks import exclusive, machine_lock
@@ -39,23 +37,17 @@ from ..runtime.project_activation_consumers import read_consumer_progress
 from ..runtime.protocol_compatibility import STANDARD_ATTEMPT_LOGS_CAPABILITY
 from ..runtime.records import utc_now
 from ..runtime.registration_authority import (
-    RECOVERY_REGISTRATION_PROTOCOL,
-    RECOVERY_REGISTRATION_VERSION,
-    REGISTRATION_VERSION,
     RegistrationIdentity,
-    observe_registration_renewal,
     publish_recovery_registration_locked,
     registration_state,
     registration_write_guard,
     validate_registration_record,
 )
 from ..runtime.registration_protocol import (
-    BRIDGE_REGISTRATION_PROTOCOL,
     RECOVERY_PROTOCOL,
     REGISTRATION_PROTOCOL,
     TARGET_REGISTRATION_VERSION,
     assert_name_unreserved,
-    convert_registration,
     has_recovery_protocol,
 )
 from ..runtime.responsibility_store import DurableIO
@@ -108,15 +100,6 @@ class MachineRegistration:
     def _assert_no_pending_project_registration(self) -> None:
         if _is_path_present(self._pending_project_registration_path()):
             raise RuntimeError("pending Project registration replacement")
-
-    def prepare_registry_locked(self) -> None:
-        """QQTOOLS-COMPAT-0024: retain the exact roster while upgrading its envelope."""
-        if not _is_path_present(self.paths["registry"]):
-            return
-        value = read_json(self.paths["registry"])
-        revision, bindings = self._decode_registry(value)
-        if value["registry"]["version"] < REGISTRY_VERSION:
-            self.save_registry_locked(revision, list(bindings))
 
     @contextmanager
     def registry_guard(self, *, blocking: bool = True) -> Iterator[bool]:
@@ -344,8 +327,11 @@ class MachineRegistration:
         value = read_json(path).get("registration_transaction")
         if not isinstance(value, dict):
             raise RuntimeError("machine registration transaction is malformed.")
-        if "version" in value and (type(value["version"]) is not int or value["version"] != 2):
-            raise RuntimeError("machine registration transaction version is unsupported.")
+        if type(value.get("version")) is not int or value["version"] != 2:
+            raise RuntimeError(
+                "machine registration transaction version is unsupported. "
+                "Recover it with the released qqtools 1.3.35 bridge before upgrading."
+            )
         try:
             revision = value["revision"]
             bindings = [ProjectBinding.from_dict(item) for item in value["bindings"]]
@@ -368,7 +354,7 @@ class MachineRegistration:
                 or not isinstance(item.get("machine_name"), str)
             ):
                 raise RuntimeError("machine registration transaction is malformed.")
-            cfg = load_root_config(item["shared_root"], item["machine_name"])
+            cfg = load_root_config(item["shared_root"], item["machine_name"], require_initialized=True)
             if not any(
                 existing.shared_root == cfg.shared_root and existing.machine_name == cfg.machine_name
                 for existing in configs
@@ -387,11 +373,9 @@ class MachineRegistration:
                 project_ids.add(stable_id)
                 raw = load_machine_registration(cfg)
                 record = raw.get("registration") if isinstance(raw, dict) else None
-                if raw is not None and not isinstance(record, dict):
-                    raise RuntimeError("registration recovery shared record is malformed.")
-                shared_records[cfg.machine_name] = (
-                    convert_registration(record, stable_id, cfg) if record is not None else None
-                )
+                if raw is not None:
+                    validate_registration_record(record, stable_id, cfg)
+                shared_records[cfg.machine_name] = record
 
             is_restored_rollback = (
                 value.get("replay_state") == "rollback_prepared"
@@ -439,30 +423,27 @@ class MachineRegistration:
                     save_machine_registration(cfg, {"registration": shared_records[cfg.machine_name]})
                 if before_effect is not None:
                     before_effect()
-                self.prepare_registry_locked()
                 path.unlink()
                 DurableIO().sync_directory(path.parent, "registration_recovery_committed")
                 return
 
-            # QQTOOLS-COMPAT-0024: convert source rollback data durably before
-            # replay. Whole-journal validation precedes the first shared effect.
+            # Preserve any recovery fence published after the snapshot and
+            # record replay intent durably before restoring shared state.
             prepared = deepcopy(value)
-            prepared["version"] = 2
             prepared["replay_state"] = "rollback_prepared"
             for item in prepared["registrations"]:
-                cfg = load_root_config(item["shared_root"], item["machine_name"])
+                cfg = load_root_config(item["shared_root"], item["machine_name"], require_initialized=True)
                 current = shared_records[cfg.machine_name]
                 snapshot = item.get("record")
                 old_record = snapshot.get("registration") if isinstance(snapshot, dict) else None
-                if snapshot is not None and not isinstance(old_record, dict):
-                    raise RuntimeError("registration rollback snapshot is malformed.")
                 stable_id = next(iter(project_ids))
-                converted = convert_registration(old_record, stable_id, cfg) if old_record is not None else None
+                if snapshot is not None:
+                    validate_registration_record(old_record, stable_id, cfg)
                 has_same_snapshot = bool(
                     current is not None
-                    and converted is not None
+                    and old_record is not None
                     and all(
-                        current[key] == converted[key] for key in ("generation", "runtime_instance_id", "runtime_root")
+                        current[key] == old_record[key] for key in ("generation", "runtime_instance_id", "runtime_root")
                     )
                 )
                 is_partial_owner = bool(
@@ -470,7 +451,7 @@ class MachineRegistration:
                     and current["runtime_instance_id"] == self._current_instance_id()
                     and current["runtime_root"] == str(self.root)
                 )
-                if converted is None and current and current["registration_protocol"] == BRIDGE_REGISTRATION_PROTOCOL:
+                if old_record is None and current is not None:
                     # Before Project-wide cutover the slot itself is the only
                     # writer fence. After cutover a partial local acquisition
                     # can roll back while the schema still excludes old writers.
@@ -482,14 +463,13 @@ class MachineRegistration:
                 if current is not None and not has_same_snapshot and not is_partial_owner:
                     raise RuntimeError("registration rollback would overwrite a successor; journal retained.")
                 if has_same_snapshot and has_recovery_protocol(current):
-                    converted["recovery_protocol"] = RECOVERY_PROTOCOL
-                item["record"] = {"registration": converted} if converted is not None else None
+                    old_record["recovery_protocol"] = RECOVERY_PROTOCOL
             if before_effect is not None:
                 before_effect()
             atomic_replace(path, {"registration_transaction": prepared})
             registrations = prepared["registrations"]
             for item in registrations:
-                cfg = load_root_config(item["shared_root"], item["machine_name"])
+                cfg = load_root_config(item["shared_root"], item["machine_name"], require_initialized=True)
                 registration_path = machine_registration_path(cfg.shared_root, cfg.machine_name)
                 record = item.get("record")
                 if before_effect is not None:
@@ -500,7 +480,7 @@ class MachineRegistration:
                 else:
                     save_machine_registration(cfg, record)
             for item in machine_records:
-                cfg = load_root_config(item["shared_root"], item["machine_name"])
+                cfg = load_root_config(item["shared_root"], item["machine_name"], require_initialized=True)
                 record_path = machine_path(cfg.shared_root, cfg.machine_name)
                 record = item.get("record")
                 if before_effect is not None:
@@ -525,14 +505,9 @@ class MachineRegistration:
         *,
         enabled: bool = True,
         adopt_existing: bool = False,
-        is_legacy_import: bool = False,
     ) -> tuple[ProjectBinding, bool]:
         """Persist one binding after project-owned generation and eligibility checks."""
-        cfg = load_root_config(shared_root, machine_name, require_initialized=not is_legacy_import)
-        if is_legacy_import:
-            if enabled or not adopt_existing:
-                raise ValueError("legacy import requires a disabled binding and explicit adoption.")
-            validate_legacy_agent_import(cfg)
+        cfg = load_root_config(shared_root, machine_name, require_initialized=True)
         identity_path = shared_paths(cfg.shared_root)["project"] / "identity.json"
         identity = read_json(identity_path).get("project", {}) if identity_path.exists() else {}
         stable_id = identity.get("project_id")
@@ -544,7 +519,6 @@ class MachineRegistration:
         runtime_instance_id = self._current_instance_id()
         with self.registry_guard():
             self._assert_no_pending_project_registration()
-            self.prepare_registry_locked()
             self.rollback_pending_locked()
             revision, bindings = self.load_registry()
             from .project_recovery import assert_binding_mutation_allowed
@@ -584,14 +558,15 @@ class MachineRegistration:
             affected_configs = [cfg]
             if current is None and same_project:
                 affected_configs.append(same_project[0].root_config())
-            # A shared-only recovery publisher must see either the new protocol
-            # in this rollback snapshot or its durable pending journal. Capturing
-            # the old record before taking shared ownership permits a late
-            # rollback to resurrect version 1 after recovery preparation.
+            # Publish the rollback snapshot under shared ownership so recovery
+            # admission can observe its journal before installing a fence.
             with self._registration_guards(*affected_configs):
                 for item in affected_configs:
                     assert_name_unreserved(item)
                 registration_records = [(item, load_machine_registration(item)) for item in affected_configs]
+                for item, snapshot in registration_records:
+                    if snapshot is not None:
+                        validate_registration_record(snapshot.get("registration"), stable_id, item)
                 machine_records = [(item, load_machine_record(item)) for item in affected_configs]
                 self._save_registration_transaction(
                     revision=revision,
@@ -692,8 +667,8 @@ class MachineRegistration:
         policy = load_lease_policy(cfg)
         raw = load_machine_registration(cfg)
         registration = raw.get("registration") if isinstance(raw, dict) else None
-        if registration is not None:
-            registration = convert_registration(registration, project_id, cfg)
+        if raw is not None:
+            validate_registration_record(registration, project_id, cfg)
         current_generation = current.registration_generation if current is not None else None
         same_owner = bool(
             isinstance(registration, dict)
@@ -746,20 +721,14 @@ class MachineRegistration:
             else uuid.uuid4().hex
         )
         now = utc_now()
-        # The protocol floor belongs to the logical name, including an explicit
-        # ownership replacement. Returning old agents must remain fenced.
-        version = TARGET_REGISTRATION_VERSION
-        protocol = registration["registration_protocol"] if registration else REGISTRATION_PROTOCOL
-        if _project_fences_standard_logs(cfg):
-            protocol = BRIDGE_REGISTRATION_PROTOCOL
         value = {
-            "version": version,
+            "version": TARGET_REGISTRATION_VERSION,
             "project_id": project_id,
             "shared_root": str(cfg.shared_root),
             "machine_name": cfg.machine_name,
             "generation": generation,
-            "protocol_version": version,
-            "registration_protocol": protocol,
+            "protocol_version": TARGET_REGISTRATION_VERSION,
+            "registration_protocol": REGISTRATION_PROTOCOL,
             "recovery_protocol": registration.get("recovery_protocol") if registration else None,
             "client_version": __version__,
             "runtime_instance_id": runtime_instance_id,
@@ -841,7 +810,7 @@ class MachineRegistration:
         record = raw.get("registration") if isinstance(raw, dict) else None
         if not isinstance(record, dict) or record.get("generation") != binding.registration_generation:
             return
-        record = convert_registration(record, binding.project_id, cfg)
+        validate_registration_record(record, binding.project_id, cfg)
         record.update(
             {
                 "state": "superseded",

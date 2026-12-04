@@ -8,7 +8,7 @@ import pytest
 from qqtools.plugins.qexp import init_shared_root, submit
 from qqtools.plugins.qexp.agent.context import MachineRuntime
 from qqtools.plugins.qexp.cli import entrypoint as cli_entrypoint
-from qqtools.plugins.qexp.cli import project_handlers
+from qqtools.plugins.qexp.cli import porcelain_handlers
 
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
 
@@ -19,8 +19,6 @@ def _base_args(cfg) -> list[str]:
     return [
         "--project",
         str(cfg.shared_root),
-        "--machine",
-        cfg.machine_name,
         "--runtime-root",
         str(cfg.runtime_root),
         "--machine-runtime-root",
@@ -31,15 +29,13 @@ def _base_args(cfg) -> list[str]:
 @pytest.mark.parametrize(
     ("argv", "message"),
     [
-        (["task", "show", "task-1", "--interval-seconds", "2"], "requires --watch"),
-        (["task", "show", "task-1", "--follow-retries"], "requires --watch"),
-        (["task", "show", "task-1", "--watch", "--format=json"], "cannot be combined"),
-        (["task", "logs", "task-1", "--interval-seconds", "2"], "requires --follow"),
-        (["task", "logs", "task-1", "--follow-retries"], "requires --follow"),
-        (["task", "logs", "task-1", "--follow", "--tail", "-1"], "non-negative"),
-        (["task", "logs", "task-1", "--follow", "--tail", "1.5"], "base-10 integer"),
-        (["task", "logs", "task-1", "--follow", "--interval-seconds", "nan"], "finite number"),
-        (["task", "logs", "task-1", "--follow", "--interval-seconds", "0"], "at least 1"),
+        (["show", "task-1", "--interval", "2"], "requires --watch"),
+        (["show", "task-1", "--watch", "--format=json"], "cannot be combined"),
+        (["logs", "task-1", "--interval", "2"], "requires --follow"),
+        (["logs", "task-1", "--follow", "--tail", "-1"], "non-negative"),
+        (["logs", "task-1", "--follow", "--tail", "1.5"], "base-10 integer"),
+        (["logs", "task-1", "--follow", "--interval", "nan"], "finite number"),
+        (["logs", "task-1", "--follow", "--interval", "0"], "at least 1"),
     ],
 )
 def test_continuous_option_errors_precede_project_resolution(argv: list[str], message: str, capsys) -> None:
@@ -49,7 +45,7 @@ def test_continuous_option_errors_precede_project_resolution(argv: list[str], me
 
 
 def test_watch_rejects_redirected_stdout_before_project_resolution(capsys) -> None:
-    assert cli_entrypoint.main(["task", "show", "task-1", "--watch"]) == 2
+    assert cli_entrypoint.main(["show", "task-1", "--watch"]) == 2
     assert "requires terminal stdout" in capsys.readouterr().err
 
 
@@ -76,7 +72,9 @@ def test_continuous_cli_routes_defaults_and_explicit_values(tmp_path: Path, monk
         observer_attempt_id,
         project_line,
         on_first_frame_rendered,
+        stdout,
     ):
+        assert stdout is terminal
         assert details is False
         assert observer_attempt_id is None
         assert project_line == f"Project: {cfg.project_root}"
@@ -84,33 +82,32 @@ def test_continuous_cli_routes_defaults_and_explicit_values(tmp_path: Path, monk
         calls.append((task_id, interval_seconds, follow_retries))
         return 0
 
-    def follow(_cfg, task_id, *, tail_lines, interval_seconds, follow_retries):
+    def follow(_cfg, task_id, *, tail_lines, interval_seconds, follow_retries, confine_reference):
+        assert confine_reference
         calls.append((task_id, (tail_lines, interval_seconds), follow_retries))
         return 0
 
-    monkeypatch.setattr(project_handlers.watch_commands, "watch_task", watch)
-    monkeypatch.setattr(project_handlers.log_commands, "follow_logs", follow)
+    monkeypatch.setattr(porcelain_handlers.watch_commands, "watch_task", watch)
+    monkeypatch.setattr(porcelain_handlers.log_commands, "follow_logs", follow)
 
-    assert cli_entrypoint.main([*base, "task", "show", task.task_id, "--watch"]) == 0
+    assert cli_entrypoint.main([*base, "show", task.task_id, "--watch"]) == 0
     assert (
         cli_entrypoint.main(
             [
                 *base,
-                "task",
                 "logs",
                 task.task_id,
                 "--follow",
                 "--tail",
                 "7",
-                "--interval-seconds",
+                "--interval",
                 "2.5",
-                "--follow-retries",
             ]
         )
         == 0
     )
 
-    assert calls == [(task.task_id, 2, False), (task.task_id, (7, 2.5), True)]
+    assert calls == [(task.task_id, 2, True), (task.task_id, (7, 2.5), True)]
 
 
 def test_continuous_cli_translates_interruptions_without_traceback(
@@ -127,35 +124,32 @@ def test_continuous_cli_translates_interruptions_without_traceback(
     terminal = TerminalOutput()
     monkeypatch.setattr(cli_entrypoint.sys, "stdout", terminal)
     monkeypatch.setattr(
-        project_handlers.watch_commands,
+        porcelain_handlers.watch_commands,
         "watch_task",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(KeyboardInterrupt),
     )
     monkeypatch.chdir(cfg.project_root)
-    assert cli_entrypoint.main([*base[2:], "task", "show", task.task_id, "--watch"]) == 130
+    assert cli_entrypoint.main([*base[2:], "show", task.task_id, "--watch"]) == 130
     assert terminal.getvalue() == "\x1b[0m\n"
     assert capsys.readouterr().err == f"Project: {cfg.project_root}\n"
 
     monkeypatch.setattr(
-        project_handlers.log_commands,
+        porcelain_handlers.log_commands,
         "follow_logs",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(KeyboardInterrupt),
     )
-    assert cli_entrypoint.main([*base, "task", "logs", task.task_id, "--follow"]) == 130
+    assert cli_entrypoint.main([*base, "logs", task.task_id, "--follow"]) == 130
 
 
 def test_continuous_help_explains_refresh_tail_and_retry_contract(capsys) -> None:
     with pytest.raises(SystemExit) as show_exit:
-        cli_entrypoint.main(["task", "show", "--help"])
+        cli_entrypoint.main(["show", "--help"])
     assert show_exit.value.code == 0
     show_help = " ".join(capsys.readouterr().out.split())
-    assert "screen refreshes" in show_help
-    assert "does not change progress reporting" in show_help
-    assert "later retry" in show_help
+    assert "--interval" in show_help and "retry Attempts" in show_help
 
     with pytest.raises(SystemExit) as logs_exit:
-        cli_entrypoint.main(["task", "logs", "--help"])
+        cli_entrypoint.main(["logs", "--help"])
     assert logs_exit.value.code == 0
     logs_help = " ".join(capsys.readouterr().out.split())
-    assert "each Attempt and file generation" in logs_help
-    assert "later retry" in logs_help
+    assert "--tail" in logs_help and "retry Attempts" in logs_help

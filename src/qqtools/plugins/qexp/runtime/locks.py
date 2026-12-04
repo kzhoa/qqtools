@@ -266,11 +266,11 @@ def group_writer_lock(cfg: object, name: str, *, blocking: bool = True) -> Itera
 
 @contextmanager
 def group_record_writer_lock(cfg: object, name: str, *, blocking: bool = True) -> Iterator[bool]:
-    from .group_working_set_migration import require_group_mutation
+    from .group_working_set_migration import require_active_index
 
     with group_writer_lock(cfg, name, blocking=blocking) as acquired:
         if acquired:
-            require_group_mutation(cfg.shared_root, name)
+            require_active_index(cfg.shared_root)
         yield acquired
 
 

@@ -7,8 +7,8 @@ import pytest
 
 from qqtools.plugins.qexp import init_shared_root
 from qqtools.plugins.qexp.agent.context import MachineRuntime
-from qqtools.plugins.qexp.agent.registration import RECOVERY_REGISTRATION_PROTOCOL
 from qqtools.plugins.qexp.layout import load_machine_record, load_machine_registration, save_machine_record
+from qqtools.plugins.qexp.runtime.registration_protocol import RECOVERY_PROTOCOL
 from qqtools.plugins.qexp.runtime.responsibility_store import DurableIO
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
 
@@ -40,9 +40,9 @@ def test_preparation_preserves_authority_and_retry_does_not_republish(registered
     for key in ("generation", "runtime_instance_id", "runtime_root", "state", "eligibility_expires_at", "created_at"):
         assert stored[key] == original[key]
     assert stored["version"] == stored["protocol_version"] == 3
-    assert stored["recovery_protocol"] == RECOVERY_REGISTRATION_PROTOCOL
+    assert stored["recovery_protocol"] == RECOVERY_PROTOCOL
     assert runtime.registration_status(binding)["write_eligible"]
-    assert "local-recovery-v1" not in read_json(cfg.shared_root / "schema" / "version.json")["schema"].get(
+    assert "local-recovery-v1" in read_json(cfg.shared_root / "schema" / "version.json")["schema"].get(
         "required_capabilities", []
     )
 
@@ -179,13 +179,13 @@ def test_rebinding_reactivation_and_adoption_preserve_protocol_floor(registered,
     record["registration"]["eligibility_expires_at"] = "2000-01-01T00:00:00Z"
     atomic_replace(path, record)
     assert runtime.reactivate_binding(binding)
-    assert read_json(path)["registration"]["recovery_protocol"] == RECOVERY_REGISTRATION_PROTOCOL
+    assert read_json(path)["registration"]["recovery_protocol"] == RECOVERY_PROTOCOL
     runtime.registration._supersede_registration(binding, "replacement")
     replacement = MachineRuntime(tmp_path / "replacement")
     adopted, _added = replacement.ensure_binding(cfg.shared_root, cfg.machine_name, adopt_existing=True)
     stored = read_json(path)["registration"]
     assert stored["version"] == stored["protocol_version"] == 3
-    assert stored["recovery_protocol"] == RECOVERY_REGISTRATION_PROTOCOL
+    assert stored["recovery_protocol"] == RECOVERY_PROTOCOL
     assert stored["generation"] == adopted.registration_generation != binding.registration_generation
     assert replacement.registration_status(adopted)["write_eligible"]
 
@@ -237,7 +237,7 @@ def test_old_transaction_is_replayed_and_durably_retired_before_preparation(regi
     assert barriers == [runtime.root]
     with runtime.registry_guard():
         runtime.registration.rollback_pending_locked()
-    assert read_json(path)["registration"]["recovery_protocol"] == RECOVERY_REGISTRATION_PROTOCOL
+    assert read_json(path)["registration"]["recovery_protocol"] == RECOVERY_PROTOCOL
 
 
 def test_failed_retirement_barrier_does_not_publish_protocol_and_retry_syncs(registered, monkeypatch):
@@ -255,7 +255,7 @@ def test_failed_retirement_barrier_does_not_publish_protocol_and_retry_syncs(reg
     assert read_json(path)["registration"]["recovery_protocol"] is None
     monkeypatch.setattr(DurableIO, "sync_directory", sync)
     assert prepare(runtime, binding)
-    assert read_json(path)["registration"]["recovery_protocol"] == RECOVERY_REGISTRATION_PROTOCOL
+    assert read_json(path)["registration"]["recovery_protocol"] == RECOVERY_PROTOCOL
 
 
 @pytest.mark.parametrize("boundary", ["retired_old_transaction", "published_protocol"])
@@ -282,10 +282,7 @@ def test_process_crash_retries_preparation_without_restoring_old_protocol(regist
 
         def interrupted_save(config, value):
             save(config, value)
-            if (
-                boundary == "published_protocol"
-                and value["registration"].get("recovery_protocol") == RECOVERY_REGISTRATION_PROTOCOL
-            ):
+            if boundary == "published_protocol" and value["registration"].get("recovery_protocol") == RECOVERY_PROTOCOL:
                 os._exit(41)
 
         DurableIO.sync_directory = interrupted_sync
@@ -297,7 +294,7 @@ def test_process_crash_retries_preparation_without_restoring_old_protocol(regist
     assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 41
     assert read_json(path)["registration"]["version"] == 3
     assert read_json(path)["registration"]["recovery_protocol"] == (
-        None if boundary == "retired_old_transaction" else RECOVERY_REGISTRATION_PROTOCOL
+        None if boundary == "retired_old_transaction" else RECOVERY_PROTOCOL
     )
     restarted = MachineRuntime(runtime.root)
     assert prepare(restarted, binding)
@@ -306,7 +303,7 @@ def test_process_crash_retries_preparation_without_restoring_old_protocol(regist
         restarted.registration.rollback_pending_locked()
     stored = read_json(path)["registration"]
     assert stored["version"] == 3
-    assert stored["recovery_protocol"] == RECOVERY_REGISTRATION_PROTOCOL
+    assert stored["recovery_protocol"] == RECOVERY_PROTOCOL
     assert stored["generation"] == binding.registration_generation
     assert restarted.registration_status(binding)["write_eligible"]
 
@@ -328,7 +325,7 @@ def test_scheduler_does_not_release_authority_during_preparation(registered, mon
     save = registration_owner.save_machine_registration
 
     def slow_save(cfg, value):
-        if value["registration"].get("recovery_protocol") == RECOVERY_REGISTRATION_PROTOCOL:
+        if value["registration"].get("recovery_protocol") == RECOVERY_PROTOCOL:
             publishing.set()
             if not finish_publication.wait(5):
                 raise RuntimeError("test publication release timed out")
@@ -374,7 +371,7 @@ def test_scheduler_does_not_release_authority_during_preparation(registered, mon
     assert not errors
     assert not worker_thread.is_alive() and not owner_thread.is_alive()
     assert prepared == [True] and exited.is_set()
-    assert read_json(path)["registration"]["recovery_protocol"] == RECOVERY_REGISTRATION_PROTOCOL
+    assert read_json(path)["registration"]["recovery_protocol"] == RECOVERY_PROTOCOL
     with contender.scheduler_authority() as owns:
         assert owns
     with pytest.raises(RuntimeError, match="scheduler authority"):
@@ -390,13 +387,13 @@ def test_visible_protocol_after_failed_publication_requires_retry_barrier(regist
 
     def uncertain_save(cfg, value):
         save(cfg, value)
-        if value["registration"].get("recovery_protocol") == RECOVERY_REGISTRATION_PROTOCOL:
+        if value["registration"].get("recovery_protocol") == RECOVERY_PROTOCOL:
             raise OSError("publication durability is uncertain")
 
     monkeypatch.setattr(registration_owner, "save_machine_registration", uncertain_save)
     with pytest.raises(OSError, match="durability is uncertain"):
         prepare(runtime, binding)
-    assert read_json(path)["registration"]["recovery_protocol"] == RECOVERY_REGISTRATION_PROTOCOL
+    assert read_json(path)["registration"]["recovery_protocol"] == RECOVERY_PROTOCOL
     barriers = []
 
     def failed_retry(self, directory, label):
@@ -413,7 +410,7 @@ def test_visible_protocol_after_failed_publication_requires_retry_barrier(regist
     assert prepare(runtime, binding)
     status = runtime.registration_status(binding)
     assert status["registration_version"] == 3
-    assert status["recovery_protocol"] == RECOVERY_REGISTRATION_PROTOCOL
+    assert status["recovery_protocol"] == RECOVERY_PROTOCOL
 
 
 @pytest.mark.parametrize("machine", [None, [], "invalid"])

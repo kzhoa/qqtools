@@ -9,7 +9,6 @@ import os
 import re
 import socket
 import stat
-import sys
 import time
 from collections.abc import Callable, Sequence
 from contextlib import contextmanager
@@ -21,13 +20,7 @@ from typing import Any, Iterator
 from ...config_types import RootConfig
 from ...domain.policies import task_machine_matches
 from ...events import flush_local_event
-from ...layout import (
-    load_machine_record,
-    load_machine_registration,
-    load_root_config,
-    machine_state_path,
-    validate_root_contract,
-)
+from ...layout import load_machine_registration, load_root_config, machine_state_path, validate_root_contract
 from ...lease import load_lease_policy, parse_utc
 from ...machine_config import load_machine_policy
 from ...runtime.authority_lock import authority_locks
@@ -61,6 +54,7 @@ from ...runtime.ready.traversal import (
 )
 from ...runtime.records import AttemptRecord, utc_now
 from ...runtime.registration_authority import RegistrationIdentity, registration_state, registration_write_guard
+from ...runtime.registration_protocol import validate_registration as validate_registration_record
 from ...runtime.resources.reservations import ReservationIdentity
 from ...runtime.store import (
     atomic_replace,
@@ -281,7 +275,9 @@ def _validate_binding(
     )
     if request.operation_kind == "activation_consumer_retire" and cfg.shared_root != shared_root:
         raise ValueError("Project shared root was redirected before activation consumer retirement.")
-    validate_root_contract(cfg)
+    # The claim path resolves an existing commitment before checking admission
+    # for a new claim. All other bridge requirements still apply here.
+    validate_root_contract(cfg, should_verify_attempt_logs=request.operation_kind != "scheduler_claim")
     project_identity = read_json_limited(
         shared_paths(shared_root)["project"] / "identity.json",
         max_bytes=PROJECT_IO_MAX_RECORD_BYTES,
@@ -313,9 +309,9 @@ def _validate_binding(
     if validate_registration:
         registration_envelope = load_machine_registration(cfg)
         registration = registration_envelope.get("registration") if isinstance(registration_envelope, dict) else None
+        validate_registration_record(registration, request.project_id, cfg)
         if (
-            not isinstance(registration, dict)
-            or registration.get("project_id") != request.project_id
+            registration.get("project_id") != request.project_id
             or registration.get("shared_root") != request.canonical_shared_root
             or registration.get("machine_name") != request.parameters["machine_name"]
             or registration.get("generation") != request.registration_generation
@@ -330,68 +326,6 @@ def _validate_binding(
         "schema_version": schema["version"],
         "required_capabilities": list(required_capabilities),
     }
-
-
-def _authority_renewal_task_commit_matches_request(request: ProjectIORequest, cfg: object) -> bool:
-    """Recognize only the exact Task-first commit that an old renewal may finish."""
-    if request.operation_kind != "authority_renewal":
-        return False
-    parameters = request.parameters
-    try:
-        task = load_task(cfg, parameters["task_id"])
-    except FileNotFoundError:
-        return False
-    claim = task.claim_control.get("active_claim") or {}
-    receipt = claim.get("ownership_transition")
-    durable_adoption_matches = bool(
-        isinstance(receipt, dict)
-        and receipt.get("source_task_revision") == request.source_revisions.get("task")
-        and receipt.get("source_attempt_digest") == request.source_revisions.get("attempt_digest")
-        and receipt.get("task_id") == parameters["task_id"]
-        and receipt.get("attempt_id") == parameters["attempt_id"]
-        and receipt.get("attempt_number") == parameters["attempt_number"]
-        and receipt.get("fencing_token") == parameters["fencing_token"]
-        and receipt.get("machine_name") == parameters["machine_name"]
-        and receipt.get("reservation_id") == parameters["reservation_id"]
-        and receipt.get("target_authority_mode") == "holder_bound"
-        and receipt.get("target_phase") == "running"
-    )
-    task_matches = bool(
-        task.attempt_control.get("current_attempt_id") == parameters["attempt_id"]
-        and task.attempt_control.get("current_attempt_number") == parameters["attempt_number"]
-        and claim.get("attempt_id") == parameters["attempt_id"]
-        and claim.get("attempt_number") == parameters["attempt_number"]
-        and claim.get("fencing_token") == parameters["fencing_token"]
-        and claim.get("machine_name") == parameters["machine_name"]
-        and claim.get("reservation_id") == parameters["reservation_id"]
-        and (claim.get("clock_observation_id") == request.request_id or durable_adoption_matches)
-    )
-    if not task_matches:
-        return False
-    # Once Task carries this immutable marker, an unreadable companion Attempt
-    # is not proof that the partial commit disappeared. Surface that failure so
-    # stale reconciliation preserves the exact request and retries it.
-    attempt = AttemptRecord.from_dict(
-        read_json(attempt_path(cfg.shared_root, parameters["task_id"], parameters["attempt_number"]))
-    )
-    return bool(
-        attempt.reservation_id == parameters["reservation_id"]
-        and attempt.task_id == parameters["task_id"]
-        and attempt.attempt_id == parameters["attempt_id"]
-        and attempt.attempt_number == parameters["attempt_number"]
-        and attempt.current_fencing_token == parameters["fencing_token"]
-        and attempt.machine_name == parameters["machine_name"]
-        and attempt.phase == "running"
-        and all(
-            attempt.process.get(field) == parameters["process_identity"].get(field)
-            for field in (
-                "wrapper_pid",
-                "wrapper_start_time_ticks",
-                "process_group_id",
-                "process_group_start_time_ticks",
-            )
-        )
-    )
 
 
 def _read_worker_registry(
@@ -470,6 +404,7 @@ def _claim_binding_is_current(
     try:
         envelope = load_machine_registration(cfg) or {}
         registration = envelope.get("registration")
+        validate_registration_record(registration, request.project_id, cfg)
         return bool(
             isinstance(registration, dict)
             and registration.get("project_id") == request.project_id
@@ -487,7 +422,7 @@ def _claim_binding_is_current(
                 )
             )
         )
-    except (FileNotFoundError, KeyError, OSError, TypeError, ValueError):
+    except (FileNotFoundError, KeyError, OSError, RuntimeError, TypeError, ValueError):
         return False
 
 
@@ -676,33 +611,24 @@ def _authority_renewal(
     request: ProjectIORequest,
     runtime_root: Path,
     paths: dict[str, Path],
-    write_possible: list[bool],
-    *,
-    replay_only: bool = False,
-    active_executor_epoch: str | None = None,
 ) -> dict[str, Any]:
-    """Commit one replayable renewal without performing machine-local effects."""
+    """Check the exact current holder's lease requirement without writes."""
     parameters = request.parameters
     cfg = load_root_config(Path(request.canonical_shared_root), parameters["machine_name"])
     cfg = replace(cfg, runtime_root=machine_project_paths(runtime_root, request.project_id)["root"])
 
-    def mutation_fence() -> None:
+    def require_current_authority() -> None:
         epoch = _read_epoch(paths)
-        expected_epoch = active_executor_epoch if replay_only else request.executor_epoch
-        if not epoch.active or epoch.runtime_id != request.runtime_id or epoch.executor_epoch != expected_epoch:
+        if not epoch.active or epoch.runtime_id != request.runtime_id or epoch.executor_epoch != request.executor_epoch:
             raise _ExecutorEpochFenced
-        if replay_only:
-            if not _authority_renewal_task_commit_matches_request(request, cfg):
-                raise _BindingAuthorityChanged
-        elif not _claim_binding_is_current(request, runtime_root, cfg):
+        if not _claim_binding_is_current(request, runtime_root, cfg):
             raise _BindingAuthorityChanged
-        write_possible[0] = True
 
     from ...scheduler import renew_project_io_attempt_lease
 
+    require_current_authority()
     result = renew_project_io_attempt_lease(
         cfg,
-        request_id=request.request_id,
         task_id=parameters["task_id"],
         attempt_id=parameters["attempt_id"],
         attempt_number=parameters["attempt_number"],
@@ -711,9 +637,8 @@ def _authority_renewal(
         process_identity=parameters["process_identity"],
         expected_task_revision=request.source_revisions["task"],
         expected_attempt_digest=request.source_revisions["attempt_digest"],
-        mutation_fence=mutation_fence,
-        replay_only=replay_only,
     )
+    require_current_authority()
     return {
         **result,
         "machine_name": parameters["machine_name"],
@@ -876,46 +801,25 @@ def _authority_termination_commit(
             raise _BindingAuthorityChanged
         write_possible[0] = True
 
-    if parameters.get("retirement") is not None:
-        from ...scheduler import retire_project_io_timeout_decision
+    from ...scheduler import commit_project_io_shared_termination
 
-        result = retire_project_io_timeout_decision(
-            cfg,
-            machine_name=parameters["machine_name"],
-            task_id=parameters["task_id"],
-            attempt_id=parameters["attempt_id"],
-            attempt_number=parameters["attempt_number"],
-            fencing_token=parameters["fencing_token"],
-            reservation_id=parameters["reservation_id"],
-            decision_id=parameters["decision_id"],
-            decision_token=parameters["decision_token"],
-            authority_outcome=parameters["authority_outcome"],
-            reason=parameters["reason"],
-            process_identity=parameters["process_identity"],
-            source_revisions=request.source_revisions,
-            retirement=request.to_dict()["project_io_request"]["parameters"]["retirement"],
-            mutation_fence=mutation_fence,
-        )
-    else:
-        from ...scheduler import commit_project_io_shared_termination
-
-        result = commit_project_io_shared_termination(
-            cfg,
-            machine_name=parameters["machine_name"],
-            task_id=parameters["task_id"],
-            attempt_id=parameters["attempt_id"],
-            attempt_number=parameters["attempt_number"],
-            fencing_token=parameters["fencing_token"],
-            reservation_id=parameters["reservation_id"],
-            decision_id=parameters["decision_id"],
-            decision_token=parameters["decision_token"],
-            authority_outcome=parameters["authority_outcome"],
-            reason=parameters["reason"],
-            process_identity=parameters["process_identity"],
-            expected_task_revision=request.source_revisions["task"],
-            expected_attempt_digest=request.source_revisions["attempt_digest"],
-            mutation_fence=mutation_fence,
-        )
+    result = commit_project_io_shared_termination(
+        cfg,
+        machine_name=parameters["machine_name"],
+        task_id=parameters["task_id"],
+        attempt_id=parameters["attempt_id"],
+        attempt_number=parameters["attempt_number"],
+        fencing_token=parameters["fencing_token"],
+        reservation_id=parameters["reservation_id"],
+        decision_id=parameters["decision_id"],
+        decision_token=parameters["decision_token"],
+        authority_outcome=parameters["authority_outcome"],
+        reason=parameters["reason"],
+        process_identity=parameters["process_identity"],
+        expected_task_revision=request.source_revisions["task"],
+        expected_attempt_digest=request.source_revisions["attempt_digest"],
+        mutation_fence=mutation_fence,
+    )
     if not replay_only:
         epoch = _read_epoch(paths)
         if not epoch.active or epoch.runtime_id != request.runtime_id or epoch.executor_epoch != request.executor_epoch:
@@ -1146,8 +1050,6 @@ def _authority_replay_blocked_evidence(request: ProjectIORequest) -> dict[str, A
             "authority_granted": False,
             "local_effects": [],
         }
-        if "retirement" in parameters:
-            evidence["retirement_receipt"] = dict(parameters["retirement"])
         return evidence
     return {
         "outcome": "stale",
@@ -1175,6 +1077,8 @@ def _authority_replay_blocked_evidence(request: ProjectIORequest) -> dict[str, A
 
 
 def _scheduler_claim(request: ProjectIORequest, runtime_root: Path) -> dict[str, Any]:
+    from ...runtime.attempt_logs import log_admission_status
+
     parameters = request.parameters
     candidate = parameters["candidate"]
     offer = parameters["offer"]
@@ -1183,6 +1087,8 @@ def _scheduler_claim(request: ProjectIORequest, runtime_root: Path) -> dict[str,
     committed = _committed_claim_evidence(cfg, candidate, offer)
     if committed is not None:
         return committed
+    if log_admission_status(cfg.shared_root)["state"] != "ready":
+        return {"outcome": "no_claim", "reason": "attempt_logs_unverified"}
     if not _claim_binding_is_current(request, runtime_root, cfg):
         return {"outcome": "no_claim", "reason": "candidate_stale"}
     from ...scheduler import claim_project_io_candidate
@@ -1705,8 +1611,12 @@ def _scheduling_readiness_publish(
 
 
 def _verify_scheduling_path(request: ProjectIORequest, runtime_root: Path) -> tuple[bool, dict[str, Any] | None]:
+    from ...runtime.attempt_logs import log_admission_status
+
     _validate_binding(request, runtime_root)
     root = Path(request.canonical_shared_root)
+    if log_admission_status(root)["state"] != "ready":
+        return False, None
     expected = request.parameters["activation"]["checkpoint"]
 
     def is_activation_current() -> bool:
@@ -1800,6 +1710,8 @@ def _committed_claim_evidence(cfg: object, candidate: dict[str, Any], offer: dic
         )
         if not owns_current_authority:
             return None
+        if claim.get("machine_name") != cfg.machine_name:
+            raise RuntimeError("matching shared claim belongs to another machine")
 
         path = attempt_path(cfg.shared_root, candidate["task_id"], candidate["attempt_number"])
         try:
@@ -1808,25 +1720,27 @@ def _committed_claim_evidence(cfg: object, candidate: dict[str, Any], offer: dic
             raise RuntimeError("matching shared claim is not yet durably materialized") from exc
         if not isinstance(attempt, dict):
             raise RuntimeError("matching shared claim has invalid attempt evidence")
+        gpu_ids = list(offer["gpu_ids"])
         exact_attempt = (
-            attempt.get("attempt_id") == candidate["attempt_id"]
+            attempt.get("machine_name") == cfg.machine_name
+            and attempt.get("attempt_id") == candidate["attempt_id"]
             and attempt.get("task_id") == candidate["task_id"]
             and attempt.get("attempt_number") == candidate["attempt_number"]
             and attempt.get("reservation_id") == offer["reservation_id"]
             and attempt.get("current_fencing_token") == candidate["fencing_token"]
-            and attempt.get("assigned_gpus") == offer["gpu_ids"]
+            and attempt.get("assigned_gpus") == gpu_ids
         )
         if not exact_attempt:
             raise RuntimeError("matching shared claim has inconsistent attempt evidence")
         if attempt.get("phase") not in {"claimed", "starting", "running"}:
-            return None
+            raise RuntimeError("matching shared claim is awaiting authority reconciliation")
         return {
             "outcome": "claimed",
             "attempt_id": candidate["attempt_id"],
             "attempt_number": candidate["attempt_number"],
             "fencing_token": candidate["fencing_token"],
             "reservation_id": offer["reservation_id"],
-            "gpu_ids": offer["gpu_ids"],
+            "gpu_ids": gpu_ids,
             "cpu_slots": offer["cpu_slots"],
         }
 
@@ -2738,7 +2652,6 @@ def _publish_result(
     evidence: dict[str, Any],
     *,
     reconcile_fenced_claim: bool = False,
-    reconcile_authority_renewal: bool = False,
     reconcile_authority_orphan_recovery: bool = False,
     reconcile_authority_termination_commit: bool = False,
     reconcile_authority_terminal_publish: bool = False,
@@ -2769,13 +2682,6 @@ def _publish_result(
                 and epoch.active
                 and request.operation_kind == "scheduler_claim"
                 and epoch.runtime_id == request.runtime_id
-            )
-            and not (
-                reconcile_authority_renewal
-                and epoch.active
-                and request.operation_kind == "authority_renewal"
-                and epoch.runtime_id == request.runtime_id
-                and epoch.executor_epoch == reconciliation_epoch
             )
             and not (
                 reconcile_authority_orphan_recovery
@@ -2816,7 +2722,6 @@ def _publish_result(
                 "activation_consumer_ack",
                 "activation_consumer_retire",
                 "scheduling_readiness_publish",
-                "authority_renewal",
                 "authority_orphan_recovery",
                 "authority_termination_commit",
                 "authority_terminal_publish",
@@ -2845,8 +2750,7 @@ def _publish_result(
                 return False
             if not (
                 (
-                    reconcile_authority_renewal
-                    or reconcile_authority_orphan_recovery
+                    reconcile_authority_orphan_recovery
                     or reconcile_authority_termination_commit
                     or reconcile_authority_terminal_publish
                 )
@@ -2944,7 +2848,6 @@ def _run(
     request_id: str,
     *,
     reconcile_fenced_claim: bool = False,
-    reconcile_authority_renewal: bool = False,
     reconcile_authority_orphan_recovery: bool = False,
     reconcile_authority_termination_commit: bool = False,
     reconcile_authority_terminal_publish: bool = False,
@@ -2965,10 +2868,6 @@ def _run(
         return 1
     request, process, epoch = handshake
     if idle_guard_fd is not None and request.operation_kind != "idle_decision_guard":
-        return 1
-    if reconcile_authority_renewal and (
-        request.operation_kind != "authority_renewal" or not epoch.active or epoch.runtime_id != request.runtime_id
-    ):
         return 1
     if reconcile_authority_orphan_recovery and (
         request.operation_kind != "authority_orphan_recovery"
@@ -3046,8 +2945,7 @@ def _run(
             else 1
         )
     replay_authority_mutation = (
-        reconcile_authority_renewal
-        or reconcile_authority_orphan_recovery
+        reconcile_authority_orphan_recovery
         or reconcile_authority_termination_commit
         or reconcile_authority_terminal_publish
     )
@@ -3082,7 +2980,6 @@ def _run(
     registration_write_possible = [False]
     activation_consumer_write_possible = [False]
     readiness_write_possible = [False]
-    authority_renewal_write_possible = [False]
     authority_orphan_recovery_write_possible = [False]
     authority_termination_write_possible = [False]
     authority_terminal_write_possible = [False]
@@ -3194,6 +3091,7 @@ def _run(
                             # it before advancing past this position.
                             should_retain_observed=claim_evidence.get("reason")
                             in {
+                                "attempt_logs_unverified",
                                 "ready_changed",
                                 "task_changed",
                                 "group_changed",
@@ -3241,14 +3139,7 @@ def _run(
             elif request.operation_kind == "authority_service":
                 evidence = _authority_service_observe(request, root, paths)
             elif request.operation_kind == "authority_renewal":
-                evidence = _authority_renewal(
-                    request,
-                    root,
-                    paths,
-                    authority_renewal_write_possible,
-                    replay_only=reconcile_authority_renewal,
-                    active_executor_epoch=epoch.executor_epoch,
-                )
+                evidence = _authority_renewal(request, root, paths)
             elif request.operation_kind == "authority_orphan_recovery":
                 evidence = _authority_orphan_recovery(
                     request,
@@ -3311,18 +3202,6 @@ def _run(
             }
             and upgrade_write_possible[0]
         ):
-            published = _publish_result(
-                root,
-                paths,
-                request,
-                process,
-                "outcome_unknown",
-                "project_io_outcome_unknown",
-                {},
-                shared_write_possible=True,
-            )
-            return 0 if published else 1
-        if request.operation_kind == "authority_renewal" and authority_renewal_write_possible[0]:
             published = _publish_result(
                 root,
                 paths,
@@ -3576,7 +3455,6 @@ def _run(
             )
             return 0 if published else 1
         authority_writes = {
-            "authority_renewal": authority_renewal_write_possible,
             "authority_orphan_recovery": authority_orphan_recovery_write_possible,
             "authority_termination_commit": authority_termination_write_possible,
             "authority_terminal_publish": authority_terminal_write_possible,
@@ -3591,7 +3469,6 @@ def _run(
                 "outcome_unknown" if write_possible else "retryable_error",
                 "project_io_outcome_unknown" if write_possible else f"project_io_{request.operation_kind}_failed",
                 {} if write_possible else {"exception_type": _safe_exception_type(exc)},
-                reconcile_authority_renewal=reconcile_authority_renewal,
                 reconcile_authority_orphan_recovery=reconcile_authority_orphan_recovery,
                 reconcile_authority_termination_commit=reconcile_authority_termination_commit,
                 reconcile_authority_terminal_publish=reconcile_authority_terminal_publish,
@@ -3612,14 +3489,14 @@ def _run(
                 shared_write_possible=write_possible,
             )
             return 0 if published else 1
-        if request.operation_kind == "authority_terminal_observe":
+        if request.operation_kind in {"authority_renewal", "authority_terminal_observe"}:
             published = _publish_result(
                 root,
                 paths,
                 request,
                 process,
                 "retryable_error",
-                "project_io_authority_terminal_observe_failed",
+                f"project_io_{request.operation_kind}_failed",
                 {"exception_type": _safe_exception_type(exc)},
             )
             return 0 if published else 1
@@ -3829,7 +3706,6 @@ def _run(
             "completed",
             None,
             evidence,
-            reconcile_authority_renewal=reconcile_authority_renewal,
             reconcile_authority_orphan_recovery=reconcile_authority_orphan_recovery,
             reconcile_authority_termination_commit=reconcile_authority_termination_commit,
             reconcile_authority_terminal_publish=reconcile_authority_terminal_publish,
@@ -3844,7 +3720,6 @@ def _run(
                 or activation_consumer_write_possible[0]
                 or readiness_write_possible[0]
                 or reservation_reconcile_write_possible[0]
-                or authority_renewal_write_possible[0]
                 or authority_orphan_recovery_write_possible[0]
                 or authority_termination_write_possible[0]
                 or authority_terminal_write_possible[0]
@@ -3859,7 +3734,6 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--runtime-root", required=True)
     parser.add_argument("--request-id", required=True)
     parser.add_argument("--reconcile-fenced-claim", action="store_true")
-    parser.add_argument("--reconcile-authority-renewal", action="store_true")
     parser.add_argument("--reconcile-authority-orphan-recovery", action="store_true")
     parser.add_argument("--reconcile-authority-termination-commit", action="store_true")
     parser.add_argument("--reconcile-authority-terminal-publish", action="store_true")
@@ -3875,7 +3749,6 @@ def main(argv: list[str] | None = None) -> int:
             root,
             args.request_id,
             reconcile_fenced_claim=args.reconcile_fenced_claim,
-            reconcile_authority_renewal=args.reconcile_authority_renewal,
             reconcile_authority_orphan_recovery=args.reconcile_authority_orphan_recovery,
             reconcile_authority_termination_commit=args.reconcile_authority_termination_commit,
             reconcile_authority_terminal_publish=args.reconcile_authority_terminal_publish,

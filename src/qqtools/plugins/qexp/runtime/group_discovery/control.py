@@ -57,7 +57,6 @@ def _advance_operation_absence(cfg: Any, group: str, cursor: GroupControlCursor)
             cfg,
             "group_control",
             limit=_MAX_OPERATIONS_PER_SLICE,
-            include_legacy=False,
             cursor=cursor.operation_cursor,
             strict_active_files=True,
         ):

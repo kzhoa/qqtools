@@ -9,14 +9,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
 from ..config_types import RootConfig
-from ..layout import (
-    ensure_machine_layout,
-    ensure_shared_layout,
-    is_task_dependencies_root,
-    is_task_dependencies_v2_root,
-    validate_root_contract,
-)
+from ..layout import ensure_machine_layout, ensure_shared_layout, validate_root_contract
 from ..manifest import UNSET, parse_submission_manifest
+from ..runtime.attempt_logs import require_log_admission
 from ..runtime.availability import (
     AvailabilityTransitionRequest,
     AvailabilityTransitionResult,
@@ -31,14 +26,7 @@ from ..runtime.dependencies import (
 )
 from ..runtime.dependency_projection import begin_mutation, complete_mutation, synchronize_task_edges
 from ..runtime.group_discovery.changes import record_task_change
-from ..runtime.locks import (
-    dependency_lock,
-    group_writer_lock,
-    schema_writer_lock,
-    sorted_group_locks,
-    task_lock,
-    task_locks,
-)
+from ..runtime.locks import dependency_lock, schema_writer_lock, sorted_group_locks, task_locks
 from ..runtime.operation_store import operation_exists
 from ..runtime.paths import attempt_path, shared_paths
 from ..runtime.ready import (
@@ -92,6 +80,7 @@ def submit(
 ) -> TaskRecord:
     validate_tmux_override(tmux_override)
     validate_root_contract(cfg)
+    require_log_admission(cfg.shared_root)
     ensure_shared_layout(cfg)
     ensure_machine_layout(cfg)
     item = {
@@ -135,6 +124,7 @@ def submit_request(
             kind="single" if request.mode == "command" else "bulk",
             worker_set=request.worker_set if request.workers_declared else None,
         )
+    require_log_admission(cfg.shared_root)
     ensure_shared_layout(cfg)
     ensure_machine_layout(cfg)
     return submit_specs(
@@ -1005,8 +995,6 @@ def edit_dependencies(
 ) -> TaskRecord:
     """Atomically replace, add, or remove dependencies from an unstarted Task."""
     validate_root_contract(cfg)
-    if not is_task_dependencies_root(cfg):
-        raise ValueError("Task dependencies require an activated task-dependencies-v1 root.")
     requested = normalize_dependency_ids(dependency_ids)
 
     def edited_candidate(task: TaskRecord) -> TaskRecord:
@@ -1049,8 +1037,6 @@ def edit_dependencies(
         return task
 
     with schema_writer_lock(cfg, require_narrow=True):
-        if not is_task_dependencies_v2_root(cfg):
-            raise ValueError("Dependency edits require task-dependencies-v2; check qexp admin upgrade status.")
         with dependency_lock(cfg.shared_root):
             initial = load_task(cfg, task_id)
             candidate = edited_candidate(initial)

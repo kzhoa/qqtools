@@ -22,7 +22,6 @@ from qqtools.plugins.qexp.runtime.locks import dependency_lock
 from qqtools.plugins.qexp.runtime.paths import submission_path
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
 from qqtools.plugins.qexp.runtime.tasks import load_task
-from qqtools.plugins.qexp.runtime.upgrade import UpgradeCoordinator
 from qqtools.plugins.qexp.scheduler import claim_task
 
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
@@ -496,84 +495,6 @@ def test_projection_rebuild_uses_bounded_cursors_and_restores_reverse_coverage(t
     assert all("task_ids" not in (item.get("cursor") or {}) for item in results)
 
 
-def test_v1_root_defers_new_dependency_writes_until_activation(tmp_path: Path) -> None:
-    cfg = _config(tmp_path)
-    parent = submit(cfg, ["true"], task_id="parent", group="train", working_dir=tmp_path)
-    schema_path = cfg.shared_root / "schema" / "version.json"
-    schema = read_json(schema_path)
-    schema["schema"]["required_capabilities"].remove("task-dependencies-v2")
-    atomic_replace(schema_path, schema)
-
-    with pytest.raises(ValueError, match="task-dependencies-v2"):
-        edit_dependencies(cfg, parent.task_id, [])
-    with pytest.raises(ValueError, match="task-dependencies-v2"):
-        submit(cfg, ["true"], task_id="child", group="train", working_dir=tmp_path, depends_on_task_ids=["parent"])
-    assert load_task(cfg, "parent").meta["revision"] == parent.meta["revision"]
-    with pytest.raises(FileNotFoundError):
-        load_task(cfg, "child")
-
-
-def test_legacy_task_creation_invalidates_an_in_progress_projection_build(tmp_path: Path) -> None:
-    cfg = _config(tmp_path)
-    schema_path = cfg.shared_root / "schema" / "version.json"
-    schema = read_json(schema_path)
-    schema["schema"]["required_capabilities"].remove("task-dependencies-v2")
-    atomic_replace(schema_path, schema)
-    with dependency_lock(cfg.shared_root):
-        mark_degraded(cfg, "test legacy rebuild")
-        assert start_rebuild(cfg)["state"] == "building"
-
-    submit(cfg, ["echo", "legacy"], task_id="legacy", group="train", working_dir=tmp_path)
-
-    state = read_projection_state(cfg)
-    assert state["state"] == "degraded"
-    assert "legacy dependency mutation" in state["failure_reason"]
-
-
-def test_upgrade_recovers_projection_invalidated_before_activation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from qqtools.plugins.qexp.runtime.upgrade import task_dependencies_v2
-
-    cfg = _config(tmp_path)
-    schema_path = cfg.shared_root / "schema" / "version.json"
-    schema = read_json(schema_path)
-    schema["schema"]["required_capabilities"].remove("task-dependencies-v2")
-    atomic_replace(schema_path, schema)
-    monkeypatch.setattr(
-        task_dependencies_v2,
-        "__version__",
-        task_dependencies_v2.TASK_DEPENDENCIES_V2_WRITER_FLOOR,
-    )
-    coordinator = UpgradeCoordinator(cfg)
-    assert coordinator.discover()["pending"]
-    for _ in range(100):
-        status = coordinator.status()
-        migration = next(
-            (item for item in status["migrations"] if item["name"] == "task-dependencies-v2"),
-            None,
-        )
-        if migration is not None and migration["phase"] == "activation":
-            break
-        coordinator.advance(force_retry=True)
-    else:  # pragma: no cover - bounded failure diagnostic
-        pytest.fail(f"Task dependency migration did not reach activation: {coordinator.status()}")
-
-    with dependency_lock(cfg.shared_root):
-        mark_degraded(cfg, "test invalidation after audit")
-
-    for _ in range(100):
-        status = coordinator.advance(force_retry=True)
-        if not status["pending"]:
-            break
-    else:  # pragma: no cover - bounded failure diagnostic
-        pytest.fail(f"Task dependency migration did not converge: {coordinator.status()}")
-
-    assert read_projection_state(cfg)["state"] == "active"
-    capabilities = read_json(schema_path)["schema"]["required_capabilities"]
-    assert "task-dependencies-v2" in capabilities
-
-
 def test_interrupted_edge_projection_stays_degraded_until_bounded_repair(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -601,92 +522,6 @@ def test_interrupted_edge_projection_stays_degraded_until_bounded_repair(
     else:  # pragma: no cover - bounded failure diagnostic
         pytest.fail("projection repair did not converge")
     assert projected_dependents(cfg, parent.task_id) == [child.task_id]
-
-
-# QQTOOLS-COMPAT-0023: historical projection builds must resume within a record.
-@pytest.mark.parametrize(("direction", "count"), [("forward", 88), ("forward", 300), ("reverse", 300)])
-def test_dependency_migration_resumes_high_degree_records_with_default_budget(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, direction: str, count: int
-) -> None:
-    from dataclasses import replace
-
-    from qqtools.plugins.qexp.runtime import dependency_projection as projection
-    from qqtools.plugins.qexp.runtime.upgrade.contracts import UpgradeContext, UpgradeSliceBudget, UpgradeStorage
-    from qqtools.plugins.qexp.runtime.upgrade.task_dependencies_v2 import TaskDependenciesV2Migration
-
-    cfg = _config(tmp_path)
-    seed = submit(cfg, ["true"], task_id="hub", group=None, working_dir=tmp_path)
-    leaves = [f"leaf-{index:04d}" for index in range(count)]
-    for task_id in leaves:
-        task = replace(seed, task_id=task_id, depends_on_task_ids=["hub"] if direction == "reverse" else [])
-        atomic_replace(cfg.shared_root / "tasks" / f"{task_id}.json", task.to_dict())
-    if direction == "forward":
-        seed = replace(seed, depends_on_task_ids=leaves)
-        atomic_replace(cfg.shared_root / "tasks" / "hub.json", seed.to_dict())
-    with dependency_lock(cfg.shared_root):
-        mark_degraded(cfg, "test historical high-degree graph")
-        initial = start_rebuild(cfg)
-    assert initial["cursor"] == {"offset": 0}
-
-    plugin = TaskDependenciesV2Migration()
-    spec = plugin.spec
-    partial_phases = set()
-    interrupted = False
-    for _ in range(count * 4 + 100):
-        before = read_projection_state(cfg)
-        budget = UpgradeSliceBudget(
-            spec.max_records_per_slice, spec.max_metadata_ops_per_slice, spec.max_io_bytes_per_slice
-        )
-        context = UpgradeContext(
-            cfg=cfg,
-            journal={},
-            work_budget=1,
-            journal_path=tmp_path / "unused-journal.json",
-            slice_budget=budget,
-            storage=UpgradeStorage(budget),
-        )
-        # Lose a checkpoint after writes to prove replay does not duplicate or omit edges.
-        if not interrupted and before["phase"] == "capture" and "edge_offset" in before["cursor"]:
-            with monkeypatch.context() as patch:
-                patch.setattr(projection, "_task_entry", lambda *_args, **_kwargs: (None, 0))
-                with pytest.raises(projection.ProjectionUnavailable, match="cursor does not match"):
-                    advance_rebuild(cfg)
-            assert read_projection_state(cfg)["cursor"] == before["cursor"]
-
-            def fail_checkpoint(*_args, **_kwargs):
-                raise OSError("interrupted checkpoint")
-
-            with monkeypatch.context() as patch:
-                patch.setattr(projection, "_write_state", fail_checkpoint)
-                with pytest.raises(OSError, match="interrupted checkpoint"):
-                    plugin.backfill(context)
-            assert read_projection_state(cfg)["cursor"] == before["cursor"]
-            interrupted = True
-            continue
-        result = plugin.backfill(context)
-        assert result.state in {"progressed", "complete"}
-        assert 0 < result.metadata_ops <= 256
-        assert result.io_bytes <= spec.max_io_bytes_per_slice
-        after = read_projection_state(cfg)
-        if after["cursor"] and "edge_offset" in after["cursor"]:
-            partial_phases.add(after["phase"])
-            assert after["cursor"]["task_id"] == "hub"
-            assert after["cursor"]["edge_offset"] > 0
-        if result.state == "complete":
-            break
-    else:
-        pytest.fail(f"high-degree migration did not converge: {read_projection_state(cfg)}")
-
-    assert read_projection_state(cfg)["state"] == "active"
-    if direction == "forward":
-        assert interrupted
-        assert partial_phases == {"capture", "forward_audit"}
-        assert projected_dependents(cfg, "hub") == []
-        for task_id in leaves:
-            assert projected_dependents(cfg, task_id) == ["hub"]
-    else:
-        assert partial_phases == {"reverse_audit"}
-        assert projected_dependents(cfg, "hub") == leaves
 
 
 @pytest.mark.parametrize("phase", ["forward_audit", "reverse_audit"])

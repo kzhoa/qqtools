@@ -23,7 +23,7 @@ from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
 pytestmark = pytest.mark.integration
 
 
-def test_binding_removal_cannot_overlap_cleanup_or_import(tmp_path):
+def test_binding_removal_cannot_overlap_cleanup(tmp_path):
     from qqtools.plugins.qexp.runtime.responsibility_capture import capture_cleanup_guard
 
     _, runtime, binding, root = binding_fixture(tmp_path)

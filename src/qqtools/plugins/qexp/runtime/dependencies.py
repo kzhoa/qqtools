@@ -6,8 +6,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Iterable, Iterator
 
-from ..layout import is_task_dependencies_v2_root
-from .locks import group_lock, sorted_group_task_locks, task_lock, task_locks
+from .locks import sorted_group_task_locks
 from .operation_store import operation_exists
 from .records import TaskRecord, validate_identifier
 from .submission_control import read_submission_state
@@ -121,15 +120,8 @@ def validate_group_dependencies(
     group_name: str | None,
     candidates: Iterable[TaskRecord],
 ) -> None:
-    """Validate candidate edges against the selected Project's Task truth.
-
-    V1 retains the historical same-Group and ungrouped restrictions. V2
-    validates exact Project-local IDs and permits every Group orientation.
-    """
+    """Validate candidate edges against the selected Project's Task truth."""
     candidates = list(candidates)
-    is_v2 = is_task_dependencies_v2_root(cfg)
-    if not is_v2 and group_name is None and any(task.depends_on_task_ids for task in candidates):
-        raise ValueError("ungrouped tasks cannot declare dependencies.")
     for task in candidates:
         if task.group_name != group_name:
             raise ValueError(
@@ -146,8 +138,6 @@ def validate_group_dependencies(
             dependency = _load_dependency_task(cfg, dependency_id, task_cache)
             if dependency is None:
                 raise _edge_error(task, dependency_id, "does not exist in this Project")
-            if not is_v2 and dependency.group_name != group_name:
-                raise _edge_error(task, dependency_id, f"is not in Group {group_name!r}", dependency)
             if dependency_id not in candidate_ids and not is_committed_submission_task(cfg, dependency):
                 raise _edge_error(task, dependency_id, "has not been committed by its submission", dependency)
             if dependency_id == task.task_id:
@@ -175,14 +165,7 @@ class DependencyObservation:
 
     def __init__(self, cfg: object) -> None:
         self._cfg = cfg
-        self._is_v2: bool | None = None
         self._tasks: dict[str, TaskRecord | None] = {}
-
-    @property
-    def _is_v2_root(self) -> bool:
-        if self._is_v2 is None:
-            self._is_v2 = is_task_dependencies_v2_root(self._cfg)
-        return self._is_v2
 
     def _load_task(self, task_id: str) -> TaskRecord | None:
         if task_id not in self._tasks:
@@ -202,14 +185,11 @@ def dependency_gate(cfg: object, task: TaskRecord) -> DependencyGate:
 def _dependency_gate(cfg: object, task: TaskRecord, observation: DependencyObservation | None) -> DependencyGate:
     if not task.depends_on_task_ids:
         return DependencyGate("ready")
-    is_v2 = is_task_dependencies_v2_root(cfg) if observation is None else observation._is_v2_root
-    if not is_v2 and task.group_name is None:
-        return DependencyGate("invalid", ({"reason": "dependencies_without_group"},))
     invalid: list[dict[str, str]] = []
     blocked: list[dict[str, str]] = []
     waiting: list[dict[str, str]] = []
     for task_id in task.depends_on_task_ids:
-        edge = _dependency_edge(cfg, task, task_id, is_v2, observation)
+        edge = _dependency_edge(cfg, task_id, observation)
         if edge.state == "invalid":
             invalid.extend(edge.reasons)
         elif edge.state == "blocked":
@@ -225,14 +205,10 @@ def _dependency_gate(cfg: object, task: TaskRecord, observation: DependencyObser
     return DependencyGate("ready")
 
 
-def _dependency_edge(
-    cfg: object, task: TaskRecord, task_id: str, is_v2: bool, observation: DependencyObservation | None = None
-) -> DependencyGate:
+def _dependency_edge(cfg: object, task_id: str, observation: DependencyObservation | None = None) -> DependencyGate:
     dependency = _load_gate_task(cfg, task_id) if observation is None else observation._load_task(task_id)
     if dependency is None:
         state, reason = "invalid", "missing_or_invalid"
-    elif not is_v2 and dependency.group_name != task.group_name:
-        state, reason = "invalid", "cross_group"
     elif (
         dependency.control.get("cleanup_operation_id")
         or dependency.control.get("cleanup_state")
@@ -279,15 +255,6 @@ def dependency_locks(cfg: object, task: TaskRecord) -> Iterator[None]:
     Claim deliberately does not acquire the Project dependency mutation fence;
     writers use that fence before entering this same Group/Task order.
     """
-    if not is_task_dependencies_v2_root(cfg):
-        if not task.group_name:
-            with task_lock(cfg.shared_root, task.task_id):
-                yield
-            return
-        with group_lock(cfg.shared_root, task.group_name):
-            with task_locks(cfg.shared_root, sorted({task.task_id, *task.depends_on_task_ids})):
-                yield
-        return
     groups, task_ids = resolve_dependency_lock_set(cfg, task)
     with sorted_group_task_locks(cfg.shared_root, groups, task_ids):
         # The scheduler rereads Task truth immediately after this context is

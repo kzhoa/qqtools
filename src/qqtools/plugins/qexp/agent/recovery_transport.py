@@ -14,7 +14,7 @@ from ..runtime.responsibility_backfill import (
     _relative_record,
 )
 from ..runtime.responsibility_capture import SOURCE_CAPTURE_FORMAT, SourceHold
-from ..runtime.responsibility_import import RECORD_KEYS, recovery_locator
+from ..runtime.responsibility_evidence import RECORD_KEYS, recovery_locator
 from ..runtime.responsibility_source_scan import source_scan_cursor, source_scan_result
 
 _CAPTURE_ID = re.compile(r"[0-9a-f]{32}\Z")

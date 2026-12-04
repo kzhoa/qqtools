@@ -43,7 +43,7 @@ def _persist_operation(cfg: RootConfig, operation: dict[str, Any]) -> None:
     if isinstance(group_name, str) and group_name:
         from ..runtime.group_discovery.discovery import publish_group_locator_for_transition
 
-        # QQTOOLS-COMPAT-0017: keep removal recovery discoverable before its
+        # keep removal recovery discoverable before its
         # active operation is replaced or archived.
         publish_group_locator_for_transition(cfg, group_name, "control", "group_operation")
         if control.get("state") in {"completed", "superseded"}:
@@ -141,7 +141,7 @@ def begin_worker_removal_locked(
         initialize_removal_discovery(cfg, operation["group_control"], data)
         from ..runtime.group_discovery.discovery import publish_group_locator_for_transition
 
-        # QQTOOLS-COMPAT-0017: publish before creating Worker removal intent.
+        # publish before creating Worker removal intent.
         publish_group_locator_for_transition(cfg, data["group"]["name"], "control", "group_operation")
         write_active_operation(cfg, "group_control", operation_id, operation)
     step = GroupControlStep.admit(cfg, operation)

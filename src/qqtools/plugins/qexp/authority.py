@@ -11,20 +11,14 @@ from pathlib import Path
 from .config_types import RootConfig
 from .lease import LeasePolicy, LeaseRenewalOutcome, holder_safe_deadline, load_lease_policy
 from .lifecycle import TerminalTransition, commit_terminal_transition_locked, dispatch_task_lifecycle_hooks_noexcept
-from .runtime.authority_scan import EvidenceScan, is_path_present
-from .runtime.claims import archive_claim, reconcile_claim_archives
+from .runtime.authority_scan import is_path_present
+from .runtime.claims import reconcile_claim_archives
 from .runtime.local_exit_reconciliation import LocalExitReconciler
 from .runtime.locks import exclusive
 from .runtime.paths import attempt_path, local_paths
 from .runtime.process_evidence import inspect_group_identity, inspect_local_group_identity, inspect_wrapper_identity
 from .runtime.records import AttemptRecord, utc_now, validate_identifier
-from .runtime.resources.reservations import (
-    ReservationIdentity,
-    has_reservation,
-    release,
-    release_if_matches,
-    reservation_snapshot,
-)
+from .runtime.resources.reservations import ReservationIdentity, has_reservation, release, reservation_snapshot
 from .runtime.responsibility import responsibility_root
 from .runtime.responsibility_cleanup import (
     CLEANUP_FORMAT,
@@ -33,7 +27,7 @@ from .runtime.responsibility_cleanup import (
     evidence_write_guard,
     writers_are_quiescent,
 )
-from .runtime.responsibility_import import recovery_locator
+from .runtime.responsibility_evidence import recovery_locator
 from .runtime.responsibility_store import Ledger, ServiceTraversal
 from .runtime.running_publication import publish_running_registration
 from .runtime.store import atomic_replace, iter_json, read_json
@@ -45,6 +39,7 @@ from .runtime.termination import (
     commit_local_unavailable,
     commit_signal,
     create_decision,
+    has_termination_authority,
     send_signals,
     termination_check_steps,
     update_decision,
@@ -135,7 +130,11 @@ class AuthoritySupervisor:
             if directory.is_dir() and not self._remove_terminal_attempt_evidence(directory.name):
                 for decision in iter_json(directory):
                     value = read_json(decision).get("termination_decision", {})
-                    if value.get("state") in {"signal_committed", "sigterm_sent", "sigkill_sent"}:
+                    if has_termination_authority(value) and value.get("state") in {
+                        "signal_committed",
+                        "sigterm_sent",
+                        "sigkill_sent",
+                    }:
                         with attempt_control_lock(self.cfg, value["attempt_id"]):
                             self._send_signals(value["attempt_id"], value["decision_id"])
 
@@ -515,6 +514,8 @@ class AuthoritySupervisor:
         task_id, attempt_id, token = process["task_id"], process["attempt_id"], process["fencing_token"]
         observation = local_paths(self.cfg.runtime_root)["observations"] / f"{attempt_id}.json"
         if decision is not None:
+            if not has_termination_authority(decision):
+                return None
             with nullcontext() if has_attempt_lock else attempt_control_lock(self.cfg, attempt_id):
                 if decision.get("state") == "pending":
                     # A crash after commitment but before signal_committed must

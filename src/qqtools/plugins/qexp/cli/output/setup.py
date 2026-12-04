@@ -268,7 +268,7 @@ def _takeover_command(result: Mapping[str, Any], target_machine: str, *options: 
             "qexp",
             "--machine-runtime-root",
             result["machine_runtime_root"],
-            "project",
+            "admin",
             "takeover",
             result["shared_root"],
             f"--machine={target_machine}",

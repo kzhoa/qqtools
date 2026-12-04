@@ -18,15 +18,7 @@ from .runtime import group_working_set, group_working_set_migration
 from .runtime.dependencies import DependencyObservation, dependency_gate
 from .runtime.group_namespace import GroupNotPublished, iter_published_groups, read_group
 from .runtime.locks import schema_reader_lock
-from .runtime.paths import (
-    attempt_path,
-    group_path,
-    machine_path,
-    shared_log_path,
-    shared_paths,
-    submission_path,
-    task_path,
-)
+from .runtime.paths import attempt_path, shared_log_path, shared_paths, submission_path
 from .runtime.progress_types import ProgressObservation
 from .runtime.records import AttemptRecord, TaskRecord, normalize_group_record, validate_group_name
 from .runtime.resources.reservations import reservation_snapshot
@@ -716,28 +708,14 @@ def list_groups_page(
     root = cfg.shared_root
     items = []
     examined = 0
-    candidates: list[tuple[str, dict[str, Any] | None]]
     with schema_reader_lock(root):
-        if group_working_set_migration.index_active(root):
-            batch = group_working_set.group_candidates(root, after, all_groups=all_groups, limit=budget + 1)
-            candidates = [(name, None) for name in batch.keys]
-            source_exhausted = batch.exhausted
-        else:
-            # QQTOOLS-COMPAT-0025: keep published Groups visible during index bootstrap.
-            published = (
-                (item["group"]["name"], item)
-                for item in iter_published_groups(root)
-                if after is None or item["group"]["name"] > after
-            )
-            candidates = sorted(published, key=lambda candidate: candidate[0])[: budget + 1]
-            source_exhausted = True
-
-        for examined, (name, item) in enumerate(candidates[:budget], start=1):
-            if item is None:
-                try:
-                    item = read_group(root, name)
-                except GroupNotPublished:
-                    continue
+        group_working_set_migration.require_active_index(root)
+        batch = group_working_set.group_candidates(root, after, all_groups=all_groups, limit=budget + 1)
+        for examined, name in enumerate(batch.keys[:budget], start=1):
+            try:
+                item = read_group(root, name)
+            except GroupNotPublished:
+                continue
             if _group_matches(item, dispatch=dispatch, worker_state=worker_state, attention=attention):
                 items.append(item)
                 if len(items) == page_size:
@@ -745,10 +723,10 @@ def list_groups_page(
 
     next_cursor = None
     stop_reason = "exhausted"
-    if not source_exhausted or examined < len(candidates):
+    if not batch.exhausted or examined < len(batch.keys):
         stop_reason = "page_full" if len(items) == page_size else "budget_exhausted"
         next_cursor = _encode_group_cursor(
-            candidates[examined - 1][0],
+            batch.keys[examined - 1],
             all_groups=all_groups,
             dispatch=dispatch,
             worker_state=worker_state,

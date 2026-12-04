@@ -113,23 +113,6 @@ def test_probe_transition_covers_pending_active_and_quiescent(state, candidate, 
     assert round_state.retry_at == 0.0
 
 
-def test_probe_transition_does_not_revisit_a_settled_legacy_group():
-    round_state = _round()
-    round_state.settled_legacy.add("experiment")
-
-    transition = round_state.apply_probe(
-        {
-            "state": "active",
-            "probe_state": initial_group_service_probe_state(),
-            "candidate": {"group": "experiment", "lane": "legacy", "generation": None},
-        }
-    )
-
-    assert transition == GroupServiceTransition()
-    assert round_state.candidate is None
-    assert round_state.continuation is None
-
-
 @pytest.mark.parametrize(
     ("state", "expected_retry_at", "cleared"),
     [
@@ -188,51 +171,6 @@ def test_advance_without_a_retained_candidate_requests_a_fresh_turn():
     assert transition == GroupServiceTransition(restart_turn=True)
 
 
-def test_settled_legacy_advance_adopts_follow_up_candidate():
-    round_state = _round()
-    round_state.candidate = {"group": "old", "lane": "legacy", "generation": None}
-    next_candidate = {"group": "next", "lane": "control", "generation": 4}
-    follow_up_state = {**initial_group_service_probe_state(), "offset": 9}
-
-    transition = round_state.apply_advance(
-        {
-            "state": "quiescent",
-            "continuation": initial_discovery_continuation(),
-            "probe": {"state": "active", "probe_state": follow_up_state, "candidate": next_candidate},
-        },
-        monotonic_time=4.0,
-    )
-
-    assert transition == GroupServiceTransition()
-    assert round_state.settled_legacy == {"old"}
-    assert round_state.probe_state == follow_up_state
-    assert round_state.candidate == next_candidate
-    assert round_state.continuation == initial_group_service_continuation(next_candidate)
-
-
-def test_settled_legacy_follow_up_can_acknowledge_the_captured_turn():
-    round_state = _round()
-    round_state.candidate = {"group": "old", "lane": "legacy", "generation": None}
-
-    transition = round_state.apply_advance(
-        {
-            "state": "quiescent",
-            "continuation": initial_discovery_continuation(),
-            "probe": {
-                "state": "quiescent",
-                "probe_state": initial_group_service_probe_state(),
-                "candidate": None,
-            },
-        },
-        monotonic_time=4.0,
-    )
-
-    assert transition == GroupServiceTransition(acknowledge_quiescent=True)
-    assert round_state.is_quiescent
-    assert round_state.candidate is None
-    assert round_state.continuation is None
-
-
 @pytest.mark.parametrize("unknown", [False, True])
 def test_restart_replaces_only_the_captured_turn_and_probe_state(unknown):
     round_state = _round()
@@ -241,7 +179,6 @@ def test_restart_replaces_only_the_captured_turn_and_probe_state(unknown):
     round_state.is_quiescent = True
     round_state.candidate = candidate
     round_state.continuation = continuation
-    round_state.settled_legacy.add("old")
     round_state.retry_at = 22.0
     replacement = _turn(unknown=unknown, wake_generation=2)
     probe_state = {**initial_group_service_probe_state(), "offset": 11}
@@ -254,7 +191,6 @@ def test_restart_replaces_only_the_captured_turn_and_probe_state(unknown):
     assert not round_state.is_quiescent
     assert round_state.candidate is candidate
     assert round_state.continuation is continuation
-    assert round_state.settled_legacy == {"old"}
     assert round_state.retry_at == 22.0
 
 

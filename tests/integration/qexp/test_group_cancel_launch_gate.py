@@ -11,6 +11,7 @@ from qqtools.plugins.qexp.runtime.paths import group_path
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
 from qqtools.plugins.qexp.runtime.tasks import load_task
 from qqtools.plugins.qexp.scheduler import authorize_launch, claim_task, fail_attempt, resume_starting_attempt
+from tests.helpers.qexp_discovery import discover_group, finish_group_cancel
 
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
 
@@ -22,11 +23,16 @@ def setup_task(tmp_path):
 
 
 def publish_barrier(cfg, monkeypatch, *, terminate=False):
-    def interrupted(*args):
-        raise OSError("cancel creator interrupted before first member")
+    original_write = group_commands.write_active_operation
+
+    def interrupted(cfg, kind, operation_id, value, *, checkpoint=False):
+        path = original_write(cfg, kind, operation_id, value, checkpoint=checkpoint)
+        if kind == "group_control" and value["group_control"]["state"] == "converging":
+            raise OSError("cancel creator interrupted before first member")
+        return path
 
     with monkeypatch.context() as patch:
-        patch.setattr(group_commands, "_apply_group_cancel_locked", interrupted)
+        patch.setattr(group_commands, "write_active_operation", interrupted)
         with pytest.raises(OSError, match="creator interrupted"):
             group_control(cfg, "exp", "cancel", terminate_running=terminate)
     return read_json(group_path(cfg.shared_root, "exp"))["cancellation_operation"]["operation_id"]
@@ -75,7 +81,9 @@ def test_default_cancel_request_does_not_revoke_committed_launch(tmp_path):
     attempt = claim_task(cfg, task.task_id, [0])
     assert authorize_launch(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token)
     launch_id = load_task(cfg, task.task_id).claim_control["active_claim"]["launch_id"]
-    assert group_control(cfg, "exp", "cancel")["cancellation_operation"]["state"] == "completed"
+    discover_group(cfg, "exp")
+    operation = group_control(cfg, "exp", "cancel")["cancellation_operation"]
+    finish_group_cancel(cfg, "exp", operation["operation_id"])
     resumed = resume_starting_attempt(cfg, task.task_id)
     assert resumed is not None
     assert resumed.authorization["launch_id"] == launch_id
@@ -86,7 +94,9 @@ def test_completed_cancel_does_not_prohibit_independent_retry(tmp_path):
     attempt = claim_task(cfg, task.task_id, [0])
     assert authorize_launch(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token)
     assert fail_attempt(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token, "failure")
-    assert group_control(cfg, "exp", "cancel")["cancellation_operation"]["state"] == "completed"
+    discover_group(cfg, "exp")
+    operation = group_control(cfg, "exp", "cancel")["cancellation_operation"]
+    finish_group_cancel(cfg, "exp", operation["operation_id"])
     retry(cfg, task.task_id)
     assert claim_task(cfg, task.task_id, [0]) is not None
 

@@ -83,7 +83,7 @@ def _read_checkpoint(binding: ProjectBinding) -> tuple[IdleGuardCheckpoint, int]
         raise ValueError("Idle Job guard requires Project activation writer support.")
     envelope = read_registration_document(cfg)
     record = envelope.get("registration") if envelope else None
-    validate_registration(record, binding.project_id, cfg, allow_source=True)
+    validate_registration(record, binding.project_id, cfg)
     if (
         record["generation"] != binding.registration_generation
         or record["runtime_instance_id"] != binding.runtime_instance_id

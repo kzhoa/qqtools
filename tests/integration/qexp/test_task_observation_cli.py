@@ -16,8 +16,6 @@ def args(cfg):
     return [
         "--project",
         str(cfg.shared_root),
-        "--machine",
-        cfg.machine_name,
         "--runtime-root",
         str(cfg.runtime_root),
         "task",

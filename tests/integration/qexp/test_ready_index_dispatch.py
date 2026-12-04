@@ -1359,7 +1359,7 @@ def test_ready_cursor_advances_past_temporarily_unavailable_candidate(tmp_path: 
     create_group(cfg, "paused")
     paused = submit(cfg, ["echo", "paused"], task_id="task-a", group="paused", working_dir=work)
     ready = submit(cfg, ["echo", "ready"], task_id="task-b", working_dir=work)
-    group_path = shared_paths(cfg.shared_root)["groups"] / "paused.json"
+    group_path = group_namespace.group_directory(cfg.shared_root) / "paused.json"
     group = read_json(group_path)
     group["group"]["dispatch_state"] = "paused"
     atomic_replace(group_path, group)

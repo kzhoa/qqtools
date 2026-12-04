@@ -15,8 +15,8 @@ from qqtools.plugins.qexp.runtime import maintenance_outbox as maintenance_outbo
 from qqtools.plugins.qexp.runtime import maintenance_service as maintenance_module
 from qqtools.plugins.qexp.runtime.availability import offer_deadlines as offer_deadline_module
 from qqtools.plugins.qexp.runtime.availability.offer_deadlines import remove_deadline_index
+from qqtools.plugins.qexp.runtime.group_discovery import discovery as group_service
 from qqtools.plugins.qexp.runtime.group_discovery import locator
-from qqtools.plugins.qexp.runtime.group_discovery import service as group_service
 from qqtools.plugins.qexp.runtime.locks import group_writer_lock
 from qqtools.plugins.qexp.runtime.maintenance import advance_maintenance_work
 from qqtools.plugins.qexp.runtime.observation import maintenance as observation_maintenance
@@ -215,7 +215,7 @@ def test_ready_route_change_commits_activation_with_the_route_revision(tmp_path:
     assert second["reason"] == "ready_route_update"
 
 
-def test_group_transition_wakes_through_compatibility_fallback(tmp_path: Path) -> None:
+def test_group_transition_publishes_locator_and_wakes_project(tmp_path: Path) -> None:
     cfg = isolated_group(tmp_path, tail=0)
 
     before = _activation(cfg)
@@ -228,7 +228,7 @@ def test_group_transition_wakes_through_compatibility_fallback(tmp_path: Path) -
                 "control",
                 "task_change",
             )
-            is None
+            is not None
         )
     published = _activation(cfg)
 
@@ -246,12 +246,10 @@ def test_fenced_group_locator_failure_stops_transition_after_wake(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     cfg = isolated_group(tmp_path, tail=0)
-    from qqtools.plugins.qexp.runtime.group_discovery import activation
 
     def unavailable(*_args, **_kwargs):
         raise OSError("locator storage unavailable")
 
-    monkeypatch.setattr(activation, "group_service_routing_state", lambda _root: "fenced")
     monkeypatch.setattr(locator, "publish_group_locator_locked", unavailable)
 
     with group_writer_lock(cfg, "experiment"), pytest.raises(OSError, match="locator storage unavailable"):

@@ -268,6 +268,64 @@ def group_authority_identity(root: Path, *, storage: Any | None = None) -> dict[
     return {"project_id": journal["project_id"], "directory_identity": journal["source_identity"]}
 
 
+def initialize_group_authority(root: Path, project_id: str) -> None:
+    """Create canonical Group authority before publishing a fresh schema."""
+    journal = _read_journal(root)
+    if journal is not None:
+        if journal["project_id"] != project_id or not is_group_authority_isolated(root):
+            raise RuntimeError("Fresh Group authority initialization has conflicting evidence")
+        return
+
+    source = root / "groups"
+    with os.scandir(source) as entries:
+        if next(entries, None) is not None:
+            raise RuntimeError("Fresh Group authority initialization requires an empty Group namespace")
+    destination = root / _GROUP_DIRECTORY
+    check_mutation_fence(destination)
+    if _identity(destination) is None:
+        destination.mkdir()
+    with os.scandir(destination) as entries:
+        if any(entry.name != _IDENTITY_FILE for entry in entries):
+            raise RuntimeError("Fresh Group authority destination contains existing Group records")
+    identity_path = destination / _IDENTITY_FILE
+    identity = {
+        "version": 1,
+        "directory_id": uuid.uuid4().hex,
+        "project_id": project_id,
+        "shared_root": str(root),
+    }
+    if identity_path.exists():
+        stored = _directory_identity(destination)
+        if stored["project_id"] != project_id or stored["shared_root"] != str(root):
+            raise RuntimeError("Fresh Group authority destination belongs to another Project")
+        identity = stored
+    else:
+        atomic_replace(identity_path, {"group_directory": identity})
+    io = DurableIO()
+    io.sync_directory(destination, "group_authority_identity")
+    io.sync_directory(root, "group_authority_move")
+    now = utc_now()
+    atomic_replace(
+        journal_path(root),
+        {
+            "group_authority": {
+                "version": 1,
+                "project_id": project_id,
+                "shared_root": str(root),
+                "source": "groups",
+                "destination": _GROUP_DIRECTORY,
+                "source_identity": identity,
+                "phase": "completed",
+                "prepared_at": now,
+                "completed_at": now,
+            }
+        },
+    )
+
+    source.rmdir()
+    io.sync_directory(root, "group_authority_initialization")
+
+
 def inspect_group_authority(cfg: object) -> dict[str, Any]:
     """Report fixed activation metadata without migration or history reads."""
     from .ready import state
@@ -304,6 +362,8 @@ def activate_group_authority_locked(cfg: object) -> bool:
     required = schema["schema"]["required_capabilities"]
     if LOCAL_RECOVERY_CAPABILITY not in required:
         raise RuntimeError("Group authority isolation requires recovery admission")
+    if SUBMISSION_GROUP_PUBLICATION_CAPABILITY not in required:
+        raise RuntimeError("Group authority isolation requires the Submission Group publication writer fence")
     io = DurableIO()
 
     def sync_directory(directory: Path, label: str) -> None:
@@ -317,11 +377,6 @@ def activate_group_authority_locked(cfg: object) -> bool:
     if journal is not None and journal["phase"] == "completed":
         if GROUP_AUTHORITY_CAPABILITY not in required or not is_group_authority_isolated(root):
             raise RuntimeError("Group authority completed without its capability")
-        if SUBMISSION_GROUP_PUBLICATION_CAPABILITY not in required:
-            # QQTOOLS-COMPAT-0015: qualified Group-authority activation fences
-            # every reader before a marked Group can be emitted.
-            required.append(SUBMISSION_GROUP_PUBLICATION_CAPABILITY)
-            atomic_replace(schema_path, schema)
         state.assert_ready_writer_compatible(cfg)
         if state.read_state_record(cfg)[1]["writer_capability"] != state.CURRENT_READY_WRITER_CAPABILITY:
             raise RuntimeError("Group authority lost its Task writer floor")
@@ -394,15 +449,8 @@ def activate_group_authority_locked(cfg: object) -> bool:
     atomic_replace(journal_path(root), {"group_authority": journal})
     # Cached released writers may recreate groups/. It is never selected again.
     # Keep it as a shadow; no recursive cleanup belongs in activation.
-    capabilities_changed = False
     if GROUP_AUTHORITY_CAPABILITY not in required:
         required.append(GROUP_AUTHORITY_CAPABILITY)
-        capabilities_changed = True
-    if SUBMISSION_GROUP_PUBLICATION_CAPABILITY not in required:
-        # QQTOOLS-COMPAT-0015: activation is one schema-manifest transition.
-        required.append(SUBMISSION_GROUP_PUBLICATION_CAPABILITY)
-        capabilities_changed = True
-    if capabilities_changed:
         atomic_replace(schema_path, schema)
     sync_directory(root / "schema", "group_authority_capability")
     journal["phase"] = "completed"

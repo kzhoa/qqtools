@@ -2,18 +2,11 @@ from pathlib import Path
 
 import pytest
 
-from qqtools.plugins.qexp.legacy_agent import run_agent_loop
 from qqtools.plugins.qexp.machine_config import init_shared_root
 from qqtools.plugins.qexp.machine_state import publish_machine_snapshots, publish_machine_stop_snapshot
 from qqtools.plugins.qexp.runtime.store import read_json
 
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
-
-
-def test_standalone_agent_runtime_is_removed(tmp_path: Path) -> None:
-    cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
-    with pytest.raises(RuntimeError, match="standalone agent runtime was removed"):
-        run_agent_loop(cfg)
 
 
 def test_stopping_old_agent_does_not_replace_newer_machine_snapshot(tmp_path: Path):

@@ -62,7 +62,7 @@ def test_cleanup_accepts_realistic_common_command(tmp_path: Path) -> None:
         "qexp",
         "--project",
         str(base / ".qexp"),
-        "--machine",
+        "--expect-machine",
         "gpu-1",
         "--runtime-root",
         str(base / "runtime"),

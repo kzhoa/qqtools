@@ -11,13 +11,12 @@ from typing import Any, Callable, Iterator
 from ..config_types import RootConfig
 from .group_namespace import GroupPublicationUnavailable, _submission_state, group_visibility
 from .group_working_set import GroupWorkingSetUnavailable, is_index_initialized, next_check_time, refresh_group
-from .group_working_set_migration import _read_state, read_schema, schema_capabilities
+from .group_working_set_migration import require_active_index
 from .locks import exclusive, group_writer_lock
 from .observation.tree import IndexTree
 from .operation_store import locate_operation_path
 from .paths import group_path, shared_paths, submission_path, task_path
 from .project_activation import notify_group_activity
-from .protocol_compatibility import GROUP_WORKING_SET_CAPABILITY
 from .records import TaskRecord, new_id, validate_group_name, validate_identifier
 from .responsibility_store import DurableIO
 from .store import atomic_replace, check_mutation_fence, fenced_mutations, read_json, read_json_limited
@@ -69,30 +68,11 @@ def has_any_activity_repair(root: Path) -> bool:
         return not has_queue_lock or bool(queue.candidates(None, max_candidates=1).keys)
 
 
-# QQTOOLS-COMPAT-0025: only the creation of a new published name can leave
-# inventory coverage incomplete. The normal repair queue continues to own all
-# activity, including Tasks with arbitrary-size canonical truth.
-def _bootstrap_queue(root: Path) -> IndexTree:
-    return IndexTree(_activity_directory(root), phase="bootstrap")
-
-
-def next_bootstrap_repair(root: Path) -> str | None:
-    with exclusive(_queue_lock_path(root), blocking=False) as acquired:
-        if not acquired:
-            raise BlockingIOError("Group activity repair queue is busy")
-        keys = _bootstrap_queue(root).candidates(None, max_candidates=1, max_pages=66, max_bytes=66 * 65536).keys
-        return keys[0] if keys else None
-
-
-def finish_bootstrap_repair(root: Path, name: str) -> None:
-    with exclusive(_queue_lock_path(root)):
-        _bootstrap_queue(root).discard(name)
-
-
 def require_activity_writer(root: Path) -> None:
     """Require the working-set writer fence and projections before changing truth."""
-    if GROUP_WORKING_SET_CAPABILITY not in schema_capabilities(read_schema(root)) or not is_index_initialized(root):
-        raise RuntimeError("Group activity is not ready. Advance the Project upgrade before retrying the mutation.")
+    require_active_index(root)
+    if not is_index_initialized(root):
+        raise GroupWorkingSetUnavailable("Group activity requires an initialized Group working-set index.")
 
 
 def _sync_directory(path: Path) -> None:
@@ -110,20 +90,13 @@ def _task_fingerprint(task: TaskRecord) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
-def _prepare_locked(
-    cfg: RootConfig, name: str, target: dict[str, Any], *, token: str, may_create: bool = False
-) -> None:
+def _prepare_locked(cfg: RootConfig, name: str, target: dict[str, Any], *, token: str) -> None:
     root = cfg.shared_root
     require_activity_writer(root)
     path = _pending_path(root, name)
     with exclusive(_queue_lock_path(root)):
         queue = _queue(root)
         queue.add(name)
-        if may_create and _read_state(root) in {"inventory", "building"}:
-            bootstrap = _bootstrap_queue(root)
-            bootstrap.add(name)
-            _sync_directory(bootstrap.root_path.parent)
-            _sync_directory(bootstrap.root_path.parent.parent)
         _sync_directory(queue.root_path.parent)
         _sync_directory(queue.root_path.parent.parent)
         _sync_directory(_activity_directory(root))
@@ -282,10 +255,6 @@ def _finish_locked(cfg: RootConfig, name: str, *, blocking: bool = True, was_enq
         # directory sync completed. Settle that unlink before retiring the key.
         if path.parent.exists():
             _sync_directory(path.parent)
-        # A completed writer already settled publication. Leave only interrupted
-        # creations for the converter, even under continuous post-inventory traffic.
-        if _read_state(root) in {"inventory", "building"}:
-            _bootstrap_queue(root).discard(name)
         _queue(root).discard(name)
     return True
 
@@ -314,13 +283,7 @@ def record_group_activity(
     elif is_dispatch_change:
         target["dispatch_epoch"] = group["dispatch_epoch"]
     _finish_locked(cfg, name)
-    _prepare_locked(
-        cfg,
-        name,
-        target,
-        token=new_id(),
-        may_create=worker is None and cancellation is None and not is_dispatch_change,
-    )
+    _prepare_locked(cfg, name, target, token=new_id())
     yield
     _finish_locked(cfg, name)
 
@@ -377,7 +340,6 @@ def prepare_submission_activity(cfg: RootConfig, name: str, submission: dict[str
             name,
             {"kind": "submission", "operation_id": operation_id},
             token=operation_id,
-            may_create=group.get("creation_operation_id") == operation_id,
         )
 
 

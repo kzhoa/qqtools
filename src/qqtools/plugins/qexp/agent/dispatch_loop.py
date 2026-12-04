@@ -25,8 +25,7 @@ from ..gpu_policy import (
     persist_gpu_policy_observation,
     resolve_gpu_policy,
 )
-from ..layout import load_machine_record, load_root_config, machine_state_path, runtime_pid_path
-from ..legacy_agent import get_agent_status
+from ..layout import load_machine_record, load_root_config, machine_state_path
 from ..machine_config import is_legacy_agent_project, load_machine_policy, save_machine_config
 from ..machine_dispatch_plan import (
     MachineDispatchSnapshot,
@@ -48,7 +47,6 @@ from ..runtime.resources.reservations import (
     reconcile_snapshot,
     reservation_snapshot,
 )
-from ..runtime.responsibility_capture import CaptureBusy
 from ..runtime.store import atomic_replace, iter_json, read_json
 from ..runtime.upgrade.machine import MachineUpgradeWorker, discover_registered_upgrades, inspect_registered_upgrades
 from ..runtime.work_budget import (
@@ -1844,10 +1842,6 @@ def _dispatch_machine_cycle_locked(
         try:
             with diagnostic_span("machine.binding.load"):
                 cfg = _helpers._binding_config(runtime, binding)
-                try:
-                    runtime.drain_legacy_runner_evidence(binding)
-                except CaptureBusy:
-                    diagnostic_increment("legacy_inbox.capture_deferred")
             readable[binding.project_id] = cfg
             readable_bindings[binding.project_id] = binding
             runtime.last_cycle_consumed_binding = True

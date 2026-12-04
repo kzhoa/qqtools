@@ -7,28 +7,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
 
-from ..layout import (
-    is_cpu_lane_root,
-    is_group_ready_members_root,
-    is_submission_group_publication_root,
-    is_task_dependencies_root,
-    is_task_dependencies_v2_root,
-)
+from ..layout import is_cpu_lane_root, is_group_ready_members_root, is_submission_group_publication_root
 from ..task_observation import validate_tmux_override
+from .attempt_logs import require_log_admission
 from .availability import remove_deadline_index, sync_deadline_index
 from .dependencies import resolve_affected_dependency_locks, validate_group_dependencies
-from .dependency_projection import (
-    ProjectionUnavailable,
-    begin_mutation,
-    complete_mutation,
-    invalidate_legacy_rebuild,
-    read_projection_state,
-    synchronize_task_edges,
-)
+from .dependency_projection import begin_mutation, complete_mutation, read_projection_state, synchronize_task_edges
 from .group_activity import finalize_submission_activity, prepare_submission_activity, require_activity_writer
 from .group_namespace import provisional_group_reader
 from .group_observation_policy import read_policy_snapshot
-from .group_working_set_migration import require_group_append, require_group_mutation
 from .locks import (
     dependency_lock,
     group_lock,
@@ -36,7 +23,6 @@ from .locks import (
     idempotency_lock,
     schema_writer_lock,
     sorted_group_locks,
-    task_lock,
     task_locks,
 )
 from .operation_store import operation_exists
@@ -86,7 +72,6 @@ from .tasks import save_task
 
 def _write_group_record(cfg: object, path: Path, data: dict[str, Any]) -> None:
     """Persist a Group through this module's patchable atomic writer."""
-    require_group_mutation(cfg.shared_root, path.stem)
     atomic_replace(path, data)
 
 
@@ -141,7 +126,7 @@ def _submission_protocol_lock(
     """Fence submissions through the active member-projection protocol."""
     with schema_writer_lock(cfg, require_narrow=True):
         with idempotency_lock(cfg.shared_root, mapping_digest):
-            if dependency_fence and is_task_dependencies_root(cfg):
+            if dependency_fence:
                 with dependency_lock(cfg.shared_root):
                     yield
             else:
@@ -312,10 +297,7 @@ def preview_specs(
                             operation_id=operation_id,
                             idempotency_key=idempotency_key,
                         )
-                frozen_plan = decode_submission_plan(
-                    operation,
-                    allow_ungrouped_dependencies=is_task_dependencies_v2_root(cfg),
-                )
+                frozen_plan = decode_submission_plan(operation)
                 operation_state = submission.get("state")
             except IdempotencyConflict:
                 raise
@@ -519,12 +501,9 @@ def _plan_specs(plan: SubmissionPlan) -> list[dict[str, Any]]:
     return [_thaw(item) for item in plan.task_specs]
 
 
-def _validate_operation_plan(cfg: Any, operation: dict[str, Any], plan: SubmissionPlan) -> None:
+def _validate_operation_plan(operation: dict[str, Any], plan: SubmissionPlan) -> None:
     try:
-        persisted_plan = decode_submission_plan(
-            operation,
-            allow_ungrouped_dependencies=is_task_dependencies_v2_root(cfg),
-        )
+        persisted_plan = decode_submission_plan(operation)
     except (RuntimeError, ValueError, TypeError) as exc:
         raise RuntimeError("submission operation has invalid immutable plan truth.") from exc
     if persisted_plan != plan:
@@ -548,8 +527,6 @@ def _recover_committed_submission_projection(
     tasks: list[TaskRecord],
 ) -> None:
     """Recover an interrupted projection mutation owned by this Submission."""
-    if not is_task_dependencies_v2_root(cfg):
-        return
     projection = read_projection_state(cfg)
     if projection["state"] != "degraded" or projection["failure_reason"] != f"submission commit {plan.operation_id}":
         return
@@ -573,16 +550,12 @@ def _submission_cleanup_task_locks(cfg: Any, task_id: str) -> Iterator[None]:
             yield
 
 
-def _begin_submission_projection_cleanup(cfg: Any, reason: str) -> bool:
+def _begin_submission_projection_cleanup(cfg: Any) -> bool:
     """Fence rollback projection writes without concealing prior degradation."""
-    if is_task_dependencies_v2_root(cfg):
-        if read_projection_state(cfg)["state"] != "active":
-            return False
-        begin_mutation(cfg)
-        return True
-    if is_task_dependencies_root(cfg):
-        invalidate_legacy_rebuild(cfg, reason)
-    return False
+    if read_projection_state(cfg)["state"] != "active":
+        return False
+    begin_mutation(cfg)
+    return True
 
 
 def _cleanup_aborted_submission(
@@ -594,7 +567,7 @@ def _cleanup_aborted_submission(
     resume_projection_mutation: bool = False,
 ) -> None:
     """Remove provisional Group and Task truth after a durable abort."""
-    projection_started = resume_projection_mutation or _begin_submission_projection_cleanup(cfg, "submission rollback")
+    projection_started = resume_projection_mutation or _begin_submission_projection_cleanup(cfg)
     group_name = plan.target_group
     if group_name:
         with group_lock(cfg.shared_root, group_name):
@@ -607,7 +580,6 @@ def _cleanup_aborted_submission(
                 ) == operation_id
                 creation_owner = group["group"].get("creation_operation_id")
                 if has_pending_commit and plan.create_group and creation_owner == operation_id:
-                    require_group_mutation(cfg.shared_root, group_file.stem)
                     group_file.unlink()
                 else:
                     previous_workers = {
@@ -712,10 +684,7 @@ def advance_submission_cleanup_step(cfg: Any, operation_id: str) -> dict[str, An
         if progress.get("state") == "completed" or progress.get("stage") == "complete":
             return {"state": "completed", "operation_id": operation_id}
 
-        plan = decode_submission_plan(
-            operation,
-            allow_ungrouped_dependencies=is_task_dependencies_v2_root(cfg),
-        )
+        plan = decode_submission_plan(operation)
         group_name = plan.target_group
         stage = progress["stage"]
         if stage in {"group", "group_workers", "group_finalize"}:
@@ -734,7 +703,6 @@ def advance_submission_cleanup_step(cfg: Any, operation_id: str) -> dict[str, An
                     owns_creation = group_control.get("creation_operation_id") == operation_id
                     if stage == "group":
                         if owns_creation and (not pending or owns_pending):
-                            require_group_mutation(cfg.shared_root, group_file.stem)
                             group_file.unlink()
                             progress["stage"] = "tasks"
                         elif plan.worker_set_additions:
@@ -790,7 +758,7 @@ def advance_submission_cleanup_step(cfg: Any, operation_id: str) -> dict[str, An
         item = plan_items[index]
         task_id = validate_identifier(item.get("task_id"), "submission cleanup task_id")
         path = task_path(cfg.shared_root, task_id)
-        projection_started = _begin_submission_projection_cleanup(cfg, "submission cleanup")
+        projection_started = _begin_submission_projection_cleanup(cfg)
         with _submission_cleanup_task_locks(cfg, task_id):
             try:
                 current = TaskRecord.from_dict(read_json(path))
@@ -835,7 +803,7 @@ def _execute_submission_locked(
     on_prepared: Callable[[str, str], None] | None = None,
 ) -> RuntimeSubmissionResult:
     """Execute a prepared operation while the schema and idempotency fences are held."""
-    _validate_operation_plan(cfg, operation, plan)
+    _validate_operation_plan(operation, plan)
     submission = operation["submission"]
     state = submission["state"]
     is_resuming_commit = state == "committing"
@@ -857,7 +825,6 @@ def _execute_submission_locked(
     operation_id = plan.operation_id
     group_name = plan.target_group
     if group_name:
-        require_group_mutation(cfg.shared_root, group_name)
         require_activity_writer(cfg.shared_root)
     is_canonical = is_cpu_lane_root(cfg)
     prepared_candidates = [
@@ -893,7 +860,7 @@ def _execute_submission_locked(
         with group_lock(cfg.shared_root, group_name):
             from .group_discovery.discovery import publish_group_locator_for_transition
 
-            # QQTOOLS-COMPAT-0017: publish before the first Group pending or
+            # publish before the first Group pending or
             # staged membership write; the submission operation owns recovery.
             publish_group_locator_for_transition(cfg, group_name, "membership", "submission_commit")
             if plan.create_group or plan.worker_set_additions:
@@ -915,7 +882,6 @@ def _execute_submission_locked(
             else:
                 group = read_json(group_file)
                 normalize_group_record(group)
-            require_group_append(cfg.shared_root, group["group"])
             precondition = plan.group_precondition
             pending = group["group"].get("pending_submission_commit") or {}
             has_own_pending_commit = pending.get("operation_id") == operation_id
@@ -1010,21 +976,18 @@ def _execute_submission_locked(
         if submission["state"] != "committing":
             submission["state"] = "committing"
             publish_submission(cfg, operation)
-        if is_task_dependencies_v2_root(cfg):
-            projection = read_projection_state(cfg)
-            is_own_interrupted_mutation = (
-                projection["state"] == "degraded"
-                and projection["failure_reason"] == projection_mutation_reason
-                and is_resuming_commit
-            )
-            begin_mutation(
-                cfg,
-                allow_degraded=is_own_interrupted_mutation,
-                reason=projection_mutation_reason,
-            )
-            projection_started = True
-        elif is_task_dependencies_root(cfg):
-            invalidate_legacy_rebuild(cfg, "submission commit")
+        projection = read_projection_state(cfg)
+        is_own_interrupted_mutation = (
+            projection["state"] == "degraded"
+            and projection["failure_reason"] == projection_mutation_reason
+            and is_resuming_commit
+        )
+        begin_mutation(
+            cfg,
+            allow_degraded=is_own_interrupted_mutation,
+            reason=projection_mutation_reason,
+        )
+        projection_started = True
         for sequence, item in zip(sequences, resolved):
             path = task_path(cfg.shared_root, item["task_id"])
             _reject_cleanup_tombstones(cfg, [item])
@@ -1093,29 +1056,20 @@ def _execute_submission_locked(
     try:
         # Validation and publication must be one Group-linearized operation. Otherwise a
         # prerequisite can begin cleanup between the final check and Task creation.
-        if is_task_dependencies_v2_root(cfg):
-            lock_candidates = [
-                _new_task_from_resolved(
-                    item,
-                    group_name=group_name,
-                    operation_id=operation_id,
-                    is_canonical=is_canonical,
-                )
-                for item in resolved
-            ]
-            affected_groups, affected_tasks = resolve_affected_dependency_locks(cfg, lock_candidates)
-            with sorted_group_locks(cfg.shared_root, affected_groups):
-                with task_locks(cfg.shared_root, affected_tasks):
-                    with provisional_group_reader():
-                        stage_and_commit()
-        elif group_name:
-            with group_lock(cfg.shared_root, group_name):
-                with task_locks(cfg.shared_root, list(plan.task_ids)):
-                    with provisional_group_reader():
-                        stage_and_commit()
-        else:
-            with task_locks(cfg.shared_root, list(plan.task_ids)):
-                stage_and_commit()
+        lock_candidates = [
+            _new_task_from_resolved(
+                item,
+                group_name=group_name,
+                operation_id=operation_id,
+                is_canonical=is_canonical,
+            )
+            for item in resolved
+        ]
+        affected_groups, affected_tasks = resolve_affected_dependency_locks(cfg, lock_candidates)
+        with sorted_group_locks(cfg.shared_root, affected_groups):
+            with task_locks(cfg.shared_root, affected_tasks):
+                with provisional_group_reader():
+                    stage_and_commit()
         _finalize_committed_submission(cfg, operation["submission"])
         return _submission_result(staged, operation["submission"])
     except ReadyMemberPublicationError as exc:
@@ -1239,7 +1193,6 @@ def _abort_submission_owned(cfg: Any, operation: dict[str, Any], plan: Submissio
                 own_pending = pending.get("operation_id") == plan.operation_id
                 own_creation = group["group"].get("creation_operation_id") == plan.operation_id
                 if own_creation and (not pending or own_pending):
-                    require_group_mutation(cfg.shared_root, group_file.stem)
                     group_file.unlink()
                 else:
                     previous_workers = {
@@ -1259,7 +1212,7 @@ def _abort_submission_owned(cfg: Any, operation: dict[str, Any], plan: Submissio
                         )
     for item in _plan_specs(plan):
         path = task_path(cfg.shared_root, item["task_id"])
-        projection_started = _begin_submission_projection_cleanup(cfg, "submission abort")
+        projection_started = _begin_submission_projection_cleanup(cfg)
         with _submission_cleanup_task_locks(cfg, item["task_id"]):
             try:
                 current = TaskRecord.from_dict(read_json(path))
@@ -1310,10 +1263,7 @@ def reconcile_submission(
     with _submission_protocol_lock(cfg, mapping_digest, dependency_fence=True):
         operation = read_json(operation_file)
         submission = operation["submission"]
-        plan = decode_submission_plan(
-            operation,
-            allow_ungrouped_dependencies=is_task_dependencies_v2_root(cfg),
-        )
+        plan = decode_submission_plan(operation)
         if submission["state"] == "committed":
             _finalize_committed_submission(cfg, submission)
             return "committed"
@@ -1363,7 +1313,12 @@ def submit_specs(
     worker_set: list[str] | dict[str, Any] | None = None,
     on_prepared: Callable[[str, str], None] | None = None,
 ) -> RuntimeSubmissionResult:
+    require_log_admission(cfg.shared_root)
     request = normalize_submission_request(specs, group_name=group_name, kind=kind, worker_set=worker_set)
+    if request.group_name is not None:
+        from .group_discovery.activation import ensure_group_service_ready
+
+        ensure_group_service_ready(cfg)
     key = idempotency_key or new_id()
     if not isinstance(key, str):
         raise ValueError("idempotency_key must be a string or null.")
@@ -1408,10 +1363,7 @@ def submit_specs(
                     operation_id=mapped_operation_id,
                     idempotency_key=key,
                 )
-            plan = decode_submission_plan(
-                operation,
-                allow_ungrouped_dependencies=is_task_dependencies_v2_root(cfg),
-            )
+            plan = decode_submission_plan(operation)
             if requested_overrides != plan.tmux_overrides:
                 raise IdempotencyConflict(
                     "submission task observation metadata does not match the requested override.",
@@ -1420,7 +1372,6 @@ def submit_specs(
                 )
             if submission.get("state") not in {"committed", "aborted"}:
                 if plan.target_group:
-                    require_group_mutation(cfg.shared_root, plan.target_group)
                     require_activity_writer(cfg.shared_root)
                 work_descriptor = _prepare_submission_work(cfg, operation)
         else:
@@ -1431,7 +1382,6 @@ def submit_specs(
                 policy_snapshot=policy_snapshot,
             )
             if plan.target_group:
-                require_group_mutation(cfg.shared_root, plan.target_group)
                 require_activity_writer(cfg.shared_root)
             operation = encode_submission_plan(plan)
             _reject_cleanup_tombstones(cfg, _plan_specs(plan))
@@ -1446,6 +1396,5 @@ def submit_specs(
             activate_work(cfg, work_descriptor)
         if on_prepared is not None:
             _invoke_prepared_callback(cfg, operation, plan, on_prepared)
-        dependency_context = dependency_lock(cfg.shared_root) if is_task_dependencies_root(cfg) else nullcontext(True)
-        with dependency_context:
+        with dependency_lock(cfg.shared_root):
             return _execute_submission_locked(cfg, operation, plan)

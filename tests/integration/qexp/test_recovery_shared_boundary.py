@@ -19,6 +19,7 @@ from qqtools.plugins.qexp.runtime.registration_authority import (
 )
 from qqtools.plugins.qexp.runtime.responsibility_store import DurableIO
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
+from tests.helpers.qexp.local_responsibility import stage_project_before_recovery_admission
 
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
 
@@ -26,6 +27,7 @@ pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
 @pytest.fixture
 def registered(tmp_path):
     cfg = init_shared_root(tmp_path / "project/.qexp", "gpu-1", runtime_root=tmp_path / "legacy")
+    stage_project_before_recovery_admission(cfg.shared_root)
     runtime = MachineRuntime(tmp_path / "machine")
     binding = runtime.add_binding(cfg.shared_root, cfg.machine_name)
     identity = RegistrationIdentity(
@@ -94,7 +96,8 @@ def test_visible_capability_does_not_authorize_unprepared_registration(registere
     cfg, _runtime, _binding, identity = registered
     if capability_visible:
         schema = read_json(_schema(cfg))
-        schema["schema"]["required_capabilities"].append(LOCAL_RECOVERY_CAPABILITY)
+        if LOCAL_RECOVERY_CAPABILITY not in schema["schema"]["required_capabilities"]:
+            schema["schema"]["required_capabilities"].append(LOCAL_RECOVERY_CAPABILITY)
         atomic_replace(_schema(cfg), schema)
     before = _schema(cfg).read_bytes()
     outcome = fence_shared_recovery_admission(cfg, identity, is_current=lambda: True)

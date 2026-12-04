@@ -1,8 +1,6 @@
 from __future__ import annotations
 
-import builtins
 import hashlib
-import io
 import os
 import threading
 import time
@@ -42,8 +40,12 @@ from qqtools.plugins.qexp.agent.working_set import SERVICE_LANES
 from qqtools.plugins.qexp.commands.group import change_worker, create_group
 from qqtools.plugins.qexp.commands.task import share
 from qqtools.plugins.qexp.executor import LaunchHandle, LaunchHandoff
-from qqtools.plugins.qexp.layout import load_machine_registration, machine_state_path, save_machine_registration
-from qqtools.plugins.qexp.lease import ClockObservation
+from qqtools.plugins.qexp.layout import (
+    load_machine_registration,
+    machine_state_path,
+    save_machine_registration,
+    shared_attempt_log_path,
+)
 from qqtools.plugins.qexp.runtime import maintenance as maintenance_module
 from qqtools.plugins.qexp.runtime import maintenance_outbox as maintenance_outbox_module
 from qqtools.plugins.qexp.runtime import project_activation as project_activation_module
@@ -54,11 +56,11 @@ from qqtools.plugins.qexp.runtime.locks import exclusive
 from qqtools.plugins.qexp.runtime.paths import attempt_path, local_paths, ready_state_path, shared_paths, task_path
 from qqtools.plugins.qexp.runtime.process_evidence import ProcessEvidence
 from qqtools.plugins.qexp.runtime.project_activation import publish_project_activation
-from qqtools.plugins.qexp.runtime.project_activation_consumers import read_consumer_progress, register_consumer
+from qqtools.plugins.qexp.runtime.project_activation_consumers import read_consumer_progress
 from qqtools.plugins.qexp.runtime.ready import read_ready_index_state, repair_ready_index
 from qqtools.plugins.qexp.runtime.ready import state as ready_state_module
 from qqtools.plugins.qexp.runtime.ready.traversal import load_ready_cursor
-from qqtools.plugins.qexp.runtime.records import AttemptRecord
+from qqtools.plugins.qexp.runtime.records import AttemptRecord, utc_now
 from qqtools.plugins.qexp.runtime.resources.cpu_lane import (
     attach_cpu,
     cpu_reservation_snapshot,
@@ -74,11 +76,11 @@ from qqtools.plugins.qexp.runtime.resources.reservations import (
     reservation_snapshot,
     reserve,
 )
+from qqtools.plugins.qexp.runtime.running_publication import publish_running_registration
 from qqtools.plugins.qexp.runtime.store import atomic_replace, check_mutation_fence, read_json
 from qqtools.plugins.qexp.runtime.tasks import load_task, save_task
-from qqtools.plugins.qexp.scheduler import claim_task, renew_project_io_attempt_lease
+from qqtools.plugins.qexp.scheduler import authorize_launch, claim_task
 from qqtools.version import __version__
-from tests.fixtures.qexp_legacy_ownership import persist_legacy_renewal
 from tests.helpers.qexp.borrow_admission import verified_borrow
 from tests.helpers.qexp.lifecycle import wait_until
 from tests.helpers.qexp.worker_diagnostics import describe_project_io_workers
@@ -200,12 +202,6 @@ def test_upgrade_discovery_lock_does_not_withhold_healthy_peer(tmp_path: Path) -
     initialize_machine(runtime, "gpu-1")
     cfg_blocked, blocked, _revision, _bindings = _registered(tmp_path, "blocked", runtime)
     _cfg_healthy, healthy, revision, bindings = _registered(tmp_path, "healthy", runtime)
-    manifest = shared_paths(cfg_blocked.shared_root)["upgrade"] / "protocol-manifest.json"
-    manifest.unlink()
-    schema_path = shared_paths(cfg_blocked.shared_root)["schema"] / "version.json"
-    schema = read_json(schema_path)
-    schema["schema"].pop("protocol", None)
-    atomic_replace(schema_path, schema)
     executor = ProjectIOExecutor(runtime)
     executor.begin_epoch()
     controller = ProjectIOController(runtime, executor)
@@ -274,7 +270,14 @@ def test_group_service_controller_closes_exact_working_set_turn(tmp_path):
     runtime = MachineRuntime(tmp_path / "machine")
     initialize_machine(runtime, "gpu-1")
     cfg = isolated_group(tmp_path / "project", tail=1)
+    from qqtools.plugins.qexp.runtime.group_discovery.discovery import publish_submission_debt
+    from qqtools.plugins.qexp.runtime.group_discovery.locator import publish_group_locator_locked
+    from qqtools.plugins.qexp.runtime.locks import group_writer_lock
+
     source_file(submission_path(cfg.shared_root, "batch"), operation="batch")
+    with group_writer_lock(cfg, "experiment"):
+        publish_submission_debt(cfg.shared_root, "experiment", "batch")
+        publish_group_locator_locked(cfg, "experiment", "membership", "submission_commit")
     binding = runtime.add_binding(cfg.shared_root, cfg.machine_name)
     revision, bindings = runtime.load_registry()
     runtime.working_set.reconcile(bindings, revision=revision)
@@ -6276,23 +6279,32 @@ def test_authority_service_observes_exact_running_attempt_without_shared_writes(
     claim = completions[binding.project_id]
     attempt_file = attempt_path(cfg.shared_root, task.task_id, claim["attempt_number"])
     attempt = AttemptRecord.from_dict(read_json(attempt_file))
-    attempt.phase = "running"
-    attempt.authorization["launch_id"] = "legacy-running-launch"
-    attempt.timestamps["launch_authorized_at"] = "2026-09-28T00:00:00Z"
-    attempt.process.update(
-        {
-            "wrapper_pid": os.getpid(),
-            "wrapper_start_time_ticks": 0,
-            "process_group_id": os.getpgrp(),
-            "process_group_start_time_ticks": 0,
-        }
+    assert authorize_launch(
+        cfg,
+        task.task_id,
+        attempt.attempt_id,
+        attempt.current_fencing_token,
+        reservation_runtime_root=runtime.root,
     )
-    atomic_replace(attempt_file, attempt.to_dict())
-    current_task = load_task(cfg, task.task_id)
-    current_task.claim_control["active_claim"]["launch_state"] = "running"
-    current_task.claim_control["active_claim"]["launch_id"] = "legacy-running-launch"
-    current_task.claim_control["active_claim"]["launch_authorized_at"] = "2026-09-28T00:00:00Z"
-    save_task(cfg, current_task)
+    log = shared_attempt_log_path(cfg, task.task_id, attempt.attempt_id)
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.touch()
+    identity = {
+        "wrapper_pid": os.getpid(),
+        "wrapper_start_time_ticks": 0,
+        "process_group_id": os.getpgrp(),
+        "process_group_start_time_ticks": 0,
+    }
+    parameters = {
+        "task_id": task.task_id,
+        "attempt_id": attempt.attempt_id,
+        "attempt_number": attempt.attempt_number,
+        "fencing_token": attempt.current_fencing_token,
+        "reservation_id": attempt.reservation_id,
+    }
+    manifest = runtime.project_paths(binding.project_id)["processes"] / f"{attempt.attempt_id}.json"
+    assert publish_running_registration(cfg, {**parameters, **identity, "process_created_at": utc_now()}, manifest)
+    assert AttemptRecord.from_dict(read_json(attempt_file)).authority_mode == "holder_bound"
     runtime.set_enabled(binding.project_id, False)
     revision, bindings = runtime.load_registry()
     binding = next(item for item in bindings if item.project_id == binding.project_id)
@@ -6308,24 +6320,7 @@ def test_authority_service_observes_exact_running_attempt_without_shared_writes(
     )
     task_before = (cfg.shared_root / "tasks" / f"{task.task_id}.json").read_bytes()
     attempt_before = attempt_file.read_bytes()
-    service = {
-        binding.project_id: {
-            "task_id": task.task_id,
-            "attempt_id": attempt.attempt_id,
-            "attempt_number": attempt.attempt_number,
-            "fencing_token": attempt.current_fencing_token,
-            "reservation_id": attempt.reservation_id,
-            "process_identity": {
-                field: attempt.process[field]
-                for field in (
-                    "wrapper_pid",
-                    "wrapper_start_time_ticks",
-                    "process_group_id",
-                    "process_group_start_time_ticks",
-                )
-            },
-        }
-    }
+    service = {binding.project_id: {**parameters, "process_identity": identity}}
 
     authority = {}
     deadline = time.monotonic() + 5.0
@@ -6350,40 +6345,6 @@ def test_authority_service_observes_exact_running_attempt_without_shared_writes(
     revision, bindings = runtime.load_registry()
     _advance_until_validated(controller, bindings, revision, binding.project_id)
 
-    clock_root = runtime.project_paths(binding.project_id)["root"]
-    atomic_replace(
-        local_paths(clock_root)["clock_health"],
-        {
-            "clock_capability": {
-                "status": "healthy",
-                "reason": "healthy",
-                "providers": ["linux_adjtimex"],
-                "checked_at": datetime.now(timezone.utc).isoformat(),
-                "observation": {
-                    "observation_id": "a" * 32,
-                    "provider": "linux_adjtimex",
-                    "observed_at": datetime.now(timezone.utc).isoformat(),
-                    "monotonic_observed_at": time.monotonic(),
-                    "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip(),
-                    "lower_error_seconds": -0.001,
-                    "upper_error_seconds": 0.001,
-                    "max_drift_rate": 0.0,
-                    "provider_margin_seconds": 0.001,
-                },
-            }
-        },
-    )
-    bounded_task = load_task(cfg, task.task_id)
-    bounded_claim = bounded_task.claim_control["active_claim"]
-    bounded_claim["authority_mode"] = "bounded_lease"
-    bounded_claim["lease_expires_at"] = "2026-09-28T01:00:00Z"
-    bounded_claim.pop("ownership_transition", None)
-    save_task(cfg, bounded_task)
-    bounded_attempt = AttemptRecord.from_dict(read_json(attempt_file))
-    bounded_attempt.authority_mode = "bounded_lease"
-    bounded_attempt.lease["expires_at"] = bounded_claim["lease_expires_at"]
-    atomic_replace(attempt_file, bounded_attempt.to_dict())
-
     authority = {}
     deadline = time.monotonic() + 5.0
     while binding.project_id not in authority and time.monotonic() < deadline:
@@ -6398,27 +6359,24 @@ def test_authority_service_observes_exact_running_attempt_without_shared_writes(
     assert renewal[binding.project_id]["outcome"] == "not_required"
     assert renewal[binding.project_id]["authority_granted"] is False
     assert not renewal[binding.project_id]["local_effects"]
-    renewed_task = load_task(cfg, task.task_id)
-    renewed_attempt = AttemptRecord.from_dict(read_json(attempt_file))
-    renewed_claim = renewed_task.claim_control["active_claim"]
-    assert renewed_claim["authority_mode"] == renewed_attempt.authority_mode == "holder_bound"
-    assert renewed_claim["clock_observation_id"] is None
-    assert renewed_claim["lease_expires_at"] is None
-    assert renewed_attempt.lease["clock_evidence"] is None
-    assert renewed_attempt.lease["expires_at"] is None
-    assert renewed_claim["ownership_transition"]["source_phase"] == "running"
-    assert renewed_claim["ownership_transition"]["target_phase"] == "running"
+    assert renewal[binding.project_id]["committed_revisions"] == authority[binding.project_id]["source_revisions"]
+    assert (cfg.shared_root / "tasks" / f"{task.task_id}.json").read_bytes() == task_before
+    assert attempt_file.read_bytes() == attempt_before
+    assert log.read_bytes() == b""
 
-    renewed_task_bytes = (cfg.shared_root / "tasks" / f"{task.task_id}.json").read_bytes()
-    renewed_attempt_bytes = attempt_file.read_bytes()
+    changed_task = load_task(cfg, task.task_id)
+    changed_task.meta["revision"] += 1
+    save_task(cfg, changed_task)
+    changed_task_bytes = (cfg.shared_root / "tasks" / f"{task.task_id}.json").read_bytes()
     stale_renewal = {}
     deadline = time.monotonic() + 5.0
     while binding.project_id not in stale_renewal and time.monotonic() < deadline:
         stale_renewal = controller.advance_authority_renewals(bindings, revision, authority)
         time.sleep(0.02)
     assert stale_renewal[binding.project_id]["outcome"] == "observed_stale"
-    assert (cfg.shared_root / "tasks" / f"{task.task_id}.json").read_bytes() == renewed_task_bytes
-    assert attempt_file.read_bytes() == renewed_attempt_bytes
+    assert stale_renewal[binding.project_id]["reason"] == "attempt_changed"
+    assert (cfg.shared_root / "tasks" / f"{task.task_id}.json").read_bytes() == changed_task_bytes
+    assert attempt_file.read_bytes() == attempt_before
 
     stale = {binding.project_id: {**service[binding.project_id], "fencing_token": attempt.current_fencing_token + 1}}
     authority = {}
@@ -6428,464 +6386,6 @@ def test_authority_service_observes_exact_running_attempt_without_shared_writes(
         time.sleep(0.02)
     assert authority[binding.project_id]["outcome"] == "observed_stale"
     assert authority[binding.project_id]["reason"] == "task_changed"
-
-
-@pytest.mark.parametrize(
-    "lifecycle",
-    ["manifest_deleted", "manifest_exited", "binding_removed", "binding_replaced", "registry_changed"],
-)
-@pytest.mark.parametrize("crash_after_task", [False, True], ids=["clock-only", "task-committed"])
-def test_authority_renewal_replay_only_reconciles_stale_request_after_restart(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    lifecycle: str,
-    crash_after_task: bool,
-) -> None:
-    runtime = MachineRuntime(tmp_path / "machine")
-    initialize_machine(runtime, "gpu-1")
-    cfg, binding, revision, bindings = _registered(tmp_path, "project-a", runtime)
-    task = submit(cfg, ["echo", "ok"], working_dir=tmp_path)
-    attempt = claim_task(cfg, task.task_id, [0])
-    assert attempt is not None
-    process_identity = {
-        "wrapper_pid": 99_999_999,
-        "wrapper_start_time_ticks": 0,
-        "process_group_id": 99_999_998,
-        "process_group_start_time_ticks": 0,
-    }
-    shared_attempt = AttemptRecord.from_dict(read_json(attempt_path(cfg.shared_root, task.task_id, 1)))
-    shared_attempt.phase = "running"
-    shared_attempt.authority_mode = "bounded_lease"
-    shared_attempt.process.update(process_identity)
-    shared_attempt.lease["expires_at"] = "2026-09-30T00:00:00Z"
-    attempt_file = attempt_path(cfg.shared_root, task.task_id, 1)
-    atomic_replace(attempt_file, shared_attempt.to_dict())
-    shared_task = load_task(cfg, task.task_id)
-    claim = shared_task.claim_control["active_claim"]
-    claim.update(
-        {
-            "launch_state": "running",
-            "authority_mode": "bounded_lease",
-            "lease_expires_at": shared_attempt.lease["expires_at"],
-        }
-    )
-    save_task(cfg, shared_task)
-    project_runtime_root = runtime.project_paths(binding.project_id)["root"]
-    cfg = replace(cfg, runtime_root=project_runtime_root)
-    atomic_replace(
-        local_paths(project_runtime_root)["clock_health"],
-        {
-            "clock_capability": {
-                "status": "healthy",
-                "reason": "healthy",
-                "providers": ["linux_adjtimex"],
-                "checked_at": datetime.now(timezone.utc).isoformat(),
-                "observation": {
-                    "observation_id": "a" * 32,
-                    "provider": "linux_adjtimex",
-                    "observed_at": datetime.now(timezone.utc).isoformat(),
-                    "monotonic_observed_at": time.monotonic(),
-                    "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip(),
-                    "lower_error_seconds": -0.001,
-                    "upper_error_seconds": 0.001,
-                    "max_drift_rate": 0.0,
-                    "provider_margin_seconds": 0.001,
-                },
-            }
-        },
-    )
-    source_revisions = {
-        "task": load_task(cfg, task.task_id).meta["revision"],
-        "attempt_digest": hashlib.sha256(attempt_file.read_bytes()).hexdigest(),
-    }
-    executor = ProjectIOExecutor(runtime)
-    executor.begin_epoch()
-    request = executor.prepare_authority_renewal(
-        binding,
-        revision,
-        task_id=task.task_id,
-        attempt_id=attempt.attempt_id,
-        attempt_number=attempt.attempt_number,
-        fencing_token=attempt.current_fencing_token,
-        reservation_id=attempt.reservation_id,
-        process_identity=process_identity,
-        source_revisions=source_revisions,
-    )
-    task_before = (cfg.shared_root / "tasks" / f"{task.task_id}.json").read_bytes()
-    attempt_before = attempt_file.read_bytes()
-    observation = ClockObservation.from_dict(
-        read_json(local_paths(project_runtime_root)["clock_health"])["clock_capability"]["observation"]
-    )
-    persist_legacy_renewal(cfg, task.task_id, request.request_id, observation, commit_task=crash_after_task)
-    assert attempt_file.read_bytes() == attempt_before
-    if crash_after_task:
-        assert load_task(cfg, task.task_id).claim_control["active_claim"]["clock_observation_id"] == request.request_id
-    else:
-        assert (cfg.shared_root / "tasks" / f"{task.task_id}.json").read_bytes() == task_before
-
-    # Model SIGKILL after the Task replace but before publish_result: the
-    # durable process record proves the worker is now absent, while no result
-    # record exists yet. A fresh executor must synthesize outcome_unknown and
-    # retain the exact request for replay-only reconciliation.
-    result_missing_after_task = crash_after_task and lifecycle == "manifest_exited"
-    if result_missing_after_task:
-        executor._write_record(
-            executor._record_path("processes", request.request_id),
-            ProjectIOProcess(
-                request=request,
-                pid=2_000_000_000,
-                start_time_ticks=1,
-                started_at=datetime.now(timezone.utc).isoformat(),
-                state="running",
-            ).to_dict(),
-            "project_io_process",
-        )
-    else:
-        unknown_result = ProjectIOResult(
-            request=request,
-            status="outcome_unknown",
-            reason_code="project_io_outcome_unknown",
-            completed_at=datetime.now(timezone.utc).isoformat(),
-            evidence={},
-        )
-        executor._write_record(
-            executor._record_path("results", request.request_id),
-            unknown_result.to_dict(),
-            "project_io_result",
-        )
-    manifest = local_paths(project_runtime_root)["processes"] / f"{attempt.attempt_id}.json"
-    if lifecycle in {"manifest_deleted", "manifest_exited"}:
-        atomic_replace(
-            manifest,
-            {
-                "process": {
-                    "protocol_version": 1,
-                    "task_id": task.task_id,
-                    "attempt_id": attempt.attempt_id,
-                    "fencing_token": attempt.current_fencing_token,
-                    "machine_name": binding.machine_name,
-                    "observed_state": "running",
-                    **process_identity,
-                }
-            },
-        )
-        if lifecycle == "manifest_deleted":
-            manifest.unlink()
-        else:
-            process_manifest = read_json(manifest)
-            process_manifest["process"]["supervision_marker"] = "preserve-me"
-            atomic_replace(manifest, process_manifest)
-            monkeypatch.setattr(
-                project_io_supervision, "inspect_wrapper_identity", lambda _process: ProcessEvidence("absent")
-            )
-            monkeypatch.setattr(
-                project_io_supervision, "inspect_local_group_identity", lambda _process: ProcessEvidence("absent")
-            )
-
-    if lifecycle in {"binding_removed", "binding_replaced"}:
-        # Record an activation consumer first so normal removal retires that
-        # generation and re-registration allocates a genuinely new one.
-        register_consumer(
-            cfg.shared_root,
-            runtime_id=runtime.instance_id,
-            project_id=binding.project_id,
-            registration_generation=binding.registration_generation,
-            process_fence="test-process-fence",
-        )
-        runtime.set_enabled(binding.project_id, False)
-        runtime.remove_binding(binding.project_id)
-        if lifecycle == "binding_replaced":
-            replacement = runtime.add_binding(cfg.shared_root, cfg.machine_name)
-            assert replacement.registration_generation != binding.registration_generation
-            revision, bindings = runtime.load_registry()
-        else:
-            revision, bindings = runtime.load_registry()
-            assert not bindings
-    elif lifecycle == "registry_changed":
-        _registered(tmp_path, "unrelated-project", runtime)
-        revision, bindings = runtime.load_registry()
-        assert revision != request.registry_revision
-
-    # A fresh executor/controller models restart. The old ambiguous request is
-    # retained across the new epoch and replayed only in recovery mode.
-    restarted_executor = ProjectIOExecutor(runtime)
-    restarted_executor.begin_epoch()
-    if result_missing_after_task:
-        assert not restarted_executor._reconciliation_unknown
-        assert not restarted_executor._record_path("processes", request.request_id).exists()
-        synthesized = restarted_executor.load_result(request.request_id)
-        assert synthesized is not None
-        assert synthesized.status == "outcome_unknown"
-    assert request in restarted_executor.unresolved_requests()
-    controller_clock = [0.0]
-    controller = ProjectIOController(runtime, restarted_executor, monotonic=lambda: controller_clock[0])
-
-    inject_transient_replay_failure = crash_after_task and lifecycle == "registry_changed"
-    if inject_transient_replay_failure:
-        worker_pid = os.getpid()
-        worker_ticks = project_io_worker_module._process_start_time_ticks(worker_pid)
-        assert worker_ticks is not None
-        live_process = ProjectIOProcess(
-            request=request,
-            pid=worker_pid,
-            start_time_ticks=worker_ticks,
-            started_at=datetime.now(timezone.utc).isoformat(),
-            state="running",
-        )
-        restarted_executor._write_record(
-            restarted_executor._record_path("processes", request.request_id),
-            live_process.to_dict(),
-            "project_io_process",
-        )
-
-        def fail_first_replay(*_args, **_kwargs):
-            raise OSError("injected transient replay read failure")
-
-        with monkeypatch.context() as replay_failure:
-            replay_failure.setattr(project_io_worker_module, "_authority_renewal", fail_first_replay)
-            assert (
-                project_io_worker_module._run(
-                    runtime.root,
-                    request.request_id,
-                    reconcile_authority_renewal=True,
-                )
-                == 0
-            )
-        failed_replay = restarted_executor.load_result(request.request_id)
-        assert failed_replay is not None
-        assert failed_replay.status == "retryable_error"
-        assert failed_replay.reason_code == "project_io_authority_renewal_failed"
-        restarted_executor._write_record(
-            restarted_executor._record_path("processes", request.request_id),
-            ProjectIOProcess(
-                request=request,
-                pid=2_000_000_000,
-                start_time_ticks=1,
-                started_at=live_process.started_at,
-                state="running",
-            ).to_dict(),
-            "project_io_process",
-        )
-        project_io_supervision.advance_authority_renewals(runtime, controller, bindings, revision)
-        retained = restarted_executor.load_result(request.request_id)
-        assert retained is not None
-        assert retained.status == "retryable_error"
-        assert request in restarted_executor.unresolved_requests()
-        controller_clock[0] = 5.1
-
-    if crash_after_task:
-        replay_fence_calls = 0
-
-        def interrupt_replay_before_attempt() -> None:
-            nonlocal replay_fence_calls
-            replay_fence_calls += 1
-            raise RuntimeError("simulated replay interruption")
-
-        with pytest.raises(RuntimeError, match="simulated replay interruption"):
-            renew_project_io_attempt_lease(
-                cfg,
-                request_id=request.request_id,
-                task_id=task.task_id,
-                attempt_id=attempt.attempt_id,
-                attempt_number=attempt.attempt_number,
-                fencing_token=attempt.current_fencing_token,
-                reservation_id=attempt.reservation_id,
-                process_identity=process_identity,
-                expected_task_revision=source_revisions["task"],
-                expected_attempt_digest=source_revisions["attempt_digest"],
-                mutation_fence=interrupt_replay_before_attempt,
-                replay_only=True,
-            )
-        assert replay_fence_calls == 1
-
-    deadline = time.monotonic() + 8.0
-    while time.monotonic() < deadline:
-        project_io_supervision.advance_authority_renewals(runtime, controller, bindings, revision)
-        if not restarted_executor.unresolved_requests():
-            break
-        time.sleep(0.02)
-    else:
-        raise AssertionError("stale authority renewal remained unresolved after exact reconciliation")
-
-    final_task = load_task(cfg, task.task_id)
-    final_attempt = AttemptRecord.from_dict(read_json(attempt_file))
-    if crash_after_task:
-        assert final_task.claim_control["active_claim"]["clock_observation_id"] == request.request_id
-        assert final_attempt.lease["clock_evidence"]["observation_id"] == request.request_id
-        assert final_attempt.lease["expires_at"] == final_task.claim_control["active_claim"]["lease_expires_at"]
-    else:
-        assert (cfg.shared_root / "tasks" / f"{task.task_id}.json").read_bytes() == task_before
-        assert attempt_file.read_bytes() == attempt_before
-    if lifecycle == "manifest_deleted":
-        assert not manifest.exists()
-    elif lifecycle == "manifest_exited":
-        final_manifest = read_json(manifest)["process"]
-        assert final_manifest["supervision_marker"] == "preserve-me"
-        assert final_manifest.get("authority_state") != "healthy"
-    assert restarted_executor.unresolved_requests() == ()
-    restarted_executor.shutdown()
-
-
-@pytest.mark.parametrize("entry_point", ["supervision", "dispatch"])
-def test_isolated_dispatch_authority_router_adopts_legacy_from_local_manifest(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    entry_point: str,
-) -> None:
-    runtime = MachineRuntime(tmp_path / "machine")
-    initialize_machine(runtime, "gpu-1")
-    cfg, binding, revision, bindings = _registered(tmp_path, "project-a", runtime)
-    task = submit(cfg, ["echo", "ok"], working_dir=tmp_path)
-    attempt = claim_task(cfg, task.task_id, [0])
-    assert attempt is not None
-    process_identity = {
-        "wrapper_pid": 101,
-        "wrapper_start_time_ticks": 202,
-        "process_group_id": 303,
-        "process_group_start_time_ticks": 404,
-    }
-    attempt_file = attempt_path(cfg.shared_root, task.task_id, attempt.attempt_number)
-    stored_attempt = AttemptRecord.from_dict(read_json(attempt_file))
-    authorized_at = datetime.now(timezone.utc).isoformat()
-    stored_attempt.authorization["launch_id"] = "legacy-launch"
-    stored_attempt.phase = "running"
-    stored_attempt.authority_mode = "bounded_lease"
-    stored_attempt.process.update(process_identity)
-    stored_attempt.lease["expires_at"] = (
-        (datetime.now(timezone.utc) + timedelta(minutes=5)).replace(microsecond=0).isoformat().replace("+00:00", "Z")
-    )
-    atomic_replace(attempt_file, stored_attempt.to_dict())
-    stored_task = load_task(cfg, task.task_id)
-    claim = stored_task.claim_control["active_claim"]
-    claim.update(
-        {
-            "launch_state": "running",
-            "launch_id": "legacy-launch",
-            "launch_authorized_at": authorized_at,
-            "authority_mode": "bounded_lease",
-            "lease_expires_at": stored_attempt.lease["expires_at"],
-        }
-    )
-    save_task(cfg, stored_task)
-
-    project_runtime = runtime.project_paths(binding.project_id)["root"]
-    atomic_replace(
-        local_paths(project_runtime)["clock_health"],
-        {
-            "clock_capability": {
-                "status": "healthy",
-                "reason": "healthy",
-                "providers": ["linux_adjtimex"],
-                "checked_at": datetime.now(timezone.utc).isoformat(),
-                "observation": {
-                    "observation_id": "a" * 32,
-                    "provider": "linux_adjtimex",
-                    "observed_at": datetime.now(timezone.utc).isoformat(),
-                    "monotonic_observed_at": time.monotonic(),
-                    "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip(),
-                    "lower_error_seconds": -0.001,
-                    "upper_error_seconds": 0.001,
-                    "max_drift_rate": 0.0,
-                    "provider_margin_seconds": 0.001,
-                },
-            }
-        },
-    )
-    manifest = local_paths(project_runtime)["processes"] / f"{attempt.attempt_id}.json"
-    atomic_replace(
-        manifest,
-        {
-            "process": {
-                "protocol_version": 1,
-                "task_id": task.task_id,
-                "attempt_id": attempt.attempt_id,
-                "fencing_token": attempt.current_fencing_token,
-                "reservation_id": attempt.reservation_id,
-                "machine_name": binding.machine_name,
-                "authority_mode": "bounded_lease",
-                "observed_state": "running",
-                "custom_marker": {"preserve": True},
-                "lease_expires_at": stored_attempt.lease["expires_at"],
-                **process_identity,
-            }
-        },
-    )
-    executor = ProjectIOExecutor(runtime)
-    executor.begin_epoch()
-    controller = ProjectIOController(runtime, executor)
-    _advance_until_validated(controller, bindings, revision, binding.project_id)
-    if entry_point == "dispatch":
-        runtime.project_io_executor = executor
-        runtime.project_io_controller = controller
-    monkeypatch.setattr(project_io_process, "inspect_wrapper_identity", lambda _process: ProcessEvidence("alive"))
-    monkeypatch.setattr(project_io_process, "inspect_local_group_identity", lambda _process: ProcessEvidence("alive"))
-
-    def advance_with_local_io_only() -> None:
-        # Guard only the controller process. Fresh worker interpreters must still
-        # read and mutate the Project to complete the legacy ownership adoption.
-        def reject_project_access(operation):
-            def checked(path, *args, **kwargs):
-                if isinstance(path, (str, bytes, os.PathLike)):
-                    candidate = Path(os.path.abspath(os.fsdecode(path)))
-                    assert not candidate.is_relative_to(cfg.shared_root), (
-                        f"supervision coordinator accessed shared storage: {candidate}"
-                    )
-                return operation(path, *args, **kwargs)
-
-            return checked
-
-        with monkeypatch.context() as local_io:
-            for module, name in (
-                (builtins, "open"),
-                (io, "open"),
-                (os, "open"),
-                (os, "stat"),
-                (os, "lstat"),
-                (os, "scandir"),
-                (os, "listdir"),
-                (os, "readlink"),
-            ):
-                local_io.setattr(module, name, reject_project_access(getattr(module, name)))
-            if entry_point == "dispatch":
-                dispatch_machine_cycle_locked(runtime, available_gpus=[], publish_snapshots=False)
-            else:
-                project_io_supervision.advance_authority_renewals(runtime, controller, bindings, revision)
-
-    deadline = time.monotonic() + 5.0
-    while time.monotonic() < deadline:
-        advance_with_local_io_only()
-        local_process = read_json(manifest)["process"]
-        if local_process.get("authority_state") == "local_safe":
-            break
-        time.sleep(0.02)
-    else:
-        unresolved = executor.unresolved_requests()
-        results = {
-            request.request_id: (
-                None
-                if executor.load_result(request.request_id) is None
-                else executor.load_result(request.request_id).to_dict()
-            )
-            for request in unresolved
-        }
-        resolved = [read_json(path) for path in executor.paths["project_io_resolved"].glob("*.json")]
-        raise AssertionError(
-            "isolated authority router did not adopt the legacy local process: "
-            f"manifest={read_json(manifest)!r}, unresolved={unresolved!r}, "
-            f"results={results!r}, resolved={resolved!r}"
-        )
-
-    adopted_task = load_task(cfg, task.task_id)
-    adopted_attempt = AttemptRecord.from_dict(read_json(attempt_file))
-    assert adopted_task.claim_control["active_claim"]["authority_mode"] == "holder_bound"
-    assert adopted_attempt.authority_mode == "holder_bound"
-    assert adopted_task.claim_control["active_claim"]["lease_expires_at"] is None
-    assert adopted_attempt.lease["expires_at"] is None
-    assert local_process["fencing_token"] == attempt.current_fencing_token
-    for key, value in process_identity.items():
-        assert local_process[key] == value
-    assert local_process["custom_marker"] == {"preserve": True}
-    executor.shutdown()
 
 
 def test_isolated_authority_router_pins_one_manifest_until_definitive_result(
@@ -6961,9 +6461,9 @@ def test_isolated_authority_router_pins_one_manifest_until_definitive_result(
         def advance_authority_renewals(self, _bindings, _revision, observations):
             return {
                 project_id: {
-                    "outcome": "renewed",
-                    "lease_expires_at": "2026-09-29T00:02:00Z",
-                    "renew_after_seconds": 10.0,
+                    "outcome": "not_required",
+                    "lease_expires_at": None,
+                    "renew_after_seconds": None,
                 }
                 for project_id in observations
             }
@@ -6981,6 +6481,10 @@ def test_isolated_authority_router_pins_one_manifest_until_definitive_result(
         "task-a-attempt-1",
         "task-b-attempt-1",
     }
+    for path in process_root.glob("*.json"):
+        manifest = read_json(path)["process"]
+        assert manifest["authority_state"] == "local_safe"
+        assert "lease_expires_at" not in manifest
 
 
 def test_isolated_authority_router_rehydrates_unresolved_owner_outside_next_sixty_four(

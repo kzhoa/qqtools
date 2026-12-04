@@ -13,7 +13,6 @@ from ..runtime.store import persisted_json_bytes
 from .scheduler_diagnostics import (
     _DIGEST_RE,
     _SEGMENT_NAME_RE,
-    HISTORY_LAYOUT_VERSION,
     MAX_HISTORY_INDEX_BYTES,
     MAX_LIVE_BYTES,
     MAX_PENDING_RECORD_BYTES,
@@ -34,12 +33,10 @@ _GROUP_SIZE = 16
 _MAX_SOURCES = 8
 
 
-def _sources(
-    store: SchedulerDiagnosticStore, index: dict[str, Any], *, allow_partial: bool = False
-) -> list[dict[str, Any]]:
+def _sources(store: SchedulerDiagnosticStore, index: dict[str, Any]) -> list[dict[str, Any]]:
     directory = store.paths["scheduler_diagnostics_history_segments"]
     for bucket, group in groupby(index["segments"], lambda row: (row["first_sequence"] - 1) // _GROUP_SIZE):
-        if not allow_partial and (bucket + 1) * _GROUP_SIZE > index["max_sequence"]:
+        if (bucket + 1) * _GROUP_SIZE > index["max_sequence"]:
             break
         run = []
         size = 0
@@ -61,9 +58,7 @@ def _sources(
     return []
 
 
-def compact(
-    store: SchedulerDiagnosticStore, mutation_allowed: Callable[[], bool], *, migration_only: bool = False
-) -> bool:
+def compact(store: SchedulerDiagnosticStore, mutation_allowed: Callable[[], bool]) -> bool:
     if not _is_regular_file(store.paths["scheduler_diagnostics_metadata"]):
         return False
     with store._writer_lock():
@@ -78,18 +73,8 @@ def compact(
             return False
         epoch = store._load_metadata()["epoch"]
         index = store._load_index(epoch)
-        # QQTOOLS-COMPAT-0026: include the partial final window until the old index is converted.
-        if migration_only and "layout_version" in index:
-            return False
-        sources = _sources(store, index, allow_partial="layout_version" not in index)
+        sources = _sources(store, index)
         if not sources:
-            if "layout_version" not in index:
-                index["layout_version"] = HISTORY_LAYOUT_VERSION
-                encoded = persisted_json_bytes({"diagnostics": index})
-                if len(encoded) > MAX_HISTORY_INDEX_BYTES:
-                    return False
-                budget = store._new_budget(maintenance=True, mutation_allowed=mutation_allowed)
-                store._write_encoded(store.paths["scheduler_diagnostics_history_index"], encoded, budget)
             return False
         directory = store.paths["scheduler_diagnostics_history_segments"]
         entries = []
@@ -147,12 +132,6 @@ def compact(
         store._write_encoded(index_path, index_bytes, budget)
         _cleanup(store, [row["name"] for row in sources], budget)
         return True
-
-
-def migrate_history(store: SchedulerDiagnosticStore, mutation_allowed: Callable[[], bool]) -> None:
-    """Pack every currently eligible history run before steady-state maintenance."""
-    while mutation_allowed() and compact(store, mutation_allowed, migration_only=True):
-        pass
 
 
 def _cleanup(store: SchedulerDiagnosticStore, names: Sequence[str], budget: _WriteBudget) -> None:

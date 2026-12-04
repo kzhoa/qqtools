@@ -19,16 +19,13 @@ from qqtools.plugins.qexp.agent.context import (
     ProjectBinding,
     resolve_machine_runtime_root,
 )
+from qqtools.plugins.qexp.agent.dispatch_loop import dispatch_machine_cycle, dispatch_machine_cycle_locked
+from qqtools.plugins.qexp.agent.helpers import _publish_project_snapshots
 from qqtools.plugins.qexp.agent.idle_exit import confirm_idle_shutdown
 from qqtools.plugins.qexp.agent.lifecycle import (
     _MachineControlPlane,
-    _pid_start_time_ticks,
-    _publish_project_snapshots,
-    dispatch_machine_cycle,
-    dispatch_machine_cycle_locked,
     ensure_machine_agent_started,
     get_machine_agent_status,
-    migrate_project,
     restart_machine_agent,
     run_machine_agent_loop,
     start_machine_agent,
@@ -41,7 +38,6 @@ from qqtools.plugins.qexp.commands.group import create_group
 from qqtools.plugins.qexp.commands.task import cancel, submit
 from qqtools.plugins.qexp.project_maintenance import maintain_project
 from qqtools.plugins.qexp.runtime import project_activation_consumers as activation_consumers_module
-from qqtools.plugins.qexp.runtime.locks import exclusive
 from qqtools.plugins.qexp.runtime.paths import machine_project_paths, machine_runtime_paths
 from qqtools.plugins.qexp.runtime.project_activation_consumers import read_consumer_progress
 from qqtools.plugins.qexp.runtime.resources.reservations import (
@@ -673,105 +669,6 @@ def test_remove_project_deletes_its_disposable_runtime_partition(tmp_path: Path)
     assert not project_root.exists()
 
 
-def test_migrate_project_imports_legacy_reservation_and_marks_machine_runtime(tmp_path: Path) -> None:
-    cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "legacy-runtime")
-    record_path = cfg.shared_root / "machines" / cfg.machine_name / "machine.json"
-    record = read_json(record_path)
-    record["machine"].pop("agent_runtime")
-    atomic_replace(record_path, record)
-    provisional = reserve(cfg.runtime_root, "legacy-task", [0])
-    runtime = MachineRuntime(tmp_path / "machine-runtime")
-
-    binding = migrate_project(runtime, cfg)
-
-    assert binding.enabled
-    from qqtools.plugins.qexp.agent.inventory import load_inventory
-
-    revision, entries = load_inventory(runtime, require_initialized=False)
-    assert [(item.project_id, item.shared_root, item.name_override) for item in entries] == [
-        (binding.project_id, cfg.shared_root, cfg.machine_name)
-    ]
-    assert migrate_project(runtime, cfg) == binding
-    assert load_inventory(runtime, require_initialized=False) == (revision, entries)
-    assert reserved_gpu_ids(runtime.root) == {0}
-    assert reserved_gpu_ids(cfg.runtime_root) == set()
-    imported = read_json(runtime.paths["provisional"] / f"{provisional['reservation']['reservation_id']}.json")
-    assert imported["reservation"]["project_id"] == binding.project_id
-    assert read_json(record_path)["machine"]["agent_runtime"] == "machine"
-
-
-def test_migrate_project_retries_adoption_only_after_bootstrap_lease_expires(
-    tmp_path: Path,
-) -> None:
-    cfg = init_shared_root(
-        tmp_path / "project" / ".qexp",
-        "gpu-1",
-        runtime_root=tmp_path / "legacy-runtime",
-    )
-    record_path = cfg.shared_root / "machines" / cfg.machine_name / "machine.json"
-    record = read_json(record_path)
-    record["machine"].pop("agent_runtime")
-    atomic_replace(record_path, record)
-    bootstrap_runtime = MachineRuntime(tmp_path / "bootstrap-machine-runtime")
-    bootstrap_binding = bootstrap_runtime.add_binding(cfg.shared_root, cfg.machine_name)
-    runtime = MachineRuntime(tmp_path / "machine-runtime")
-
-    path = record_path.with_name("registration.json")
-    active = read_json(path)
-    with pytest.raises(ValueError, match="active competing authority"):
-        migrate_project(runtime, cfg)
-    assert read_json(path) == active
-    assert not runtime.paths["registration_transaction"].exists()
-    active["registration"]["eligibility_expires_at"] = "2000-01-01T00:00:00Z"
-    atomic_replace(path, active)
-    binding = migrate_project(runtime, cfg)
-
-    assert binding.enabled
-    assert not runtime.paths["registration_transaction"].exists()
-    assert runtime.binding_write_eligible(binding)
-    registration = read_json(cfg.shared_root / "machines" / cfg.machine_name / "registration.json")["registration"]
-    assert registration["runtime_root"] == str(runtime.root)
-    assert registration["generation"] != bootstrap_binding.registration_generation
-
-
-def test_migration_moves_agent_evidence_and_drains_only_late_runner_records(
-    tmp_path: Path,
-) -> None:
-    cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "legacy-runtime")
-    record_path = cfg.shared_root / "machines" / cfg.machine_name / "machine.json"
-    record = read_json(record_path)
-    record["machine"].pop("agent_runtime")
-    atomic_replace(record_path, record)
-    source_process = cfg.runtime_root / "processes" / "attempt-1.json"
-    source_decision = cfg.runtime_root / "termination-decisions" / "attempt-1" / "decision.json"
-    source_registration = cfg.runtime_root / "process-registrations" / "attempt-1.json"
-    atomic_replace(source_process, {"process": {"attempt_id": "attempt-1"}})
-    atomic_replace(source_decision, {"termination_decision": {"attempt_id": "attempt-1"}})
-    atomic_replace(source_registration, {"process_registration": {"attempt_id": "attempt-1"}})
-    runtime = MachineRuntime(tmp_path / "machine-runtime")
-
-    binding = migrate_project(runtime, cfg)
-    destination = runtime.project_paths(binding.project_id)
-
-    assert not source_process.exists()
-    assert not source_decision.exists()
-    assert not source_registration.exists()
-    assert (destination["processes"] / "attempt-1.json").exists()
-    assert (destination["termination_decisions"] / "attempt-1" / "decision.json").exists()
-    assert (destination["registrations"] / "attempt-1.json").exists()
-
-    late_observation = cfg.runtime_root / "process-observations" / "attempt-1.json"
-    atomic_replace(late_observation, {"exit_observation": {"attempt_id": "attempt-1"}})
-    runtime.drain_legacy_runner_evidence(binding)
-
-    assert not late_observation.exists()
-    assert (destination["observations"] / "attempt-1.json").exists()
-
-    (destination["processes"] / "attempt-1.json").unlink()
-    runtime.drain_legacy_runner_evidence(binding)
-    assert not (destination["processes"] / "attempt-1.json").exists()
-
-
 def test_project_snapshots_preserve_agent_start_and_continuous_idle_times(tmp_path: Path) -> None:
     cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "project-runtime")
     readable = {"project-1": cfg}
@@ -820,171 +717,6 @@ def test_project_snapshot_publishes_daemon_mode(tmp_path: Path) -> None:
     )
 
     assert read_json(agent_path)["agent"]["configured_mode"] == "daemon"
-
-
-def test_migrate_project_preserves_intentionally_disabled_active_binding(tmp_path: Path) -> None:
-    cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "legacy-runtime")
-    runtime = MachineRuntime(tmp_path / "machine-runtime")
-    binding = runtime.add_binding(cfg.shared_root, cfg.machine_name, enabled=False)
-    atomic_replace(
-        runtime.migration_path(binding.project_id),
-        {
-            "migration": {
-                "legacy_runtime_root": str(cfg.runtime_root),
-                "project_id": binding.project_id,
-                "shared_root": str(cfg.shared_root),
-                "machine_name": cfg.machine_name,
-                "state": "active",
-                "prepared_at": "2026-01-01T00:00:00Z",
-            }
-        },
-    )
-
-    migrated = migrate_project(runtime, cfg)
-
-    assert not migrated.enabled
-    assert runtime.matching_binding(cfg) == migrated
-
-
-def test_migration_waits_for_legacy_reservation_lock_before_import(tmp_path: Path) -> None:
-    cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "legacy-runtime")
-    record_path = cfg.shared_root / "machines" / cfg.machine_name / "machine.json"
-    record = read_json(record_path)
-    record["machine"].pop("agent_runtime")
-    atomic_replace(record_path, record)
-    source = reserve(cfg.runtime_root, "legacy-task", [0])
-    reservation_id = source["reservation"]["reservation_id"]
-    runtime = MachineRuntime(tmp_path / "machine-runtime")
-    errors: list[Exception] = []
-
-    def run_migration() -> None:
-        try:
-            migrate_project(runtime, cfg)
-        except Exception as exc:  # pragma: no cover - asserted after joining the thread
-            errors.append(exc)
-
-    source_lock = cfg.runtime_root / "locks" / "gpu-reservations.lock"
-    with exclusive(source_lock):
-        thread = Thread(target=run_migration)
-        thread.start()
-        deadline = time.monotonic() + 2.0
-        while time.monotonic() < deadline:
-            binding = runtime.matching_binding(cfg)
-            if binding is not None and runtime.migration_path(binding.project_id).exists():
-                state = read_json(runtime.migration_path(binding.project_id))["migration"]["state"]
-                if state == "legacy_agent_stopped":
-                    break
-            time.sleep(0.01)
-        else:
-            pytest.fail("migration did not reach the source reservation lock")
-        assert not (runtime.paths["provisional"] / f"{reservation_id}.json").exists()
-        source_path = cfg.runtime_root / "reservations" / "provisional" / f"{reservation_id}.json"
-        assert source_path.exists()
-    thread.join(timeout=2.0)
-
-    assert not thread.is_alive()
-    assert errors == []
-    assert (runtime.paths["provisional"] / f"{reservation_id}.json").exists()
-
-
-def test_migration_disables_binding_when_final_state_write_fails(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    import qqtools.plugins.qexp.agent.lifecycle as machine_agent
-    import qqtools.plugins.qexp.agent.project_admin as project_admin
-
-    cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "legacy-runtime")
-    record_path = cfg.shared_root / "machines" / cfg.machine_name / "machine.json"
-    record = read_json(record_path)
-    record["machine"].pop("agent_runtime")
-    atomic_replace(record_path, record)
-    runtime = MachineRuntime(tmp_path / "machine-runtime")
-    original_save = project_admin._save_migration_state
-
-    def fail_active_state(*args: object, state: str, **kwargs: object) -> None:
-        if state == "active":
-            raise OSError("injected final state failure")
-        original_save(*args, state=state, **kwargs)
-
-    monkeypatch.setattr(project_admin, "_save_migration_state", fail_active_state)
-
-    with pytest.raises(OSError, match="injected final state failure"):
-        migrate_project(runtime, cfg)
-
-    binding = runtime.matching_binding(cfg)
-    assert binding is not None and not binding.enabled
-    assert read_json(runtime.migration_path(binding.project_id))["migration"]["state"] == "blocked"
-
-
-def test_legacy_agent_stop_treats_reused_pid_as_stopped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from qqtools.plugins.qexp.agent.project_admin import _stop_verified_legacy_agent
-    from qqtools.plugins.qexp.layout import runtime_pid_path
-
-    cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "legacy-runtime")
-    pid_path = runtime_pid_path(cfg)
-    pid_path.parent.mkdir(parents=True, exist_ok=True)
-    pid_path.write_text("1234", encoding="utf-8")
-    start_ticks = iter([100, 200, 200])
-    monkeypatch.setattr(
-        "qqtools.plugins.qexp.agent.project_admin.get_agent_status",
-        lambda _cfg: {"pid": 1234, "is_running": True},
-    )
-    monkeypatch.setattr(
-        "qqtools.plugins.qexp.agent.project_admin._legacy_pid_matches",
-        lambda _cfg, _pid: True,
-    )
-    monkeypatch.setattr(
-        "qqtools.plugins.qexp.agent.project_admin._pid_start_time_ticks",
-        lambda _pid: next(start_ticks),
-    )
-    monkeypatch.setattr("qqtools.plugins.qexp.agent.project_admin.os.kill", lambda _pid, _signal: None)
-
-    assert _stop_verified_legacy_agent(cfg, timeout=0.0) == 1234
-    assert not pid_path.exists()
-
-
-def test_migration_reservation_conflict_keeps_source_and_disables_project(tmp_path: Path) -> None:
-    cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "legacy-runtime")
-    record_path = cfg.shared_root / "machines" / cfg.machine_name / "machine.json"
-    record = read_json(record_path)
-    record["machine"].pop("agent_runtime")
-    atomic_replace(record_path, record)
-    provisional = reserve(cfg.runtime_root, "legacy-task", [0])
-    reservation_id = provisional["reservation"]["reservation_id"]
-    runtime = MachineRuntime(tmp_path / "machine-runtime")
-    runtime.ensure_layout()
-    atomic_replace(
-        runtime.paths["provisional"] / f"{reservation_id}.json",
-        {"reservation": {"reservation_id": reservation_id, "task_id": "other-task", "gpu_ids": [1]}},
-    )
-
-    with pytest.raises(RuntimeError, match="conflicts during migration"):
-        migrate_project(runtime, cfg)
-
-    binding = runtime.matching_binding(cfg)
-    assert binding is not None and not binding.enabled
-    assert (cfg.runtime_root / "reservations" / "provisional" / f"{reservation_id}.json").exists()
-    assert read_json(runtime.migration_path(binding.project_id))["migration"]["state"] == "blocked"
-
-
-def test_migration_gpu_conflict_keeps_source_and_disables_project(tmp_path: Path) -> None:
-    cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "legacy-runtime")
-    record_path = cfg.shared_root / "machines" / cfg.machine_name / "machine.json"
-    record = read_json(record_path)
-    record["machine"].pop("agent_runtime")
-    atomic_replace(record_path, record)
-    source = reserve(cfg.runtime_root, "legacy-task", [0])
-    runtime = MachineRuntime(tmp_path / "machine-runtime")
-    reserve(runtime.root, "other-task", [0], project_id="other-project")
-
-    with pytest.raises(RuntimeError, match="GPUs conflict during migration"):
-        migrate_project(runtime, cfg)
-
-    binding = runtime.matching_binding(cfg)
-    assert binding is not None and not binding.enabled
-    assert (
-        cfg.runtime_root / "reservations" / "provisional" / f"{source['reservation']['reservation_id']}.json"
-    ).exists()
 
 
 def test_machine_recovery_retags_global_reservation(tmp_path: Path) -> None:
@@ -1044,18 +776,19 @@ def test_registry_rejects_duplicate_project_id_and_shared_root(tmp_path: Path) -
     second = init_shared_root(tmp_path / "second" / ".qexp", "gpu-1", runtime_root=tmp_path / "second-runtime")
     binding = runtime.add_binding(first.shared_root, first.machine_name)
 
-    identity_path = second.shared_root / "project" / "identity.json"
-    atomic_replace(
-        identity_path, {"project": {"project_id": binding.project_id, "shared_root": str(second.shared_root)}}
-    )
+    def set_project_id(cfg, project_id):
+        identity_path = cfg.shared_root / "project" / "identity.json"
+        atomic_replace(identity_path, {"project": {"project_id": project_id, "shared_root": str(cfg.shared_root)}})
+        readiness_path = cfg.shared_root / "schema" / "attempt-log-readiness.json"
+        readiness = read_json(readiness_path)
+        readiness["attempt_logs"]["project_id"] = project_id
+        atomic_replace(readiness_path, readiness)
+
+    set_project_id(second, binding.project_id)
     with pytest.raises(ValueError, match="already registered"):
         runtime.add_binding(second.shared_root, second.machine_name)
 
-    atomic_replace(identity_path, {"project": {"project_id": "other-project", "shared_root": str(second.shared_root)}})
-    first_identity_path = first.shared_root / "project" / "identity.json"
-    atomic_replace(
-        first_identity_path, {"project": {"project_id": "other-project", "shared_root": str(first.shared_root)}}
-    )
+    set_project_id(first, "other-project")
     with pytest.raises(ValueError, match="project root.*already registered"):
         runtime.add_binding(first.shared_root, first.machine_name)
 
@@ -1241,7 +974,7 @@ def test_machine_dispatch_isolates_unreadable_roots_and_publishes_project_views(
     assert read_json(second_state / "agent.json")["agent"]["active_attempt_ids"] == [f"{task.task_id}-attempt-1"]
 
 
-@pytest.mark.parametrize("failure_stage", ["legacy_drain", "maintenance", "supervision"])
+@pytest.mark.parametrize("failure_stage", ["maintenance", "supervision"])
 def test_machine_dispatch_does_not_claim_after_project_precondition_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_stage: str
 ) -> None:
@@ -1254,9 +987,7 @@ def test_machine_dispatch_does_not_claim_after_project_precondition_failure(
     def fail(*_args, **_kwargs):
         raise RuntimeError(f"{failure_stage} failed")
 
-    if failure_stage == "legacy_drain":
-        monkeypatch.setattr(runtime, "drain_legacy_runner_evidence", fail)
-    elif failure_stage == "maintenance":
+    if failure_stage == "maintenance":
         monkeypatch.setattr("qqtools.plugins.qexp.agent.dispatch_loop.maintain_project", fail)
     else:
         monkeypatch.setattr("qqtools.plugins.qexp.agent.dispatch_loop.AuthoritySupervisor.tick", fail)

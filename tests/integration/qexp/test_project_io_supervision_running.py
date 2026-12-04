@@ -11,6 +11,7 @@ from qqtools.plugins.qexp.agent.project_io.controller import ProjectIOController
 from qqtools.plugins.qexp.agent.project_io.executor import ProjectIOExecutor
 from qqtools.plugins.qexp.agent.project_io.supervision.coordinator import AttemptSupervisionCoordinator
 from qqtools.plugins.qexp.agent.setup import initialize_machine
+from qqtools.plugins.qexp.layout import shared_attempt_log_path
 from qqtools.plugins.qexp.runtime.paths import attempt_path, local_paths
 from qqtools.plugins.qexp.runtime.process_evidence import ProcessEvidence
 from qqtools.plugins.qexp.runtime.records import AttemptRecord
@@ -42,6 +43,7 @@ def _case(tmp_path: Path, *, name: str = "project", disabled: bool = False):
     attempt = claim_task(cfg, task.task_id, [0])
     assert attempt is not None
     stored = AttemptRecord.from_dict(read_json(attempt_path(cfg.shared_root, task.task_id, 1)))
+    shared_attempt_log_path(cfg, task.task_id, attempt.attempt_id).touch()
     stored.phase = "starting"
     atomic_replace(attempt_path(cfg.shared_root, task.task_id, 1), stored.to_dict())
     task = load_task(cfg, task.task_id)
@@ -357,6 +359,7 @@ def test_exited_attempt_does_not_retire_another_attempts_running_request(tmp_pat
     current_task = submit(cfg, ["echo", "current"], working_dir=tmp_path)
     current_attempt = claim_task(cfg, current_task.task_id, [1])
     assert current_attempt is not None
+    shared_attempt_log_path(cfg, current_task.task_id, current_attempt.attempt_id).touch()
     current_attempt.phase = "starting"
     atomic_replace(
         attempt_path(cfg.shared_root, current_task.task_id, current_attempt.attempt_number),

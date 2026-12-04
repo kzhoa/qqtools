@@ -537,7 +537,8 @@ def test_observation_waits_for_completed_group_isolation(tmp_path, monkeypatch, 
     schema_path = cfg.shared_root / "schema/version.json"
     schema = read_json(schema_path)
     schema["schema"]["required_capabilities"].remove("task-observation-v1")
-    schema["schema"]["required_capabilities"].append("local-recovery-v1")
+    if "local-recovery-v1" not in schema["schema"]["required_capabilities"]:
+        schema["schema"]["required_capabilities"].append("local-recovery-v1")
     atomic_replace(schema_path, schema)
     shutil.rmtree(projection.observation_path(cfg))
     original = group_namespace.atomic_replace

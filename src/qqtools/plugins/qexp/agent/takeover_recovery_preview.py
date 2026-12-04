@@ -16,7 +16,7 @@ from ..runtime.records import validate_identifier
 from ..runtime.registration_protocol import _read_protocol_record
 from ..runtime.responsibility import responsibility_root
 from ..runtime.responsibility_cleanup import FLAT_EVIDENCE
-from ..runtime.responsibility_import import recovery_locator
+from ..runtime.responsibility_evidence import recovery_locator
 from ..runtime.responsibility_store import BUCKETS, MAX_COUNTER, Conflict, Ledger
 
 if TYPE_CHECKING:

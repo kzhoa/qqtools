@@ -12,78 +12,22 @@ import time
 import traceback
 import uuid
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Callable, ContextManager
+from typing import Any, Callable
 
-from ..authority import AuthoritySupervisor
-from ..config_types import RootConfig
 from ..executor import Executor
 from ..gpu_policy import show_gpu_policy
-from ..layout import load_machine_record, load_root_config, machine_state_path, runtime_pid_path
-from ..legacy_agent import _visible_gpus, get_agent_status
-from ..machine_config import is_legacy_agent_project, load_machine_policy, save_machine_config
-from ..machine_dispatch_plan import (
-    MachineDispatchSnapshot,
-    PrimaryCandidateObservation,
-    PrimaryProbeRouteState,
-    begin_primary_probe_route,
-    build_machine_dispatch_plan,
-    evaluate_primary_candidate,
-    finish_primary_probe_route,
-    order_dispatch_project_ids,
-    reduce_dispatch_cursor,
-)
-from ..machine_state import publish_machine_snapshots, publish_machine_stop_snapshot
 from ..notification_cleanup import cleanup_credentials
 from ..notifications import notification_runtime
-from ..project_maintenance import maintain_project, reconcile_reservation
 from ..runtime.group_namespace import inspect_group_authority
-from ..runtime.locks import exclusive
-from ..runtime.paths import local_paths, shared_paths
-from ..runtime.ready import (
-    ReadyProbeBudgetExhausted,
-    advance_ready_index_build,
-    classify_ready_marker,
-    peek_primary_ready_marker,
-    read_ready_index_state,
-    ready_index_route_revision,
-)
-from ..runtime.ready.group_members import is_group_ready_member_projection_usable
-from ..runtime.records import TaskSpec, normalize_group_record, utc_now
+from ..runtime.records import utc_now
 from ..runtime.recovery_admission import inspect_recovery_admission
-from ..runtime.resources.cpu_lane import cpu_reservation_snapshot
-from ..runtime.resources.reservations import (
-    ReservationIdentity,
-    ReservationSnapshot,
-    reconcile_snapshot,
-    reservation_snapshot,
-)
-from ..runtime.store import atomic_replace, iter_json, read_json
+from ..runtime.store import atomic_replace, read_json
 from ..runtime.upgrade.machine import inspect_registered_upgrades
-from ..runtime.work_budget import (
-    DIAGNOSTIC_PUBLISH_INTERVAL_SECONDS,
-    AdaptiveBatchSizer,
-    RuntimeDiagnostics,
-    SliceBudget,
-    WorkBudgetPolicy,
-    activate_diagnostics,
-    diagnostic_increment,
-    diagnostic_span,
-)
-from ..scheduler import (
-    _BorrowAdmissionGrant,
-    _BorrowAdmissionRevision,
-    _eligible,
-    fail_attempt,
-    resume_starting_attempt,
-    run_dispatch_cycle,
-)
 from . import dispatch_loop as _dispatch
-from . import helpers as _helpers
 from . import idle_exit
 from .config import load_agent_config
-from .context import MachineRuntime, ProjectBinding, default_machine_runtime_root
+from .context import MachineRuntime
 from .control_plane import _MachineControlPlane
 from .control_plane_health import read_control_plane_health
 from .diagnostic_recovery import (
@@ -98,7 +42,6 @@ from .diagnostics import (
     prepare_agent_diagnostics,
     update_diagnostic_evidence,
 )
-from .dispatch_loop import dispatch_machine_cycle
 from .helpers import (
     _active_machine_identity,
     _consume_first_registered_binding,
@@ -106,7 +49,6 @@ from .helpers import (
     _observe_unregistered_partitions,
     _pid_start_time_ticks,
     _publish_process_status,
-    _publish_project_snapshots,
     _read_pid,
 )
 from .idle_job import IdleJobSupervisor
@@ -114,7 +56,6 @@ from .idle_job_diagnostics import display_demand_detail
 from .idle_job_integration import advance_machine_idle_job
 from .idle_job_status import idle_job_status
 from .inventory import BindingIndex, load_inventory, observe_live_bindings, reconcile_live_bindings_locked
-from .project_admin import _stop_verified_legacy_agent, migrate_project
 from .project_io.controller import ProjectIOController
 from .project_io.executor import ProjectIOExecutor
 from .project_io_stop import publish_project_stop_snapshots
@@ -421,7 +362,7 @@ def run_machine_agent_loop(
     with machine_runtime.inventory_guard():
         with machine_runtime.registry_guard():
             pending_replacement, pending_takeover = read_registration_intents(machine_runtime)
-            machine_runtime.registration.prepare_registry_locked()
+            machine_runtime.load_registry_uncached()
             if pending_replacement is None and pending_takeover is None:
                 machine_runtime.registration.rollback_pending_locked()
     agent_config = load_agent_config(machine_runtime)

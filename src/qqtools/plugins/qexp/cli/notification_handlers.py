@@ -14,14 +14,18 @@ from .outcome import CommandOutcome
 from .output import CliOutput, OutputKind
 
 
+def _read_webhook_stdin() -> str:
+    webhook = sys.stdin.readline().rstrip("\r\n")
+    if not webhook:
+        raise CliUsageError("--webhook-stdin requires a non-empty first input line")
+    return webhook
+
+
 def _webhook_input(args: Any) -> str | None:
     if args.webhook is not None or args.webhook_env is not None:
         return args.webhook
     if args.webhook_stdin:
-        webhook = sys.stdin.readline().rstrip("\r\n")
-        if not webhook:
-            raise CliUsageError("--webhook-stdin requires a non-empty first input line")
-        return webhook
+        return _read_webhook_stdin()
     if not sys.stdin.isatty():
         raise CliUsageError("Webhook input is required outside an interactive terminal; use --webhook-stdin.")
     webhook = getpass.getpass("Feishu webhook: ")
@@ -63,6 +67,7 @@ def dispatch_notifications(
                 args.scope,
                 cfg=cfg,
                 enabled=True if args.enabled else False if args.disabled else None,
+                webhook=_read_webhook_stdin() if args.webhook_stdin else None,
                 webhook_env=args.webhook_env,
                 secret_env=args.secret_env,
                 unsigned=args.unsigned,
@@ -74,50 +79,4 @@ def dispatch_notifications(
             raise CliUsageError("Unknown notification operation.")
     except ValueError as exc:
         raise CliUsageError(str(exc)) from exc
-    return CommandOutcome(0, CliOutput(OutputKind.CONFIG, result))
-
-
-def dispatch_config_notifications(
-    args: Any, *, cfg: RootConfig | None = None, runtime: MachineRuntime | None = None
-) -> CommandOutcome:
-    """Adapt generic notification configuration to the same canonical policy service."""
-    selected_runtime = runtime or MachineRuntime(getattr(args, "machine_runtime_root", None))
-    try:
-        selected_runtime.require_initialized()
-    except (OSError, RuntimeError, ValueError) as exc:
-        raise CliOperationalError(str(exc)) from exc
-    scope = args.scope
-    if scope == "project" and cfg is None:
-        raise CliUsageError("Project notification config requires an entrypoint-resolved Project.")
-    if args.command_spec.handler == "config_show":
-        result = notification_commands.show_notifications(selected_runtime, scope, cfg=cfg)
-    elif args.command_spec.handler == "config_reset":
-        if args.provider not in (None, "feishu"):
-            raise CliUsageError("Unknown notification provider; only feishu is supported.")
-        result = notification_commands.reset_notifications(selected_runtime, scope, cfg=cfg)
-    else:
-        if args.provider not in (None, "feishu"):
-            raise CliUsageError("Unknown notification provider; only feishu is supported.")
-        if args.secret_env is not None and args.unset_secret_env:
-            raise CliUsageError("--secret-env and --unset-secret-env are mutually exclusive")
-        webhook = None
-        if args.webhook_stdin:
-            webhook = sys.stdin.readline().rstrip("\r\n")
-            if not webhook:
-                raise CliUsageError("--webhook-stdin requires a non-empty first input line")
-        webhook_env = args.webhook_env
-        try:
-            result = notification_commands.set_notifications(
-                selected_runtime,
-                scope,
-                cfg=cfg,
-                enabled=True if args.enabled else False if args.disabled else None,
-                webhook=webhook,
-                webhook_env=webhook_env,
-                secret_env=args.secret_env,
-                unsigned=args.unset_secret_env,
-                timeout_seconds=args.timeout_seconds,
-            )
-        except ValueError as exc:
-            raise CliUsageError(str(exc)) from exc
     return CommandOutcome(0, CliOutput(OutputKind.CONFIG, result))

@@ -14,8 +14,6 @@ def test_availability_facade_exports_transition_owner_objects() -> None:
     assert availability.remove_deadline_index is offer_deadlines.remove_deadline_index
     assert availability.sync_deadline_index is offer_deadlines.sync_deadline_index
     assert availability.iter_due_deadline_paths is offer_deadlines.iter_due_deadline_paths
-    assert availability.iter_flat_deadline_paths is offer_deadlines.iter_flat_deadline_paths
-    assert availability.migrate_legacy_deadline_indexes is offer_deadlines.migrate_legacy_deadline_indexes
     assert availability.rebuild_deadline_indexes is offer_deadlines.rebuild_deadline_indexes
 
 

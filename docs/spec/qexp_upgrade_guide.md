@@ -1,7 +1,7 @@
 ---
 doc_type: spec
 status: active
-updated_at: 2026-12-03
+updated_at: 2026-12-04
 archived_at:
 ---
 
@@ -10,11 +10,19 @@ archived_at:
 This guide is for an existing qexp project rooted at `PROJECT_ROOT` (for example,
 `/mnt/share/myproject/.qexp`). Run commands with its explicit Project path.
 
+Before upgrading any existing installation to 1.4.0, complete the released
+1.3.35 bridge on every participating machine and verify each Project. Follow
+the [historical migration support matrix](#historical-migration-support-matrix).
+Fresh installations can initialize a Project directly on 1.4.0.
+
 Projects created with 1.3.35 start with a verified empty Attempt log inventory.
 Existing Projects acquire the writer fence and verify their historical Attempts
 through the upgrade coordinator.
 
 ## Machine-local diagnostic history upgrade in 1.3.35
+
+Before installing 1.4.0 on a machine with an existing scheduler history index,
+complete the following procedure on 1.3.35 and verify the layout version below.
 
 Upgrade qqtools on one machine and run `qexp agent restart` there. Restart
 stops the previous local agent before starting the patched agent. Continue to
@@ -201,8 +209,9 @@ reserved for healthy pending work that can run or await its next probe.
 Compatibility items `QQTOOLS-COMPAT-0018`, `0019`, and `0020` first ship in 1.3.23.
 Their `1.4.0-stage1` and `1.4.0-stage2` source labels refer only to earlier
 unreleased development data formats; they are not prerequisite package releases
-or intermediate upgrade steps. Retained adapters still recognize those formats.
-The final migration release is 1.3.30. Temporary adapters are scheduled for removal in 1.4.0.
+or intermediate upgrade steps. Use the 1.3.35 bridge to finish any outstanding historical full-audit work
+before upgrading. 1.4.0 reads capture-bound full-audit descriptors and
+schedules current work from its durable outbox.
 
 Executor atomic-write temporaries are not committed request, process, result, or
 resolution evidence. Read-only status ignores recognized, locally owned regular
@@ -256,7 +265,7 @@ finish terminal publication, claim archival, reservation release, and recovery c
 Run the read-only diagnostic on the machine that owns the runtime:
 
 ```bash
-qexp admin repair identity --dry-run --format json
+qexp admin check --identity --format json
 ```
 
 Use `--machine-runtime-root PATH` when diagnosing a selected nondefault root. The
@@ -721,7 +730,7 @@ stops new claims intentionally rather than scheduling potentially wrong work.
 Task or Attempt truth. If repair reports `blocked`, resolve the listed operation or execution
 evidence first; do not force-delete it.
 
-If an upgraded schema-1 full-audit descriptor reports
+On the 1.3.35 bridge, if an upgraded schema-1 full-audit descriptor reports
 `legacy_capture_identity_unknown`, repeating the ordinary command deliberately
 remains attached to that blocked generation. Inspect the intervention evidence,
 then use `qexp --project PROJECT_ROOT admin repair --retry-intervention` to
@@ -819,13 +828,51 @@ machine runtime is not at qexp's default location.
 10. Restart the machine agents. Verify Project log readiness with `admin upgrade status`
    and submit a Task using `qexp submit --no-activate -- true` before returning clients to service.
 
+## Updating CLI scripts for 1.4.0
+
+| Previous command | Replacement |
+| --- | --- |
+| `task logs ID` | `logs ID` |
+| `task attach ID` | `attach ID` |
+| `task share ID [--after D] [--with M]` | `task availability set ID --sharing spillover [--offer-after D] [--fallback-machines M]` |
+| `task unshare ID` / `task offer ID` | `task availability set ID --sharing private` / `task availability set ID --offer-now`. The latter requires a spillover Task. |
+| `task recover-prelaunch`, `project takeover`, `project recover` | `admin recover-prelaunch`, `admin takeover`, `admin recover`. Reuse the original target, operation ID and confirmation options. |
+| `group config show NAME progress` / `group config set NAME progress` | `group show NAME --progress` / `group set NAME --live-progress` or `--no-live-progress` |
+| `group worker add GROUP MACHINE` | `group worker set GROUP MACHINE --add`. Conflicting policy on an existing worker still fails. |
+| `agent config idle-job disable` | `agent config idle-job set --disable` |
+| `config show agent` / `config set agent` | `agent config show` / `agent config set` with the same options. |
+| `config show notifications` / `config set notifications` / `config reset notifications` | `notifications show --scope project` / `notifications set --scope project` / `notifications reset --scope project`. Keep `--scope global` for a global policy. |
+| `admin repair identity --dry-run` | `admin check --identity` on the selected MachineRuntime. |
+| Ordinary `--machine NAME` | `--expect-machine NAME` to check the local identity. Use `--machine NAME` after `init`, `project register`, or `admin takeover` for their naming or target options. |
+
+For `notifications set`, omit `--provider feishu`, replace `--unset-secret-env` with
+`--unsigned`, and keep the other settings flags. Use `--webhook-stdin` to set a private
+destination from standard input without changing enablement. Project policy commands require
+a local Project registration. Unbound read-only Project commands can omit the identity assertion.
+
+In 1.3.35, `task show --watch` and `task logs --follow` finish at a terminal
+result by default. In 1.4.0 use `show --watch` and `logs --follow` to follow
+later Attempts. Remove `--follow-retries` and use `--interval` to set the polling
+interval. Both viewers stay open if no retry arrives. For scripts that must
+finish, use `task wait TASK_ID` then `show TASK_ID` or `logs TASK_ID --attempt NUMBER`.
+
 ## Historical migration support matrix
 
-The owner approved the bridge-only sources below on 2026-12-03. The target
-columns record the support decision. Installed-artifact qualification is required
-before publishing either target. Classify each Project and each machine by
-persisted state, including data carried forward across package upgrades.
-Where several rows apply, complete every applicable procedure.
+Run the historical `admin migrate agent`, `admin migrate schema`, `admin migrate schema6`, and
+`admin migrate log` commands below with the released 1.3.35 package.
+
+Complete the applicable rows and verify the outcome before installing 1.4.0.
+
+Every existing installation must finish the released 1.3.35 bridge before upgrading
+to 1.4.0. This includes 1.3.30 and 1.3.34 Projects with shared logs. Install 1.3.35
+on every participant, bring each registered Project online, complete all applicable
+migrations and verify log readiness and completion with `qexp admin upgrade status`.
+Keep the 1.3.35 agents running until each Project reports active Group authority in
+`qexp agent status --format=json`. For Projects with Groups, verify the
+`group-service-v1` migration has completed. Empty Projects acquire their locator
+layout when the first Group is created. Then stop the bridge agents and upgrade
+the participating clients. Fresh 1.4.0
+Projects can be initialized normally. The owner approved this boundary on 2026-12-04.
 
 | Source package and actual data | Direct to 1.3.35 | Direct to 1.4.0 | Procedure and observable completion |
 | --- | --- | --- | --- |
@@ -833,12 +880,39 @@ Where several rows apply, complete every applicable procedure.
 | Schema 6 from 1.3.0 onward, missing the 1.3.15 capabilities, no activation journal | Bridge | Via bridge | Follow the drained procedure above. Read-only `check` must report no blockers. Run `start`, attest on every listed machine, then `resume`. Verify `completed` and a healthy ready projection. |
 | Any source carrying an unfinished schema-6 activation | Bridge | Via bridge | Run `admin migrate schema6 status --project PATH --format json`. Use its original activation ID and participant list. Collect missing or newly required attestations. Resume and verify as above. |
 | Missing or unfinished 1.3.16–1.3.17 Group member activation | Bridge | Via bridge | Use the separate `--group-ready-members` session above. Confirm the active projection and a committed submission. |
-| Per-Project agent runtime from before 1.3.8, including data retained across later installations | Bridge | Via bridge | On the owner machine run `admin migrate agent --project PATH --machine NAME`. Inspect the binding with `project list`. After agent startup verify the original Attempt reaches its terminal outcome without a replacement launch. |
+| Per-Project agent runtime from before 1.3.8, including data retained across later installations | Bridge | Via bridge | Follow [Per-Project runtime handoff](#per-project-runtime-handoff) on the owner machine. |
 | Attempt using the standard machine-local log from 1.2.30–1.2.32 | Verified with an independent execution witness and sharing grant; blocked without either | Via bridge | Verify on the execution machine. Completion requires reading the original bytes using top-level `logs` after conversion. |
 | Standard private 1.2.30–1.2.32 log with only the released pathname and terminal manifest | Blocked, execution witness unavailable | Via bridge, still blocked until evidence exists | The owner confirmed these installations have no independent witness. Keep the original bytes and reference. Inspect the named Attempt in the migration blocker. |
 | Attempt with a custom reference, including a nonstandard name under shared logs | Unsupported for automatic conversion | Unsupported | Report the Task and Attempt. Preserve the reference and logs. The Project cannot obtain log readiness while the reference remains. |
-| Current Project with all required protocols, shared log references and no unfinished bridge-only work, including a Project prepared by 1.3.35 | Direct candidate | Direct candidate | Each target must verify Project identity and a current fenced generation covering every historical Attempt, or establish this evidence during its own upgrade. Validate the ready projection and use `logs` on a historical Attempt with known output. The installed bridge was exercised with a released 1.3.34 runner. Direct 1.4.0 qualification remains pending. |
+| Current Project from an earlier package, including 1.3.34 with standard shared logs | Supported | Via bridge | Finish 1.3.35 on all machines, including its generation-bound inventory. Verify the original Attempt and log bytes. |
+| Project fully prepared by the released 1.3.35 bridge | Already on bridge | Supported | Verify the ready index, read historical output and submit a Task. |
 | Batch-era data predating schema 5 | Unsupported | Unsupported | Preserve the archive. The schema-5 converter accepts only the Group/Task/Attempt format. |
+
+### Per-Project runtime handoff
+
+1. For a Project awaiting migration, stop admitting work in the old per-Project
+   runtime and let its runners finish under their source installation. On the
+   owning machine, switch to
+   the released 1.3.35 bridge and run
+   `qexp admin migrate agent --project PATH --machine NAME --format=json`.
+   Verify `migration_state: active` and the binding in `qexp project list`.
+2. If migration already ran while an old runner was active, keep the bridge
+   agent running with the original runtime mounted. Use
+   `qexp task show TASK --project PATH --format=json` to verify that each
+   original Attempt reached a terminal outcome without a replacement launch.
+   Check `launch-intents/`, `process-registrations/`, and
+   `process-observations/` in the old runtime. Any record still needed for
+   reconciliation must be present in the machine runtime's Project partition.
+   The bridge can retain source copies for cleanup. Verify that queued records
+   under the old runtime's `events/` have reached the machine runtime or the
+   Project event log.
+3. Complete the remaining bridge steps before switching versions. If a runner
+   or a source-only pending record remains, keep 1.3.35 and resolve it there.
+   Preserve both runtime roots and their journals. A successful migration
+   result verifies the binding handoff, while terminal outcomes and delivered
+   records verify runner reconciliation.
+
+### Historical migration qualification
 
 The installed 1.3.35 candidate qualified drained Projects from 1.2.30,
 1.3.7, 1.3.14, 1.3.15 and 1.3.17 through committed submission, an active
@@ -847,6 +921,13 @@ released Group member activation ID and allowed the 1.3.34 registration
 backfill to finish across a bridge renewal. The 1.3.34 live case used two
 MachineRuntimes and retained the original training PID through terminal
 reconciliation. These checks ran on a local Linux filesystem.
+
+All five drained sources also passed the installed cleanup candidate after the
+published 1.3.35 bridge. The candidate read the original 1.2.30 binary log and
+the original 1.3.7 Attempt output. With an authorized private log offline on an
+otherwise current Project, 1.3.35 named the blocked Attempt. The candidate
+rejected submission without changing the Project tree. Restoring the source
+and running the bridge on the same Project admitted the same submission.
 
 An unfinished submission, active claim, reservation or operation reported
 by the drained check must be reconciled by its source owner before starting

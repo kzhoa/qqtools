@@ -67,14 +67,14 @@ def test_task_logs_distinguishes_missing_attempt_from_storage_failure(
     project_dir = _make_project_with_queued_task(tmp_path, "task-queued")
     runtime_dir = tmp_path / "machine-runtime"
     exit_code = entrypoint.main(
-        ["--project", str(project_dir), "--machine-runtime-root", str(runtime_dir), "task", "logs", "task-queued"]
+        ["--project", str(project_dir), "--machine-runtime-root", str(runtime_dir), "logs", "task-queued"]
     )
     assert exit_code == 1
     err = capsys.readouterr().err
     assert "has no Attempt records yet" in err
     next_line = next(line.removeprefix("Next: ") for line in err.splitlines() if line.startswith("Next: "))
     parsed = build_parser().parse_args(shlex.split(next_line)[1:])
-    assert parsed.task_id == "task-queued"
+    assert parsed.target == "task-queued"
 
     cfg = init_shared_root(tmp_path / "proj_log_missing" / ".qexp", "gpu-1", runtime_root=tmp_path / "rt2")
     _make_project_with_queued_task(tmp_path / "proj_log_missing", "task-missing-log")
@@ -101,7 +101,6 @@ def test_task_logs_distinguishes_missing_attempt_from_storage_failure(
             str(tmp_path / "proj_log_missing"),
             "--machine-runtime-root",
             str(runtime_dir),
-            "task",
             "logs",
             "task-missing-log",
         ]
@@ -113,7 +112,7 @@ def test_task_logs_distinguishes_missing_attempt_from_storage_failure(
         line.removeprefix("Next: ") for line in err_missing_log.splitlines() if line.startswith("Next: ")
     )
     parsed_missing_log = build_parser().parse_args(shlex.split(next_missing_log)[1:])
-    assert parsed_missing_log.task_id == "task-missing-log"
+    assert parsed_missing_log.target == "task-missing-log"
 
     def raise_permission(*_args: object, **_kwargs: object) -> None:
         raise PermissionError("storage denied")
@@ -121,5 +120,5 @@ def test_task_logs_distinguishes_missing_attempt_from_storage_failure(
     monkeypatch.setattr(log_commands, "write_log_to_stream", raise_permission)
     with pytest.raises(PermissionError, match="storage denied"):
         entrypoint.main(
-            ["--project", str(project_dir), "--machine-runtime-root", str(runtime_dir), "task", "logs", "task-queued"]
+            ["--project", str(project_dir), "--machine-runtime-root", str(runtime_dir), "logs", "task-queued"]
         )

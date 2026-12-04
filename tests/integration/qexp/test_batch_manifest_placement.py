@@ -17,6 +17,7 @@ from qqtools.plugins.qexp.runtime.ready.routes import reference_for_generation
 from qqtools.plugins.qexp.runtime.store import read_json
 from qqtools.plugins.qexp.runtime.submission import SubmissionFinalizationError, advance_submission_cleanup_step
 from qqtools.plugins.qexp.runtime.tasks import load_task
+from tests.helpers.qexp_discovery import discover_group, finish_group_cancel
 
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
 
@@ -632,6 +633,8 @@ tasks:
 
     monkeypatch.setattr(submission_runtime, "atomic_replace", original_atomic_replace)
     group = group_control(cfg, "exp", "cancel")
+    discover_group(cfg, "exp")
+    finish_group_cancel(cfg, "exp", group["cancellation_operation"]["operation_id"])
 
     task_id = next(path.stem for path in (cfg.shared_root / "tasks").glob("*.json"))
     task = read_json(task_path(cfg.shared_root, task_id))["task"]

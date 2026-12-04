@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import os
-import shlex
 import shutil
 import time
 import uuid
@@ -14,12 +13,20 @@ from typing import Any, Iterable
 
 from ..config_types import RootConfig
 from ..infrastructure.host import host_instance_id
-from ..layout import initialize_shared_root, load_root_config, project_id, validate_root_contract
+from ..layout import (
+    initialize_shared_root,
+    load_root_config,
+    pending_initialization,
+    project_id,
+    read_schema_version,
+    validate_root_contract,
+)
+from ..machine_config import require_current_machine_metadata
 from ..runtime.authority_scan import iter_evidence_files
 from ..runtime.paths import shared_paths
 from ..runtime.process_evidence import inspect_local_group_identity, inspect_wrapper_identity
 from ..runtime.store import AtomicReplaceError, atomic_replace, read_json
-from .bindings import ProjectBinding
+from .bindings import REGISTRY_VERSION, ProjectBinding
 from .config import (
     DEFAULT_AGENT_MODE,
     AgentConfig,
@@ -203,14 +210,14 @@ def _local_obligations(runtime: MachineRuntime) -> tuple[list[str], bool]:
             for blocker in _execution_evidence_blockers(runtime.project_paths(binding.project_id))
         )
         try:
-            legacy_roots = runtime._legacy_evidence_roots(binding)
+            legacy_paths = runtime._legacy_evidence_paths(binding)
         except (OSError, RuntimeError, ValueError, KeyError, TypeError):
             execution_blockers.append(f"{binding.project_id}:legacy:execution_evidence_unavailable")
         else:
-            if legacy_roots is not None:
+            if legacy_paths is not None:
                 execution_blockers.extend(
                     f"{binding.project_id}:{blocker}"
-                    for blocker in _execution_evidence_blockers(legacy_roots[0], prefix="legacy:")
+                    for blocker in _execution_evidence_blockers(legacy_paths, prefix="legacy:")
                 )
     obligations.extend(item for item in execution_blockers if item not in obligations)
     # A copied runtime can contain local evidence even when its old registry was
@@ -470,7 +477,8 @@ def initialize_machine(
             )
             if not machine_runtime.paths["registry"].exists():
                 atomic_replace(
-                    machine_runtime.paths["registry"], {"registry": {"version": 1, "revision": 0, "bindings": []}}
+                    machine_runtime.paths["registry"],
+                    {"registry": {"version": REGISTRY_VERSION, "revision": 0, "bindings": []}},
                 )
             if not machine_runtime.paths["inventory"].exists():
                 atomic_replace(
@@ -568,7 +576,7 @@ def initialize_machine(
                 pass
             atomic_replace(
                 machine_runtime.paths["registry"],
-                {"registry": {"version": 1, "revision": old_revision + 1, "bindings": []}},
+                {"registry": {"version": REGISTRY_VERSION, "revision": old_revision + 1, "bindings": []}},
             )
             # Keep the reusable inventory, but update global config only after
             # all old effective authority has been isolated.
@@ -623,9 +631,8 @@ def initialize_machine(
 def initialize_project(shared_root: str | Path | None = None) -> dict[str, Any]:
     """Create shared Project truth without machine enrollment or activation."""
     root = canonical_shared_root(shared_root or Path.cwd())
-    already_exists = root.exists()
-    if already_exists:
-        cfg = load_root_config(root, "project-init", require_initialized=False)
+    cfg = load_root_config(root, "project-init", require_initialized=False)
+    if read_schema_version(cfg) is not None and pending_initialization(cfg) is None:
         validate_root_contract(cfg)
         identity = read_json(shared_paths(root)["project"] / "identity.json").get("project", {})
         stable_id = identity.get("project_id")
@@ -637,17 +644,7 @@ def initialize_project(shared_root: str | Path | None = None) -> dict[str, Any]:
             "shared_root": str(root),
             "created": False,
         }
-    temp_runtime = root.parent / f".{root.name}.project-init-runtime"
-    cfg = RootConfig(root, root.parent, "project-init", temp_runtime)
     initialize_shared_root(cfg)
-    # ``initialize_shared_root`` predates the split and creates only empty
-    # machine-local scaffolding. Remove that scaffolding immediately; no
-    # machine record, binding, context or activation is published here.
-    machine_dir = shared_paths(root)["machines"] / cfg.machine_name
-    if machine_dir.exists():
-        shutil.rmtree(machine_dir)
-    if temp_runtime.exists():
-        shutil.rmtree(temp_runtime)
     stable_id = project_id(root)
     return {"action": "project_initialized", "project_id": stable_id, "shared_root": str(root), "created": True}
 
@@ -756,12 +753,6 @@ def _load_project_identity(root: Path) -> tuple[str, RootConfig]:
     # Root validation is independent of local machine records.
     cfg = load_root_config(root, "project-enrollment", require_initialized=True)
     return stable_id, cfg
-
-
-def _legacy_project(cfg: RootConfig) -> bool:
-    from ..machine_config import has_legacy_agent_metadata
-
-    return has_legacy_agent_metadata(cfg)
 
 
 def _name_intent(
@@ -893,9 +884,10 @@ def register_projects(
                     if binding_conflict:
                         raise SetupOperationalError("Project registry identity and shared path conflict.")
                     try:
+                        require_current_machine_metadata(cfg)
                         with machine_runtime.registry_guard():
                             assert_binding_mutation_allowed(machine_runtime.root, stable_id, binding)
-                    except RecoveryMutationBlocked as exc:
+                    except (OSError, RuntimeError, ValueError) as exc:
                         selection_failures.append(
                             _result_for_binding(exact_entry, binding, status="conflicting", reason=str(exc))
                         )
@@ -937,21 +929,7 @@ def register_projects(
                     with machine_runtime.registry_guard():
                         assert_binding_mutation_allowed(machine_runtime.root, entry.project_id, binding)
                     stable_id, cfg = _load_project_identity(entry.shared_root)
-                    if _legacy_project(cfg):
-                        migration_machine = binding.machine_name if binding is not None else config.name
-                        command = shlex.join(
-                            [
-                                "qexp",
-                                "admin",
-                                "migrate",
-                                "agent",
-                                "--project",
-                                str(entry.shared_root),
-                                "--machine",
-                                migration_machine,
-                            ]
-                        )
-                        raise SetupUsageError(f"legacy project metadata requires '{command}'.")
+                    require_current_machine_metadata(cfg)
                     effective, source, override = _name_intent(
                         machine_runtime,
                         config,

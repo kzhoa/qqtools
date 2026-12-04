@@ -17,6 +17,7 @@ from qqtools.plugins.qexp.agent.project_io.controller import ProjectIOController
 from qqtools.plugins.qexp.agent.project_io.executor import ProjectIOExecutor
 from qqtools.plugins.qexp.agent.project_io.protocol import PROJECT_IO_STOP_GRACE_SECONDS
 from qqtools.plugins.qexp.agent.setup import initialize_machine
+from qqtools.plugins.qexp.layout import shared_attempt_log_path
 from qqtools.plugins.qexp.runtime.paths import attempt_path
 from qqtools.plugins.qexp.runtime.progress import prepare_progress_channel, shared_progress_path
 from qqtools.plugins.qexp.runtime.progress_v2 import prepare_progress_v2_channel
@@ -40,6 +41,7 @@ def _case(tmp_path, runtime, name, version, *, task_id=None):
     assert authorize_launch(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token)
     path = attempt_path(cfg.shared_root, task.task_id, attempt.attempt_number)
     attempt = AttemptRecord.from_dict(read_json(path))
+    shared_attempt_log_path(cfg, task.task_id, attempt.attempt_id).touch()
     attempt.phase = "running"
     attempt.process.update({"wrapper_pid": os.getpid(), "wrapper_start_time_ticks": 777})
     atomic_replace(path, attempt.to_dict())

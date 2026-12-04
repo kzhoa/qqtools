@@ -243,8 +243,9 @@ def prepare_porcelain_run_request(
                     raise
             if not has_cpu_lane:
                 raise SubmissionInputError(
-                    "--cpu requires the cpu-lane-v1 capability; activate it with "
-                    f"`qexp admin migrate schema6 check --project {shlex.quote(str(selection.path))}`."
+                    "--cpu requires the cpu-lane-v1 capability. On the released qqtools 1.3.35 bridge, "
+                    f"run `qexp admin migrate schema6 check --project {shlex.quote(str(selection.path))}`. "
+                    "Complete schema-6 activation and verify readiness before upgrading to 1.4.0."
                 )
 
         try:
@@ -553,21 +554,37 @@ def dispatch_porcelain_project(
             ) from exc
 
     if handler == "porcelain_show":
-        task_id = _resolve_read_target(cfg, runtime, args.target, allow_interactive=allow_interactive)
-        if getattr(args, "watch", False):
-            interval = _parse_positive_interval(getattr(args, "interval", None))
-            return CommandOutcome(
-                watch_commands.watch_task(
-                    cfg,
-                    task_id,
-                    interval_seconds=interval,
-                    follow_retries=True,
-                    details=args.details,
-                    project_line=project_line,
-                    on_first_frame_rendered=on_project_presented,
-                    stdout=sys.stdout,
+        observer_attempt_id = args.observer_attempt_id
+        task_id = (
+            args.target
+            if observer_attempt_id is not None
+            else _resolve_read_target(cfg, runtime, args.target, allow_interactive=allow_interactive)
+        )
+        if args.watch:
+            interval = _parse_positive_interval(args.interval)
+            try:
+                return CommandOutcome(
+                    watch_commands.watch_task(
+                        cfg,
+                        task_id,
+                        interval_seconds=interval,
+                        follow_retries=observer_attempt_id is None,
+                        details=args.details,
+                        observer_attempt_id=observer_attempt_id,
+                        project_line=project_line,
+                        on_first_frame_rendered=on_project_presented,
+                        stdout=sys.stdout,
+                    )
                 )
-            )
+            except KeyboardInterrupt:
+                try:
+                    sys.stdout.write("\x1b[0m\n")
+                    sys.stdout.flush()
+                except BrokenPipeError:
+                    pass
+                raise
+            except BrokenPipeError:
+                return CommandOutcome(0)
         result = observer.inspect_task(
             cfg,
             task_id,

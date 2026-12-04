@@ -16,7 +16,7 @@ from .paths import local_paths
 from .records import validate_identifier
 from .responsibility import responsibility_root
 from .responsibility_cleanup import evidence_write_guard
-from .responsibility_import import RECORD_KEYS, recovery_locator
+from .responsibility_evidence import RECORD_KEYS, recovery_locator
 from .responsibility_store import Conflict, Ledger, Unavailable
 from .store import atomic_replace, read_json, read_json_limited
 

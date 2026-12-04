@@ -153,49 +153,23 @@ def _advance_operation_work(
         return {"state": "intervention", "reason": "legacy_worker_removal_requires_scoped_reconstruction"}
     if state not in {"preparing", "converging", "waiting_ack", "blocked"}:
         return {"state": "intervention", "reason": "group_cancel_operation_state_unknown"}
-    from ..runtime.group_namespace import is_group_authority_isolated
+    from ..commands.group_cancel import advance_indexed_cancel
 
-    if is_group_authority_isolated(cfg.shared_root):
-        from ..commands.group_cancel import advance_indexed_cancel
-
-        outcome = advance_indexed_cancel(
-            cfg, path, reservation_runtime_root=reservation_runtime_root, retire_blocked=True
-        )
-        if outcome is None:
-            current = locate_operation_path(cfg, "group_control", operation_id)
-            if not current.exists():
-                return {"state": "intervention", "reason": "group_cancel_operation_missing_after_prepare"}
-            return {"state": "waiting", "reason": "group_cancel_no_progress"}
-        if outcome.get("state") in {"completed", "superseded"}:
-            return {"state": "completed", "proof": {"operation_id": operation_id, "source": "indexed_cancel"}}
-        if outcome.get("state") == "blocked" and outcome.get("blocked_reason") in {
-            "operation_group_missing",
-            "operation_identity_mismatch",
-            "operation_id_invalid",
-        }:
-            return {"state": "intervention", "reason": outcome["blocked_reason"]}
-        return {"state": "registered"}
-    if state == "blocked":
-        return {"state": "intervention", "reason": section.get("blocked_reason") or "group_cancel_blocked"}
-    from ..commands.group import advance_legacy_cancel_step
-
-    outcome = advance_legacy_cancel_step(
-        cfg,
-        operation_id,
-        cursor.get("child", {}),
-        reservation_runtime_root=reservation_runtime_root,
-    )
-    if outcome.get("state") == "completed":
-        return {"state": "completed", "proof": {"operation_id": operation_id, "source": "legacy_cancel"}}
-    if outcome.get("state") == "intervention":
-        return {"state": "intervention", "reason": outcome.get("reason") or "group_cancel_intervention"}
-    next_cursor = dict(cursor)
-    next_cursor["child"] = outcome.get("cursor", {})
-    return {
-        "state": "running",
-        "cursor": next_cursor,
-        "meaningful_progress": next_cursor != cursor,
-    }
+    outcome = advance_indexed_cancel(cfg, path, reservation_runtime_root=reservation_runtime_root, retire_blocked=True)
+    if outcome is None:
+        current = locate_operation_path(cfg, "group_control", operation_id)
+        if not current.exists():
+            return {"state": "intervention", "reason": "group_cancel_operation_missing_after_prepare"}
+        return {"state": "waiting", "reason": "group_cancel_no_progress"}
+    if outcome.get("state") in {"completed", "superseded"}:
+        return {"state": "completed", "proof": {"operation_id": operation_id, "source": "indexed_cancel"}}
+    if outcome.get("state") == "blocked" and outcome.get("blocked_reason") in {
+        "operation_group_missing",
+        "operation_identity_mismatch",
+        "operation_id_invalid",
+    }:
+        return {"state": "intervention", "reason": outcome["blocked_reason"]}
+    return {"state": "registered"}
 
 
 def _advance_projection_work(
@@ -490,7 +464,6 @@ def _advance_outbox(
     # Admit one bounded descriptor step before queue I/O can exhaust the soft
     # deadline. Selection and its checkpoint belong to the same admitted step.
     reservation = ledger.reserve_operations(maximum_operations=maintenance_full_audit.FULL_AUDIT_OPERATION_RESERVATION)
-    maintenance_full_audit.ensure_full_audit_outbox(cfg)
     selection = select_due_work(cfg, max_scan=max_scan)
     descriptor = selection["descriptor"]
     if descriptor is None:

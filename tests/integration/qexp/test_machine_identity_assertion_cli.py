@@ -19,7 +19,9 @@ def _initialize(runtime_root, capsys) -> None:
     capsys.readouterr()
 
 
-def test_gpu_policy_accepts_expect_machine_and_legacy_machine_alias(tmp_path, capsys) -> None:
+@pytest.mark.parametrize("option", [["--machine", "gpu-1"], ["--machine=gpu-1"]])
+@pytest.mark.parametrize("at_root", [False, True])
+def test_gpu_policy_rejects_machine_as_a_runtime_path(tmp_path, capsys, option, at_root) -> None:
     runtime_root = tmp_path / "machine"
     _initialize(runtime_root, capsys)
 
@@ -27,10 +29,13 @@ def test_gpu_policy_accepts_expect_machine_and_legacy_machine_alias(tmp_path, ca
     first = json.loads(capsys.readouterr().out)
     assert first["current_revision"] == 1
 
-    assert main([*_gpu_command(runtime_root, "set", "--visible", "1", "--machine", "gpu-1")]) == 0
+    command = _gpu_command(runtime_root, "set", "--visible", "1")
+    assert main([*option, *command] if at_root else [*command, *option]) == 2
+    capsys.readouterr()
+    assert main(_gpu_command(runtime_root, "show")) == 0
     second = json.loads(capsys.readouterr().out)
-    assert second["current_revision"] == 2
-    assert second["configured_gpu_ids"] == [1]
+    assert second["revision"] == 1
+    assert second["configured_gpu_ids"] == [0]
 
 
 def test_machine_assertion_mismatch_fails_before_gpu_policy_mutation(tmp_path, capsys) -> None:
@@ -54,12 +59,11 @@ def test_machine_assertion_mismatch_fails_before_gpu_policy_mutation(tmp_path, c
 @pytest.mark.parametrize(
     "assertions",
     [
-        ("--machine", "gpu-1", "--expect-machine", "gpu-2"),
-        ("--expect-machine", "gpu-1", "--machine", "gpu-2"),
-        ("--expect-mach", "gpu-2", "--machine", "gpu-1"),
+        ("--expect-machine", "gpu-1", "--expect-machine", "gpu-2"),
+        ("--expect-mach", "gpu-2", "--expect-machine", "gpu-1"),
     ],
 )
-def test_conflicting_machine_aliases_fail_before_dispatch(tmp_path, capsys, assertions) -> None:
+def test_conflicting_machine_assertions_fail_before_dispatch(tmp_path, capsys, assertions) -> None:
     _initialize(tmp_path / "machine", capsys)
     command = _gpu_command(tmp_path / "machine", "set", "--visible", "0", *assertions)
     assert main(command) == 2
@@ -67,11 +71,11 @@ def test_conflicting_machine_aliases_fail_before_dispatch(tmp_path, capsys, asse
     assert "conflicting values" in json.loads(captured.out)["error"]["message"]
 
 
-def test_equal_machine_aliases_are_accepted_across_parser_levels(tmp_path, capsys) -> None:
+def test_equal_machine_assertions_are_accepted_across_parser_levels(tmp_path, capsys) -> None:
     runtime_root = tmp_path / "machine"
     _initialize(runtime_root, capsys)
     command = [
-        "--machine",
+        "--expect-machine",
         "gpu-1",
         *_gpu_command(runtime_root, "set", "--visible", "0"),
         "--expect-machine",
@@ -110,13 +114,6 @@ def test_help_distinguishes_assertion_setup_and_placement(capsys) -> None:
 def test_expect_machine_is_not_a_setup_identity_option(tmp_path, capsys) -> None:
     with pytest.raises(SystemExit) as exc_info:
         main(["init", "--expect-machine", "gpu-1", "--machine-runtime-root", str(tmp_path / "machine")])
-    assert exc_info.value.code == 2
-    assert "unrecognized arguments" in capsys.readouterr().err
-
-
-def test_expect_machine_is_not_a_legacy_migration_identity_option(capsys) -> None:
-    with pytest.raises(SystemExit) as exc_info:
-        main(["admin", "migrate", "agent", "--expect-machine", "gpu-1"])
     assert exc_info.value.code == 2
     assert "unrecognized arguments" in capsys.readouterr().err
 

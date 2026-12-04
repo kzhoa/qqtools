@@ -7,7 +7,6 @@ import re
 import shlex
 import shutil
 import sys
-from collections.abc import Callable
 from pathlib import Path
 
 from .. import observer
@@ -22,7 +21,6 @@ from ..commands import plumbing as plumbing_commands
 from ..commands import status as status_commands
 from ..commands import task as task_commands
 from ..commands import wait as wait_commands
-from ..commands import watch as watch_commands
 from ..config_types import RootConfig
 from ..doctor import repair_metadata, resolve_verify_exit_code, verify_integrity
 from ..progress_policy import validate_interval_seconds
@@ -116,8 +114,7 @@ def _group_page_output(
     if args.format == "human" and next_cursor is not None:
         command = ["qexp", "--project", str(cfg.shared_root)]
         if args.expect_machine is not None:
-            option = "--expect-machine" if args._expect_machine_explicit else "--machine"
-            command.extend((option, args.expect_machine))
+            command.extend(("--expect-machine", args.expect_machine))
         for option, path in (
             ("--runtime-root", args.runtime_root),
             ("--machine-runtime-root", args.machine_runtime_root),
@@ -138,14 +135,6 @@ def _group_page_output(
     return CliOutput(OutputKind.GROUP_LIST, page, presentation)
 
 
-def _duration_seconds(value: str) -> int:
-    matched = re.fullmatch(r"([0-9]+)([smh])", value)
-    if not matched:
-        raise CliUsageError("duration must use an explicit s, m, or h unit, for example 10m.")
-    amount = int(matched.group(1))
-    return amount * {"s": 1, "m": 60, "h": 3600}[matched.group(2)]
-
-
 def _parse_progress_interval_argument(value: str) -> int | float:
     """Parse the policy value while retaining integer JSON/text output."""
     text = value.strip()
@@ -164,7 +153,7 @@ def _parse_progress_interval_argument(value: str) -> int | float:
 def _parse_continuous_interval_argument(value: str) -> int | float:
     """Parse a continuous viewer interval before any observation I/O starts."""
     if not isinstance(value, str) or not value.strip():
-        raise ValueError("--interval-seconds must be a finite number of at least 1 second.")
+        raise ValueError("--interval must be a finite number of at least 1 second.")
     text = value.strip()
     try:
         parsed: int | float = int(text, 10)
@@ -172,11 +161,11 @@ def _parse_continuous_interval_argument(value: str) -> int | float:
         try:
             parsed = float(text)
         except ValueError as exc:
-            raise ValueError("--interval-seconds must be a finite number of at least 1 second.") from exc
+            raise ValueError("--interval must be a finite number of at least 1 second.") from exc
     try:
         return validate_interval_seconds(parsed)
     except ValueError as exc:
-        raise ValueError("--interval-seconds must be a finite number of at least 1 second.") from exc
+        raise ValueError("--interval must be a finite number of at least 1 second.") from exc
 
 
 def _parse_follow_tail_argument(value: str) -> int:
@@ -186,30 +175,16 @@ def _parse_follow_tail_argument(value: str) -> int:
     return int(value.strip(), 10)
 
 
-def _is_continuous_task(args: argparse.Namespace) -> bool:
-    return (args.command_spec.handler == "task_show" and bool(getattr(args, "watch", False))) or (
-        args.command_spec.handler == "task_logs" and bool(getattr(args, "follow", False))
-    )
-
-
 def _validate_continuous_options(args: argparse.Namespace) -> None:
     """Validate continuous-only flags before resolving a project or reading Task truth."""
     handler = args.command_spec.handler
-    if handler == "task_show":
-        watch = bool(getattr(args, "watch", False))
-        interval = getattr(args, "interval_seconds", None)
-        follow_retries = bool(getattr(args, "follow_retries", False))
-        if not watch:
-            if interval is not None:
-                raise ValueError("--interval-seconds requires --watch.")
-            if follow_retries:
-                raise ValueError("--follow-retries requires --watch.")
-            return
-        args.interval_seconds = 2 if interval is None else _parse_continuous_interval_argument(interval)
-        isatty = getattr(sys.stdout, "isatty", None)
-        if not callable(isatty) or not isatty():
-            raise ValueError("--watch requires terminal stdout.")
-        return
+    if handler == "porcelain_show":
+        if args.observer_attempt_id is not None and (not args.watch or args.target is None):
+            raise ValueError("--observer-attempt-id requires an explicit Task ID and --watch.")
+        if args.watch:
+            isatty = getattr(sys.stdout, "isatty", None)
+            if not callable(isatty) or not isatty():
+                raise ValueError("--watch requires terminal stdout.")
     if handler == "porcelain_ps":
         if not args.all and (args.limit is not None or args.cursor is not None):
             raise ValueError("--limit and --cursor require --all.")
@@ -226,31 +201,6 @@ def _validate_continuous_options(args: argparse.Namespace) -> None:
             _parse_continuous_interval_argument(args.interval)
         if args.follow and args.attempt is not None:
             raise ValueError("--attempt cannot be combined with --follow.")
-    if handler != "task_logs":
-        return
-    follow = bool(getattr(args, "follow", False))
-    tail = getattr(args, "tail", None)
-    interval = getattr(args, "interval_seconds", None)
-    follow_retries = bool(getattr(args, "follow_retries", False))
-    if not follow:
-        if interval is not None:
-            raise ValueError("--interval-seconds requires --follow.")
-        if follow_retries:
-            raise ValueError("--follow-retries requires --follow.")
-        if tail is not None:
-            args.tail = _parse_follow_tail_argument(tail)
-        return
-    args.tail = 100 if tail is None else _parse_follow_tail_argument(tail)
-    args.interval_seconds = 2 if interval is None else _parse_continuous_interval_argument(interval)
-
-
-def _restore_watch_terminal() -> None:
-    """Leave one readable line after an interrupted in-place watch."""
-    try:
-        sys.stdout.write(chr(27) + "[0m\n")
-        sys.stdout.flush()
-    except BrokenPipeError:
-        pass
 
 
 def _split_machine_list(values: list[str] | None) -> list[str] | None:
@@ -258,7 +208,7 @@ def _split_machine_list(values: list[str] | None) -> list[str] | None:
         return None
     machines = [machine.strip() for value in values for machine in value.split(",")]
     if not all(machines):
-        raise CliUsageError("--with machine names must be comma-separated non-empty values.")
+        raise CliUsageError("--fallback-machines names must be comma-separated non-empty values.")
     return machines
 
 
@@ -269,7 +219,6 @@ def dispatch_project(
     selection_source: str,
     *,
     project_line: str | None = None,
-    on_project_presented: Callable[[], None] | None = None,
 ) -> CommandOutcome:
     """Dispatch a handler after the entry point resolved Project authority."""
     handler = args.command_spec.handler
@@ -282,22 +231,12 @@ def dispatch_project(
 
     if handler.startswith("config_"):
         section = getattr(args, "section", None)
-        if section == "notifications":
-            from .notification_handlers import dispatch_config_notifications
-
-            return dispatch_config_notifications(args, cfg=cfg, runtime=execution_context.machine_runtime)
         if handler == "config_show":
             result = configuration_commands.show_config(section, cfg=cfg, runtime=execution_context.machine_runtime)
         elif handler == "config_set":
-            if args.secret_env is not None and args.unset_secret_env:
-                raise CliUsageError("--secret-env and --unset-secret-env are mutually exclusive")
-            if args.enabled and args.disabled:
-                raise CliUsageError("--enabled and --disabled are mutually exclusive")
             values = {
                 key: value
                 for key, value in {
-                    "name": args.name,
-                    "agent_mode": args.agent_mode,
                     "enabled": True if args.enabled else False if args.disabled else None,
                     "interval_seconds": args.interval_seconds,
                     "timeout_seconds": args.timeout_seconds,
@@ -311,14 +250,11 @@ def dispatch_project(
                 }.items()
                 if value is not None
             }
-            if args.unset_secret_env:
-                values["secret_env"] = None
             try:
                 result = configuration_commands.set_config(
                     section,
                     cfg=cfg,
                     runtime=execution_context.machine_runtime,
-                    provider=args.provider,
                     values=values,
                 )
             except ValueError as exc:
@@ -329,7 +265,6 @@ def dispatch_project(
                     section,
                     cfg=cfg,
                     runtime=execution_context.machine_runtime,
-                    provider=args.provider,
                 )
             except ValueError as exc:
                 raise CliUsageError(str(exc)) from exc
@@ -432,12 +367,6 @@ def dispatch_project(
                     ),
                 )
             return CommandOutcome(0)
-        elif handler == "task_offer":
-            ensure_local_agent_active(cfg, reason="task-offer", **get_lifecycle_kwargs())
-            result = task_commands.offer(cfg, args.task_id)
-            payload = result.to_dict()
-            payload["outcome"] = "no_change" if payload["idempotent"] else "completed"
-            return CommandOutcome(0, CliOutput(OutputKind.AVAILABILITY, payload))
         elif handler == "task_availability_set":
             has_fallback = args.fallback_machines is not None or args.fallback_group
             has_offer = args.offer_after is not None or args.offer_now
@@ -563,24 +492,6 @@ def dispatch_project(
                 ]
                 presentation["continuation_command"] = shlex.join(cmd)
             return CommandOutcome(0, CliOutput(OutputKind.TASK_LOG_READ, result, presentation))
-        elif handler == "task_share":
-            after_seconds = _duration_seconds(args.after) if args.after is not None else None
-            ensure_local_agent_active(cfg, reason="task-share", **get_lifecycle_kwargs())
-            result = task_commands.share(
-                cfg,
-                args.task_id,
-                after_seconds=after_seconds,
-                helper_machines=_split_machine_list(args.helper_machines),
-            )
-            payload = result.to_dict()
-            payload["outcome"] = "no_change" if payload["idempotent"] else "completed"
-            return CommandOutcome(0, CliOutput(OutputKind.AVAILABILITY, payload))
-        elif handler == "task_unshare":
-            ensure_local_agent_active(cfg, reason="task-unshare", **get_lifecycle_kwargs())
-            result = task_commands.keep_local(cfg, args.task_id)
-            payload = result.to_dict()
-            payload["outcome"] = "no_change" if payload["idempotent"] else "completed"
-            return CommandOutcome(0, CliOutput(OutputKind.AVAILABILITY, payload))
         elif handler == "task_list":
             # Exact-name lookup is index-backed even when callers do not opt into
             # explicit pagination.  This keeps the daily lookup path bounded and
@@ -636,25 +547,6 @@ def dispatch_project(
                     ),
                 )
         elif handler == "task_show":
-            if args.watch:
-                try:
-                    return CommandOutcome(
-                        watch_commands.watch_task(
-                            cfg,
-                            args.task_id,
-                            interval_seconds=args.interval_seconds,
-                            follow_retries=args.follow_retries,
-                            details=args.details,
-                            observer_attempt_id=args.observer_attempt_id,
-                            project_line=project_line,
-                            on_first_frame_rendered=on_project_presented,
-                        )
-                    )
-                except KeyboardInterrupt:
-                    _restore_watch_terminal()
-                    raise
-                except BrokenPipeError:
-                    return CommandOutcome(0)
             return CommandOutcome(
                 0,
                 CliOutput(
@@ -672,44 +564,19 @@ def dispatch_project(
             from ..commands.attach import attach_task
 
             return CommandOutcome(attach_task(cfg, args.task_id))
-        elif handler == "task_logs":
-            if args.follow:
-                try:
-                    return CommandOutcome(
-                        log_commands.follow_logs(
-                            cfg,
-                            args.task_id,
-                            tail_lines=args.tail,
-                            interval_seconds=args.interval_seconds,
-                            follow_retries=args.follow_retries,
-                        )
-                    )
-                except KeyboardInterrupt:
-                    return CommandOutcome(130)
-                except BrokenPipeError:
-                    return CommandOutcome(0)
-            try:
-                log_commands.write_log_to_stream(cfg, args.task_id, tail_lines=args.tail)
-            except log_commands.LogUnavailableError as exc:
-                raise CliOperationalError(
-                    str(exc),
-                    code=exc.code,
-                    next_action=shlex.join(["qexp", "task", "show", args.task_id, "--project", str(cfg.project_root)]),
-                ) from exc
-            return CommandOutcome(0)
         elif handler == "task_wait":
             timeout = wait_commands.parse_wait_timeout(args.timeout)
             result, wait_exit = wait_commands.wait_for_task(cfg, args.task_id, timeout_seconds=timeout)
             return CommandOutcome(wait_exit, CliOutput(OutputKind.TASK_WAIT, result))
         return CommandOutcome(0)
     if handler.startswith("group_"):
-        if handler == "group_config_show":
-            result = group_observation_policy.inspect_group_policy(cfg.shared_root, args.group_name)
+        if handler == "group_show" and args.progress:
+            result = group_observation_policy.inspect_group_policy(cfg.shared_root, args.name)
             return CommandOutcome(0, CliOutput(OutputKind.GROUP_PROGRESS_POLICY, result))
-        elif handler == "group_config_set":
+        elif handler == "group_set":
             result = group_observation_policy.set_group_policy(
                 cfg.shared_root,
-                args.group_name,
+                args.name,
                 args.live_progress_choice,
             )
             return CommandOutcome(0, CliOutput(OutputKind.GROUP_PROGRESS_POLICY, result))
@@ -758,6 +625,8 @@ def dispatch_project(
             }
         elif handler.startswith("group_worker_"):
             worker_action = handler.removeprefix("group_worker_")
+            if worker_action == "set" and args.should_add:
+                worker_action = "add"
             if handler == "group_worker_list":
                 result = observer.list_group_machines(
                     cfg,

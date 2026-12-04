@@ -1039,41 +1039,26 @@ def test_compaction_preserves_old_capture_and_rewinds_within_a_segment(tmp_path,
     assert store.history_view()["captured_at"] == "2026-09-28T01:00:48Z"
 
 
-def test_startup_migrates_unmarked_history_once_and_resumes_after_interrupt(tmp_path, monkeypatch):
-    # QQTOOLS-COMPAT-0026
-    from qqtools.plugins.qexp.agent.scheduler_history_compaction import migrate_history
+@pytest.mark.parametrize("fields", [{}, {"layout_version": 2.0}, {"layout_version": "2"}, {"layout_version": 3}])
+def test_history_requires_current_layout_before_compaction(tmp_path, fields):
+    from qqtools.plugins.qexp.agent.scheduler_history_compaction import compact
 
     store = SchedulerDiagnosticStore(tmp_path)
-    _archive_sequences(store, 1, 19)
+    _archive_sequences(store, 1, 2)
     index_path = store.paths["scheduler_diagnostics_history_index"]
     document = json.loads(index_path.read_bytes())
-    del document["diagnostics"]["layout_version"]
+    document["diagnostics"].pop("layout_version")
+    document["diagnostics"].update(fields)
     index_path.write_text(json.dumps(document))
-    cursor = store.history_view(limit=2)["next_cursor"]
+    index_before = index_path.read_bytes()
+    segments = store.paths["scheduler_diagnostics_history_segments"]
+    segments_before = {p.name: p.read_bytes() for p in segments.iterdir()}
 
-    write = store._write_encoded
-
-    def interrupt(path, encoded, budget):
-        write(path, encoded, budget)
-        if path == index_path:
-            raise OSError("restart")
-
-    with monkeypatch.context() as crash:
-        crash.setattr(store, "_write_encoded", interrupt)
-        with pytest.raises(OSError, match="restart"):
-            migrate_history(store, lambda: True)
-    assert "layout_version" not in json.loads(index_path.read_bytes())["diagnostics"]
-    store = SchedulerDiagnosticStore(tmp_path)
-    migrate_history(store, lambda: True)
-    index = json.loads(index_path.read_bytes())["diagnostics"]
-    assert index["layout_version"] == diagnostic_module.HISTORY_LAYOUT_VERSION
-    assert [row["name"] for row in index["segments"]] == ["1-16.json", "17-19.json"]
-    assert [row["sequence"] for row in store.history_view(cursor=cursor)["items"]] == list(range(3, 20))
-
-    _archive_sequences(store, 20, 20)
-    before = index_path.stat()
-    migrate_history(store, lambda: True)
-    assert os.path.samestat(before, index_path.stat())
+    assert store.history_view()["reason"] == "store_corrupt"
+    with pytest.raises(ValueError, match="store_corrupt"):
+        compact(store, lambda: True)
+    assert index_path.read_bytes() == index_before
+    assert {p.name: p.read_bytes() for p in segments.iterdir()} == segments_before
 
 
 @pytest.mark.parametrize("boundary", ["intent", "segment", "index", "unlink"])

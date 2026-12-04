@@ -11,13 +11,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Mapping
 
-from ..layout import (
-    is_cpu_lane_root,
-    is_group_ready_members_root,
-    is_submission_group_publication_root,
-    is_task_dependencies_root,
-    is_task_dependencies_v2_root,
-)
+from ..layout import is_cpu_lane_root, is_group_ready_members_root, is_submission_group_publication_root
 from ..lease import clock_capability, new_timed_offer_proof, persist_clock_observation
 from ..task_live_progress import (
     build_live_progress_selection,
@@ -369,12 +363,16 @@ def _group_precondition(group: dict[str, Any] | None) -> dict[str, Any]:
     return {
         "exists": True,
         "revision": group["meta"]["revision"],
+        "group_digest": semantic_digest({"identity": group_identity(group), "group": group["group"]}),
         "worker_set_epoch": group["group"]["worker_set_epoch"],
     }
 
 
 def _validate_group_precondition(group: dict[str, Any], precondition: Mapping[str, Any], group_name: str) -> None:
-    if group["meta"]["revision"] != precondition["revision"]:
+    if (
+        group["meta"]["revision"] != precondition["revision"]
+        and precondition.get("group_digest") != _group_precondition(group)["group_digest"]
+    ):
         raise RuntimeError(f"Group {group_name!r} changed during submission.")
     if group["group"]["worker_set_epoch"] != precondition["worker_set_epoch"]:
         raise RuntimeError(f"Group {group_name!r} Worker Set changed during submission.")
@@ -398,12 +396,8 @@ def _task_spec(item: Mapping[str, Any], *, is_canonical: bool) -> TaskSpec:
     )
 
 
-def _validate_planned_dependencies(
-    specs: list[Mapping[str, Any]], group_name: str | None, *, is_v2: bool = False
-) -> None:
+def _validate_planned_dependencies(specs: list[Mapping[str, Any]]) -> None:
     """Reject deterministic dependency contradictions before any journal mutation."""
-    if not is_v2 and group_name is None and any(item["depends_on_task_ids"] for item in specs):
-        raise ValueError("ungrouped tasks cannot declare dependencies.")
     planned = {item["task_id"]: item for item in specs if item.get("task_id") is not None}
     visiting: set[str] = set()
     visited: set[str] = set()
@@ -521,23 +515,16 @@ def _resolve_submission_plan(
     submitting_machine = cfg.machine_name
     working_directory = str(Path.cwd())
     is_canonical = is_cpu_lane_root(cfg)
-    dependencies_are_canonical = is_task_dependencies_root(cfg)
-    dependencies_are_v2 = is_task_dependencies_v2_root(cfg)
     resolved = _resolved_specs(
         request.specs,
         submitting_machine,
         working_directory,
         allocate_task_ids=allocate_task_ids,
     )
-    if any(item["depends_on_task_ids"] for item in resolved):
-        if not dependencies_are_canonical:
-            raise ValueError("Task dependencies require an activated task-dependencies-v1 root.")
-        if not dependencies_are_v2:
-            raise ValueError("New Task dependencies require task-dependencies-v2; check qexp admin upgrade status.")
     for item in resolved:
         _task_spec(item, is_canonical=is_canonical)
     tmux_overrides = tuple(validate_tmux_override(item.pop("tmux_override", None)) for item in resolved)
-    _validate_planned_dependencies(resolved, request.group_name, is_v2=dependencies_are_v2)
+    _validate_planned_dependencies(resolved)
     for machine in sorted({item["home_machine"] for item in resolved if item["home_machine"] != submitting_machine}):
         _validate_target_machine_record(cfg, machine)
 
@@ -556,9 +543,6 @@ def _resolve_submission_plan(
             else:
                 group = None
             if group is not None:
-                from .group_working_set_migration import require_group_append
-
-                require_group_append(cfg.shared_root, group["group"])
                 normalize_group_record(group)
             group_precondition = _group_precondition(group)
         worker_additions = dict(request.worker_set_additions)
@@ -762,11 +746,6 @@ def _validate_digest(value: Any, label: str) -> str:
 
 
 def _validate_task_spec_for_decode(raw: Mapping[str, Any], index: int) -> dict[str, Any]:
-    if "depends_on_task_ids" not in raw:
-        raise RuntimeError(
-            "submission operation predates the canonical task-dependencies-v1 protocol; "
-            "recovery requires qqtools 1.3.15."
-        )
     value = dict(raw)
     required = {
         "task_id",
@@ -894,9 +873,7 @@ def _validate_worker_additions(value: Any) -> dict[str, dict[str, Any]]:
     return {machine: result[machine] for machine in sorted(result)}
 
 
-def decode_submission_plan(
-    operation: Mapping[str, Any], *, allow_ungrouped_dependencies: bool = False
-) -> SubmissionPlan:
+def decode_submission_plan(operation: Mapping[str, Any]) -> SubmissionPlan:
     """Decode and validate an existing operation without consulting runtime state."""
     if not isinstance(operation, Mapping):
         raise RuntimeError("submission operation is not a mapping.")
@@ -971,11 +948,7 @@ def decode_submission_plan(
         if item["task_id"] != task_ids[index]:
             raise RuntimeError("submission task_specs and task_ids disagree.")
         canonical_specs.append(item)
-    _validate_planned_dependencies(
-        canonical_specs,
-        target_group,
-        is_v2=allow_ungrouped_dependencies,
-    )
+    _validate_planned_dependencies(canonical_specs)
     if "task_observation" not in operation:
         tmux_overrides = tuple(None for _ in task_ids)
     else:
@@ -1001,8 +974,11 @@ def decode_submission_plan(
     if type(create_group) is not bool:
         raise ValueError("submission create_group must be a boolean.")
     precondition = context["group_precondition"]
-    if not isinstance(precondition, Mapping) or set(precondition) != {"exists", "revision", "worker_set_epoch"}:
+    fields = {"exists", "revision", "worker_set_epoch"}
+    if not isinstance(precondition, Mapping) or set(precondition) not in (fields, fields | {"group_digest"}):
         raise ValueError("submission group_precondition is invalid.")
+    if "group_digest" in precondition:
+        _validate_digest(precondition["group_digest"], "group_precondition.group_digest")
     if type(precondition["exists"]) is not bool:
         raise ValueError("submission group_precondition.exists must be a boolean.")
     for field in ("revision", "worker_set_epoch"):

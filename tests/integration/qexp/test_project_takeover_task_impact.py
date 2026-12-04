@@ -52,7 +52,7 @@ def command(project):
     return [
         "--machine-runtime-root",
         str(runtime.root),
-        "project",
+        "admin",
         "takeover",
         str(root),
         "--machine=g2",

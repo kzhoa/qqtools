@@ -418,12 +418,13 @@ class Executor:
             "qqtools.plugins.qexp.cli",
             "--project",
             str(cfg.project_root),
-            "task",
             "show",
-            task_id,
             "--watch",
+            "--no-input",
             "--observer-attempt-id",
             attempt_id,
+            "--",
+            task_id,
         ]
         return f"exec {' '.join(shlex.quote(part) for part in parts)}"
 

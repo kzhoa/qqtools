@@ -10,7 +10,7 @@ from typing import Any
 
 from ..infrastructure.host import host_instance_id
 from ..runtime.store import read_json
-from .bindings import ProjectBinding
+from .bindings import MachineRegistryError, ProjectBinding, decode_registry
 from .context import MACHINE_RUNTIME_ENV, MachineRuntime, default_machine_runtime_root
 from .identity import MachineRuntimeIdentityError, load_identity_record, require_fresh_runtime
 from .setup import SetupOperationalError, pending_machine_replacement
@@ -36,7 +36,7 @@ def diagnose_machine_identity(
             affected_file=str(Path(reported_root) / "identity.json"),
             evidence_sources=[],
             checks=[_check("runtime_root", "failed", "The selected machine runtime path is unavailable or invalid.")],
-            next_action="Check QEXP_MACHINE_RUNTIME_ROOT and filesystem access, then rerun the dry-run diagnosis.",
+            next_action="Check QEXP_MACHINE_RUNTIME_ROOT and filesystem access, then rerun the identity diagnosis.",
         )
 
     runtime_root_value = str(runtime.root)
@@ -427,7 +427,7 @@ def diagnose_machine_identity(
             affected_file=str(identity_path),
             evidence_sources=evidence_sources,
             checks=checks,
-            next_action="Stop concurrent identity or registry changes and rerun the dry-run diagnosis.",
+            next_action="Stop concurrent identity or registry changes and rerun the identity diagnosis.",
         )
     checks.append(_check("consistent_observation", "passed", "Identity, generation and registry stayed stable."))
     if generation_problem is not None and generation_status == "invalid":
@@ -491,27 +491,14 @@ def _parse_generation(
 def _parse_registry(
     status: str,
     document: dict[str, Any] | None,
-) -> tuple[list[ProjectBinding] | None, str | None]:
+) -> tuple[tuple[ProjectBinding, ...] | None, str | None]:
     if status == "missing":
         return None, "missing"
     if status != "present" or document is None:
         return None, "invalid"
-    registry = document.get("registry")
-    if not isinstance(registry, dict):
-        return None, "invalid"
-    revision = registry.get("revision")
-    raw_bindings = registry.get("bindings")
-    if (
-        type(registry.get("version")) is not int
-        or registry["version"] != 1
-        or type(revision) is not int
-        or revision < 0
-        or not isinstance(raw_bindings, list)
-    ):
-        return None, "invalid"
     try:
-        bindings = [ProjectBinding.from_dict(item) for item in raw_bindings]
-    except (KeyError, TypeError, ValueError):
+        _, bindings = decode_registry(document)
+    except MachineRegistryError:
         return None, "invalid"
     return bindings, None
 
@@ -575,7 +562,7 @@ def _failed_access(
         affected_file=affected_file,
         evidence_sources=evidence_sources,
         checks=[_check(check_name, "failed", "Required machine identity evidence could not be read safely.")],
-        next_action="Restore access to the affected runtime evidence, then rerun qexp admin repair identity --dry-run.",
+        next_action="Restore access to the affected runtime evidence, then rerun qexp admin check --identity.",
     )
 
 

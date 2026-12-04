@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import stat
 import uuid
-from contextlib import contextmanager, nullcontext
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 from .records import validate_identifier
@@ -48,10 +49,13 @@ def shared_log_blocker(
 
 
 def inventory_generation(root, read):
-    epoch = read(root / "schema/attempt-log-generation.json")["attempt_log_generation"]["generation"]
-    if not isinstance(epoch, str) or uuid.UUID(epoch).hex != epoch:
-        raise ValueError("invalid Attempt inventory generation")
-    return epoch
+    record = read(root / "schema/attempt-log-generation.json")["attempt_log_generation"]
+    for key in ("generation", "previously_verified_generation"):
+        if key == "generation" or key in record:
+            epoch = record[key]
+            if not isinstance(epoch, str) or uuid.UUID(epoch).hex != epoch:
+                raise ValueError(f"invalid Attempt inventory {key}")
+    return record
 
 
 def new_generation():
@@ -95,7 +99,8 @@ def log_readiness(root: Path, *, read=None) -> dict:
     if project.get("shared_root") != str(root) or not project.get("project_id"):
         raise ValueError("Attempt log Project identity is unavailable")
     try:
-        epoch = inventory_generation(root, read)
+        generation = inventory_generation(root, read)
+        epoch = generation["generation"]
         proof = read(root / "schema/attempt-log-readiness.json")["attempt_logs"]
     except FileNotFoundError:
         return {"state": "pending", "reason": "inventory_pending"}
@@ -104,51 +109,100 @@ def log_readiness(root: Path, *, read=None) -> dict:
         "project_id": project["project_id"],
         "state": "ready",
     }:
+        prior = generation.get("previously_verified_generation")
+        if isinstance(prior, str) and proof == {
+            "generation": prior,
+            "project_id": project["project_id"],
+            "state": "ready",
+        }:
+            return {"state": "pending", "reason": "current_attempt_log_unavailable"}
         return {"state": "pending", "reason": "inventory_generation_mismatch"}
     return proof
 
 
-def attempt_write_guard(path: Path, value: dict):
-    """Fence publication of a record that might introduce a nonstandard reference."""
-    attempt = value.get("attempt")
-    if isinstance(attempt, dict):
-        task_id = attempt.get("task_id")
-        attempt_id = attempt.get("attempt_id")
-        process = attempt.get("process")
-        if isinstance(process, dict) and task_id == path.parent.name and isinstance(attempt_id, str):
-            try:
-                if (
-                    type(attempt.get("attempt_number")) is int
-                    and path.name == f"{attempt['attempt_number']}.json"
-                    and shared_log_blocker(
-                        path.parents[2],
-                        task_id,
-                        attempt_id,
-                        process.get("log_references"),
-                        was_executed=attempt_may_have_output(
-                            attempt["phase"], attempt["timestamps"], attempt["process"]
-                        ),
-                    )
-                    is None
-                ):
-                    return nullcontext()
-            except (OSError, ValueError, KeyError, TypeError, AttributeError):
-                pass
-    return _nonstandard_write_guard(path.parents[2])
+def log_admission_status(root: Path) -> dict:
+    try:
+        return log_readiness(root)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        return {"state": "unverified", "reason": str(exc)}
 
 
 @contextmanager
-def _nonstandard_write_guard(root: Path):
+def claim_log_admission(root: Path) -> Iterator[bool]:
+    """Pin the verified inventory while a new Task/Attempt claim is published."""
+    from .locks import shared
+
+    with shared(root / "locks/attempt-log-generation.lock"):
+        yield log_admission_status(root)["state"] == "ready"
+
+
+def require_log_admission(root: Path) -> None:
+    readiness = log_admission_status(root)
+    if readiness["state"] != "ready":
+        raise RuntimeError(
+            f"Project Attempt log readiness is unverified ({readiness['reason']}). "
+            "Use qqtools 1.3.35 to recover historical logs."
+        )
+
+
+@contextmanager
+def attempt_log_write_guard(path: Path, value: dict) -> Iterator[None]:
+    """Protect the inventory proof across publication of an unverified Attempt."""
+    attempt = value["attempt"]
+    task_id = validate_identifier(attempt["task_id"], "task_id")
+    attempt_id = validate_identifier(attempt["attempt_id"], "attempt_id")
+    if task_id != path.parent.name or attempt_id in {".", ".."}:
+        raise ValueError("Attempt log identity does not match its record")
+    root = path.parents[2]
+    relative = Path(task_id) / f"{attempt_id}.log"
+    process = attempt["process"]
+    references = process.get("log_references")
+    if references not in (None, [], [str(relative)], [str(root / "logs" / relative)]):
+        raise ValueError("Attempt log must use its standard shared Project path")
+    try:
+        blocker = shared_log_blocker(
+            root,
+            task_id,
+            attempt_id,
+            references,
+            was_executed=attempt_may_have_output(attempt["phase"], attempt["timestamps"], process),
+        )
+    except OSError:
+        blocker = "standard_shared_log_unavailable"
+    if blocker is None:
+        yield
+        return
+
+    if (
+        attempt["phase"] == "claimed"
+        and not references
+        and process.get("standard_log_layout") == "shared-task-attempt-v1"
+    ):
+        # A new claim has no execution output to preserve. Reject its invalid
+        # destination before publication while the caller holds shared admission.
+        raise ValueError(f"Cannot materialize Attempt with invalid standard log destination: {blocker}")
+
     from .locks import exclusive
     from .protocol_compatibility import STANDARD_ATTEMPT_LOGS_CAPABILITY
-    from .store import atomic_replace, read_json
+    from .store import atomic_replace, check_mutation_fence, read_json
 
+    check_mutation_fence(path)
     with exclusive(root / "locks/attempt-log-generation.lock"):
         try:
             schema = read_json(root / "schema/version.json")["schema"]
         except FileNotFoundError:
             schema = {}
         if STANDARD_ATTEMPT_LOGS_CAPABILITY in schema.get("required_capabilities", []):
-            # Invalidating before publication also covers a failed or interrupted writer.
-            atomic_replace(root / "schema/attempt-log-generation.json", new_generation())
+            # Serialize with inventory completion, including a bridge recovery
+            # already in progress when the writer discovered the missing log.
+            generation = new_generation()
+            readiness = log_admission_status(root)
+            if readiness["state"] == "ready":
+                generation["attempt_log_generation"]["previously_verified_generation"] = readiness["generation"]
+            elif readiness.get("reason") == "current_attempt_log_unavailable":
+                previous = inventory_generation(root, read_json)
+                generation["attempt_log_generation"]["previously_verified_generation"] = previous[
+                    "previously_verified_generation"
+                ]
+            atomic_replace(root / "schema/attempt-log-generation.json", generation)
         yield

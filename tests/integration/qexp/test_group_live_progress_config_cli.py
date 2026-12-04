@@ -17,8 +17,6 @@ def _base_args(cfg) -> list[str]:
     return [
         "--project",
         str(cfg.shared_root),
-        "--machine",
-        cfg.machine_name,
         "--runtime-root",
         str(cfg.runtime_root),
         "--machine-runtime-root",
@@ -31,24 +29,19 @@ def test_group_config_cli_shows_and_sets_future_default(tmp_path: Path, capsys):
     create_group(cfg, "training")
     base = _base_args(cfg)
 
-    assert cli_entrypoint.main([*base, "group", "config", "show", "training", "progress", "--format=json"]) == 0
+    assert cli_entrypoint.main([*base, "group", "show", "training", "--progress", "--format=json"]) == 0
     initial = json.loads(capsys.readouterr().out)
     assert initial["live_progress"] is False
     assert initial["source"] == "default"
     assert initial["revision"] == 0
 
-    assert (
-        cli_entrypoint.main(
-            [*base, "group", "config", "set", "training", "progress", "--live-progress", "--format=json"]
-        )
-        == 0
-    )
+    assert cli_entrypoint.main([*base, "group", "set", "training", "--live-progress", "--format=json"]) == 0
     changed = json.loads(capsys.readouterr().out)
     assert changed["live_progress"] is True
     assert changed["revision"] == 1
     assert changed["source"] == "configured"
 
-    assert cli_entrypoint.main([*base, "group", "config", "show", "training", "progress", "--format=json"]) == 0
+    assert cli_entrypoint.main([*base, "group", "show", "training", "--progress", "--format=json"]) == 0
     shown = json.loads(capsys.readouterr().out)
     assert shown == changed
 
@@ -58,6 +51,6 @@ def test_group_config_set_requires_one_selection(tmp_path: Path, capsys):
     create_group(cfg, "training")
     base = _base_args(cfg)
     with pytest.raises(SystemExit) as exc_info:
-        cli_entrypoint.main([*base, "group", "config", "set", "training", "progress"])
+        cli_entrypoint.main([*base, "group", "set", "training"])
     assert exc_info.value.code == 2
     assert "required" in capsys.readouterr().err

@@ -47,7 +47,6 @@ class OutputKind(str, Enum):
     UPGRADE_ADVANCE = "upgrade-advance"
     UPGRADE_PROJECT = "upgrade-project"
     UPGRADE_REPAIR = "upgrade-repair"
-    SCHEMA6_UPGRADE = "schema6-upgrade"
     SUBMISSION = "submission"
     CONTEXT = "context"
     DOCTOR_VERIFY = "doctor-verify"

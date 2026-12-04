@@ -255,7 +255,7 @@ class WriterCaptureCheckpoint:
 
     def _observations(self, records: list[dict]) -> list[dict]:
         from .records import validate_identifier
-        from .responsibility_import import recovery_locator
+        from .responsibility_evidence import recovery_locator
 
         if not isinstance(records, list) or len(records) > CAPTURE_BATCH_SIZE:
             raise ValueError("writer capture requires a batch of at most 64 observations")

@@ -15,6 +15,7 @@ from qqtools.plugins.qexp.runtime.operation_store import (
 )
 from qqtools.plugins.qexp.runtime.paths import group_path, submission_path, task_path
 from qqtools.plugins.qexp.runtime.store import read_json
+from tests.helpers.qexp_discovery import discover_group, finish_group_cancel
 
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
 
@@ -85,7 +86,9 @@ def test_group_cancel_preserves_cleanup_membership_boundary(tmp_path: Path, monk
         assert not old_path.exists()
         outstanding = read_json(locate_operation_path(cfg, "group_control", operation_id))["group_control"]
         assert outstanding["state"] == "converging"
-        reconcile_group_cancel_operations(cfg)
+
+    discover_group(cfg, "exp")
+    finish_group_cancel(cfg, "exp", operation_id)
 
     cleanup_archive = archived_operation_path(cfg, "cleanup", old.task_id)
     assert cleanup_archive.is_file()

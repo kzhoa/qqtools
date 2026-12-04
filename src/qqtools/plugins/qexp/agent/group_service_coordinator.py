@@ -65,7 +65,6 @@ class GroupServiceRound:
     is_quiescent: bool = False
     candidate: Mapping[str, Any] | None = None
     continuation: Mapping[str, Any] | None = None
-    settled_legacy: set[str] = field(default_factory=set)
     retry_at: float = 0.0
 
     def apply_probe(self, evidence: Mapping[str, Any]) -> GroupServiceTransition:
@@ -73,8 +72,6 @@ class GroupServiceRound:
         self.probe_state = _json_copy(evidence["probe_state"])
         self.is_quiescent = evidence["state"] == "quiescent"
         candidate = _json_copy(evidence["candidate"])
-        if candidate is not None and candidate["lane"] == "legacy" and candidate["group"] in self.settled_legacy:
-            candidate = None
         self.candidate = candidate
         self.continuation = None if candidate is None else initial_group_service_continuation(candidate)
         self.retry_at = 0.0
@@ -87,38 +84,15 @@ class GroupServiceRound:
         monotonic_time: float,
     ) -> GroupServiceTransition:
         """Apply validated advance evidence and return its transition intent."""
-        candidate = self.candidate
         state = evidence["state"]
-        follow_up = evidence["probe"]
-        if state == "quiescent" and candidate is not None and candidate["lane"] == "legacy":
-            self.settled_legacy.add(candidate["group"])
         if state in {"quiescent", "stale"}:
             self.candidate = None
             self.continuation = None
         else:
             self.continuation = _json_copy(evidence["continuation"])
 
-        if follow_up is not None:
-            self.probe_state = _json_copy(follow_up["probe_state"])
-            self.is_quiescent = follow_up["state"] == "quiescent"
-            next_candidate = _json_copy(follow_up["candidate"])
-            self.candidate = next_candidate
-            self.continuation = None if next_candidate is None else initial_group_service_continuation(next_candidate)
-            if self.is_quiescent:
-                acknowledge_quiescent = True
-                restart_turn = False
-            else:
-                acknowledge_quiescent = False
-                restart_turn = False
-        else:
-            acknowledge_quiescent = False
-            restart_turn = candidate is None or candidate["lane"] != "legacy"
-
         self.retry_at = monotonic_time + 1.0 if state == "blocked" else 0.0
-        return GroupServiceTransition(
-            acknowledge_quiescent=acknowledge_quiescent,
-            restart_turn=restart_turn,
-        )
+        return GroupServiceTransition(restart_turn=True)
 
     def restart(self, turn: BindingTurn, probe_state: Mapping[str, Any]) -> None:
         """Replace the captured turn and probe state while retaining round progress."""

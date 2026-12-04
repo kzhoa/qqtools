@@ -52,9 +52,11 @@ def test_legacy_project_requires_explicit_migration(tmp_path: Path) -> None:
 
     with pytest.raises(RuntimeError) as error:
         ensure_local_agent_active(cfg, reason="submit", machine_runtime=_runtime(tmp_path / "machine-runtime"))
-    command = str(error.value).partition("run '")[2].removesuffix("'.")
-    assert shlex.split(command) == [
+    assert "1.3.35" in str(error.value)
+    assert shlex.split(error.value.next_action) == [
         "qexp",
+        "--machine-runtime-root",
+        str(tmp_path / "machine-runtime"),
         "admin",
         "migrate",
         "agent",

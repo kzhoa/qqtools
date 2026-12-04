@@ -4,8 +4,8 @@ from qqtools.plugins.qexp.cli.parser import build_parser
 from qqtools.plugins.qexp.commands import attach
 
 
-def test_task_attach_defaults_to_read_only_existing_window(monkeypatch):
-    args = build_parser().parse_args(["task", "attach", "task-1"])
+def test_attach_defaults_to_read_only_existing_window(monkeypatch):
+    args = build_parser().parse_args(["attach", "task-1"])
     assert args.command_spec.handler == "task_attach"
     seen = {}
 
@@ -15,9 +15,9 @@ def test_task_attach_defaults_to_read_only_existing_window(monkeypatch):
 
     def fake_call(argv):
         seen["argv"] = argv
-        return 0
+        return 1
 
     monkeypatch.setattr(attach.Executor, "attach_task_observer", fake_observer)
     monkeypatch.setattr(attach.subprocess, "call", fake_call)
-    assert attach.attach_task(object(), "task-1") == 0
+    assert attach.attach_task(object(), "task-1") == 1
     assert seen == {"task_id": "task-1", "argv": ["tmux", "attach-session", "-r", "-t", "@37"]}

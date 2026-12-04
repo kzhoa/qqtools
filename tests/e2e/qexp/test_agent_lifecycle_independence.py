@@ -40,7 +40,7 @@ def test_installed_cli_stop_offline_completion_start(tmp_path: Path) -> None:
         "qexp",
         "--project",
         str(shared_root),
-        "--machine",
+        "--expect-machine",
         "gpu-1",
         "--runtime-root",
         str(runtime_root),
@@ -141,7 +141,7 @@ def test_installed_cli_stop_offline_completion_start(tmp_path: Path) -> None:
             timeout=5,
             label="reservation release",
         )
-        assert "offline lifecycle result" in run([*common, "task", "logs", task_id], env=env).stdout
+        assert "offline lifecycle result" in run([*common, "logs", task_id], env=env).stdout
         assert marker.read_text(encoding="utf-8") == "1"
         next_marker = base / "next-task-started"
         next_submit = run(

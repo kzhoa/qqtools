@@ -2236,10 +2236,8 @@ def _valid_metadata(value: object) -> bool:
 def _valid_index(value: object) -> bool:
     if not isinstance(value, dict) or value.get("kind") != "history_index":
         return False
-    # QQTOOLS-COMPAT-0026: the 1.3.x startup pass accepts unmarked history indexes.
-    if "layout_version" in value and (
-        type(value["layout_version"]) is not int or value["layout_version"] != HISTORY_LAYOUT_VERSION
-    ):
+    layout_version = value.get("layout_version")
+    if type(layout_version) is not int or layout_version != HISTORY_LAYOUT_VERSION:
         return False
     if not isinstance(value.get("epoch"), str) or not _EPOCH_RE.fullmatch(value["epoch"]):
         return False

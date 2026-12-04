@@ -3,7 +3,6 @@
 import time
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
-from types import SimpleNamespace
 
 import pytest
 
@@ -13,7 +12,6 @@ from qqtools.plugins.qexp.agent.context import MachineRuntime
 from qqtools.plugins.qexp.agent.project_io.controller import ProjectIOController
 from qqtools.plugins.qexp.agent.project_io.executor import ProjectIOExecutor
 from qqtools.plugins.qexp.agent.recovery_enrollment import RecoveryEnrollment
-from qqtools.plugins.qexp.runtime.group_discovery import service
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
 from tests.helpers.qexp.lifecycle import wait_until
 
@@ -135,20 +133,6 @@ def test_productive_binding_continues_while_waiting_binding_observes_own_backoff
     finally:
         enrollment.stop()
         executor.shutdown()
-
-
-def test_group_discovery_cooldown_does_not_recheck_shared_authority(tmp_path, monkeypatch):
-    runtime = MachineRuntime(tmp_path / "machine")
-    _, binding = register(tmp_path, runtime, "project")
-    worker = service.MachineGroupDiscoveryWorker(runtime)
-    checks = []
-    monkeypatch.setattr(worker, "_eligible_binding", lambda candidate: checks.append(candidate) or False)
-    monkeypatch.setattr(service, "time", SimpleNamespace(monotonic=lambda: 10.0))
-    key = worker._binding_key(binding)
-    assert worker._next_group([binding], {}, {key: 11.0}, 0) is None
-    assert not checks
-    assert worker._next_group([binding], {}, {key: 10.0}, 0) is None
-    assert checks == [binding]
 
 
 def test_slow_capture_shutdown_fences_workers_before_releasing_scheduler_authority(tmp_path):

@@ -117,36 +117,6 @@ def test_operation_renderer_uses_lifecycle_outcome_and_timestamps() -> None:
     assert "Next action: qexp admin operation show opaque-ref --project /project" in human
 
 
-def test_agent_migration_partial_success_keeps_durable_state_and_recovery() -> None:
-    result = {
-        "action": "project_migrated",
-        "outcome": "partial",
-        "project_id": "project-1",
-        "shared_root": "/project/.qexp",
-        "machine_name": "gpu-1",
-        "enabled": True,
-        "agent_state": "unavailable",
-        "pid": None,
-        "is_running": False,
-        "migration_state": "active",
-        "migration": {"state": "active", "updated_at": "2026-09-22T10:00:00Z"},
-        "reason": "project migration committed but machine agent start failed",
-        "error": {"code": "agent_start_failed", "message": "unable to start"},
-        "follow_up_command": "qexp agent start",
-        "next_action": "qexp agent start",
-        "migration_candidates": [],
-    }
-
-    human = render(CliOutput(OutputKind.AGENT_OPERATION, result), "human")
-
-    assert "Status: partial" in human
-    assert "Migration state: active" in human
-    assert "project migration committed" in human
-    assert "unable to start" in human
-    assert "qexp agent start" in human
-    assert json.loads(render(CliOutput(OutputKind.AGENT_OPERATION, result), "json")) == result
-
-
 def test_upgrade_advance_inaccessible_only_never_reports_no_results() -> None:
     result = {
         "action": "advance",
@@ -171,30 +141,6 @@ def test_upgrade_advance_inaccessible_only_never_reports_no_results() -> None:
     assert "storage offline" in human
     assert "No results" not in human
     assert "qexp admin upgrade status" in human
-
-
-def test_schema_migration_renders_truthful_committed_and_already_current_phases() -> None:
-    committed = {
-        "action": "migrate_schema",
-        "outcome": "completed",
-        "phase": "committed",
-        "project": "/project",
-        "source_schema": 5,
-        "target_schema": 6,
-        "blockers": [],
-        "destructive_boundary": {"name": "schema_root_replacement", "reached": True, "recoverable": False},
-        "next_action": None,
-    }
-    current = {**committed, "outcome": "no_change", "phase": "already_current", "source_schema": 6}
-
-    committed_human = render(CliOutput(OutputKind.SCHEMA6_UPGRADE, committed), "human")
-    current_human = render(CliOutput(OutputKind.SCHEMA6_UPGRADE, current), "human")
-
-    assert "Phase: committed" in committed_human
-    assert "Source schema: 5" in committed_human
-    assert "Target schema: 6" in committed_human
-    assert "Phase: already_current" in current_human
-    assert "Outcome: no_change" in current_human
 
 
 def test_failed_upgrade_validation_is_not_canonicalized_as_completed() -> None:

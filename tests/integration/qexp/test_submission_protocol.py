@@ -103,7 +103,7 @@ def test_legacy_root_rejects_submission_until_member_protocol_is_active(tmp_path
     schema["schema"]["required_capabilities"].remove("group-ready-members-v1")
     atomic_replace(schema_path, schema)
 
-    with pytest.raises(RuntimeError, match="requires an active group-ready-members-v1 protocol"):
+    with pytest.raises(RuntimeError, match=r"requires group-ready-members-v1.*1\.3\.35"):
         submit(cfg, ["echo", "legacy"])
 
 

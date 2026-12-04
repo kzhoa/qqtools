@@ -15,6 +15,7 @@ from qqtools.plugins.qexp.runtime.resources.reservations import reserved_gpu_ids
 from qqtools.plugins.qexp.runtime.store import read_json
 from qqtools.plugins.qexp.runtime.tasks import load_task
 from qqtools.plugins.qexp.scheduler import authorize_launch, claim_task, fail_attempt
+from tests.helpers.qexp_discovery import discover_group, finish_group_cancel
 
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
 
@@ -36,6 +37,7 @@ def test_group_cancel_rechecks_retried_failed_task_after_interruption(
     original_attempt_path = attempt_path(cfg.shared_root, original.task_id, attempt.attempt_number)
     original_attempt = AttemptRecord.from_dict(read_json(original_attempt_path))
     assert original_attempt.phase == "failed"
+    discover_group(cfg, "exp")
 
     visited: list[tuple[str, int | None]] = []
     real_apply = group_commands._apply_group_cancel_locked
@@ -72,7 +74,8 @@ def test_group_cancel_rechecks_retried_failed_task_after_interruption(
     assert later.group_membership_sequence == 2
     later_before_reconcile = load_task(cfg, later.task_id).to_dict()
 
-    assert len(reconcile_group_cancel_operations(cfg)) == 1
+    discover_group(cfg, "exp")
+    finish_group_cancel(cfg, "exp", operation_id)
     operation_archive = archived_operation_path(cfg, "group_control", operation_id)
     completed_record = read_json(operation_archive)
     completed = completed_record["group_control"]

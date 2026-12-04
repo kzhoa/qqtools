@@ -27,7 +27,6 @@ from ..agent.lifecycle import (
     restart_machine_agent,
     stop_machine_agent,
 )
-from ..agent.project_admin import migrate_project, project_migration_state
 from ..agent.project_takeover import TakeoverUsageError, preview_project_takeover
 from ..agent.readiness import (
     allows_machine_only_start,
@@ -57,27 +56,11 @@ from ..commands import configuration as configuration_commands
 from ..commands import context as context_commands
 from ..commands import plumbing as plumbing_commands
 from ..gpu_policy import parse_gpu_id_list, reset_gpu_policy, set_gpu_policy, show_gpu_policy
-from ..layout import (
-    clear_context,
-    enable_idle_job_activation_writers,
-    load_context,
-    load_root_config,
-    migrate_schema5_to_schema6,
-    needs_cpu_lane_activation,
-    save_context,
-)
+from ..layout import clear_context, enable_idle_job_activation_writers, load_context, save_context
 from ..runtime.attempt_logs import log_readiness
 from ..runtime.resources.cpu_lane import get_cpu_lane_policy, set_cpu_lane_capacity
-from ..runtime.store import read_json
 from ..runtime.upgrade.framework import UpgradeCoordinator
-from ..runtime.upgrade.machine import advance_registered_upgrades, inspect_registered_upgrades
-from ..schema6_upgrade import (
-    attest_schema6_upgrade,
-    check_schema6_upgrade,
-    resume_schema6_upgrade,
-    schema6_upgrade_status,
-    start_schema6_upgrade,
-)
+from ..runtime.upgrade.machine import advance_registered_upgrades, inspect_project_upgrade, inspect_registered_upgrades
 from .errors import CliOperationalError, CliUsageError
 from .outcome import CommandOutcome
 from .output import CliOutput, OutputKind
@@ -107,6 +90,8 @@ LOCAL_HANDLERS = frozenset(
         "agent_diagnostics_repair",
         "agent_stop",
         "agent_restart",
+        "agent_config_show",
+        "agent_config_set",
         "agent_config_gpus_show",
         "agent_config_gpus_set",
         "agent_config_gpus_reset",
@@ -114,10 +99,6 @@ LOCAL_HANDLERS = frozenset(
         "agent_config_cpu_set",
         "agent_config_idle_job_show",
         "agent_config_idle_job_set",
-        "agent_config_idle_job_disable",
-        "config_show",
-        "config_set",
-        "config_reset",
         "admin_upgrade_status",
         "admin_upgrade_advance",
         "admin_upgrade_pause",
@@ -125,15 +106,7 @@ LOCAL_HANDLERS = frozenset(
         "admin_upgrade_apply",
         "admin_upgrade_validate",
         "admin_upgrade_resume",
-        "admin_migrate_schema",
-        "admin_migrate_schema6_check",
-        "admin_migrate_schema6_start",
-        "admin_migrate_schema6_status",
-        "admin_migrate_schema6_attest",
-        "admin_migrate_schema6_resume",
-        "admin_migrate_agent",
-        "admin_migrate_log",
-        "admin_repair",
+        "admin_check",
     }
 )
 
@@ -354,122 +327,6 @@ def _upgrade_payload(
     return payload
 
 
-def _schema_migration_journal_path(cfg: object) -> Path:
-    shared_root = getattr(cfg, "shared_root")
-    return shared_root.parent / f".{shared_root.name}.schema6-migration.json"
-
-
-def _schema_version(cfg: object) -> int | None:
-    try:
-        schema = read_json(getattr(cfg, "shared_root") / "schema" / "version.json")
-    except (OSError, TypeError, ValueError, KeyError):
-        return None
-    value = schema.get("schema", {}).get("version") if isinstance(schema, dict) else None
-    return value if type(value) is int else None
-
-
-def _migration_agent_status(runtime: MachineRuntime) -> dict[str, Any]:
-    try:
-        return get_machine_agent_status(runtime)
-    except (MachineRuntimeUninitializedError, OSError, RuntimeError, ValueError, KeyError, TypeError):
-        return {
-            "machine_runtime_root": str(runtime.root),
-            "agent_state": "unavailable",
-            "pid": None,
-            "is_running": None,
-            "ready": False,
-            "projects": [],
-        }
-
-
-def _schema_migration_payload(
-    cfg: object,
-    *,
-    source_schema: int | None,
-    error: BaseException | None = None,
-) -> dict[str, object]:
-    """Describe the durable schema-5-to-6 cutover without inventing completion."""
-    journal_path = _schema_migration_journal_path(cfg)
-    migration: dict[str, object] = {}
-    if journal_path.exists():
-        try:
-            value = read_json(journal_path)
-            raw = value.get("migration") if isinstance(value, dict) else None
-            if isinstance(raw, dict):
-                migration = raw
-        except (OSError, TypeError, ValueError):
-            migration = {}
-    current_schema = _schema_version(cfg)
-    journal_phase = migration.get("phase")
-    if error is not None and journal_phase not in {"staging", "ready_to_promote", "source_parked"}:
-        phase = "blocked"
-    elif current_schema == 6 and source_schema == 6:
-        phase = "already_current"
-    elif isinstance(journal_phase, str) and journal_phase:
-        phase = journal_phase
-    elif current_schema == 6:
-        phase = "already_current"
-    elif error is not None:
-        phase = "blocked"
-    else:
-        phase = "staging"
-    if type(source_schema) is not int:
-        source_schema = migration.get("from_schema") if type(migration.get("from_schema")) is int else current_schema
-    target_schema = migration.get("to_schema") if type(migration.get("to_schema")) is int else 6
-
-    blockers_value = migration.get("blockers")
-    blockers = list(blockers_value) if isinstance(blockers_value, list) else []
-    if error is not None and not blockers:
-        message = str(error)
-        if "blockers:" in message:
-            blockers = [item.strip() for item in message.split("blockers:", 1)[1].split(",") if item.strip()]
-        elif message:
-            blockers = [message]
-    destructive_reached = phase in {"source_parked", "committed"} or (
-        error is not None and journal_phase == "committed"
-    )
-    if phase in {"committed", "already_current"}:
-        outcome = "no_change" if phase == "already_current" else "completed"
-    elif error is not None or phase in {"blocked", "source_parked"} or blockers:
-        outcome = "blocked"
-    else:
-        outcome = "waiting"
-    next_action = None
-    if phase not in {"committed", "already_current"}:
-        next_action = (
-            f"qexp admin migrate schema --project {shlex.quote(str(getattr(cfg, 'project_root')))} --to-schema 6"
-        )
-    result: dict[str, object] = {
-        "action": "migrate_schema",
-        "outcome": outcome,
-        "phase": phase,
-        "project": str(getattr(cfg, "project_root")),
-        "shared_root": str(getattr(cfg, "shared_root")),
-        "source_schema": source_schema,
-        "target_schema": target_schema,
-        "from_schema": source_schema,
-        "to_schema": target_schema,
-        "blockers": blockers,
-        "destructive_boundary": {
-            "name": "schema_root_replacement",
-            "reached": destructive_reached,
-            "recoverable": not destructive_reached,
-        },
-        "destructive_boundary_reached": destructive_reached,
-        "next_action": next_action,
-        "journal_path": str(journal_path),
-        "migration_journal_phase": journal_phase,
-    }
-    if error is not None:
-        result["error"] = {"code": "schema_migration_blocked", "message": str(error)}
-        result["reason"] = blockers[0] if blockers else str(error)
-    elif phase == "already_current":
-        result["reason"] = "schema is already current"
-    elif phase == "committed":
-        result["reason"] = "schema root replacement committed"
-    return result
-
-
 def _scoped_machine_command(runtime: MachineRuntime, *args: str) -> str:
     return shlex.join(("qexp", "--machine-runtime-root", str(runtime.root), *args))
 
@@ -492,10 +349,10 @@ def _machine_operation_error(
             f"  {init}"
         )
     if isinstance(exc, MachineRuntimeIdentityError):
-        diagnosis = _scoped_machine_command(runtime, "admin", "repair", "identity", "--dry-run")
+        diagnosis = _scoped_machine_command(runtime, "admin", "check", "--identity")
         if output_format == "json":
             return CliOperationalError(message, next_action=diagnosis)
-        message = message.removesuffix(" Run 'qexp admin repair identity --dry-run' for a read-only diagnosis.")
+        message = message.removesuffix(" Run 'qexp admin check --identity' for a read-only diagnosis.")
         return CliOperationalError(
             f"{message}\n{_machine_scope(runtime)}\n"
             f"Inspect the identity and remaining local evidence without changes.\n  {diagnosis}"
@@ -559,9 +416,7 @@ def dispatch_local(
         except (context_commands.ProjectSelectionError, ValueError) as exc:
             raise CliUsageError(str(exc)) from exc
         return CommandOutcome(exit_code, CliOutput(OutputKind.RESOLVE, result))
-    if handler == "admin_repair" and getattr(args, "repair_target", None) == "identity":
-        if not args.dry_run:
-            raise CliUsageError("automatic restoration is unavailable; pass --dry-run for identity diagnosis.")
+    if handler == "admin_check" and args.identity:
         from ..agent.identity_diagnosis import diagnose_machine_identity
 
         if args.machine_runtime_root is not None:
@@ -576,7 +431,7 @@ def dispatch_local(
     if handler == "init":
         if args.runtime_root is not None:
             raise CliUsageError("qexp init does not accept --runtime-root; use --machine-runtime-root instead.")
-        target_name = args.init_machine or args.machine
+        target_name = args.init_machine
         if not target_name:
             raise CliUsageError("init requires explicit --machine NAME.")
         runtime = MachineRuntime(args.machine_runtime_root)
@@ -765,17 +620,12 @@ def dispatch_local(
                 raise CliOperationalError(str(exc)) from exc
             return CommandOutcome(0, CliOutput(OutputKind.PROJECT_OPERATION, result))
         if handler == "project_register":
-            project_machine = args.project_machine
-            if project_machine is not None and args.machine is not None and project_machine != args.machine:
-                raise CliUsageError("project register --machine conflicts with the global --machine assertion.")
-            if project_machine is None:
-                project_machine = args.machine
             try:
                 result = register_projects(
                     runtime,
                     args.paths,
                     from_pool=args.from_pool,
-                    machine_name=project_machine,
+                    machine_name=args.project_machine,
                     name_source=args.name_source,
                     adopt_existing=args.adopt_existing,
                     replace_current=args.replace_current,
@@ -828,28 +678,6 @@ def dispatch_local(
         if handler in {"project_enable", "project_disable"} and result.get("status") != "committed":
             exit_code = 1
         return CommandOutcome(exit_code, CliOutput(OutputKind.PROJECT_OPERATION, result))
-    if handler in {"config_show", "config_set", "config_reset"} and getattr(args, "section", None) == "agent":
-        runtime = MachineRuntime(args.machine_runtime_root)
-        if handler == "config_show":
-            result = configuration_commands.show_config("agent", cfg=None, runtime=runtime)
-        elif handler == "config_set":
-            values = {
-                key: value
-                for key, value in {
-                    "name": args.name,
-                    "agent_mode": args.agent_mode,
-                    "log_max_bytes": args.log_max_size,
-                }.items()
-                if value is not None
-            }
-            result = configuration_commands.set_config(
-                "agent", cfg=None, runtime=runtime, provider=args.provider, values=values
-            )
-        else:
-            # Agent configuration is machine-global and has no reset
-            # default.  Reject it without resolving a Project context.
-            raise CliUsageError("agent configuration cannot be reset")
-        return CommandOutcome(0, CliOutput(OutputKind.CONFIG, result))
     if handler == "agent_name":
         runtime = MachineRuntime(args.machine_runtime_root)
         changed = args.set_to is not None
@@ -924,7 +752,7 @@ def dispatch_local(
         selected_count = sum((is_selecting, args.show, args.clear))
         if selected_count > 1:
             raise CliUsageError("Choose exactly one of PATH, --project, --show, or --clear.")
-        if args.machine is not None or args.runtime_root is not None or args.machine_runtime_root is not None:
+        if args.runtime_root is not None or args.machine_runtime_root is not None:
             raise CliUsageError(
                 "qexp use accepts only --project, --show, or --clear options. A positional PATH also selects a Project."
             )
@@ -1085,11 +913,22 @@ def dispatch_local(
         return CommandOutcome(0, output)
     if handler.startswith("agent_config_"):
         runtime = MachineRuntime(args.machine_runtime_root)
-        if handler in {
-            "agent_config_idle_job_show",
-            "agent_config_idle_job_set",
-            "agent_config_idle_job_disable",
-        }:
+        if handler == "agent_config_show":
+            result = configuration_commands.show_config("agent", cfg=None, runtime=runtime)
+            return CommandOutcome(0, CliOutput(OutputKind.CONFIG, result))
+        if handler == "agent_config_set":
+            values = {
+                key: value
+                for key, value in {
+                    "name": args.name,
+                    "agent_mode": args.agent_mode,
+                    "log_max_bytes": args.log_max_size,
+                }.items()
+                if value is not None
+            }
+            result = configuration_commands.set_config("agent", cfg=None, runtime=runtime, values=values)
+            return CommandOutcome(0, CliOutput(OutputKind.CONFIG, result))
+        if handler in {"agent_config_idle_job_show", "agent_config_idle_job_set"}:
             changes: dict[str, object] = {}
             if handler == "agent_config_idle_job_set":
                 enabled = getattr(args, "enable", None)
@@ -1124,8 +963,7 @@ def dispatch_local(
                 action = "shown"
             else:
                 try:
-                    setter_changes = {"enabled": False} if handler == "agent_config_idle_job_disable" else changes
-                    config = set_idle_job_config(runtime, **setter_changes)
+                    config = set_idle_job_config(runtime, **changes)
                 except (MachineRuntimeUninitializedError, OSError, RuntimeError) as exc:
                     raise CliOperationalError(str(exc)) from exc
                 except (TypeError, ValueError) as exc:
@@ -1223,13 +1061,14 @@ def dispatch_local(
                 result = _upgrade_payload(result, action)
                 kind = OutputKind.UPGRADE_REGISTRY_STATUS if action == "status" else OutputKind.UPGRADE_ADVANCE
             else:
-                selected = _upgrade_project_binding(runtime, project).root_config()
-                coordinator = UpgradeCoordinator(selected)
-                result = coordinator.status() if action == "status" else coordinator.advance(force_retry=True)
+                binding = _upgrade_project_binding(runtime, project)
                 if action == "status":
+                    result = inspect_project_upgrade(binding)
                     result["installed_version"] = __version__
-                    _report_attempt_log_readiness(result, selected.shared_root)
-                result = _upgrade_payload(result, action, project_root=selected.shared_root)
+                    _report_attempt_log_readiness(result, binding.shared_root)
+                else:
+                    result = UpgradeCoordinator(binding.root_config()).advance(force_retry=True)
+                result = _upgrade_payload(result, action, project_root=binding.shared_root)
                 kind = OutputKind.UPGRADE_PROJECT
             return CommandOutcome(0, CliOutput(kind, result))
         if project is None:
@@ -1249,168 +1088,5 @@ def dispatch_local(
         result = _upgrade_payload(result, action, project_root=selected.shared_root)
         kind = OutputKind.UPGRADE_REPAIR if action in {"plan", "apply", "validate"} else OutputKind.UPGRADE_PROJECT
         return CommandOutcome(0, CliOutput(kind, result))
-
-    # QQTOOLS-COMPAT-0027: historical bridge CLI.
-    if handler.startswith("admin_migrate_"):
-        if args.project is None:
-            raise CliUsageError("admin migrate requires explicit --project PATH.")
-        selection_path = context_commands.normalize_project_path(args.project)
-        machine = args.machine or "upgrade-coordinator"
-        cfg = load_root_config(
-            selection_path,
-            machine,
-            getattr(args, "runtime_root", None),
-            require_initialized=False,
-        )
-        if handler == "admin_migrate_log":
-            from ..legacy_standard_logs import migrate_terminal_standard_log
-
-            if not args.machine:
-                raise CliUsageError("admin migrate log requires --machine NAME.")
-            try:
-                result = migrate_terminal_standard_log(cfg, args.task_id, args.attempt_number)
-            except (OSError, KeyError, RuntimeError, ValueError, TypeError) as exc:
-                raise CliOperationalError(str(exc), code="standard_log_publication_blocked") from exc
-            return CommandOutcome(0, CliOutput(OutputKind.SCHEMA6_UPGRADE, result))
-        if handler == "admin_migrate_schema":
-            if args.to_schema != 6:
-                raise CliUsageError("only --to-schema 6 is supported.")
-            source_schema = _schema_version(cfg)
-            try:
-                migrate_schema5_to_schema6(cfg)
-            except (OSError, RuntimeError) as exc:
-                return CommandOutcome(
-                    1,
-                    CliOutput(
-                        OutputKind.SCHEMA6_UPGRADE,
-                        _schema_migration_payload(cfg, source_schema=source_schema, error=exc),
-                    ),
-                )
-            return CommandOutcome(
-                0,
-                CliOutput(
-                    OutputKind.SCHEMA6_UPGRADE,
-                    _schema_migration_payload(cfg, source_schema=source_schema),
-                ),
-            )
-        if handler == "admin_migrate_agent":
-            if args.machine is None:
-                raise CliUsageError("admin migrate agent requires --machine NAME.")
-            runtime = MachineRuntime(args.machine_runtime_root)
-            try:
-                binding = migrate_project(runtime, cfg)
-            except (OSError, RuntimeError, ValueError) as exc:
-                raise CliOperationalError(str(exc), code="legacy_agent_import_blocked") from exc
-            migration = project_migration_state(runtime, binding)
-            if needs_cpu_lane_activation(cfg):
-                # This handoff precedes the drained, participant-attested cutover.
-                agent_status = _migration_agent_status(runtime)
-                return CommandOutcome(
-                    0,
-                    CliOutput(
-                        OutputKind.AGENT_OPERATION,
-                        {
-                            **agent_status,
-                            **binding.to_dict(),
-                            "action": "project_migrated",
-                            "outcome": "waiting",
-                            "reason": "legacy ownership imported; drained capability activation required",
-                            "migration_state": migration.get("state"),
-                            "migration": migration,
-                            "next_action": f"qexp admin migrate schema6 check --project {shlex.quote(str(cfg.project_root))}",
-                        },
-                    ),
-                )
-            try:
-                _process, agent_status = ensure_machine_agent_started(runtime)
-            except (
-                MachineAgentStartBlockedError,
-                MachineAgentStartError,
-                MachineRuntimeUninitializedError,
-                OSError,
-            ) as exc:
-                agent_status = _migration_agent_status(runtime)
-                return CommandOutcome(
-                    1,
-                    CliOutput(
-                        OutputKind.AGENT_OPERATION,
-                        {
-                            "action": "project_migrated",
-                            "outcome": "partial",
-                            **binding.to_dict(),
-                            **agent_status,
-                            "migration_state": migration.get("state"),
-                            "migration": migration,
-                            "reason": "project migration committed but machine agent start failed",
-                            "error": {"code": "agent_start_failed", "message": str(exc)},
-                            "follow_up_command": "qexp agent start",
-                            "next_action": "qexp agent start",
-                            "migration_candidates": [],
-                        },
-                    ),
-                )
-            return CommandOutcome(
-                0,
-                CliOutput(
-                    OutputKind.AGENT_OPERATION,
-                    {
-                        "action": "project_migrated",
-                        "outcome": "completed",
-                        **binding.to_dict(),
-                        **agent_status,
-                        "migration_state": migration.get("state"),
-                        "migration": migration,
-                        "migration_candidates": [],
-                    },
-                ),
-            )
-        action = handler.removeprefix("admin_migrate_schema6_")
-        try:
-            if args.group_ready_members:
-                from ..group_ready_members_upgrade import migrate_group_ready_members
-
-                if getattr(args, "capabilities", None):
-                    raise CliUsageError("--group-ready-members selects a separate activation session.")
-                if action == "attest" and (not args.confirm_clients_stopped or args.machine is None):
-                    raise CliUsageError("attest requires --machine and --confirm-clients-stopped.")
-                result = migrate_group_ready_members(
-                    cfg,
-                    action,
-                    machine_runtime_root=args.machine_runtime_root,
-                    activation_id=getattr(args, "activation_id", None),
-                    machine_name=args.machine,
-                )
-            elif action == "check":
-                result = check_schema6_upgrade(
-                    cfg,
-                    capabilities=args.capabilities,
-                    machine_runtime_root=args.machine_runtime_root,
-                )
-            elif action == "status":
-                result = schema6_upgrade_status(cfg)
-            elif action == "start":
-                result = start_schema6_upgrade(
-                    cfg,
-                    capabilities=args.capabilities,
-                    machine_runtime_root=args.machine_runtime_root,
-                )
-            elif action == "resume":
-                result = resume_schema6_upgrade(
-                    cfg,
-                    activation_id=args.activation_id,
-                    machine_runtime_root=args.machine_runtime_root,
-                )
-            else:
-                if not args.confirm_clients_stopped or args.machine is None:
-                    raise CliUsageError("attest requires --machine and --confirm-clients-stopped.")
-                result = attest_schema6_upgrade(
-                    cfg,
-                    activation_id=args.activation_id,
-                    machine_name=args.machine,
-                    machine_runtime_root=args.machine_runtime_root,
-                )
-        except (OSError, RuntimeError, ValueError) as exc:
-            raise CliOperationalError(str(exc), code="schema6_upgrade_blocked") from exc
-        return CommandOutcome(0, CliOutput(OutputKind.SCHEMA6_UPGRADE, result))
 
     return CommandOutcome(0)

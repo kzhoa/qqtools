@@ -14,6 +14,7 @@ from qqtools.plugins.qexp.agent.project_io.controller import ProjectIOController
 from qqtools.plugins.qexp.agent.project_io.executor import ProjectIOExecutor
 from qqtools.plugins.qexp.agent.project_io.protocol import ProjectIOProcess, ProjectIOResult
 from qqtools.plugins.qexp.agent.setup import initialize_machine
+from qqtools.plugins.qexp.layout import shared_attempt_log_path
 from qqtools.plugins.qexp.runtime import running_publication
 from qqtools.plugins.qexp.runtime.paths import attempt_path, local_paths, task_path
 from qqtools.plugins.qexp.runtime.records import AttemptRecord, utc_now
@@ -33,6 +34,7 @@ def _case(tmp_path: Path, *, disabled: bool = False):
     attempt = claim_task(cfg, task.task_id, [0])
     assert attempt is not None
     path = attempt_path(cfg.shared_root, task.task_id, attempt.attempt_number)
+    shared_attempt_log_path(cfg, task.task_id, attempt.attempt_id).touch()
     attempt.phase = "starting"
     atomic_replace(path, attempt.to_dict())
     task = load_task(cfg, task.task_id)

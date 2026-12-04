@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import os
+import sys
 from pathlib import Path
 
 from qexp_e2e import (
@@ -21,7 +23,7 @@ def _common(shared_root: Path, runtime_root: Path, machine_runtime_root: Path) -
         "qexp",
         "--project",
         str(shared_root),
-        "--machine",
+        "--expect-machine",
         "gpu-1",
         "--runtime-root",
         str(runtime_root),
@@ -166,6 +168,8 @@ def test_legacy_metadata_requires_migration_without_touching_unrelated_resources
         )
         original_unrelated_reservation = unrelated_reservation_path.read_bytes()
 
+        inventory = machine_runtime_root / "inventory.json"
+        prior_inventory = inventory.read_bytes()
         rejected = run(
             [
                 "qexp",
@@ -174,21 +178,27 @@ def test_legacy_metadata_requires_migration_without_touching_unrelated_resources
                 "project",
                 "register",
                 str(shared_root.parent),
+                "--machine",
+                "gpu-2",
                 "--format=json",
             ],
             env=env,
             check=False,
         )
         assert rejected.returncode == 2
+        assert inventory.read_bytes() == prior_inventory
         rejected_payload = json.loads(rejected.stdout)
         reason = rejected_payload["projects"][0]["reason"]
+        assert "1.3.35" in reason
         assert "qexp admin migrate agent --project" in reason
         assert "--machine gpu-1" in reason
         assert record_path.read_bytes() == original_legacy_record
         assert not (shared_root / "machines" / "gpu-2" / "machine.json").exists()
 
+        bridge_site = Path(os.environ["QQTOOLS_BRIDGE_SITE"])
+        bridge_env = {**env, "PYTHONPATH": str(bridge_site)}
         migrate_args = [
-            "qexp",
+            str(bridge_site / "bin" / "qexp"),
             "admin",
             "migrate",
             "agent",
@@ -202,7 +212,7 @@ def test_legacy_metadata_requires_migration_without_touching_unrelated_resources
             str(machine_runtime_root),
         ]
         registration_path = record_path.with_name("registration.json")
-        competing = run([*migrate_args, "--format=json"], env=env, check=False)
+        competing = run([*migrate_args, "--format=json"], env=bridge_env, check=False)
         assert competing.returncode != 0
         assert "active competing authority" in json.loads(competing.stdout)["error"]["message"]
         assert record_path.read_bytes() == original_legacy_record
@@ -212,7 +222,7 @@ def test_legacy_metadata_requires_migration_without_touching_unrelated_resources
         registration = json.loads(registration_path.read_text(encoding="utf-8"))
         registration["registration"]["eligibility_expires_at"] = "2000-01-01T00:00:00Z"
         registration_path.write_text(json.dumps(registration), encoding="utf-8")
-        migrated = jrun(migrate_args, env=env)
+        migrated = jrun(migrate_args, env=bridge_env)
         assert migrated["action"] == "project_migrated"
         assert migrated["enabled"] is True
         assert record_path.read_bytes() != original_legacy_record
@@ -232,6 +242,56 @@ def test_legacy_metadata_requires_migration_without_touching_unrelated_resources
         )
         assert migrated_reservation.exists()
         assert migrated_evidence.exists()
+        projects = jrun([*common, "project", "list"], env=env)["projects"]
+        assert any(project["shared_root"] == str(shared_root) for project in projects)
         assert "site-packages" in ensure_site_packages_import()
     finally:
         stop_agent(common, env=env)
+
+
+def test_resume_recovery_started_on_bridge(tmp_path: Path) -> None:
+    base = tmp_path / "recovery"
+    env = make_env(base)
+    bridge_site = Path(os.environ["QQTOOLS_BRIDGE_SITE"])
+    bridge_env = {**env, "PYTHONPATH": str(bridge_site)}
+    common = _common(base / ".qexp", base / "project-runtime", base / "machine-runtime")
+    bridge = [str(bridge_site / "bin/qexp"), *common[1:]]
+    initialize_machine_project(bridge, env=bridge_env)
+    machine_args = ["--machine-runtime-root", str(base / "machine-runtime")]
+    jrun([bridge[0], *machine_args, "agent", "start"], env=bridge_env)
+    try:
+
+        def bridge_ready():
+            status = jrun([bridge[0], *machine_args, "agent", "status"], env=bridge_env)
+            project = status["projects"][0]
+            return project["group_authority"]["state"] == "active"
+
+        wait_for(bridge_ready, timeout=120, label="released bridge Group authority activation")
+    finally:
+        jrun([bridge[0], *machine_args, "agent", "stop"], env=bridge_env)
+    retire = """from qqtools.plugins.qexp.agent.context import MachineRuntime
+from qqtools.plugins.qexp.runtime.project_activation_consumers import register_consumer, retire_consumer
+import sys
+runtime = MachineRuntime(sys.argv[1])
+[binding] = runtime.load_registry()[1]
+identity = dict(runtime_id=runtime.instance_id, project_id=binding.project_id,
+                registration_generation=binding.registration_generation, process_fence="agent-one")
+register_consumer(binding.shared_root, **identity)
+retire_consumer(binding.shared_root, **identity)
+"""
+    run([sys.executable, "-c", retire, str(base / "machine-runtime")], env=bridge_env)
+    old_path = [bridge[0], *machine_args, "project", "recover", str(base)]
+    preview = jrun(old_path, env=bridge_env)
+    operation = preview["operation_id"]
+    selection = ["--operation-id", operation]
+    jrun([*old_path, *selection, "--expected", preview["expected"], "--authorize-rebind"], env=bridge_env)
+    current = ["qexp", *machine_args, "admin", "recover", str(base)]
+    status = jrun([*current, *selection], env=env)
+    assert status["operation_id"] == operation
+    [binding] = jrun([*common, "project", "list"], env=env)["projects"]
+    assert not binding["enabled"]
+    generation = binding["registration_generation"]
+    confirmed = jrun([*current, *selection, "--confirm-generation", generation], env=env)
+    assert confirmed["operation_id"] == operation
+    [enabled] = jrun([*common, "project", "list"], env=env)["projects"]
+    assert enabled["enabled"] and enabled["registration_generation"] == generation

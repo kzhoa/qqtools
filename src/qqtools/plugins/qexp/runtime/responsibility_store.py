@@ -513,7 +513,7 @@ class Ledger:
         )
 
     def capture_source(self, identity: str, payload: dict, source_root: Path) -> int:
-        """Retain a legacy writer's inbox before moving any of its evidence.
+        """Attach a retained evidence source to an Attempt's membership.
 
         The caller serializes capture and cleanup with the evidence-write guard.
         Unknown locator fields may be filled later, never replace known values.

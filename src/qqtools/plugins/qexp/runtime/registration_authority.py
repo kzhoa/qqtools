@@ -17,23 +17,10 @@ from ..lease import LeasePolicy, lease_expiry, load_lease_policy, parse_utc
 from .locks import exclusive, machine_lock
 from .paths import machine_registration_path, shared_paths
 from .project_activation import project_activation_transaction
-from .protocol_compatibility import meets_writer_floor
 from .records import utc_now
-from .registration_protocol import (
-    BRIDGE_REGISTRATION_PROTOCOL,
-    RECOVERY_PROTOCOL,
-    TARGET_REGISTRATION_VERSION,
-    convert_registration,
-    validate_registration,
-)
+from .registration_protocol import RECOVERY_PROTOCOL, validate_registration
 from .responsibility_store import DurableIO
 from .work_budget import diagnostic_increment, diagnostic_observe_ns
-
-REGISTRATION_VERSION = 1
-RECOVERY_REGISTRATION_VERSION = 2
-# Keep the legacy names exported for compatibility imports while the target
-# envelope is owned by registration_protocol.
-RECOVERY_REGISTRATION_PROTOCOL = RECOVERY_PROTOCOL
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,21 +42,12 @@ def publish_recovery_registration_locked(
     """Publish the existing recovery fence under shared registration ownership.
 
     The caller must hold the exact owner's shared registration write guard and
-    durably retire any local rollback snapshot before a version-1 conversion.
+    durably retire any local rollback snapshot before publishing the fence.
     This function owns no MachineRuntime lock, retention, or capture state.
     """
     project_id = registration.get("project_id")
-    validate_registration_record(registration, project_id, cfg, allow_source=True)
-    updated = convert_registration(registration, project_id, cfg)
-    needs_save = (
-        updated != registration
-        or updated.get("recovery_protocol") != RECOVERY_PROTOCOL
-        or registration.get("version") != TARGET_REGISTRATION_VERSION
-    )
-    if needs_save:
-        updated["recovery_protocol"] = RECOVERY_PROTOCOL
-        updated["updated_at"] = utc_now()
-    if not needs_save:
+    validate_registration_record(registration, project_id, cfg)
+    if registration.get("recovery_protocol") == RECOVERY_PROTOCOL:
         if before_shared_write is not None:
             before_shared_write()
         # Replay must complete the directory barrier after a possibly committed
@@ -79,17 +57,20 @@ def publish_recovery_registration_locked(
             "recovery_registration_fence",
         )
         return
-    updated["client_version"] = __version__
+    updated = {
+        **registration,
+        "recovery_protocol": RECOVERY_PROTOCOL,
+        "updated_at": utc_now(),
+        "client_version": __version__,
+    }
     if before_shared_write is not None:
         before_shared_write()
     save_machine_registration(cfg, {"registration": updated})
 
 
-def validate_registration_record(
-    record: dict[str, Any], project_id: str, cfg: RootConfig, *, allow_source: bool = True
-) -> None:
+def validate_registration_record(record: dict[str, Any], project_id: str, cfg: RootConfig) -> None:
     """Validate the existing shared ownership record without local state."""
-    validate_registration(record, project_id, cfg, allow_source=allow_source)
+    validate_registration(record, project_id, cfg)
 
 
 def registration_state(record: dict[str, Any]) -> str:
@@ -115,7 +96,7 @@ def observe_registration_owner(
             record = raw.get("registration") if isinstance(raw, dict) else None
             if not isinstance(record, dict):
                 return "unregistered"
-            validate_registration_record(record, identity.project_id, cfg, allow_source=True)
+            validate_registration_record(record, identity.project_id, cfg)
             state = registration_state(record)
             if state == "invalid":
                 raise RuntimeError("registration observation has invalid lease evidence")
@@ -203,16 +184,8 @@ def registration_write_guard(
             ):
                 yield None
                 return
-            validate_registration_record(validation_record, identity.project_id, cfg, allow_source=True)
+            validate_registration_record(validation_record, identity.project_id, cfg)
             client_version_mismatch = record.get("client_version") != __version__
-            # Only the exact, current owner can make its registration reject
-            # a returning source executable. Peer slots remain interoperable.
-            install_floor = (
-                meets_writer_floor(__version__, "1.3.35")
-                and record.get("registration_protocol") != BRIDGE_REGISTRATION_PROTOCOL
-                # Enrollment opens after released registration audits finish.
-                and (cfg.shared_root / "schema/attempt-log-enrollment.json").is_file()
-            )
             previous_expiry = record["eligibility_expires_at"]
             expires_at = None if can_repair_expiry else parse_utc(previous_expiry)
             next_expiry = lease_expiry(policy)
@@ -225,24 +198,20 @@ def registration_write_guard(
             )
             horizon = now + timedelta(seconds=renewal_horizon_seconds)
             if (
-                record["version"] != TARGET_REGISTRATION_VERSION
-                or force_renewal
+                force_renewal
                 or is_reactivation
-                or install_floor
                 or client_version_mismatch
                 or (
                     parsed_next_expiry != expires_at
                     and (now >= renew_at or expires_at <= horizon or parsed_next_expiry < expires_at)
                 )
             ):
-                record = convert_registration(
-                    {**record, "eligibility_expires_at": next_expiry}, identity.project_id, cfg
-                )
-                if install_floor:
-                    record["registration_protocol"] = BRIDGE_REGISTRATION_PROTOCOL
-                record["client_version"] = __version__
-                record["eligibility_expires_at"] = next_expiry
-                record["updated_at"] = utc_now()
+                record = {
+                    **record,
+                    "client_version": __version__,
+                    "eligibility_expires_at": next_expiry,
+                    "updated_at": utc_now(),
+                }
                 activation = (
                     project_activation_transaction(cfg, "registration_reactivation", before_write=before_shared_write)
                     if is_reactivation

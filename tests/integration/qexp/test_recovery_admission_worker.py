@@ -18,6 +18,7 @@ from qqtools.plugins.qexp.runtime import recovery_admission, registration_author
 from qqtools.plugins.qexp.runtime.locks import schema_lock
 from qqtools.plugins.qexp.runtime.responsibility_store import DurableIO
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
+from tests.helpers.qexp.local_responsibility import stage_project_before_recovery_admission
 
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
 
@@ -27,6 +28,7 @@ def case(tmp_path):
     runtime = MachineRuntime(tmp_path / "machine")
     initialize_machine(runtime, "gpu-1")
     cfg = init_shared_root(tmp_path / "project/.qexp", "gpu-1")
+    stage_project_before_recovery_admission(cfg.shared_root)
     binding = runtime.add_binding(cfg.shared_root, cfg.machine_name)
     executor = ProjectIOExecutor(runtime)
     executor.begin_epoch()

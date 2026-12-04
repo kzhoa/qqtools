@@ -42,8 +42,9 @@ def _leaf_spec_map(
         assert isinstance(spec, CommandSpec)
         dynamic_outputs = {
             frozenset({OutputKind.AGENT_OPERATION, OutputKind.AGENT_READINESS}): "agent-operation",
-            frozenset({OutputKind.DOCTOR_VERIFY}): "doctor-check",
-            frozenset({OutputKind.DOCTOR_REPAIR, OutputKind.MACHINE_IDENTITY_DIAGNOSIS}): "doctor-repair",
+            frozenset({OutputKind.DOCTOR_VERIFY, OutputKind.MACHINE_IDENTITY_DIAGNOSIS}): "doctor-check",
+            frozenset({OutputKind.GROUP_SHOW, OutputKind.GROUP_PROGRESS_POLICY}): "group-show",
+            frozenset({OutputKind.DOCTOR_REPAIR}): "doctor-repair",
             frozenset({OutputKind.TASK_LIST, OutputKind.TASK_PAGE}): "task-list",
             frozenset({OutputKind.TASK_SHOW, OutputKind.TASK_WATCH}): "task-show",
             frozenset({OutputKind.TASK_WAIT, OutputKind.MULTI_WAIT}): "multi-wait",
@@ -67,8 +68,6 @@ def _leaf_spec_map(
             output = dynamic_outputs[spec.output_kinds]
         elif len(spec.output_kinds) == 1:
             output = next(iter(spec.output_kinds)).value
-        elif spec.modes == frozenset({OutputMode.DIAGNOSTIC}):
-            output = "diagnostic"
         else:
             output = "raw-logs"
         return {prefix: (spec.handler, spec.context.value, output)}
@@ -95,7 +94,7 @@ def test_consolidated_cli_owns_the_canonical_resource_action_paths() -> None:
         ("top",),
         ("run",),
         ("task", "wait"),
-        ("task", "unshare"),
+        ("task", "availability", "set"),
         ("group", "retry"),
         ("group", "worker", "resume"),
         ("machine", "list"),
@@ -110,9 +109,6 @@ def test_consolidated_cli_owns_the_canonical_resource_action_paths() -> None:
         ("admin", "clean"),
         ("admin", "operation", "show"),
         ("admin", "upgrade", "advance"),
-        ("admin", "migrate", "schema"),
-        ("admin", "migrate", "schema6", "resume"),
-        ("admin", "migrate", "agent"),
     }
     retired = {
         ("machines",),
@@ -138,11 +134,11 @@ def test_every_command_leaf_retains_its_frozen_dispatch_contract() -> None:
         ("init",): ("init", "machine", "machine-init"),
         ("project", "init"): ("project_init", "setup", "project-operation"),
         ("project", "register"): ("project_register", "machine", "project-register"),
-        ("project", "takeover"): ("project_takeover", "machine", "project-takeover"),
+        ("admin", "takeover"): ("project_takeover", "machine", "project-takeover"),
         ("project", "list"): ("project_list", "machine", "project-list"),
         ("project", "binding"): ("project_binding", "machine", "project-binding"),
         ("project", "enable"): ("project_enable", "machine", "project-operation"),
-        ("project", "recover"): ("project_recover", "machine", "project-operation"),
+        ("admin", "recover"): ("project_recover", "machine", "project-operation"),
         ("project", "disable"): ("project_disable", "machine", "project-operation"),
         ("project", "remove"): ("project_remove", "machine", "project-operation"),
         ("use",): ("use", "none", "context"),
@@ -166,18 +162,14 @@ def test_every_command_leaf_retains_its_frozen_dispatch_contract() -> None:
         ("submit",): ("submit", "project-write", "submission"),
         ("status",): ("status", "project-read", "status"),
         ("task", "cancel"): ("task_cancel", "project-write", "task-operation"),
-        ("task", "attach"): ("task_attach", "project-read", "raw-logs"),
+        ("attach",): ("task_attach", "project-read", "raw-logs"),
         ("task", "retry"): ("task_retry", "project-write", "task-operation"),
-        ("task", "recover-prelaunch"): ("task_recover_prelaunch", "project-write", "task-recover-prelaunch"),
-        ("task", "share"): ("task_share", "project-write", "availability"),
-        ("task", "unshare"): ("task_unshare", "project-write", "availability"),
-        ("task", "offer"): ("task_offer", "project-write", "availability"),
+        ("admin", "recover-prelaunch"): ("task_recover_prelaunch", "project-write", "task-recover-prelaunch"),
         ("task", "availability", "set"): ("task_availability_set", "project-write", "availability"),
         ("task", "list"): ("task_list", "project-read", "task-list"),
         ("task", "show"): ("task_show", "project-read", "task-show"),
         ("task", "attempts"): ("task_attempts", "project-read", "task-attempts"),
         ("task", "attempt", "show"): ("task_attempt_show", "project-read", "task-attempt-show"),
-        ("task", "logs"): ("task_logs", "project-read", "raw-logs"),
         ("task", "log-read"): ("task_log_read", "project-read", "task-log-read"),
         ("task", "wait"): ("task_wait", "project-read", "task-wait"),
         ("task", "dependencies", "show"): ("task_dependencies_show", "project-read", "dependencies"),
@@ -185,8 +177,7 @@ def test_every_command_leaf_retains_its_frozen_dispatch_contract() -> None:
         ("task", "dependencies", "add"): ("task_dependencies_add", "project-write", "dependencies"),
         ("task", "dependencies", "remove"): ("task_dependencies_remove", "project-write", "dependencies"),
         ("group", "create"): ("group_create", "project-write", "group-operation"),
-        ("group", "config", "show"): ("group_config_show", "project-read", "group-operation"),
-        ("group", "config", "set"): ("group_config_set", "project-write", "group-operation"),
+        ("group", "set"): ("group_set", "project-write", "group-operation"),
         ("group", "list"): ("group_list", "project-read", "group-list"),
         ("group", "show"): ("group_show", "project-read", "group-show"),
         ("group", "wake"): ("group_wake", "project-write", "group-operation"),
@@ -195,7 +186,6 @@ def test_every_command_leaf_retains_its_frozen_dispatch_contract() -> None:
         ("group", "cancel"): ("group_cancel", "project-write", "group-operation"),
         ("group", "retry"): ("group_retry", "project-write", "group-operation"),
         ("group", "worker", "list"): ("group_worker_list", "project-read", "group-operation"),
-        ("group", "worker", "add"): ("group_worker_add", "project-write", "group-operation"),
         ("group", "worker", "set"): ("group_worker_set", "project-write", "group-operation"),
         ("group", "worker", "drain"): ("group_worker_drain", "project-write", "group-operation"),
         ("group", "worker", "resume"): ("group_worker_resume", "project-write", "group-operation"),
@@ -226,10 +216,11 @@ def test_every_command_leaf_retains_its_frozen_dispatch_contract() -> None:
         ("agent", "name"): ("agent_name", "machine", "agent-config"),
         ("agent", "config", "idle-job", "show"): ("agent_config_idle_job_show", "machine", "idle-job"),
         ("agent", "config", "idle-job", "set"): ("agent_config_idle_job_set", "machine", "idle-job"),
-        ("agent", "config", "idle-job", "disable"): ("agent_config_idle_job_disable", "machine", "idle-job"),
         ("agent", "config", "gpus", "show"): ("agent_config_gpus_show", "machine", "gpu-policy"),
         ("agent", "config", "gpus", "set"): ("agent_config_gpus_set", "machine", "gpu-policy"),
         ("agent", "config", "gpus", "reset"): ("agent_config_gpus_reset", "machine", "gpu-policy"),
+        ("agent", "config", "show"): ("agent_config_show", "machine", "config"),
+        ("agent", "config", "set"): ("agent_config_set", "machine", "config"),
         ("agent", "config", "cpu", "show"): ("agent_config_cpu_show", "machine", "cpu-lane"),
         ("agent", "config", "cpu", "set"): ("agent_config_cpu_set", "machine", "cpu-lane"),
         ("notifications", "setup"): ("notifications_setup", "machine", "config"),
@@ -237,9 +228,9 @@ def test_every_command_leaf_retains_its_frozen_dispatch_contract() -> None:
         ("notifications", "test"): ("notifications_test", "machine", "config"),
         ("notifications", "set"): ("notifications_set", "machine", "config"),
         ("notifications", "reset"): ("notifications_reset", "machine", "config"),
-        ("config", "show"): ("config_show", "section", "config"),
-        ("config", "set"): ("config_set", "section", "config"),
-        ("config", "reset"): ("config_reset", "section", "config"),
+        ("config", "show"): ("config_show", "project-read", "config"),
+        ("config", "set"): ("config_set", "project-write", "config"),
+        ("config", "reset"): ("config_reset", "project-write", "config"),
         ("admin", "check"): ("admin_check", "project-read", "doctor-check"),
         ("admin", "repair"): ("admin_repair", "project-write", "doctor-repair"),
         ("admin", "clean"): ("admin_clean", "project-write", "clean"),
@@ -252,34 +243,6 @@ def test_every_command_leaf_retains_its_frozen_dispatch_contract() -> None:
         ("admin", "upgrade", "apply"): ("admin_upgrade_apply", "registered-project", "upgrade-repair"),
         ("admin", "upgrade", "validate"): ("admin_upgrade_validate", "registered-project", "upgrade-repair"),
         ("admin", "upgrade", "resume"): ("admin_upgrade_resume", "registered-project", "upgrade"),
-        ("admin", "migrate", "schema"): ("admin_migrate_schema", "explicit-project", "schema6-upgrade"),
-        ("admin", "migrate", "schema6", "check"): (
-            "admin_migrate_schema6_check",
-            "explicit-project",
-            "schema6-upgrade",
-        ),
-        ("admin", "migrate", "schema6", "start"): (
-            "admin_migrate_schema6_start",
-            "explicit-project",
-            "schema6-upgrade",
-        ),
-        ("admin", "migrate", "schema6", "status"): (
-            "admin_migrate_schema6_status",
-            "explicit-project",
-            "schema6-upgrade",
-        ),
-        ("admin", "migrate", "schema6", "attest"): (
-            "admin_migrate_schema6_attest",
-            "explicit-project",
-            "schema6-upgrade",
-        ),
-        ("admin", "migrate", "schema6", "resume"): (
-            "admin_migrate_schema6_resume",
-            "explicit-project",
-            "schema6-upgrade",
-        ),
-        ("admin", "migrate", "log"): ("admin_migrate_log", "explicit-project", "schema6-upgrade"),
-        ("admin", "migrate", "agent"): ("admin_migrate_agent", "explicit-project", "agent-operation"),
     }
 
     assert _leaf_spec_map(build_parser()) == expected
@@ -295,8 +258,8 @@ def test_normalized_leaf_help_matches_the_characterization_baseline() -> None:
     # argparse produces distinct stable normalized forms on Python 3.12 and the
     # standard Python 3.13 toolchain even though the parser definitions match.
     assert hashlib.sha256(text.encode()).hexdigest() in {
-        "a9d5cc26c666fd70ed5fb8a693ad35dd46f68d158f6e89535a18d401e43b700f",
-        "244fb35926849838116f8da17ed4c3921b4059b4bddda20963af2c287d7da678",
+        "3df6acec636c1dbfa5f6228e6275847649b781fd4b1b6b323931e684bdfff861",
+        "457d5dd69a8a7a4248d3dc6e3ac68aa8b876ed5b679e7bb93c39ed3bbff4ef7c",
     }
 
 
@@ -320,7 +283,7 @@ def test_every_non_suppressed_argument_has_help_text() -> None:
 
 def test_project_recover_help_exposes_separate_authorizations(capsys) -> None:
     with pytest.raises(SystemExit) as help_exit:
-        build_parser().parse_args(["project", "recover", "--help"])
+        build_parser().parse_args(["admin", "recover", "--help"])
     assert help_exit.value.code == 0
     help_text = capsys.readouterr().out
     for option in ("--authorize-rebind", "--expected", "--confirm-generation", "--operation-id"):
@@ -354,25 +317,23 @@ def test_root_help_has_descriptions_without_suppressed_placeholders(capsys) -> N
         assert command in output
 
 
-def test_admin_repair_help_discloses_both_scopes() -> None:
+def test_admin_check_help_discloses_both_scopes() -> None:
     parser = build_parser()
     admin = next(action for action in parser._actions if isinstance(action, argparse._SubParsersAction)).choices[
         "admin"
     ]
-    repair = next(action for action in admin._actions if isinstance(action, argparse._SubParsersAction)).choices[
-        "repair"
-    ]
-    help_text = repair.format_help()
+    check = next(action for action in admin._actions if isinstance(action, argparse._SubParsersAction)).choices["check"]
+    help_text = check.format_help()
 
-    assert "qexp admin repair identity --dry-run" in help_text
-    assert "Project metadata repair requires --project PATH" in help_text
-    assert "Identity diagnosis requires --dry-run and no Project" in help_text
+    assert "--identity" in help_text
+    assert "--project" in help_text
+    assert "MachineRuntime" in help_text
 
 
 def test_short_daily_options_have_command_local_meanings() -> None:
     parser = build_parser()
-    finite = parser.parse_args(["task", "logs", "task-1", "-n", "12"])
-    following = parser.parse_args(["task", "logs", "task-1", "-f", "-n", "0"])
+    finite = parser.parse_args(["logs", "task-1", "-n", "12"])
+    following = parser.parse_args(["logs", "task-1", "-f", "-n", "0"])
 
     assert finite.tail == "12"
     assert not finite.follow
@@ -429,10 +390,12 @@ def test_parser_leaf_modes_and_output_kinds_are_explicit() -> None:
         for path in [tuple(leaf.prog.split()[1:])]
     }
 
-    assert specs[("task", "show")].modes == frozenset({OutputMode.FINITE, OutputMode.CONTINUOUS})
-    assert specs[("task", "show")].output_kinds == frozenset({OutputKind.TASK_SHOW, OutputKind.TASK_WATCH})
-    assert specs[("task", "logs")].modes == frozenset({OutputMode.RAW, OutputMode.CONTINUOUS})
-    assert specs[("task", "logs")].output_kinds == frozenset()
+    assert specs[("task", "show")].modes == frozenset({OutputMode.FINITE})
+    assert specs[("show",)].modes == frozenset({OutputMode.FINITE, OutputMode.CONTINUOUS})
+    assert specs[("task", "show")].output_kinds == frozenset({OutputKind.TASK_SHOW})
+    assert specs[("show",)].output_kinds == frozenset({OutputKind.TASK_SHOW, OutputKind.TASK_WATCH})
+    assert specs[("logs",)].modes == frozenset({OutputMode.RAW, OutputMode.CONTINUOUS})
+    assert specs[("logs",)].output_kinds == frozenset()
     assert specs[("agent", "run")].modes == frozenset({OutputMode.CONTINUOUS})
     assert specs[("agent", "run")].output_kinds == frozenset()
     assert specs[("agent", "run")].audience is CommandAudience.DEBUG
@@ -463,8 +426,9 @@ def test_leaf_help_discloses_dynamic_scope_and_activation_contracts() -> None:
     assert "QEXP_PROJECT" not in retry_help
 
     config_help = parsers["qexp config set"].format_help()
-    assert "agent section is machine-global" in config_help
-    assert "Agent reset is unsupported" in parsers["qexp config reset"].format_help()
+    assert "Scope: The selected Project." in config_help
+    assert "selected by --scope" in parsers["qexp notifications set"].format_help()
+    assert "Machine-wide" in parsers["qexp agent config set"].format_help()
 
     submit_help = parsers["qexp submit"].format_help()
     assert "Activates the local agent after commit by default" in submit_help
@@ -472,14 +436,13 @@ def test_leaf_help_discloses_dynamic_scope_and_activation_contracts() -> None:
 
     assert "--visible VISIBLE" in parsers["qexp agent config gpus set"].epilog
     assert "--reason REASON --project PATH" in parsers["qexp admin upgrade pause"].epilog
-    assert "--to-schema 6" in parsers["qexp admin migrate schema"].epilog
 
     agent_run_help = parsers["qexp agent run"].format_help()
     assert "foreground" in agent_run_help.lower()
     assert "debug" in agent_run_help.lower()
     assert "qexp agent start" in agent_run_help
     assert "--format" not in parsers["qexp agent run"]._option_string_actions
-    assert "--format" not in parsers["qexp task logs"]._option_string_actions
+    assert "--format" not in parsers["qexp logs"]._option_string_actions
 
 
 def test_agent_parent_help_directs_ordinary_users_to_start(capsys) -> None:
@@ -496,11 +459,11 @@ def test_agent_parent_help_directs_ordinary_users_to_start(capsys) -> None:
 def test_agent_log_size_is_parsed_once_at_the_config_boundary() -> None:
     parser = build_parser()
 
-    parsed = parser.parse_args(["config", "set", "agent", "--log-max-size", "10MiB"])
+    parsed = parser.parse_args(["agent", "config", "set", "--log-max-size", "10MiB"])
 
     assert parsed.log_max_size == 10 * 1024 * 1024
     with pytest.raises(SystemExit):
-        parser.parse_args(["config", "set", "agent", "--log-max-size", "10MB"])
+        parser.parse_args(["agent", "config", "set", "--log-max-size", "10MB"])
 
 
 def test_main_dispatches_leaf_execution_from_command_spec_handler() -> None:

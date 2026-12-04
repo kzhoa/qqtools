@@ -22,8 +22,6 @@ def _base_args(cfg) -> list[str]:
     return [
         "--project",
         str(cfg.shared_root),
-        "--machine",
-        cfg.machine_name,
         "--runtime-root",
         str(cfg.runtime_root),
         "--machine-runtime-root",
@@ -306,7 +304,7 @@ def test_invalid_format_is_rejected_before_task_action(tmp_path: Path, monkeypat
 
     monkeypatch.setattr("qqtools.plugins.qexp.cli.project_handlers.task_commands.offer", fail_if_called)
     with pytest.raises(SystemExit):
-        main([*_base_args(cfg), "task", "offer", "task_x", f"--format={value}"])
+        main([*_base_args(cfg), "task", "availability", "set", "task_x", "--offer-now", f"--format={value}"])
     assert called is False
 
 
@@ -369,9 +367,10 @@ def test_group_workers_cli_exposes_normalized_role_and_limit(tmp_path: Path, cap
                 *_base_args(cfg),
                 "group",
                 "worker",
-                "add",
+                "set",
                 "demo",
                 "gpu-2",
+                "--add",
                 "--role",
                 "borrow",
                 "--gpu-limit-gpus",
@@ -417,9 +416,10 @@ def test_group_workers_cli_exposes_normalized_role_and_limit(tmp_path: Path, cap
                 *_base_args(cfg),
                 "group",
                 "worker",
-                "add",
+                "set",
                 "demo",
                 "gpu-3",
+                "--add",
                 "--role",
                 "primary",
                 "--gpu-limit-gpus",

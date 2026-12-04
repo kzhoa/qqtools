@@ -57,8 +57,10 @@ def _registration_error(cfg: RootConfig, runtime: MachineRuntime) -> AgentActiva
     machine = [f"--machine={cfg.machine_name}"] if cfg.machine_name.startswith("-") else ["--machine", cfg.machine_name]
     if is_legacy_agent_project(cfg):
         action = ["admin", "migrate", "agent", "--project", str(cfg.shared_root), *machine]
+        command = shlex.join(["qexp", *action])
         return AgentActivationError(
-            f"legacy project metadata detected; run '{shlex.join(['qexp', *action])}'.",
+            "legacy project metadata detected. Select the released qqtools 1.3.35 bridge and "
+            f"run '{command}'. Upgrade to 1.4.0 after verifying the migration.",
             next_action=shlex.join([*prefix, *action]),
         )
     command = shlex.join([*prefix, "project", "register", *machine, str(cfg.project_root)])

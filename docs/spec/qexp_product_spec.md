@@ -65,7 +65,7 @@ contract alone is not evidence that those checks have passed.
 ## Project takeover after machine loss
 
 To inspect a registration after machine loss, run
-`qexp project takeover PATH --machine NAME --plan`. Ordinary Project status
+`qexp admin takeover PATH --machine NAME --plan`. Ordinary Project status
 links to the preview help with the selected Project and MachineRuntime paths.
 It also reports the Project-local machine name when the local runtime binding
 and the shared registration agree. Status shows disabled or expired bindings
@@ -104,7 +104,7 @@ old process's current state on an inaccessible machine.
 
 A clear preview on a Project that supports registration replacement provides a
 fresh plan ID. Confirm it with
-`qexp project takeover PATH --machine NAME --apply PLAN_ID`. Repeat each
+`qexp admin takeover PATH --machine NAME --apply PLAN_ID`. Repeat each
 `--add-primary-worker GROUP` selection used in the preview. The plan binds the
 Project and runtime, the departing binding and its enablement, the target's
 observed owner and expiry, and each selected Group's revision and affected
@@ -145,9 +145,9 @@ identity, and local GPU reservations still serialize initial execution, while ti
 cross-machine takeover is deliberately disabled.
 
 `queued_home` remains home-only. In `queued_shared`, home and eligible remote workers compete
-and the winning machine's clock capability decides authority mode. Users can use `qexp task
-share`, `share --after 10m`, repeated `--with`, and `qexp task unshare`; `task offer` remains
-the immediate operation for an existing spillover policy. Doctor and agent status show provider,
+and the winning machine's clock capability decides authority mode. Use `qexp task availability set TASK_ID` with `--sharing spillover`, optional
+`--offer-after 10m` and repeated `--fallback-machines`. Use `--sharing private` to
+restrict placement to home. Use `--offer-now` alone to offer an existing spillover Task. Doctor and agent status show provider,
 full/local-safe capability, authority mode, and exact blocked reasons.
 
 ## Historical termination diagnostics
@@ -234,6 +234,11 @@ pitch or delivery change description, with explicit approval.
 
 ## Protected workflows
 
+- For 1.4.0 the owner retired direct rolling upgrades from earlier releases on
+  2026-12-04. Existing Projects and machines must complete the released 1.3.35
+  procedures before the package switch. Close or finish historical migration work
+  on the bridge. New installations start directly with the current format.
+
 - Machine-rolling upgrade observation: `qexp admin upgrade status` observes locally
   registered Projects and `qexp admin upgrade advance` attempts bounded shared
   Project work. Optional progress is observational and never a prerequisite for
@@ -247,7 +252,10 @@ pitch or delivery change description, with explicit approval.
 
 - New project activation: `qexp init --machine NAME -> qexp project init -> qexp project register -> qexp agent start`
 - New project submission: `qexp init --machine NAME -> qexp project init -> qexp project register -> qexp submit -- <command>`
-- Legacy project migration: `qexp admin migrate agent --project PATH --machine NAME`
+- Legacy Project migration uses the released 1.3.35 bridge: run
+  `qexp admin migrate agent --project PATH --machine NAME` there, verify the
+  binding and original Attempt outcome, then upgrade to 1.4.0. The owner
+  approved retiring this entry point from 1.4.0 on 2026-12-04.
 
 `init --machine NAME` initializes or deliberately replaces only the local MachineRuntime identity
 and global agent configuration. `project init [PATH]` creates shared Project truth, and `project
@@ -267,7 +275,7 @@ Unless `--no-activate` is supplied, `submit` activates the local agent for an ex
 and submitted work eventually converges through its normal scheduling lifecycle. `--no-activate`
 is an explicit non-activation exception, not an additional prerequisite for the main workflow.
 
-`admin migrate agent` handles only a project carrying legacy metadata. It verifies and stops the old
+On 1.3.35, `admin migrate agent` handles only a project carrying legacy metadata. It verifies and stops the old
 agent, imports that project's local evidence, and enables its binding. If a prior registration from
 another machine runtime remains, migration may replace it only after that registration's shared
 write eligibility expires; local PID or runtime-path observations cannot shorten this interval. A
@@ -313,7 +321,7 @@ Errors identify the affected path and direct access failures to runtime selectio
 permission checks, or damaged identity to preservation and recovery of the original identity.
 Validation must not synthesize identity or change durable runtime data on these failures.
 
-`qexp admin repair identity --dry-run` diagnoses the selected MachineRuntime without
+`qexp admin check --identity` diagnoses the selected MachineRuntime without
 requiring a Project or loading Agent configuration. Select the root with
 `--machine-runtime-root` or `QEXP_MACHINE_RUNTIME_ROOT`; otherwise the default
 machine root is used. The result reports the selected path and source, inspected
@@ -323,8 +331,7 @@ damaged, inconsistent, pending-replacement, or host-unverified state is `blocked
 with exit status 1; an inspection failure is `failed` with exit status 1.
 `healthy` covers identity, current-generation, binding, and host-continuity checks
 only. It does not certify Agent configuration or readiness. The diagnosis makes
-no filesystem changes. `qexp admin repair identity` without `--dry-run` is a
-usage error because automatic identity restoration is unavailable. Project
+no filesystem changes. Automatic identity restoration is unavailable. Project
 metadata maintenance remains `qexp --project PATH admin repair`.
 
 If diagnosis reports `host_continuity_unverified`, preserve the runtime and seek
@@ -369,7 +376,7 @@ inventory-only entry has `effective_enabled=null`. Human output labels the
 registry value as effective and warns on divergence. An unreadable registry is
 an operational failure and never falls back to inventory enablement.
 
-`qexp agent name` reads `agent.name`; `qexp agent name --set-to NAME` and `qexp config set agent
+`qexp agent name` reads `agent.name`; `qexp agent name --set-to NAME` and `qexp agent config set
 --name NAME` update the same locked global value without changing the runtime ID or existing
 bindings. New default-source registrations use the current name. The default residency for a new
 runtime is `daemon`; `on_demand` is explicit. Legacy per-binding modes migrate once: any enabled
@@ -426,7 +433,7 @@ Rules:
 - unsupported schemas fail before any agent or mutating command starts
 - the implementation should fail fast on an unsupported schema instead of partially
   interpreting old truth
-- a drained schema-5 root may be upgraded by `qexp admin migrate schema --project PATH --to-schema 6`; it must have
+- the released 1.3.35 bridge upgrades a drained schema-5 root using `qexp admin migrate schema --project PATH --to-schema 6`; it must have
   no active claim or running Attempt, and no mixed-schema runtime is supported
 
 Loss of Batch-era qexp scheduling metadata is a known and accepted product risk. The schema-5
@@ -449,7 +456,7 @@ qexp launches each runner directly from the local agent with an explicit working
 the agent's current environment. A project may optionally create a non-authoritative `tmux`
 Attempt-log observer after the runner accepts the durable handoff; this observation policy is
 disabled by default. Execution does not depend on `tmux` or interactive-shell readiness. The
-runner, shared log, `task show --watch`, and `task logs --follow` retain the same lifecycle
+runner, shared log, `show --watch`, and `logs --follow` retain the same lifecycle
 semantics when windows are disabled or unavailable.
 
 It may optionally cooperate across machines:
@@ -569,10 +576,10 @@ The required behavior is owner-first work stealing:
 Users express this through story-level controls rather than editing placement fields:
 
 ```bash
-qexp task share <task-id>
-qexp task share <task-id> --after 10m
-qexp task share <task-id> --with g2 --with g3
-qexp task unshare <task-id>
+qexp task availability set <task-id> --sharing spillover
+qexp task availability set <task-id> --sharing spillover --offer-after 10m
+qexp task availability set <task-id> --sharing spillover --fallback-machines g2 --fallback-machines g3
+qexp task availability set <task-id> --sharing private
 ```
 
 `share` expands the candidate set; it does not transfer ownership away from the home machine.
@@ -776,7 +783,7 @@ its terminal streams and records only managed lifecycle diagnostics in the insta
 
 The machine-global `agent.log_max_bytes` setting defaults to 10 MiB and accepts an integer byte
 count or an integer with `KiB`, `MiB`, or `GiB`, inclusively bounded from 64 KiB through 1 GiB.
-`qexp config set agent --log-max-size SIZE` changes the next instance; it does not restart a running
+`qexp agent config set --log-max-size SIZE` changes the next instance; it does not restart a running
 agent, and an idempotent `agent start` keeps the running instance's effective value. Rotation checks
 at most once per second and renames the active file to a unique `_agent_<UTC>_<sequence>.log` before
 rebinding stdout/stderr to a new `agent.log`. The threshold is a trigger, not a strict cap; arbitrary
@@ -1166,16 +1173,16 @@ or stop a running Attempt.
 
 Supported controls:
 
-- `qexp task share <task-id>` makes a grouped Task immediately available to eligible Group
+- `qexp task availability set <task-id> --sharing spillover` makes a grouped Task immediately available to eligible Group
   helpers while retaining home eligibility.
-- `qexp task share <task-id> --after 10m` records a bounded deadline. An authorized Group
+- `qexp task availability set <task-id> --sharing spillover --offer-after 10m` records a bounded deadline. An authorized Group
   worker offers it only after current clock evidence proves the deadline has elapsed,
   even when the home agent is stopped.
-- `qexp task share <task-id> --with g2 --with g3` restricts helper eligibility to active Group
+- `qexp task availability set <task-id> --sharing spillover --fallback-machines g2 --fallback-machines g3` restricts helper eligibility to active Group
   workers. The home machine must not be listed because it remains eligible by definition.
-- `qexp task unshare <task-id>` resets policy to private, queue scope to home, and clears
+- `qexp task availability set <task-id> --sharing private` resets policy to private, queue scope to home, and clears
   delayed-offer state.
-- `qexp task offer <task-id>` is retained for already-spillover Tasks. It cannot convert a
+- `qexp task availability set <task-id> --offer-now` requires an already-spillover Task. It cannot convert a
   private Task into spillover.
 
 Successful placement controls return a human-readable result by default and a stable JSON
@@ -1322,7 +1329,7 @@ Worker Set invariants:
 Required operations:
 
 ```bash
-qexp group worker add <group> g11 --role borrow --gpu-limit-gpus 2
+qexp group worker set <group> g11 --add --role borrow --gpu-limit-gpus 2
 qexp group worker set <group> g11 --role primary --gpu-limit-gpus 2
 qexp group worker drain <group> g5
 qexp group worker remove <group> g5 --all
@@ -1449,7 +1456,7 @@ The home machine has no immediate qexp GPU capacity. The user either waits for t
 `after_seconds` deadline or explicitly offers selected Tasks:
 
 ```bash
-qexp task offer <task-id>
+qexp task availability set <task-id> --offer-now
 ```
 
 Expected behavior:
@@ -1481,7 +1488,7 @@ Expected behavior:
 The user adds g11 after the Group has started:
 
 ```bash
-qexp group worker add stage-c1 g11
+qexp group worker set stage-c1 g11 --add
 ```
 
 After g11's agent starts, it may claim compatible shared Tasks.
@@ -1498,7 +1505,7 @@ g5 stops taking new work and finishes current Attempts.
 
 For an unclaimed spillover Task:
 
-- its `after_seconds` deadline or explicit `qexp task offer` may move it to
+- its `after_seconds` deadline or explicit `qexp task availability set TASK_ID --offer-now` may move it to
   `queued_shared`
 - another active eligible agent may claim it
 - no orphan exists because no Attempt was active
@@ -1611,9 +1618,8 @@ Rules:
 - single-Task command submission must not require YAML
 - mode-specific options are rejected before activation or publication
 - Group is optional for ad hoc Tasks
-- `--expect-machine` is the canonical verified local identity assertion; `--machine` remains an
-  equivalent compatibility alias on ordinary commands. `--home-machine` selects Task placement
-  and defaults to the verified current machine
+- `--expect-machine` verifies the local identity. `--home-machine` selects Task placement and
+  defaults to the verified current machine
 - a private Task is executable only by its home machine; a non-current private home requires a
   valid current-generation Project machine record and does not require a Group
 - selecting a remote home never starts or controls that machine's agent
@@ -1840,9 +1846,9 @@ qexp task list
 qexp task list --group stage-c1
 qexp task show task_xxx
 qexp task show task_xxx --format=json
-qexp task show task_xxx --watch
-qexp task logs task_xxx
-qexp task logs task_xxx --follow
+qexp show task_xxx --watch
+qexp logs task_xxx
+qexp logs task_xxx --follow
 qexp group list
 qexp group show stage-c1
 qexp group show stage-c1 --format=json
@@ -1885,7 +1891,7 @@ Project summary. These follow-ups require no additional status reads.
 For a GPU reserved before launch, Task detail and placement identify its Attempt phase,
 reservation owner and launch evidence. Project status reports the safe reconciliation time when
 clock evidence permits it. If discovery has stalled and the local owner can advance recovery,
-status gives a copyable `task recover-prelaunch TASK --expected-target TOKEN` command. It
+status gives a copyable `admin recover-prelaunch TASK --expected-target TOKEN` command. It
 rechecks the observed claim, returns the Task to its queue after proven expiry and reports
 Project requeue and local reservation release separately. A saved command remains scoped to
 its original reservation across retries. Pending local cleanup keeps the GPU occupied.
@@ -1925,7 +1931,7 @@ a successful read. Missing history is `not_found`, never inferred expiry. Single
 continues to use `task show` and does not fabricate an operation record.
 
 `show` remains the structured single-resource snapshot verb. The target CLI does not
-define a parallel `inspect` spelling. `task logs` is the specialized application-log
+define a parallel `inspect` spelling. `logs` is the specialized application-log
 byte-stream command; it is not another structured resource view.
 
 `task show` includes optional Attempt-scoped application progress. Progress is advisory:
@@ -1945,23 +1951,23 @@ queries. Optional empty rows are omitted unless absence is itself decision-relev
 distinct operator vocabulary for `No results`, `No matches in this page`, `Unavailable`, `Partial`,
 `Accepted`/`Waiting`, `Blocked`, `No change`/`Already`, and `Completed`.
 
-`task show --watch` refreshes a compact human Task view on terminal stdout. It follows the
+`show --watch` refreshes a compact human Task view on terminal stdout. It follows the
 stable Task ID, shows authoritative Task phase and reason, and includes only a consistently
 selected current or terminal Attempt and its advisory progress. Its persistent header shows the
 canonical Project directory; an implicit direct watch includes its actual selection source, while
 an explicitly bound viewer omits a source suffix. It rejects `--format` because no
-structured event-stream contract exists. `task logs` and `task logs --follow` reject `--format`;
+structured event-stream contract exists. `logs` and `logs --follow` reject `--format`;
 they emit application log bytes to stdout as they become readable and send qexp boundaries and
 diagnostics to stderr; redirected stdout is supported. Both commands poll shared storage and
 therefore cannot force application buffers to flush or promise a visibility deadline.
 
 Continuous observation is read-only. Closing or interrupting a viewer does not signal a runner,
-cancel work, start an agent, or change shared authority. By default a viewer observes the current
-Task lifecycle, renders or drains its validated terminal result, and exits. `--follow-retries`
-is the explicit long-lived mode that waits across a terminal result and follows a later retry.
+cancel work, start an agent, or change shared authority. Both top-level viewers wait for later retries after rendering or draining the terminal result.
+They remain open if no retry arrives. For a finite script, wait for the Task and then use
+`show TASK_ID` or `logs TASK_ID --attempt NUMBER`.
 Attempt changes and replaced or truncated log files are announced as stream boundaries; bytes
-lost before a viewer can read them are not recoverable. `task logs --follow --tail N` applies the
-tail limit to every new Attempt or file generation, while finite `task logs` remains the complete
+lost before a viewer can read them are not recoverable. `logs --follow --tail N` applies the
+tail limit to every new Attempt or file generation, while finite `logs` remains the complete
 read available after publication has settled.
 
 Tmux observer reuse is identified by authoritative stable Project ID, Task ID, and Attempt ID.
@@ -2016,10 +2022,9 @@ Changing a Group default affects only new submissions. A missing Group created
 by submission starts with false; unavailable optional policy freezes false for
 inheriting Tasks with a bounded diagnostic, while explicit Task choices survive.
 
-For an existing published Group, `qexp group config show GROUP progress` reports
+For an existing published Group, `qexp group show GROUP --progress` reports
 the effective boolean, policy revision, source (`default` or `configured`), and
-`applies_to: new_submissions` in finite human or JSON output. `qexp group config
-set GROUP progress --live-progress|--no-live-progress` requires exactly one of
+`applies_to: new_submissions` in finite human or JSON output. `qexp group set GROUP --live-progress|--no-live-progress` requires exactly one of
 the two flags and returns the changed Group identity and revision. Missing,
 malformed, oversized, unsupported, or unreadable configuration is an explicit
 command error except that a missing policy record means the built-in false
@@ -2050,7 +2055,7 @@ block only on new data or a Task/observation-state transition. Finite redirected
 human output and JSON contain no cursor controls. Frames are bounded to the
 viewport, sanitize producer text, disclose omitted rows, handle resize, and
 restore terminal styling on exit. A renderer failure ends or degrades only the
-viewer. `qexp task attach TASK` creates or joins a tmux viewer read-only without
+viewer. `qexp attach TASK` creates or joins a tmux viewer read-only without
 detaching other clients. Multiple authorized SSH clients share one pane and do
 not create extra collectors or accelerate publication. Different Unix accounts
 need separately configured tmux authorization.
@@ -2200,18 +2205,16 @@ Projects on one physical server may use different machine names while the one gl
 one shared GPU resource pool.
 
 Operational commands derive the submitting machine from the unique local `MachineRuntime` binding
-for the canonical shared root and stable Project ID. `--expect-machine` is the canonical optional
-identity assertion; `--machine` remains an equivalent compatibility alias, and `QEXP_MACHINE`
-remains an environment assertion source. A mismatch reports the expected and actual names, fails
+for the canonical shared root and stable Project ID. Pass `--expect-machine` or set `QEXP_MACHINE`
+to assert the local identity. A mismatch reports the expected and actual names, fails
 before mutation, and suggests `--home-machine` for placement intent where applicable. Saved-context
 machine/runtime fields and standalone `--runtime-root` inputs do not select operational identity or
 local resource ownership.
 
-Alias values are normalized across command levels before duplicate validation. Repeated equal
-values are accepted; conflicting `--expect-machine` and `--machine` values are usage errors before
-dispatch. `init --machine NAME` continues to create or replace the machine-global identity, while
-`project register --machine NAME` selects the Project registration name. Those setup options are
-not assertions and do not accept the `--expect-machine` spelling.
+Equal `--expect-machine` values at multiple command levels are accepted. Conflicting assertions
+fail before dispatch. `init --machine NAME` names the machine-global identity, `project register
+PATH --machine NAME` selects the Project registration name, and `admin takeover PATH --machine
+NAME` selects an existing registration as the takeover target.
 
 Ordinary Project commands resolve `--project PATH`, `QEXP_SHARED_ROOT`, the nearest initialized
 Project in the current-directory ancestry, then saved context. A directory and its `.qexp` control
@@ -2321,8 +2324,8 @@ qexp project disable <project-id-or-root>
 qexp project remove <project-id-or-root>
 qexp agent start
 qexp agent status
-qexp config show agent
-qexp config set agent --log-max-size 10MiB
+qexp agent config show
+qexp agent config set --log-max-size 10MiB
 qexp agent config gpus show
 qexp agent config gpus set --visible 0,2,3
 qexp agent config gpus set --none
@@ -2335,7 +2338,7 @@ replaces another runtime's owner through recovery adoption. Runtime identity is 
 local random identity and the current Linux host, so copying only the runtime directory cannot renew
 authority on another host. `qexp project enable <project-id-or-root>` revalidates registration
 authority before enabling new admission. An existing Project without the global-agent machine-record
-marker must use the one-time `qexp admin migrate agent --project PATH --machine NAME` command. It
+marker must use the 1.3.35 bridge command `qexp admin migrate agent --project PATH --machine NAME`. It
 stops only a verified old agent process, imports local execution evidence, registers the Project,
 and then starts or wakes the global agent without
 terminating already running training processes. Late immutable runner evidence is drained from
@@ -2470,22 +2473,19 @@ retains the reservation for recovery. Machine-agent scheduling remains available
 while handoffs are pending; pending Attempts keep their reservations until confirmation or fenced
 compensation.
 
-Project configuration uses fixed typed sections: `lease`, `notifications`, `progress`, `tmux`,
-and `launch-handoff`. Unqualified `config show` reports every Project section independently;
-one malformed section makes the aggregate incomplete without substituting a plausible default.
-The explicit global `agent` section never resolves a Project. Notifications have one enabled
-switch and one complete Feishu destination per scope. `qexp notifications setup` enables a global
-default for the selected MachineRuntime without a Project; the convenience family defaults to
-global, while `config show/set/reset notifications` retains its Project default and permits
-`--scope global`. A Project's sparse explicit fields override global values, but destination and
-signing remain one indivisible credential bundle. An explicit disable or invalid Project override
-never sends to a different global robot.
+`config show`, `config set`, and `config reset` accept the `lease`, `progress`, `tmux`, and
+`launch-handoff` sections. Unqualified `config show` reports those sections and the Project's
+notification policy independently. One malformed section makes the aggregate incomplete.
+`agent config show` and `agent config set` operate on the MachineRuntime. Notifications have one
+enabled switch and one complete Feishu destination per scope. `qexp notifications setup` enables
+the global default for the selected MachineRuntime. `qexp notifications show`, `set`, and `reset`
+also default to global scope. Pass `--scope project` to use the selected Project's policy. A
+Project's sparse explicit fields override global values. Destination and signing form one
+credential bundle. An explicit disable or invalid Project override suppresses delivery.
 
 `config reset SECTION` removes the explicit override and restores inheritance or the built-in
-default after validating the existing state. It is not a write of today's default value. Resetting
-notifications is a revisioned tombstone and does not immediately delete separately stored
-credentials; eligible private credentials are cleaned up later. `config reset agent` is invalid
-because agent name and identity have no implicit reset.
+default after validating the existing state. `notifications reset` writes a revisioned tombstone.
+Cleanup deletes eligible private credentials later.
 Configuration writes retain verified binding, locking, active-claim, and policy-specific guards;
 they never rewrite policies frozen into existing Attempts.
 
@@ -2493,31 +2493,31 @@ they never rewrite policies frozen into existing Attempts.
 
 - `qexp task list`
 - `qexp task show`
-- `qexp task show --watch [--interval-seconds <seconds>] [--follow-retries]`
-- `qexp task logs`
-- `qexp task logs [-n|--tail <lines>]`
-- `qexp task logs -f|--follow [-n|--tail <lines>] [--interval-seconds <seconds>] [--follow-retries]`
+- `qexp show --watch [--interval <seconds>]`
+- `qexp logs`
+- `qexp logs [-n|--tail <lines>]`
+- `qexp logs -f|--follow [-n|--tail <lines>] [--interval <seconds>]`
 - `qexp task wait <task-id> [--timeout <duration>]`
 - `qexp task retry [--supersede-attempt <attempt-id>]`
 - `qexp task cancel`
-- `qexp task share`
-- `qexp task unshare`
-- `qexp task offer`
+- `qexp task availability set TASK_ID --sharing spillover`
+- `qexp task availability set TASK_ID --sharing private`
+- `qexp task availability set TASK_ID --offer-now`
 - `qexp task availability set TASK_ID`
 - `qexp task attempts TASK_ID [--limit N] [--cursor TOKEN]`
 - `qexp task attempt show TASK_ID NUMBER`
 - `qexp task log-read TASK_ID [--offset N] [--bytes N] [--attempt NUMBER]`
-- `qexp task attach TASK_ID`
+- `qexp attach TASK_ID`
 - `qexp task dependencies show TASK_ID`
 - `qexp task dependencies add TASK_ID --depends-on TASK_ID...`
 - `qexp task dependencies remove TASK_ID --depends-on TASK_ID...`
 - `qexp task dependencies replace TASK_ID [--depends-on TASK_ID...]`
 
-`task show --watch` is a terminal-only continuous view and rejects `--format`. `task logs` and
-`task logs --follow` are raw application-byte streams: stdout is reserved for application bytes,
+`show --watch` is a terminal-only continuous view and rejects `--format`. `logs` and
+`logs --follow` are raw application-byte streams: stdout is reserved for application bytes,
 while qexp diagnostics and stream boundaries use stderr. They do not provide JSON wrapping.
 Implicit Project selection is reported once on stderr before log reading or following begins;
-Attempt changes, retry following, and file replacement do not repeat it. `task attach` reports the
+Attempt changes, retry following, and file replacement do not repeat it. `attach` reports the
 caller's implicit source before tmux entry, while the shared viewer retains Project identity without
 inheriting caller-specific provenance.
 
@@ -2607,22 +2607,22 @@ shell-safe continuation command.
 - `qexp agent diagnostics history [--project-id ID] [--cursor TOKEN] [--limit N]`
 - `qexp agent diagnostics repair (--dry-run | --apply)`
 - `qexp agent name [--set-to NAME]`
-- `qexp config show agent`
-- `qexp config set agent [--name NAME] [--agent-mode daemon|on_demand] [--log-max-size SIZE]`
+- `qexp agent config show`
+- `qexp agent config set [--name NAME] [--agent-mode daemon|on_demand] [--log-max-size SIZE]`
 - `qexp agent config cpu show | set`
 - `qexp agent config gpus show`
 - `qexp agent config gpus set --visible <ids> | --none [--expected-revision <revision>]`
 - `qexp agent config gpus reset [--expected-revision <revision>]`
-- `qexp admin migrate agent --project PATH --machine NAME`
+- Bridge 1.3.35 only: `qexp admin migrate agent --project PATH --machine NAME`
 - `qexp admin check --project PATH`
 - `qexp admin repair --project PATH [--retry-intervention]`
 - `qexp admin clean --project PATH`
 - `qexp admin operation show REFERENCE --project PATH`
 - `qexp admin upgrade status | advance [--project PATH]`
 - `qexp admin upgrade pause | plan | apply | validate | resume --project PATH`
-- `qexp admin migrate schema --project PATH --to-schema 6`
-- `qexp admin migrate schema6 {check|start|status|attest|resume} --project PATH [--group-ready-members]`
-- `qexp admin migrate log --project PATH --machine NAME --task-id TASK --attempt-number NUMBER`
+- Bridge 1.3.35 only: `qexp admin migrate schema --project PATH --to-schema 6`
+- Bridge 1.3.35 only: `qexp admin migrate schema6 {check|start|status|attest|resume} --project PATH [--group-ready-members]`
+- Bridge 1.3.35 only: `qexp admin migrate log --project PATH --machine NAME --task-id TASK --attempt-number NUMBER`
 
 Project repair follows the durable full-audit contract in
 [qexp resumable maintenance](qexp_maintenance.md). `admin repair` keeps its
@@ -2769,7 +2769,7 @@ validation-failed and admission-blocked states retain precedence and next action
 - [ ] Placement authorization and runtime queue scope are separate validated Task domains.
 - [ ] Agents cannot turn a private Task into spillover or produce `private + shared`.
 - [ ] Home machine receives first refusal without receiving a premature claim.
-- [ ] First release offers Tasks only through `qexp task offer` or persisted
+- [ ] First release offers Tasks only through `qexp task availability set TASK_ID --offer-now` or persisted
   `after_seconds`.
 - [ ] `--group` overrides manifest `group.name`; omission of both permits ungrouped private work.
 - [ ] Submission never implicitly adds its origin machine to a Group Worker Set.
@@ -2780,9 +2780,8 @@ validation-failed and admission-blocked states retain precedence and next action
 - [ ] Existing Task and Group operations use resource-first command namespaces; `show` is the
   structured single-resource observation verb, `logs` is the specialized application-log byte
   stream, and there is no parallel `inspect` spelling.
-- [ ] Resource/action Task and log viewers remain read-only, exit after validated terminal
-      observation by default, and cross retries only when `--follow-retries` is explicit;
-      flat Porcelain viewers cross retries by their documented default.
+- [ ] The read-only top-level watch and log viewers follow later retries after a terminal
+      result. An Attempt-bound tmux viewer ends when its selected Attempt changes.
 - [ ] Attempt and Submission Operation remain diagnostic internals without top-level daily CLI
       resource trees; bounded Task-scoped Attempt reads expose the supported inspection surface.
 - [ ] Every CLI leaf is classified as finite, raw, continuous, or compatibility diagnostic;
@@ -2946,7 +2945,7 @@ the agent to on-demand mode until it is disabled. Daemon residency remains
 independent of this feature.
 
 The configuration key is `idle_job`; the CLI is
-`qexp agent config idle-job show|set|disable`. The command accepts quoted argument
+`qexp agent config idle-job show|set`. Use `set --disable` to keep the saved command and disable execution. The command accepts quoted argument
 strings without shell expansion. GPU selection belongs exclusively to `gpu_ids`;
 detectable command assignments of `CUDA_VISIBLE_DEVICES` are rejected. The default
 selector `[-1]` resolves to the last sorted GPU admitted by current machine policy
@@ -3027,7 +3026,7 @@ every candidate has insufficient total capacity, it directs the Task owner to re
 Machine details distinguish Project readiness from heartbeat and resource availability.
 
 On the affected host the original MachineRuntime administrator previews the exact binding with
-`qexp project recover`. Explicit rebind authorization replaces only a proven retired generation.
+`qexp admin recover`. Explicit rebind authorization replaces only a proven retired generation.
 Running work, reservations, unresolved evidence, ownership conflicts or changed configuration
 block the transition. Recovery preserves the frozen effective name, naming source, override,
 Project and runtime identities. The successor starts disabled. An offline bounded precheck
@@ -3050,8 +3049,8 @@ Plumbing commands without side effects. Common aliases are command-local: `--jso
 is equivalent to `--format json`, `-p` aliases `--project`, `-q` aliases `--quiet`
 where the submission commands support quiet IDs, `-y` aliases `--yes` on confirming
 mutations and initialization, and `-w` aliases `--watch` on the supported viewers.
-Raw/continuous commands (`logs`, `task logs`,
-`show --watch`, `task show --watch`, `ps --watch`, `top`, `agent run`) reject
+Raw/continuous commands (`logs`,
+`show --watch`, `ps --watch`, `top`, `agent run`) reject
 both `--format` and `--json` before performing domain work, while redirected
 log output preserves application bytes verbatim including non-UTF-8 sequences.
 
@@ -3075,8 +3074,7 @@ expose stable finite JSON contracts.
 
 The flat `logs` command, `task log-read`, and the log tail in `why` read regular
 files within the selected Project’s shared `logs/` directory. They reject symlink
-references. The existing `task logs` and library readers retain support for
-custom persisted log locations.
+references. Recover authorized standard historical logs with the released 1.3.35 bridge before upgrading.
 
 Passing `--details` on finite human observations (`show`, `ps`, `why`) adds
 Plumbing evidence and copyable Plumbing follow-up commands while emitting

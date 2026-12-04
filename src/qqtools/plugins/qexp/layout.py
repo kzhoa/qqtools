@@ -1,25 +1,25 @@
-"""Schema-5 qexp root initialization and configuration."""
+"""Project schema validation, initialization, and configuration."""
 
 from __future__ import annotations
 
-import hashlib
-import os
-import shutil
+import stat
 import uuid
 from pathlib import Path
 from typing import Any
 
 from .cli.project_presentation import encode_display_text
 from .config_types import RootConfig
-from .infrastructure.filesystem import fsync_directory
 from .lease import default_lease_policy_document
-from .runtime.group_namespace import group_directory
-from .runtime.locks import exclusive, schema_lock
+from .runtime.group_namespace import group_directory, initialize_group_authority
+from .runtime.locks import schema_lock
 from .runtime.paths import local_paths, machine_path, machine_registration_path, shared_log_path, shared_paths
 from .runtime.project_activation import _read_regular_json
 from .runtime.protocol_compatibility import (
     CPU_LANE_CAPABILITY,
+    CURRENT_READY_WRITER_CAPABILITY,
+    GROUP_AUTHORITY_CAPABILITY,
     GROUP_READY_MEMBERS_CAPABILITY,
+    GROUP_SERVICE_CAPABILITY,
     GROUP_WORKING_SET_CAPABILITY,
     IDLE_JOB_ACTIVATION_WRITERS_CAPABILITY,
     OBSERVATION_CAPABILITY,
@@ -32,12 +32,8 @@ from .runtime.protocol_compatibility import (
     TASK_DEPENDENCIES_V2_CAPABILITY,
 )
 from .runtime.protocol_compatibility import LOCAL_RECOVERY_CAPABILITY as LOCAL_RECOVERY_CAPABILITY
-from .runtime.records import SCHEMA_VERSION, AttemptRecord, TaskRecord, utc_now
-from .runtime.registration_protocol import (
-    BRIDGE_REGISTRATION_PROTOCOL,
-    REGISTRATION_PROTOCOLS,
-    TARGET_REGISTRATION_VERSION,
-)
+from .runtime.records import SCHEMA_VERSION, utc_now
+from .runtime.registration_protocol import REGISTRATION_PROTOCOL, TARGET_REGISTRATION_VERSION
 from .runtime.store import atomic_replace, read_json, read_json_limited
 
 
@@ -78,39 +74,38 @@ def _schema_version(value: dict[str, Any]) -> int | None:
     return version
 
 
-_CPU_LANE_REQUIRED_ERROR = "qexp root requires cpu-lane-v1; run 'qexp admin migrate schema6 check --project PATH'."
+_SCHEMA_5_BRIDGE_ERROR = (
+    "qexp schema 5 requires the released qqtools 1.3.35 bridge. Drain all participants and run "
+    "'qexp admin migrate schema --project PATH --machine NAME --to-schema 6' on 1.3.35. "
+    "Complete schema-6 activation before upgrading to 1.4.0."
+)
+_CPU_LANE_REQUIRED_ERROR = (
+    "qexp root requires cpu-lane-v1. On the released qqtools 1.3.35 bridge, run "
+    "'qexp admin migrate schema6 check --project PATH'. Complete schema-6 activation and "
+    "verify readiness before upgrading to 1.4.0."
+)
 _SUBMISSION_GROUP_REQUIRED_ERROR = (
-    "qexp root requires submission-group-publication-v1; restart the machine agent after upgrading qqtools."
+    "Project requires submission-group-publication-v1. Complete Project upgrades on qqtools 1.3.35 "
+    "before upgrading to 1.4.0."
 )
 
 
-def _read_cpu_lane_capability(cfg: RootConfig, *, is_required: bool) -> bool:
+def is_cpu_lane_root(cfg: RootConfig) -> bool:
+    """Return whether this root uses the canonical CPU-lane record protocol."""
     path = _schema_path(cfg)
     if not path.exists():
         return False
     capabilities = read_json(path).get("schema", {}).get("required_capabilities")
     if capabilities is None:
-        if is_required:
-            raise RuntimeError(_CPU_LANE_REQUIRED_ERROR)
-        return False
+        raise RuntimeError(_CPU_LANE_REQUIRED_ERROR)
     if not isinstance(capabilities, list) or not all(isinstance(item, str) for item in capabilities):
         raise RuntimeError("qexp schema/version.json has malformed required capabilities.")
     unknown = sorted(set(capabilities) - SUPPORTED_REQUIRED_CAPABILITIES)
     if unknown:
         raise RuntimeError(f"qexp root requires unsupported capabilities: {', '.join(unknown)}.")
-    if is_required and CPU_LANE_CAPABILITY not in capabilities:
+    if CPU_LANE_CAPABILITY not in capabilities:
         raise RuntimeError(_CPU_LANE_REQUIRED_ERROR)
-    return CPU_LANE_CAPABILITY in capabilities
-
-
-def needs_cpu_lane_activation(cfg: RootConfig) -> bool:
-    """Inspect a schema-6 root during an explicit historical handoff."""
-    return not _read_cpu_lane_capability(cfg, is_required=False)
-
-
-def is_cpu_lane_root(cfg: RootConfig) -> bool:
-    """Return whether this root uses the canonical CPU-lane record protocol."""
-    return _read_cpu_lane_capability(cfg, is_required=True)
+    return True
 
 
 def is_task_dependencies_root(cfg: RootConfig) -> bool:
@@ -124,22 +119,6 @@ def is_task_dependencies_root(cfg: RootConfig) -> bool:
     if unknown:
         raise RuntimeError(f"qexp root requires unsupported capabilities: {', '.join(unknown)}.")
     return TASK_DEPENDENCIES_CAPABILITY in capabilities
-
-
-def is_task_dependencies_v2_root(cfg: RootConfig) -> bool:
-    """Return whether Project-wide Task dependency semantics are active."""
-    path = _schema_path(cfg)
-    if not path.exists():
-        return False
-    capabilities = read_json(path).get("schema", {}).get("required_capabilities")
-    if capabilities is None:
-        return False
-    if not isinstance(capabilities, list) or not all(isinstance(item, str) for item in capabilities):
-        raise RuntimeError("qexp schema/version.json has malformed required capabilities.")
-    unknown = sorted(set(capabilities) - SUPPORTED_REQUIRED_CAPABILITIES)
-    if unknown:
-        raise RuntimeError(f"qexp root requires unsupported capabilities: {', '.join(unknown)}.")
-    return TASK_DEPENDENCIES_V2_CAPABILITY in capabilities
 
 
 def is_group_ready_members_root(cfg: RootConfig) -> bool:
@@ -205,6 +184,7 @@ def is_idle_job_activation_writers_root(cfg: RootConfig) -> bool:
 
 def enable_idle_job_activation_writers(cfg: RootConfig, *, expected_project_id: str) -> None:
     """Fence earlier writers after the operator confirms the Project cutover."""
+    validate_root_contract(cfg)
     with schema_lock(cfg.shared_root, blocking=False) as acquired:
         if not acquired:
             raise RuntimeError("Project schema is busy. Retry Idle Job writer activation.")
@@ -228,18 +208,98 @@ def enable_idle_job_activation_writers(cfg: RootConfig, *, expected_project_id: 
                 atomic_replace(_schema_path(cfg), value, before_replace=lambda _: verify_identity())
 
 
-def _validate_root_contract(cfg: RootConfig, *, should_require_cpu_lane: bool) -> None:
+def _require_completed_bridge_journal(path: Path, record_key: str, *, status_command: str) -> None:
+    error = (
+        f"Cannot verify completed activation in {path.name}. With clients drained, use the released "
+        f"qqtools 1.3.35 bridge to run '{status_command}'. Complete the activation before upgrading to 1.4.0."
+    )
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise RuntimeError(error) from exc
+    if not stat.S_ISREG(mode):
+        raise RuntimeError(error)
+    try:
+        record = read_json(path)
+        journal = record.get(record_key) if isinstance(record, dict) else None
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(error) from exc
+    if not isinstance(journal, dict) or journal.get("phase") != "completed":
+        raise RuntimeError(error)
+
+
+def _require_bridge_completion(cfg: RootConfig, *, should_verify_attempt_logs: bool) -> None:
+    from .runtime.attempt_logs import log_readiness
+    from .runtime.upgrade.framework import validate_terminal_bridge_journal
+    from .runtime.upgrade.production import upgrade_journal_manifest_ready
+
+    guidance = (
+        "Finish the Project migration with the released qqtools 1.3.35 bridge and verify "
+        "'qexp admin upgrade status --project PATH' before upgrading to 1.4.0."
+    )
+    caps = read_json(_schema_path(cfg))["schema"].get("required_capabilities", [])
+    if not isinstance(caps, list) or not all(isinstance(item, str) for item in caps):
+        raise RuntimeError(f"qexp schema/version.json has malformed required capabilities. {guidance}")
+    missing = sorted({TASK_DEPENDENCIES_V2_CAPABILITY, REGISTRATION_REPLACEMENT_CAPABILITY}.difference(caps))
+    if missing:
+        raise RuntimeError(f"Project is missing required capabilities ({', '.join(missing)}). {guidance}")
+    if should_verify_attempt_logs:
+        try:
+            readiness = log_readiness(cfg.shared_root)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+            raise RuntimeError(f"Project Attempt log readiness is unverified ({exc}). {guidance}") from exc
+        if readiness["state"] != "ready" and readiness.get("reason") != "current_attempt_log_unavailable":
+            raise RuntimeError(f"Project Attempt log readiness is unverified ({readiness['reason']}). {guidance}")
+    if not upgrade_journal_manifest_ready(cfg):
+        raise RuntimeError(f"Project upgrade protocol manifest is missing, invalid, or incomplete. {guidance}")
+    try:
+        validate_terminal_bridge_journal(cfg)
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        raise RuntimeError(f"Project upgrade journal could not verify bridge completion ({exc}). {guidance}") from exc
+
+
+def validate_root_contract(
+    cfg: RootConfig, *, require_bridge_completion: bool = True, should_verify_attempt_logs: bool = True
+) -> None:
+    if pending_initialization(cfg) is not None:
+        raise RuntimeError("Project initialization is incomplete. Rerun qexp project init.")
     version = read_schema_version(cfg)
     if version != SCHEMA_VERSION:
         if version is None:
             raise RuntimeError("qexp root is uninitialized; run qexp init first.")
+        if version == 5:
+            raise RuntimeError(_SCHEMA_5_BRIDGE_ERROR)
         raise RuntimeError(f"Unsupported qexp schema {version!r}; expected schema {SCHEMA_VERSION}.")
-    _read_cpu_lane_capability(cfg, is_required=should_require_cpu_lane)
-    shared_upgrade_journal = shared_paths(cfg.shared_root)["schema"] / "schema6-upgrade.json"
-    if shared_upgrade_journal.exists():
-        upgrade = read_json(shared_upgrade_journal).get("schema6_upgrade", {})
-        if upgrade.get("phase") != "completed":
-            raise RuntimeError("schema-6 upgrade is preparing; run 'qexp admin migrate schema6 status'.")
+    schema_dir = shared_paths(cfg.shared_root)["schema"]
+    _require_completed_bridge_journal(
+        schema_dir / "schema6-upgrade.json",
+        "schema6_upgrade",
+        status_command="qexp admin migrate schema6 status --project PATH",
+    )
+    _require_completed_bridge_journal(
+        schema_dir / "group-ready-members-upgrade.json",
+        "group_ready_members_upgrade",
+        status_command="qexp admin migrate schema6 status --project PATH --group-ready-members",
+    )
+    is_cpu_lane_root(cfg)
+    if not is_task_dependencies_root(cfg):
+        raise RuntimeError(
+            "Project requires task-dependencies-v1. With clients drained, use qqtools 1.3.35 "
+            "to complete schema-6 activation before upgrading to 1.4.0."
+        )
+    if not is_group_ready_members_root(cfg):
+        raise RuntimeError(
+            "Project requires group-ready-members-v1. With clients drained, use qqtools 1.3.35 "
+            "to complete schema-6 activation with --group-ready-members before upgrading to 1.4.0."
+        )
+    is_submission_group_publication_root(cfg, is_required=True)
+    from .runtime.group_discovery.activation import validate_group_service_readiness
+    from .runtime.group_working_set_migration import require_active_index
+
+    require_active_index(cfg.shared_root)
+    validate_group_service_readiness(cfg.shared_root)
     forbidden = {"global", "batches", "resubmit", "resubmit_operations"}
     present = forbidden.intersection(path.name for path in cfg.shared_root.iterdir())
     if present:
@@ -276,15 +336,8 @@ def _validate_root_contract(cfg: RootConfig, *, should_require_cpu_lane: bool) -
     missing_subdirs = sorted(str(path.relative_to(cfg.shared_root)) for path in required_subdirs if not path.exists())
     if missing_subdirs:
         raise RuntimeError(f"qexp schema-6 root is incomplete; missing {missing_subdirs}.")
-
-
-def validate_root_contract(cfg: RootConfig) -> None:
-    _validate_root_contract(cfg, should_require_cpu_lane=True)
-
-
-def validate_legacy_agent_import(cfg: RootConfig) -> None:
-    """Permit only the ownership handoff needed before participant attestation."""
-    _validate_root_contract(cfg, should_require_cpu_lane=False)
+    if require_bridge_completion:
+        _require_bridge_completion(cfg, should_verify_attempt_logs=should_verify_attempt_logs)
 
 
 def ensure_shared_layout(cfg: RootConfig) -> None:
@@ -295,7 +348,6 @@ def ensure_shared_layout(cfg: RootConfig) -> None:
         if name in {
             "lease_policy",
             "notifications",
-            "operations_migration",
             "offer_deadlines_migration",
             "upgrade_journal",
             "upgrade_pause_intent",
@@ -324,43 +376,92 @@ def ensure_machine_layout(cfg: RootConfig) -> None:
         (machine_dir / name).mkdir(parents=True, exist_ok=True)
 
 
+def _initialization_path(cfg: RootConfig) -> Path:
+    return cfg.shared_root / ".initializing-project.json"
+
+
+def pending_initialization(cfg: RootConfig) -> dict[str, Any] | None:
+    try:
+        intent = _read_regular_json(_initialization_path(cfg))
+    except FileNotFoundError:
+        return None
+    if (
+        set(intent) != {"version", "shared_root", "created_at"}
+        or intent.get("version") != 1
+        or intent.get("shared_root") != str(cfg.shared_root)
+        or not isinstance(intent.get("created_at"), str)
+    ):
+        raise RuntimeError("Invalid Project initialization record. Preserve the existing Project.")
+    return intent
+
+
+def _validate_initialization_schema(cfg: RootConfig, version: int | None) -> None:
+    if version == 5:
+        raise RuntimeError(_SCHEMA_5_BRIDGE_ERROR)
+    if version is not None and version != SCHEMA_VERSION:
+        raise RuntimeError(f"Unsupported qexp schema {version!r}; refusing mixed-schema initialization.")
+    if version is None and pending_initialization(cfg) is None:
+        try:
+            has_project_data = any(path.name != "locks" for path in cfg.shared_root.iterdir())
+        except FileNotFoundError:
+            return
+        if has_project_data:
+            raise RuntimeError("qexp Project data exists without a schema version. Preserve the existing Project.")
+
+
 def initialize_shared_root(cfg: RootConfig) -> None:
-    observed = read_schema_version(cfg)
-    if observed is not None and observed != SCHEMA_VERSION:
-        raise RuntimeError(f"Unsupported qexp schema {observed!r}; refusing mixed-schema initialization.")
+    existing = read_schema_version(cfg)
+    _validate_initialization_schema(cfg, existing)
+    if existing == SCHEMA_VERSION and pending_initialization(cfg) is None:
+        validate_root_contract(cfg)
     with schema_lock(cfg.shared_root):
         existing = read_schema_version(cfg)
-        if existing is not None and existing != SCHEMA_VERSION:
-            raise RuntimeError(f"Unsupported qexp schema {existing!r}; refusing mixed-schema initialization.")
-        if existing == SCHEMA_VERSION:
+        _validate_initialization_schema(cfg, existing)
+        intent = pending_initialization(cfg)
+        if existing == SCHEMA_VERSION and intent is None:
             validate_root_contract(cfg)
+        elif intent is None:
+            intent = {"version": 1, "shared_root": str(cfg.shared_root), "created_at": utc_now()}
+            atomic_replace(_initialization_path(cfg), intent)
         ensure_shared_layout(cfg)
-        if existing is None:
+        if intent is not None:
             schema = {
                 "schema": {
                     "name": "qexp-runtime",
                     "version": SCHEMA_VERSION,
                     "minimum_reader_version": SCHEMA_VERSION,
-                    "created_at": utc_now(),
+                    "created_at": intent["created_at"],
                     "required_capabilities": [
                         CPU_LANE_CAPABILITY,
                         TASK_DEPENDENCIES_CAPABILITY,
                         TASK_DEPENDENCIES_V2_CAPABILITY,
                         GROUP_READY_MEMBERS_CAPABILITY,
+                        LOCAL_RECOVERY_CAPABILITY,
+                        GROUP_AUTHORITY_CAPABILITY,
+                        GROUP_SERVICE_CAPABILITY,
                         OBSERVATION_CAPABILITY,
                         SUBMISSION_GROUP_PUBLICATION_CAPABILITY,
                         REGISTRATION_REPLACEMENT_CAPABILITY,
                         GROUP_WORKING_SET_CAPABILITY,
                         IDLE_JOB_ACTIVATION_WRITERS_CAPABILITY,
                     ],
-                    "writer_capabilities": [READY_WRITER_CAPABILITY],
+                    "writer_capabilities": [READY_WRITER_CAPABILITY, CURRENT_READY_WRITER_CAPABILITY],
                 }
             }
             from .runtime.attempt_logs import initialize_empty_log_inventory
+            from .runtime.dependency_projection import initialize_empty_projection
+            from .runtime.group_discovery.activation import initialize_empty_group_service
             from .runtime.group_working_set_migration import initialize_fresh as initialize_group_working_set
 
-            if initialize_empty_log_inventory(cfg.shared_root, project_id(cfg.shared_root)):
-                schema["schema"]["required_capabilities"].append(STANDARD_ATTEMPT_LOGS_CAPABILITY)
+            stable_id = project_id(cfg.shared_root)
+            if not initialize_empty_log_inventory(cfg.shared_root, stable_id):
+                raise RuntimeError("Fresh qexp Project initialization requires an empty Attempt and machine inventory.")
+            schema["schema"]["required_capabilities"].append(STANDARD_ATTEMPT_LOGS_CAPABILITY)
+            identity_path = shared_paths(cfg.shared_root)["project"] / "identity.json"
+            atomic_replace(identity_path, {"project": {"project_id": stable_id, "shared_root": str(cfg.shared_root)}})
+            initialize_empty_projection(cfg)
+            initialize_group_authority(cfg.shared_root, stable_id)
+            initialize_empty_group_service(cfg)
             initialize_group_working_set(cfg.shared_root)
             atomic_replace(_schema_path(cfg), schema)
             from .runtime.upgrade.production import initialize_upgrade_journal_manifest
@@ -378,310 +479,13 @@ def initialize_shared_root(cfg: RootConfig) -> None:
             from .runtime.submission_control import initialize_empty as initialize_submission_control_empty
 
             initialize_submission_control_empty(cfg)
-    ensure_machine_layout(cfg)
-    identity_path = shared_paths(cfg.shared_root)["project"] / "identity.json"
-    if not identity_path.exists():
-        atomic_replace(
-            identity_path, {"project": {"project_id": project_id(cfg.shared_root), "shared_root": str(cfg.shared_root)}}
-        )
+            from .runtime.responsibility_store import DurableIO
+
+            _initialization_path(cfg).unlink()
+            DurableIO().sync_directory(cfg.shared_root, "project_initialized")
     policy_path = shared_paths(cfg.shared_root)["lease_policy"]
     if not policy_path.exists():
         atomic_replace(policy_path, default_lease_policy_document())
-    if is_task_dependencies_v2_root(cfg):
-        from .runtime.dependency_projection import initialize_empty_projection
-
-        initialize_empty_projection(cfg)
-
-
-def migrate_schema5_to_schema6(cfg: RootConfig) -> None:
-    """Hard-cut a drained schema-5 root to schema-6 lease semantics."""
-    migration_lock = cfg.shared_root.parent / f".{cfg.shared_root.name}.schema6-migration.lock"
-    with exclusive(migration_lock):
-        if _recover_parked_schema5_root(cfg):
-            return
-        with schema_lock(cfg.shared_root, blocking=False) as acquired:
-            if not acquired:
-                raise RuntimeError("schema migration cannot start while another schema writer is active.")
-        _migrate_schema5_to_schema6_locked(cfg)
-
-
-def _migrate_schema5_to_schema6_locked(cfg: RootConfig) -> None:
-    journal = _migration_journal_path(cfg)
-    if journal.exists():
-        plan = _read_migration_plan(cfg)
-        phase = plan["migration"]["phase"]
-        if phase == "staging":
-            # The source root is untouched. Keep the incomplete stage for forensics, then retry.
-            journal.unlink()
-            fsync_directory(journal.parent)
-        elif phase == "ready_to_promote":
-            _promote_staged_root(cfg, plan)
-            return
-        elif phase == "committed":
-            _validate_root_contract(cfg, should_require_cpu_lane=False)
-            return
-        else:
-            raise RuntimeError(f"schema migration cannot resume journal phase {phase!r}.")
-    path = _schema_path(cfg)
-    if not path.exists():
-        raise RuntimeError("qexp root is uninitialized; cannot migrate.")
-    version = read_json(path).get("schema", {}).get("version")
-    if version == SCHEMA_VERSION:
-        _validate_root_contract(cfg, should_require_cpu_lane=False)
-        return
-    if version != 5:
-        raise RuntimeError(f"schema migration supports only schema 5, got {version!r}.")
-    blockers = _migration_blockers(cfg)
-    if blockers:
-        raise RuntimeError(
-            "schema-6 migration requires no active claims or runtime evidence; blockers: " + ", ".join(blockers)
-        )
-    _stage_and_promote_schema6_root(cfg)
-
-
-def _migration_blockers(cfg: RootConfig) -> list[str]:
-    """Return all authority evidence that prevents a destructive protocol cutover."""
-    blockers: list[str] = []
-    for task_path in shared_paths(cfg.shared_root)["tasks"].glob("*.json"):
-        task = read_json(task_path).get("task", {})
-        phase = task.get("state", {}).get("projection")
-        if task.get("claim_control", {}).get("active_claim") or phase in {"running", "blocked"}:
-            blockers.append(f"task:{task_path.stem}:{phase}")
-    active_attempt_phases = {"claimed", "starting", "running", "orphaned"}
-    for task_dir in shared_paths(cfg.shared_root)["attempts"].glob("*"):
-        if not task_dir.is_dir():
-            continue
-        for attempt_path in task_dir.glob("*.json"):
-            phase = read_json(attempt_path).get("attempt", {}).get("phase")
-            if phase in active_attempt_phases:
-                blockers.append(f"attempt:{task_dir.name}:{attempt_path.stem}:{phase}")
-    for operation_path in shared_paths(cfg.shared_root)["submissions"].glob("*.json"):
-        state = read_json(operation_path).get("submission", {}).get("state")
-        if state not in {"committed", "aborted"}:
-            blockers.append(f"submission:{operation_path.stem}:{state}")
-    for name in ("group_control", "cleanup", "availability", "claim_pending"):
-        directory = shared_paths(cfg.shared_root)[name]
-        if directory.exists() and any(path.is_file() for path in directory.iterdir()):
-            blockers.append(f"shared_runtime_evidence:{directory.name}")
-    for name in ("active", "provisional", "processes", "registrations", "launch_intents", "termination_decisions"):
-        directory = local_paths(cfg.runtime_root)[name]
-        if name == "processes" and directory.exists():
-            from .legacy_runner_evidence import is_drained_runner_manifest
-
-            for manifest in directory.iterdir():
-                if not is_drained_runner_manifest(cfg, manifest, cfg.machine_name):
-                    blockers.append(f"runtime_evidence:processes:{manifest.stem}")
-        elif directory.exists() and any(directory.iterdir()):
-            blockers.append(f"runtime_evidence:{directory.name}")
-    return blockers
-
-
-def _migration_journal_path(cfg: RootConfig) -> Path:
-    return cfg.shared_root.parent / f".{cfg.shared_root.name}.schema6-migration.json"
-
-
-def _tree_manifest(root: Path) -> list[dict[str, Any]]:
-    """Create a stable content manifest and reject inputs unsafe to clone as authority state."""
-    if root.is_symlink() or not root.is_dir():
-        raise RuntimeError("schema migration requires a real root directory.")
-    entries: list[dict[str, Any]] = []
-    for item in sorted(root.rglob("*")):
-        relative = item.relative_to(root).as_posix()
-        if item.is_symlink():
-            raise RuntimeError(f"schema migration rejects symbolic link: {relative}")
-        if item.is_dir():
-            entries.append({"path": relative, "kind": "directory"})
-            continue
-        if not item.is_file():
-            raise RuntimeError(f"schema migration rejects non-regular entry: {relative}")
-        digest = hashlib.sha256()
-        with item.open("rb") as handle:
-            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-                digest.update(chunk)
-        entries.append({"path": relative, "kind": "file", "sha256": digest.hexdigest(), "size": item.stat().st_size})
-    return entries
-
-
-def _stage_and_promote_schema6_root(cfg: RootConfig) -> None:
-    """Build and validate a complete replacement root before the recoverable cutover."""
-    token = uuid.uuid4().hex
-    stage_parent = cfg.shared_root.parent / f"{cfg.shared_root.name}.schema6-stage-{token}"
-    stage = stage_parent / cfg.shared_root.name
-    backup = cfg.shared_root.parent / f"{cfg.shared_root.name}.schema5-backup-{token}"
-    journal = _migration_journal_path(cfg)
-    if journal.exists():
-        raise RuntimeError(f"schema migration journal already exists: {journal}; recover it before retrying.")
-    source_manifest = _tree_manifest(cfg.shared_root)
-    plan = {
-        "migration": {
-            "from_schema": 5,
-            "to_schema": SCHEMA_VERSION,
-            "source_root": str(cfg.shared_root),
-            "stage_root": str(stage),
-            "backup_root": str(backup),
-            "source_manifest": source_manifest,
-            "phase": "staging",
-            "created_at": utc_now(),
-        }
-    }
-    atomic_replace(journal, plan)
-    shutil.copytree(cfg.shared_root, stage, symlinks=True)
-    if _tree_manifest(stage) != source_manifest:
-        raise RuntimeError("schema migration source changed during staging.")
-    _rewrite_staged_root(cfg, stage)
-    _fsync_tree(stage)
-    plan["migration"]["stage_manifest"] = _tree_manifest(stage)
-    plan["migration"]["phase"] = "ready_to_promote"
-    atomic_replace(journal, plan)
-
-    _promote_staged_root(cfg, plan)
-
-
-def _read_migration_plan(cfg: RootConfig) -> dict[str, Any]:
-    plan = read_json(_migration_journal_path(cfg))
-    migration = plan.get("migration")
-    if not isinstance(migration, dict):
-        raise RuntimeError("schema migration journal is malformed.")
-    for field in ("source_root", "stage_root", "backup_root", "phase"):
-        if not isinstance(migration.get(field), str):
-            raise RuntimeError("schema migration journal is malformed.")
-    if Path(migration["source_root"]) != cfg.shared_root:
-        raise RuntimeError("schema migration journal targets a different root.")
-    stage = Path(migration["stage_root"])
-    backup = Path(migration["backup_root"])
-    token = backup.name.removeprefix(f"{cfg.shared_root.name}.schema5-backup-")
-    if (
-        not token.isascii()
-        or not token.isalnum()
-        or backup != cfg.shared_root.parent / f"{cfg.shared_root.name}.schema5-backup-{token}"
-        or stage != cfg.shared_root.parent / f"{cfg.shared_root.name}.schema6-stage-{token}" / cfg.shared_root.name
-        or stage.parent.is_symlink()
-        or stage.is_symlink()
-        or backup.is_symlink()
-    ):
-        raise RuntimeError("schema migration journal contains an unsafe sibling path.")
-    return plan
-
-
-def _recover_parked_schema5_root(cfg: RootConfig) -> bool:
-    """Complete the only crash window where the canonical root is temporarily absent."""
-    journal = _migration_journal_path(cfg)
-    if not journal.exists():
-        return False
-    plan = _read_migration_plan(cfg)
-    migration = plan["migration"]
-    if migration["phase"] not in {"ready_to_promote", "source_parked"}:
-        return False
-    stage = Path(migration["stage_root"])
-    backup = Path(migration["backup_root"])
-    if migration["phase"] == "ready_to_promote" and not backup.exists():
-        return False
-    if not backup.is_dir() or backup.is_symlink() or _tree_manifest(backup) != migration.get("source_manifest"):
-        raise RuntimeError("schema migration recovery cannot verify the parked source.")
-    # Either rename may already be durable while the journal still records the preceding phase.
-    if cfg.shared_root.exists() == stage.exists():
-        raise RuntimeError("schema migration recovery found inconsistent parked-root state.")
-    candidate = stage if stage.exists() else cfg.shared_root
-    if not candidate.is_dir() or candidate.is_symlink() or _tree_manifest(candidate) != migration.get("stage_manifest"):
-        raise RuntimeError("schema migration recovery cannot verify the staged root.")
-    if candidate == stage:
-        os.rename(stage, cfg.shared_root)
-    fsync_directory(cfg.shared_root.parent)
-    plan["migration"]["phase"] = "committed"
-    atomic_replace(journal, plan)
-    _validate_root_contract(cfg, should_require_cpu_lane=False)
-    return True
-
-
-def _promote_staged_root(cfg: RootConfig, plan: dict[str, Any]) -> None:
-    migration = plan["migration"]
-    stage = Path(migration["stage_root"])
-    backup = Path(migration["backup_root"])
-    if not stage.is_dir() or backup.exists():
-        raise RuntimeError("schema migration staging root or backup target is invalid.")
-    if _tree_manifest(stage) != migration.get("stage_manifest"):
-        raise RuntimeError("schema migration staged root no longer matches its verified manifest.")
-    if _tree_manifest(cfg.shared_root) != migration.get("source_manifest"):
-        raise RuntimeError("schema migration source changed after staging; preserve both roots for recovery.")
-    os.rename(cfg.shared_root, backup)
-    fsync_directory(cfg.shared_root.parent)
-    migration["phase"] = "source_parked"
-    atomic_replace(_migration_journal_path(cfg), plan)
-    os.rename(stage, cfg.shared_root)
-    fsync_directory(cfg.shared_root.parent)
-    migration["phase"] = "committed"
-    atomic_replace(_migration_journal_path(cfg), plan)
-
-
-def _rewrite_staged_root(cfg: RootConfig, stage: Path) -> None:
-    """Normalize schema-5 records in an unreachable staging root."""
-    for record_path in stage.rglob("*.json"):
-        record = read_json(record_path)
-        if isinstance(record.get("meta"), dict):
-            record["meta"]["schema_version"] = SCHEMA_VERSION
-        if "task" in record:
-            _normalize_staged_task(record)
-        if "attempt" in record:
-            from .legacy_standard_logs import convert_staged_standard_log
-
-            convert_staged_standard_log(cfg, stage, record["attempt"])
-            _normalize_staged_attempt(record)
-        atomic_replace(record_path, record)
-    staged_cfg = RootConfig(stage, stage.parent, cfg.machine_name, cfg.runtime_root)
-    ensure_shared_layout(staged_cfg)
-    policy_path = shared_paths(stage)["lease_policy"]
-    if not policy_path.exists():
-        atomic_replace(policy_path, default_lease_policy_document())
-    atomic_replace(
-        _schema_path(staged_cfg),
-        {
-            "schema": {
-                "name": "qexp-runtime",
-                "version": SCHEMA_VERSION,
-                "minimum_reader_version": SCHEMA_VERSION,
-                "created_at": utc_now(),
-            }
-        },
-    )
-    _validate_root_contract(staged_cfg, should_require_cpu_lane=False)
-    _validate_staged_records(stage)
-
-
-def _normalize_staged_task(record: dict[str, Any]) -> None:
-    task = record["task"]
-    control = task.setdefault("control", {})
-    control.setdefault("cleanup_operation_id", None)
-    control.setdefault("cleanup_state", None)
-    runtime = task.setdefault("placement_runtime", {})
-    runtime.setdefault("offer_clock_evidence", None)
-
-
-def _normalize_staged_attempt(record: dict[str, Any]) -> None:
-    attempt = record["attempt"]
-    attempt.setdefault("authority_mode", "legacy_migrated")
-    attempt.setdefault("lease", {}).setdefault("clock_evidence", None)
-
-
-def _validate_staged_records(stage: Path) -> None:
-    for task_path in shared_paths(stage)["tasks"].glob("*.json"):
-        TaskRecord.from_dict(read_json(task_path))
-    for task_dir in shared_paths(stage)["attempts"].glob("*"):
-        if task_dir.is_dir():
-            for attempt_path in task_dir.glob("*.json"):
-                AttemptRecord.from_dict(read_json(attempt_path))
-
-
-def _fsync_tree(root: Path) -> None:
-    """Make the migration backup durable before the schema commit point."""
-    directories = [root]
-    for path in sorted(root.rglob("*")):
-        if path.is_file():
-            with path.open("rb") as handle:
-                os.fsync(handle.fileno())
-        elif path.is_dir():
-            directories.append(path)
-    for path in directories:
-        fsync_directory(path)
 
 
 def load_machine_record(cfg: RootConfig) -> dict[str, Any] | None:
@@ -701,7 +505,7 @@ def load_machine_registration(cfg: RootConfig) -> dict[str, Any] | None:
 
 
 def save_machine_registration(cfg: RootConfig, record: dict[str, Any]) -> None:
-    """Publish a current-protocol registration after any source conversion."""
+    """Publish a current-protocol registration with its required writer fence."""
     registration = record.get("registration")
     if (
         not isinstance(registration, dict)
@@ -709,15 +513,11 @@ def save_machine_registration(cfg: RootConfig, record: dict[str, Any]) -> None:
         or registration["version"] != TARGET_REGISTRATION_VERSION
         or type(registration.get("protocol_version")) is not int
         or registration["protocol_version"] != TARGET_REGISTRATION_VERSION
-        or registration.get("registration_protocol") not in REGISTRATION_PROTOCOLS
+        or registration.get("registration_protocol") != REGISTRATION_PROTOCOL
     ):
-        raise ValueError("Registration writes require the current replacement protocol; convert the source first.")
-    # Replacement and rollback can construct a new document for the same
-    # logical name. Retain its irreversible writer floor, including retirement.
-    if registration["registration_protocol"] != BRIDGE_REGISTRATION_PROTOCOL:
-        current = load_machine_registration(cfg)
-        if current and current["registration"].get("registration_protocol") == BRIDGE_REGISTRATION_PROTOCOL:
-            record = {**record, "registration": {**registration, "registration_protocol": BRIDGE_REGISTRATION_PROTOCOL}}
+        raise ValueError(
+            "Registration writes require the current replacement protocol. Complete registration on qqtools 1.3.35."
+        )
     atomic_replace(machine_registration_path(cfg.shared_root, cfg.machine_name), record)
 
 
@@ -733,6 +533,7 @@ def load_root_config(
     runtime_root: str | Path | None = None,
     *,
     require_initialized: bool = False,
+    require_bridge_completion: bool = True,
 ) -> RootConfig:
     shared_root = Path(shared_root).expanduser().resolve()
     cfg = RootConfig(
@@ -744,7 +545,7 @@ def load_root_config(
         else Path.home() / ".qqtools" / "qexp-runtime" / project_id(shared_root) / machine_name,
     )
     if require_initialized:
-        validate_root_contract(cfg)
+        validate_root_contract(cfg, require_bridge_completion=require_bridge_completion)
     return cfg
 
 
@@ -799,7 +600,3 @@ def shared_attempt_log_path(cfg: RootConfig, task_id: str, attempt_id: str) -> P
     path = shared_log_path(cfg.shared_root, task_id, attempt_id)
     path.parent.mkdir(parents=True, exist_ok=True)
     return path
-
-
-def runtime_pid_path(cfg: RootConfig) -> Path:
-    return cfg.runtime_root / "agent" / "agent.pid"

@@ -174,7 +174,7 @@ def test_build_backfills_legacy_task_and_activates_atomically(tmp_path: Path) ->
     assert record["state"] == "active"
     assert record["build"]["watermark"]["task_count"] == 1
     assert record["build"]["processed"] == 1
-    assert schema["writer_capabilities"] == [READY_WRITER_CAPABILITY]
+    assert schema["writer_capabilities"] == [READY_WRITER_CAPABILITY, "ready-v2"]
     assert rebuilt.ready_generation == 1
     assert classify_ready_marker(cfg, _ready_reference(cfg, rebuilt)).classification == "claimable"
 

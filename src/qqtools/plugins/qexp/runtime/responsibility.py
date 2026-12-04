@@ -301,17 +301,7 @@ class ResponsibilityReader:
                         if traversal is self._traversal:
                             self._result_active_error = True
                         continue
-                    for entry in entries:
-                        if "legacy_source" in entry and entry.get("cleanup_receipt") is None:
-                            from .responsibility_import import refresh_legacy_inbox
-
-                            try:
-                                refresh_legacy_inbox(ledger, self.runtime_root, entry["identity"])
-                            except _ERRORS as exc:
-                                self._error = exc
-                                if traversal is self._traversal:
-                                    self._result_active_error = True
-                        self._result.append(entry)
+                    self._result.extend(entries)
                 self._result_initial_complete = (
                     self._result_mode == "primary"
                     and not self._result_active_error

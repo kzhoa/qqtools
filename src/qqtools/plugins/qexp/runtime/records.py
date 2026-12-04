@@ -6,7 +6,7 @@ import hashlib
 import json
 import re
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -301,7 +301,7 @@ class TaskRecord:
             group_membership_sequence=task.get("group_membership_sequence"),
             submission_operation_id=task.get("submission_operation_id"),
             name=task.get("name"),
-            depends_on_task_ids=task.get("depends_on_task_ids", []),
+            depends_on_task_ids=task.get("depends_on_task_ids"),
             ready_generation=task.get("ready_generation", 0),
             spec=TaskSpec(**spec_value),
             placement_policy=task["placement_policy"],

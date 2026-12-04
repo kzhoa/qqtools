@@ -24,12 +24,12 @@ from typing import Any, Iterator
 from ..config_types import RootConfig
 from ..infrastructure.host import host_instance_id as _host_instance_id
 from ..layout import load_machine_record, load_machine_registration, load_root_config
-from ..runtime.authority_scan import EvidenceScan, is_path_present, iter_evidence_files, validate_evidence_path
+from ..runtime.authority_scan import EvidenceScan, is_path_present, iter_evidence_files
 from ..runtime.group_discovery.session_owner import GroupSourceOwner
 from ..runtime.locks import exclusive, shared
 from ..runtime.paths import local_paths, machine_project_paths, machine_runtime_paths, shared_paths
 from ..runtime.records import utc_now
-from ..runtime.store import atomic_replace, iter_json, read_json
+from ..runtime.store import atomic_replace, read_json
 from ..runtime.work_budget import AdaptiveBatchSizer
 from .activation_consumer_retirement import ActivationConsumerRetirements
 from .activation_wake import ActivationWakeFence
@@ -37,23 +37,10 @@ from .bindings import ProjectBinding
 from .dispatch_probe import PrimaryProbeSession
 from .identity import MachineRuntimeUninitializedError, load_identity_record, require_fresh_runtime
 from .launch_handoff_state import LaunchHandoffState
-from .registration import (
-    RECOVERY_REGISTRATION_PROTOCOL,
-    RECOVERY_REGISTRATION_VERSION,
-    REGISTRATION_VERSION,
-    REGISTRY_VERSION,
-    MachineRegistration,
-)
+from .registration import MachineRegistration
 from .working_set import BindingWorkingSet
 
 MACHINE_RUNTIME_ENV = "QEXP_MACHINE_RUNTIME_ROOT"
-LEGACY_AGENT_EVIDENCE = (
-    "processes",
-    "termination_decisions",
-    "wrappers",
-    "authority_diagnostics",
-)
-LEGACY_RUNNER_INBOX = ("registrations", "observations", "launch_intents", "events")
 
 
 class ProjectBindingRequiredError(ValueError):
@@ -652,14 +639,12 @@ class MachineRuntime:
         *,
         enabled: bool = True,
         adopt_existing: bool = False,
-        is_legacy_import: bool = False,
     ) -> tuple[ProjectBinding, bool]:
         return self.registration.ensure_binding(
             shared_root,
             machine_name,
             enabled=enabled,
             adopt_existing=adopt_existing,
-            is_legacy_import=is_legacy_import,
         )
 
     def _recover_removed_consumer_locked(
@@ -866,20 +851,18 @@ class MachineRuntime:
         *,
         enabled: bool = True,
         adopt_existing: bool = False,
-        is_legacy_import: bool = False,
     ) -> ProjectBinding:
         binding, is_added = self.ensure_binding(
             shared_root,
             machine_name,
             enabled=enabled,
             adopt_existing=adopt_existing,
-            is_legacy_import=is_legacy_import,
         )
         if not is_added:
             raise ValueError(f"project {binding.project_id!r} is already registered.")
         return binding
 
-    def _legacy_evidence_roots(self, binding: ProjectBinding) -> tuple[dict[str, Path], dict[str, Path]] | None:
+    def _legacy_evidence_paths(self, binding: ProjectBinding) -> dict[str, Path] | None:
         migration_path = self.migration_path(binding.project_id)
         if not is_path_present(migration_path):
             return None
@@ -891,82 +874,7 @@ class MachineRuntime:
         if not source_root.is_absolute():
             raise RuntimeError("migration legacy source must be an absolute runtime path")
         source_root = source_root.resolve()
-        return {"root": source_root, **local_paths(source_root)}, self.project_paths(binding.project_id)
-
-    def _move_legacy_evidence(
-        self,
-        binding: ProjectBinding,
-        names: tuple[str, ...],
-        *,
-        is_destination_authoritative: bool,
-    ) -> None:
-        roots = self._legacy_evidence_roots(binding)
-        if roots is None:
-            return
-        source_paths, destination_paths = roots
-        from ..runtime.responsibility_capture import CaptureBusy, capture_cleanup_guard
-        from ..runtime.responsibility_import import RECORD_KEYS, move_legacy_record
-        from ..runtime.responsibility_store import DurableIO
-
-        with capture_cleanup_guard(source_paths["root"], destination_paths["root"]) as can_cleanup:
-            if not can_cleanup:
-                raise CaptureBusy("legacy evidence import is blocked by writer capture")
-            for name in names:
-                source_root = source_paths[name]
-                for path in sorted(iter_evidence_files(source_root, recursive=True)):
-                    destination = destination_paths[name] / path.relative_to(source_root)
-                    validate_evidence_path(destination, self.root)
-                    if name in RECORD_KEYS:
-                        move_legacy_record(
-                            destination_paths["root"],
-                            source_paths["root"],
-                            name,
-                            path,
-                            destination,
-                            is_destination_authoritative=is_destination_authoritative,
-                        )
-                        continue
-                    if not validate_evidence_path(path, source_paths["root"]):
-                        continue
-                    source_value = read_json(path)
-                    if validate_evidence_path(destination, self.root):
-                        if not is_destination_authoritative and read_json(destination) != source_value:
-                            raise RuntimeError(f"legacy evidence conflicts during migration: {destination}")
-                    else:
-                        atomic_replace(destination, source_value)
-                    for directory in destination.resolve().parents:
-                        DurableIO().sync_directory(directory, "legacy_event_destination")
-                    DurableIO().delete(path)
-
-    def import_legacy_evidence(self, binding: ProjectBinding) -> None:
-        """Move evidence whose only writer was the stopped legacy agent."""
-        self._move_legacy_evidence(
-            binding,
-            LEGACY_AGENT_EVIDENCE + LEGACY_RUNNER_INBOX,
-            is_destination_authoritative=True,
-        )
-
-    def drain_legacy_runner_evidence(self, binding: ProjectBinding) -> None:
-        """Move late immutable records written by a runner launched before migration."""
-        from .recovery_discovery import read_binding_capture
-
-        proof = read_binding_capture(self, binding)
-        names = LEGACY_RUNNER_INBOX
-        if proof is not None:
-            # Captured Attempt inboxes are refreshed by direct membership paths.
-            # Events have their own pending outbox and are not capture members.
-            if proof["legacy_source"] is None:
-                return
-            names = ("events",)
-            events = local_paths(Path(proof["legacy_source"]))["events"]
-            with closing(iter_evidence_files(events, recursive=True)) as pending:
-                if next(pending, None) is None:
-                    return
-        self._move_legacy_evidence(
-            binding,
-            names,
-            is_destination_authoritative=False,
-        )
+        return {"root": source_root, **local_paths(source_root)}
 
     def _find_binding(self, bindings: list[ProjectBinding], identifier: str | Path) -> ProjectBinding:
         candidate = str(identifier)
@@ -1024,12 +932,12 @@ class MachineRuntime:
                 project_root = self.project_paths(binding.project_id)["root"]
                 has_migration = is_path_present(self.migration_path(binding.project_id))
                 try:
-                    roots = self._legacy_evidence_roots(binding) if has_migration else None
+                    source_paths = self._legacy_evidence_paths(binding) if has_migration else None
                 except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError) as exc:
                     raise RuntimeError(
                         "cannot remove project with active local evidence: legacy_migration_unavailable"
                     ) from exc
-                capture_roots = [project_root] if roots is None else [project_root, roots[0]["root"]]
+                capture_roots = [project_root] if source_paths is None else [project_root, source_paths["root"]]
                 initialization_lock = project_root / "locks" / "responsibility-initialize.lock"
                 # A background worker may have passed its binding check before
                 # disable. Let its bounded Ledger initialization finish before
@@ -1130,13 +1038,13 @@ class MachineRuntime:
                     raise ValueError("migration has no absolute legacy source")
                 if migration.get("state") != "active":
                     yield "legacy_migration_incomplete"
-                roots = self._legacy_evidence_roots(binding)
-                if roots is None:
+                source_paths = self._legacy_evidence_paths(binding)
+                if source_paths is None:
                     raise ValueError("migration has no legacy source")
                 sources.append(
                     (
                         "legacy:",
-                        roots[0],
+                        source_paths,
                         (
                             *evidence_names,
                             "events",
@@ -1314,7 +1222,10 @@ class MachineRuntime:
                             record_path.parent.name,
                         ]
                     )
-                    raise ValueError(f"legacy project metadata detected; run '{command}'.")
+                    raise ValueError(
+                        "legacy project metadata detected. Select the released qqtools 1.3.35 "
+                        f"bridge and run '{command}'. Upgrade to 1.4.0 after verifying the migration."
+                    )
             raise ProjectBindingRequiredError(
                 f"no local project binding exists for {root}; run 'qexp project register {root}'."
             )
@@ -1347,7 +1258,10 @@ class MachineRuntime:
                     binding.machine_name,
                 ]
             )
-            raise ValueError(f"legacy project metadata detected; run '{command}'.")
+            raise ValueError(
+                "legacy project metadata detected. Select the released qqtools 1.3.35 bridge and "
+                f"run '{command}'. Upgrade to 1.4.0 after verifying the migration."
+            )
         return binding
 
     def verified_execution_context(self, shared_root: str | Path) -> ExecutionContext:

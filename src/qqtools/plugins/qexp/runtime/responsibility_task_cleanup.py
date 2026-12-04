@@ -18,7 +18,7 @@ from .responsibility_cleanup import (
     has_final_observation,
     writers_are_quiescent,
 )
-from .responsibility_import import RECORD_KEYS, recovery_locator
+from .responsibility_evidence import RECORD_KEYS, recovery_locator
 from .responsibility_store import BUCKETS, Conflict, Ledger
 from .store import read_json
 from .tasks import load_task

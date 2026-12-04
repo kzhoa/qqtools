@@ -5,6 +5,7 @@ import shlex
 
 import pytest
 
+from qqtools.plugins.qexp import layout
 from qqtools.plugins.qexp.agent import takeover_intent, takeover_requests
 from qqtools.plugins.qexp.agent.context import MachineRuntime
 from qqtools.plugins.qexp.agent.project_takeover import (
@@ -42,7 +43,7 @@ def preview(runtime, project, target="g2", *, global_args=()):
             "--machine-runtime-root",
             str(runtime.root),
             *global_args,
-            "project",
+            "admin",
             "takeover",
             str(project),
             "--machine",
@@ -83,7 +84,7 @@ def test_expired_target_preview_and_status_discovery_are_read_only(enrolled, cap
         "qexp",
         "--machine-runtime-root",
         str(runtime.root),
-        "project",
+        "admin",
         "takeover",
         str(project),
         "--help",
@@ -169,9 +170,9 @@ def test_named_target_is_required_explicitly(enrolled, capsys):
             [
                 "--machine-runtime-root",
                 str(runtime.root),
-                "--machine",
-                "g2",
-                "project",
+                "--expect-machine",
+                "global-name",
+                "admin",
                 "takeover",
                 str(project),
                 "--plan",
@@ -212,16 +213,14 @@ def test_global_assertion_is_independent_of_the_named_target(enrolled, capsys):
     assert result["blockers"][0]["code"] == "target_registration_eligible"
 
 
-def test_preview_uses_durable_project_identity(tmp_path, capsys):
+def test_preview_uses_durable_project_identity(tmp_path, monkeypatch, capsys):
     project = tmp_path / "project"
-    initialize_project(project)
     shared_root = project / ".qexp"
-    identity_path = shared_root / "project" / "identity.json"
-    document = json.loads(identity_path.read_bytes())
     project_id = "b0ae06daa2ce4b67"
-    assert document["project"]["project_id"] != project_id
-    document["project"]["project_id"] = project_id
-    atomic_replace(identity_path, document)
+    with monkeypatch.context() as setup:
+        setup.setattr(layout, "project_id", lambda _root: project_id)
+        initialize_project(project)
+    assert layout.project_id(shared_root) != project_id
     runtime = MachineRuntime(tmp_path / "machine")
     previous = MachineRuntime(tmp_path / "previous")
     initialize_machine(runtime, "g3")

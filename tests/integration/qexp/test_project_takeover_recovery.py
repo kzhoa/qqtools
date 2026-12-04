@@ -37,7 +37,7 @@ def invoke(operation, capsys, cursor=None):
     argv = [
         "--machine-runtime-root",
         str(runtime.root),
-        "project",
+        "admin",
         "takeover",
         str(project),
         "--machine",

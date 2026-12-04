@@ -1100,7 +1100,7 @@ def _persist_operation(cfg: RootConfig, operation: dict[str, Any], control: dict
     if isinstance(group_name, str) and group_name:
         from ..runtime.group_discovery.discovery import publish_group_locator_for_transition
 
-        # QQTOOLS-COMPAT-0017: every durable control progress/retry update
+        # every durable control progress/retry update
         # refreshes its locator before replacing the active operation.
         publish_group_locator_for_transition(cfg, group_name, "control", "group_operation")
         if control.get("state") in {"completed", "superseded"}:

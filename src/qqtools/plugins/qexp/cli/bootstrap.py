@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shlex
 import socket
 import sys
 from collections.abc import Callable
@@ -10,7 +11,7 @@ from pathlib import Path
 from typing import TextIO
 
 from ..agent.config import load_agent_config
-from ..agent.context import LEGACY_AGENT_EVIDENCE, MachineRuntime, _effective_runtime_id
+from ..agent.context import MachineRuntime, _effective_runtime_id
 from ..agent.identity import MachineRuntimeIdentityError, load_identity_record
 from ..agent.inventory import load_inventory
 from ..agent.setup import (
@@ -79,9 +80,6 @@ def _has_runtime_residue(runtime: MachineRuntime) -> bool:
     root = runtime.root
     if not root.exists():
         return False
-    for name in LEGACY_AGENT_EVIDENCE:
-        if (root / name).exists() or (root / name).is_symlink():
-            return True
     try:
         return any(root.iterdir())
     except OSError:
@@ -108,14 +106,14 @@ def _ensure_machine_initialized(
             raise CliOperationalError(
                 f"MachineRuntime identity at {runtime.root} is damaged or incomplete: {exc}",
                 code="damaged_machine_runtime",
-                next_action="qexp admin repair identity --dry-run",
+                next_action="qexp admin check --identity",
             ) from exc
 
     if _has_runtime_residue(runtime):
         raise CliOperationalError(
             f"MachineRuntime directory {runtime.root} contains residual or legacy data; refusing automatic initialization.",
             code="residual_machine_runtime",
-            next_action="qexp admin repair identity --dry-run",
+            next_action="qexp admin check --identity",
         )
 
     if not interactive:
@@ -143,6 +141,49 @@ def _has_legacy_project_markers(project_dir: Path) -> bool:
     return any(
         (project_dir / marker).exists() or (project_dir / marker).is_symlink() for marker in _LEGACY_PROJECT_MARKERS
     )
+
+
+def require_project_log_readiness(
+    shared_root: Path, runtime_root: Path, *, allow_current_log_incident: bool = False
+) -> None:
+    from ..runtime.attempt_logs import log_admission_status
+
+    readiness = log_admission_status(shared_root)
+    if readiness.get("reason") == "current_attempt_log_unavailable":
+        if allow_current_log_incident:
+            return
+        command = shlex.join(
+            [
+                "qexp",
+                "admin",
+                "check",
+                "--project",
+                str(shared_root.parent),
+                "--machine-runtime-root",
+                str(runtime_root),
+            ]
+        )
+        raise CliUsageError(
+            f"A current Attempt log is unavailable. Run {command} to identify the Attempt and restore its canonical log. "
+            "Verify the inventory with the released 1.3.35 bridge before admitting new work."
+        )
+    if readiness["state"] != "ready":
+        command = shlex.join(
+            [
+                "qexp",
+                "admin",
+                "upgrade",
+                "status",
+                "--project",
+                str(shared_root.parent),
+                "--machine-runtime-root",
+                str(runtime_root),
+            ]
+        )
+        raise CliUsageError(
+            f"Project Attempt log readiness is unverified ({readiness['reason']}). Run {command}. "
+            "For bridge-only historical logs, complete the migration with the released qqtools 1.3.35 bridge."
+        )
 
 
 def maybe_bootstrap_for_porcelain(
@@ -211,7 +252,17 @@ def maybe_bootstrap_for_porcelain(
         raise CliOperationalError(
             f"Project at {shared_root.parent} has damaged or legacy metadata: {exc}",
             code="damaged_project",
-            next_action=f"qexp admin migrate schema --to-schema 6 --project {shared_root.parent}",
+            next_action=shlex.join(
+                (
+                    "qexp",
+                    "--machine-runtime-root",
+                    str(runtime.root),
+                    "admin",
+                    "check",
+                    "--project",
+                    str(shared_root.parent),
+                )
+            ),
         ) from exc
 
     if runtime.paths["replacement_transaction"].exists() or runtime.paths["registration_transaction"].exists():
@@ -239,6 +290,7 @@ def maybe_bootstrap_for_porcelain(
             f"Project directory {shared_root.parent} is not writable.",
             code="project_not_writable",
         )
+    require_project_log_readiness(shared_root, runtime.root)
     confirmed = _ask_yes_no(
         f"Project at {shared_root.parent} is not registered on {machine_name}. Register it now? [Y/n] ",
         default_yes=True,

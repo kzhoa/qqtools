@@ -58,8 +58,6 @@ def _viewer_command(cfg, runtime: MachineRuntime, *args: str) -> list[str]:
         "qqtools.plugins.qexp.cli",
         "--project",
         str(cfg.shared_root),
-        "--machine",
-        cfg.machine_name,
         "--runtime-root",
         str(cfg.runtime_root),
         "--machine-runtime-root",
@@ -83,7 +81,7 @@ def _start_watch(command: list[str], env: dict[str, str]) -> tuple[subprocess.Po
     return process, master
 
 
-def test_independent_viewers_do_not_control_training_and_default_viewers_exit_terminal(
+def test_independent_viewers_do_not_control_training_and_default_viewers_follow_retries_after_terminal(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     checkout_subprocess_env,
@@ -136,7 +134,7 @@ def test_independent_viewers_do_not_control_training_and_default_viewers_exit_te
         )
 
         log_viewer = subprocess.Popen(
-            _viewer_command(cfg, runtime, "task", "logs", task.task_id, "--follow", "--interval-seconds", "1"),
+            _viewer_command(cfg, runtime, "logs", task.task_id, "--follow", "--interval", "1"),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -148,7 +146,7 @@ def test_independent_viewers_do_not_control_training_and_default_viewers_exit_te
         live_log = bytearray()
 
         watch_viewer, live_watch_fd = _start_watch(
-            _viewer_command(cfg, runtime, "task", "show", task.task_id, "--watch", "--interval-seconds", "1"),
+            _viewer_command(cfg, runtime, "show", task.task_id, "--watch", "--interval", "1"),
             env,
         )
         live_watch = bytearray()
@@ -169,26 +167,34 @@ def test_independent_viewers_do_not_control_training_and_default_viewers_exit_te
         finish.touch()
         _wait_for(lambda: load_task(cfg, task.task_id).state["projection"] == "succeeded", "terminal truth")
 
-        terminal_logs = subprocess.run(
-            _viewer_command(cfg, runtime, "task", "logs", task.task_id, "--follow", "--interval-seconds", "1"),
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
+        log_viewer = subprocess.Popen(
+            _viewer_command(cfg, runtime, "logs", task.task_id, "--follow", "--interval", "1"),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             env=env,
-            timeout=10,
-            check=False,
+            start_new_session=True,
         )
-        assert terminal_logs.returncode == 0, terminal_logs.stderr.decode(errors="replace")
-        assert b"log-before-viewers" in terminal_logs.stdout
-        assert b"log-after-viewers" in terminal_logs.stdout
-
-        terminal_watch, terminal_watch_fd = _start_watch(
-            _viewer_command(cfg, runtime, "task", "show", task.task_id, "--watch", "--interval-seconds", "1"),
+        assert log_viewer.stdout is not None
+        os.set_blocking(log_viewer.stdout.fileno(), False)
+        watch_viewer, terminal_watch_fd = _start_watch(
+            _viewer_command(cfg, runtime, "show", task.task_id, "--watch", "--interval", "1"),
             env,
         )
-        assert terminal_watch.wait(timeout=10) == 0
-        terminal_watch_output = _read_available(terminal_watch_fd)
-        assert task.task_id.encode() in terminal_watch_output
-        assert b"succeeded" in terminal_watch_output
+        terminal_logs = bytearray()
+        terminal_watch = bytearray()
+
+        def terminal_observed():
+            terminal_logs.extend(_read_available(log_viewer.stdout.fileno()))
+            terminal_watch.extend(_read_available(terminal_watch_fd))
+            return b"log-after-viewers" in terminal_logs and b"succeeded" in terminal_watch
+
+        _wait_for(terminal_observed, "terminal log and watch frame")
+        assert b"log-before-viewers" in terminal_logs
+        assert task.task_id.encode() in terminal_watch
+        for viewer in (log_viewer, watch_viewer):
+            assert viewer.poll() is None
+            viewer.send_signal(signal.SIGINT)
+            assert viewer.wait(timeout=5) == 130
     finally:
         finish.touch()
         for viewer in (log_viewer, watch_viewer):

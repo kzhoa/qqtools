@@ -91,7 +91,7 @@ def _setup_cli_workspace(
         initialize_machine(runtime_root, machine_name, agent_mode="on_demand")
         project_root.mkdir(parents=True, exist_ok=True)
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            assert main(["project", "init", str(project_root), "--machine", machine_name]) == 0
+            assert main(["project", "init", str(project_root)]) == 0
         register_projects(runtime_root, [project_root])
         cfg = load_root_config(project_root / ".qexp", machine_name=machine_name, runtime_root=runtime_root)
 
@@ -167,6 +167,10 @@ def _mark_task_phase(
             attempt.result["exit_code"] = 0 if attempt.phase == "succeeded" else exit_code
             attempt.result["category"] = "completed" if attempt.phase == "succeeded" else "failed"
         att_path = cfg.shared_root / "attempts" / task_id / f"{attempt_number}.json"
+        log = cfg.shared_root / "logs" / task_id / f"{attempt.attempt_id}.log"
+        log.parent.mkdir(exist_ok=True)
+        log.touch()
+        attempt.process["log_references"] = [str(log)]
         atomic_replace(att_path, attempt.to_dict())
         task.attempt_control["current_attempt_number"] = attempt_number
         task.attempt_control["current_attempt_id"] = attempt.attempt_id
@@ -210,6 +214,7 @@ def test_show_watch_renders_selected_task(tmp_path, monkeypatch, capsys):
         raise KeyboardInterrupt
 
     monkeypatch.setattr("qqtools.plugins.qexp.commands.watch.WatchRenderer.render", interrupt_after_frame)
+    monkeypatch.setattr(sys, "stdout", _FakeTty())
     assert main(["show", "watched", "--watch", "-p", str(project)]) == 130
 
 
@@ -282,7 +287,7 @@ def test_shortcuts_apply_project_and_machine_settings_in_scope(
     second_project = tmp_path / "proj2"
     second_project.mkdir()
     with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-        assert main(["project", "init", str(second_project), "--machine", "g1"]) == 0
+        assert main(["project", "init", str(second_project)]) == 0
     register_projects(workspace["runtime_root"], [second_project])
 
     # `use PATH`, bare `use`, `use --clear`, and positional+flag conflict exit 2 without changing context.
@@ -355,7 +360,7 @@ def test_last_task_pointer_tracks_local_commits_per_project(
     second_project = tmp_path / "proj2"
     second_project.mkdir()
     with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-        assert main(["project", "init", str(second_project), "--machine", "g1"]) == 0
+        assert main(["project", "init", str(second_project)]) == 0
     register_projects(workspace["runtime_root"], [second_project])
     second_project_config = load_root_config(
         second_project / ".qexp", machine_name="g1", runtime_root=workspace["runtime_root"]
@@ -468,7 +473,7 @@ def test_run_resolves_submission_options_before_forwarding_command_arguments(
     for p in (project_b, project_c):
         p.mkdir()
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            assert main(["project", "init", str(p), "--machine", "g1"]) == 0
+            assert main(["project", "init", str(p)]) == 0
         register_projects(workspace["runtime_root"], [p])
 
     # Stop-at-first-positional: payload `--project`, `--format`, `--machine` stay literal without `--`.
@@ -899,7 +904,7 @@ def test_observation_commands_render_details_and_report_unavailable_projects(
     missing_proj = tmp_path / "missing-mount"
     missing_proj.mkdir()
     with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-        assert main(["project", "init", str(missing_proj), "--machine", "g1"]) == 0
+        assert main(["project", "init", str(missing_proj)]) == 0
     register_projects(workspace["runtime_root"], [missing_proj])
     import shutil
 
@@ -964,7 +969,7 @@ def test_interactive_setup_initializes_fresh_state_and_rejects_damaged_state(
     existing_proj = tmp_path / "existing_proj"
     existing_proj.mkdir()
     with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-        assert main(["project", "init", str(existing_proj), "--machine", "g-unreg"]) == 0
+        assert main(["project", "init", str(existing_proj)]) == 0
     seen_prompts: list[str] = []
     assert maybe_bootstrap_for_porcelain(
         explicit_project=None,

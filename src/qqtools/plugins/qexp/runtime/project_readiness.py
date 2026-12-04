@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from ..config_types import RootConfig
-from ..layout import load_machine_registration
+from ..layout import load_machine_registration, validate_root_contract
 from ..lease import parse_utc
 from .locks import exclusive, machine_lock
 from .paths import machine_registration_path, shared_paths
@@ -105,7 +105,7 @@ def _current_registration(cfg: RootConfig, project_id: str, read=None) -> dict[s
     if raw is None:
         return None
     registration = raw.get("registration")
-    validate_registration_record(registration, project_id, cfg, allow_source=True)
+    validate_registration_record(registration, project_id, cfg)
     return registration
 
 
@@ -474,6 +474,7 @@ def publish_project_readiness(
         )
     ):
         raise ValueError("Invalid Project scheduling readiness state or reason.")
+    validate_root_contract(cfg)
     before_write()
     event = None
     paths = shared_paths(cfg.shared_root)

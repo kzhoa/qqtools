@@ -75,7 +75,7 @@ def _no_locator_obligations(cfg: RootConfig, name: str, *, empty: bool) -> bool:
     root = cfg.shared_root
     if is_group_service_active(root):
         return all(locator.read_group_locator(root, name, lane) is None for lane in locator.LANES)
-    if not empty or group_service_routing_state(root) not in {None, "preparing"}:
+    if not empty or group_service_routing_state(root) is not None:
         return False
     if not has_empty_control_coverage(cfg, name):
         return False

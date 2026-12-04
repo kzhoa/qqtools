@@ -105,5 +105,5 @@ def test_selected_viewer_command_parses_project_and_attempt(tmp_path):
     argv = shlex.split(command)[4:]
     args = build_parser().parse_args(argv)
     assert args.project == str(tmp_path)
-    assert args.task_id == "task-1"
+    assert args.target == "task-1"
     assert args.observer_attempt_id == "attempt-1"

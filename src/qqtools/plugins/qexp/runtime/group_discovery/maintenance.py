@@ -18,13 +18,13 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Callable, Iterator
+from typing import Any, Iterator
 
 from ..directory_capture import read_directory_entry
 from ..group_namespace import group_authority_identity, is_group_authority_isolated
 from ..locks import exclusive, group_writer_lock
 from ..paths import shared_paths, submission_path
-from ..records import utc_now, validate_group_name, validate_identifier
+from ..records import validate_group_name, validate_identifier
 from ..store import atomic_replace, read_json, read_json_limited, require_json_size
 from .coverage import GroupCoverage
 from .receipt import decode_receipt
@@ -971,12 +971,14 @@ class GroupMaintenance:
             return _LaneResult("waiting", "canonical_namespace_required")
         if self._capture_complete is not True:
             self._capture_turn = not self._capture_turn
-            if self._capture_turn:
+            if self._capture_complete is None or self._capture_turn:
                 try:
-                    return self._advance_source_capture()
+                    capture = self._advance_source_capture()
                 except Exception:
                     self._close_source_capture()
                     raise
+                if self._capture_complete is not True or capture.state != "waiting":
+                    return capture
         job = self._source_job
         if job is not None:
             _check_directory_path(job.scratch, self._coverage_directory_required())
@@ -1424,7 +1426,7 @@ def enqueue_source_cleanup(root: Path, group: str, operation_id: str, revision: 
     with group_writer_lock(cfg, group):
         from .discovery import publish_group_locator_for_transition
 
-        # QQTOOLS-COMPAT-0017: create the maintenance wake-up before adding
+        # create the maintenance wake-up before adding
         # source cleanup debt or clearing the active membership source owner.
         publish_group_locator_for_transition(cfg, group, "maintenance", "source_cleanup")
         coverage = GroupCoverage(root, group)

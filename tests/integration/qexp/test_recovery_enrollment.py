@@ -19,6 +19,7 @@ from qqtools.plugins.qexp.agent.setup import initialize_machine
 from qqtools.plugins.qexp.layout import LOCAL_RECOVERY_CAPABILITY
 from qqtools.plugins.qexp.runtime.store import read_json
 from tests.helpers.qexp.lifecycle import LifecycleDeadline, wait_until
+from tests.helpers.qexp.local_responsibility import stage_project_before_recovery_admission
 
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
 
@@ -399,6 +400,7 @@ def test_paused_machine_rollout_waits_without_stalling_other_projects(tmp_path, 
     peer = MachineRuntime(tmp_path / "peer-machine")
     initialize_machine(peer, "gpu-1", agent_mode="on_demand")
     peer_binding = peer.add_binding(peer_cfg.shared_root, peer_cfg.machine_name)
+    stage_project_before_recovery_admission(first.shared_root)
     with coordinated_enrollment(runtime) as (enrollment, controller):
 
         def other_completed():

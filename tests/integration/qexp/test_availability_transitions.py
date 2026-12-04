@@ -40,8 +40,6 @@ def _base_args(cfg) -> list[str]:
     return [
         "--project",
         str(cfg.shared_root),
-        "--machine",
-        cfg.machine_name,
         "--runtime-root",
         str(cfg.runtime_root),
         "--machine-runtime-root",
@@ -301,6 +299,7 @@ def test_share_after_writes_and_repairs_deadline_index(tmp_path: Path, monkeypat
     assert index_path.exists()
     assert read_json(index_path)["offer_deadline"]["operation_id"] == result.operation_id
 
+    assert "offer_deadline_index_missing" not in {issue["code"] for issue in verify_integrity(cfg)["issues"]}
     index_path.unlink()
     issues = {issue["code"] for issue in verify_integrity(cfg)["issues"]}
     assert "offer_deadline_index_missing" in issues
@@ -387,8 +386,10 @@ def test_doctor_replays_prepared_availability_operation(tmp_path: Path):
     task = submit(cfg, ["echo", "ok"], group="exp")
     operation_id = "repair-share"
     operation_path = shared_paths(cfg.shared_root)["availability"] / f"{operation_id}.json"
-    atomic_replace(
-        operation_path,
+    write_active_operation(
+        cfg,
+        "availability",
+        operation_id,
         {
             "meta": {
                 "schema_version": 6,
@@ -417,6 +418,7 @@ def test_doctor_replays_prepared_availability_operation(tmp_path: Path):
         },
     )
 
+    assert "availability_operation_incomplete" in {issue["code"] for issue in verify_integrity(cfg)["issues"]}
     _finish_repair(cfg)
 
     stored = load_task(cfg, task.task_id)
@@ -574,14 +576,17 @@ def test_cli_availability_json_and_human_outputs(tmp_path: Path, monkeypatch, ca
         lambda cfg, *, reason, **kwargs: True,
     )
 
-    assert main([*_base_args(cfg), "task", "share", task.task_id, "--format=json"]) == 0
+    assert (
+        main([*_base_args(cfg), "task", "availability", "set", task.task_id, "--sharing", "spillover", "--format=json"])
+        == 0
+    )
     payload = json.loads(capsys.readouterr().out)
     assert payload["action"] == "share_now"
     assert payload["task_id"] == task.task_id
     assert payload["resulting_state"] == "shared"
     assert payload["outcome"] == "completed"
 
-    assert main([*_base_args(cfg), "task", "unshare", task.task_id]) == 0
+    assert main([*_base_args(cfg), "task", "availability", "set", task.task_id, "--sharing", "private"]) == 0
     human = capsys.readouterr().out
     assert "restricted to its home machine" in human
     assert human.count("Queue scope: home") == 1
@@ -604,9 +609,12 @@ def test_cli_share_accepts_comma_separated_helper_machines(tmp_path: Path, monke
             [
                 *_base_args(cfg),
                 "task",
-                "share",
+                "availability",
+                "set",
                 task.task_id,
-                "--with",
+                "--sharing",
+                "spillover",
+                "--fallback-machines",
                 "g2,g3",
             ]
         )
@@ -627,7 +635,22 @@ def test_cli_share_with_explicit_helper_preserves_home_claim_and_launch(tmp_path
         lambda cfg, *, reason, **kwargs: True,
     )
 
-    assert main([*_base_args(cfg), "task", "share", task.task_id, "--with", "g2"]) == 0
+    assert (
+        main(
+            [
+                *_base_args(cfg),
+                "task",
+                "availability",
+                "set",
+                task.task_id,
+                "--sharing",
+                "spillover",
+                "--fallback-machines",
+                "g2",
+            ]
+        )
+        == 0
+    )
 
     stored = load_task(cfg, task.task_id)
     assert stored.placement_runtime["queue_scope"] == "shared"
@@ -694,13 +717,50 @@ def test_cli_share_rejects_empty_comma_separated_helper_machine():
         _split_machine_list(["g2,,g3"])
 
 
+@pytest.mark.parametrize("redirect", ["outside", "other_task", "redirected_bucket"])
+def test_deadline_removal_preserves_mismatched_locator_target(tmp_path: Path, redirect: str):
+    cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
+    paths = shared_paths(cfg.shared_root)
+    stable = paths["offer_deadlines"] / "current.json"
+    bucket = paths["offer_deadlines_active"] / "g1" / "2026080612"
+    if redirect == "outside":
+        target = tmp_path / "current.json"
+        stable.symlink_to(target)
+    elif redirect == "other_task":
+        target = bucket / "other.json"
+        stable.symlink_to(target.relative_to(stable.parent))
+    else:
+        bucket.parent.mkdir(parents=True)
+        bucket.symlink_to(tmp_path, target_is_directory=True)
+        target = tmp_path / "current.json"
+        stable.symlink_to((bucket / stable.name).relative_to(stable.parent))
+    atomic_replace(target, {"sentinel": True})
+
+    with pytest.raises((ValueError, NotADirectoryError)):
+        offer_deadlines.remove_deadline_index(cfg, "current")
+    assert stable.is_symlink()
+    assert read_json(target) == {"sentinel": True}
+
+
 def test_rebuild_deadline_indexes_removes_stale_index(tmp_path: Path):
     cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
     stale = shared_paths(cfg.shared_root)["offer_deadlines"] / "missing.json"
     atomic_replace(stale, {"offer_deadline": {"task_id": "missing"}})
 
-    assert rebuild_deadline_indexes(cfg) == 1
+    orphan = stale.parent / "active" / "g1" / "2026080612" / "orphan.json"
+    atomic_replace(orphan, {"offer_deadline": {"task_id": "orphan"}})
+    locator = stale.parent / orphan.name
+    locator.symlink_to(orphan.relative_to(stale.parent))
+
+    marker = shared_paths(cfg.shared_root)["offer_deadlines_migration"]
+    layout = {"offer_deadline_layout": {"version": 1}}
+    atomic_replace(marker, layout)
+
+    assert rebuild_deadline_indexes(cfg) == 2
     assert not stale.exists()
+    assert not orphan.exists()
+    assert not locator.is_symlink()
+    assert read_json(marker) == layout
 
 
 def test_agent_ignores_stale_cold_deadline_index_without_skipping_due_work(

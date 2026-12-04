@@ -11,7 +11,7 @@ from qqtools.plugins.qexp.runtime.locks import exclusive
 from qqtools.plugins.qexp.runtime.paths import local_paths
 from qqtools.plugins.qexp.runtime.responsibility import ResponsibilityReader, responsibility_root
 from qqtools.plugins.qexp.runtime.responsibility_backfill import ResponsibilityBackfill
-from qqtools.plugins.qexp.runtime.responsibility_import import RECORD_KEYS
+from qqtools.plugins.qexp.runtime.responsibility_evidence import RECORD_KEYS
 from qqtools.plugins.qexp.runtime.responsibility_store import Conflict, Ledger, Unavailable
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
 

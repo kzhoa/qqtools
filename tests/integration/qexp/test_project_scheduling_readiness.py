@@ -41,6 +41,25 @@ def retired(tmp_path):
     return runtime, cfg, identity
 
 
+def test_prebridge_project_is_unchanged_by_readiness_publication(retired):
+    _, cfg, identity = retired
+    (cfg.shared_root / "schema/attempt-log-readiness.json").unlink()
+
+    def snapshot():
+        return {p.relative_to(cfg.shared_root): p.lstat().st_mtime_ns for p in cfg.shared_root.rglob("*")}
+
+    before = snapshot()
+    with pytest.raises(RuntimeError, match="1.3.35"):
+        store.publish_project_readiness(
+            cfg,
+            identity,
+            status="unknown",
+            reason="scheduling_binding_disabled",
+            before_write=lambda: pytest.fail("prebridge publication began"),
+        )
+    assert snapshot() == before
+
+
 def publish_fault(cfg, identity):
     return store.publish_project_readiness(
         cfg, identity, status="blocked", reason=store.RETIRED_REASON, confirmed_at=utc_now(), before_write=lambda: None
@@ -142,7 +161,7 @@ def test_expired_confirmation_survives_republication(retired, monkeypatch):
 def test_committed_submission_and_task_and_machine_views_show_the_same_fault(retired, capsys):
     runtime, cfg, identity = retired
     fault = publish_fault(cfg, identity)
-    base = ["--machine-runtime-root", str(runtime.root), "--project", str(cfg.project_root), "--machine", "g3"]
+    base = ["--machine-runtime-root", str(runtime.root), "--project", str(cfg.project_root)]
 
     def query(*args):
         assert main([*base, *args]) == 0
@@ -153,13 +172,13 @@ def test_committed_submission_and_task_and_machine_views_show_the_same_fault(ret
     assert result["outcome"] == "committed"
     (observation,) = result["scheduling_readiness"]
     assert observation["status"] == "blocked" and observation["task_id"] == task_id
-    assert "project recover" in observation["next_action"]
+    assert "admin recover" in observation["next_action"]
     for args in [("task", "show", task_id, "--details"), ("machine", "show", "g3")]:
         view = query(*args, "--format=json")
         assert fault["last_confirmed_at"] in json.dumps(view)
         assert store.RETIRED_REASON in json.dumps(view)
     assert main([*base, "task", "show", task_id]) == 0
-    assert "project recover" in capsys.readouterr().out
+    assert "admin recover" in capsys.readouterr().out
     assert main([*base, "task", "list", "--view", "progress"]) == 0
     assert "recover" in capsys.readouterr().out.lower()
 
@@ -298,7 +317,7 @@ def test_undersized_candidate_preserves_other_machine_action(
     assert result["candidate_count"] == len(result["candidates"]) == 2
     assert result["reason"] == reason and result["responsible_role"] == role
     if role == "Project administrator":
-        assert "g3" in result["next_action"] and "project recover" in result["next_action"]
+        assert "g3" in result["next_action"] and "admin recover" in result["next_action"]
         assert "g2" in result["message"]
 
 

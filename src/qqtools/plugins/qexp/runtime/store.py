@@ -167,14 +167,15 @@ def _atomic_replace_json(
         if io_step_observer is not None:
             io_step_observer("replace")
         check_mutation_fence(path)
-        replace_started = True
         if path.parent.parent.name == "attempts" and path.suffix == ".json":
-            from .attempt_logs import attempt_write_guard
+            from .attempt_logs import attempt_log_write_guard
 
-            with attempt_write_guard(path, json.loads(encoded)):
+            with attempt_log_write_guard(path, json.loads(encoded)):
                 check_mutation_fence(path)
+                replace_started = True
                 os.replace(temporary, path)
         else:
+            replace_started = True
             os.replace(temporary, path)
         replace_completed = True
         if io_step_observer is not None:
@@ -330,9 +331,9 @@ def create_if_absent(path: Path, value: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     encoded = persisted_json_bytes(value)
     if path.parent.parent.name == "attempts" and path.suffix == ".json":
-        from .attempt_logs import attempt_write_guard
+        from .attempt_logs import attempt_log_write_guard
 
-        with attempt_write_guard(path, json.loads(encoded)):
+        with attempt_log_write_guard(path, json.loads(encoded)):
             _create_json_exclusively(path, encoded)
     else:
         _create_json_exclusively(path, encoded)

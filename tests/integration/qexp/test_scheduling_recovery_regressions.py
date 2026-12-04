@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 import pytest
@@ -45,6 +46,7 @@ from qqtools.plugins.qexp.scheduler import (
     run_dispatch_cycle,
 )
 from tests.helpers.qexp.clock import set_offer_evaluation_time
+from tests.helpers.qexp_discovery import discover_group, finish_group_cancel
 
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
 
@@ -58,6 +60,7 @@ def _finish_full_repair(cfg, *, reservation_runtime_root=None, limit: int = 256)
     blocked: list[str] = []
     for _ in range(limit):
         result = repair_metadata(cfg, reservation_runtime_root=reservation_runtime_root)
+        assert result["retry_count"] == 0, result["failure"]
         repaired.extend(result["repaired"])
         blocked.extend(result["blocked"])
         if result["complete"] or result["outcome"] == "blocked":
@@ -266,7 +269,8 @@ def test_fresh_launch_rejects_mismatched_embedded_attempt_path(
     attempt_file = attempt_path(cfg.shared_root, task.task_id, attempt.attempt_number)
     damaged_attempt = read_json(attempt_file)
     damaged_attempt["attempt"][field] = mismatched_value
-    atomic_replace(attempt_file, damaged_attempt)
+    # Corrupt the persisted record outside the production write guard.
+    attempt_file.write_text(json.dumps(damaged_attempt))
     task_before = load_task(cfg, task.task_id).to_dict()
 
     assert not authorize_launch(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token)
@@ -360,7 +364,7 @@ def test_starting_recovery_rejects_mismatched_embedded_attempt_path(
     attempt_file = attempt_path(cfg.shared_root, task.task_id, attempt.attempt_number)
     damaged_attempt = read_json(attempt_file)
     damaged_attempt["attempt"][field] = mismatched_value
-    atomic_replace(attempt_file, damaged_attempt)
+    attempt_file.write_text(json.dumps(damaged_attempt))
     task_before = load_task(cfg, task.task_id).to_dict()
 
     assert resume_starting_attempt(cfg, task.task_id) is None
@@ -458,33 +462,6 @@ def test_dispatch_resumes_starting_attempt_after_authorization_write_crash(tmp_p
     assert stored.authority_mode == "holder_bound"
     assert stored.authorization["launch_id"] == stale_launch_id
     assert load_task(cfg, task.task_id).claim_control["fencing_epoch"] == attempt.current_fencing_token
-
-
-def test_legacy_starting_authorization_preserves_launch_identity_on_import(tmp_path: Path):
-    cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
-    task = submit(cfg, ["echo", "ok"])
-    attempt = claim_task(cfg, task.task_id, [0])
-    assert attempt is not None
-    path = attempt_path(cfg.shared_root, task.task_id, attempt.attempt_number)
-    attempt.phase = "starting"
-    attempt.authorization.update(launch_id="legacy-launch", launch_handoff_timeout_seconds=30.0)
-    attempt.timestamps["launch_authorized_at"] = utc_now()
-    atomic_replace(path, attempt.to_dict())
-    current = load_task(cfg, task.task_id)
-    current.state.update(projection="running", reason="launch_authorized")
-    current.claim_control["active_claim"].update(
-        launch_state="starting",
-        launch_id="legacy-launch",
-        launch_authorized_at=attempt.timestamps["launch_authorized_at"],
-        launch_handoff_timeout_seconds=30.0,
-    )
-    save_task(cfg, current)
-    assert authorize_launch(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token)
-    imported = AttemptRecord.from_dict(read_json(path))
-    assert imported.authority_mode == "holder_bound"
-    assert imported.authorization["launch_id"] == "legacy-launch"
-    assert imported.current_fencing_token == attempt.current_fencing_token
-    assert imported.lease["expires_at"] is None
 
 
 def test_cancelling_stranded_starting_attempt_prevents_relaunch(tmp_path: Path, monkeypatch):
@@ -1007,10 +984,11 @@ def test_elapsed_offer_is_applied_by_home_agent(tmp_path: Path, monkeypatch: pyt
 def test_worker_removal_drains_before_reporting_home_queue_blocker(tmp_path: Path):
     cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
     _existing_group(cfg)
-    submit(cfg, ["echo", "ok"], group="exp")
+    task = submit(cfg, ["echo", "ok"], group="exp")
     group = change_worker(cfg, "exp", "g1", "remove")
     assert group["group"]["worker_set"]["g1"]["state"] == "draining"
-    assert group["worker_control"]["state"] == "waiting_ack"
+    operation = _converge_worker_removal(cfg, group["worker_control"], state="waiting_ack")
+    assert task.task_id in operation["blockers"]
 
 
 def test_worker_removal_operation_completes_after_blocker_clears(tmp_path: Path):
@@ -1021,13 +999,15 @@ def test_worker_removal_operation_completes_after_blocker_clears(tmp_path: Path)
     operation_id = group["worker_control"]["operation_id"]
     active_path = active_operation_path(cfg, "group_control", operation_id)
     stable_path = cfg.shared_root / "operations" / "group-control" / f"{operation_id}.json"
+    waiting = _converge_worker_removal(cfg, group["worker_control"], state="waiting_ack")
+    assert task.task_id in waiting["blockers"]
     assert active_path.exists()
     assert stable_path.is_symlink()
 
     cancel_task(cfg, task.task_id, terminate_running=False)
-    reconciled = reconcile_group_cancel_operations(cfg)
+    operation = _converge_worker_removal(cfg, group["worker_control"])
 
-    assert any(item["operation_id"] == operation_id and item["state"] == "completed" for item in reconciled)
+    assert operation["operation_id"] == operation_id
     assert not active_path.exists()
     assert stable_path.exists()
     assert not stable_path.is_symlink()
@@ -1035,10 +1015,10 @@ def test_worker_removal_operation_completes_after_blocker_clears(tmp_path: Path)
     assert show_group(cfg, "exp")["group"]["worker_set"]["g1"]["state"] == "removing"
 
 
-def test_missing_group_barrier_blocked_operation_is_archived(tmp_path: Path):
+def test_full_repair_reports_missing_group_barrier(tmp_path: Path):
     cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
     _existing_group(cfg)
-    submit(cfg, ["echo", "ok"], group="exp")
+    task = submit(cfg, ["echo", "ok"], group="exp")
     operation_id = "missing-barrier"
     active_path = active_operation_path(cfg, "group_control", operation_id)
     write_active_operation(
@@ -1083,14 +1063,16 @@ def test_missing_group_barrier_blocked_operation_is_archived(tmp_path: Path):
     stable_path = cfg.shared_root / "operations" / "group-control" / f"{operation_id}.json"
     assert stable_path.is_symlink()
 
-    reconcile_group_cancel_operations(cfg)
+    repair = _finish_full_repair(cfg)
 
-    assert not active_path.exists()
-    assert stable_path.exists()
-    assert not stable_path.is_symlink()
-    control = read_json(stable_path)["group_control"]
+    assert repair["outcome"] == "blocked"
+    assert repair["intervention"]["code"] == "cancellation_barrier_mismatch"
+    assert operation_id in repair["blocked"]
+    assert operation_id not in repair["repaired"]
+    control = read_json(active_path)["group_control"]
     assert control["state"] == "blocked"
-    assert control["blocked_reason"] == "cancellation_barrier_missing"
+    assert control["blocked_reason"] == "cancellation_barrier_mismatch"
+    assert load_task(cfg, task.task_id).state["projection"] == "queued"
 
 
 def test_group_cancel_persists_snapshot_operation(tmp_path: Path):
@@ -1129,7 +1111,7 @@ def test_default_group_cancel_does_not_block_authorized_attempt_recovery(tmp_pat
     assert recover_running_attempt(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token)
 
 
-def test_doctor_restores_terminating_group_cancel_intent(tmp_path: Path):
+def test_doctor_replays_terminating_group_cancel_intent(tmp_path: Path):
     cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
     _existing_group(cfg)
     task = submit(cfg, ["echo", "ok"], group="exp", sharing_mode="spillover")
@@ -1138,16 +1120,9 @@ def test_doctor_restores_terminating_group_cancel_intent(tmp_path: Path):
     assert authorize_launch(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token)
     group = group_control(cfg, "exp", "cancel", terminate_running=True)
     operation = group["cancellation_operation"]
-    task_path = cfg.shared_root / "tasks" / f"{task.task_id}.json"
-    task_data = read_json(task_path)
-    task_data["task"]["control"].update(
-        {"cancellation_requested_at": None, "cancellation_operation_id": None, "terminate_running": False}
-    )
-    atomic_replace(task_path, task_data)
-    operation_path = cfg.shared_root / "operations" / "group-control" / f"{operation['operation_id']}.json"
-    operation_data = read_json(operation_path)
-    operation_data["group_control"]["state"] = "converging"
-    atomic_replace(operation_path, operation_data)
+    assert operation["state"] == "converging"
+    assert load_task(cfg, task.task_id).control["cancellation_operation_id"] is None
+    discover_group(cfg, "exp")
     _repair_until(
         cfg,
         lambda: load_task(cfg, task.task_id).control.get("cancellation_operation_id") == operation["operation_id"],
@@ -1178,19 +1153,20 @@ def test_agent_reconciliation_completes_group_cancel_operation(tmp_path: Path, m
             }
         },
     )
+    discover_group(cfg, "exp")
     group = group_control(cfg, "exp", "cancel", terminate_running=True)
     operation_id = group["cancellation_operation"]["operation_id"]
+    assert load_task(cfg, task.task_id).control["cancellation_operation_id"] == operation_id
     monkeypatch.setattr(
         "qqtools.plugins.qexp.scheduler.inspect_group_identity",
         lambda *_args: ProcessEvidence(state="absent"),
     )
     reconcile_running_tasks(cfg)
-    reconcile_group_cancel_operations(cfg)
-    operation_path = cfg.shared_root / "operations" / "group-control" / f"{operation_id}.json"
-    assert read_json(operation_path)["group_control"]["state"] == "completed"
+    finish_group_cancel(cfg, "exp", operation_id)
+    assert load_task(cfg, task.task_id).state["projection"] == "cancelled"
 
 
-def test_group_show_reconciles_waiting_cancel_operation(tmp_path: Path, monkeypatch):
+def test_group_show_reports_reconciled_cancel_operation(tmp_path: Path, monkeypatch):
     cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
     _existing_group(cfg)
     task = submit(cfg, ["echo", "ok"], group="exp", sharing_mode="spillover")
@@ -1211,12 +1187,15 @@ def test_group_show_reconciles_waiting_cancel_operation(tmp_path: Path, monkeypa
             }
         },
     )
-    group_control(cfg, "exp", "cancel", terminate_running=True)
+    discover_group(cfg, "exp")
+    group = group_control(cfg, "exp", "cancel", terminate_running=True)
+    operation_id = group["cancellation_operation"]["operation_id"]
     monkeypatch.setattr(
         "qqtools.plugins.qexp.scheduler.inspect_group_identity",
         lambda *_args: ProcessEvidence(state="absent"),
     )
     reconcile_running_tasks(cfg)
+    finish_group_cancel(cfg, "exp", operation_id)
     assert show_group(cfg, "exp")["cancellation_operation"]["state"] == "completed"
 
 
@@ -1233,9 +1212,9 @@ def test_scheduler_rejects_task_before_submission_commit(tmp_path: Path):
 @pytest.mark.parametrize("crash_point", ["barrier", "converging"])
 @pytest.mark.parametrize("phase", ["queued", "claimed", "authorized", "rejected"])
 @pytest.mark.parametrize("terminate_running", [False, True])
-@pytest.mark.parametrize("is_legacy_doctor", [False, True])
+@pytest.mark.parametrize("use_full_repair", [False, True])
 def test_group_cancel_replays_after_crash_before_first_task(
-    tmp_path, monkeypatch, crash_point, phase, terminate_running, is_legacy_doctor
+    tmp_path, monkeypatch, crash_point, phase, terminate_running, use_full_repair
 ):
     from qqtools.plugins.qexp.commands import group as group_commands
     from qqtools.plugins.qexp.runtime.paths import group_path
@@ -1243,7 +1222,7 @@ def test_group_cancel_replays_after_crash_before_first_task(
     cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
     _existing_group(cfg)
     task = submit(cfg, ["echo", "recover"], group="exp")
-    reservation_root = tmp_path / "doctor-reservations" if is_legacy_doctor else cfg.runtime_root
+    reservation_root = tmp_path / "doctor-reservations" if use_full_repair else cfg.runtime_root
     if phase != "queued":
         attempt = claim_task(cfg, task.task_id, [0], reservation_runtime_root=reservation_root)
         assert attempt is not None
@@ -1277,25 +1256,36 @@ def test_group_cancel_replays_after_crash_before_first_task(
     assert load_task(cfg, task.task_id).to_dict() == before
     later = submit(cfg, ["echo", "later"], group="exp")
     other = submit(cfg, ["echo", "unrelated"])
+    discover_group(cfg, "exp")
     group_data = read_json(group_path(cfg.shared_root, "exp"))
     operation_id = group_data["cancellation_operation"]["operation_id"]
 
     operation_path = cfg.shared_root / "operations/group-control" / f"{operation_id}.json"
-    if is_legacy_doctor:
-        active = active_operation_path(cfg, "group_control", operation_id)
-        atomic_replace(operation_path, read_json(active))
-        active.unlink()
-        assert not operation_path.is_symlink()
-        if phase == "authorized" and terminate_running:
+    expected_state = "completed"
+    if phase == "rejected":
+        expected_state = "blocked"
+    elif phase == "authorized" and terminate_running:
+        expected_state = "waiting_ack"
+
+    def operation_settled():
+        return read_json(operation_path)["group_control"]["state"] == expected_state
+
+    if use_full_repair:
+        if expected_state == "waiting_ack":
             repair_result = _repair_until(
                 cfg,
-                lambda: read_json(operation_path)["group_control"]["state"] == "waiting_ack",
+                operation_settled,
                 reservation_runtime_root=reservation_root,
             )
         else:
             repair_result = _finish_full_repair(cfg, reservation_runtime_root=reservation_root)
+            if expected_state == "completed":
+                assert repair_result["complete"], repair_result["failure"]
     else:
-        reconcile_group_cancel_operations(cfg)
+        for _ in range(100):
+            reconcile_group_cancel_operations(cfg)
+            if operation_settled():
+                break
 
     current = load_task(cfg, task.task_id)
     control = read_json(operation_path)["group_control"]
@@ -1304,7 +1294,7 @@ def test_group_cancel_replays_after_crash_before_first_task(
         assert control["state"] == "blocked"
         assert control["completed_at"] is None
         assert reserved_gpu_ids(reservation_root) == {0}
-        if is_legacy_doctor:
+        if use_full_repair:
             assert operation_id in repair_result["blocked"]
             assert operation_id not in repair_result["repaired"]
     elif phase == "authorized":
@@ -1346,10 +1336,11 @@ def test_replaying_default_group_cancel_preserves_later_termination(tmp_path, mo
         crashing.setattr(group_commands, "write_active_operation", interrupted)
         with pytest.raises(OSError, match="before default cancellation converged"):
             group_control(cfg, "exp", "cancel")
+    interrupted_control = show_group(cfg, "exp")["cancellation_operation"]
+    discover_group(cfg, "exp")
     terminating = group_control(cfg, "exp", "cancel", terminate_running=True)["cancellation_operation"]
     requested = load_task(cfg, task.task_id).to_dict()
-    for _ in range(3):
-        reconcile_group_cancel_operations(cfg)
+    finish_group_cancel(cfg, "exp", interrupted_control["operation_id"])
     assert load_task(cfg, task.task_id).to_dict() == requested
     assert requested["task"]["control"]["cancellation_operation_id"] == terminating["operation_id"]
 
@@ -1386,7 +1377,8 @@ def _enable_bound_worker_removal(cfg):
     with schema_lock(cfg.shared_root):
         path = cfg.shared_root / "schema/version.json"
         value = read_json(path)
-        value["schema"]["required_capabilities"].append("local-recovery-v1")
+        if "local-recovery-v1" not in value["schema"]["required_capabilities"]:
+            value["schema"]["required_capabilities"].append("local-recovery-v1")
         atomic_replace(path, value)
         assert activate_group_authority_locked(cfg)
 
@@ -1528,6 +1520,7 @@ def test_group_replay_maintenance_uses_explicit_reservation_backend(tmp_path, mo
         crashing.setattr(group_commands, "write_active_operation", interrupted)
         with pytest.raises(OSError, match="before member cancellation"):
             group_control(cfg, "exp", "cancel", reservation_runtime_root=root)
+    discover_group(cfg, "exp")
 
     for _ in range(64):
         advance_maintenance_work(cfg, reservation_runtime_root=root)

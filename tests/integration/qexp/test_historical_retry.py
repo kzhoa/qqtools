@@ -93,8 +93,6 @@ def test_cli_rejection_names_attempt_and_inspection_command(tmp_path: Path, monk
             [
                 "--project",
                 str(cfg.shared_root),
-                "--machine",
-                cfg.machine_name,
                 "--runtime-root",
                 str(cfg.runtime_root),
                 "--machine-runtime-root",

@@ -11,7 +11,7 @@ from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
 from qqtools.plugins.qexp.runtime.tasks import load_task
 from qqtools.plugins.qexp.runtime.termination import attempt_control_lock, create_decision, update_decision
 from qqtools.plugins.qexp.runtime.work_budget import activate_diagnostics
-from qqtools.plugins.qexp.scheduler import authorize_launch, cancel_task, claim_task, expire_claim
+from qqtools.plugins.qexp.scheduler import authorize_launch, cancel_task, claim_task
 from tests.fixtures.qexp_legacy_ownership import persist_legacy_orphan
 
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
@@ -38,8 +38,8 @@ def _process(cfg, *, history=17, gpu=0):
             attempt_id=attempt.attempt_id,
             fencing_token=attempt.current_fencing_token,
             process=process,
-            authority_outcome="test_pending",
-            reason="test_pending",
+            authority_outcome="termination_requested",
+            reason="termination_requested",
             decision_id=f"pending-{index:03}",
         )
     return task, attempt, process

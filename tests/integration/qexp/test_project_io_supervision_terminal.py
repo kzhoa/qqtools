@@ -15,6 +15,7 @@ from qqtools.plugins.qexp.agent.project_io.supervision import coordinator as pro
 from qqtools.plugins.qexp.agent.project_io.supervision.coordinator import AttemptSupervisionCoordinator
 from qqtools.plugins.qexp.agent.setup import initialize_machine
 from qqtools.plugins.qexp.commands.task import retry
+from qqtools.plugins.qexp.layout import shared_attempt_log_path
 from qqtools.plugins.qexp.runtime.paths import attempt_path, local_paths
 from qqtools.plugins.qexp.runtime.records import AttemptRecord, utc_now
 from qqtools.plugins.qexp.runtime.resources.reservations import reservation_snapshot
@@ -74,6 +75,7 @@ def _running_task_with_exit(
     }
     attempt_file = attempt_path(cfg.shared_root, task.task_id, attempt.attempt_number)
     stored = AttemptRecord.from_dict(read_json(attempt_file))
+    shared_attempt_log_path(cfg, task.task_id, attempt.attempt_id).touch()
     stored.phase = "running"
     stored.process.update(process_identity)
     atomic_replace(attempt_file, stored.to_dict())
@@ -540,6 +542,7 @@ def test_terminal_coordinator_advances_sequential_attempts_for_one_project(tmp_p
         assert second is not None
         second_file = attempt_path(cfg.shared_root, task.task_id, second.attempt_number)
         second_stored = AttemptRecord.from_dict(read_json(second_file))
+        shared_attempt_log_path(cfg, task.task_id, second.attempt_id).touch()
         process_identity = {
             "wrapper_pid": None,
             "wrapper_start_time_ticks": None,
@@ -909,3 +912,62 @@ def test_only_identical_proven_exit_is_offered_as_background_recheck(tmp_path, m
     finally:
         coordinator.close()
         executor.shutdown()
+
+
+def test_pending_settled_recheck_does_not_block_new_exit(tmp_path):
+    from types import SimpleNamespace
+
+    runtime, _, binding, revision, _, first_attempt, _, manifest, observation = _case(tmp_path, exit_code=0)
+    observed = []
+
+    def observe_terminal(bindings, registry_revision, attempts, *, settled_rechecks):
+        assert bindings == [binding]
+        assert registry_revision == revision
+        observed.append((attempts[binding.project_id]["attempt_id"], binding.project_id in settled_rechecks))
+        return {}
+
+    controller = SimpleNamespace(
+        executor=SimpleNamespace(unresolved_requests=tuple),
+        advance_authority_terminal_observations=observe_terminal,
+    )
+    coordinator = AttemptSupervisionCoordinator(runtime, controller)
+    process = read_json(manifest)["process"]
+    next_attempt_id = "second-task-attempt-1"
+    next_process = {
+        **process,
+        "task_id": "second-task",
+        "attempt_id": next_attempt_id,
+        "reservation_id": None,
+        "process_group_id": process["process_group_id"] + 1,
+    }
+    process.update(observed_state="exited", observed_exit_code=0, observed_exited_at=utc_now())
+    atomic_replace(manifest, {"process": process})
+    recheck_key = (
+        project_io_supervision._authority_binding_signature(binding, revision),
+        project_io_supervision.canonical_record(process),
+        project_io_supervision.canonical_record(read_json(observation)["exit_observation"]),
+    )
+    coordinator._settled_terminal_rechecks[recheck_key] = (0.0, 5.0)
+
+    try:
+        coordinator.advance_terminal_completions([binding], revision)
+        assert observed == [(first_attempt.attempt_id, True)]
+
+        atomic_replace(manifest.with_name(f"{next_attempt_id}.json"), {"process": next_process})
+        atomic_replace(
+            observation.with_name(f"{next_attempt_id}.json"),
+            {
+                "exit_observation": {
+                    "protocol_version": 1,
+                    "task_id": "second-task",
+                    "attempt_id": next_attempt_id,
+                    "observed_exit_code": 0,
+                    "observed_at": utc_now(),
+                },
+            },
+        )
+        for _ in range(4):
+            coordinator.advance_terminal_completions([binding], revision)
+        assert observed[-1] == (next_attempt_id, False)
+    finally:
+        coordinator.close()

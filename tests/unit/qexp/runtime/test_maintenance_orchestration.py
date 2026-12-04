@@ -138,7 +138,6 @@ def test_maintenance_service_uses_only_narrow_full_audit_interfaces() -> None:
         "PHASE_OPERATION_RESERVATIONS",
         "advance_full_audit",
         "create_invocation_ledger",
-        "ensure_full_audit_outbox",
     }
 
 
@@ -159,7 +158,6 @@ def test_outbox_full_audit_delegates_with_the_service_invocation_ledger(monkeypa
     }
     captured: dict[str, object] = {}
 
-    monkeypatch.setattr(maintenance_full_audit, "ensure_full_audit_outbox", lambda _cfg: None)
     monkeypatch.setattr(
         maintenance_service,
         "select_due_work",
@@ -370,7 +368,7 @@ def test_maintenance_domain_owners_do_not_import_command_or_repair_orchestration
     )
 
 
-@pytest.mark.parametrize("delay_stage", ["setup", "selection", "handoff"])
+@pytest.mark.parametrize("delay_stage", ["selection", "handoff"])
 @pytest.mark.parametrize("operation_limit", [256, 32])
 def test_outbox_admits_one_step_before_slow_selection(monkeypatch, delay_stage, operation_limit):
     from qqtools.plugins.qexp.runtime import maintenance_full_audit, maintenance_service
@@ -406,7 +404,6 @@ def test_outbox_admits_one_step_before_slow_selection(monkeypatch, delay_stage, 
         return {"state": "running", "meaningful_progress": True}
 
     monkeypatch.setattr(maintenance_full_audit, "create_invocation_ledger", lambda _: ledger)
-    monkeypatch.setattr(maintenance_full_audit, "ensure_full_audit_outbox", lambda _: delay("setup"))
     monkeypatch.setattr(maintenance_service, "select_due_work", select)
     monkeypatch.setattr(maintenance_service, "_prepared_truth_committed", committed)
     monkeypatch.setattr(
@@ -446,7 +443,6 @@ def test_outbox_releases_unused_admission_without_running_uncommitted_work(monke
         "state": "prepared",
     }
     monkeypatch.setattr(maintenance_full_audit, "create_invocation_ledger", lambda _: ledger)
-    monkeypatch.setattr(maintenance_full_audit, "ensure_full_audit_outbox", lambda _: None)
     monkeypatch.setattr(
         maintenance_service,
         "select_due_work",

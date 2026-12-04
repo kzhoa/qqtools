@@ -1,6 +1,9 @@
 # qexp Group Service Quiescence Protocol
 
-Status: approved for implementation and compatibility activation on 2026-09-23.
+Since 1.4.0, existing Projects must complete Group authority isolation on 1.3.35.
+Populated Projects also require the active Group service and its locator layout.
+The mixed-version and bootstrap procedures below describe the bridge releases.
+See the [upgrade guide](qexp_upgrade_guide.md#historical-migration-support-matrix).
 
 ## Purpose and boundary
 
@@ -359,7 +362,7 @@ This protocol does not add an external timer. Due work progresses while the agen
 rediscovered from its existing durable index after an explicit restart or normal local-submit
 activation. `daemon` remains resident; `on_demand` may exit only through its existing global proof.
 
-## Activation, mixed versions and repair
+## Historical activation, mixed versions and repair on the bridge
 
 ### Approved compatibility decision
 

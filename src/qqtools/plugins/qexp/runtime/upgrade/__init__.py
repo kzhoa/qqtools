@@ -22,8 +22,8 @@ from .framework import (
     project_upgrade_status,
     register_migration,
     upgrade_journal_path,
+    validate_terminal_bridge_journal,
 )
-from .group_service import GROUP_SERVICE_TARGET_PROTOCOL, GroupServiceMigration
 from .machine import (
     MachineUpgradeBudget,
     MachineUpgradeWorker,
@@ -31,12 +31,7 @@ from .machine import (
     discover_registered_upgrades,
     inspect_registered_upgrades,
 )
-from .production import UPGRADE_JOURNAL_CAPABILITY, UpgradeJournalMigration
-from .task_dependencies_v2 import (
-    TASK_DEPENDENCIES_V2_TARGET_PROTOCOL,
-    TASK_DEPENDENCIES_V2_WRITER_FLOOR,
-    TaskDependenciesV2Migration,
-)
+from .production import UPGRADE_JOURNAL_CAPABILITY
 
 __all__ = [
     "DEFAULT_MIGRATIONS",
@@ -62,12 +57,7 @@ __all__ = [
     "project_upgrade_status",
     "load_upgrade_journal",
     "upgrade_journal_path",
+    "validate_terminal_bridge_journal",
     "register_migration",
     "UPGRADE_JOURNAL_CAPABILITY",
-    "UpgradeJournalMigration",
-    "GROUP_SERVICE_TARGET_PROTOCOL",
-    "GroupServiceMigration",
-    "TASK_DEPENDENCIES_V2_TARGET_PROTOCOL",
-    "TASK_DEPENDENCIES_V2_WRITER_FLOOR",
-    "TaskDependenciesV2Migration",
 ]

@@ -11,7 +11,6 @@ from threading import Event, Thread
 from typing import Any
 
 from ...agent.context import MachineRuntime, ProjectBinding
-from ...runtime.protocol_compatibility import GROUP_WORKING_SET_CAPABILITY, STANDARD_ATTEMPT_LOGS_CAPABILITY
 from ...runtime.store import atomic_replace, read_json
 from .framework import UpgradeCoordinator, pending_upgrade_requires_completion
 
@@ -365,6 +364,29 @@ class MachineUpgradeWorker:
             self.runtime.upgrade_next_pass_at = time.monotonic() + self.budget.min_pass_interval_seconds
 
 
+def inspect_project_upgrade(binding: ProjectBinding) -> dict[str, Any]:
+    """Report the admission blocker even when this Project cannot be opened for writes."""
+    try:
+        return UpgradeCoordinator(binding.root_config()).status()
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
+        return {
+            "project_id": binding.project_id,
+            "shared_root": str(binding.shared_root),
+            "state": "inaccessible",
+            "phase": None,
+            "source_protocol": None,
+            "target_protocol": None,
+            "pending": True,
+            "admission_blocked": False,
+            "migration_blocked": True,
+            "last_progress_at": None,
+            "blockers": [f"registered_root_inaccessible:{exc}"],
+            "pause": None,
+            "repair": None,
+            "migrations": [],
+        }
+
+
 def inspect_registered_upgrades(
     runtime: MachineRuntime, *, bindings: Iterable[ProjectBinding] | None = None, runtime_id: str | None = None
 ) -> dict[str, Any]:
@@ -383,28 +405,7 @@ def inspect_registered_upgrades(
             if runtime_id is None
             else runtime.binding_state(binding, runtime_id=runtime_id)
         )
-        try:
-            status = UpgradeCoordinator(binding.root_config()).status()
-        except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
-            status = {
-                "project_id": binding.project_id,
-                "shared_root": str(binding.shared_root),
-                "state": "inaccessible",
-                "phase": None,
-                "source_protocol": None,
-                "target_protocol": None,
-                "pending": True,
-                "admission_blocked": False,
-                "migration_blocked": True,
-                "last_progress_at": None,
-                "blockers": [f"registered_root_inaccessible:{exc}"],
-                "pause": None,
-                "repair": None,
-                "migrations": [],
-            }
-            inaccessible.append({**base, "upgrade": status})
-            projects.append({**base, "state": state, "upgrade": status})
-            continue
+        status = inspect_project_upgrade(binding)
         project = {**base, "state": state, "upgrade": status}
         if status.get("state") == "inaccessible":
             inaccessible.append(project)
@@ -550,7 +551,6 @@ def _advance_registered_upgrades_locked(
     budget: MachineUpgradeBudget | None = None,
 ) -> dict[str, Any]:
     """Discover applicable work and advance pending projects in fair bounded slices."""
-    allow_dedicated_budget = budget is None
     budget = budget or MachineUpgradeBudget()
     discovery = _discover_registered_upgrades_locked(runtime, force=force_discovery)
     _revision, bindings = runtime.load_registry()
@@ -594,15 +594,7 @@ def _advance_registered_upgrades_locked(
         # budget.  This preserves a hard per-pass cap independent of registered-root count.
         status = UpgradeCoordinator(binding.root_config()).status()
         active = next((item for item in status.get("migrations", ()) if item.get("state") != "completed"), {})
-        dedicated = allow_dedicated_budget and active.get("name") in {
-            GROUP_WORKING_SET_CAPABILITY,
-            STANDARD_ATTEMPT_LOGS_CAPABILITY,
-        }
-        if dedicated and results:
-            # One dedicated conversion slice owns the pass. Rotate towards it on
-            # the next pass after the ordinary work already admitted here.
-            break
-        if not dedicated and (
+        if (
             records_used + int(active.get("max_records_per_slice", 1)) > budget.max_records
             or metadata_ops_used + int(active.get("max_metadata_ops_per_slice", 1)) > budget.max_metadata_ops
             or io_bytes_used + int(active.get("max_io_bytes_per_slice", 1)) > budget.max_io_bytes
@@ -636,8 +628,6 @@ def _advance_registered_upgrades_locked(
         else:
             pending_ids.discard(binding.project_id)
         cursor = binding.project_id
-        if dedicated:
-            break
     runtime.upgrade_pending_projects = pending_ids
     current_projects = {
         item.get("project_id"): item for item in discovered_projects if isinstance(item.get("project_id"), str)

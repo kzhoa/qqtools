@@ -155,48 +155,19 @@ Complete old-writer capture and historical identities with no known direct locat
 require the qualification below before primary discovery activation. Bare membership
 or an advisory backfill EOF does not establish complete local obligation coverage.
 
-Legacy evidence import captures an immutable absolute `legacy_source` in the
-Attempt's membership before copying or unlinking a source record. Capture shares
-the bounded redo transaction with publication and the evidence-write guard with
-cleanup. A canonical Attempt ID supplies its exact Task/number locator; an
-unclassified identity retains unknown fields as null. Later evidence or matching
-authoritative Attempt truth may fill unknown fields while the membership is
-active, but cannot change known identity or replace the source. Exact retries
-write nothing. Cleanup handoff freezes both locator and source.
+A completed 1.3.35 legacy agent migration can leave an immutable absolute
+`legacy_source` in an Attempt's membership. 1.4.0 retains this field and the
+existing ledger, source holds, and cleanup receipts. A canonical Attempt ID
+supplies its exact Task and Attempt number. An unclassified identity retains
+unknown fields as null. Later capture or matching authoritative Attempt truth
+can fill those fields while the membership is active. Cleanup handoff freezes
+the locator and source.
 
-The importer syncs destination content, its directory and its ancestor namespace
-before durably unlinking the source. Interrupted directory barriers preserve the
-source, and retries repeat those barriers even when the target already exists.
-Evidence targets, event targets and reservation release receipts must be regular
-files reached through real directories within their owned runtime root. Symlinked
-leaves or ancestors cannot prove a retained copy and prevent source retirement.
-Late inbox conflicts preserve both copies and responsibility. Once a cleanup
-receipt owns the Attempt, import leaves source evidence for that owner and does
-not recreate target evidence. Existing initial-migration destination precedence
-applies only to matching identities: an existing target's Attempt, Task and
-explicit Attempt number must agree with the source's known fields and canonical
-path identity. Both files must contain the lane's expected object envelope;
-missing, wrong-lane or malformed envelopes are rejected. Conflicts retain both
-records without publishing a new cleanup owner for the conflicting path.
-Matching target evidence may fill an unknown
-locator field. Late-record conflict behavior remains in force.
-
-While writer capture retains a legacy inbox, each background membership read
-refreshes the three direct launch-intent, registration and exit-observation paths
-for that identity. It copies missing records after confirming durable source
-membership; it never enumerates or deletes the source. Exact copies produce no
-writes. Conflicting records remain unresolved, and a cleanup receipt prohibits
-refresh from recreating evidence. The short active observation lock excludes
-refresh; a durable pending capture alone permits it. Read failures retain the
-membership and do not suppress other candidates.
-
-Machine dispatch defers legacy inbox moves and destructive cleanup on capture
-lock contention, recording `legacy_inbox.capture_deferred` or
-`cleanup.capture_deferred`, while continuing compatible scheduling. Other import
-or maintenance errors retain their existing failure behavior. The background
-refresh lets a captured old runner finish through the original Attempt while
-source retention still prevents destructive import. It does not prove that every
-old writer was captured or permit primary discovery activation.
+Complete per-Project agent migration and reconcile pre-migration runners on the
+1.3.35 bridge before installing 1.4.0. The installed bridge owns the transfer of
+records and pending event outboxes from a legacy runtime. The current agent
+continues bounded discovery and cleanup of durable retained evidence. Follow the
+[per-Project runtime handoff](qexp_upgrade_guide.md#per-project-runtime-handoff).
 
 Cleanup checks known source writers before handoff and durably cleans the source
 before the destination. One slice processes at most one populated root and eight
@@ -207,17 +178,13 @@ or an unavailable membership store; membership presence uses only the fixed
 sixteen bucket headers. This does not certify an empty source before initial
 capture or cover every delayed writer. Local inventory backfill is described below;
 its completion is not a writer-completeness certificate.
-Before qualification, legacy import retains its existing directory scans. After
-qualification, routine dispatch leaves Attempt inboxes to direct membership refresh
-and transports only the pending event outbox. Ancestor barriers add import-only
-write cost beyond the membership transaction counts below.
 
 Binding removal and on-demand idle exit share local recovery discovery. Incomplete
 or unreadable legacy migration records, uncaptured source evidence/reservations,
 target evidence, and remaining or unavailable membership retain responsibility.
 Pending local diagnostic events retain their outbox responsibility until shared
-publication. Late legacy events join the imported inbox and preserve their source
-until the destination path and its ancestors are durable.
+publication. Pending events in the legacy source also block idle exit and
+binding removal.
 Idle checks stop at the first blocker; diagnostic binding removal enumerates the
 blockers. Existing reservation snapshots already include CPU and GPU occupancy.
 Before qualification these checks scan evidence directories. Qualified on-demand
@@ -233,13 +200,10 @@ continues to check those pending directories, as well as machine reservations an
 existing pending operation/demand gates. An unreleased legacy source hold also
 blocks exit. An absent source hold proves release only with the matching
 digest-bound release receipt; missing or damaged receipt metadata blocks idle.
-Routine qualified inbox service probes the pending event outbox before
-entering destructive import, so an empty outbox causes no capture synchronization.
-Late events retain the existing destination/ancestor durability and source deletion
-protocol. Late Attempt records remain in their retained inbox and are discovered
-through each captured identity; indexed source cleanup owns their final deletion.
+Retained Attempt records remain discoverable through captured identities and
+indexed source cleanup owns their final deletion.
 
-Explicit legacy-project migration transfers active and provisional reservations
+The 1.3.35 bridge transfers active and provisional reservations
 in both capacity domains. It acquires source then target locks within one domain
 at a time; GPU and CPU locks are never nested. It rejects conflicting source
 ownership and target identities before modifying records in that domain. CPU
@@ -282,14 +246,13 @@ The checkpoint guard uses a read-only descriptor for each runtime root's parent
 directory and nonblocking `flock`. The parent inode survives partition removal;
 acquisition neither creates lock files nor recreates a removed runtime root.
 Observation/batch processing and binding removal acquire it exclusively, while
-evidence cleanup and import acquire it shared. Sibling roots therefore share this
-brief exclusion boundary. Legacy operations acquire distinct parents in canonical
-path order. Its durable pending state prohibits current evidence
-cleanup, previously handed-off cleanup replay, legacy source import/deletion,
-Task cleanup acknowledgement even without visible evidence, shared finalization
-of an already acknowledged cleanup, and binding removal.
-Both source and destination roots are guarded for legacy moves; direct source
-cleanup also consults the source checkpoint. Invalid or dangling checkpoint files
+evidence cleanup acquires it shared. Sibling roots therefore share this
+brief exclusion boundary. Retained source cleanup acquires distinct parents in
+canonical path order. Its durable pending state prohibits current evidence
+cleanup, previously handed-off cleanup replay, source deletion, Task cleanup
+acknowledgement even without visible evidence, shared finalization of an already
+acknowledged cleanup, and binding removal. Direct source cleanup also consults
+the source checkpoint. Invalid or dangling checkpoint files
 retain the same prohibition. Read-only discovery and runner final writes continue.
 Task cleanup holds the shared guard through acknowledgement publication and
 shared finalization; a new observation cannot begin between those operations.
@@ -309,7 +272,7 @@ scope rejects this metadata work; a durable pending checkpoint still permits
 non-destructive progress reporting. This guard lasts for one bounded operation
 selection/reconciliation call and adds no lock-file or snapshot writes.
 Binding removal holds its exclusive guard through the blocker check and deletion,
-excluding concurrent cleanup or import even after the runtime root is unlinked.
+excluding concurrent cleanup even after the runtime root is unlinked.
 
 The caller establishes retention under runtime lifecycle ownership. Machine
 enrollment holds the current registry and binding fences, which exclude binding
@@ -750,9 +713,9 @@ The bounded authority cutover below removes normal flat evidence scans. Qualifie
 outage observation uses direct responsibility membership. Group cancellation and
 Worker removal use the certified Group membership/change protocol documented in
 the runtime specification. Diagnostic binding removal retains its explicit
-inventory; routine qualified idle and legacy Attempt inbox service use the
-coverage described above. Synchronous unbounded supervisor APIs retain their full
-scans. Whole-machine history qualification and released-writer lifecycle evidence
+inventory. Routine qualified idle uses the coverage described above. Synchronous
+unbounded supervisor APIs retain their full scans. Whole-machine history
+qualification and released-writer lifecycle evidence
 are recorded in the delivery acceptance report rather than inferred from this
 storage protocol alone.
 
@@ -903,11 +866,11 @@ above are not the cost of a complete terminal cleanup.
 ## Verification
 
 [Capture integration tests](../../tests/integration/qexp/test_recovery_capture.py)
-assert that qualified idle and routine inbox service enumerate no Attempt evidence
-and perform no unchanged completion sync. They retain active/maintenance members,
-legacy CPU/GPU reservations and source/target events as blockers; reject damaged
-proof, Ledger, capability, generation or migration source; preserve late direct
-runner observations; and retry interrupted event destination barriers without loss.
+assert that qualified idle enumerates no Attempt evidence and performs no
+unchanged completion sync. They retain active and maintenance members, legacy
+CPU and GPU reservations, and source and target events as blockers. They also
+reject damaged capture metadata and read existing bridge membership with its
+persisted runner observation.
 
 [Primary discovery tests](../../tests/integration/qexp/test_primary_responsibility.py)
 cover no flat authority scans on qualified startup/steady service, semantic
@@ -942,26 +905,22 @@ storage failures, bounded decision cleanup, noncanonical Attempt records,
 mismatched membership rejection, and CPU reservation cleanup with Task and project
 isolation. Active-operation discovery tests reject duplicate service through
 stable aliases or interrupted-import copies.
-[Legacy import tests](../../tests/integration/qexp/test_legacy_responsibility_import.py)
-cover real process interruption during capture/copy/unlink, failed ancestor and
-source-deletion barriers, late source writes, live source writers, conflicting
-identities, immutable source/receipt handoff, and reservation/membership-only
-binding removal blockers. Storage fault tests also exercise source attachment
-and partial-locator resolution at every instrumented persistence boundary.
-Actual hardware power loss and released old
-writer migration are not established by these tests.
+[Retained evidence tests](../../tests/integration/qexp/test_retained_local_evidence.py)
+cover cleanup with retained source evidence, failed source deletion barriers,
+live source writers, partial locator resolution, cleanup receipt ownership,
+and reservation-only and membership-only binding removal blockers.
 
 [Recovery retention tests](../../tests/integration/qexp/test_recovery_retention.py)
 cover membership-only idle/disable behavior, unreadable stores, incomplete
 migration before capture, uncaptured sources, CPU-only occupancy, and stopping idle
 discovery at the first blocker.
-Evidence import and retention checks distinguish absent lanes from inaccessible
-or malformed lanes, including nested termination evidence. Enumeration and
-metadata errors block migration and binding retirement; they do not certify an
-empty responsibility set. These checks stream entries and close their directory
+Evidence retention checks distinguish absent lanes from inaccessible or
+malformed lanes, including nested termination evidence. Enumeration and metadata
+errors block binding retirement because an empty responsibility set cannot be
+confirmed. These checks stream entries and close their directory
 handles when idle detection stops at its first blocker. Symlinked evidence is
 unavailable rather than silently omitted or followed outside the local lane.
-[Reservation import tests](../../tests/integration/qexp/test_legacy_reservation_import.py)
+The [1.3.35 bridge reservation import tests](https://github.com/kzhoa/qqtools/blob/v1.3.35/tests/integration/qexp/test_legacy_reservation_import.py)
 cover both domains and phases, source locking, unchanged CPU policy, failed
 directory barriers, real process crashes during copy/unlink, release-aware retry,
 cross-phase identity conflicts, source ownership and partial cross-domain transfer.
@@ -991,9 +950,9 @@ interrupt real processes after initial retention, observation, batch journaling,
 membership publication and batch clearance. Reopen retains cleanup exclusion and
 replays the exact departed process identity. They also cover uncertain writes,
 failed directory barriers, cleanup/capture lock exclusion, malformed checkpoints,
-and source deletion through another runtime. Cleanup, retention and legacy-import
-tests cover empty local acknowledgement, binding removal/idle retention and both
-record and event moves during pending capture.
+and source deletion through another runtime. Cleanup and retention tests cover
+empty local acknowledgement, binding removal, and idle retention during pending
+capture.
 
 [Process capture tests](../../tests/integration/qexp/test_process_capture.py) cover
 raw page limits, target/source mapping without shared truth, process identity

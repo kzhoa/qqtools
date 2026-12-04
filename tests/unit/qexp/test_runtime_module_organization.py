@@ -61,20 +61,12 @@ def test_runtime_packages_export_owner_objects_without_private_names() -> None:
 
 def test_registration_owner_is_composed_once_and_context_reexports_contract(tmp_path: Path) -> None:
     from qqtools.plugins.qexp.agent.bindings import ProjectBinding as OwnedProjectBinding
-    from qqtools.plugins.qexp.agent.context import RECOVERY_REGISTRATION_PROTOCOL as context_recovery_protocol
-    from qqtools.plugins.qexp.agent.context import RECOVERY_REGISTRATION_VERSION as context_recovery_version
     from qqtools.plugins.qexp.agent.context import MachineRuntime, ProjectBinding
-    from qqtools.plugins.qexp.agent.registration import (
-        RECOVERY_REGISTRATION_PROTOCOL,
-        RECOVERY_REGISTRATION_VERSION,
-        MachineRegistration,
-    )
+    from qqtools.plugins.qexp.agent.registration import MachineRegistration
 
     runtime = MachineRuntime(tmp_path / "machine-runtime")
 
     assert ProjectBinding is OwnedProjectBinding
-    assert context_recovery_version == RECOVERY_REGISTRATION_VERSION
-    assert context_recovery_protocol == RECOVERY_REGISTRATION_PROTOCOL
     assert isinstance(runtime.registration, MachineRegistration)
 
 

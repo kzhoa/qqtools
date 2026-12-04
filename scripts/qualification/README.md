@@ -120,8 +120,8 @@ and removes only tmux servers under the probe's isolated socket directory.
 
 ## Historical upgrade bridge
 
-Install the released wheels in separate environments. Build and install the
-1.3.35 candidate wheel in another environment. The command creates disposable
+Install the released wheels in separate environments, including the 1.3.35
+bridge. The command creates disposable
 Projects, launches actual runner children, and propels the historical drained
 activation through the installed CLI. The 1.3.34 live workload uses a logical
 GPU allocation and executes a CPU-only process. The original process must exit
@@ -135,9 +135,42 @@ python scripts/qualification/qexp_historical_activation.py \
   --activation-python /path/to/1.3.15/bin/python \
   --member-activation-python /path/to/1.3.17/bin/python \
   --rolling-source-qexp /path/to/1.3.34/bin/qexp \
-  --candidate-qexp /path/to/candidate/bin/qexp
+  --candidate-qexp /path/to/1.3.35/bin/qexp
 ```
 
 The 1.2.30 positive log case captures the original runner file descriptor at
 launch and grants publication to its Project. The negative case withholds the
 grant. These cases exercise different data states of the same released package.
+
+To also qualify a post-bridge candidate, build its wheel, install it in a
+separate environment, and add `--post-bridge-qexp /path/to/post-bridge/bin/qexp`
+to the command. In each drained case the bridge reaches readiness and stops its
+agent before the candidate uses the same Project and machine runtime. The
+candidate must commit a Submission with `--no-activate` and report a healthy
+Project with an active ready index. For the 1.2.30 and 1.3.7 cases it also reads
+the original log bytes. For 1.3.7 it verifies that the original successful
+Attempt is still the sole Attempt, numbered 1. The JSON result includes a
+`post_bridge` object for each drained case.
+
+The 1.3.34 live case first checks that the post-bridge candidate rejects the
+unprepared Project without changing it. It then upgrades both machines through
+1.3.35, verifies the original process and Attempt, and uses the candidate to
+read the original log bytes and commit a new Submission.
+
+### Installed results for the 1.4.0 compatibility cleanup
+
+The development wheel had SHA256
+`40ef526a56a3bd75b33f56de5f62de54751283a41942e2f4258f500ccf1809ee`.
+The released 1.3.35 bridge had SHA256
+`8d9c1a7402e82b331d25d523e7d10dfa1c2793274fba915c93619fe33090e0cf`.
+
+| Released source | Result after bridging and installing the development wheel |
+| --- | --- |
+| 1.2.30 | Rejected submission without changing the Project while the source log was unavailable. After restoring the log and completing the bridge, read the original bytes and committed a submission. |
+| 1.3.7 | Read the original log bytes, verified the original terminal Attempt remained the sole Attempt, and committed a submission. |
+| 1.3.14 | Verified an active ready index and committed a submission. |
+| 1.3.15 | Verified an active ready index and committed a submission after resuming activation. |
+| 1.3.17 | Verified an active ready index and committed a submission after Group activation. |
+| 1.3.34 | Rejected direct upgrade. After the bridge, the live workload succeeded with one launch, the original log bytes were readable, and a new submission committed. |
+
+The same wheel passed all eight installed-artifact lifecycle tests.

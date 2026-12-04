@@ -21,24 +21,15 @@ from ..lifecycle import (
     dispatch_task_lifecycle_hooks_noexcept,
 )
 from ..runtime.authority_scan import validate_evidence_path
-from ..runtime.claims import archive_claim
-from ..runtime.directory_capture import read_directory_entry
 from ..runtime.group_activity import record_group_activity, require_activity_writer, wake_group
 from ..runtime.group_discovery.changes import record_task_change
 from ..runtime.group_discovery.coverage import GroupCoverage
-from ..runtime.group_namespace import (
-    GroupNotPublished,
-    group_visibility,
-    has_group_authority_cutover,
-    is_group_authority_isolated,
-    read_group,
-)
-from ..runtime.locks import group_record_writer_lock, task_lock
+from ..runtime.group_namespace import GroupNotPublished, group_visibility, read_group
+from ..runtime.locks import group_record_writer_lock
 from ..runtime.operation_store import (
     active_operation_path,
     archive_operation,
     iter_active_operation_paths,
-    locate_operation_path,
     write_active_operation,
 )
 from ..runtime.paths import attempt_path, group_path, shared_paths, submission_path, task_path
@@ -66,16 +57,11 @@ from ..runtime.records import (
 )
 from ..runtime.responsibility_store import DurableIO
 from ..runtime.store import atomic_replace, check_mutation_fence, iter_json, read_json
-from ..runtime.submission import finalize_submission_group, reconcile_submission
-from ..runtime.tasks import load_task, save_task
+from ..runtime.submission import reconcile_submission
+from ..runtime.tasks import save_task
 from .group_cancel import advance_indexed_cancel, initialize_cancel_discovery
 from .task import _GroupRetrySelection, has_cleanup_operation, is_cleanup_blocked, retry
-from .worker_removal import (
-    WORKER_REMOVE_TYPE,
-    begin_worker_removal_locked,
-    can_bind_worker_removal,
-    reconcile_worker_removal,
-)
+from .worker_removal import WORKER_REMOVE_TYPE, begin_worker_removal_locked, reconcile_worker_removal
 
 
 def _finalize_pending_submission_before_group_mutation(cfg: RootConfig, name: str, path: Path) -> None:
@@ -114,7 +100,6 @@ def group_control(
     reservation_runtime_root = reservation_runtime_root or resolve_execution_context(cfg).reservation_root
     path = group_path(cfg.shared_root, validate_group_name(name) or name)
     _finalize_pending_submission_before_group_mutation(cfg, name, path)
-    post_commit_results = []
     with group_record_writer_lock(cfg, name):
         path = group_path(cfg.shared_root, name)
         data = read_json(path)
@@ -125,7 +110,6 @@ def group_control(
             if not operation_path.exists() or read_json(operation_path)["submission"].get("state") != "committed":
                 raise RuntimeError(f"Group {name!r} has pending submission commit {pending['operation_id']!r}.")
             raise RuntimeError(f"Group {name!r} received a concurrent submission commit; retry the mutation.")
-        indexed_cancel = False
         if action == "cancel":
             require_activity_writer(cfg.shared_root)
             operation_id = new_id()
@@ -169,14 +153,10 @@ def group_control(
                     "blocked_reason": None,
                 },
             }
-            indexed_cancel = is_group_authority_isolated(cfg.shared_root)
-            if indexed_cancel:
-                initialize_cancel_discovery(cfg, operation["group_control"])
-                from ..runtime.group_discovery.discovery import publish_group_locator_for_transition
+            initialize_cancel_discovery(cfg, operation["group_control"])
+            from ..runtime.group_discovery.discovery import publish_group_locator_for_transition
 
-                # QQTOOLS-COMPAT-0017: keep cancellation discoverable before
-                # publishing the operation and its Group barrier.
-                publish_group_locator_for_transition(cfg, name, "control", "group_operation")
+            publish_group_locator_for_transition(cfg, name, "control", "group_operation")
             write_active_operation(cfg, "group_control", operation_id, operation)
             group["cancellation_barriers"].append(
                 {
@@ -191,53 +171,15 @@ def group_control(
             data["meta"]["updated_at"] = utc_now()
             with record_group_activity(cfg, data, cancellation=operation_id):
                 atomic_replace(path, data)
-            if indexed_cancel:
-                from ..runtime.group_control_step import GroupControlStep, record_effect
+            from ..runtime.group_control_step import GroupControlStep, record_effect
 
-                step = GroupControlStep.admit(cfg, operation)
-                step.runnable = True
-                record_effect(operation)
+            step = GroupControlStep.admit(cfg, operation)
+            step.runnable = True
+            record_effect(operation)
             operation["group_control"]["state"] = "converging"
             operation["group_control"]["updated_at"] = utc_now()
-            write_active_operation(cfg, "group_control", operation_id, operation, checkpoint=indexed_cancel)
-            if indexed_cancel:
-                step.settle(cfg, operation)
-            if not indexed_cancel:
-                for task_file in iter_json(shared_paths(cfg.shared_root)["tasks"]):
-                    task = TaskRecord.from_dict(read_json(task_file))
-                    if task.group_name != name or (task.group_membership_sequence or 0) > high_watermark:
-                        continue
-                    operation["group_control"]["progress"]["target_tasks"] += 1
-                    with task_lock(cfg.shared_root, task.task_id):
-                        try:
-                            task = load_task(cfg, task.task_id)
-                        except FileNotFoundError:
-                            operation["group_control"]["progress"]["already_terminal"] += 1
-                            continue
-                        progress_key, terminal = _apply_group_cancel_locked(cfg, task, operation["group_control"])
-                        if terminal is not None:
-                            post_commit_results.append(terminal)
-                        if progress_key is not None:
-                            operation["group_control"]["progress"][progress_key] += 1
-                        if progress_key == "termination_pending":
-                            claim = task.claim_control.get("active_claim") or {}
-                            machine = claim.get("machine_name") or task.placement_policy["home_machine"]
-                            operation["group_control"]["pending_machine_acknowledgements"].setdefault(
-                                machine, []
-                            ).append(task.task_id)
-                progress = operation["group_control"]["progress"]
-                if progress["blocked"]:
-                    operation["group_control"].update(
-                        {"state": "blocked", "blocked_reason": "task_cancellation_requires_resolution"}
-                    )
-                elif not terminate_running or progress["termination_pending"] == 0:
-                    operation["group_control"].update({"state": "completed", "completed_at": utc_now()})
-                else:
-                    operation["group_control"]["state"] = "waiting_ack"
-                operation["group_control"]["updated_at"] = utc_now()
-                atomic_replace(operation_path, operation)
-                if operation["group_control"]["state"] == "completed":
-                    operation_path = archive_operation(cfg, "group_control", operation_id, operation)
+            write_active_operation(cfg, "group_control", operation_id, operation, checkpoint=True)
+            step.settle(cfg, operation)
             data["cancellation_operation"] = operation["group_control"]
         elif action == "pause":
             group["dispatch_state"] = "paused"
@@ -256,11 +198,10 @@ def group_control(
             ):
                 atomic_replace(path, data)
         result_data = data
-    if indexed_cancel:
+    if action == "cancel":
         advance_indexed_cancel(cfg, operation_path, reservation_runtime_root=reservation_runtime_root)
         result_data = read_group(cfg.shared_root, name)
         normalize_group_record(result_data)
-    _dispatch_group_terminal_results(cfg, post_commit_results, reservation_runtime_root)
     return result_data
 
 
@@ -358,19 +299,15 @@ def reconcile_group_cancel_operations(
     cfg: RootConfig,
     group_name: str | None = None,
     *,
-    include_legacy: bool = True,
     reservation_runtime_root: Path | None = None,
     limit: int = 64,
-    bounded_only: bool = False,
     cursor: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Replay unfinished Group control effects and reconcile their status."""
     if type(limit) is not int or limit <= 0:
         raise ValueError("limit must be a positive integer.")
     reconciled: list[dict[str, Any]] = []
-    for operation_path in iter_active_operation_paths(
-        cfg, "group_control", limit=limit, include_legacy=include_legacy, cursor=cursor
-    ):
+    for operation_path in iter_active_operation_paths(cfg, "group_control", limit=limit, cursor=cursor):
         operation = read_json(operation_path)
         control = operation.get("group_control", {})
         operation_type = control.get("operation_type")
@@ -396,419 +333,10 @@ def reconcile_group_cancel_operations(
         name = control.get("group_name")
         if not name or (group_name is not None and name != group_name):
             continue
-        if is_group_authority_isolated(cfg.shared_root):
-            result = advance_indexed_cancel(cfg, operation_path, reservation_runtime_root=reservation_runtime_root)
-            if result is not None:
-                reconciled.append(result)
-            continue
-        if bounded_only:
-            reconciled.append(
-                {
-                    **control,
-                    "state": "blocked",
-                    "blocked_reason": "group_cancel_requires_indexed_reconstruction",
-                }
-            )
-            continue
-        post_commit_results = []
-        with group_record_writer_lock(cfg, name):
-            # The creator or another reconciler may have completed while we waited.
-            if not operation_path.exists():
-                continue
-            operation = read_json(operation_path)
-            control = operation.get("group_control", {})
-            if control.get("state") not in {"preparing", "converging", "waiting_ack", "blocked"}:
-                continue
-            group_file = group_path(cfg.shared_root, name)
-            if not group_file.exists():
-                control.update({"state": "blocked", "completed_at": None, "blocked_reason": "group_missing"})
-                control["updated_at"] = utc_now()
-                operation["meta"]["revision"] += 1
-                operation["meta"]["updated_at"] = utc_now()
-                atomic_replace(operation_path, operation)
-                reconciled.append(control)
-                continue
-            group_data = read_json(group_file)
-            normalize_group_record(group_data)
-            barriers = group_data["group"].get("cancellation_barriers", [])
-            has_barrier = any(barrier.get("operation_id") == control["operation_id"] for barrier in barriers)
-            if not has_barrier:
-                control.update(
-                    {
-                        "state": "blocked",
-                        "completed_at": None,
-                        "blocked_reason": "cancellation_barrier_missing",
-                        "updated_at": utc_now(),
-                    }
-                )
-                operation["meta"]["revision"] += 1
-                operation["meta"]["updated_at"] = utc_now()
-                atomic_replace(operation_path, operation)
-                archive_operation(cfg, "group_control", control["operation_id"], operation)
-                snapshot = group_data.get("cancellation_operation") or {}
-                if snapshot.get("operation_id") == control["operation_id"]:
-                    group_data["cancellation_operation"] = control
-                    group_data["meta"]["revision"] += 1
-                    group_data["meta"]["updated_at"] = utc_now()
-                    atomic_replace(group_file, group_data)
-                reconciled.append(control)
-                continue
-            pending: dict[str, list[str]] = {}
-            target_tasks = 0
-            already_terminal = 0
-            acknowledged = 0
-            blocked = 0
-            high_watermark = control["membership_high_watermark"]
-            for task_file in iter_json(shared_paths(cfg.shared_root)["tasks"]):
-                candidate = TaskRecord.from_dict(read_json(task_file))
-                if candidate.group_name != name or (candidate.group_membership_sequence or 0) > high_watermark:
-                    continue
-                target_tasks += 1
-                with task_lock(cfg.shared_root, candidate.task_id):
-                    try:
-                        task = load_task(cfg, candidate.task_id)
-                    except FileNotFoundError:
-                        already_terminal += 1
-                        continue
-                    if task.group_name != name or (task.group_membership_sequence or 0) > high_watermark:
-                        target_tasks -= 1
-                        continue
-                    progress_key, terminal = _apply_group_cancel_locked(cfg, task, control)
-                    if terminal is not None:
-                        post_commit_results.append(terminal)
-                    if progress_key == "blocked":
-                        blocked += 1
-                        continue
-                if task.control.get("termination_acknowledged_at"):
-                    acknowledged += 1
-                    continue
-                projection = task.state["projection"]
-                if projection in {"succeeded", "failed", "cancelled"}:
-                    already_terminal += 1
-                elif control["terminate_running"] and projection == "running":
-                    claim = task.claim_control.get("active_claim") or {}
-                    machine = claim.get("machine_name") or task.placement_policy["home_machine"]
-                    pending.setdefault(machine, []).append(task.task_id)
-                elif control["terminate_running"] and projection == "blocked":
-                    blocked += 1
-            progress = control["progress"]
-            progress.update(
-                {
-                    "target_tasks": target_tasks,
-                    "already_terminal": already_terminal,
-                    "termination_pending": sum(map(len, pending.values())),
-                    "termination_acknowledged": acknowledged,
-                    "blocked": blocked,
-                }
-            )
-            control["pending_machine_acknowledgements"] = pending
-            if blocked and not control["terminate_running"]:
-                control.update(
-                    {"state": "blocked", "completed_at": None, "blocked_reason": "orphaned_tasks_require_resolution"}
-                )
-            elif not control["terminate_running"]:
-                control.update(
-                    {
-                        "state": "completed",
-                        "completed_at": control.get("completed_at") or utc_now(),
-                        "blocked_reason": None,
-                    }
-                )
-            elif pending:
-                control.update({"state": "waiting_ack", "completed_at": None, "blocked_reason": None})
-            elif blocked:
-                control.update(
-                    {"state": "blocked", "completed_at": None, "blocked_reason": "orphaned_tasks_require_resolution"}
-                )
-            else:
-                control.update({"state": "completed", "completed_at": utc_now(), "blocked_reason": None})
-            control["updated_at"] = utc_now()
-            operation["meta"]["revision"] += 1
-            operation["meta"]["updated_at"] = utc_now()
-            atomic_replace(operation_path, operation)
-            if control["state"] == "completed":
-                archive_operation(cfg, "group_control", control["operation_id"], operation)
-            snapshot = group_data.get("cancellation_operation") or {}
-            if snapshot.get("operation_id") == control["operation_id"]:
-                group_data["cancellation_operation"] = control
-                group_data["meta"]["revision"] += 1
-                group_data["meta"]["updated_at"] = utc_now()
-                atomic_replace(group_file, group_data)
-            reconciled.append(control)
-        _dispatch_group_terminal_results(cfg, post_commit_results, reservation_runtime_root)
+        result = advance_indexed_cancel(cfg, operation_path, reservation_runtime_root=reservation_runtime_root)
+        if result is not None:
+            reconciled.append(result)
     return reconciled
-
-
-def advance_legacy_cancel_step(
-    cfg: RootConfig,
-    operation_id: str,
-    cursor: dict[str, Any],
-    *,
-    reservation_runtime_root: Path | None = None,
-) -> dict[str, Any]:
-    """Advance one legacy Group-cancel Task or its final completion proof.
-
-    The caller persists ``cursor`` in the shared full-audit descriptor.  This
-    path exists only before Group authority isolation; it uses the established
-    Group-then-Task lock order and never materializes the Task directory.
-    """
-    operation_path = locate_operation_path(cfg, "group_control", operation_id)
-    if not operation_path.exists():
-        return {"state": "intervention", "operation_id": operation_id, "reason": "group_cancel_operation_missing"}
-    operation = read_json(operation_path)
-    control = operation.get("group_control")
-    if not isinstance(control, dict) or control.get("operation_id") != operation_id:
-        return {"state": "intervention", "reason": "group_cancel_operation_identity_mismatch"}
-    if control.get("operation_type") != "cancel":
-        return {"state": "completed", "operation_id": operation_id, "cursor": {}}
-    state = control.get("state")
-    if state == "completed":
-        return {"state": "completed", "operation_id": operation_id, "cursor": {}}
-    if state == "blocked":
-        return {
-            "state": "intervention",
-            "reason": control.get("blocked_reason") or "group_cancel_blocked",
-        }
-    if state not in {"preparing", "converging", "waiting_ack"}:
-        return {"state": "intervention", "reason": "group_cancel_operation_state_unknown"}
-
-    name = control.get("group_name")
-    high_watermark = control.get("membership_high_watermark")
-    terminate_running = control.get("terminate_running")
-    if (
-        not isinstance(name, str)
-        or type(high_watermark) is not int
-        or high_watermark < 0
-        or type(terminate_running) is not bool
-    ):
-        return {"state": "intervention", "reason": "group_cancel_control_invalid"}
-
-    child = dict(cursor) if isinstance(cursor, dict) else {}
-    durable_child = control.get("maintenance_cursor")
-    if isinstance(durable_child, dict) and durable_child.get("operation_id") == operation_id:
-        # Operation truth is committed in the same write as each Task effect's
-        # replay evidence. It therefore wins over a descriptor checkpoint that
-        # may have been interrupted after the operation commit.
-        child = dict(durable_child)
-    if child.get("operation_id") != operation_id:
-        child = {
-            "operation_id": operation_id,
-            "task_offset": 0,
-            "scan_complete": False,
-            "progress": {
-                "target_tasks": 0,
-                "already_terminal": 0,
-                "queued_cancelled": 0,
-                "prelaunch_cancelled": 0,
-                "running_allowed": 0,
-                "termination_pending": 0,
-                "termination_acknowledged": 0,
-                "blocked": 0,
-            },
-            "pending_machine_acknowledgements": {},
-        }
-    offset = child.get("task_offset")
-    if type(offset) is not int or offset < 0:
-        return {"state": "intervention", "reason": "group_cancel_child_cursor_invalid"}
-    progress = child.get("progress")
-    pending = child.get("pending_machine_acknowledgements")
-    if (
-        not isinstance(progress, dict)
-        or any(
-            type(progress.get(key)) is not int or progress[key] < 0
-            for key in (
-                "target_tasks",
-                "already_terminal",
-                "queued_cancelled",
-                "prelaunch_cancelled",
-                "running_allowed",
-                "termination_pending",
-                "termination_acknowledged",
-                "blocked",
-            )
-        )
-        or not isinstance(pending, dict)
-        or any(
-            not isinstance(machine, str)
-            or not isinstance(task_ids, list)
-            or any(not isinstance(task_id, str) for task_id in task_ids)
-            for machine, task_ids in pending.items()
-        )
-    ):
-        return {"state": "intervention", "reason": "group_cancel_child_progress_invalid"}
-
-    from .group_cancel import _has_exact_barrier, _update_group_snapshot
-
-    post_commit_results: list[TerminalCommitResult] = []
-    result: dict[str, Any]
-    with group_record_writer_lock(cfg, name, blocking=False) as has_group_lock:
-        if not has_group_lock:
-            return {"state": "waiting", "reason": "group_lock_busy", "cursor": child}
-        if not operation_path.exists():
-            return {"state": "completed", "operation_id": operation_id, "cursor": {}}
-        operation = read_json(operation_path)
-        control = operation.get("group_control", {})
-        if control.get("operation_id") != operation_id or control.get("group_name") != name:
-            return {"state": "intervention", "reason": "group_cancel_operation_identity_mismatch"}
-        latest_child = control.get("maintenance_cursor")
-        if (
-            isinstance(latest_child, dict)
-            and latest_child.get("operation_id") == operation_id
-            and latest_child != child
-        ):
-            # Another reconciler committed newer replay evidence after our
-            # optimistic read. Yield that evidence instead of overwriting it.
-            return {"state": "running", "cursor": dict(latest_child)}
-        group_file = group_path(cfg.shared_root, name)
-        if not group_file.exists():
-            return {"state": "intervention", "reason": "group_cancel_group_missing"}
-        group_data = read_json(group_file)
-        normalize_group_record(group_data)
-        if not _has_exact_barrier(group_data, operation_id, high_watermark, terminate_running):
-            return {"state": "intervention", "reason": "group_cancel_barrier_mismatch"}
-
-        task_dir = shared_paths(cfg.shared_root)["tasks"]
-        ack_step = child.get("scan_complete") and bool(pending)
-        if ack_step:
-            machine = sorted(pending)[0]
-            task_ids = pending[machine]
-            if not task_ids:
-                pending.pop(machine, None)
-                entry_name, next_offset = "", offset
-                result = {"state": "running", "cursor": child}
-            else:
-                task_id = task_ids[0]
-                with task_lock(cfg.shared_root, task_id, blocking=False) as has_task_lock:
-                    if not has_task_lock:
-                        result = {"state": "waiting", "reason": "task_lock_busy", "cursor": child}
-                        entry_name, next_offset = "", offset
-                    else:
-                        try:
-                            task = load_task(cfg, task_id)
-                        except FileNotFoundError:
-                            task = None
-                        if (
-                            task is None
-                            or task.control.get("termination_acknowledged_at")
-                            or task.state["projection"] in {"succeeded", "failed", "cancelled"}
-                        ):
-                            pending[machine] = task_ids[1:]
-                            if not pending[machine]:
-                                pending.pop(machine, None)
-                            if task is not None and task.control.get("termination_acknowledged_at"):
-                                child["progress"]["termination_acknowledged"] += 1
-                            else:
-                                child["progress"]["already_terminal"] += 1
-                            entry_name, next_offset = "", offset
-                            result = {"state": "running", "cursor": child}
-                        else:
-                            result = {
-                                "state": "waiting",
-                                "reason": "termination_acknowledgement_pending",
-                                "cursor": child,
-                            }
-                            entry_name, next_offset = "", offset
-        else:
-            entry_name, next_offset = (
-                (None, offset) if child.get("scan_complete") else read_directory_entry(task_dir, offset)
-            )
-        if ack_step:
-            pass
-        elif entry_name is None:
-            child["scan_complete"] = True
-            progress = child["progress"]
-            control["progress"] = {
-                **(control.get("progress") if isinstance(control.get("progress"), dict) else {}),
-                **progress,
-            }
-            control["pending_machine_acknowledgements"] = pending
-            if progress["blocked"]:
-                control.update(
-                    {"state": "blocked", "completed_at": None, "blocked_reason": "orphaned_tasks_require_resolution"}
-                )
-                result = {"state": "intervention", "reason": "orphaned_tasks_require_resolution"}
-            elif pending:
-                control.update({"state": "waiting_ack", "completed_at": None, "blocked_reason": None})
-                result = {"state": "waiting", "reason": "termination_acknowledgement_pending", "cursor": child}
-            else:
-                control.update(
-                    {
-                        "state": "completed",
-                        "completed_at": control.get("completed_at") or utc_now(),
-                        "blocked_reason": None,
-                    }
-                )
-                result = {"state": "completed", "operation_id": operation_id, "cursor": {}}
-        else:
-            child["task_offset"] = next_offset
-            progress = child["progress"]
-            if entry_name.endswith(".json"):
-                task_id = Path(entry_name).stem
-                with task_lock(cfg.shared_root, task_id, blocking=False) as has_task_lock:
-                    if not has_task_lock:
-                        child["task_offset"] = offset
-                        result = {"state": "waiting", "reason": "task_lock_busy", "cursor": child}
-                    else:
-                        try:
-                            task = load_task(cfg, task_id)
-                        except FileNotFoundError:
-                            task = None
-                        if (
-                            task is not None
-                            and task.group_name == name
-                            and (task.group_membership_sequence or 0) <= high_watermark
-                        ):
-                            progress = child["progress"]
-                            progress["target_tasks"] += 1
-                            if task.control.get("cancellation_operation_id") == operation_id:
-                                reason = task.state.get("reason")
-                                if task.state["projection"] == "cancelled" and reason == "group_cancelled":
-                                    progress_key, terminal = "queued_cancelled", None
-                                elif (
-                                    task.state["projection"] == "cancelled"
-                                    and reason == "group_cancelled_before_launch"
-                                ):
-                                    progress_key, terminal = "prelaunch_cancelled", None
-                                elif task.state["projection"] == "running":
-                                    progress_key = "termination_pending" if terminate_running else "running_allowed"
-                                    terminal = None
-                                else:
-                                    progress_key, terminal = "already_terminal", None
-                            else:
-                                progress_key, terminal = _apply_group_cancel_locked(cfg, task, control)
-                            if terminal is not None:
-                                post_commit_results.append(terminal)
-                            if progress_key == "termination_pending":
-                                claim = task.claim_control.get("active_claim") or {}
-                                if task.control.get("termination_acknowledged_at"):
-                                    progress["termination_acknowledged"] += 1
-                                else:
-                                    machine = claim.get("machine_name") or task.placement_policy["home_machine"]
-                                    pending.setdefault(machine, [])
-                                    if task_id not in pending[machine]:
-                                        pending[machine].append(task_id)
-                            elif progress_key in progress and progress_key != "target_tasks":
-                                progress[progress_key] += 1
-                        result = {"state": "running", "cursor": child}
-            else:
-                result = {"state": "running", "cursor": child}
-
-        control["progress"] = {
-            **(control.get("progress") if isinstance(control.get("progress"), dict) else {}),
-            **child["progress"],
-            "termination_pending": sum(len(values) for values in pending.values()),
-        }
-        control["pending_machine_acknowledgements"] = pending
-        control["maintenance_cursor"] = {} if result.get("state") == "completed" else child
-        control["updated_at"] = utc_now()
-        operation.setdefault("meta", {})["revision"] = int(operation.get("meta", {}).get("revision", 0)) + 1
-        operation["meta"]["updated_at"] = control["updated_at"]
-        atomic_replace(operation_path, operation)
-        _update_group_snapshot(cfg, group_data, control, group_file)
-        if control.get("state") == "completed":
-            archive_operation(cfg, "group_control", operation_id, operation)
-    _dispatch_group_terminal_results(cfg, post_commit_results, reservation_runtime_root)
-    return result
 
 
 def _reconcile_worker_remove_operation(
@@ -830,104 +358,31 @@ def _reconcile_worker_remove_operation(
             return None
         if control.get("group_name") != name or control.get("machine_name") != machine:
             return None
-        if has_group_authority_cutover(cfg.shared_root):
-            control.update(
-                state="blocked",
-                blocked_reason="legacy_worker_incarnation_unknown",
-                completed_at=None,
-                updated_at=utc_now(),
-            )
-            operation["meta"]["revision"] += 1
-            operation["meta"]["updated_at"] = utc_now()
-            group_file = group_path(cfg.shared_root, name)
-            if group_file.exists():
-                data = read_json(group_file)
-                if (data.get("worker_control") or {}).get("operation_id") == control["operation_id"]:
-                    data["worker_control"] = control
-                    data["meta"]["revision"] += 1
-                    data["meta"]["updated_at"] = utc_now()
-                    atomic_replace(group_file, data)
-            archive_operation(cfg, "group_control", control["operation_id"], operation)
-            return control
+        control.update(
+            state="blocked",
+            blocked_reason="legacy_worker_incarnation_unknown",
+            completed_at=None,
+            updated_at=utc_now(),
+        )
+        operation["meta"]["revision"] += 1
+        operation["meta"]["updated_at"] = utc_now()
         group_file = group_path(cfg.shared_root, name)
-        if not group_file.exists():
-            return None
-        group_data = read_json(group_file)
-        normalize_group_record(group_data)
-        workers = group_data["group"].get("worker_set", {})
-        worker = workers.get(machine)
-        if worker is None:
-            control.update(
-                {
-                    "state": "completed",
-                    "completed_at": control.get("completed_at") or utc_now(),
-                    "updated_at": utc_now(),
-                }
-            )
-            operation["meta"]["revision"] += 1
-            operation["meta"]["updated_at"] = utc_now()
-            archive_operation(cfg, "group_control", control["operation_id"], operation)
-            return control
-        blockers: list[str] = []
-        for task_file in iter_json(shared_paths(cfg.shared_root)["tasks"]):
-            task = TaskRecord.from_dict(read_json(task_file))
-            if task.group_name != name:
-                continue
-            claim = task.claim_control.get("active_claim") or {}
-            if claim.get("machine_name") == machine:
-                if control.get("terminate_running"):
-                    with task_lock(cfg.shared_root, task.task_id):
-                        task = load_task(cfg, task.task_id)
-                        current_claim = task.claim_control.get("active_claim") or {}
-                        if current_claim.get("machine_name") == machine:
-                            task.control.update(
-                                {
-                                    "cancellation_requested_at": utc_now(),
-                                    "terminate_running": True,
-                                    "requested_by": cfg.machine_name,
-                                    "cancellation_operation_id": control["operation_id"],
-                                }
-                            )
-                            task.meta["revision"] += 1
-                            task.meta["updated_at"] = utc_now()
-                            save_task(cfg, task)
-                blockers.append(task.task_id)
-            if task.state["projection"] == "queued" and task.placement_policy["home_machine"] == machine:
-                blockers.append(task.task_id)
-        control["blockers"] = sorted(set(blockers))
-        if blockers:
-            control.update({"state": "waiting_ack", "completed_at": None, "updated_at": utc_now()})
-            operation["meta"]["revision"] += 1
-            operation["meta"]["updated_at"] = utc_now()
-            write_active_operation(cfg, "group_control", control["operation_id"], operation)
-        else:
-            if worker.get("state") != "removing":
-                worker["state"] = "removing"
-                worker["state_epoch"] += 1
-                worker["remove_requested_at"] = worker.get("remove_requested_at") or utc_now()
-                group_data["group"]["worker_set_epoch"] += 1
-            control.update(
-                {
-                    "state": "completed",
-                    "completed_at": control.get("completed_at") or utc_now(),
-                    "updated_at": utc_now(),
-                }
-            )
-            operation["meta"]["revision"] += 1
-            operation["meta"]["updated_at"] = utc_now()
-        snapshot = group_data.get("worker_control") or {}
-        if snapshot.get("operation_id") == control["operation_id"]:
-            group_data["worker_control"] = control
-        group_data["meta"]["revision"] += 1
-        group_data["meta"]["updated_at"] = utc_now()
-        atomic_replace(group_file, group_data)
-        if control["state"] == "completed":
-            archive_operation(cfg, "group_control", control["operation_id"], operation)
+        if group_file.exists():
+            data = read_json(group_file)
+            if (data.get("worker_control") or {}).get("operation_id") == control["operation_id"]:
+                data["worker_control"] = control
+                data["meta"]["revision"] += 1
+                data["meta"]["updated_at"] = utc_now()
+                atomic_replace(group_file, data)
+        archive_operation(cfg, "group_control", control["operation_id"], operation)
         return control
 
 
 def create_group(cfg: RootConfig, name: str, workers: list[str] | None = None) -> dict[str, Any]:
+    from ..runtime.group_discovery.activation import ensure_group_service_ready
+
     path = group_path(cfg.shared_root, validate_group_name(name) or name)
+    ensure_group_service_ready(cfg)
     _finalize_pending_submission_before_group_mutation(cfg, name, path)
     with group_record_writer_lock(cfg, name):
         path = group_path(cfg.shared_root, name)
@@ -1009,7 +464,9 @@ def change_worker(
                 requested_role = role if role is not None else current["scheduling_role"]
                 requested_limit = gpu_limit_gpus if has_gpu_limit else current["gpu_limit_gpus"]
                 if current["scheduling_role"] != requested_role or current["gpu_limit_gpus"] != requested_limit:
-                    raise ValueError(f"worker {machine!r} already exists with a different policy; use 'set'.")
+                    raise ValueError(
+                        f"worker {machine!r} already exists with a different policy. Use 'set' without --add."
+                    )
                 worker_changed = False
 
         elif machine not in workers:
@@ -1057,98 +514,7 @@ def change_worker(
             workers[machine]["drain_requested_at"] = utc_now()
         elif action == "remove":
             require_activity_writer(cfg.shared_root)
-            if can_bind_worker_removal(cfg):
-                return begin_worker_removal_locked(cfg, data, machine, terminate_running=terminate_running)
-            if has_group_authority_cutover(cfg.shared_root):
-                raise RuntimeError("Group authority migration is incomplete; retry after automatic recovery")
-            operation_id = new_id()
-            workers[machine]["state"] = "draining"
-            workers[machine]["state_epoch"] += 1
-            workers[machine]["drain_requested_at"] = utc_now()
-            data["group"]["worker_set_epoch"] += 1
-            data["meta"]["revision"] += 1
-            data["meta"]["updated_at"] = utc_now()
-            operation_path = active_operation_path(cfg, "group_control", operation_id)
-            operation = {
-                "meta": {
-                    "schema_version": SCHEMA_VERSION,
-                    "revision": 1,
-                    "created_at": utc_now(),
-                    "updated_at": utc_now(),
-                    "updated_by": {
-                        "actor_type": "cli",
-                        "machine_name": cfg.machine_name,
-                        "process_id": str(os.getpid()),
-                    },
-                },
-                "group_control": {
-                    "operation_id": operation_id,
-                    "operation_type": "worker_remove",
-                    "group_name": group_name,
-                    "machine_name": machine,
-                    "state": "converging",
-                    "terminate_running": terminate_running,
-                    "blockers": [],
-                    "created_at": utc_now(),
-                    "updated_at": utc_now(),
-                    "completed_at": None,
-                },
-            }
-            from ..runtime.group_discovery.discovery import publish_group_locator_for_transition
-
-            publish_group_locator_for_transition(cfg, group_name, "control", "group_operation")
-            write_active_operation(cfg, "group_control", operation_id, operation)
-            blockers: list[str] = []
-            for task_file in iter_json(shared_paths(cfg.shared_root)["tasks"]):
-                task = TaskRecord.from_dict(read_json(task_file))
-                if task.group_name != group_name:
-                    continue
-                claim = task.claim_control.get("active_claim") or {}
-                if claim.get("machine_name") == machine:
-                    if terminate_running:
-                        with task_lock(cfg.shared_root, task.task_id):
-                            task = load_task(cfg, task.task_id)
-                            current_claim = task.claim_control.get("active_claim") or {}
-                            if current_claim.get("machine_name") == machine:
-                                with record_task_change(cfg, task, "task_cancel"):
-                                    task.control.update(
-                                        {
-                                            "cancellation_requested_at": utc_now(),
-                                            "terminate_running": True,
-                                            "requested_by": cfg.machine_name,
-                                            "cancellation_operation_id": operation_id,
-                                        }
-                                    )
-                                    task.meta["revision"] += 1
-                                    task.meta["updated_at"] = utc_now()
-                                    save_task(cfg, task)
-                    blockers.append(task.task_id)
-                if task.state["projection"] == "queued" and task.placement_policy["home_machine"] == machine:
-                    blockers.append(task.task_id)
-            operation["group_control"]["blockers"] = sorted(set(blockers))
-            if blockers:
-                operation["group_control"]["state"] = "waiting_ack"
-            else:
-                workers[machine]["state"] = "removing"
-                workers[machine]["state_epoch"] += 1
-                workers[machine]["remove_requested_at"] = utc_now()
-                operation["group_control"].update({"state": "completed", "completed_at": utc_now()})
-            operation["group_control"]["updated_at"] = utc_now()
-            atomic_replace(operation_path, operation)
-            if operation["group_control"]["state"] == "completed":
-                archive_operation(cfg, "group_control", operation_id, operation)
-            data["worker_control"] = operation["group_control"]
-            data["meta"]["revision"] += 1
-            data["meta"]["updated_at"] = utc_now()
-            with (
-                primary_route_update_transaction(
-                    cfg, sorted(set(projection_routes + [("shared", machine), ("home", machine)]))
-                ),
-                record_group_activity(cfg, data, worker=machine),
-            ):
-                atomic_replace(path, data)
-                sync_primary_ready_group(cfg, group_name, previous_workers=previous_workers)
-            return data
+            return begin_worker_removal_locked(cfg, data, machine, terminate_running=terminate_running)
         else:
             raise ValueError(f"unknown Worker Set action {action!r}.")
         if not worker_changed:

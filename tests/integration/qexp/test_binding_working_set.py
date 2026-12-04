@@ -343,12 +343,7 @@ def test_one_thousand_dormant_registrations_are_selected_with_safe_horizon(
     now = [datetime.now(timezone.utc).replace(microsecond=0)]
     policy = LeasePolicy(ttl_seconds=120, renew_interval_seconds=119)
 
-    class FixedDateTime(datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return now[0]
-
-    monkeypatch.setattr(registration_module, "datetime", FixedDateTime)
+    monkeypatch.setattr(registration_module, "utc_now", lambda: now[0].isoformat())
     monkeypatch.setattr(registration_module, "load_lease_policy", lambda _cfg: policy)
     monkeypatch.setattr(
         registration_module,

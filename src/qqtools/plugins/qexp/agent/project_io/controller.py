@@ -95,7 +95,6 @@ _AUTHORITY_OPERATION_KINDS = frozenset(
 )
 _AUTHORITY_MUTATION_OPERATION_KINDS = frozenset(
     {
-        "authority_renewal",
         "authority_orphan_recovery",
         "authority_termination_commit",
         "authority_terminal_publish",
@@ -4525,7 +4524,7 @@ class ProjectIOController:
         registry_revision: int,
         observations: Mapping[str, Mapping[str, Any]],
     ) -> dict[str, Mapping[str, Any]]:
-        """Renew only exact current point-in-time authority observations."""
+        """Check the lease requirement of exact current authority observations."""
         if not isinstance(observations, Mapping):
             raise ValueError("observations must be a mapping by project_id.")
         bindings_by_project = {binding.project_id: binding for binding in bindings}
@@ -4709,7 +4708,7 @@ class ProjectIOController:
         }
         for project_id, value in decisions.items():
             validate_identifier(project_id, "project_id")
-            if not isinstance(value, Mapping) or set(value) not in (expected, expected | {"retirement"}):
+            if not isinstance(value, Mapping) or set(value) != expected:
                 raise ValueError("authority termination decision fields are invalid.")
             parameters[project_id] = dict(value)
         return self._advance_activation_io(
@@ -5027,7 +5026,9 @@ class ProjectIOController:
             request_matches = dict(request.parameters) == expected_parameters
             if operation_kind in {"progress_projection", "legacy_capture_scan", "scheduling_readiness_publish"}:
                 request_matches = copy_json_data(request.parameters) == expected_parameters
-            if operation_kind in _AUTHORITY_MUTATION_OPERATION_KINDS and expected_parameters is not None:
+            if expected_parameters is not None and (
+                operation_kind == "authority_renewal" or operation_kind in _AUTHORITY_MUTATION_OPERATION_KINDS
+            ):
                 observed_parameters = (
                     copy_json_data(request.parameters)
                     if operation_kind == "authority_termination_commit"
@@ -5132,7 +5133,10 @@ class ProjectIOController:
                 continue
             if result.request != request:
                 raise ProjectIOProtocolError("activation I/O result changed request identity.")
-            if result.status == "outcome_unknown" and operation_kind == "scheduling_readiness_publish":
+            if result.status == "outcome_unknown" and operation_kind in {
+                "scheduling_readiness_publish",
+                "authority_renewal",
+            }:
                 if self.executor.resolve_stale_request(request.request_id, request):
                     self._record_service_failure(service_key)
                 continue
@@ -5196,11 +5200,6 @@ class ProjectIOController:
                         )
                     elif operation_kind == "activation_consumer_retire":
                         reset = self.executor.reset_ambiguous_activation_consumer_retire_for_retry(
-                            request.request_id,
-                            request,
-                        )
-                    elif operation_kind == "authority_renewal":
-                        reset = self.executor.reset_ambiguous_authority_renewal_for_retry(
                             request.request_id,
                             request,
                         )
@@ -5477,7 +5476,6 @@ class ProjectIOController:
                     reason=parameters["reason"],
                     process_identity=parameters["process_identity"],
                     source_revisions=parameters["source_revisions"],
-                    retirement=parameters.get("retirement"),
                 )
             elif operation_kind == "authority_terminal_publish":
                 request = self.executor.prepare_authority_terminal_publish(

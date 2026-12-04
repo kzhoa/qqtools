@@ -1,15 +1,15 @@
 ---
 doc_type: spec
-status: active
-updated_at: 2026-09-06
-archived_at:
+status: archived
+updated_at: 2026-12-04
+archived_at: 2026-12-04
 ---
 
 # qexp Submission Schema-Lock Compatibility Transition
 
-`QQTOOLS-COMPAT-0009` tracks the temporary wide schema-lock path while roots adopt the
-group-ready-members protocol. This specification is the behavior authority for the transition;
-the compatibility registry is authoritative for lifecycle dates.
+This document records the historical transition through the 1.3.35 bridge.
+1.4.0 requires the Group member protocol before accepting Project writes.
+See the [upgrade guide](qexp_upgrade_guide.md#historical-migration-support-matrix).
 
 ## Lock protocol
 

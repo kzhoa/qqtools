@@ -16,8 +16,6 @@ from qqtools.plugins.qexp.runtime.store import read_json
 
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
 
-# QQTOOLS-COMPAT-0015: verify the provisional Group publication writer fence and recovery path.
-
 
 def _project(tmp_path: Path, directory: str = "project"):
     project = tmp_path / directory
@@ -29,8 +27,6 @@ def _project(tmp_path: Path, directory: str = "project"):
 
 def _submit_prefix(project: Path, cfg, machine_runtime: MachineRuntime) -> list[str]:
     return [
-        "--machine",
-        cfg.machine_name,
         "--machine-runtime-root",
         str(machine_runtime.root),
         "submit",
@@ -360,16 +356,15 @@ def test_activation_failure_human_states_commit_failure_and_recovery(
     assert str(machine_runtime.root) in output
     task_id = next(line.removeprefix("Task ID: ") for line in output.splitlines() if line.startswith("Task ID: "))
     assert read_json(cfg.shared_root / "tasks" / f"{task_id}.json")["task"]["task_id"] == task_id
-    for action in ("show", "logs"):
-        command = next(line[line.index("qexp ") :] for line in output.splitlines() if f"task {action}" in line)
+    for label, command_path in (("Show:", ["task", "show"]), ("Logs:", ["logs"])):
+        command = next(line.removeprefix(label).strip() for line in output.splitlines() if line.startswith(label))
         assert shlex.split(command) == [
             "qexp",
             "--machine-runtime-root",
             str(machine_runtime.root),
             "--project",
             str(project),
-            "task",
-            action,
+            *command_path,
             task_id,
         ]
 

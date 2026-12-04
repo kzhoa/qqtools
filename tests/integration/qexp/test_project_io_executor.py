@@ -33,9 +33,10 @@ from qqtools.plugins.qexp.agent.project_io.protocol import (
 from qqtools.plugins.qexp.agent.project_io.scheduling import execution as scheduler_execution
 from qqtools.plugins.qexp.agent.setup import initialize_machine
 from qqtools.plugins.qexp.cli.output import CliOutput, OutputKind, render
+from qqtools.plugins.qexp.layout import shared_attempt_log_path
 from qqtools.plugins.qexp.runtime import project_activation as project_activation_module
 from qqtools.plugins.qexp.runtime.locks import exclusive
-from qqtools.plugins.qexp.runtime.paths import local_paths, shared_paths
+from qqtools.plugins.qexp.runtime.paths import attempt_path, local_paths, shared_paths
 from qqtools.plugins.qexp.runtime.project_activation import compact_project_activation, publish_project_activation
 from qqtools.plugins.qexp.runtime.project_activation_consumers import read_consumer_progress
 from qqtools.plugins.qexp.runtime.ready import (
@@ -45,6 +46,7 @@ from qqtools.plugins.qexp.runtime.ready import (
     repair_ready_index,
 )
 from qqtools.plugins.qexp.runtime.ready import traversal as ready_traversal
+from qqtools.plugins.qexp.runtime.records import utc_now
 from qqtools.plugins.qexp.runtime.resources.cpu_lane import initialize_cpu_lane_capacity, reserve_cpu
 from qqtools.plugins.qexp.runtime.resources.reservations import (
     ReservationIdentity,
@@ -52,6 +54,7 @@ from qqtools.plugins.qexp.runtime.resources.reservations import (
     classify_executor_offer,
     reserve,
 )
+from qqtools.plugins.qexp.runtime.running_publication import publish_running_registration
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
 
 
@@ -81,7 +84,7 @@ assert "qqtools.plugins.qexp.commands.group" not in sys.modules
 
 
 from qqtools.plugins.qexp.runtime.tasks import load_task, save_task
-from qqtools.plugins.qexp.scheduler import claim_task
+from qqtools.plugins.qexp.scheduler import authorize_launch, claim_task
 from qqtools.version import __version__
 from tests.helpers.qexp.worker_diagnostics import describe_project_io_workers
 
@@ -237,7 +240,14 @@ def test_group_service_probe_and_advance_run_in_fresh_workers(tmp_path: Path, mo
     runtime = MachineRuntime(tmp_path / "machine")
     initialize_machine(runtime, "gpu-1")
     cfg = isolated_group(tmp_path / "project", tail=1)
+    from qqtools.plugins.qexp.runtime.group_discovery.discovery import publish_submission_debt
+    from qqtools.plugins.qexp.runtime.group_discovery.locator import publish_group_locator_locked
+    from qqtools.plugins.qexp.runtime.locks import group_writer_lock
+
     source_file(submission_path(cfg.shared_root, "batch"), operation="batch")
+    with group_writer_lock(cfg, "experiment"):
+        publish_submission_debt(cfg.shared_root, "experiment", "batch")
+        publish_group_locator_locked(cfg, "experiment", "membership", "submission_commit")
     binding = runtime.add_binding(cfg.shared_root, cfg.machine_name)
     revision, _bindings = runtime.load_registry()
     executor = ProjectIOExecutor(runtime)
@@ -664,37 +674,26 @@ def test_submission_control_service_preserves_possible_write_ambiguity(tmp_path:
         executor.shutdown()
 
 
-def test_upgrade_service_resumes_shared_journal_in_fresh_workers(tmp_path: Path) -> None:
+def test_upgrade_service_requires_completed_bridge_in_fresh_worker(tmp_path: Path) -> None:
     runtime = MachineRuntime(tmp_path / "machine")
     initialize_machine(runtime, "gpu-1")
     cfg, binding, revision = _registered(tmp_path, "project-a", runtime)
-    manifest_path = shared_paths(cfg.shared_root)["upgrade"] / "protocol-manifest.json"
-    manifest_path.unlink()
-    schema_path = shared_paths(cfg.shared_root)["schema"] / "version.json"
-    schema = read_json(schema_path)
-    schema["schema"].pop("protocol", None)
-    atomic_replace(schema_path, schema)
+    manifest = shared_paths(cfg.shared_root)["upgrade"] / "protocol-manifest.json"
+    completed = manifest.read_bytes()
+    manifest.unlink()
     executor = ProjectIOExecutor(runtime)
     executor.begin_epoch()
     try:
-        deadline = time.monotonic() + 20.0
-        states = []
-        while time.monotonic() < deadline:
-            request = executor.prepare_upgrade_service(binding, revision)
-            assert executor.start(request.request_id) is not None
-            result = _wait_for_consumed(executor, request)
-            assert result.status == "completed", result
-            states.append(result.evidence["state"])
-            if not result.evidence["pending"]:
-                break
-        else:
-            raise AssertionError(f"upgrade did not converge: {states}")
-        from qqtools.plugins.qexp.runtime.upgrade.framework import UpgradeCoordinator
-
-        status = UpgradeCoordinator(cfg).status()
-        assert not status["pending"]
-        assert len(states) >= 3
-        assert read_json(manifest_path)["upgrade_protocol_manifest"]["protocol"] == "metadata:upgrade-journal-v1"
+        request = executor.prepare_upgrade_service(binding, revision)
+        executor.start(request.request_id)
+        assert _wait_for_consumed(executor, request).status == "retryable_error"
+        assert not manifest.exists()
+        manifest.write_bytes(completed)
+        request = executor.prepare_upgrade_service(binding, revision)
+        executor.start(request.request_id)
+        result = _wait_for_consumed(executor, request)
+        assert result.status == "completed"
+        assert not result.evidence["pending"]
         assert not executor.has_unfinished_work()
     finally:
         executor.shutdown()
@@ -896,6 +895,28 @@ def test_validate_binding_runs_in_fresh_worker_and_consumes_exact_result(tmp_pat
     assert consumed == result
     assert executor.status_view()["active_worker_count"] == 0
     assert not executor.has_unfinished_work()
+
+
+@pytest.mark.parametrize("protocol", ["qexp-registration-replacement-v1", "unknown"])
+def test_validate_binding_rejects_unexpired_registration_without_current_writer_fence(tmp_path, protocol):
+    runtime = MachineRuntime(tmp_path / "machine")
+    initialize_machine(runtime, "gpu-1")
+    cfg, binding, revision = _registered(tmp_path, "project-a", runtime)
+    executor = ProjectIOExecutor(runtime)
+    executor.begin_epoch()
+    try:
+        request = executor.prepare_validate_binding(binding, revision)
+        path = cfg.shared_root / "machines" / cfg.machine_name / "registration.json"
+        value = read_json(path)
+        value["registration"]["registration_protocol"] = protocol
+        atomic_replace(path, value)
+        before = path.read_bytes()
+        executor.start(request.request_id)
+        result = _wait_for_result(executor, request.request_id)
+        assert result.status != "completed"
+        assert path.read_bytes() == before
+    finally:
+        executor.shutdown()
 
 
 def test_resolved_history_evicts_to_record_and_byte_bounds(tmp_path: Path) -> None:
@@ -1394,35 +1415,52 @@ def test_registration_renew_exception_after_write_boundary_is_outcome_unknown(
     assert result.evidence == {}
 
 
-def _authority_renewal_request(executor, binding, revision):
-    return executor.prepare_authority_renewal(
-        binding,
-        revision,
-        task_id="task-a",
-        attempt_id="task-a-attempt-1",
-        attempt_number=1,
-        fencing_token=1,
-        reservation_id="reservation-a",
-        process_identity={
-            "wrapper_pid": 101,
-            "wrapper_start_time_ticks": 202,
-            "process_group_id": 303,
-            "process_group_start_time_ticks": 404,
+def _authority_renewal_parameters(cfg):
+    task = submit(cfg, ["true"])
+    attempt = claim_task(cfg, task.task_id, [0])
+    assert attempt is not None
+    assert authorize_launch(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token)
+    log = shared_attempt_log_path(cfg, task.task_id, attempt.attempt_id)
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.touch()
+    identity = {
+        "wrapper_pid": 101,
+        "wrapper_start_time_ticks": 202,
+        "process_group_id": 303,
+        "process_group_start_time_ticks": 404,
+    }
+    parameters = {
+        "task_id": task.task_id,
+        "attempt_id": attempt.attempt_id,
+        "attempt_number": attempt.attempt_number,
+        "fencing_token": attempt.current_fencing_token,
+        "reservation_id": attempt.reservation_id,
+    }
+    manifest = local_paths(cfg.runtime_root)["processes"] / f"{attempt.attempt_id}.json"
+    assert publish_running_registration(cfg, {**parameters, **identity, "process_created_at": utc_now()}, manifest)
+    attempt_file = attempt_path(cfg.shared_root, task.task_id, attempt.attempt_number)
+    return {
+        **parameters,
+        "process_identity": identity,
+        "source_revisions": {
+            "task": load_task(cfg, task.task_id).meta["revision"],
+            "attempt_digest": hashlib.sha256(attempt_file.read_bytes()).hexdigest(),
         },
-        source_revisions={"task": 1, "attempt_digest": "d" * 64},
-    )
+    }
 
 
-def test_missing_authority_renewal_worker_result_is_outcome_unknown(
+def test_missing_authority_renewal_worker_result_is_retryable(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     runtime = MachineRuntime(tmp_path / "machine")
     initialize_machine(runtime, "gpu-1")
-    _cfg, binding, revision = _registered(tmp_path, "project-a", runtime)
+    cfg, binding, revision = _registered(tmp_path, "project-a", runtime)
+    parameters = _authority_renewal_parameters(cfg)
+    before = _project_snapshot(cfg.shared_root)
     executor = ProjectIOExecutor(runtime)
     executor.begin_epoch()
-    request = _authority_renewal_request(executor, binding, revision)
+    request = executor.prepare_authority_renewal(binding, revision, **parameters)
     process = ProjectIOProcess(
         request=request,
         pid=999_999,
@@ -1435,26 +1473,43 @@ def test_missing_authority_renewal_worker_result_is_outcome_unknown(
         process.to_dict(),
         "project_io_process",
     )
-    monkeypatch.setattr(project_io_executor_module, "inspect_process_identity", lambda *_args: "absent")
-
-    executor.poll()
-    result = executor.load_result(request.request_id)
+    with monkeypatch.context() as patch:
+        patch.setattr(project_io_executor_module, "inspect_process_identity", lambda *_args: "absent")
+        executor.poll()
+        result = executor.load_result(request.request_id)
+        assert executor.consume(request.request_id, request) == result
 
     assert result is not None
-    assert result.status == "outcome_unknown"
-    assert result.reason_code == "project_io_outcome_unknown"
+    assert result.status == "retryable_error"
+    assert result.reason_code == "project_io_worker_exited_without_result"
+    assert result.evidence == {}
+    assert not executor.has_unfinished_work()
+    assert _project_snapshot(cfg.shared_root) == before
+
+    retry = executor.prepare_authority_renewal(binding, revision, **parameters)
+    try:
+        executor.start(retry.request_id)
+        observed = _wait_for_result(executor, retry.request_id)
+        assert observed.status == "completed", observed
+        assert observed.evidence["outcome"] == "not_required"
+        assert _wait_for_consumed(executor, retry) == observed
+        assert _project_snapshot(cfg.shared_root) == before
+    finally:
+        executor.shutdown()
 
 
-def test_authority_renewal_exception_after_write_boundary_is_outcome_unknown(
+def test_authority_renewal_observation_error_is_retryable_without_shared_writes(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     runtime = MachineRuntime(tmp_path / "machine")
     initialize_machine(runtime, "gpu-1")
-    _cfg, binding, revision = _registered(tmp_path, "project-a", runtime)
+    cfg, binding, revision = _registered(tmp_path, "project-a", runtime)
+    parameters = _authority_renewal_parameters(cfg)
+    before = _project_snapshot(cfg.shared_root)
     executor = ProjectIOExecutor(runtime)
     executor.begin_epoch()
-    request = _authority_renewal_request(executor, binding, revision)
+    request = executor.prepare_authority_renewal(binding, revision, **parameters)
     pid = os.getpid()
     ticks = project_io_worker_module._process_start_time_ticks(pid)
     assert ticks is not None
@@ -1471,27 +1526,20 @@ def test_authority_renewal_exception_after_write_boundary_is_outcome_unknown(
         "project_io_process",
     )
 
-    def fail_after_write_boundary(
-        _request,
-        _runtime_root,
-        _paths,
-        write_possible,
-        *,
-        replay_only=False,
-        active_executor_epoch=None,
-    ):
-        assert replay_only is False
-        assert active_executor_epoch == request.executor_epoch
-        write_possible[0] = True
-        raise OSError("injected post-boundary failure")
+    def fail_read(_cfg, **identity):
+        assert identity["attempt_id"] == parameters["attempt_id"]
+        assert identity["expected_attempt_digest"] == parameters["source_revisions"]["attempt_digest"]
+        raise OSError("injected observation failure")
 
-    monkeypatch.setattr(project_io_worker_module, "_authority_renewal", fail_after_write_boundary)
+    monkeypatch.setattr("qqtools.plugins.qexp.scheduler.renew_project_io_attempt_lease", fail_read)
 
     assert project_io_worker_module._run(runtime.root, request.request_id) == 0
     result = executor.load_result(request.request_id)
     assert result is not None
-    assert result.status == "outcome_unknown"
-    assert result.reason_code == "project_io_outcome_unknown"
+    assert result.status == "retryable_error"
+    assert result.reason_code == "project_io_authority_renewal_failed"
+    assert result.evidence == {"exception_type": "OSError"}
+    assert _project_snapshot(cfg.shared_root) == before
 
 
 def test_activation_observe_register_and_ack_run_in_fresh_workers(tmp_path: Path) -> None:
@@ -2615,7 +2663,8 @@ def test_scheduler_observe_rejects_oversized_project_record_before_parsing(tmp_p
     assert result.evidence["reason"] == "candidate_unresolved"
 
 
-def test_scheduler_claim_commits_shared_truth_without_touching_local_offer(tmp_path: Path) -> None:
+@pytest.mark.parametrize("replay", [None, "committed", "partially_settled", "attempt_machine", "claim_machine"])
+def test_scheduler_claim_commits_shared_truth_without_touching_local_offer(tmp_path: Path, replay: str | None) -> None:
     runtime = MachineRuntime(tmp_path / "machine")
     initialize_machine(runtime, "gpu-1")
     cfg, binding, revision = _registered(tmp_path, "project-a", runtime)
@@ -2694,12 +2743,51 @@ def test_scheduler_claim_commits_shared_truth_without_touching_local_offer(tmp_p
     assert claimed.evidence["attempt_id"] == candidate["attempt_id"]
     assert load_task(cfg, task.task_id).claim_control["active_claim"]["reservation_id"] == reservation["reservation_id"]
     assert classify_executor_offer(runtime.root, identity) == "matching_provisional"
+    if replay is not None:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            executor.poll()
+            if executor.status_view()["active_worker_count"] == 0:
+                break
+            time.sleep(0.02)
+        else:
+            pytest.fail("claim worker did not exit")
+        if replay == "claim_machine":
+            changed = load_task(cfg, task.task_id)
+            changed.claim_control["active_claim"]["machine_name"] = "different-owner"
+            save_task(cfg, changed)
+        before = load_task(cfg, task.task_id).to_dict()
+        proof = cfg.shared_root / "schema/attempt-log-readiness.json"
+        proof.unlink()
+        attempt_record = attempt_path(cfg.shared_root, task.task_id, candidate["attempt_number"])
+        if replay in {"partially_settled", "attempt_machine"}:
+            evidence = read_json(attempt_record)
+            if replay == "attempt_machine":
+                evidence["attempt"]["machine_name"] = "different-owner"
+            else:
+                evidence["attempt"]["phase"] = "failed"
+            atomic_replace(attempt_record, evidence)
+        attempt_before = attempt_record.read_bytes()
+        # Model loss of the confirmation after the shared claim committed.
+        executor._record_path("results", claim.request_id).unlink()
+        assert executor.start(claim.request_id) is not None
+        replayed = _wait_for_result(executor, claim.request_id)
+        assert load_task(cfg, task.task_id).to_dict() == before
+        assert attempt_record.read_bytes() == attempt_before
+        assert classify_executor_offer(runtime.root, identity) == "matching_provisional"
+        if replay != "committed":
+            assert replayed.status == "outcome_unknown"
+            return
+        assert replayed.status == "completed"
+        assert replayed.evidence == claimed.evidence
+        claimed = replayed
     assert attach_executor_offer(runtime.root, identity, candidate["attempt_id"], candidate["fencing_token"])
     assert classify_executor_offer(runtime.root, identity) == "matching_active"
     assert _wait_for_consumed(executor, claim) == claimed
 
 
-def test_scheduler_changed_task_retains_cursor_for_fresh_observation(tmp_path: Path) -> None:
+@pytest.mark.parametrize("reason", ["task_changed", "attempt_logs_unverified"])
+def test_scheduler_retains_cursor_for_fresh_observation(tmp_path: Path, reason: str) -> None:
     runtime = MachineRuntime(tmp_path / "machine")
     initialize_machine(runtime, "gpu-1")
     cfg, binding, revision = _registered(tmp_path, "project-a", runtime)
@@ -2757,8 +2845,13 @@ def test_scheduler_changed_task_retains_cursor_for_fresh_observation(tmp_path: P
         "admitted_as_borrow": False,
     }
     changed = load_task(cfg, task.task_id)
-    changed.meta["revision"] += 1
-    save_task(cfg, changed)
+    proof = cfg.shared_root / "schema/attempt-log-readiness.json"
+    if reason == "task_changed":
+        changed.meta["revision"] += 1
+        save_task(cfg, changed)
+    else:
+        saved_proof = proof.read_bytes()
+        proof.unlink()
     claim = executor.prepare_scheduler_claim(
         binding,
         revision,
@@ -2777,13 +2870,15 @@ def test_scheduler_changed_task_retains_cursor_for_fresh_observation(tmp_path: P
 
     assert result.status == "completed"
     assert result.evidence["outcome"] == "no_claim"
-    assert result.evidence["reason"] == "task_changed"
+    assert result.evidence["reason"] == reason
     assert result.evidence["cursor_routes"] == {"home": "already_applied", "shared": "already_applied"}
     assert load_ready_cursor(cfg, namespace, "home").after_name == cursor["routes"]["home"]["observed"]["after_name"]
     assert classify_executor_offer(runtime.root, identity) == "matching_provisional"
 
     # Revision-only churn leaves this Task eligible. A subsequent observation
     # must still find it instead of silently abandoning it behind the cursor.
+    if reason == "attempt_logs_unverified":
+        proof.write_bytes(saved_proof)
     refreshed = executor.prepare_scheduler_observe(
         binding,
         revision,

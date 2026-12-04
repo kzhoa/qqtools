@@ -11,7 +11,7 @@ def _common(base, name: str) -> list[str]:
         "qexp",
         "--project",
         str(base / name / ".qexp"),
-        "--machine",
+        "--expect-machine",
         name,
         "--runtime-root",
         str(base / name / "runtime"),

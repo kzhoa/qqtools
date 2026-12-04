@@ -4,18 +4,15 @@ from __future__ import annotations
 
 import hashlib
 import json
-import stat
 from pathlib import Path
 from typing import Any, Mapping
 
 from ..directory_capture import read_directory_entry
-from ..group_namespace import GroupNotPublished, GroupPublicationUnavailable, group_directory, read_group
 from ..records import validate_group_name
 from ..store import read_json_limited
 from . import activation, locator
 
 _MAX_DIRECTORY_VISITS = 1024
-_MAX_GROUP_BYTES = 8 * 1024 * 1024
 
 
 def initial_group_service_probe_state() -> dict[str, Any]:
@@ -34,7 +31,7 @@ def validate_group_service_probe_state(value: object) -> dict[str, Any]:
     if not isinstance(value, Mapping) or set(value) != {"mode", "revision", "offset", "lane_index", "shard"}:
         raise ValueError("Group-service probe state has missing or unknown fields.")
     mode = value["mode"]
-    if mode not in {"start", "legacy", "locator"}:
+    if mode not in {"start", "locator"}:
         raise ValueError("Group-service probe mode is invalid.")
     revision = value["revision"]
     if revision is not None and (
@@ -53,7 +50,7 @@ def validate_group_service_probe_state(value: object) -> dict[str, Any]:
     if type(shard) is not int or not 0 <= shard < locator.SHARD_COUNT:
         raise ValueError("Group-service probe shard is invalid.")
     if mode != "locator" and (lane_index != 0 or shard != 0):
-        raise ValueError("legacy Group-service probe state cannot carry locator positions.")
+        raise ValueError("A fresh Group-service probe cannot carry locator positions.")
     return {
         "mode": mode,
         "revision": revision,
@@ -68,63 +65,9 @@ def _digest(value: object) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
-def _directory_revision(path: Path) -> str:
-    info = path.lstat()
-    if not stat.S_ISDIR(info.st_mode):
-        raise ValueError(f"Group-service census path is not a directory: {path}")
-    return _digest(
-        {
-            "device": info.st_dev,
-            "inode": info.st_ino,
-            "size": info.st_size,
-            "mtime_ns": info.st_mtime_ns,
-            "ctime_ns": info.st_ctime_ns,
-        }
-    )
-
-
-def _activation_mode(root: Path) -> str:
-    state = activation.group_service_routing_state(root)
-    if state is None:
-        return "legacy"
-    if state == "active":
-        if not activation.is_group_service_active(root):
-            raise RuntimeError("active Group service has invalid activation evidence")
-        return "locator"
-    if state == "degraded":
-        return "degraded"
-    if state in {"preparing", "fenced", "building"}:
-        return "legacy"
-    raise ValueError("Group-service activation state is invalid")
-
-
 def _candidate(group: str, lane: str, generation: int | None) -> dict[str, Any]:
     validate_group_name(group)
     return {"group": group, "lane": lane, "generation": generation}
-
-
-def _legacy_probe(root: Path, state: dict[str, Any]) -> tuple[str, dict[str, Any], dict[str, Any] | None]:
-    directory = group_directory(root)
-    revision = _directory_revision(directory)
-    offset = state["offset"] if state["mode"] == "legacy" and state["revision"] == revision else 0
-    for _ in range(_MAX_DIRECTORY_VISITS):
-        name, next_offset = read_directory_entry(directory, offset)
-        offset = next_offset
-        continuation = {"mode": "legacy", "revision": revision, "offset": offset, "lane_index": 0, "shard": 0}
-        if name is None:
-            if _directory_revision(directory) != revision:
-                return "pending", initial_group_service_probe_state(), None
-            return "quiescent", continuation, None
-        if not name.endswith(".json"):
-            continue
-        group = name[:-5]
-        validate_group_name(group)
-        try:
-            read_group(root, group)
-        except (GroupNotPublished, GroupPublicationUnavailable):
-            return "pending", continuation, None
-        return "active", continuation, _candidate(group, "legacy", None)
-    return "pending", {"mode": "legacy", "revision": revision, "offset": offset, "lane_index": 0, "shard": 0}, None
 
 
 def _locator_revision(root: Path) -> str:
@@ -197,13 +140,22 @@ def probe_group_service(root: Path, probe_state: object) -> dict[str, Any]:
     """Advance one fixed-bound read-only census without retaining descriptors."""
     root = Path(root)
     state = validate_group_service_probe_state(probe_state)
-    mode = _activation_mode(root)
-    if mode == "degraded":
-        return {"state": "pending", "probe_state": initial_group_service_probe_state(), "candidate": None}
-    if mode == "locator":
-        outcome, continuation, candidate = _locator_probe(root, state)
-    else:
-        outcome, continuation, candidate = _legacy_probe(root, state)
+    route = activation.group_service_routing_state(root)
+    if route != "active":
+        outcome = "pending"
+        if route is None:
+            try:
+                activation.validate_group_service_readiness(root)
+            except (OSError, RuntimeError, TypeError, ValueError, KeyError):
+                pass
+            else:
+                outcome = "quiescent"
+        return {
+            "state": outcome,
+            "probe_state": initial_group_service_probe_state(),
+            "candidate": None,
+        }
+    outcome, continuation, candidate = _locator_probe(root, state)
     return {"state": outcome, "probe_state": continuation, "candidate": candidate}
 
 

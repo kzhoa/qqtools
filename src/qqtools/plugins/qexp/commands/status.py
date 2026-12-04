@@ -250,7 +250,7 @@ def _verified_local_binding(
         registration_cfg = RootConfig.from_canonical_paths(
             cfg.shared_root, cfg.project_root, machine_name, runtime_root
         )
-        validate_registration(registration, binding.project_id, registration_cfg, allow_source=True)
+        validate_registration(registration, binding.project_id, registration_cfg)
         write_eligibility = registration_state(registration)
     except (OSError, RuntimeError, TypeError, ValueError, OverflowError):
         return None
@@ -431,7 +431,7 @@ def _project_takeover(
         "qexp",
         "--machine-runtime-root",
         str(runtime.root),
-        "project",
+        "admin",
         "takeover",
         str(transition.shared_root),
         f"--machine={target}",
@@ -478,7 +478,7 @@ def _prelaunch_status_actions(
         str(runtime.root),
         "--project",
         str(project),
-        "task",
+        "admin",
         "recover-prelaunch",
     ]
     for claim in claims:
@@ -574,7 +574,7 @@ def _follow_up_actions(
         agent["configured_mode"] and agent["observed_mode"] and agent["configured_mode"] != agent["observed_mode"]
     )
     if agent["configured_mode"] is None:
-        suggest("config", "show", "agent")
+        suggest("agent", "config", "show")
     if agent["state"] in {"unavailable", "stopped"} or modes_conflict or (warnings and not actions):
         suggest("agent", "status")
     return actions
@@ -641,7 +641,7 @@ def _primary_status_action(
     match shlex.split(command)[3:]:
         case ["--project", _, "task", "list"]:
             explanation = "Inspect the Tasks reported for this Project."
-        case ["config", "show", "agent"]:
+        case ["agent", "config", "show"]:
             explanation = "Inspect this runtime's agent configuration."
         case ["agent", "diagnostics", "active", *_]:
             explanation = "Inspect reported scheduling findings. This check leaves dispatch unverified."
@@ -828,7 +828,7 @@ def project_status(
                 "qexp",
                 "--machine-runtime-root",
                 str(machine_runtime.root),
-                "project",
+                "admin",
                 "takeover",
                 str(cfg.project_root),
                 "--help",

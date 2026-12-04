@@ -644,7 +644,7 @@ def test_takeover_cli_runs_private_canary_and_preserves_concurrent_group_edit(tr
     command = [
         "--machine-runtime-root",
         str(runtime.root),
-        "project",
+        "admin",
         "takeover",
         str(root),
         "--machine=g2",

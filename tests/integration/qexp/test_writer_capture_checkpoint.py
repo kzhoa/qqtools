@@ -12,7 +12,6 @@ from qqtools.plugins.qexp.runtime import responsibility_capture as capture
 from qqtools.plugins.qexp.runtime.paths import local_paths
 from qqtools.plugins.qexp.runtime.responsibility import responsibility_root
 from qqtools.plugins.qexp.runtime.responsibility_cleanup import CLEANUP_FORMAT, CleanupRequest, complete_cleanup
-from qqtools.plugins.qexp.runtime.responsibility_import import move_legacy_record
 from qqtools.plugins.qexp.runtime.responsibility_store import Conflict, Ledger, Unavailable
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
 
@@ -425,7 +424,7 @@ def test_invalid_checkpoint_retains_evidence_and_cannot_restart_as_empty(tmp_pat
             pytest.fail("invalid checkpoint admitted an observation")
 
 
-def test_pending_source_prevents_import_and_cleanup_through_another_runtime(tmp_path):
+def test_pending_source_prevents_cleanup_through_another_runtime(tmp_path):
     source, target = tmp_path / "source", tmp_path / "target"
     _, checkpoint = setup_capture(source)
     ledger, _ = setup_capture(target)
@@ -436,15 +435,6 @@ def test_pending_source_prevents_import_and_cleanup_through_another_runtime(tmp_
     ledger.handoff(IDENTITY, generation, cleanup_receipt=request().receipt)
     with checkpoint.observe():
         pass
-    with pytest.raises(Conflict, match="writer capture"):
-        move_legacy_record(
-            target,
-            source,
-            "observations",
-            path,
-            local_paths(target)["observations"] / path.name,
-            is_destination_authoritative=False,
-        )
     assert not complete_cleanup(ledger, target, CleanupRequest.from_entry(ledger.lookup(IDENTITY)))
     assert read_json(path) == value and ledger.find(IDENTITY) is not None
 

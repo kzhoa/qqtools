@@ -31,12 +31,7 @@ from ..runtime.project_activation_consumers import read_consumer_progress
 from ..runtime.project_readiness import publish_project_readiness
 from ..runtime.records import utc_now
 from ..runtime.registration_authority import RegistrationIdentity
-from ..runtime.registration_protocol import (
-    _read_protocol_record,
-    assert_name_unreserved,
-    convert_registration,
-    validate_registration,
-)
+from ..runtime.registration_protocol import _read_protocol_record, assert_name_unreserved, validate_registration
 from ..runtime.responsibility_store import DurableIO
 from ..runtime.store import atomic_replace, read_json
 from .bindings import ProjectBinding
@@ -379,7 +374,7 @@ def _registration(cfg: RootConfig, binding: ProjectBinding) -> dict[str, Any]:
     record = document.get("registration") if document is not None else None
     if not isinstance(record, dict):
         raise RecoveryOperationalError("The shared Project registration is missing.")
-    validate_registration(record, binding.project_id, cfg, allow_source=True)
+    validate_registration(record, binding.project_id, cfg)
     if (
         record["runtime_instance_id"] != binding.runtime_instance_id
         or record["runtime_root"] != binding.runtime_root
@@ -502,7 +497,7 @@ def _publish_successor(
 ) -> None:
     record = _verify_shared(runtime, operation, cfg)
     if record["generation"] == operation.old.registration_generation and current == operation.old:
-        successor = convert_registration(record, current.project_id, cfg)
+        successor = record.copy()
         now = utc_now()
         successor.update(
             generation=operation.target_generation,
@@ -593,7 +588,7 @@ def _base_command(root: Path) -> list[str]:
 
 
 def _recovery_command(root: Path, project_id: str, *options: str) -> str:
-    return shlex.join([*_base_command(root), "project", "recover", project_id, *options])
+    return shlex.join([*_base_command(root), "admin", "recover", project_id, *options])
 
 
 def _continue_command(root: Path, operation: RecoveryOperation) -> str:

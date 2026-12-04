@@ -94,8 +94,7 @@ def test_empty_filtered_slice_prints_executable_continuation(cfg, capsys, assert
     for i in range(51):
         create_group(cfg, f"g-{i:02}")
     group_control(cfg, "g-50", "pause")
-    args = _base_args(cfg)
-    args[args.index("--machine")] = assertion
+    args = [*_base_args(cfg), assertion, cfg.machine_name]
     request = ["group", "list", "--all", "--attention", "--page-size", "1"]
     assert main([*args, *request, "--format=json"]) == 0
     first = json.loads(capsys.readouterr().out)
@@ -224,8 +223,8 @@ def test_unhealthy_clock_does_not_defer_work_on_other_hosts(cfg, monkeypatch):
 def _drain_group_locators(cfg, name):
     from qqtools.plugins.qexp.runtime.group_discovery import locator
     from qqtools.plugins.qexp.runtime.group_discovery.control import GroupControlCursor, advance_group_control_rechecks
+    from qqtools.plugins.qexp.runtime.group_discovery.discovery import GroupDiscoveryService
     from qqtools.plugins.qexp.runtime.group_discovery.maintenance import GroupMaintenance
-    from qqtools.plugins.qexp.runtime.group_discovery.service import GroupDiscoveryService
 
     root = cfg.shared_root
     control = GroupControlCursor()
@@ -239,7 +238,7 @@ def _drain_group_locators(cfg, name):
             if work["membership"]:
                 generation = work["membership"]["generation"]
                 if service is None:
-                    service = GroupDiscoveryService(root, name, mode="locator", locator_generation=generation)
+                    service = GroupDiscoveryService(root, name, locator_generation=generation)
                 service.update_locator_generation(generation)
                 result = service.advance()
                 assert result["state"] not in {"error", "ambiguous"}, result
@@ -282,12 +281,16 @@ def test_terminal_members_settle_across_slices_and_retry_restores_group(tmp_path
     attempt = claim_task(cfg, failed.task_id, [0])
     assert fail_attempt(cfg, failed.task_id, attempt.attempt_id, attempt.current_fencing_token, "qualification")
     from qqtools.plugins.qexp.lifecycle import TerminalTransition, commit_terminal_transition_locked
-    from qqtools.plugins.qexp.runtime.paths import attempt_path
+    from qqtools.plugins.qexp.runtime.paths import attempt_path, shared_log_path
     from qqtools.plugins.qexp.runtime.tasks import load_task
     from qqtools.plugins.qexp.scheduler import authority_locks
 
     success = submitted[1]
     attempt = claim_task(cfg, success.task_id, [0])
+    assert attempt is not None
+    log = shared_log_path(cfg.shared_root, success.task_id, attempt.attempt_id)
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.touch()
     with authority_locks(cfg, success):
         transition = TerminalTransition(
             success.task_id,
@@ -306,6 +309,7 @@ def test_terminal_members_settle_across_slices_and_retry_restores_group(tmp_path
         )
     missed = submitted[2]
     attempt = claim_task(cfg, missed.task_id, [1])
+    assert attempt is not None
     attempt_path(cfg.shared_root, missed.task_id, attempt.attempt_number).unlink()
     cancel_task(cfg, missed.task_id)
     for task in list(submitted)[3:]:
@@ -388,6 +392,16 @@ def test_cross_machine_cancel_watermark_orders_contending_appends(cfg, tmp_path,
         operation = second.result() if append_first else first.result()
         member = first.result() if append_first else second.result()
     assert (member.group_membership_sequence <= operation["membership_high_watermark"]) == append_first
+    from tests.helpers.qexp_discovery import discover_group
+
+    discover_group(cfg, "race")
+    for _ in range(32):
+        controls.reconcile_group_cancel_operations(cfg, "race")
+        operation = show_group(cfg, "race")["cancellation_operation"]
+        if operation["state"] in {"waiting_ack", "completed"} and (
+            not append_first or load_task(other, member.task_id).state["projection"] == "cancelled"
+        ):
+            break
     if append_first:
         assert load_task(other, member.task_id).state["projection"] == "cancelled"
     else:
@@ -396,7 +410,11 @@ def test_cross_machine_cancel_watermark_orders_contending_appends(cfg, tmp_path,
         assert running.task_id in operation["pending_machine_acknowledgements"]["g1"]
         monkeypatch.setattr(scheduler, "inspect_group_identity", lambda *_: ProcessEvidence(state="absent"))
         scheduler.reconcile_running_tasks(cfg)
-        completed = show_group(cfg, "race")["cancellation_operation"]
+        for _ in range(32):
+            controls.reconcile_group_cancel_operations(cfg, "race")
+            completed = show_group(cfg, "race")["cancellation_operation"]
+            if completed["state"] == "completed":
+                break
         assert completed["state"] == "completed" and not completed["pending_machine_acknowledgements"]
     else:
         assert load_task(cfg, running.task_id).state["projection"] == "running"

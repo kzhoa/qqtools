@@ -23,11 +23,11 @@ from ..notifications import notification_runtime
 from ..runtime.observation.api import ObservationError
 from ..runtime.ready import format_failure_diagnostic
 from ..task_list_fields import ENRICHED_FIELDS, resolve_task_fields
-from .bootstrap import maybe_bootstrap_for_porcelain
+from .bootstrap import maybe_bootstrap_for_porcelain, require_project_log_readiness
 from .command_spec import CommandSpec, ContextKind, OutputMode
 from .errors import CliOperationalError, CliUsageError, classify_cli_error
 from .local_handlers import LOCAL_HANDLERS, dispatch_local
-from .notification_handlers import dispatch_config_notifications, dispatch_notifications
+from .notification_handlers import dispatch_notifications
 from .outcome import CommandOutcome, validate_command_outcome
 from .output import CliOutput, OutputKind, render
 from .output.style import should_use_color
@@ -86,7 +86,6 @@ def _raw_wait_task_id(argv: list[str]) -> str | None:
     option_values = {
         "--project",
         "--expect-machine",
-        "--machine",
         "--runtime-root",
         "--machine-runtime-root",
         "--format",
@@ -173,12 +172,10 @@ def _active_mode(args: argparse.Namespace) -> OutputMode:
     """Resolve the command's stream mode from typed metadata and switches."""
     spec = args.command_spec
     handler = spec.handler
-    if handler in {"task_show", "porcelain_show", "porcelain_ps"}:
+    if handler in {"porcelain_show", "porcelain_ps"}:
         return OutputMode.CONTINUOUS if bool(getattr(args, "watch", False)) else OutputMode.FINITE
-    if handler in {"task_logs", "porcelain_logs"}:
+    if handler == "porcelain_logs":
         return OutputMode.CONTINUOUS if bool(getattr(args, "follow", False)) else OutputMode.RAW
-    if spec.modes == frozenset({OutputMode.DIAGNOSTIC}):
-        return OutputMode.DIAGNOSTIC
     if handler in {"submit", "porcelain_run"} and bool(getattr(args, "quiet", False)):
         return OutputMode.RAW
     if handler == "task_retry" and bool(getattr(args, "quiet", False)):
@@ -217,9 +214,7 @@ def _finalize_outcome(
 
 def _machine_assertion(args: argparse.Namespace) -> str | None:
     """Return the caller's identity assertion after checking duplicate inputs."""
-    flag_value = getattr(args, "expect_machine", None)
-    if flag_value is None:
-        flag_value = getattr(args, "machine", None)
+    flag_value = args.expect_machine
     environment_value = os.environ.get("QEXP_MACHINE")
     if flag_value is not None and environment_value is not None and flag_value != environment_value:
         raise CliUsageError(f"--expect-machine {flag_value!r} conflicts with QEXP_MACHINE {environment_value!r}.")
@@ -234,20 +229,14 @@ def _validate_machine_assertion(args: argparse.Namespace) -> None:
         "project_init",
         "project_register",
         "use",
-        "admin_repair",
-        "admin_migrate_schema",
-        "admin_migrate_agent",
-        "admin_migrate_log",
-        "admin_migrate_schema6_attest",
     }:
         return
-    is_agent_config = handler.startswith("config_") and getattr(args, "section", None) == "agent"
-    if args.command_spec.context is not ContextKind.MACHINE and not is_agent_config:
+    if args.command_spec.context is not ContextKind.MACHINE:
         return
-    explicit_assertion = getattr(args, "expect_machine", None)
-    if explicit_assertion is None:
-        explicit_assertion = getattr(args, "machine", None)
-    if explicit_assertion is None:
+    if handler.startswith("notifications_") and args.scope == "project":
+        # Project-scoped notification commands verify the Project's registration name.
+        return
+    if args.expect_machine is None:
         # QEXP_MACHINE remains an assertion source only on the Project paths
         # where it already applied before this CLI spelling change.
         return
@@ -271,8 +260,6 @@ def _requires_verified_binding(args: argparse.Namespace) -> bool:
         return getattr(args, "scope", "global") == "project"
     if args.command_spec.handler.startswith("porcelain_notify_"):
         return getattr(args, "effective_scope", "global") == "project"
-    if args.command_spec.handler in {"config_set", "config_reset"}:
-        return getattr(args, "section", None) != "agent"
     return args.command_spec.context is ContextKind.PROJECT_WRITE
 
 
@@ -311,13 +298,29 @@ def _resolve_cfg(
                 "to restore a missing current-generation binding, run "
                 "'qexp project register <PATH>'."
             ) from exc
-        verified_machine = execution_context.cfg.machine_name
+        except (RuntimeError, ValueError, OSError) as exc:
+            raise CliUsageError(str(exc)) from exc
+        cfg = execution_context.cfg
+        verified_machine = cfg.machine_name
         if assertion is not None and assertion != verified_machine:
             raise CliUsageError(
                 f"Local project binding is {verified_machine!r}, but --expect-machine asserted {assertion!r}.\n"
                 f"Use '--home-machine {assertion}' to select Task placement."
             )
-        return execution_context.cfg, execution_context
+        if getattr(args, "dry_run", False) or args.command_spec.handler in {
+            "notifications_show",
+            "notifications_test",
+            "porcelain_notify_show",
+            "porcelain_notify_test",
+        }:
+            return cfg, execution_context
+
+        require_project_log_readiness(
+            cfg.shared_root,
+            machine_runtime.root,
+            allow_current_log_incident=args.command_spec.handler in {"task_cancel", "group_cancel", "porcelain_cancel"},
+        )
+        return cfg, execution_context
 
     # Status verifies enrollment in its bounded observation pass. An identity assertion
     # still needs the existing verified execution binding.
@@ -335,7 +338,7 @@ def _resolve_cfg(
             )
         return execution_context.cfg, execution_context
 
-    if getattr(args, "_expect_machine_explicit", False):
+    if args.expect_machine is not None:
         raise CliUsageError(
             "--expect-machine cannot verify a Project identity without a local binding; omit the assertion for "
             "read-only observation or run 'qexp project register <PATH>' first."
@@ -356,10 +359,7 @@ def _resolve_cfg(
 
 def _defer_project_presentation(args: argparse.Namespace) -> bool:
     """Return whether successful output must carry Project identity itself."""
-    handler = args.command_spec.handler
-    return (handler == "status" and getattr(args, "format", "human") == "human") or (
-        handler == "task_show" and bool(getattr(args, "watch", False))
-    )
+    return args.command_spec.handler == "status" and getattr(args, "format", "human") == "human"
 
 
 def _present_selection(
@@ -461,14 +461,14 @@ def main(argv: list[str] | None = None) -> int:
             except ValueError as exc:
                 raise CliUsageError(str(exc)) from exc
         explicit_format = args.explicit_format
+        if explicit_format and handler == "task_attach":
+            raise CliUsageError("attach opens a tmux viewer and does not support --format or --json.")
         if explicit_format and handler == "agent_run":
             raise CliUsageError("agent run is foreground debugging and does not support --format or --json.")
-        if explicit_format and handler in {"task_logs", "porcelain_logs"}:
-            name = "logs" if handler == "porcelain_logs" else "task logs"
-            raise CliUsageError(f"{name} writes raw application bytes and does not support --format or --json.")
-        if explicit_format and handler in {"task_show", "porcelain_show"} and bool(getattr(args, "watch", False)):
-            name = "show" if handler == "porcelain_show" else "task show"
-            raise CliUsageError(f"{name} --watch cannot be combined with --format or --json; it is terminal-only.")
+        if explicit_format and handler == "porcelain_logs":
+            raise CliUsageError("logs writes raw application bytes and does not support --format or --json.")
+        if explicit_format and handler == "porcelain_show" and args.watch:
+            raise CliUsageError("show --watch cannot be combined with --format or --json; it is terminal-only.")
         if explicit_format and handler == "porcelain_ps" and bool(getattr(args, "watch", False)):
             raise CliUsageError("ps --watch cannot be combined with --format or --json; it is terminal-only.")
         if explicit_format and handler == "porcelain_top":
@@ -510,18 +510,7 @@ def main(argv: list[str] | None = None) -> int:
                 return _finalize_outcome(args, dispatch_porcelain_notify(args))
         if handler.startswith("notifications_") and args.scope == "global":
             return _finalize_outcome(args, dispatch_notifications(args))
-        if (
-            handler.startswith("config_")
-            and getattr(args, "section", None) == "notifications"
-            and args.scope == "global"
-        ):
-            return _finalize_outcome(args, dispatch_config_notifications(args))
-        is_identity_repair = handler == "admin_repair" and getattr(args, "repair_target", None) == "identity"
-        is_local = (
-            handler in LOCAL_HANDLERS
-            and (not handler.startswith("config_") or getattr(args, "section", None) == "agent")
-            and (handler != "admin_repair" or is_identity_repair)
-        )
+        is_local = handler in LOCAL_HANDLERS and (handler != "admin_check" or args.identity)
         if is_local:
             return _finalize_outcome(args, dispatch_local(handler, args))
         is_porcelain_local = handler in PORCELAIN_LOCAL_HANDLERS or (
@@ -537,13 +526,7 @@ def main(argv: list[str] | None = None) -> int:
                     requires_project=False,
                 )
             return _finalize_outcome(args, dispatch_porcelain_local(handler, args))
-        if handler == "admin_repair" and getattr(args, "dry_run", False):
-            raise CliUsageError("--dry-run is only valid with 'qexp admin repair identity'.")
-        if (
-            handler in {"admin_check", "admin_repair", "admin_clean"}
-            and not is_identity_repair
-            and getattr(args, "project", None) is None
-        ):
+        if handler in {"admin_check", "admin_repair", "admin_clean"} and args.project is None:
             raise CliUsageError(f"admin {handler.removeprefix('admin_')} requires explicit --project PATH.")
         if handler == "admin_operation_show" and getattr(args, "project", None) is None:
             raise CliUsageError("admin operation show requires explicit --project PATH.")
@@ -629,7 +612,7 @@ def main(argv: list[str] | None = None) -> int:
                     ),
                 )
         is_human_status = handler == "status" and getattr(args, "format", "human") == "human"
-        is_watch = handler in {"task_show", "porcelain_show"} and bool(getattr(args, "watch", False))
+        is_watch = handler == "porcelain_show" and args.watch
         is_implicit = selection.source not in {"explicit", "cli"}
         project_line = (
             project_presentation.line
@@ -658,7 +641,6 @@ def main(argv: list[str] | None = None) -> int:
                     execution_context,
                     selection.source,
                     project_line=project_line,
-                    on_project_presented=on_project_presented,
                 )
             return _finalize_outcome(args, outcome, on_presented=on_status_presented)
     except ObservationError as exc:
@@ -746,9 +728,7 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 print(f"qexp: {message}", file=sys.stderr)
             return 130
-        if (handler in {"task_show", "porcelain_show", "porcelain_ps"} and bool(getattr(args, "watch", False))) or (
-            handler == "porcelain_top"
-        ):
+        if handler == "porcelain_top" or (handler in {"porcelain_show", "porcelain_ps"} and args.watch):
             _emit_deferred_fallback(project_presentation, is_deferred=presentation_deferred)
             return 130
         raise

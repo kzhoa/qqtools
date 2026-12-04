@@ -194,93 +194,6 @@ def _layout_record(identity: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def advance_group_service_layout(
-    cfg: object,
-    cursor: dict[str, Any],
-    *,
-    storage: Any,
-    repair: bool = False,
-    max_paths: int = 8,
-) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-    """Create or verify a bounded shard batch for coordinator activation."""
-
-    if type(cursor) is not dict or cursor.get("phase") not in {"create", "verify"}:
-        raise ValueError("Group service layout cursor is invalid")
-    position = cursor.get("position")
-    revisions = cursor.get("revisions", {})
-    if (
-        type(position) is not int
-        or position < 0
-        or position > len(LANES) * SHARD_COUNT
-        or type(revisions) is not dict
-        or any(lane not in LANES or type(value) is not list for lane, value in revisions.items())
-    ):
-        raise ValueError("Group service layout cursor is invalid")
-    if type(max_paths) is not int or max_paths < 1:
-        raise ValueError("Group service layout max_paths must be positive")
-    root = Path(cfg.shared_root)
-    identity = _authority_identity(root, storage)
-    service_root = group_service_root(root)
-    marker = service_root / "layout.json"
-    marker_exists = storage.exists(marker)
-
-    # Conservatively charge mkdir/lstat/fsync work that is deliberately outside
-    # the migration JSON facade. The charge exceeds the maximum calls below.
-    storage.account_metadata_ops(8)
-    for ancestor in (root / "operations", service_root):
-        _ensure_real_directory(ancestor)
-    end = min(position + max_paths, len(LANES) * SHARD_COUNT)
-    for current in range(position, end):
-        lane = LANES[current // SHARD_COUNT]
-        lane_path = service_root / lane
-        shard_path = lane_path / f"{current % SHARD_COUNT:02x}"
-        storage.account_metadata_ops(8)
-        _ensure_real_directory(lane_path)
-        if cursor["phase"] == "verify" and current % SHARD_COUNT == 0:
-            metadata = lane_path.lstat()
-            revisions[lane] = [metadata.st_dev, metadata.st_ino, metadata.st_size, metadata.st_mtime_ns]
-        metadata = _lstat(shard_path)
-        if metadata is None:
-            if cursor["phase"] == "verify" or (marker_exists and not repair):
-                raise RuntimeError(f"Group service immutable layout shard is missing: {shard_path}")
-            _ensure_real_directory(shard_path)
-        elif not stat.S_ISDIR(metadata.st_mode):
-            raise RuntimeError(f"Group service layout path is not a real directory: {shard_path}")
-        if cursor["phase"] == "create":
-            _sync_directory(shard_path)
-            _sync_directory(lane_path)
-        if cursor["phase"] == "verify" and current % SHARD_COUNT == SHARD_COUNT - 1:
-            metadata = lane_path.lstat()
-            observed = [metadata.st_dev, metadata.st_ino, metadata.st_size, metadata.st_mtime_ns]
-            if observed != revisions.get(lane):
-                return {"phase": "verify", "position": current - (SHARD_COUNT - 1), "revisions": {}}, None
-    if end < len(LANES) * SHARD_COUNT:
-        return {"phase": cursor["phase"], "position": end, "revisions": revisions}, None
-
-    if cursor["phase"] == "create":
-        return {"phase": "verify", "position": 0, "revisions": {}}, None
-
-    storage.account_metadata_ops(8)
-    for lane in LANES:
-        lane_path = service_root / lane
-        metadata = lane_path.lstat()
-        observed = [metadata.st_dev, metadata.st_ino, metadata.st_size, metadata.st_mtime_ns]
-        if observed != revisions.get(lane):
-            return {"phase": "verify", "position": 0, "revisions": {}}, None
-    _sync_directory(service_root)
-    _sync_directory(root / "operations")
-    _sync_directory(root)
-    if _authority_identity(root, storage) != identity:
-        raise RuntimeError("Group service authority identity changed while creating its layout")
-    if marker_exists:
-        layout = _read_json(marker, storage=storage)
-    else:
-        layout = _layout_record(identity)
-        _validate_layout_record(root, layout, storage=storage, authority=identity)
-        storage.atomic_replace(marker, layout)
-    return None, _validate_layout_record(root, layout, storage=storage, authority=identity)
-
-
 def ensure_group_service_layout(cfg: object, *, storage: Any | None = None) -> dict[str, Any]:
     """Durably create and validate the fixed 768-shard locator layout.
 
@@ -582,7 +495,6 @@ __all__ = [
     "PATH_SCHEME",
     "SHARD_COUNT",
     "acknowledge_group_locator_locked",
-    "advance_group_service_layout",
     "ensure_group_service_layout",
     "group_locator_path",
     "group_service_root",

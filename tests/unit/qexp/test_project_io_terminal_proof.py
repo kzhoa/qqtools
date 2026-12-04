@@ -231,8 +231,8 @@ def _confirmed_signal_decision(parameters: dict[str, object]) -> dict[str, objec
         "task_id": parameters["task_id"],
         "attempt_id": parameters["attempt_id"],
         "decision_token": parameters["fencing_token"],
-        "authority_outcome": "holder_safe_deadline_elapsed",
-        "reason": "holder_safe_deadline_elapsed",
+        "authority_outcome": "cancellation_requested",
+        "reason": "cancellation_requested",
         "state": "confirmed",
         "shared_commitment": "committed",
         "confirmation": "identity_absent",
@@ -298,7 +298,7 @@ def test_termination_proof_preserves_shared_null_and_separate_runner_exit(outcom
         ("process_group_start_time_ticks", 6),
         ("signal_attempts", []),
         ("signal_attempts", [{"signal": "unknown"}]),
-        ("reason", "cancellation_requested"),
+        ("reason", "termination_requested"),
     ],
 )
 def test_termination_proof_rejects_unproven_or_conflicting_decision(field, value):

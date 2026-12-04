@@ -33,7 +33,6 @@ PROJECTION_PROTOCOL = "task-dependencies-v2"
 PROJECTION_STATUS = frozenset({"active", "building", "degraded"})
 PROJECTION_PHASES = frozenset({"complete", "capture", "forward_audit", "reverse_audit", "select"})
 MAX_FAILURE_REASON = 512
-# QQTOOLS-COMPAT-0023: bound edge work within each migration record.
 _REBUILD_EDGES_PER_ITEM = 16
 
 
@@ -249,22 +248,6 @@ def mark_degraded(
     return _write_state(cfg, state, storage=storage)
 
 
-def invalidate_legacy_rebuild(cfg: Any, reason: str, *, storage: Any | None = None) -> None:
-    """Invalidate pre-v2 coverage before a legacy writer changes dependency truth.
-
-    Current-version v1 writers use the Project dependency fence and call this
-    before creating/deleting Tasks or editing edges. A migration slice holding
-    the same fence therefore either observes the old truth or restarts from the
-    new truth; it can never activate a generation assembled across the write.
-    """
-    try:
-        state = _read_state(cfg, storage=storage)
-    except FileNotFoundError:
-        return
-    if state["state"] in {"building", "active"}:
-        mark_degraded(cfg, f"legacy dependency mutation: {reason}", storage=storage)
-
-
 def begin_mutation(
     cfg: Any,
     *,
@@ -409,7 +392,7 @@ def _task_edges(task: TaskRecord | Mapping[str, Any] | None) -> tuple[str, tuple
     if not isinstance(raw_task, Mapping):
         raise ValueError("Task edge input is malformed")
     task_id = validate_identifier(raw_task.get("task_id"), "Task ID")
-    dependencies = raw_task.get("depends_on_task_ids", [])
+    dependencies = raw_task.get("depends_on_task_ids")
     if not isinstance(dependencies, list):
         raise ValueError("Task dependency edge input is malformed")
     normalized = tuple(sorted({validate_identifier(item, "depends_on_task_ids") for item in dependencies}))
@@ -769,11 +752,6 @@ def advance_rebuild(cfg: Any, *, storage: Any | None = None, max_items: int = 1)
     return {"state": "in_progress", "phase": state["phase"], "cursor": state["cursor"], "work_items": work}
 
 
-def rebuild_projection_slice(cfg: Any, *, storage: Any | None = None, max_items: int = 1) -> dict[str, Any]:
-    """Compatibility alias for one bounded rebuild slice."""
-    return advance_rebuild(cfg, storage=storage, max_items=max_items)
-
-
 def activate_rebuilt_generation(cfg: Any, *, storage: Any | None = None) -> dict[str, Any]:
     """Select a fully audited generation as active."""
     state = _read_state(cfg, storage=storage)
@@ -859,7 +837,6 @@ __all__ = [
     "cleanup_dependents",
     "complete_mutation",
     "initialize_empty_projection",
-    "invalidate_legacy_rebuild",
     "inspect_projection",
     "mark_degraded",
     "projected_dependents",
@@ -867,7 +844,6 @@ __all__ = [
     "projection_mutation",
     "projection_status",
     "read_projection_state",
-    "rebuild_projection_slice",
     "remove_task_from_projection",
     "start_rebuild",
     "synchronize_task_edge_batch",

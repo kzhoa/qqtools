@@ -13,7 +13,7 @@ import subprocess
 import sys
 import time
 import uuid
-from collections.abc import Iterator, Sequence
+from collections.abc import Sequence
 from dataclasses import replace
 from datetime import datetime, timezone
 from functools import lru_cache
@@ -101,7 +101,6 @@ _OUTCOME_UNKNOWN_ON_WORKER_EXIT = frozenset(
         "activation_consumer_ack",
         "activation_consumer_retire",
         "scheduling_readiness_publish",
-        "authority_renewal",
         "authority_orphan_recovery",
         "authority_termination_commit",
         "authority_terminal_publish",
@@ -121,6 +120,7 @@ _RETRYABLE_ON_WORKER_EXIT = frozenset(
         "idle_decision_guard",
         "activation_observe",
         "authority_service",
+        "authority_renewal",
         "authority_terminal_observe",
     }
 )
@@ -1321,7 +1321,7 @@ class ProjectIOExecutor:
         process_identity: Mapping[str, object],
         source_revisions: Mapping[str, object],
     ) -> ProjectIORequest:
-        """Persist one exact replayable bounded-lease renewal."""
+        """Persist a lease check tied to exact Task and Attempt revisions."""
         return self._prepare_request(
             binding,
             registry_revision,
@@ -1388,7 +1388,6 @@ class ProjectIOExecutor:
         reason: str,
         process_identity: Mapping[str, object],
         source_revisions: Mapping[str, object],
-        retirement: Mapping[str, object] | None = None,
     ) -> ProjectIORequest:
         """Persist one exact replayable shared termination commitment."""
         parameters = {
@@ -1404,8 +1403,6 @@ class ProjectIOExecutor:
             "reason": reason,
             "process_identity": dict(process_identity),
         }
-        if retirement is not None:
-            parameters["retirement"] = dict(retirement)
         return self._prepare_request(
             binding,
             registry_revision,
@@ -1930,30 +1927,10 @@ class ProjectIOExecutor:
             raise ValueError("stale resolution requires authority_service.")
         return self._resolve_stale_request(request_id, current_request)
 
-    def reset_ambiguous_authority_renewal_for_retry(
-        self,
-        request_id: str,
-        current_request: ProjectIORequest,
-    ) -> bool:
-        """Replay the exact idempotent renewal after proving worker absence."""
-        return self._reset_ambiguous_request_for_retry(
-            request_id,
-            current_request,
-            operation_kind="authority_renewal",
-        )
-
     def resolve_stale_authority_renewal(self, request_id: str, current_request: ProjectIORequest) -> bool:
-        """Replay ambiguous exact Task-first commits, then archive them as stale."""
+        """Archive an obsolete lease check after proving worker absence."""
         if current_request.operation_kind != "authority_renewal" or current_request.request_id != request_id:
             raise ValueError("stale resolution requires authority_renewal.")
-        result = self.load_result(request_id)
-        if result is None or result.status in {"outcome_unknown", "retryable_error"}:
-            # The replay-only worker may complete only an already committed Task
-            # marker. It cannot begin a lease renewal from a stale local manifest.
-            # start() reconciles the exact process record under the executor lock
-            # and will not create a concurrent worker while the old one may live.
-            self.start(request_id, reconcile_authority_renewal=True)
-            return False
         return self._resolve_stale_request(request_id, current_request)
 
     def reset_ambiguous_authority_orphan_recovery_for_retry(
@@ -2082,7 +2059,6 @@ class ProjectIOExecutor:
         request_id: str,
         *,
         reconcile_fenced_claim: bool = False,
-        reconcile_authority_renewal: bool = False,
         reconcile_authority_orphan_recovery: bool = False,
         reconcile_authority_termination_commit: bool = False,
         reconcile_authority_terminal_publish: bool = False,
@@ -2106,9 +2082,6 @@ class ProjectIOExecutor:
             ):
                 raise ProjectIOProtocolError("a live Unix seqpacket socket requires idle_decision_guard.")
             is_fenced_claim_reconciliation = reconcile_fenced_claim and request.operation_kind == "scheduler_claim"
-            is_authority_renewal_reconciliation = (
-                reconcile_authority_renewal and request.operation_kind == "authority_renewal"
-            )
             is_authority_orphan_reconciliation = (
                 reconcile_authority_orphan_recovery and request.operation_kind == "authority_orphan_recovery"
             )
@@ -2118,8 +2091,6 @@ class ProjectIOExecutor:
             is_authority_terminal_reconciliation = (
                 reconcile_authority_terminal_publish and request.operation_kind == "authority_terminal_publish"
             )
-            if reconcile_authority_renewal and not is_authority_renewal_reconciliation:
-                raise ProjectIOProtocolError("authority renewal reconciliation requires authority_renewal.")
             if reconcile_authority_orphan_recovery and not is_authority_orphan_reconciliation:
                 raise ProjectIOProtocolError(
                     "authority orphan recovery reconciliation requires authority_orphan_recovery."
@@ -2133,7 +2104,6 @@ class ProjectIOExecutor:
             if (
                 request.executor_epoch != epoch.executor_epoch
                 and not is_fenced_claim_reconciliation
-                and not is_authority_renewal_reconciliation
                 and not is_authority_orphan_reconciliation
                 and not is_authority_termination_reconciliation
                 and not is_authority_terminal_reconciliation
@@ -2143,8 +2113,7 @@ class ProjectIOExecutor:
                 return processes.get(request_id)
             if request_id in results and not (
                 (
-                    is_authority_renewal_reconciliation
-                    or is_authority_orphan_reconciliation
+                    is_authority_orphan_reconciliation
                     or is_authority_termination_reconciliation
                     or is_authority_terminal_reconciliation
                 )
@@ -2167,8 +2136,6 @@ class ProjectIOExecutor:
             ]
             if is_fenced_claim_reconciliation:
                 command.append("--reconcile-fenced-claim")
-            if is_authority_renewal_reconciliation:
-                command.append("--reconcile-authority-renewal")
             if is_authority_orphan_reconciliation:
                 command.append("--reconcile-authority-orphan-recovery")
             if is_authority_termination_reconciliation:
@@ -2368,7 +2335,6 @@ class ProjectIOExecutor:
                         continue
                     result = results.get(request_id)
                     if request.operation_kind in {
-                        "authority_renewal",
                         "authority_termination_commit",
                         "authority_orphan_recovery",
                         "authority_terminal_publish",

@@ -19,6 +19,7 @@ from qqtools.plugins.qexp.agent.project_io.executor import ProjectIOExecutor
 from qqtools.plugins.qexp.agent.project_io.protocol import ProjectIOProcess, authority_terminal_transition_digest
 from qqtools.plugins.qexp.agent.setup import initialize_machine
 from qqtools.plugins.qexp.commands.task import retry
+from qqtools.plugins.qexp.layout import shared_attempt_log_path
 from qqtools.plugins.qexp.runtime import claims as claims_module
 from qqtools.plugins.qexp.runtime.observation import projection as observation_projection
 from qqtools.plugins.qexp.runtime.paths import attempt_path, local_paths
@@ -29,6 +30,7 @@ from qqtools.plugins.qexp.runtime.resources.reservations import reservation_snap
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
 from qqtools.plugins.qexp.runtime.tasks import load_task, save_task
 from qqtools.plugins.qexp.scheduler import (
+    cancel_task,
     claim_task,
     expire_claim,
     fail_attempt,
@@ -80,6 +82,7 @@ def _running_attempt(tmp_path: Path) -> _RunningAttempt:
     assert attempt is not None
     path = attempt_path(cfg.shared_root, task.task_id, attempt.attempt_number)
     stored_attempt = AttemptRecord.from_dict(read_json(path))
+    shared_attempt_log_path(cfg, task.task_id, stored_attempt.attempt_id).touch()
     stored_attempt.phase = "running"
     stored_attempt.process.update(_PROCESS_IDENTITY)
     atomic_replace(path, stored_attempt.to_dict())
@@ -325,6 +328,7 @@ def test_terminal_settlement_helper_reads_only_shared_truth(tmp_path: Path, monk
 
 def test_authority_termination_commit_is_exact_idempotent_and_conflict_safe(tmp_path: Path) -> None:
     running = _running_attempt(tmp_path)
+    cancel_task(running.cfg, running.task_id, terminate_running=True)
     executor = ProjectIOExecutor(running.runtime)
     executor.begin_epoch()
     decision_id = uuid.uuid4().hex
@@ -332,8 +336,8 @@ def test_authority_termination_commit_is_exact_idempotent_and_conflict_safe(tmp_
     common = {
         **_attempt_parameters(running),
         "decision_token": running.fencing_token,
-        "authority_outcome": "lease_expired",
-        "reason": "authority_lost",
+        "authority_outcome": "cancellation_requested",
+        "reason": "cancellation_requested",
         "source_revisions": running.source_revisions,
     }
 

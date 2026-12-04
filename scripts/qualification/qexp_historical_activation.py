@@ -9,6 +9,8 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections import deque
+from datetime import datetime, timezone
 from pathlib import Path
 
 # Use the released initializer and registry writer for each input.
@@ -111,8 +113,26 @@ print(member["activation_id"])
 """
 
 
+def bridge_ready(project: Path, status: dict) -> bool:
+    root = project / ".qexp"
+    capabilities = json.loads((root / "schema/version.json").read_text())["schema"]["required_capabilities"]
+    return (
+        status["attempt_logs"]["state"] == "ready"
+        and not status["pending"]
+        and "submission-group-publication-v1" in capabilities
+        and "group-working-set-v1" in capabilities
+        and (not any((root / "groups-v2").glob("*.json")) or "group-service-v1" in capabilities)
+    )
+
+
 def exercise(
-    source_python: Path, release: str, candidate: Path, root: Path, schema6_python: Path, rolling_source: Path
+    source_python: Path,
+    release: str,
+    candidate: Path,
+    root: Path,
+    schema6_python: Path,
+    rolling_source: Path,
+    post_bridge: Path | None = None,
 ) -> dict:
     initializer = schema6_python if release in {"1.3.15", "1.3.17"} else source_python
     source_release = "1.3.14" if release in {"1.3.15", "1.3.17"} else release
@@ -163,6 +183,18 @@ def exercise(
         if (result.returncode == 0) != should_succeed:
             raise RuntimeError(f"{command} exited {result.returncode}: {result.stdout} {result.stderr}")
         return json.loads(result.stdout)
+
+    def finish_bridge():
+        deadline = time.monotonic() + 360
+        while time.monotonic() < deadline:
+            status = run("admin", "upgrade", "status")
+            if bridge_ready(project, status):
+                return
+            if status["pending"]:
+                run("admin", "upgrade", "advance")
+            else:
+                time.sleep(1)
+        raise RuntimeError(f"Bridge activation did not converge for {release}: {status}")
 
     if release == "1.2.30":
         run("init", "--machine", "gpu1", "--yes", project_scope=False)
@@ -293,12 +325,7 @@ sys.exit(main(sys.argv[1:]))
                 exercise_unfinished_registration(rolling_source, candidate, machine, project, environment)
             run("agent", "start", project_scope=False)
             try:
-                for _ in range(180):
-                    status = run("admin", "upgrade", "status")
-                    if status["attempt_logs"]["state"] == "ready":
-                        break
-                    run("admin", "upgrade", "advance")
-                assert status["attempt_logs"]["state"] == "ready", status
+                finish_bridge()
                 result = subprocess.run(
                     [
                         candidate,
@@ -322,13 +349,199 @@ sys.exit(main(sys.argv[1:]))
                 assert json.loads(result.stdout)["outcome"] == "committed", result.stdout
             finally:
                 run("agent", "stop", project_scope=False)
-            return {
+            result = {
                 "source": release,
                 "activation": completed["phase"],
                 "ready_index": "active",
                 "submission": "committed",
                 "attempt_logs": "ready",
             }
+            if post_bridge is not None:
+                post_tmp = root / "post-bridge-tmp"
+                post_tmux = root / "post-bridge-tmux"
+                post_home = root / "post-bridge-home"
+                post_xdg = root / "post-bridge-xdg"
+                for directory in (post_tmp, post_tmux, post_home, post_xdg):
+                    directory.mkdir(mode=0o700)
+                post_environment = {
+                    **environment,
+                    "TMPDIR": str(post_tmp),
+                    "TMUX_TMPDIR": str(post_tmux),
+                    "HOME": str(post_home),
+                    "XDG_CACHE_HOME": str(post_xdg / "cache"),
+                    "XDG_CONFIG_HOME": str(post_xdg / "config"),
+                    "XDG_DATA_HOME": str(post_xdg / "data"),
+                    "XDG_STATE_HOME": str(post_xdg / "state"),
+                    "PYTHONNOUSERSITE": "1",
+                }
+                post_environment.pop("PYTHONHOME", None)
+                post_environment.pop("PYTHONPATH", None)
+
+                def post_run(*args: str) -> dict:
+                    command = [str(post_bridge), "--machine-runtime-root", str(machine), "--project", str(project)]
+                    command.extend(["--format=json", *args])
+                    completed_process = subprocess.run(
+                        command,
+                        cwd=root,
+                        env=post_environment,
+                        capture_output=True,
+                        text=True,
+                        timeout=60,
+                    )
+                    if completed_process.returncode:
+                        raise RuntimeError(
+                            f"{command} exited {completed_process.returncode}: "
+                            f"{completed_process.stdout} {completed_process.stderr}"
+                        )
+                    return json.loads(completed_process.stdout)
+
+                if release == "1.2.30":
+                    # Model an archive carrying the original reference on a current Project.
+                    grant = json.loads(next((root / "grants").glob("*/*.json")).read_text())
+                    source = Path(grant["source"])
+                    task_id = grant["task_id"]
+                    record = project / ".qexp/attempts" / task_id / "1.json"
+                    publish = """from pathlib import Path
+import sys
+from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
+path = Path(sys.argv[1])
+value = read_json(path)
+value["attempt"]["process"]["log_references"] = [sys.argv[2]]
+atomic_replace(path, value)
+"""
+                    subprocess.run(
+                        [candidate.with_name("python"), "-I", "-c", publish, record, source],
+                        cwd=root,
+                        env=environment,
+                        check=True,
+                        timeout=30,
+                    )
+                    shared_log = project / ".qexp/logs" / task_id / f"{grant['attempt_id']}.log"
+                    shared_log.unlink()
+                    unavailable = source.parent.with_name("offline-logs")
+                    recover = [
+                        "admin",
+                        "migrate",
+                        "log",
+                        "--machine",
+                        "gpu1",
+                        "--runtime-root",
+                        str(root / "runtime"),
+                        "--task-id",
+                        task_id,
+                        "--attempt-number",
+                        "1",
+                    ]
+                    source.parent.rename(unavailable)
+                    try:
+                        blocked = run(*recover, should_succeed=False)
+                        assert grant["attempt_id"] in str(blocked), blocked
+                        assert run("admin", "upgrade", "status")["attempt_logs"]["state"] != "ready"
+
+                        def snapshot():
+                            return {
+                                path.relative_to(project): path.read_bytes() if path.is_file() else None
+                                for path in project.rglob("*")
+                            }
+
+                        before = snapshot()
+                        denied = subprocess.run(
+                            [
+                                post_bridge,
+                                "--machine-runtime-root",
+                                machine,
+                                "--project",
+                                project,
+                                "submit",
+                                "--no-activate",
+                                "--format=json",
+                                "--",
+                                "true",
+                            ],
+                            cwd=root,
+                            env=post_environment,
+                            capture_output=True,
+                            timeout=30,
+                        )
+                        assert denied.returncode and b"1.3.35" in denied.stdout + denied.stderr, denied
+                        assert snapshot() == before, "Candidate modified Project during rejected submission"
+                    finally:
+                        unavailable.rename(source.parent)
+                    run(*recover)
+                    finish_bridge()
+                    result["unavailable_log"] = "rejected_without_project_changes_then_restored"
+                submitted = post_run("submit", "--no-activate", "--", "true")
+                assert submitted["outcome"] == "committed", submitted
+                post_status = post_run("admin", "check")
+                repair_history = deque(maxlen=24)
+                repair_deadline = time.monotonic() + 180
+                while not post_status["complete"] and time.monotonic() < repair_deadline:
+                    if set(post_status["incomplete_reasons"]) - {
+                        "group_ready_members_building",
+                        "task_observation_building",
+                    }:
+                        break
+                    repaired = post_run("admin", "repair")
+                    sample = {
+                        key: repaired[key]
+                        for key in (
+                            "phase",
+                            "cursor",
+                            "build_identity",
+                            "next_due_at",
+                            "retry_count",
+                            "deferred_phases",
+                            "failure",
+                            "meaningful_progress_at",
+                        )
+                    }
+                    sample["groups"] = post_status["group_ready_members"]["verification"]
+                    sample["observation"] = post_status["task_observation"]
+                    if not repair_history or sample != repair_history[-1]:
+                        repair_history.append(sample)
+                    assert not repaired["blocked"], repaired
+                    if due_at := repaired["next_due_at"]:
+                        wait = (datetime.fromisoformat(due_at) - datetime.now(timezone.utc)).total_seconds()
+                        time.sleep(max(0, min(wait, repair_deadline - time.monotonic())))
+                    post_status = post_run("admin", "check")
+                assert (
+                    post_status["complete"]
+                    and post_status["healthy"]
+                    and post_status["ready_index"]["state"] == "active"
+                ), {"source": release, "check": post_status, "repair_progress": list(repair_history)}
+                result["post_bridge"] = {
+                    "submission": submitted["outcome"],
+                    "ready_index": post_status["ready_index"]["state"],
+                }
+                if release in {"1.2.30", "1.3.7"}:
+                    post_logs = subprocess.run(
+                        [
+                            str(post_bridge),
+                            "--project",
+                            str(project),
+                            "--machine-runtime-root",
+                            str(machine),
+                            "logs",
+                            (root / "task-id").read_text(),
+                            "--attempt",
+                            "1",
+                        ],
+                        capture_output=True,
+                        cwd=root,
+                        env=post_environment,
+                        timeout=30,
+                    )
+                    expected = bytes([255, 0, 10]) if release == "1.2.30" else b"historical process\n"
+                    assert (post_logs.returncode, post_logs.stdout) == (0, expected), post_logs
+                    result["post_bridge"]["logs"] = "original-bytes"
+                    if release == "1.3.7":
+                        task_id = (root / "task-id").read_text()
+                        path = project / ".qexp/attempts" / task_id / "1.json"
+                        original = json.loads(path.read_text())["attempt"]
+                        assert original["attempt_id"] == after["attempt_id"] and original["phase"] == "succeeded"
+                        assert [item.name for item in path.parent.glob("*.json")] == ["1.json"]
+                        result["post_bridge"]["attempts"] = "original-terminal-sole"
+            return result
         repair = run("admin", "repair")
         if repair["blocked"]:
             raise RuntimeError(f"{release}: {repair['blocked']}")
@@ -378,11 +591,15 @@ assert runtime.binding_write_eligible(binding, renew=True)
     invoke(source, advance, "contraction")
 
 
-def exercise_live_rollout(source: Path, candidate: Path, root: Path) -> dict:
+def exercise_live_rollout(source: Path, candidate: Path, root: Path, *, post_bridge: Path | None = None) -> dict:
     """Preserve the source runner, child and Attempt across a real machine-agent restart."""
     machine = root / "machine"
     project = root / "project"
     env = {**os.environ, "TMPDIR": str(root), "TMUX_TMPDIR": str(root)}
+    if post_bridge is not None:
+        env.pop("PYTHONHOME", None)
+        env.pop("PYTHONPATH", None)
+        env["PYTHONNOUSERSITE"] = "1"
     launch_marker = root / "starts"
     release_marker = root / "release"
 
@@ -433,6 +650,25 @@ def exercise_live_rollout(source: Path, candidate: Path, root: Path) -> dict:
     command(source, "project", "register", project, "--format=json")
     command(source, "init", "--machine", "peer", "--yes", "--format=json", runtime=peer)
     command(source, "project", "register", project, "--format=json", runtime=peer)
+    if post_bridge is not None:
+
+        def project_snapshot():
+            return {
+                path.relative_to(project): path.read_bytes() if path.is_file() else None for path in project.rglob("*")
+            }
+
+        before = project_snapshot()
+        for operation in (["submit", "--no-activate", "--", "true"], ["admin", "upgrade", "advance"]):
+            rejected = subprocess.run(
+                [post_bridge, "--machine-runtime-root", machine, "--project", project, "--format=json", *operation],
+                env=env,
+                cwd=root,
+                capture_output=True,
+                timeout=30,
+            )
+            assert b"1.3.35" in rejected.stdout + rejected.stderr, rejected
+            assert rejected.returncode or operation[0] == "admin", rejected
+            assert project_snapshot() == before, operation
     workload = """from pathlib import Path
 import os, sys, time
 root = Path(sys.argv[1])
@@ -529,6 +765,12 @@ assert runtime.binding_write_eligible(binding, renew=True) == (sys.argv[2] == 'e
         assert after["attempt_id"] == before["attempt_id"] and after["result"]["exit_code"] == 0
         assert launch_marker.read_text().splitlines() == [str(pid)]
         assert before["process"]["wrapper_pid"] == after["process"]["wrapper_pid"]
+        wait_for(
+            lambda: bridge_ready(
+                project, command(candidate, "--project", project, "admin", "upgrade", "status", "--format=json")
+            ),
+            "completed bridge capabilities",
+        )
         command(candidate, "agent", "stop", "--format=json")
         # A registered but detached Project must not count as ready. Restore
         # the same archive, then verify its proof through both status scopes.
@@ -587,13 +829,75 @@ except RuntimeError as exc:
         assert rejected.returncode and set(tasks.iterdir()) == original_tasks, rejected.stdout
         submitted = command(candidate, "--project", project, "submit", "--no-activate", "--format=json", "--", "true")
         assert submitted["outcome"] == "committed"
-        return {"source": "1.3.34", "attempt_id": after["attempt_id"], "launches": 1, "phase": after["phase"]}
+        result = {"source": "1.3.34", "attempt_id": after["attempt_id"], "launches": 1, "phase": after["phase"]}
+        if post_bridge is not None:
+            post_submit = command(
+                post_bridge, "--project", project, "submit", "--no-activate", "--format=json", "--", "true"
+            )
+            assert post_submit["outcome"] == "committed"
+            logs = subprocess.run(
+                [
+                    post_bridge,
+                    "--machine-runtime-root",
+                    machine,
+                    "--project",
+                    project,
+                    "logs",
+                    record.parent.name,
+                    "--attempt",
+                    "1",
+                ],
+                cwd=root,
+                env=env,
+                capture_output=True,
+                timeout=30,
+            )
+            assert (logs.returncode, logs.stdout) == (0, b"legacy runner finished\n"), logs
+            result.update(
+                target="post_bridge",
+                direct_upgrade="rejected",
+                submission=post_submit["outcome"],
+                logs="original-bytes",
+            )
+        return result
     finally:
         release_marker.touch()
         try:
             command(candidate, "agent", "stop", "--format=json")
         finally:
             command(candidate, "agent", "stop", "--format=json", runtime=peer)
+
+
+def _installed_identity(binary: Path) -> dict[str, str]:
+    """Verify that a CLI and its imported package belong to a wheel installation."""
+    executable = binary.absolute().resolve()
+    interpreter = executable.with_name("python")
+    probe = """
+import importlib.metadata
+import json
+from pathlib import Path
+import sys
+import qqtools
+
+distribution = importlib.metadata.distribution("qqtools")
+cli = Path(sys.argv[1])
+package = Path(qqtools.__file__).resolve()
+files = {Path(distribution.locate_file(entry)).resolve() for entry in distribution.files or ()}
+if not distribution.read_text("WHEEL") or cli not in files or package not in files:
+    raise RuntimeError(f"{cli} and {package} must belong to the installed qqtools wheel")
+print(json.dumps({
+    "prefix": str(Path(sys.prefix).resolve()),
+    "package": str(package),
+}))
+"""
+    result = subprocess.run(
+        [interpreter, "-I", "-c", probe, executable],
+        stdout=subprocess.PIPE,
+        text=True,
+        check=True,
+        timeout=10,
+    )
+    return json.loads(result.stdout)
 
 
 def main() -> None:
@@ -611,6 +915,11 @@ def main() -> None:
             f"--{name.replace('_', '-')}-python", required=True, type=Path, help=f"Interpreter with qqtools {release}"
         )
     parser.add_argument("--rolling-source-qexp", type=Path, required=True, help="Installed 1.3.34 CLI")
+    parser.add_argument(
+        "--post-bridge-qexp",
+        type=Path,
+        help="Optional installed CLI to qualify against the same state after the 1.3.35 bridge",
+    )
     args = parser.parse_args()
     for binary, expected in ((args.candidate_qexp, "1.3.35"), (args.rolling_source_qexp, "1.3.34")):
         actual = subprocess.check_output(
@@ -625,6 +934,15 @@ def main() -> None:
         ).strip()
         if actual != expected:
             raise RuntimeError(f"Expected installed qqtools {expected} at {binary}, got {actual}")
+    post_bridge = None
+    if args.post_bridge_qexp is not None:
+        if args.post_bridge_qexp.samefile(args.candidate_qexp):
+            raise RuntimeError("Post-bridge qexp must be a separate executable from the bridge")
+        bridge_identity = _installed_identity(args.candidate_qexp)
+        post_identity = _installed_identity(args.post_bridge_qexp)
+        if any(post_identity[key] == bridge_identity[key] for key in ("prefix", "package")):
+            raise RuntimeError("Post-bridge qexp must resolve to a separate CLI and installed environment")
+        post_bridge = args.post_bridge_qexp.resolve()
     for name, release in sources.items():
         with tempfile.TemporaryDirectory(prefix="qexp-bridge-") as directory:
             python = getattr(args, f"{name}_python").absolute()
@@ -635,13 +953,17 @@ def main() -> None:
                 Path(directory),
                 args.schema6_python.absolute(),
                 args.rolling_source_qexp.absolute(),
+                post_bridge,
             )
             print(json.dumps(result), flush=True)
     with tempfile.TemporaryDirectory(prefix="qexp-bridge-live-") as directory:
         print(
             json.dumps(
                 exercise_live_rollout(
-                    args.rolling_source_qexp.absolute(), args.candidate_qexp.absolute(), Path(directory)
+                    args.rolling_source_qexp.absolute(),
+                    args.candidate_qexp.absolute(),
+                    Path(directory),
+                    post_bridge=post_bridge,
                 )
             ),
             flush=True,

@@ -84,7 +84,7 @@ outbox-service, repair-command, or CLI orchestration. Cleanup's bounded domain
 step likewise belongs to the runtime rather than the cleanup command module.
 These dependency rules are enforced by runtime-organization tests.
 
-Audit descriptor validation, schema migration, and checkpoint publication stay
+Audit descriptor validation and checkpoint publication stay
 cohesive with full-audit orchestration. One checkpoint operation preserves the
 existing descriptor-write, current-pointer publication, and outbox synchronization
 order; these separate durable writes are not claimed to be atomic.
@@ -211,10 +211,7 @@ evidence enter
 intervention instead of retrying forever.
 
 An ordinary rerun attaches to the same intervention descriptor and remains
-blocked. This is especially important after a schema-1 full-audit descriptor is
-migrated without a trustworthy source-capture identity: it reports
-`legacy_capture_identity_unknown` and cannot safely resume that generation.
-After inspecting the intervention evidence, the operator may run
+blocked. After inspecting the intervention evidence, the operator may run
 `qexp --project PATH admin repair --retry-intervention` to leave that descriptor
 as terminal evidence and create a fresh full-audit generation with a new source
 capture. The flag does not reinterpret the legacy cursor or discard Task and

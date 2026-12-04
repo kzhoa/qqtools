@@ -13,7 +13,7 @@ from ..config_types import RootConfig
 from ..infrastructure.host import host_instance_id
 from .records import validate_identifier
 from .responsibility_capture import CAPTURE_BATCH_SIZE, SourceHold, WriterCaptureCheckpoint, capture_admission
-from .responsibility_import import recovery_locator
+from .responsibility_evidence import recovery_locator
 from .responsibility_store import Ledger, Unavailable, validate_captured_writer
 
 PROC_ROOT = Path("/proc")

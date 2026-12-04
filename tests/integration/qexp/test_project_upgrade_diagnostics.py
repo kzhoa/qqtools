@@ -50,4 +50,4 @@ def test_generated_upgrade_inspection_command_targets_registered_project(tmp_pat
     inspected = json.loads(capsys.readouterr().out)
     assert binding.project_id in json.dumps(inspected)
     assert "repair_required" in json.dumps(inspected)
-    assert "diagnostic fixture requiring repair" in json.dumps(inspected)
+    assert any("task-dependencies-v2" in reason and "1.3.35" in reason for reason in inspected["blockers"])

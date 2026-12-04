@@ -53,7 +53,7 @@ def test_finite_mode_requires_one_allowed_canonical_output() -> None:
         )
 
 
-@pytest.mark.parametrize("mode", [OutputMode.RAW, OutputMode.CONTINUOUS, OutputMode.DIAGNOSTIC])
+@pytest.mark.parametrize("mode", [OutputMode.RAW, OutputMode.CONTINUOUS])
 def test_non_finite_modes_reject_structured_output(mode: OutputMode) -> None:
     spec = _spec(modes=frozenset({mode}))
 

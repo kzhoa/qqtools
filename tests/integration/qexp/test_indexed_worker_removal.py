@@ -30,7 +30,7 @@ def advance_until(cfg, operation_id, predicate, *, steps=100):
         current = control(cfg, operation_id)
         if predicate(current):
             return current
-        reconcile_group_cancel_operations(cfg, "experiment", include_legacy=False)
+        reconcile_group_cancel_operations(cfg, "experiment")
     raise AssertionError(f"worker removal stalled: {current}")
 
 
@@ -62,7 +62,7 @@ def test_removal_waits_for_coverage_without_history_fallback(tmp_path, monkeypat
         guard_task_scans(patch, cfg)
         operation_id = remove(cfg)
         for _ in range(4):
-            reconcile_group_cancel_operations(cfg, include_legacy=False)
+            reconcile_group_cancel_operations(cfg)
         assert control(cfg, operation_id)["state"] != "completed"
     assert load_task(cfg, task.task_id).state["projection"] == "queued"
     discover(cfg)
@@ -98,7 +98,7 @@ def test_census_reads_one_member_per_step_and_never_unrelated_history(tmp_path, 
             if control(cfg, operation_id)["state"] == "completed":
                 break
             reads.clear()
-            reconcile_group_cancel_operations(cfg, include_legacy=False)
+            reconcile_group_cancel_operations(cfg)
             assert len(reads) <= 1
         assert control(cfg, operation_id)["state"] == "completed"
 
@@ -151,7 +151,7 @@ def test_later_committed_members_extend_removal_watermark(tmp_path):
     later = submit(peer, ["true"], group="experiment")
     cancel_task(cfg, first.task_id)
     for _ in range(5):
-        reconcile_group_cancel_operations(cfg, include_legacy=False)
+        reconcile_group_cancel_operations(cfg)
     assert control(cfg, operation_id)["state"] != "completed"
     discover(cfg)
     completed = finish(cfg, operation_id)
@@ -235,7 +235,7 @@ def test_termination_escalation_waits_for_authoritative_acknowledgement(tmp_path
     assert remove(cfg, terminate_running=True) == operation_id
     advance_until(cfg, operation_id, lambda _: load_task(cfg, task.task_id).control.get("terminate_running"))
     for _ in range(5):
-        reconcile_group_cancel_operations(cfg, include_legacy=False)
+        reconcile_group_cancel_operations(cfg)
     assert control(cfg, operation_id)["state"] != "completed"
     assert fail_attempt(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token, "termination_ack")
     finish(cfg, operation_id)
@@ -258,7 +258,7 @@ def test_missing_member_requires_matching_completed_cleanup(tmp_path, is_cleaned
         finish(cfg, operation_id)
     else:
         for _ in range(5):
-            reconcile_group_cancel_operations(cfg, include_legacy=False)
+            reconcile_group_cancel_operations(cfg)
         assert control(cfg, operation_id)["state"] == "blocked"
         assert control(cfg, operation_id)["blocked_reason"]
 
@@ -304,8 +304,6 @@ def test_cli_activates_background_only_after_durable_remove(tmp_path, monkeypatc
                 [
                     "--project",
                     str(cfg.shared_root),
-                    "--machine",
-                    cfg.machine_name,
                     "--runtime-root",
                     str(cfg.runtime_root),
                     "--machine-runtime-root",
@@ -335,7 +333,7 @@ def test_existing_bound_removal_adopts_fresh_census_instead_of_old_empty_blocker
     data["group_control"].pop("discovery")
     data["group_control"]["blockers"] = []
     atomic_replace(path, data)
-    reconcile_group_cancel_operations(cfg, include_legacy=False)
+    reconcile_group_cancel_operations(cfg)
     assert control(cfg, operation_id)["state"] != "completed"
     discover(cfg)
     advance_until(cfg, operation_id, lambda value: task.task_id in value["blockers"])
@@ -384,7 +382,7 @@ def test_termination_effect_before_operation_progress_is_recovered(tmp_path, mon
         with pytest.raises(OSError, match="before removal progress"):
             operation_id = remove(cfg, terminate_running=True)
             for _ in range(20):
-                reconcile_group_cancel_operations(cfg, include_legacy=False)
+                reconcile_group_cancel_operations(cfg)
     group = read_json(group_path(cfg.shared_root, "experiment"))
     operation_id = group["group"]["worker_set"]["g1"]["removal_operation_id"]
     advance_until(cfg, operation_id, lambda value: task.task_id in value["blockers"])
@@ -408,7 +406,7 @@ def test_degraded_coverage_cannot_complete_even_with_sufficient_prefix(tmp_path)
     data["blocked_reason"] = "membership_conflict"
     atomic_replace(path, data)
     for _ in range(8):
-        reconcile_group_cancel_operations(cfg, include_legacy=False)
+        reconcile_group_cancel_operations(cfg)
     assert control(cfg, operation_id)["state"] != "completed"
     assert read_json(group_path(cfg.shared_root, "experiment"))["group"]["worker_set"]["g1"]["state"] == "draining"
 
@@ -464,7 +462,7 @@ def test_sensitive_round_robin_survives_sorted_json_persistence(tmp_path, monkey
     with monkeypatch.context() as patch:
         patch.setattr(GroupCoverage, "read_member", observed)
         for _ in range(12):
-            reconcile_group_cancel_operations(cfg, include_legacy=False)
+            reconcile_group_cancel_operations(cfg)
     assert set(reads) == {task.group_membership_sequence for task in tasks}
     assert control(cfg, operation_id)["state"] == "waiting_ack"
 
@@ -544,7 +542,7 @@ def test_progress_only_removal_steps_do_not_refresh_group_ready_projection(tmp_p
         patch.setattr(worker_removal, "primary_projection_routes_for_group", forbidden)
         patch.setattr(worker_removal, "sync_primary_ready_group", forbidden)
         for _ in range(5):
-            reconcile_group_cancel_operations(cfg, include_legacy=False)
+            reconcile_group_cancel_operations(cfg)
     assert control(cfg, operation_id)["state"] == "waiting_ack"
 
 
@@ -575,7 +573,7 @@ def test_interrupted_projection_is_repaired_before_operation_retires(tmp_path, m
     with monkeypatch.context() as patch:
         patch.setattr(worker_removal, "sync_primary_ready_group", fail_projection)
         with pytest.raises(OSError, match="projection interrupted"):
-            reconcile_group_cancel_operations(cfg, include_legacy=False)
+            reconcile_group_cancel_operations(cfg)
     assert control(cfg, operation_id)["state"] != "completed"
 
     def repair(cfg, group, *, previous_workers):
@@ -657,7 +655,7 @@ def test_reconcile_registers_committed_member_once_after_interruption(tmp_path, 
 
             patch.setattr(project_activation, "_recover_pending_locked", stop)
         with pytest.raises(Interrupted):
-            reconcile_group_cancel_operations(cfg, "experiment", include_legacy=False)
+            reconcile_group_cancel_operations(cfg, "experiment")
     first = control(cfg, operation_id)
     assert first["blockers"] == [tasks[0].task_id]
     assert first["discovery"]["member_cursor"] == 1
@@ -665,7 +663,7 @@ def test_reconcile_registers_committed_member_once_after_interruption(tmp_path, 
         assert maintenance_outbox.read_work(cfg, **key) == old
     else:
         assert maintenance_outbox.read_work(cfg, **key)["state"] == "running"
-    reconcile_group_cancel_operations(cfg, "experiment", include_legacy=False)
+    reconcile_group_cancel_operations(cfg, "experiment")
     assert control(cfg, operation_id)["discovery"]["member_cursor"] == 2
     settled = maintenance_outbox.read_work(cfg, **key)
     assert settled["state"] == "waiting"
@@ -680,7 +678,7 @@ def test_reconcile_registers_committed_member_once_after_interruption(tmp_path, 
         maintenance_outbox.update_work(cfg, **key, due_at="2000-01-01T00:00:00Z")
         with monkeypatch.context() as patch:
             patch.setattr(maintenance_outbox, "project_activation_transaction", lambda *a: pytest.fail("progress wake"))
-            reconcile_group_cancel_operations(cfg, "experiment", include_legacy=False)
+            reconcile_group_cancel_operations(cfg, "experiment")
         assert control(cfg, operation_id)["discovery"]["sensitive_cursor"] == sequence
         current = maintenance_outbox.read_work(cfg, **key)
         assert current["meaningful_progress_at"] == settled["meaningful_progress_at"]
@@ -706,13 +704,13 @@ def test_strengthened_service_request_survives_truth_commit_before_wake(tmp_path
             remove(cfg, terminate_running=True)
     assert control(cfg, operation_id)["terminate_running"]
     assert maintenance_outbox.read_work(cfg, **key) == old
-    reconcile_group_cancel_operations(cfg, "experiment", include_legacy=False)
+    reconcile_group_cancel_operations(cfg, "experiment")
     scheduled = maintenance_outbox.read_work(cfg, **key)
     assert scheduled["state"] == "running"
     assert scheduled["retry_count"] == 0
     assert scheduled["failure"] is None
     assert scheduled["cursor"]["group_effect_revision"] > old["cursor"]["group_effect_revision"]
-    reconcile_group_cancel_operations(cfg, "experiment", include_legacy=False)
+    reconcile_group_cancel_operations(cfg, "experiment")
     waiting = maintenance_outbox.read_work(cfg, **key)
     assert waiting["state"] == "waiting"
     assert waiting["cursor"] == scheduled["cursor"]
@@ -736,7 +734,7 @@ def test_outbox_recovers_unregistered_last_member_then_preserves_early_rechecks(
 
         patch.setattr(group_control_step, "update_work", interrupt)
         with pytest.raises(group_control_step.GroupSettlementPending):
-            reconcile_group_cancel_operations(cfg, "experiment", include_legacy=False)
+            reconcile_group_cancel_operations(cfg, "experiment")
     assert control(cfg, operation_id)["discovery"]["member_cursor"] == 1
 
     # Force selection of this child only. Its unchanged sensitive Task is the
@@ -759,5 +757,5 @@ def test_outbox_recovers_unregistered_last_member_then_preserves_early_rechecks(
     future = maintenance_outbox.update_work(cfg, **key, due_at="2099-01-01T00:00:00Z")
     monkeypatch.setattr(maintenance_outbox, "utc_now", lambda: "2020-01-01T00:00:03Z")
     for _ in range(2):
-        reconcile_group_cancel_operations(cfg, "experiment", include_legacy=False)
+        reconcile_group_cancel_operations(cfg, "experiment")
         assert maintenance_outbox.read_work(cfg, **key) == future

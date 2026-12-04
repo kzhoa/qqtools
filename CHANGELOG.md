@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- Upgrade every existing installation through the released 1.3.35 bridge before
+  installing 1.4.0. Verify every registered Project has completed migration and
+  has current Attempt log readiness. The historical schema, schema6 and
+  agent and private-log migration commands belong to the bridge. Verify each machine's
+  scheduler history index has layout version 2 before upgrading an existing
+  store. See the [upgrade guide](docs/spec/qexp_upgrade_guide.md).
+
+- Use `qexp attach TASK_ID` for the read-only tmux viewer. Replace `task share`,
+  `task unshare`, and `task offer` with `task availability set TASK_ID` and
+  `--sharing spillover`, `--sharing private`, or `--offer-now` respectively.
+- Replace ordinary `--machine NAME` identity assertions with `--expect-machine NAME`.
+  Move notification settings to `qexp notifications show`, `set`, and `reset`, adding
+  `--scope project` for Project policies. See the [CLI migration table](docs/spec/qexp_upgrade_guide.md#updating-cli-scripts-for-140).
+
 ## v1.3.35
 
 - Use `qexp run`, `ps`, `top`, `logs`, `why`, and `wait` for everyday Task

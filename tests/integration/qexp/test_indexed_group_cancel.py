@@ -9,7 +9,7 @@ import pytest
 from qqtools.plugins.qexp import submit
 from qqtools.plugins.qexp.commands.group import group_control, reconcile_group_cancel_operations
 from qqtools.plugins.qexp.commands.task import retry
-from qqtools.plugins.qexp.runtime.group_discovery.service import GroupDiscoveryService
+from qqtools.plugins.qexp.runtime.group_discovery.discovery import GroupDiscoveryService
 from qqtools.plugins.qexp.runtime.operation_store import locate_operation_path
 from qqtools.plugins.qexp.runtime.paths import group_path, task_path
 from qqtools.plugins.qexp.runtime.process_evidence import ProcessEvidence
@@ -22,7 +22,7 @@ pytestmark = pytest.mark.integration
 
 
 def discover(cfg):
-    service = GroupDiscoveryService(cfg.shared_root, "experiment")
+    service = GroupDiscoveryService(cfg.shared_root, "experiment", locator_generation=1)
     try:
         for _ in range(20000):
             if service.advance()["state"] == "complete":
@@ -46,7 +46,7 @@ def finish(cfg, operation_id):
         current = control(cfg, operation_id)
         if current["state"] == "completed":
             return current
-        reconcile_group_cancel_operations(cfg, "experiment", include_legacy=False)
+        reconcile_group_cancel_operations(cfg, "experiment")
     raise AssertionError(f"indexed cancellation stalled: {current}")
 
 
@@ -93,7 +93,7 @@ def test_unconfirmed_membership_waits_then_resumes_without_history_fallback(tmp_
         guard_task_scans(guard, cfg)
         result = group_control(cfg, "experiment", "cancel")
         operation_id = result["cancellation_operation"]["operation_id"]
-        reconcile_group_cancel_operations(cfg, include_legacy=False)
+        reconcile_group_cancel_operations(cfg)
     assert control(cfg, operation_id)["state"] != "completed"
     assert load_task(cfg, task.task_id).state["projection"] == "queued"
     discover(cfg)
@@ -113,7 +113,7 @@ def test_retry_after_completed_member_receipt_is_rechecked(tmp_path):
     for _ in range(10):
         if control(cfg, operation_id)["discovery"]["member_cursor"] >= 1:
             break
-        reconcile_group_cancel_operations(cfg, include_legacy=False)
+        reconcile_group_cancel_operations(cfg)
     assert control(cfg, operation_id)["state"] != "completed"
     retry(cfg, first.task_id)
     assert claim_task(cfg, first.task_id, [0]) is None
@@ -131,7 +131,7 @@ def test_unexplained_missing_task_is_not_successful_cancellation(tmp_path):
     result = group_control(cfg, "experiment", "cancel")
     operation_id = result["cancellation_operation"]["operation_id"]
     for _ in range(8):
-        reconcile_group_cancel_operations(cfg, include_legacy=False)
+        reconcile_group_cancel_operations(cfg)
     current = control(cfg, operation_id)
     assert current["state"] != "completed"
     assert current["blocked_reason"]
@@ -170,7 +170,7 @@ def test_census_rejects_partial_terminal_transition_predating_journal(tmp_path, 
     result = group_control(cfg, "experiment", "cancel")
     operation_id = result["cancellation_operation"]["operation_id"]
     for _ in range(5):
-        reconcile_group_cancel_operations(cfg, include_legacy=False)
+        reconcile_group_cancel_operations(cfg)
     assert control(cfg, operation_id)["state"] != "completed"
     assert control(cfg, operation_id)["progress"]["running_allowed"] == 0
     assert fail_attempt(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token, "failure")
@@ -204,8 +204,6 @@ def test_human_cancel_activates_pending_work_without_listing_task_history(tmp_pa
                 [
                     "--project",
                     str(cfg.shared_root),
-                    "--machine",
-                    cfg.machine_name,
                     "--runtime-root",
                     str(cfg.runtime_root),
                     "--machine-runtime-root",
@@ -233,7 +231,7 @@ def test_completed_cleanup_proves_missing_member_without_task_history(tmp_path, 
     for _ in range(10):
         if load_task(cfg, first.task_id).state["projection"] == "cancelled":
             break
-        reconcile_group_cancel_operations(cfg, include_legacy=False)
+        reconcile_group_cancel_operations(cfg)
     assert control(cfg, operation_id)["state"] != "completed"
     clean(cfg, task_id=first.task_id)
     assert not task_path(cfg.shared_root, first.task_id).exists()
@@ -260,7 +258,7 @@ def test_invalidated_generation_revisits_members_before_completion(tmp_path, mon
     for _ in range(10):
         if control(cfg, operation_id)["discovery"]["member_cursor"] >= 1:
             break
-        reconcile_group_cancel_operations(cfg, include_legacy=False)
+        reconcile_group_cancel_operations(cfg)
     assert control(cfg, operation_id)["state"] != "completed"
     generation = GroupRechecks(cfg.shared_root, "experiment").snapshot().generation
 
@@ -341,7 +339,7 @@ def test_terminating_cancel_waits_for_runtime_ack_and_consumes_terminal_change(t
         "operation_id"
     ]
     for _ in range(5):
-        reconcile_group_cancel_operations(cfg, include_legacy=False)
+        reconcile_group_cancel_operations(cfg)
     pending = control(cfg, operation_id)
     assert pending["state"] == "waiting_ack"
     assert pending["pending_machine_acknowledgements"] == {cfg.machine_name: [task.task_id]}
@@ -406,7 +404,7 @@ def test_degraded_coverage_cannot_complete_at_fixed_watermark(tmp_path, monkeypa
     with monkeypatch.context() as patch:
         patch.setattr(GroupCoverage, "status", degraded)
         for _ in range(5):
-            reconcile_group_cancel_operations(cfg, include_legacy=False)
+            reconcile_group_cancel_operations(cfg)
         assert control(cfg, operation_id)["state"] != "completed"
     assert finish(cfg, operation_id)["state"] == "completed"
 
@@ -441,7 +439,7 @@ def test_journal_member_identity_conflict_blocks_without_advancing_cursor(tmp_pa
         ticket = journal.begin("wrong-task", task.submission_operation_id, 1, "task_cancel", {})
         journal.resolve(ticket)
     for _ in range(8):
-        reconcile_group_cancel_operations(cfg, include_legacy=False)
+        reconcile_group_cancel_operations(cfg)
     current = control(cfg, operation_id)
     assert current["state"] == "blocked"
     assert current["blocked_reason"] == "recheck_membership_identity_mismatch"

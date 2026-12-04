@@ -14,7 +14,6 @@ class OutputMode(str, Enum):
     FINITE = "finite"
     RAW = "raw"
     CONTINUOUS = "continuous"
-    DIAGNOSTIC = "diagnostic"
 
 
 class ContextKind(str, Enum):
@@ -25,7 +24,6 @@ class ContextKind(str, Enum):
     PROJECT_READ = "project-read"
     SECTION = "section"
     REGISTERED_PROJECT = "registered-project"
-    EXPLICIT_PROJECT = "explicit-project"
 
 
 class CommandAudience(str, Enum):
@@ -57,17 +55,14 @@ def _detailed_help(parser: argparse.ArgumentParser, spec: CommandSpec) -> str:
     """Build the disclosure block shared by every executable leaf."""
     machine_wide = spec.context is ContextKind.MACHINE or spec.handler.startswith("agent_config_")
     explicit_project = spec.handler in {
-        "admin_check",
+        "admin_repair",
         "admin_clean",
         "admin_operation_show",
         "admin_ready_inspect",
-    } or spec.handler.startswith("admin_migrate_")
+    }
     if spec.handler.startswith("config_"):
-        scope = "The agent section is machine-global; other sections belong to the selected Project."
-        prerequisite = (
-            "Agent show/set requires an initialized MachineRuntime; Project sections use --project, "
-            "QEXP_SHARED_ROOT, saved context, or cwd discovery. Agent reset is unsupported."
-        )
+        scope = "The selected Project."
+        prerequisite = "Project configuration uses --project, QEXP_SHARED_ROOT, saved context, or cwd discovery."
     elif spec.handler == "init":
         scope = "The MachineRuntime selected by --machine-runtime-root."
         prerequisite = (
@@ -76,20 +71,27 @@ def _detailed_help(parser: argparse.ArgumentParser, spec: CommandSpec) -> str:
     elif spec.handler == "project_register":
         scope = "The local MachineRuntime's Project registration inventory."
         prerequisite = "Pass --machine NAME to select the Project registration name; this is setup naming."
+    elif spec.handler == "project_takeover":
+        scope = "One existing Project registration on the selected MachineRuntime."
+        prerequisite = "Pass PATH and --machine NAME to select the target registration."
     elif spec.handler == "project_recover":
         scope = "One retired Project binding on its original MachineRuntime."
         prerequisite = (
             "Use the original MachineRuntime administrator account on the affected host with access to the local "
             "binding and shared registration. Rebind requires explicit authorization."
         )
-    elif spec.handler == "admin_repair":
-        scope = "Selected MachineRuntime identity for identity --dry-run; one explicit Project for metadata repair."
+    elif spec.handler == "admin_check":
+        scope = "Selected MachineRuntime identity with --identity, or one explicit Project for metadata checks."
         prerequisite = (
-            "Identity diagnosis requires --dry-run and no Project; Project metadata repair requires --project PATH."
+            "Project metadata checks require --project PATH. "
+            "Identity diagnosis requires no Project or Agent configuration."
         )
     elif spec.handler in {"porcelain_gpus", "porcelain_cpus"}:
         scope = "Machine-wide GPU or CPU capacity on this MachineRuntime."
         prerequisite = "Initialize the MachineRuntime with `qexp init --machine NAME` first."
+    elif spec.handler.startswith(("notifications_", "porcelain_notify_")):
+        scope = "One MachineRuntime or one Project within that MachineRuntime, selected by --scope."
+        prerequisite = "Initialize the MachineRuntime and register the selected Project for Project scope."
     elif machine_wide:
         scope = "Machine-wide; --project does not narrow this operation."
         prerequisite = "Initialize the MachineRuntime with `qexp init --machine NAME` first."
@@ -117,23 +119,22 @@ def _detailed_help(parser: argparse.ArgumentParser, spec: CommandSpec) -> str:
 
     if spec.handler in {"init", "project_register"}:
         identity = "Setup naming: --machine NAME identifies the local machine for this setup operation."
-    elif spec.handler.startswith("admin_migrate_"):
-        identity = "Migration identity: --machine NAME retains its migration-specific meaning."
     elif spec.handler in {"project_init", "use"}:
         identity = "Setup/context operation; machine identity assertions do not apply."
+    elif spec.handler == "project_takeover":
+        identity = "--machine NAME selects the takeover target. Use --expect-machine NAME to assert local identity."
+    elif spec.handler == "admin_check":
+        identity = "Use --expect-machine NAME for Project metadata checks. --identity diagnoses the selected runtime."
     elif spec.handler == "submit":
         identity = (
-            "Identity assertion: optionally pass --expect-machine NAME; --machine remains a compatibility alias. "
+            "Identity assertion: optionally pass --expect-machine NAME. "
             "--home-machine NAME selects Task placement and does not start a remote agent."
         )
     else:
-        identity = "Identity assertion: optionally pass --expect-machine NAME; --machine remains a compatibility alias."
+        identity = "Identity assertion: optionally pass --expect-machine NAME."
 
     activates = spec.handler in {
         "task_retry",
-        "task_offer",
-        "task_share",
-        "task_unshare",
         "group_retry",
         "group_resume",
         "group_cancel",
@@ -145,8 +146,6 @@ def _detailed_help(parser: argparse.ArgumentParser, spec: CommandSpec) -> str:
         activation = (
             "Precheck is offline. After enable confirmation, follow the returned agent commands for this runtime."
         )
-    elif spec.handler == "admin_migrate_agent":
-        activation = "Starts or wakes the machine-wide agent after importing the legacy Project."
     elif spec.handler == "task_availability_set":
         activation = "Activates the local agent after commit unless --no-activate is passed."
     elif spec.handler == "porcelain_run":
@@ -159,9 +158,7 @@ def _detailed_help(parser: argparse.ArgumentParser, spec: CommandSpec) -> str:
         activation = "May activate the local machine agent to converge accepted work."
     else:
         activation = "Does not implicitly activate an agent unless the command result requires lifecycle convergence."
-    if spec.modes == frozenset({OutputMode.DIAGNOSTIC}):
-        output = "Non-executing compatibility diagnostic on stderr."
-    elif spec.handler in {"task_show", "porcelain_show"}:
+    if spec.handler == "porcelain_show":
         output = (
             "Finite human/JSON result by default; --watch is a terminal-only continuous stream that rejects --format."
         )
@@ -169,7 +166,7 @@ def _detailed_help(parser: argparse.ArgumentParser, spec: CommandSpec) -> str:
         output = "Finite summary supporting --format/--json by default; -w/--watch refreshes continuously."
     elif spec.handler == "porcelain_top":
         output = "Continuous terminal summary stream; --format and --json are rejected."
-    elif spec.handler in {"task_logs", "porcelain_logs"}:
+    elif spec.handler == "porcelain_logs":
         output = (
             "Raw application bytes on stdout, with qexp diagnostics and stream boundaries on stderr; "
             "--format does not apply."
@@ -229,7 +226,7 @@ def _detailed_help(parser: argparse.ArgumentParser, spec: CommandSpec) -> str:
         "init": "qexp init --machine NAME",
         "resolve": "qexp resolve",
         "project_register": "qexp project register PATH",
-        "project_recover": "qexp project recover SELECTOR --machine-runtime-root ROOT",
+        "project_recover": "qexp admin recover SELECTOR --machine-runtime-root ROOT",
         "project_binding": "qexp project binding",
         "use": "qexp use --project PATH",
         "submit": "qexp submit --project PATH -- COMMAND [ARG...]",
@@ -251,16 +248,11 @@ def _detailed_help(parser: argparse.ArgumentParser, spec: CommandSpec) -> str:
         "porcelain_notify_disable": "qexp notify disable",
         "task_attempt_show": "qexp task attempt show TASK_ID 1",
         "task_availability_set": "qexp task availability set TASK_ID --sharing spillover",
+        "agent_config_set": "qexp agent config set --agent-mode daemon",
+        "group_worker_set": "qexp group worker set GROUP_NAME WORKER_MACHINE --role primary",
         "config_set": "qexp config set progress --interval-seconds 30 --project PATH",
-        "admin_repair": "qexp admin repair identity --dry-run",
+        "admin_check": "qexp admin check --identity",
         "admin_ready_inspect": "qexp admin ready inspect --project PATH",
-        "admin_migrate_schema": "qexp admin migrate schema --project PATH --to-schema 6",
-        "admin_migrate_schema6_attest": (
-            "qexp admin migrate schema6 attest --project PATH --machine NAME "
-            "--activation-id ID --confirm-clients-stopped"
-        ),
-        "admin_migrate_log": "qexp admin migrate log --project PATH --machine NAME --task-id TASK --attempt-number 1",
-        "admin_migrate_agent": "qexp admin migrate agent --project PATH --machine NAME",
     }
     example = example_overrides.get(spec.handler, " ".join((parser.prog, *positional, *required_options)))
     if spec.context is ContextKind.REGISTERED_PROJECT or (explicit_project and "--project" not in example):

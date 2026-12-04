@@ -24,8 +24,6 @@ IDLE_JOB_ACTIVATION_WRITERS_CAPABILITY = "idle-job-activation-writers-v1"
 READY_WRITER_CAPABILITY = "ready-v1"
 CURRENT_READY_WRITER_CAPABILITY = "ready-v2"
 OBSERVATION_CAPABILITY = "task-observation-v1"
-# QQTOOLS-COMPAT-0015: old readers must be fenced before Submission-owned
-# provisional Groups can carry creation provenance.
 SUBMISSION_GROUP_PUBLICATION_CAPABILITY = "submission-group-publication-v1"
 REGISTRATION_REPLACEMENT_CAPABILITY = "registration-replacement-v1"
 SUPPORTED_READY_WRITERS = frozenset({READY_WRITER_CAPABILITY, CURRENT_READY_WRITER_CAPABILITY})

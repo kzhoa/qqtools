@@ -5,14 +5,12 @@ from __future__ import annotations
 import ctypes
 import hashlib
 import json
-import math
 import os
 import stat
 import struct
 import time
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -31,24 +29,18 @@ from ....runtime.termination import (
     commit_signal,
     create_decision,
     decision_path,
-    is_deadline_only_decision,
-    read_timeout_retirement,
-    retirement_matches_decision,
-    suppress_timeout_decision,
     termination_decision_digest,
     update_decision,
-    update_timeout_retirement,
 )
 from ....runtime.work_budget import diagnostic_increment
 from ...context import MachineRuntime, ProjectBinding
-from ...process_reservation_recovery import ProcessReservationRecovery, registration_reservation
+from ...process_reservation_recovery import ProcessReservationRecovery
 from ...project_io_orphan_recovery import OrphanRecovery
-from ...project_io_process import PROCESS_IDENTITY_FIELDS, authority_evidence_matches_intent
+from ...project_io_process import authority_evidence_matches_intent
 from ...project_io_process import binding_prefix as _authority_due_binding_prefix
 from ...project_io_process import binding_signature as _authority_binding_signature
 from ...project_io_process import local_binding_config as _termination_local_config
 from ...project_io_process import read_isolated_authority_manifest as _read_isolated_authority_manifest
-from ...project_io_process import read_process_manifest as _read_process_manifest
 from ...project_io_terminal_proof import (
     TerminalObservationProof,
     TerminalPublicationProof,
@@ -70,7 +62,7 @@ from ...project_io_termination_convergence import (
 )
 from ...working_set import BindingTurn
 from ..controller import ProjectIOController
-from ..protocol import PROJECT_IO_CAPACITY, ProjectIORequest, authority_terminal_transition_digest
+from ..protocol import PROJECT_IO_CAPACITY, authority_terminal_transition_digest
 from .evidence import (
     SOURCE_ERRORS,
     ProcessRecord,
@@ -226,20 +218,12 @@ def _publish_local_authority_state(
 ) -> None:
     """Update only a still-matching local manifest after an authority result."""
     outcome = evidence.get("outcome")
-    if outcome == "renewed":
-        authority_state = "healthy"
-        expires_at = evidence.get("lease_expires_at")
-        if not isinstance(expires_at, str) or not expires_at or len(expires_at) > 40:
-            authority_state = "suspect"
-    elif outcome == "not_required":
+    if outcome == "not_required":
         authority_state = "local_safe"
-        expires_at = None
     elif outcome in {"termination_requested", "observed_stale"}:
         authority_state = "isolated"
-        expires_at = None
     elif outcome == "unavailable":
         authority_state = "suspect"
-        expires_at = None
     else:
         return
     path = intent["path"]
@@ -249,8 +233,6 @@ def _publish_local_authority_state(
             return
         process = dict(current["process"])
         process["authority_state"] = authority_state
-        if outcome == "renewed" and authority_state == "healthy":
-            process["lease_expires_at"] = expires_at
         atomic_replace(path, {"process": process})
     except (OSError, RuntimeError, ValueError, TypeError, KeyError):
         diagnostic_increment("scheduler.isolated.authority_manifest_publish_failed")
@@ -262,7 +244,7 @@ def advance_authority_renewals(
     bindings: Sequence[ProjectBinding],
     registry_revision: int,
 ) -> None:
-    """Observe and renew live local manifests before this cycle's scheduler admission."""
+    """Observe authority for running local manifests before this cycle's scheduler admission."""
     if type(registry_revision) is not int or registry_revision < 0:
         return
     eligible = list(bindings)
@@ -503,23 +485,15 @@ def advance_authority_renewals(
             continue
         outcome = evidence.get("outcome")
         _publish_local_authority_state(runtime, intent["binding"], intent, evidence)
-        if outcome in {"renewed", "not_required", "termination_requested", "observed_stale", "unavailable"}:
+        if outcome in {"not_required", "termination_requested", "observed_stale", "unavailable"}:
             if (
                 intent["due_key"] not in runtime.authority_process_next_due
                 and len(runtime.authority_process_next_due) >= _MAX_AUTHORITY_DUE_KEYS
             ):
                 diagnostic_increment("scheduler.isolated.authority_due_capacity_exhausted")
                 continue
-            if outcome == "renewed":
-                renew_after = evidence.get("renew_after_seconds")
-                if type(renew_after) in {int, float} and math.isfinite(renew_after) and 0 < renew_after <= 86_400:
-                    runtime.authority_process_next_due[intent["due_key"]] = time.monotonic() + renew_after
-                else:
-                    runtime.authority_process_next_due[intent["due_key"]] = time.monotonic() + 1.0
-            elif outcome == "not_required":
-                runtime.authority_process_next_due[intent["due_key"]] = time.monotonic() + 5.0
-            else:
-                runtime.authority_process_next_due[intent["due_key"]] = time.monotonic() + 1.0
+            delay = 5.0 if outcome == "not_required" else 1.0
+            runtime.authority_process_next_due[intent["due_key"]] = time.monotonic() + delay
             observations.pop(project_id, None)
             intents.pop(project_id, None)
 
@@ -536,7 +510,7 @@ _MAX_INITIAL_RECONCILIATION_BINDINGS = 256
 _INITIAL_RECONCILIATION_BINDINGS_PER_TURN = 64
 _INITIAL_RECONCILIATION_ENTRIES_PER_LANE = 64
 _TERMINATION_GRACE_SECONDS = 5.0
-_TERMINATION_TRIGGERS = frozenset({"cancellation_requested", "holder_safe_deadline_elapsed"})
+_TERMINATION_TRIGGERS = frozenset({"cancellation_requested"})
 _TERMINATION_SOURCE_ERRORS = (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError)
 _SUPERVISION_LANE_ERRORS = (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError)
 _SUPERVISION_OPERATION_KINDS = frozenset(
@@ -617,7 +591,6 @@ class _TerminationCandidate:
     decision_id: str | None = None
     source_revisions: dict[str, Any] | None = None
     decision: dict[str, Any] | None = None
-    retirement: dict[str, Any] | None = None
     pending_commit: dict[str, Any] | None = None
     commit_evidence: dict[str, Any] | None = None
     pending_publication: dict[str, Any] | None = None
@@ -818,34 +791,10 @@ def _read_termination_process_record(
     return process
 
 
-def _termination_holder_safe_deadline(process: Mapping[str, Any]) -> float | None:
-    """Return the wall-clock holder-safe deadline from a local lease record."""
-    lease_expires_at = process.get("lease_expires_at")
-    clock_error = process.get("clock_error_bound_seconds")
-    if (
-        not is_valid_utc_timestamp(lease_expires_at)
-        or type(clock_error) not in {int, float}
-        or not math.isfinite(float(clock_error))
-        or float(clock_error) < 0.0
-    ):
-        return None
-    try:
-        parsed = datetime.fromisoformat(
-            lease_expires_at[:-1] + "+00:00" if lease_expires_at.endswith("Z") else lease_expires_at
-        )
-    except (AttributeError, TypeError, ValueError):
-        return None
-    if parsed.tzinfo is None or parsed.utcoffset() != timezone.utc.utcoffset(parsed):
-        return None
-    return parsed.timestamp() - float(clock_error)
-
-
-def _termination_trigger(process: Mapping[str, Any], evidence: Mapping[str, Any]) -> str | None:
+def _termination_trigger(evidence: Mapping[str, Any]) -> str | None:
     """Choose the only local trigger allowed by an exact current observation."""
     if evidence.get("cancel_requested") is True:
         return "cancellation_requested"
-    # Lease/deadline expiry remains readable for historical decision replay,
-    # but cannot create or advance a new termination decision.
     return None
 
 
@@ -927,95 +876,6 @@ def _termination_decision_matches_candidate(
         return False
     attempts = decision.get("signal_attempts")
     return isinstance(attempts, list) and all(isinstance(item, Mapping) for item in attempts)
-
-
-def _termination_retirement_matches_candidate(
-    receipt: Mapping[str, Any] | None,
-    candidate: _TerminationCandidate,
-) -> bool:
-    """Validate the exact timeout-retirement receipt for one local candidate."""
-    decision = candidate.decision
-    if decision is None:
-        return False
-    parameters = candidate.parameters
-    return retirement_matches_decision(
-        receipt,
-        decision,
-        task_id=parameters["task_id"],
-        attempt_id=parameters["attempt_id"],
-        attempt_number=parameters["attempt_number"],
-        fencing_token=parameters["fencing_token"],
-        machine_name=candidate.binding.machine_name,
-        process_identity=parameters["process_identity"],
-    )
-
-
-def _termination_retirement_parameters(candidate: _TerminationCandidate) -> dict[str, Any] | None:
-    """Build the exact shared request for a locally suppressed timeout decision."""
-    receipt = candidate.retirement
-    decision = candidate.decision
-    if (
-        not is_deadline_only_decision(decision)
-        or not isinstance(receipt, Mapping)
-        or receipt.get("state") not in {"suppressed", "shared_reconciled"}
-        or not _termination_retirement_matches_candidate(receipt, candidate)
-        or not _has_exact_terminal_revisions(candidate.source_revisions)
-    ):
-        return None
-    parameters = candidate.parameters
-    return {
-        "task_id": parameters["task_id"],
-        "attempt_id": parameters["attempt_id"],
-        "attempt_number": parameters["attempt_number"],
-        "fencing_token": parameters["fencing_token"],
-        "reservation_id": parameters["reservation_id"],
-        "process_identity": parameters["process_identity"],
-        "decision_id": candidate.decision_id,
-        "decision_token": decision.get("decision_token"),
-        "authority_outcome": "holder_safe_deadline_elapsed",
-        "reason": "holder_safe_deadline_elapsed",
-        "source_revisions": dict(candidate.source_revisions),
-        "retirement": dict(receipt),
-    }
-
-
-def _termination_retirement_proof(
-    evidence: Mapping[str, Any] | None,
-    candidate: _TerminationCandidate,
-) -> bool:
-    """Accept only a shared result bound to the exact old timeout decision."""
-    request = _termination_retirement_parameters(candidate)
-    if (
-        request is None
-        or not isinstance(evidence, Mapping)
-        or evidence.get("outcome") not in {"committed", "already_committed"}
-        or evidence.get("shared_commitment") != "committed"
-        or evidence.get("authority_granted") is not False
-        or evidence.get("local_effects") not in ([], ())
-    ):
-        return False
-    return (
-        all(
-            evidence.get(field) == request[field]
-            for field in (
-                "task_id",
-                "attempt_id",
-                "attempt_number",
-                "fencing_token",
-                "reservation_id",
-                "decision_id",
-                "decision_token",
-                "authority_outcome",
-                "process_identity",
-            )
-        )
-        and evidence.get("decision_reason") == request["reason"]
-        and (
-            isinstance(evidence.get("retirement_receipt"), Mapping)
-            and evidence["retirement_receipt"].get("operation_id") == request["retirement"].get("operation_id")
-            and evidence["retirement_receipt"].get("decision_digest") == request["retirement"].get("decision_digest")
-        )
-    )
 
 
 def _termination_commit_parameters(candidate: _TerminationCandidate) -> dict[str, Any] | None:
@@ -1108,10 +968,8 @@ def _termination_observation_has_shared_marker(
         _termination_observation_is_current(evidence, candidate)
         and candidate.decision is not None
         and candidate.decision.get("shared_commitment") == "committed"
-        and (
-            candidate.trigger == "holder_safe_deadline_elapsed"
-            or (isinstance(evidence, Mapping) and evidence.get("cancel_requested") is True)
-        )
+        and isinstance(evidence, Mapping)
+        and evidence.get("cancel_requested") is True
     )
 
 
@@ -1122,9 +980,7 @@ def _termination_terminal_target(
     attempts = None if candidate.decision is None else candidate.decision.get("signal_attempts")
     if isinstance(attempts, list) and attempts:
         return "cancelled", "terminated_by_agent", "terminated"
-    if candidate.trigger == "cancellation_requested":
-        return "cancelled", "termination_process_already_exited", "already_exited"
-    return "failed", "process_exited_without_status", None
+    return "cancelled", "termination_process_already_exited", "already_exited"
 
 
 def _build_termination_transition(
@@ -1890,9 +1746,7 @@ class AttemptSupervisionCoordinator:
             candidate.trigger = decision.get("authority_outcome")
             candidate.decision_id = decision_path_value.stem
             candidate.decision = dict(decision)
-            decision_id_matches = decision_path_value.stem == _termination_decision_id(
-                candidate, candidate.trigger
-            ) or is_deadline_only_decision(decision)
+            decision_id_matches = decision_path_value.stem == _termination_decision_id(candidate, candidate.trigger)
             decision_matches = (
                 candidate.trigger in _TERMINATION_TRIGGERS
                 and decision_id_matches
@@ -1902,58 +1756,6 @@ class AttemptSupervisionCoordinator:
                 result = TerminationConvergence(
                     "invalid", "termination_decision_invalid", None, process_absent=False, reservation_settled=False
                 )
-                self._record_termination_convergence(signature, attempt_id, result)
-                return result
-
-            if is_deadline_only_decision(decision) and decision.get("state") != "confirmed":
-                cfg = _termination_local_config(self.runtime, binding)
-                try:
-                    retirement = read_timeout_retirement(cfg, attempt_id, decision.get("decision_id", ""))
-                except (OSError, TypeError, ValueError):
-                    result = TerminationConvergence(
-                        "invalid",
-                        "timeout_decision_retirement_invalid",
-                        None,
-                        process_absent=False,
-                        reservation_settled=False,
-                    )
-                    self._record_termination_convergence(signature, attempt_id, result)
-                    return result
-                process_identity = process.parameters.get("process_identity")
-                retirement_matches = retirement_matches_decision(
-                    retirement,
-                    decision,
-                    task_id=process.parameters["task_id"],
-                    attempt_id=process.parameters["attempt_id"],
-                    attempt_number=process.parameters["attempt_number"],
-                    fencing_token=process.parameters["fencing_token"],
-                    machine_name=binding.machine_name,
-                    process_identity=process_identity,
-                )
-                if not retirement_matches:
-                    result = TerminationConvergence(
-                        "repairable",
-                        "timeout_decision_retirement_pending",
-                        None,
-                        process_absent=False,
-                        reservation_settled=False,
-                    )
-                elif retirement is not None and retirement.get("state") == "retired":
-                    result = TerminationConvergence(
-                        "converged",
-                        "timeout_decision_retired",
-                        None,
-                        process_absent=False,
-                        reservation_settled=False,
-                    )
-                else:
-                    result = TerminationConvergence(
-                        "repairable",
-                        "timeout_decision_retirement_pending",
-                        None,
-                        process_absent=False,
-                        reservation_settled=False,
-                    )
                 self._record_termination_convergence(signature, attempt_id, result)
                 return result
 
@@ -2087,8 +1889,6 @@ class AttemptSupervisionCoordinator:
             directory = Path(nested_path)
             page = nested_scan.take(_INITIAL_RECONCILIATION_ENTRIES_PER_LANE)
             for decision_path_value in page.paths:
-                if decision_path_value.name.startswith("retirement-"):
-                    continue
                 converged = self._initial_termination_decision_converged(
                     binding,
                     paths,
@@ -2116,8 +1916,6 @@ class AttemptSupervisionCoordinator:
                 nested_scan = nested_scans[str(directory)]
                 nested_page = nested_scan.take(_INITIAL_RECONCILIATION_ENTRIES_PER_LANE)
                 for decision_path_value in nested_page.paths:
-                    if decision_path_value.name.startswith("retirement-"):
-                        continue
                     converged = self._initial_termination_decision_converged(
                         binding,
                         paths,
@@ -2587,6 +2385,7 @@ class AttemptSupervisionCoordinator:
                 self._terminal_candidates.pop(project_id, None)
 
         examined_projects: set[str] = set()
+        settled_recheck_projects: set[str] = set()
         for project_id, candidate in tuple(self._terminal_candidates.items()):
             if project_id not in selected_projects:
                 continue
@@ -2618,10 +2417,13 @@ class AttemptSupervisionCoordinator:
                 self._terminal_candidates.pop(project_id, None)
                 continue
             candidate.binding = binding
+            recheck_key = (candidate.binding_signature, candidate.process_identity, candidate.observation_identity)
+            if candidate.pending_transition is None and recheck_key in self._settled_terminal_rechecks:
+                settled_recheck_projects.add(project_id)
 
         for binding in selected:
             project_id = binding.project_id
-            if project_id in examined_projects or project_id in self._terminal_candidates:
+            if project_id in examined_projects and project_id not in settled_recheck_projects:
                 continue
             signature = _authority_binding_signature(binding, registry_revision)
             paths = machine_project_paths(self.runtime.root, project_id)
@@ -2660,7 +2462,12 @@ class AttemptSupervisionCoordinator:
                 except SOURCE_ERRORS:
                     pass
                 continue
-            if len(self._terminal_candidates) >= _MAX_CACHED_TERMINAL_CANDIDATES:
+            if project_id in settled_recheck_projects:
+                # A settled recheck can wait for background admission. Keep scanning
+                # while it waits so a new exit can take the binding's candidate slot.
+                if recheck_key in self._settled_terminal_rechecks:
+                    continue
+            elif len(self._terminal_candidates) >= _MAX_CACHED_TERMINAL_CANDIDATES:
                 continue
             self._terminal_candidates[project_id] = candidate
 
@@ -2990,9 +2797,7 @@ class AttemptSupervisionCoordinator:
             candidate.trigger = decision.get("authority_outcome")
             candidate.decision_id = decision_path_value.stem
             candidate.decision = decision
-            decision_id_matches = decision_path_value.stem == _termination_decision_id(
-                candidate, candidate.trigger
-            ) or is_deadline_only_decision(decision)
+            decision_id_matches = decision_path_value.stem == _termination_decision_id(candidate, candidate.trigger)
             if (
                 candidate.trigger in _TERMINATION_TRIGGERS
                 and decision_id_matches
@@ -3070,7 +2875,6 @@ class AttemptSupervisionCoordinator:
                 not in {
                     ("cancelled", "terminated_by_agent", "terminated"),
                     ("cancelled", "termination_process_already_exited", "already_exited"),
-                    ("failed", "process_exited_without_status", None),
                 }
                 or parameters.get("exit_code") is not None
                 or not isinstance(parameters.get("transition_digest"), str)
@@ -3203,105 +3007,6 @@ class AttemptSupervisionCoordinator:
                     candidate.decision = dict(decision)
                     if candidate.source_revisions is None:
                         return "invalid"
-                    return "applied"
-        except _TERMINATION_SOURCE_ERRORS:
-            return "deferred"
-
-    def _prepare_timeout_decision_retirement(
-        self,
-        candidate: _TerminationCandidate,
-        paths: Mapping[str, Path],
-    ) -> str:
-        """Persist local timeout suppression before submitting shared work."""
-        if candidate.decision_id is None or not is_deadline_only_decision(candidate.decision):
-            return "invalid"
-        cfg = _termination_local_config(self.runtime, candidate.binding)
-        attempt_id = candidate.parameters["attempt_id"]
-        try:
-            with evidence_write_guard(paths["root"], attempt_id) as evidence_acquired:
-                if not evidence_acquired:
-                    return "deferred"
-                with attempt_control_lock(cfg, attempt_id, blocking=False) as lock_acquired:
-                    if not lock_acquired:
-                        return "deferred"
-                    process = read_process_record(candidate.process_path, paths["root"], candidate.binding)
-                    if not self._termination_process_matches(process, candidate):
-                        return "invalid"
-                    decision = _read_termination_decision(cfg, attempt_id, candidate.decision_id)
-                    if not _termination_decision_matches_candidate(decision, candidate):
-                        return "invalid"
-                    receipt = suppress_timeout_decision(
-                        cfg,
-                        decision=decision,
-                        task_id=candidate.parameters["task_id"],
-                        attempt_id=attempt_id,
-                        attempt_number=candidate.parameters["attempt_number"],
-                        fencing_token=candidate.parameters["fencing_token"],
-                        machine_name=candidate.binding.machine_name,
-                        process_identity=candidate.parameters["process_identity"],
-                    )
-                    if not _termination_retirement_matches_candidate(receipt, candidate):
-                        return "invalid"
-                    candidate.decision = dict(decision)
-                    candidate.retirement = dict(receipt)
-                    # Source revisions are obtained only from the isolated
-                    # authority terminal observation below.  Never read the
-                    # shared Task/Attempt files from this local-lock scope.
-                    return "applied"
-        except _TERMINATION_SOURCE_ERRORS:
-            return "deferred"
-
-    def _finish_timeout_decision_retirement(
-        self,
-        candidate: _TerminationCandidate,
-        paths: Mapping[str, Path],
-        evidence: Mapping[str, Any],
-    ) -> str:
-        """Durably acknowledge an exact shared retirement receipt locally."""
-        if not _termination_retirement_proof(evidence, candidate):
-            return "invalid"
-        cfg = _termination_local_config(self.runtime, candidate.binding)
-        attempt_id = candidate.parameters["attempt_id"]
-        try:
-            with evidence_write_guard(paths["root"], attempt_id) as evidence_acquired:
-                if not evidence_acquired:
-                    return "deferred"
-                with attempt_control_lock(cfg, attempt_id, blocking=False) as lock_acquired:
-                    if not lock_acquired:
-                        return "deferred"
-                    decision = _read_termination_decision(cfg, attempt_id, candidate.decision_id or "")
-                    receipt = read_timeout_retirement(cfg, attempt_id, candidate.decision_id or "")
-                    if not _termination_decision_matches_candidate(decision, candidate):
-                        return "invalid"
-                    if not _termination_retirement_matches_candidate(receipt, candidate):
-                        return "invalid"
-                    receipt = update_timeout_retirement(
-                        cfg,
-                        attempt_id,
-                        candidate.decision_id or "",
-                        state="shared_reconciled",
-                        shared_receipt=evidence,
-                    )
-                    receipt = update_timeout_retirement(
-                        cfg,
-                        attempt_id,
-                        candidate.decision_id or "",
-                        state="retired",
-                        shared_receipt=evidence,
-                    )
-                    candidate.retirement = dict(receipt)
-                    candidate.convergence = TerminationConvergence(
-                        "converged",
-                        "timeout_decision_retired",
-                        None,
-                        process_absent=False,
-                        reservation_settled=False,
-                    )
-                    self._record_termination_convergence(
-                        candidate.binding_signature,
-                        attempt_id,
-                        candidate.convergence,
-                    )
                     return "applied"
         except _TERMINATION_SOURCE_ERRORS:
             return "deferred"
@@ -3465,11 +3170,7 @@ class AttemptSupervisionCoordinator:
         commit_requests: dict[str, Mapping[str, Any]] = {}
         commit_candidates: dict[str, _TerminationCandidate] = {}
         for key, candidate in selected_candidates.items():
-            if (
-                candidate.binding.project_id not in selected_projects
-                or candidate.decision is None
-                or is_deadline_only_decision(candidate.decision)
-            ):
+            if candidate.binding.project_id not in selected_projects or candidate.decision is None:
                 continue
             has_durable_commit = candidate.decision.get("shared_commitment") == "committed"
             if candidate.pending_commit is None and (candidate.commit_evidence is not None or has_durable_commit):
@@ -3502,59 +3203,6 @@ class AttemptSupervisionCoordinator:
                 candidate.pending_commit = None
             elif isinstance(evidence, Mapping) and evidence.get("outcome") in {"stale", "invalid"}:
                 self._termination_candidates.pop(self._termination_key(candidate), None)
-
-    def _advance_termination_retirement_proofs(
-        self,
-        selected_candidates: Mapping[tuple[str, str], _TerminationCandidate],
-        registry_revision: int,
-    ) -> None:
-        retirement_requests: dict[str, Mapping[str, Any]] = {}
-        retirement_candidates: dict[str, _TerminationCandidate] = {}
-        for key, candidate in selected_candidates.items():
-            if (
-                key not in self._termination_candidates
-                or not is_deadline_only_decision(candidate.decision)
-                or candidate.retirement is None
-                or candidate.retirement.get("state") == "retired"
-            ):
-                continue
-            request = _termination_retirement_parameters(candidate)
-            if request is None:
-                continue
-            retirement_requests[candidate.binding.project_id] = request
-            retirement_candidates[candidate.binding.project_id] = candidate
-        retirement_results: Mapping[str, Mapping[str, Any]] = {}
-        if retirement_requests:
-            try:
-                retirement_results = self.controller.advance_authority_termination_commits(
-                    [candidate.binding for candidate in retirement_candidates.values()],
-                    registry_revision,
-                    retirement_requests,
-                )
-            except _TERMINATION_SOURCE_ERRORS:
-                retirement_results = {}
-        for project_id, evidence in retirement_results.items():
-            candidate = retirement_candidates.get(project_id)
-            if candidate is None:
-                continue
-            if _termination_retirement_proof(evidence, candidate):
-                paths = machine_project_paths(self.runtime.root, candidate.binding.project_id)
-                outcome = self._finish_timeout_decision_retirement(candidate, paths, evidence)
-                if outcome == "invalid":
-                    self._termination_candidates.pop(self._termination_key(candidate), None)
-                elif outcome == "applied":
-                    self._termination_candidates.pop(self._termination_key(candidate), None)
-            elif isinstance(evidence, Mapping) and evidence.get("outcome") in {"stale", "invalid"}:
-                # Keep an exact suppressed receipt for replay diagnostics; a
-                # stale shared result is not permission to touch successors.
-                candidate.source_revisions = None
-                candidate.convergence = TerminationConvergence(
-                    "repairable",
-                    "timeout_decision_retirement_pending",
-                    None,
-                    process_absent=False,
-                    reservation_settled=False,
-                )
 
     def advance_terminations(
         self,
@@ -3740,7 +3388,7 @@ class AttemptSupervisionCoordinator:
         for key, candidate in tuple(selected_candidates.items()):
             if (
                 candidate.decision is None
-                or (not candidate.is_retained_replay and not is_deadline_only_decision(candidate.decision))
+                or not candidate.is_retained_replay
                 or key not in self._termination_candidates
             ):
                 continue
@@ -3748,28 +3396,6 @@ class AttemptSupervisionCoordinator:
             if state is None:
                 continue
             paths = machine_project_paths(self.runtime.root, candidate.binding.project_id)
-            if is_deadline_only_decision(candidate.decision) and candidate.decision.get("state") != "confirmed":
-                retirement_outcome = self._prepare_timeout_decision_retirement(candidate, paths)
-                if retirement_outcome == "invalid":
-                    self._termination_candidates.pop(key, None)
-                    continue
-                if retirement_outcome == "deferred":
-                    continue
-                if candidate.retirement is not None and candidate.retirement.get("state") == "retired":
-                    candidate.convergence = TerminationConvergence(
-                        "converged",
-                        "timeout_decision_retired",
-                        None,
-                        process_absent=False,
-                        reservation_settled=False,
-                    )
-                    self._record_termination_convergence(
-                        candidate.binding_signature,
-                        candidate.parameters["attempt_id"],
-                        candidate.convergence,
-                    )
-                    self._termination_candidates.pop(key, None)
-                    continue
             try:
                 result = self._termination_convergence_for_decision(
                     candidate.binding,
@@ -3852,10 +3478,6 @@ class AttemptSupervisionCoordinator:
         for key, candidate in selected_candidates.items():
             if candidate.decision is not None and candidate.decision.get("state") == "confirmed":
                 continue
-            if is_deadline_only_decision(candidate.decision) and candidate.source_revisions is not None:
-                # One binding has one isolated request slot. Retain the
-                # observed CAS source until retirement consumes that slot.
-                continue
             candidates_by_project.setdefault(candidate.binding.project_id, (key, candidate))
         if candidates_by_project:
             observation_bindings = [candidate.binding for _, candidate in candidates_by_project.values()]
@@ -3874,18 +3496,6 @@ class AttemptSupervisionCoordinator:
         current_observations: dict[tuple[str, str], Mapping[str, Any]] = {}
         for key, candidate in tuple(selected_candidates.items()):
             evidence = observation_results.get(candidate.binding.project_id)
-            if (
-                is_deadline_only_decision(candidate.decision)
-                and isinstance(evidence, Mapping)
-                and evidence.get("outcome") in {"current", "historical_current", "settled_terminal", "stale"}
-                and evidence.get("reason")
-                in {None, "task_identity_mismatch", "claim_not_current", "task_phase_mismatch"}
-                and _terminal_observation_matches_candidate(evidence, candidate)
-                and evidence.get("execution_machine_name") == candidate.binding.machine_name
-                and _has_exact_terminal_revisions(evidence.get("source_revisions"))
-            ):
-                candidate.source_revisions = dict(evidence["source_revisions"])
-                continue
             if _termination_observation_is_current(evidence, candidate):
                 paths = machine_project_paths(self.runtime.root, candidate.binding.project_id)
                 try:
@@ -3895,18 +3505,7 @@ class AttemptSupervisionCoordinator:
                 if not self._termination_process_matches(process, candidate):
                     self._termination_candidates.pop(key, None)
                     continue
-                if is_deadline_only_decision(candidate.decision):
-                    revisions = evidence.get("source_revisions")
-                    if _has_exact_terminal_revisions(revisions):
-                        # The isolated Project-I/O observation is the only
-                        # source of shared CAS revisions for timeout
-                        # retirement.  Keep an existing pending request's
-                        # exact revisions stable; otherwise retain this
-                        # observation for the next retirement submission.
-                        if candidate.source_revisions is None or candidate.pending_commit is None:
-                            candidate.source_revisions = dict(revisions)
-                    continue
-                trigger = _termination_trigger(process.record, evidence)
+                trigger = _termination_trigger(evidence)
                 if trigger is None:
                     # A completed healthy observation is not pending termination
                     # work. Keeping it pinned blocks restart readiness forever.
@@ -3968,13 +3567,10 @@ class AttemptSupervisionCoordinator:
                 continue
 
         self._advance_termination_commit_proofs(selected_candidates, selected_projects, registry_revision)
-        self._advance_termination_retirement_proofs(selected_candidates, registry_revision)
 
         # Advance one nonblocking local signal step only after exact commit proof.
         for key, candidate in tuple(selected_candidates.items()):
             if key not in self._termination_candidates or candidate.decision is None:
-                continue
-            if is_deadline_only_decision(candidate.decision):
                 continue
             if candidate.commit_evidence is None and candidate.decision.get("shared_commitment") != "committed":
                 continue

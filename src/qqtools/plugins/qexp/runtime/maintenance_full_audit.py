@@ -14,14 +14,15 @@ from ..config_types import RootConfig
 from ..layout import project_id
 from ..runtime.availability.offer_deadlines import advance_deadline_index_rebuild_step
 from ..runtime.availability.transitions import reconcile_availability_operations
+from ..runtime.dependency_projection import advance_rebuild, inspect_projection
 from ..runtime.directory_capture import read_directory_entry
 from ..runtime.group_control_step import GroupSettlementPending
-from ..runtime.locks import exclusive, schema_lock
-from ..runtime.maintenance_outbox import activate_work, prepare_work, read_work, retire_work, update_work
+from ..runtime.locks import dependency_lock, exclusive, schema_lock
+from ..runtime.maintenance_outbox import prepare_work, read_work, retire_work, update_work
 from ..runtime.observation.projection import inspect_observation
 from ..runtime.operation_store import locate_operation_path
-from ..runtime.paths import shared_paths, task_path
-from ..runtime.records import AttemptRecord, TaskRecord, new_id, utc_now, validate_identifier
+from ..runtime.paths import shared_paths
+from ..runtime.records import new_id, utc_now, validate_identifier
 from ..runtime.store import atomic_replace, read_json_limited, require_json_size
 from ..runtime.submission_control import inspect_submission_control
 from ..runtime.work_budget import InvocationLedger, OperationReservation
@@ -66,7 +67,7 @@ PHASE_OPERATION_RESERVATIONS = {
     "group_ready_members": 176,
     "task_observation": 112,
     "submission_control": 112,
-    "final_verification": 24,
+    "final_verification": 176,
 }
 FULL_AUDIT_OPERATION_RESERVATION = (
     _SETUP_OPERATIONS + _EXIT_RESERVATION_OPERATIONS + max(PHASE_OPERATION_RESERVATIONS.values())
@@ -74,23 +75,6 @@ FULL_AUDIT_OPERATION_RESERVATION = (
 
 
 _IDENTITY_FIELDS = frozenset({"project_id", "kind", "target_id", "work_generation"})
-_STAGE1_RECORD_FIELDS = frozenset(
-    {
-        "schema_version",
-        "identity",
-        "capture_id",
-        "state",
-        "phase",
-        "cursor",
-        "progress_revision",
-        "completed_phases",
-        "phase_evidence",
-        "prior_degraded_reasons",
-        "last_progress_at",
-        "created_at",
-        "failure",
-    }
-)
 _RECORD_FIELDS = frozenset(
     {
         "schema_version",
@@ -188,7 +172,7 @@ def _read_pointer(cfg: RootConfig) -> dict[str, Any] | None:
         pointer = _read_bounded_record(path, "maintenance_current")
     except FileNotFoundError:
         return None
-    if set(pointer) != _POINTER_FIELDS or pointer.get("schema_version") not in {1, DESCRIPTOR_SCHEMA_VERSION}:
+    if set(pointer) != _POINTER_FIELDS or pointer.get("schema_version") != DESCRIPTOR_SCHEMA_VERSION:
         raise ValueError("maintenance current pointer is malformed.")
     identity = _validate_identity(pointer.get("identity"), cfg=cfg)
     if pointer.get("descriptor_file") != f"{identity['work_generation']}.json":
@@ -300,18 +284,11 @@ def _validate_record(value: dict[str, Any], *, cfg: RootConfig, identity: dict[s
 def _load_descriptor(cfg: RootConfig, pointer: dict[str, Any]) -> dict[str, Any]:
     identity = pointer["identity"]
     value = _read_bounded_record(_descriptor_path(cfg, identity["work_generation"]), "maintenance_descriptor")
-    is_stage1 = value.get("schema_version") == 1 and set(value) == _STAGE1_RECORD_FIELDS
-    if is_stage1:
-        value = _migrate_stage1_descriptor(value, cfg=cfg, identity=identity)
     record = _validate_record(value, cfg=cfg, identity=identity)
     revision = record["progress_revision"]
     if revision not in (pointer["progress_revision"], pointer["progress_revision"] + 1):
         raise ValueError("maintenance current pointer revision does not match its descriptor.")
-    if is_stage1:
-        _write_record(_descriptor_path(cfg, identity["work_generation"]), record)
-    # QQTOOLS-COMPAT-0019: conversion preserves the revision. Recover a crash
-    # between descriptor and pointer publication even when revisions already match.
-    if is_stage1 or pointer["schema_version"] != DESCRIPTOR_SCHEMA_VERSION or pointer["progress_revision"] != revision:
+    if pointer["progress_revision"] != revision:
         _publish_pointer(cfg, record)
         pointer.update(schema_version=DESCRIPTOR_SCHEMA_VERSION, progress_revision=revision)
     return record
@@ -363,26 +340,6 @@ def _source_changed(cfg: RootConfig, record: dict[str, Any]) -> bool:
     if current["epoch"] != captured["epoch"]:
         return True
     return current["sequence"] > captured["sequence"]
-
-
-def _migrate_stage1_descriptor(value: dict[str, Any], *, cfg: RootConfig, identity: dict[str, str]) -> dict[str, Any]:
-    """Upgrade the accepted Stage 1 record while preserving uncertain coverage."""
-    record = dict(value)
-    record["schema_version"] = DESCRIPTOR_SCHEMA_VERSION
-    record["source_capture"] = {"identity": identity["project_id"], "epoch": None, "sequence": None}
-    record["source_revision"] = None
-    record["build_identity"] = None
-    record["meaningful_progress_at"] = record["last_progress_at"]
-    record["due_at"] = record["created_at"]
-    record["retry_count"] = 0
-    if record["state"] not in {"completed", "intervention"}:
-        record["state"] = "intervention"
-        record["failure"] = {
-            "code": "legacy_capture_identity_unknown",
-            "phase": record["phase"],
-            "type": "CompatibilityIntervention",
-        }
-    return record
 
 
 def _initialize_descriptor(
@@ -567,10 +524,8 @@ def _new_descriptor(cfg: RootConfig) -> dict[str, Any]:
 def _new_operation_cursor(kind: str) -> dict[str, Any]:
     return {
         "kind": kind,
-        "lane": "active",
         "cycle": 0,
         "active_offset": 0,
-        "legacy_offset": 0,
     }
 
 
@@ -658,7 +613,6 @@ def _advance_operation_phase(
                     cfg,
                     "cleanup",
                     limit=1,
-                    include_legacy=True,
                     cursor=operation_cursor,
                 )
             ),
@@ -701,7 +655,7 @@ def _advance_operation_phase(
         )
         return phase_cursor, phase_done, repaired, blocked, None, None
     elif phase == "availability":
-        results = reconcile_availability_operations(cfg, include_legacy=True, limit=1, cursor=operation_cursor)
+        results = reconcile_availability_operations(cfg, limit=1, cursor=operation_cursor)
         for result in results:
             operation_id = result.get("operation_id")
             if not isinstance(operation_id, str):
@@ -722,13 +676,10 @@ def _advance_operation_phase(
                 )
             repaired.append(operation_id)
     else:
-        from ..commands.group import advance_legacy_cancel_step
         from ..commands.group_cancel import advance_indexed_cancel
-        from ..runtime.group_namespace import is_group_authority_isolated
         from ..runtime.operation_store import iter_active_operation_paths
 
         pending_id = phase_cursor.get("pending_operation_id")
-        child_cursor = phase_cursor.get("group_cancel_child")
         if isinstance(pending_id, str):
             path = locate_operation_path(cfg, "group_control", pending_id)
             if not path.exists():
@@ -740,36 +691,25 @@ def _advance_operation_phase(
                     record_type="maintenance_group_cancel",
                 )
                 control = operation.get("group_control", {})
-                indexed = is_group_authority_isolated(cfg.shared_root)
                 key = dict(kind="group_cancel", target_id=pending_id, work_generation=pending_id)
-                if control.get("state") == "blocked" and indexed:
-                    registered = read_work(cfg, **key)
-                    runnable = registered is not None and registered["state"] in {"running", "pending"}
-                else:
-                    runnable = False
-                if control.get("state") == "blocked" and not runnable:
+                registered = read_work(cfg, **key) if control.get("state") == "blocked" else None
+                work_state = registered["state"] if registered else None
+                if control.get("state") != "blocked" or work_state in {"running", "pending"}:
+                    control = advance_indexed_cancel(cfg, path, reservation_runtime_root=reservation_runtime_root)
+                    registered = read_work(cfg, **key) if control and control.get("state") != "completed" else None
+                    work_state = registered["state"] if registered else None
+                if control is None or control.get("state") == "completed":
+                    outcome = {"state": "completed"}
+                elif control.get("state") == "blocked" and work_state not in {"running", "pending"}:
                     outcome = {
                         "state": "intervention",
                         "reason": control.get("blocked_reason") or "group_cancel_blocked",
                     }
-                elif indexed:
-                    summary = advance_indexed_cancel(cfg, path, reservation_runtime_root=reservation_runtime_root)
-                    if summary is None or summary.get("state") == "completed":
-                        outcome = {"state": "completed"}
-                    else:
-                        registered = read_work(cfg, **key)
-                        outcome = {
-                            "state": registered["state"] if registered else "intervention",
-                            "reason": summary.get("blocked_reason"),
-                            "cursor": child_cursor or {},
-                        }
                 else:
-                    outcome = advance_legacy_cancel_step(
-                        cfg,
-                        pending_id,
-                        child_cursor if isinstance(child_cursor, dict) else {},
-                        reservation_runtime_root=reservation_runtime_root,
-                    )
+                    outcome = {
+                        "state": work_state or "intervention",
+                        "reason": control.get("blocked_reason"),
+                    }
             if outcome.get("state") == "intervention":
                 blocked.append(pending_id)
                 return (
@@ -789,7 +729,6 @@ def _advance_operation_phase(
                 phase_cursor.pop("pending_operation_id", None)
                 phase_cursor.pop("group_cancel_child", None)
             else:
-                phase_cursor["group_cancel_child"] = outcome.get("cursor", child_cursor or {})
                 phase_result = {"state": "waiting"} if outcome.get("state") == "waiting" else None
             return phase_cursor, False, repaired, blocked, None, phase_result
 
@@ -799,7 +738,6 @@ def _advance_operation_phase(
                     cfg,
                     "group_control",
                     limit=1,
-                    include_legacy=True,
                     cursor=operation_cursor,
                 )
             ),
@@ -818,7 +756,6 @@ def _advance_operation_phase(
                 and isinstance(control.get("operation_id"), str)
             ):
                 phase_cursor["pending_operation_id"] = control["operation_id"]
-                phase_cursor["group_cancel_child"] = {}
         after = operation_cursor
         phase_cursor["operation_cursor"] = after
         phase_done = (
@@ -962,6 +899,34 @@ def _advance_ready_phase(cfg: RootConfig, record: dict[str, Any]) -> maintenance
 def _advance_group_members_phase(
     cfg: RootConfig, descriptor: dict[str, Any]
 ) -> maintenance_steps.GroupReadyMembersStepResult:
+    identity = descriptor.get("build_identity")
+    if isinstance(identity, dict) and identity.get("kind") == "group_ready_members" and identity.get("audit_id"):
+        from .ready.group_members import read_group_ready_members_state
+
+        try:
+            projection = read_group_ready_members_state(cfg)
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+            pass  # Let the normal repair path diagnose unavailable evidence.
+        else:
+            audit = projection.get("audit")
+            # An interleaved check can finish the exact audit this descriptor started.
+            if (
+                projection["state"] == "active"
+                and projection["projection_id"] == identity.get("projection_id")
+                and isinstance(audit, dict)
+                and audit.get("projection_id") == projection["projection_id"]
+                and audit.get("audit_id") == identity["audit_id"]
+                and audit.get("state") == "completed"
+                and audit.get("phase") == "completed"
+            ):
+                return maintenance_steps.GroupReadyMembersStepResult(
+                    cursor={},
+                    completed=True,
+                    repaired=(),
+                    blocked=(),
+                    failure=None,
+                    build_identity=dict(identity),
+                )
     return maintenance_steps.advance_group_ready_members_step(cfg, cursor=descriptor["cursor"])
 
 
@@ -1069,6 +1034,16 @@ def _advance_phase(
         completed = record.get("completed_phases")
         if completed != list(PHASES[:-1]) or record.get("failure") is not None:
             raise ValueError("full-audit completion evidence is incomplete.")
+        with dependency_lock(cfg.shared_root, blocking=False) as acquired:
+            if not acquired:
+                return _full_audit_step_result(
+                    {}, False, [], [], None, {"state": "waiting", "reason": "dependency_lock_busy"}
+                )
+            if inspect_projection(cfg)["state"] != "active":
+                rebuilt = advance_rebuild(cfg, max_items=1)
+                if rebuilt["state"] != "complete":
+                    return _full_audit_step_result({}, False, [], [], None, None, meaningful_progress=True)
+                return _full_audit_step_result({}, True, ["task_dependency_projection"], [], None, {"complete": True})
         return _full_audit_step_result({}, True, [], [], None, {"complete": True})
     raise ValueError("maintenance phase is invalid.")
 
@@ -1086,47 +1061,6 @@ def _advance_phase_name(record: dict[str, Any], *, done: bool) -> None:
         return
     record["phase"] = PHASES[index + 1]
     record["cursor"] = {}
-
-
-def ensure_full_audit_outbox(cfg: RootConfig) -> None:
-    """Adopt one pre-Stage-3 full-audit checkpoint without scanning history."""
-    # QQTOOLS-COMPAT-0018: older checkpoints can predate their outbox entry.
-    try:
-        _current_path(cfg).lstat()
-    except FileNotFoundError:
-        return
-    # Descriptor adoption may finish a record-first checkpoint. Serialize it with
-    # explicit repair so a superseded generation cannot republish its pointer.
-    with _repair_lock(cfg) as acquired:
-        if not acquired:
-            return
-        pointer = _read_pointer(cfg)
-        if pointer is None:
-            return
-        try:
-            record = _load_descriptor(cfg, pointer)
-        except (OSError, RuntimeError, TypeError, ValueError, KeyError):
-            return
-        if record["state"] in {"completed", "intervention"}:
-            return
-        identity = record["identity"]
-        work = read_work(
-            cfg,
-            kind="full_audit",
-            target_id="project",
-            work_generation=identity["work_generation"],
-        )
-        if work is None:
-            work = prepare_work(
-                cfg,
-                kind="full_audit",
-                target_id="project",
-                work_generation=identity["work_generation"],
-                phase=record["phase"],
-                cursor=record["cursor"],
-            )
-        if work["state"] == "prepared":
-            activate_work(cfg, work)
 
 
 def _intervene(record: dict[str, Any], failure: dict[str, str]) -> None:
@@ -1341,7 +1275,7 @@ def advance_full_audit(
                             phase_lock = None
                             phase_lock_entered = False
                             try:
-                                if record["phase"] == "group_ready_members":
+                                if record["phase"] in {"group_ready_members", "final_verification"}:
                                     phase_lock = schema_lock(cfg.shared_root, blocking=False)
                                     has_schema_lock = phase_lock.__enter__()
                                     phase_lock_entered = True

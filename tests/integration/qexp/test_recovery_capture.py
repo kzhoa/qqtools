@@ -832,7 +832,7 @@ def test_binding_removal_finishes_empty_source_release_without_another_agent_pas
 
 
 @pytest.mark.parametrize("has_source", [False, True])
-def test_qualified_idle_and_inbox_do_not_scan_attempt_history_or_sync(project, monkeypatch, has_source):
+def test_qualified_idle_does_not_scan_attempt_history_or_sync(project, monkeypatch, has_source):
     from qqtools.plugins.qexp.agent import context
 
     runtime, binding, cfg, root, _proc = project
@@ -853,14 +853,13 @@ def test_qualified_idle_and_inbox_do_not_scan_attempt_history_or_sync(project, m
         return original(directory, **kwargs)
 
     def no_sync(*args, **kwargs):
-        pytest.fail("healthy idle/inbox check synchronized unchanged capture")
+        pytest.fail("healthy idle check synchronized unchanged capture")
 
     with monkeypatch.context() as patch:
         patch.setattr(context, "iter_evidence_files", guarded)
         patch.setattr(DurableIO, "sync_directory", no_sync)
         for _ in range(3):
             assert can_exit_when_idle(runtime, has_consumed_binding=True)
-            runtime.drain_legacy_runner_evidence(binding)
 
 
 @pytest.mark.parametrize("stage", ["active", "maintenance"])
@@ -888,7 +887,7 @@ def test_qualified_idle_preserves_legacy_reservation_blockers(project, lane):
 
 
 @pytest.mark.parametrize("damage", ["certificate", "source", "migration", "ledger", "capability", "generation"])
-def test_qualified_idle_and_import_fail_closed_on_invalid_capture(project, damage):
+def test_qualified_idle_fails_closed_on_invalid_capture(project, damage):
     runtime, binding, cfg, root, _proc = project
     legacy(project)
     assert finish(RecoveryCapture(runtime, binding))
@@ -913,72 +912,47 @@ def test_qualified_idle_and_import_fail_closed_on_invalid_capture(project, damag
     else:
         binding = replace(binding, registration_generation="other-generation")
     assert list(runtime.iter_recovery_blockers(binding, should_use_capture=True)) == ["recovery_capture_unavailable"]
-    with pytest.raises((OSError, RuntimeError, ValueError)):
-        runtime.drain_legacy_runner_evidence(binding)
 
 
-def test_qualified_inbox_preserves_late_event_transport_and_barrier_retry(project, monkeypatch):
-    runtime, binding, cfg, root, _proc = project
+@pytest.mark.parametrize("lane", ["source", "target"])
+def test_qualified_idle_preserves_pending_events(project, lane):
+    runtime, binding, cfg, target, _proc = project
     legacy(project)
     assert finish(RecoveryCapture(runtime, binding))
     runtime.last_cycle_had_demand = False
-    source = local_paths(cfg.runtime_root)["events"] / "machine/late.json"
-    target = local_paths(root)["events"] / "machine/late.json"
-    event = {"event_id": "late", "event_type": "diagnostic"}
-    atomic_replace(source, event)
+    root = cfg.runtime_root if lane == "source" else target
+    event = local_paths(root)["events"] / "machine/diagnostic.json"
+    atomic_replace(event, {"event_id": "diagnostic", "event_type": "test"})
     assert not can_exit_when_idle(runtime, has_consumed_binding=True)
-    original = DurableIO.sync_directory
-
-    def fail_destination(io, directory, label):
-        if label == "legacy_event_destination":
-            raise OSError("destination barrier interrupted")
-        return original(io, directory, label)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(DurableIO, "sync_directory", fail_destination)
-        with pytest.raises(OSError, match="destination barrier interrupted"):
-            runtime.drain_legacy_runner_evidence(binding)
-    assert read_json(source) == read_json(target) == event
-    runtime.drain_legacy_runner_evidence(binding)
-    assert not source.exists() and read_json(target) == event
-    assert not can_exit_when_idle(runtime, has_consumed_binding=True)
+    assert event.exists()
 
 
-def test_qualified_inbox_uses_direct_capture_membership_for_late_runner_exit(project, monkeypatch):
-    from qqtools.plugins.qexp.agent import context
+def test_qualified_reader_serves_bridge_membership_with_existing_exit_evidence(project):
     from qqtools.plugins.qexp.agent.recovery_capture import recovery_owner
     from qqtools.plugins.qexp.runtime.responsibility import ResponsibilityReader
 
-    runtime, binding, cfg, root, _proc = project
+    runtime, binding, cfg, target_root, _proc = project
     legacy(project)
-    identity = "task-attempt-1"
-    atomic_replace(
-        local_paths(cfg.runtime_root)["registrations"] / f"{identity}.json",
-        {"process_registration": {"protocol_version": 1, "task_id": "task", "attempt_id": identity}},
-    )
-    assert not finish(RecoveryCapture(runtime, binding))
     source = observation(cfg.runtime_root)
-    target = local_paths(root)["observations"] / source.name
-    reader = ResponsibilityReader(root, owner=recovery_owner(runtime, binding))
-    original = context.iter_evidence_files
-
-    def guarded(directory, **kwargs):
-        assert directory == local_paths(cfg.runtime_root)["events"]
-        return original(directory, **kwargs)
-
+    target = observation(target_root)
+    ledger = Ledger.open_or_create(responsibility_root(target_root))
+    identity = source.stem
+    ledger.capture_source(identity, {"task_id": "task", "attempt_number": 1}, cfg.runtime_root)
+    assert not finish(RecoveryCapture(runtime, binding))
+    original = {path: path.read_bytes() for path in (source, target)}
+    reader = ResponsibilityReader(target_root, owner=recovery_owner(runtime, binding))
     try:
-        with monkeypatch.context() as patch:
-            patch.setattr(context, "iter_evidence_files", guarded)
-            runtime.drain_legacy_runner_evidence(binding)
         for _ in range(40):
-            if reader.take() is not None:
+            member = reader.take()
+            if member is not None:
+                assert member == ledger.lookup(identity)
                 reader.acknowledge()
-            if reader._done is not None:
-                assert reader._done.wait(5)
-            if target.exists():
                 break
-        assert read_json(target) == read_json(source)
-        assert source.exists()
+            assert reader._done is not None and reader._done.wait(5)
+        else:
+            pytest.fail("qualified read did not discover the bridge's retained Attempt")
+        assert reader.discovery_mode == "primary"
+        assert {path: path.read_bytes() for path in (source, target)} == original
     finally:
         reader.close()
         if reader._done is not None:

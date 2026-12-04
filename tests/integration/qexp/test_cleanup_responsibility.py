@@ -437,8 +437,6 @@ def test_cleanup_discovers_noncanonical_attempt_and_preserves_other_members(tmp_
 
 
 def test_cleanup_resolves_imported_noncanonical_locator_from_attempt_truth(tmp_path):
-    from qqtools.plugins.qexp.runtime.responsibility_import import move_legacy_record
-
     cfg, task, attempt = terminal_task(tmp_path)
     path = attempt_path(cfg.shared_root, task.task_id, attempt.attempt_number)
     value = read_json(path)
@@ -448,14 +446,12 @@ def test_cleanup_resolves_imported_noncanonical_locator_from_attempt_truth(tmp_p
     legacy_root = tmp_path / "old"
     source = local_paths(legacy_root)["observations"] / f"{identity}.json"
     observation = {"exit_observation": {"protocol_version": 1, "attempt_id": identity, "observed_exit_code": 1}}
-    atomic_replace(source, observation)
     destination = local_paths(cfg.runtime_root)["observations"] / source.name
-    move_legacy_record(
-        cfg.runtime_root, legacy_root, "observations", source, destination, is_destination_authoritative=True
-    )
-    ledger = Ledger(responsibility_root(cfg.runtime_root))
-    assert ledger.lookup(identity)["payload"] == {"task_id": None, "attempt_number": None}
-    # A retained late record forces a second slice after the durable handoff.
+    # Persist the state left by the bridge when it has no direct Task locator.
+    ledger = Ledger.open_or_create(responsibility_root(cfg.runtime_root))
+    ledger.capture_source(identity, {"task_id": None, "attempt_number": None}, legacy_root)
+    atomic_replace(destination, observation)
+    # Retained source data requires a second slice after the durable handoff.
     atomic_replace(source, observation)
 
     result = clean(cfg, task_id=task.task_id, reservation_runtime_root=cfg.runtime_root)

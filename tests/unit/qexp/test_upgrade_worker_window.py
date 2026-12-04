@@ -116,15 +116,3 @@ def test_generic_invocation_delta_can_continue(monkeypatch):
 
     calls, _ = _run(monkeypatch, transform=transform)
     assert len(calls) == 8
-
-
-@pytest.mark.parametrize("processed", [None, 0, False, "1", 1])
-def test_dependency_progress_uses_processed_entries_not_charged_records(processed):
-    from qqtools.plugins.qexp.runtime.upgrade.task_dependencies_v2 import _phase_result
-
-    context = SimpleNamespace(
-        slice_budget=SimpleNamespace(used=lambda **kwargs: {"records": 1, "metadata_ops": 1, "io_bytes": 1})
-    )
-    result = _phase_result(context, "progressed", detail={"projection": {"work_items": processed}})
-    assert result.work_items == 1
-    assert result.meaningful_progress is (type(processed) is int and processed > 0)

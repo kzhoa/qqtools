@@ -365,13 +365,9 @@ def maintain_scheduler_diagnostics(
     _maintain_recovery(runtime, instance_id, runtime_id, stop_event, owner)
 
     # The existing machine-local maintenance thread can now service immutable history.
-    from .scheduler_history_compaction import compact, migrate_history
+    from .scheduler_history_compaction import compact
 
     store = SchedulerDiagnosticStore(runtime)
-    try:
-        migrate_history(store, lambda: owner() == instance_id)
-    except _READ_ERRORS:
-        pass
     while not stop_event.is_set():
         try:
             progressed = compact(store, lambda: owner() == instance_id)

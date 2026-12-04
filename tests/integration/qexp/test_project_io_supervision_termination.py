@@ -17,6 +17,7 @@ from qqtools.plugins.qexp.agent.project_io.supervision.coordinator import Attemp
 from qqtools.plugins.qexp.agent.setup import initialize_machine
 from qqtools.plugins.qexp.commands.group import create_group
 from qqtools.plugins.qexp.infrastructure.process import process_start_time_ticks
+from qqtools.plugins.qexp.layout import shared_attempt_log_path
 from qqtools.plugins.qexp.runtime import local_exit_reconciliation
 from qqtools.plugins.qexp.runtime.authority_scan import EvidenceScan
 from qqtools.plugins.qexp.runtime.availability import sync_deadline_index
@@ -29,15 +30,8 @@ from qqtools.plugins.qexp.runtime.resources.reservations import (
 )
 from qqtools.plugins.qexp.runtime.store import atomic_replace, iter_json, read_json
 from qqtools.plugins.qexp.runtime.tasks import load_task, save_task
-from qqtools.plugins.qexp.runtime.termination import (
-    create_decision,
-    is_recovery_blocked,
-    read_timeout_retirement,
-    timeout_retirement_path,
-    update_decision,
-)
+from qqtools.plugins.qexp.runtime.termination import create_decision
 from qqtools.plugins.qexp.scheduler import authorize_launch, claim_task
-from tests.fixtures.qexp_legacy_ownership import persist_legacy_termination_decision
 
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
 
@@ -95,6 +89,7 @@ def _running_case(tmp_path: Path, *, trigger: str):
     }
     attempt_file = attempt_path(cfg.shared_root, task.task_id, attempt.attempt_number)
     stored = AttemptRecord.from_dict(read_json(attempt_file))
+    shared_attempt_log_path(cfg, task.task_id, attempt.attempt_id).touch()
     stored.phase = "running"
     stored.process.update(process_identity)
     atomic_replace(attempt_file, stored.to_dict())
@@ -216,88 +211,6 @@ def test_elapsed_legacy_execution_deadline_never_signals_or_releases_capacity(tm
         child.wait(timeout=5)
 
 
-@pytest.mark.parametrize("committed", [False, True])
-@pytest.mark.parametrize("crash_after_shared", [False, True])
-def test_historical_timeout_decision_retires_through_worker_without_signaling(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, committed: bool, crash_after_shared: bool
-) -> None:
-    runtime, cfg, binding, revision, task, attempt, child, paths, manifest, _ = _running_case(
-        tmp_path, trigger="safe_deadline"
-    )
-    local_cfg = project_io_supervision._termination_local_config(runtime, binding)
-    process = read_json(manifest)["process"]
-    decision = persist_legacy_termination_decision(
-        local_cfg,
-        task_id=task.task_id,
-        attempt_id=attempt.attempt_id,
-        fencing_token=attempt.current_fencing_token,
-        process=process,
-        authority_outcome="holder_safe_deadline_elapsed",
-        reason="holder_safe_deadline_elapsed",
-    )
-    if committed:
-        update_decision(local_cfg, attempt.attempt_id, decision["decision_id"], shared_commitment="committed")
-        current = load_task(cfg, task.task_id)
-        current.claim_control["active_claim"].update(
-            termination_decision_id=decision["decision_id"],
-            termination_decision_token=attempt.current_fencing_token,
-        )
-        current.meta["revision"] += 1
-        save_task(cfg, current)
-    executor = ProjectIOExecutor(runtime)
-    executor.begin_epoch()
-    controller = ProjectIOController(runtime, executor)
-    coordinator = AttemptSupervisionCoordinator(runtime, controller)
-    interrupted = False
-    original_update = project_io_supervision.update_timeout_retirement
-
-    def interrupted_update(*args, **kwargs):
-        nonlocal interrupted
-        if crash_after_shared and kwargs.get("state") == "retired" and not interrupted:
-            interrupted = True
-            raise OSError("interrupted after shared retirement acknowledgement")
-        return original_update(*args, **kwargs)
-
-    monkeypatch.setattr(project_io_supervision, "update_timeout_retirement", interrupted_update)
-    try:
-        _until(lambda: controller.advance_binding_validation([binding], revision), bool)
-
-        def advance():
-            results = coordinator.advance_terminations([binding], revision)
-            receipt = read_timeout_retirement(local_cfg, attempt.attempt_id, decision["decision_id"])
-            return receipt, results, executor.status_view()
-
-        _until(advance, lambda value: value[0] is not None and value[0]["state"] == "retired")
-        assert interrupted == crash_after_shared
-        assert child.poll() is None
-        assert len(reservation_snapshot(runtime.root).active) == 1
-        current = load_task(cfg, task.task_id)
-        assert current.state["projection"] == "running"
-        assert current.claim_control["active_claim"].get("termination_decision_id") is None
-        stored = read_json(paths["termination_decisions"] / attempt.attempt_id / f"{decision['decision_id']}.json")
-        assert stored["termination_decision"]["signal_attempts"] == []
-        assert not is_recovery_blocked(local_cfg, attempt.attempt_id)
-        decision_file = paths["termination_decisions"] / attempt.attempt_id / f"{decision['decision_id']}.json"
-        changed = {"termination_decision": {**stored["termination_decision"], "process_group_start_time_ticks": 1}}
-        atomic_replace(decision_file, changed)
-        assert is_recovery_blocked(local_cfg, attempt.attempt_id)
-        atomic_replace(decision_file, stored)
-        receipt_file = timeout_retirement_path(local_cfg, attempt.attempt_id, decision["decision_id"])
-        valid_receipt = read_json(receipt_file)
-        missing_proof = {
-            "timeout_decision_retirement": {**valid_receipt["timeout_decision_retirement"], "shared_receipt": None}
-        }
-        atomic_replace(receipt_file, missing_proof)
-        assert is_recovery_blocked(local_cfg, attempt.attempt_id)
-        atomic_replace(receipt_file, valid_receipt)
-    finally:
-        coordinator.close()
-        executor.shutdown()
-        if child.poll() is None:
-            child.kill()
-        child.wait(timeout=5)
-
-
 def test_restart_with_signalled_exit_restores_offer_and_claim_admission(tmp_path: Path) -> None:
     runtime, cfg, binding, revision, task, attempt, child, paths, manifest, _attempt_file = _running_case(
         tmp_path,
@@ -393,10 +306,9 @@ def test_restart_with_signalled_exit_restores_offer_and_claim_admission(tmp_path
         child.wait(timeout=5)
 
 
-@pytest.mark.parametrize("historical_deadline", [False, True])
 @pytest.mark.parametrize("reservation_image", ["active", "release_pair", "released"])
 def test_cancelled_null_result_with_runner_exit_restores_dispatch(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, historical_deadline: bool, reservation_image: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reservation_image: str
 ) -> None:
     runtime, cfg, binding, revision, task, attempt, child, paths, manifest, _attempt_file = _running_case(
         tmp_path,
@@ -425,17 +337,6 @@ def test_cancelled_null_result_with_runner_exit_restores_dispatch(
                 }
             },
         )
-        if historical_deadline:
-            decision_file = iter_json(paths["termination_decisions"] / attempt.attempt_id)[0]
-            envelope = read_json(decision_file)
-            envelope["termination_decision"].update(
-                authority_outcome="holder_safe_deadline_elapsed", reason="holder_safe_deadline_elapsed"
-            )
-            atomic_replace(decision_file, envelope)
-            cancelled = load_task(cfg, task.task_id)
-            cancelled.control["terminate_running"] = False
-            cancelled.meta["revision"] += 1
-            save_task(cfg, cancelled)
         historical_attempt = read_json(attempt_path(cfg.shared_root, task.task_id, attempt.attempt_number))
         assert historical_attempt["attempt"]["result"]["exit_code"] is None
         process_envelope = read_json(manifest)
@@ -629,10 +530,9 @@ def test_termination_registration_accepts_explicit_unassigned_reservation(tmp_pa
         child.wait(timeout=5)
 
 
-@pytest.mark.parametrize("trigger", ["cancellation_requested", "holder_safe_deadline_elapsed"])
 @pytest.mark.parametrize("shared_terminal_published", [False, True])
 def test_converged_historical_termination_does_not_repeat_shared_work_or_block_startup(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trigger: str, shared_terminal_published: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shared_terminal_published: bool
 ) -> None:
     runtime, cfg, binding, revision, task, attempt, child, paths, manifest, _ = _running_case(tmp_path, trigger="none")
     executor = ProjectIOExecutor(runtime)
@@ -689,10 +589,11 @@ def test_converged_historical_termination_does_not_repeat_shared_work_or_block_s
         candidate = coordinator._new_termination_candidate(
             binding, coordinator._initial_reconciliation_signature(binding, revision), manifest, process
         )
+        trigger = "cancellation_requested"
         candidate.trigger = trigger
         decision_id = project_io_supervision._termination_decision_id(candidate, trigger)
         local_cfg = project_io_supervision._termination_local_config(runtime, binding)
-        decision = persist_legacy_termination_decision(
+        decision = create_decision(
             local_cfg,
             task_id=task.task_id,
             attempt_id=attempt.attempt_id,
@@ -702,8 +603,6 @@ def test_converged_historical_termination_does_not_repeat_shared_work_or_block_s
             reason=trigger,
             decision_id=decision_id,
         )
-        # QQTOOLS-COMPAT-0022: include the confirmed old timeout image whose
-        # nonzero runner exit belongs to natural-exit supervision.
         decision.update(
             state="confirmed",
             shared_commitment="committed",
@@ -1187,6 +1086,7 @@ def test_cancelled_history_finalization_preserves_live_successor(tmp_path: Path)
     assert ticks is not None
     successor_file = attempt_path(cfg.shared_root, task.task_id, successor.attempt_number)
     record = AttemptRecord.from_dict(read_json(successor_file))
+    shared_attempt_log_path(cfg, task.task_id, successor.attempt_id).touch()
     record.phase = "running"
     record.process.update(process_group_id=child.pid, process_group_start_time_ticks=ticks)
     atomic_replace(successor_file, record.to_dict())

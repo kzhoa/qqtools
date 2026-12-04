@@ -29,7 +29,6 @@ from ..runtime.registration_protocol import (
     TARGET_REGISTRATION_VERSION,
     _read_protocol_record,
     assert_name_unreserved,
-    convert_registration,
     reservation_path,
     validate_registration,
 )
@@ -336,7 +335,6 @@ def _raise_if_machine_replacement_pending(runtime: Any) -> None:
 def _load_state(
     runtime: Any, root: Path, project_id: str
 ) -> tuple[int, list[Any], int, list[ProjectBinding], ProjectBinding, ProjectInventoryEntry]:
-    runtime.registration.prepare_registry_locked()
     if runtime.paths["registration_transaction"].exists():
         raise ReplacementOperationalError("pending registration recovery must be resolved before replacement.")
     inventory_revision, entries = load_inventory(runtime)
@@ -453,7 +451,7 @@ def _require_old_registration(intent: dict[str, Any], old_cfg: RootConfig) -> di
     record = raw.get("registration") if isinstance(raw, dict) else None
     if not isinstance(record, dict):
         raise ReplacementOperationalError("old shared registration is missing.")
-    validate_registration(record, intent["project_id"], old_cfg, allow_source=True)
+    validate_registration(record, intent["project_id"], old_cfg)
     is_retired = intent["phase"] in {"old_retirement_committed", "target_published", "binding_published", "completed"}
     if (
         record["generation"] != intent["old_generation"]
@@ -593,7 +591,6 @@ def _publish_target_shared(runtime: Any, intent: dict[str, Any], old_cfg: RootCo
         ):
             raise ReplacementOperationalError("target machine metadata does not match the replacement intent.")
         save_machine_record(target_cfg, target_record)
-        old_record = convert_registration(old_record, intent["project_id"], old_cfg)
         old_record.update(
             state="superseded", superseded_by_generation=intent["target_generation"], updated_at=utc_now()
         )

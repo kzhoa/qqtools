@@ -21,7 +21,7 @@ def _cfg(tmp_path: Path) -> RootConfig:
 
 @pytest.mark.parametrize("watch", [False, True])
 def test_task_show_details_combines_with_finite_and_watch_modes(watch: bool) -> None:
-    argv = ["task", "show", "task-1", "--details"]
+    argv = ["show", "task-1", "--details"]
     if watch:
         argv.append("--watch")
     args = build_parser().parse_args(argv)

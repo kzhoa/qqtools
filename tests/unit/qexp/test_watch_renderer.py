@@ -107,12 +107,12 @@ def test_ansi_tty_watch_renderer_sanitizes_before_semantic_coloring(monkeypatch)
     renderer._backend = "ansi"
     renderer.render(
         {"revision": 1, "phase": "running"},
-        "Task ID: task-1\nName: evil\x1b[31m_name\nState: running\nNext: qexp task logs task-1",
+        "Task ID: task-1\nName: evil\x1b[31m_name\nState: running\nNext: qexp logs task-1",
     )
     rendered = output.getvalue()
     assert "Name: evil [31m_name" in rendered
     assert "State: \x1b[36mrunning\x1b[0m" in rendered
-    assert "\x1b[2mNext: qexp task logs task-1\x1b[0m" in rendered
+    assert "\x1b[2mNext: qexp logs task-1\x1b[0m" in rendered
 
 
 def test_rich_tty_watch_renderer_renders_untrusted_markup_literally(monkeypatch):

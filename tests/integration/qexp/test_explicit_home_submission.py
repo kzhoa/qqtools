@@ -312,7 +312,7 @@ def test_machine_assertion_conflict_fails_before_mutation_even_without_activatio
             _args(
                 shared_root,
                 runtime,
-                "--machine",
+                "--expect-machine",
                 "g4",
                 "submit",
                 "--no-activate",
@@ -340,7 +340,7 @@ def test_flag_and_environment_machine_assertions_cannot_conflict(
             _args(
                 shared_root,
                 runtime,
-                "--machine",
+                "--expect-machine",
                 "g3",
                 "submit",
                 "--no-activate",

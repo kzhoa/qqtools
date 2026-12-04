@@ -9,7 +9,6 @@ from pathlib import Path
 from typing import Any
 
 from ..config_types import RootConfig
-from ..layout import is_task_dependencies_root, is_task_dependencies_v2_root
 from .authority_scan import is_path_present
 from .availability import remove_deadline_index
 from .claims import reconcile_claim_archives
@@ -17,7 +16,6 @@ from .dependency_projection import (
     ProjectionUnavailable,
     begin_mutation,
     complete_mutation,
-    invalidate_legacy_rebuild,
     mark_degraded,
     projected_dependents,
     remove_task_from_projection,
@@ -25,7 +23,7 @@ from .dependency_projection import (
 from .directory_capture import read_directory_entry
 from .group_discovery.changes import record_task_change
 from .group_namespace import read_group
-from .locks import dependency_lock, exclusive, group_lock, schema_writer_lock, sorted_group_task_locks, task_lock
+from .locks import dependency_lock, exclusive, schema_writer_lock, sorted_group_task_locks
 from .operation_store import archive_operation, locate_operation_path, write_active_operation
 from .paths import attempt_path, local_paths, shared_paths, task_path
 from .progress import cleanup_shared_progress
@@ -43,7 +41,7 @@ from .responsibility_cleanup import (
     writers_are_quiescent,
 )
 from .responsibility_store import Conflict, Ledger
-from .store import CASConflict, atomic_replace, create_if_absent, iter_json, read_json, read_json_limited
+from .store import CASConflict, atomic_replace, create_if_absent, read_json, read_json_limited
 from .tasks import delete_task, load_task, save_task
 
 
@@ -71,15 +69,12 @@ def _cleanup_dependency_locks(
     *,
     blocking: bool,
 ) -> Any:
-    """Acquire the v2 cleanup fence and the complete projected lock set."""
-    if not is_task_dependencies_root(cfg):
-        yield True
-        return
+    """Acquire the cleanup dependency fence and the complete projected lock set."""
     with dependency_lock(cfg.shared_root, blocking=blocking) as has_dependency_lock:
         if not has_dependency_lock:
             yield False
             return
-        if is_task_dependencies_v2_root(cfg) and task_path(cfg.shared_root, task_id).exists():
+        if task_path(cfg.shared_root, task_id).exists():
             try:
                 dependents = projected_dependents(cfg, task_id)
             except ProjectionUnavailable as exc:
@@ -112,16 +107,7 @@ def _cleanup_dependency_locks(
 
 def _dependency_references(cfg: RootConfig, task: TaskRecord) -> list[str]:
     """Return all extant direct dependents that retain this Task's history."""
-    if is_task_dependencies_v2_root(cfg):
-        return projected_dependents(cfg, task.task_id)
-    if task.group_name is None:
-        return []
-    references: list[str] = []
-    for path in iter_json(shared_paths(cfg.shared_root)["tasks"]):
-        candidate = TaskRecord.from_dict(read_json(path))
-        if candidate.group_name == task.group_name and task.task_id in candidate.depends_on_task_ids:
-            references.append(candidate.task_id)
-    return sorted(references)
+    return projected_dependents(cfg, task.task_id)
 
 
 def _cleanup_known_attempt(cfg: RootConfig, attempt: AttemptRecord) -> tuple[list[str], list[str]]:
@@ -194,9 +180,9 @@ def _cleanup_capture_roots(cfg: RootConfig, reservation_runtime_root: Path | Non
     # An explicit reservation backend can accompany a pre-migration cfg. The
     # target checkpoint may precede the source hold after interrupted setup.
     roots.append(context.local_root)
-    source_paths = context.machine_runtime._legacy_evidence_roots(context.binding)
+    source_paths = context.machine_runtime._legacy_evidence_paths(context.binding)
     if source_paths is not None:
-        roots.append(source_paths[0]["root"])
+        roots.append(source_paths["root"])
     elif is_path_present(context.machine_runtime.migration_path(context.binding.project_id)):
         raise RuntimeError("managed cleanup migration has no valid legacy source")
     return roots
@@ -205,8 +191,6 @@ def _cleanup_capture_roots(cfg: RootConfig, reservation_runtime_root: Path | Non
 def _finalize_cleanup_operation(
     cfg: RootConfig,
     operation: dict[str, Any],
-    *,
-    dependencies_checked: bool = False,
 ) -> list[str]:
     from ..events import write_event
 
@@ -216,27 +200,24 @@ def _finalize_cleanup_operation(
     if isinstance(group_name, str) and group_name:
         from .group_discovery.discovery import publish_group_locator_for_transition
 
-        # QQTOOLS-COMPAT-0017: refresh cleanup discovery before retiring the
+        # refresh cleanup discovery before retiring the
         # cleanup owner and its Group membership evidence.
         publish_group_locator_for_transition(cfg, group_name, "maintenance", "metadata_cleanup")
     path = task_path(cfg.shared_root, task_id)
     task: TaskRecord | None = None
     if path.exists():
         task = load_task(cfg, task_id)
-        if is_task_dependencies_v2_root(cfg) or not dependencies_checked:
-            references = _dependency_references(cfg, task)
-            if references:
-                raise RuntimeError(
-                    f"Task {task_id!r} cleanup retained truth because it is referenced by: {', '.join(references)}"
-                )
+        references = _dependency_references(cfg, task)
+        if references:
+            raise RuntimeError(
+                f"Task {task_id!r} cleanup retained truth because it is referenced by: {', '.join(references)}"
+            )
     if not reconcile_claim_archives(cfg, task_id):
         return []
     projection_started = False
-    if is_task_dependencies_v2_root(cfg) and task is not None:
+    if task is not None:
         begin_mutation(cfg, allow_degraded=False)
         projection_started = True
-    elif is_task_dependencies_root(cfg) and task is not None:
-        invalidate_legacy_rebuild(cfg, "Task cleanup")
     removed: list[str] = []
     if path.exists():
         assert_ready_writer_compatible(cfg)
@@ -393,101 +374,79 @@ def advance_cleanup_maintenance_step(
             with schema_writer_lock(cfg, blocking=False, require_narrow=True) as has_schema_lock:
                 if not has_schema_lock:
                     return {"state": "waiting", "reason": "schema_lock_busy", "cursor": cursor}
-                group_name = cleanup.get("group_name")
-                if is_task_dependencies_root(cfg):
-                    group_context = _cleanup_dependency_locks(
-                        cfg,
-                        task_id,
-                        group_name,
-                        blocking=False,
-                    )
-                    lock_busy_reason = "dependency_lock_busy"
-                else:
-                    group_context = (
-                        group_lock(cfg.shared_root, group_name, blocking=False) if group_name else nullcontext(True)
-                    )
-                    lock_busy_reason = "group_lock_busy"
-                with group_context as has_group_lock:
-                    if has_group_lock is None:
+                with _cleanup_dependency_locks(
+                    cfg, task_id, cleanup.get("group_name"), blocking=False
+                ) as has_dependency_locks:
+                    if has_dependency_locks is None:
                         return {
                             "state": "intervention",
                             "reason": "task_dependency_projection_unavailable",
                             "cursor": cursor,
                         }
-                    if not has_group_lock:
-                        return {"state": "waiting", "reason": lock_busy_reason, "cursor": cursor}
-                    task_context = (
-                        nullcontext(True)
-                        if is_task_dependencies_root(cfg)
-                        else task_lock(cfg.shared_root, task_id, blocking=False)
+                    if not has_dependency_locks:
+                        return {"state": "waiting", "reason": "dependency_lock_busy", "cursor": cursor}
+                    operation = read_json_limited(
+                        operation_path,
+                        max_bytes=1_048_576,
+                        record_type="maintenance_cleanup",
                     )
-                    with task_context as has_task_lock:
-                        if not has_task_lock:
-                            return {"state": "waiting", "reason": "task_lock_busy", "cursor": cursor}
-                        operation = read_json_limited(
-                            operation_path,
-                            max_bytes=1_048_576,
-                            record_type="maintenance_cleanup",
+                    cleanup = operation.get("cleanup", {})
+                    if cleanup.get("operation_id") != operation_id or cleanup.get("task_id") != task_id:
+                        return {"state": "intervention", "reason": "cleanup_operation_identity_mismatch"}
+                    if cleanup.get("state") == "completed":
+                        return {"state": "completed", "cursor": {}}
+                    acknowledgements = cleanup.setdefault("acknowledgements", {})
+                    required = cleanup.get("required_machines", [])
+
+                    if local_required and cfg.machine_name not in acknowledgements:
+                        outcome = _advance_cleanup_local_step(
+                            cfg,
+                            cleanup,
+                            cursor,
+                            reservation_runtime_root=reservation_runtime_root,
                         )
-                        cleanup = operation.get("cleanup", {})
-                        if cleanup.get("operation_id") != operation_id or cleanup.get("task_id") != task_id:
-                            return {"state": "intervention", "reason": "cleanup_operation_identity_mismatch"}
-                        if cleanup.get("state") == "completed":
-                            return {"state": "completed", "cursor": {}}
-                        acknowledgements = cleanup.setdefault("acknowledgements", {})
-                        required = cleanup.get("required_machines", [])
-
-                        if local_required and cfg.machine_name not in acknowledgements:
-                            outcome = _advance_cleanup_local_step(
-                                cfg,
-                                cleanup,
-                                cursor,
-                                reservation_runtime_root=reservation_runtime_root,
-                            )
-                            if outcome is not None:
-                                if outcome.get("state") in {"waiting", "intervention"}:
-                                    return {**outcome, "cursor": cursor}
-                                _persist_cleanup_child_cursor(operation_path, operation, cleanup)
-                                return {"state": "in_progress", "cursor": cursor}
-
-                            cleanup["state"] = "waiting_ack"
-                            cleanup["pending_machines"] = sorted(
-                                set(required) - (set(acknowledgements) | {cfg.machine_name})
-                            )
-                            task_file = task_path(cfg.shared_root, task_id)
-                            if task_file.exists():
-                                task = load_task(cfg, task_id)
-                                if task.control.get("cleanup_operation_id") == operation_id:
-                                    task.control["cleanup_state"] = cleanup["state"]
-                                    task.meta["revision"] += 1
-                                    task.meta["updated_at"] = utc_now()
-                                    save_task(cfg, task)
-                            acknowledgements[cfg.machine_name] = {"acknowledged_at": utc_now(), "removed": []}
-                            cleanup["pending_machines"] = sorted(set(required) - set(acknowledgements))
+                        if outcome is not None:
+                            if outcome.get("state") in {"waiting", "intervention"}:
+                                return {**outcome, "cursor": cursor}
                             _persist_cleanup_child_cursor(operation_path, operation, cleanup)
-                            cursor.update({"stage": "await_ack", "offset": 0})
                             return {"state": "in_progress", "cursor": cursor}
 
-                        pending = sorted(set(required) - set(acknowledgements))
-                        cleanup["pending_machines"] = pending
-                        if pending:
-                            cursor["stage"] = "await_ack"
-                            _persist_cleanup_child_cursor(operation_path, operation, cleanup)
-                            return {
-                                "state": "waiting",
-                                "reason": "cleanup_acknowledgement_pending",
-                                "cursor": cursor,
-                            }
-
-                        outcome = _advance_cleanup_finalization_with_fence(
-                            cfg, operation_path, operation, cleanup, cursor
+                        cleanup["state"] = "waiting_ack"
+                        cleanup["pending_machines"] = sorted(
+                            set(required) - (set(acknowledgements) | {cfg.machine_name})
                         )
-                        if outcome.get("state") in {"waiting", "intervention", "completed"}:
-                            if outcome.get("state") != "completed":
-                                _persist_cleanup_child_cursor(operation_path, operation, cleanup)
-                            return {**outcome, "cursor": outcome.get("cursor", cursor)}
+                        task_file = task_path(cfg.shared_root, task_id)
+                        if task_file.exists():
+                            task = load_task(cfg, task_id)
+                            if task.control.get("cleanup_operation_id") == operation_id:
+                                task.control["cleanup_state"] = cleanup["state"]
+                                task.meta["revision"] += 1
+                                task.meta["updated_at"] = utc_now()
+                                save_task(cfg, task)
+                        acknowledgements[cfg.machine_name] = {"acknowledged_at": utc_now(), "removed": []}
+                        cleanup["pending_machines"] = sorted(set(required) - set(acknowledgements))
                         _persist_cleanup_child_cursor(operation_path, operation, cleanup)
+                        cursor.update({"stage": "await_ack", "offset": 0})
                         return {"state": "in_progress", "cursor": cursor}
+
+                    pending = sorted(set(required) - set(acknowledgements))
+                    cleanup["pending_machines"] = pending
+                    if pending:
+                        cursor["stage"] = "await_ack"
+                        _persist_cleanup_child_cursor(operation_path, operation, cleanup)
+                        return {
+                            "state": "waiting",
+                            "reason": "cleanup_acknowledgement_pending",
+                            "cursor": cursor,
+                        }
+
+                    outcome = _advance_cleanup_finalization_with_fence(cfg, operation_path, operation, cleanup, cursor)
+                    if outcome.get("state") in {"waiting", "intervention", "completed"}:
+                        if outcome.get("state") != "completed":
+                            _persist_cleanup_child_cursor(operation_path, operation, cleanup)
+                        return {**outcome, "cursor": outcome.get("cursor", cursor)}
+                    _persist_cleanup_child_cursor(operation_path, operation, cleanup)
+                    return {"state": "in_progress", "cursor": cursor}
 
 
 def _persist_cleanup_child_cursor(operation_path: Path, operation: dict[str, Any], cleanup: dict[str, Any]) -> None:
@@ -554,7 +513,7 @@ def _advance_cleanup_local_step(
         return {"state": "in_progress"}
 
     if stage == "local_evidence":
-        from .responsibility_import import RECORD_KEYS, recovery_locator
+        from .responsibility_evidence import RECORD_KEYS, recovery_locator
         from .responsibility_task_cleanup import cleanup_unmatched_attempt_evidence
 
         receipt_child = cursor.get("receipt_child")
@@ -801,10 +760,7 @@ def _advance_cleanup_finalization_step(
         return {"state": "in_progress", "cursor": cursor}
 
     if stage == "dependency_scan":
-        if is_task_dependencies_v2_root(cfg):
-            if not task_path(cfg.shared_root, task_id).exists():
-                cursor.update({"stage": "claim_archives", "offset": 0})
-                return {"state": "in_progress", "cursor": cursor}
+        if task_path(cfg.shared_root, task_id).exists():
             try:
                 references = projected_dependents(cfg, task_id)
             except ProjectionUnavailable as exc:
@@ -815,35 +771,7 @@ def _advance_cleanup_finalization_step(
                 return {"state": "intervention", "reason": "task_dependency_projection_unavailable", "detail": str(exc)}
             if references:
                 return {"state": "intervention", "reason": "cleanup_task_still_referenced", "cursor": cursor}
-            cursor.update({"stage": "claim_archives", "offset": 0})
-            return {"state": "in_progress", "cursor": cursor}
-        group_name = cleanup.get("group_name")
-        if not group_name:
-            cursor.update({"stage": "claim_archives", "offset": 0})
-            return {"state": "in_progress", "cursor": cursor}
-        if group_name:
-            group_data = read_group(cfg.shared_root, group_name)
-            revision = group_data.get("meta", {}).get("revision")
-            expected = cursor.get("group_revision")
-            if expected is None:
-                cursor["group_revision"] = revision
-            elif revision != expected:
-                cursor.update({"offset": 0, "group_revision": revision})
-                return {"state": "in_progress", "cursor": cursor}
-        directory = shared_paths(cfg.shared_root)["tasks"]
-        name, next_offset = _read_cleanup_child(directory, offset)
-        if name is None:
-            cursor.update({"stage": "claim_archives", "offset": 0})
-            return {"state": "in_progress", "cursor": cursor}
-        cursor["offset"] = next_offset
-        if name.endswith(".json"):
-            candidate = TaskRecord.from_dict(read_json(directory / name))
-            if (
-                candidate.task_id != task_id
-                and candidate.group_name == group_name
-                and task_id in candidate.depends_on_task_ids
-            ):
-                return {"state": "intervention", "reason": "cleanup_task_still_referenced", "cursor": cursor}
+        cursor.update({"stage": "claim_archives", "offset": 0})
         return {"state": "in_progress", "cursor": cursor}
 
     if stage == "claim_archives":
@@ -984,7 +912,7 @@ def _advance_cleanup_finalization_step(
                     }
                 )
                 return {"state": "in_progress", "cursor": cursor}
-        _finalize_cleanup_operation(cfg, operation, dependencies_checked=True)
+        _finalize_cleanup_operation(cfg, operation)
         finalized_path = locate_operation_path(cfg, "cleanup", task_id)
         if not finalized_path.exists():
             return {"state": "intervention", "reason": "cleanup_finalization_truth_missing", "cursor": cursor}

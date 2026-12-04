@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from qqtools.plugins.qexp.agent.bindings import REGISTRY_VERSION
 from qqtools.plugins.qexp.agent.context import MachineRuntime, MachineRuntimeUninitializedError
 from qqtools.plugins.qexp.agent.identity import MachineRuntimeIdentityError
 from qqtools.plugins.qexp.agent.setup import initialize_machine, initialize_project
@@ -93,10 +94,10 @@ def test_init_reports_scoped_inspection_for_missing_identity_with_residue(tmp_pa
 
     captured = capsys.readouterr()
     assert "existing runtime data" in captured.err
-    commands = [line[line.index("qexp ") :] for line in captured.err.splitlines() if "admin repair identity" in line]
+    commands = [line[line.index("qexp ") :] for line in captured.err.splitlines() if "admin check --identity" in line]
     assert any(
         shlex.split(command.strip("'."))
-        == ["qexp", "--machine-runtime-root", str(runtime.root), "admin", "repair", "identity", "--dry-run"]
+        == ["qexp", "--machine-runtime-root", str(runtime.root), "admin", "check", "--identity"]
         for command in commands
     )
     assert "project init" not in captured.err
@@ -125,7 +126,7 @@ def test_malformed_identity_is_not_uninitialized(tmp_path: Path, contents: bytes
             action()
         assert not isinstance(captured.value, MachineRuntimeUninitializedError)
         assert str(runtime.paths["identity"]) in str(captured.value)
-        assert "qexp admin repair identity --dry-run" in str(captured.value)
+        assert "qexp admin check --identity" in str(captured.value)
         assert "qexp init" not in str(captured.value)
         assert _snapshot(runtime.root) == before
 
@@ -158,7 +159,7 @@ def test_missing_identity_with_evidence_blocks_operations_and_initialization(
         assert main(["--machine-runtime-root", str(runtime.root), *command, "--format=json"]) == 1
         error = json.loads(capsys.readouterr().out)["error"]
         assert "existing runtime data" in error["message"]
-        assert "qexp admin repair identity --dry-run" in error["message"]
+        assert "qexp admin check --identity" in error["message"]
         assert "qexp init" not in error["message"]
         assert _snapshot(runtime.root) == before
 
@@ -184,7 +185,7 @@ def test_unreadable_identity_reports_access_failure_without_mutation(
                 action()
             assert "qexp init" not in str(captured.value)
             assert "access permissions" in str(captured.value)
-            assert "qexp admin repair identity --dry-run" in str(captured.value)
+            assert "qexp admin check --identity" in str(captured.value)
     assert _snapshot(runtime.root) == before
 
 
@@ -277,9 +278,7 @@ def test_archived_replacement_with_missing_identity_can_resume(tmp_path: Path) -
 
 
 def _diagnose(runtime: MachineRuntime, capsys: pytest.CaptureFixture[str]) -> tuple[int, dict[str, object]]:
-    exit_code = main(
-        ["--machine-runtime-root", str(runtime.root), "admin", "repair", "identity", "--dry-run", "--format=json"]
-    )
+    exit_code = main(["--machine-runtime-root", str(runtime.root), "admin", "check", "--identity", "--format=json"])
     return exit_code, json.loads(capsys.readouterr().out)
 
 
@@ -376,7 +375,7 @@ def test_identity_diagnosis_rejects_mutating_spelling_without_writes(
     output = capsys.readouterr()
 
     assert exit_code == 2
-    assert "automatic restoration is unavailable" in output.out + output.err
+    assert "identity" in output.out + output.err
     assert not runtime.root.exists()
 
 
@@ -413,7 +412,7 @@ def test_identity_diagnosis_reports_pending_replacement_without_restoring_archiv
     assert result["replacement_target"] == "gpu-2"
     assert _snapshot(runtime.root) == before
 
-    human_exit = main(["--machine-runtime-root", str(runtime.root), "admin", "repair", "identity", "--dry-run"])
+    human_exit = main(["--machine-runtime-root", str(runtime.root), "admin", "check", "--identity"])
     human = capsys.readouterr().out
     assert human_exit == 1
     assert "archived" in human
@@ -482,7 +481,7 @@ def test_identity_diagnosis_blocks_inconsistent_binding(tmp_path: Path, capsys: 
         runtime.paths["registry"],
         {
             "registry": {
-                "version": 1,
+                "version": REGISTRY_VERSION,
                 "revision": 1,
                 "bindings": [
                     {
@@ -517,7 +516,7 @@ def test_identity_diagnosis_blocks_binding_without_ownership_evidence(
         runtime.paths["registry"],
         {
             "registry": {
-                "version": 1,
+                "version": REGISTRY_VERSION,
                 "revision": 1,
                 "bindings": [
                     {
@@ -549,7 +548,7 @@ def test_identity_diagnosis_blocks_foreign_binding_root(tmp_path: Path, capsys: 
         runtime.paths["registry"],
         {
             "registry": {
-                "version": 1,
+                "version": REGISTRY_VERSION,
                 "revision": 1,
                 "bindings": [
                     {

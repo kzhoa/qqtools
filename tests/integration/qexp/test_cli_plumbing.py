@@ -94,7 +94,7 @@ def _setup_cli_workspace(
         initialize_machine(runtime_root, machine_name, agent_mode="on_demand")
         project_root.mkdir(parents=True, exist_ok=True)
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            init_code = main(["project", "init", str(project_root), "--machine", machine_name])
+            init_code = main(["project", "init", str(project_root)])
         assert init_code == 0
         register_projects(runtime_root, [project_root])
         cfg = load_root_config(project_root / ".qexp", machine_name=machine_name, runtime_root=runtime_root)
@@ -728,7 +728,10 @@ def test_new_log_commands_require_project_logs(tmp_path, monkeypatch, capsys):
     _submit_task(project, capsys, task_id=task_id)
     custom_log = tmp_path / "custom.log"
     custom_log.write_text("custom content", encoding="utf-8")
-    attempt = _write_attempt(cfg, task_id, 1, log_path=custom_log)
+    attempt = _write_attempt(cfg, task_id, 1)
+    # Simulate an unsupported historical reference on disk for read-only diagnosis.
+    attempt.process["log_references"] = [str(custom_log)]
+    attempt_path(cfg.shared_root, task_id, 1).write_text(json.dumps(attempt.to_dict()), encoding="utf-8")
     code, result, _ = _run_json(["task", "log-read", task_id, "-p", str(project)], capsys)
     assert code == 1
     assert result["error"]["code"] == "invalid_log_reference"

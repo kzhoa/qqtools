@@ -143,7 +143,6 @@ def test_equal_common_duplicates_normalize_and_conflicting_duplicates_fail(tmp_p
     ("section", "options"),
     [
         ("lease", ["--ttl-seconds", "90"]),
-        ("notifications", ["--enabled"]),
         ("progress", ["--interval-seconds", "45"]),
         ("tmux", ["--enabled"]),
         ("launch-handoff", ["--timeout-seconds", "20"]),
@@ -158,8 +157,6 @@ def test_project_config_mutations_require_verified_binding(
     argv = [
         "--project",
         str(cfg.shared_root),
-        "--machine",
-        cfg.machine_name,
         "--machine-runtime-root",
         str(machine_runtime),
         "config",
@@ -187,7 +184,7 @@ def test_agent_config_reset_rejects_without_resolving_a_project(tmp_path: Path, 
     assert not output.err
     error = json.loads(output.out)["error"]
     assert error["code"] == "invalid_argument"
-    assert "cannot be reset" in error["message"]
+    assert "agent" in error["message"]
 
 
 @pytest.mark.parametrize(

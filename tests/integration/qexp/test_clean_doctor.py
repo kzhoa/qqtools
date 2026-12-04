@@ -6,16 +6,17 @@ import pytest
 
 from qqtools.plugins.qexp import batch_submit, init_shared_root, submit
 from qqtools.plugins.qexp.commands import task as task_commands
-from qqtools.plugins.qexp.commands.cleanup import _advance_cleanup_local_step, clean, reconcile_cleanup_operations
+from qqtools.plugins.qexp.commands.cleanup import clean, reconcile_cleanup_operations
 from qqtools.plugins.qexp.commands.group import create_group, group_control, reconcile_group_cancel_operations
 from qqtools.plugins.qexp.commands.task import offer, retry
 from qqtools.plugins.qexp.config_types import RootConfig
 from qqtools.plugins.qexp.doctor import repair_metadata, repair_orphans, verify_integrity
 from qqtools.plugins.qexp.lease import ClockCapability
 from qqtools.plugins.qexp.runtime import submission as submission_runtime
-from qqtools.plugins.qexp.runtime.availability import migrate_legacy_deadline_indexes
 from qqtools.plugins.qexp.runtime.claims import reconcile_claim_archives
+from qqtools.plugins.qexp.runtime.cleanup_maintenance import _advance_cleanup_local_step
 from qqtools.plugins.qexp.runtime.locks import group_lock, task_lock
+from qqtools.plugins.qexp.runtime.operation_store import locate_operation_path
 from qqtools.plugins.qexp.runtime.paths import attempt_path, group_path, shared_paths, task_path
 from qqtools.plugins.qexp.runtime.process_evidence import ProcessEvidence
 from qqtools.plugins.qexp.runtime.records import SCHEMA_VERSION, new_id, utc_now
@@ -32,6 +33,7 @@ from qqtools.plugins.qexp.scheduler import (
     reconcile_running_tasks,
 )
 from tests.fixtures.qexp_legacy_ownership import persist_legacy_orphan
+from tests.helpers.qexp_discovery import discover_group, finish_group_cancel
 
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
 
@@ -104,13 +106,14 @@ def test_verify_integrity_accepts_valid_holder_bound_claim(tmp_path: Path, monke
 
 def test_verify_integrity_ignores_deadline_layout_marker(tmp_path: Path) -> None:
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
-    migrate_legacy_deadline_indexes(cfg)
+    marker = shared_paths(cfg.shared_root)["offer_deadlines_migration"]
+    atomic_replace(marker, {"offer_deadline_layout": {"version": 1}})
 
     result = verify_integrity(cfg)
     while not result["complete"]:
         result = verify_integrity(cfg)
 
-    assert shared_paths(cfg.shared_root)["offer_deadlines_migration"].exists()
+    assert read_json(marker) == {"offer_deadline_layout": {"version": 1}}
     assert result["healthy"] is True
 
 
@@ -232,12 +235,17 @@ def test_doctor_finalizes_committed_submission_group(tmp_path: Path, monkeypatch
         original_atomic_replace(path, value)
 
     monkeypatch.setattr(submission_runtime, "atomic_replace", fail_group_finalizer)
-    with pytest.raises(SubmissionFinalizationError, match="simulated Group finalizer failure"):
+    with pytest.raises(SubmissionFinalizationError, match="simulated Group finalizer failure") as failure:
         batch_submit(cfg, manifest, group="exp", idempotency_key="repair-finalizer")
 
     monkeypatch.setattr(submission_runtime, "atomic_replace", original_atomic_replace)
-    repaired = repair_metadata(cfg)
-    assert repaired["repaired"]
+    for _ in range(512):
+        repaired = repair_metadata(cfg)
+        if failure.value.operation_id in repaired["repaired"]:
+            break
+        assert repaired["outcome"] != "blocked", repaired
+    else:
+        raise AssertionError(f"Submission finalizer did not replay: {repaired}")
     group = read_json(group_path(cfg.shared_root, "exp"))
     assert group["group"]["pending_submission_commit"] is None
     assert group["group"]["next_membership_sequence"] == 2
@@ -576,19 +584,25 @@ def test_cleaned_event_is_written_only_after_shared_deletion_succeeds(tmp_path: 
     assert not any(event.get("event_type") == "task_cleaned" for event in events)
 
 
-def test_doctor_finishes_interrupted_cleanup_operation(tmp_path: Path):
+def test_doctor_finishes_interrupted_cleanup_operation(tmp_path: Path, monkeypatch):
+    from qqtools.plugins.qexp.runtime import cleanup_maintenance
+
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
     task = _failed_task(cfg)
     number = load_task(cfg, task.task_id).attempt_control["current_attempt_number"]
     attempt_file = attempt_path(cfg.shared_root, task.task_id, number)
-    attempt_data = read_json(attempt_file)
-    clean(cfg, task_id=task.task_id)
-    atomic_replace(attempt_file, attempt_data)
+    original_rmtree = cleanup_maintenance.shutil.rmtree
+
+    def interrupt_attempt_removal(path, *args, **kwargs):
+        if path == attempt_file.parent:
+            raise OSError("interrupted cleanup")
+        return original_rmtree(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cleanup_maintenance.shutil, "rmtree", interrupt_attempt_removal)
+        with pytest.raises(OSError, match="interrupted cleanup"):
+            clean(cfg, task_id=task.task_id)
     cleanup_path = cfg.shared_root / "operations" / "cleanup" / f"{task.task_id}.json"
-    cleanup_data = read_json(cleanup_path)
-    cleanup_data["cleanup"]["state"] = "preparing"
-    cleanup_data["cleanup"]["completed_at"] = None
-    atomic_replace(cleanup_path, cleanup_data)
     codes = {issue["code"] for issue in verify_integrity(cfg)["issues"]}
     assert "cleanup_operation_incomplete" in codes
     assert "cleaned_task_attempt_residual" in codes
@@ -611,7 +625,9 @@ def test_group_prelaunch_cancellation_archives_claim(tmp_path: Path):
     attempt = claim_task(cfg, task.task_id, [0])
     assert attempt is not None
 
-    group_control(cfg, "exp", "cancel")
+    discover_group(cfg, "exp")
+    operation = group_control(cfg, "exp", "cancel")["cancellation_operation"]
+    finish_group_cancel(cfg, "exp", operation["operation_id"])
 
     archive = read_json(
         cfg.shared_root / "claims" / "archive" / task.task_id / f"{attempt.current_fencing_token}.json"
@@ -651,26 +667,21 @@ def test_claim_archive_io_failure_does_not_block_terminal_task(tmp_path: Path, m
 
 def test_missing_group_barrier_remains_blocked_during_reconciliation(tmp_path: Path):
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
-    create_group(cfg, "exp")
-    submit(cfg, ["echo", "ok"], group="exp")
+    task = _failed_task(cfg, group="exp")
     group = group_control(cfg, "exp", "cancel")
     operation_id = group["cancellation_operation"]["operation_id"]
     path = group_path(cfg.shared_root, "exp")
     data = read_json(path)
     data["group"]["cancellation_barriers"] = []
     atomic_replace(path, data)
-    operation_path = cfg.shared_root / "operations" / "group-control" / f"{operation_id}.json"
-    operation = read_json(operation_path)
-    operation["group_control"]["state"] = "blocked"
-    operation["group_control"]["blocked_reason"] = "cancellation_barrier_missing"
-    atomic_replace(operation_path, operation)
     reconcile_group_cancel_operations(cfg)
+    operation_path = locate_operation_path(cfg, "group_control", operation_id)
     control = read_json(operation_path)["group_control"]
     assert control["state"] == "blocked"
-    assert control["blocked_reason"] == "cancellation_barrier_missing"
-    task_id = next(iter((cfg.shared_root / "tasks").glob("*.json"))).stem
-    preview = clean(cfg, task_id=task_id, dry_run=True)
-    assert preview["skipped"][task_id] == [f"group_control_barrier_missing:{operation_id}"]
+    assert control["blocked_reason"] == "cancellation_barrier_mismatch"
+    assert "cancellation_operation_barrier_missing" in {issue["code"] for issue in verify_integrity(cfg)["issues"]}
+    preview = clean(cfg, task_id=task.task_id, dry_run=True)
+    assert preview["skipped"][task.task_id] == [f"group_control_barrier_missing:{operation_id}"]
 
 
 def test_doctor_detects_claim_attempt_token_mismatch(tmp_path: Path):
@@ -688,7 +699,8 @@ def test_doctor_detects_claim_attempt_token_mismatch(tmp_path: Path):
 
 def test_doctor_reports_corrupt_cross_truth_without_crashing(tmp_path: Path):
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
-    (cfg.shared_root / "groups" / "broken.json").write_text("{", encoding="utf-8")
+    create_group(cfg, "broken")
+    group_path(cfg.shared_root, "broken").write_text("{", encoding="utf-8")
     codes = {issue["code"] for issue in verify_integrity(cfg)["issues"]}
     assert "group_invalid" in codes
 

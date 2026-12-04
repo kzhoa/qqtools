@@ -379,30 +379,6 @@ def _render_upgrade_repair(result: Mapping[str, Any], presentation: Mapping[str,
     )
 
 
-def _render_schema6(result: Mapping[str, Any], _presentation: Mapping[str, object]) -> str:
-    preferred = (
-        ("Action", result.get("action")),
-        ("Outcome", result.get("outcome")),
-        ("Phase", result.get("phase")),
-        ("Project", result.get("project")),
-        ("Source schema", result.get("source_schema", result.get("from_schema"))),
-        ("Target schema", result.get("target_schema", result.get("to_schema"))),
-        ("Activation ID", result.get("activation_id")),
-        ("Participants", result.get("participants")),
-        ("Attested machines", sorted(result["attestations"]) if "attestations" in result else None),
-        ("Capabilities", result.get("capabilities")),
-        ("Blockers", result.get("blockers")),
-        ("Destructive boundary", result.get("destructive_boundary")),
-        ("Reason", result.get("reason")),
-        ("Next action", result.get("next_action")),
-        ("Error", result.get("error")),
-    )
-    rendered = _details(preferred)
-    if rendered:
-        return rendered
-    return _details(tuple((str(label).replace("_", " ").capitalize(), value) for label, value in result.items()))
-
-
 def _render_doctor(result: Mapping[str, Any], _presentation: Mapping[str, object]) -> str:
     if "repaired" in result or "blocked" in result:
         scope = result.get("scope", {})
@@ -599,11 +575,6 @@ def _validate_upgrade_repair(result: Any) -> None:
         _required(value, key, "upgrade-repair payload")
 
 
-def _validate_schema6_upgrade(result: Any) -> None:
-    value = _mapping(result, "schema6-upgrade payload")
-    _required(value, "phase", "schema6-upgrade payload")
-
-
 def _validate_doctor_verify(result: Any) -> None:
     value = _mapping(result, "doctor-verify payload")
     for key in ("schema_version", "tasks_checked", "issues", "complete", "healthy"):
@@ -693,7 +664,6 @@ CONTRACTS = {
     OutputKind.UPGRADE_ADVANCE: OutputContract(_validate_upgrade_advance, _render_upgrade_advance),
     OutputKind.UPGRADE_PROJECT: OutputContract(_validate_upgrade_project, _render_upgrade_project),
     OutputKind.UPGRADE_REPAIR: OutputContract(_validate_upgrade_repair, _render_upgrade_repair),
-    OutputKind.SCHEMA6_UPGRADE: OutputContract(_validate_schema6_upgrade, _render_schema6),
     OutputKind.DOCTOR_VERIFY: OutputContract(_validate_doctor_verify, _render_doctor),
     OutputKind.DOCTOR_REPAIR: OutputContract(_validate_doctor_repair, _render_doctor),
     OutputKind.CLEAN: OutputContract(_validate_clean, _render_clean),

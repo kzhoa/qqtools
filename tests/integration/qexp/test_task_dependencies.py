@@ -305,7 +305,7 @@ def test_dependency_edits_require_activated_dependency_capability(tmp_path: Path
     schema["schema"]["required_capabilities"].remove("task-dependencies-v1")
     atomic_replace(schema_path, schema)
 
-    with pytest.raises(ValueError, match="activated task-dependencies-v1"):
+    with pytest.raises(RuntimeError, match="task-dependencies-v1"):
         edit_dependencies(cfg, child.task_id, [parent.task_id])
 
 
@@ -343,7 +343,7 @@ def test_legacy_dependency_submission_replay_is_rejected(tmp_path: Path) -> None
     ).hexdigest()
     atomic_replace(operation_path, operation)
 
-    with pytest.raises(RuntimeError, match="predates the canonical task-dependencies-v1 protocol"):
+    with pytest.raises(RuntimeError, match="missing required fields: depends_on_task_ids"):
         submission_runtime.submit_specs(cfg, specs, group_name="experiment", idempotency_key="legacy-key")
 
 

@@ -5,7 +5,6 @@ import math
 from collections import Counter
 from dataclasses import replace
 from datetime import datetime, timezone
-from pathlib import Path
 
 import pytest
 
@@ -187,13 +186,11 @@ def test_vanished_entry_and_directory_do_not_prevent_wraparound_discovery(scanne
     assert list(scan.iter_due_deadline_paths(cfg, limit=1)) == [target]
 
 
-@pytest.mark.parametrize("obsolete", [1, 2, 99, "corrupt"])
-def test_obsolete_cursor_restarts_bounded_without_rebuilding_indexes(scanner, monkeypatch, obsolete):
-    # QQTOOLS-COMPAT-0020: old lexical/home-only directory checkpoints reset.
+def test_malformed_cursor_restarts_bounded_without_rebuilding_indexes(scanner, monkeypatch):
     cfg, root, bucket = scanner
     target = _entry(root / "other-home" / bucket / "due.json")
     cursor = local_paths(cfg.runtime_root)["maintenance_cursors"] / "offer_deadlines.json"
-    atomic_replace(cursor, {"offer_deadline_cursor": {"version": obsolete, "bucket_offset": 999999}})
+    atomic_replace(cursor, {"offer_deadline_cursor": {"version": 3, "home_offset": -1}})
     calls = _ordered_reader(monkeypatch)
     assert list(scan.iter_due_deadline_paths(cfg, limit=1)) == [target]
     assert len(calls) == 3

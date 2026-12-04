@@ -8,7 +8,7 @@ import pytest
 
 from qqtools.plugins.qexp.runtime.group_discovery import coverage as coverage_module
 from qqtools.plugins.qexp.runtime.group_discovery.coverage import GroupCoverage
-from qqtools.plugins.qexp.runtime.group_discovery.service import publish_submission_debt
+from qqtools.plugins.qexp.runtime.group_discovery.discovery import publish_submission_debt
 from tests.helpers.qexp_discovery import confirmed_source, isolated_group
 
 pytestmark = pytest.mark.integration

@@ -12,13 +12,18 @@ from typing import Any, Iterable
 from ...config_types import RootConfig
 from ...runtime.locks import exclusive, schema_lock
 from ...runtime.paths import shared_paths
+from ...runtime.protocol_compatibility import (
+    GROUP_SERVICE_CAPABILITY,
+    GROUP_WORKING_SET_CAPABILITY,
+    REGISTRATION_REPLACEMENT_CAPABILITY,
+    STANDARD_ATTEMPT_LOGS_CAPABILITY,
+    TASK_DEPENDENCIES_V2_CAPABILITY,
+)
 from ...runtime.records import utc_now
 from ...runtime.store import atomic_replace, migration_json_io_guard, read_json
 from ...upgrade_progress import _accepted_progress_pair, semantic_delta, validate_progress_evidence
-from .attempt_logs import StandardAttemptLogsMigration
 from .contracts import (
     DeterministicUpgradeError,
-    MigrationPhase,
     MigrationPlugin,
     MigrationSpec,
     PhaseResult,
@@ -28,13 +33,19 @@ from .contracts import (
     UpgradeSliceBudget,
     UpgradeStorage,
 )
-from .group_service import GroupServiceMigration
-from .group_working_set import GroupWorkingSetMigration
-from .production import UpgradeJournalMigration
-from .registration_v3 import RegistrationV3Migration
-from .task_dependencies_v2 import TaskDependenciesV2Migration
+from .production import UPGRADE_JOURNAL_CAPABILITY
 
 UPGRADE_JOURNAL_VERSION = 1
+_BRIDGE_MIGRATIONS = frozenset(
+    {
+        UPGRADE_JOURNAL_CAPABILITY,
+        GROUP_SERVICE_CAPABILITY,
+        GROUP_WORKING_SET_CAPABILITY,
+        REGISTRATION_REPLACEMENT_CAPABILITY,
+        TASK_DEPENDENCIES_V2_CAPABILITY,
+        STANDARD_ATTEMPT_LOGS_CAPABILITY,
+    }
+)
 UPGRADE_STATES = frozenset(
     {
         "idle",
@@ -87,6 +98,9 @@ class MigrationRegistry:
     def _compile(self) -> tuple[str, ...]:
         """Reject invalid dependency declarations and precompute a stable execution order."""
         names = set(self._plugins)
+        retired = names & _BRIDGE_MIGRATIONS
+        if retired:
+            raise ValueError(f"historical migration names are reserved: {sorted(retired)}")
         for name, plugin in self._plugins.items():
             spec = plugin.spec
             if name in spec.dependencies or name in spec.conflicts:
@@ -113,16 +127,7 @@ class MigrationRegistry:
         return tuple(ordered)
 
 
-DEFAULT_MIGRATIONS = MigrationRegistry(
-    [
-        UpgradeJournalMigration(),
-        GroupServiceMigration(),
-        GroupWorkingSetMigration(),
-        RegistrationV3Migration(),
-        TaskDependenciesV2Migration(),
-        StandardAttemptLogsMigration(),
-    ]
-)
+DEFAULT_MIGRATIONS = MigrationRegistry()
 
 
 def register_migration(plugin: MigrationPlugin) -> None:
@@ -303,12 +308,13 @@ def _project_id(cfg: RootConfig) -> str:
     return value
 
 
-def _load_journal(cfg: RootConfig) -> dict[str, Any] | None:
+def _load_journal(cfg: RootConfig, registry: MigrationRegistry | None) -> dict[str, Any] | None:
     path = _journal_path(cfg)
-    if not path.exists():
+    try:
+        value = read_json(path)
+    except FileNotFoundError:
         return None
-    value = read_json(path)
-    upgrade = value.get("upgrade")
+    upgrade = value.get("upgrade") if isinstance(value, dict) else None
     if (
         not isinstance(upgrade, dict)
         or upgrade.get("version") != UPGRADE_JOURNAL_VERSION
@@ -318,23 +324,43 @@ def _load_journal(cfg: RootConfig) -> dict[str, Any] | None:
         raise DeterministicUpgradeError(f"qexp upgrade journal is malformed: {path}")
     if upgrade.get("project_id") != _project_id(cfg):
         raise DeterministicUpgradeError("qexp upgrade journal targets a different project")
+    migrations = upgrade["migrations"]
     bridge = upgrade.pop("standard_attempt_log_migration", None)
     if bridge is not None:
-        name = StandardAttemptLogsMigration.spec.name
-        if not isinstance(bridge, dict) or bridge.get("name") != name or name in upgrade["migrations"]:
+        if (
+            not isinstance(bridge, dict)
+            or bridge.get("name") != STANDARD_ATTEMPT_LOGS_CAPABILITY
+            or STANDARD_ATTEMPT_LOGS_CAPABILITY in migrations
+        ):
             raise DeterministicUpgradeError("malformed bridge migration checkpoint")
-        upgrade["migrations"][name] = bridge
+        migrations[STANDARD_ATTEMPT_LOGS_CAPABILITY] = bridge
+    installed = None if registry is None else {plugin.spec.name for plugin in registry.values()}
+    for name, item in migrations.items():
+        if not isinstance(item, dict) or item.get("name") != name:
+            raise DeterministicUpgradeError(f"qexp upgrade journal entry {name!r} is malformed: {path}")
+        if name in _BRIDGE_MIGRATIONS:
+            if item.get("state") == "completed" and not item.get("in_flight"):
+                continue
+        elif installed is None or name in installed:
+            continue
+        raise DeterministicUpgradeError(
+            f"Migration {name!r} in state {item.get('state')!r} is unsupported by this qqtools version. "
+            "Complete historical migrations with the released qqtools 1.3.35 bridge before upgrading."
+        )
     return value
+
+
+def validate_terminal_bridge_journal(cfg: RootConfig) -> None:
+    """Reject unfinished bridge entries while leaving custom entries to their coordinator."""
+    _load_journal(cfg, None)
 
 
 def _save_journal(cfg: RootConfig, journal: dict[str, Any]) -> None:
     journal["upgrade"]["revision"] = int(journal["upgrade"].get("revision", 0)) + 1
     journal["upgrade"]["updated_at"] = utc_now()
-    # Released coordinators preserve extension fields but resolve every key in
-    # migrations. One atomic journal keeps their cursors, pause and repair
-    # authoritative even when new historical work appears during rollout.
+    # Preserve the bridge's durable format when future migrations update the journal.
     upgrade = journal["upgrade"]
-    name = StandardAttemptLogsMigration.spec.name
+    name = STANDARD_ATTEMPT_LOGS_CAPABILITY
     if name in upgrade["migrations"]:
         migrations = dict(upgrade["migrations"])
         bridge = migrations.pop(name)
@@ -441,30 +467,8 @@ def _status_from_journal(cfg: RootConfig, journal: dict[str, Any] | None) -> dic
 
 
 def pending_upgrade_requires_completion(status: dict[str, Any]) -> bool:
-    """Return whether pending upgrade work must finish before agent idle exit.
-
-    Healthy ``group-service-v1`` activation is resumable maintenance with a
-    supported legacy path.  It may continue on a later normal agent start.
-    Missing, damaged, paused, or other pending migrations retain the existing
-    fail-closed residency and recovery-admission behavior.
-    """
-
-    if not status.get("pending"):
-        return False
-    if (
-        status.get("state") in {"inaccessible", "repair_required", "paused", "pause_pending"}
-        or status.get("admission_blocked")
-        or status.get("migration_blocked")
-    ):
-        return True
-    migrations = status.get("migrations")
-    if not isinstance(migrations, list):
-        return True
-    pending = [item for item in migrations if isinstance(item, dict) and item.get("state") != "completed"]
-    if not pending or any(isinstance(item.get("error"), str) for item in pending):
-        return True
-    names = {item.get("name") for item in pending}
-    return not names or not names.issubset({"group-service-v1"})
+    """Return whether upgrade work must finish before agent idle exit."""
+    return bool(status.get("pending"))
 
 
 class UpgradeCoordinator:
@@ -481,9 +485,18 @@ class UpgradeCoordinator:
         self.registry = registry or DEFAULT_MIGRATIONS
         self.holder_id = holder_id or uuid.uuid4().hex
 
+    def _validate_mutation_root(self) -> None:
+        if self.registry is DEFAULT_MIGRATIONS:
+            from ...layout import validate_root_contract
+
+            try:
+                validate_root_contract(self.cfg)
+            except RuntimeError as exc:
+                raise DeterministicUpgradeError(str(exc)) from exc
+
     def status(self) -> dict[str, Any]:
         try:
-            journal = _load_journal(self.cfg)
+            journal = _load_journal(self.cfg, self.registry)
             status = _status_from_journal(self.cfg, journal)
             if journal is not None:
                 drifted = self._completed_migrations_with_drift(journal)
@@ -511,21 +524,6 @@ class UpgradeCoordinator:
                     if (protocol in plugin.spec.compatible_readers or protocol == plugin.spec.source_protocol)
                     and _is_applicable(plugin, self.cfg, for_status=True)
                 ]
-            # The coordinated cutover must be visible to read-only machine
-            # status before its first advance, including on roots with an
-            # already completed journal for earlier protocols.
-            if not status["pending"]:
-                known = {item["name"] for item in status["migrations"]}
-                for plugin in self.registry.values():
-                    if not isinstance(plugin, GroupWorkingSetMigration) or plugin.spec.name in known:
-                        continue
-                    if _is_applicable(plugin, self.cfg, for_status=True):
-                        status.update(
-                            state="waiting",
-                            phase=plugin.spec.phases[0],
-                            pending=True,
-                            target_protocol=plugin.spec.target_protocol,
-                        )
             return status
         except OSError as exc:
             # A registered root can be temporarily unavailable. Preserve that distinction so
@@ -573,7 +571,8 @@ class UpgradeCoordinator:
 
     def discover(self) -> dict[str, Any]:
         """Discover under nonblocking exclusion; a busy Project remains pending."""
-        before_status = _status_from_journal(self.cfg, _load_journal(self.cfg))
+        self._validate_mutation_root()
+        before_status = _status_from_journal(self.cfg, _load_journal(self.cfg, self.registry))
         with exclusive(_upgrade_lock_path(self.cfg), blocking=False) as acquired:
             if not acquired:
                 return self._upgrade_lock_missed(before_status)
@@ -581,9 +580,8 @@ class UpgradeCoordinator:
 
     def _discover_locked(self) -> dict[str, Any] | None:
         """Recheck and discover while the caller holds Project upgrade exclusion."""
-        current = _load_journal(self.cfg)
+        current = _load_journal(self.cfg, self.registry)
         if current is not None:
-            current = self._reconcile_historical_terminal_state(current)
             upgrade = current["upgrade"]
             drifted = self._completed_migrations_with_drift(current)
             known_names = set(upgrade["migrations"])
@@ -592,14 +590,6 @@ class UpgradeCoordinator:
                 for plugin in self.registry.values()
                 if plugin.spec.name not in known_names and _is_applicable(plugin, self.cfg)
             ]
-            if (
-                drifted
-                or upgrade["pause"].get("state")
-                or upgrade.get("repair")
-                or any(item.get("state") != "completed" for item in upgrade["migrations"].values())
-                or any(not isinstance(plugin, StandardAttemptLogsMigration) for plugin in additions)
-            ):
-                additions = [plugin for plugin in additions if not isinstance(plugin, StandardAttemptLogsMigration)]
             if additions or drifted:
                 for name in drifted:
                     item = upgrade["migrations"][name]
@@ -622,8 +612,6 @@ class UpgradeCoordinator:
                 continue
             if _is_applicable(plugin, self.cfg):
                 applicable.append(plugin)
-        if any(not isinstance(plugin, StandardAttemptLogsMigration) for plugin in applicable):
-            applicable = [plugin for plugin in applicable if not isinstance(plugin, StandardAttemptLogsMigration)]
         if not applicable:
             return None
         journal = _empty_journal(self.cfg)
@@ -635,7 +623,7 @@ class UpgradeCoordinator:
     def _upgrade_lock_missed(self, before_status: dict[str, Any]) -> dict[str, Any]:
         """Reread once without writing or claiming undiscovered work is complete."""
         try:
-            reread = _load_journal(self.cfg)
+            reread = _load_journal(self.cfg, self.registry)
             after_status = _status_from_journal(self.cfg, reread)
         except (OSError, KeyError, TypeError, ValueError, UpgradeError) as exc:
             return _with_invocation(self._error_status_without_read(exc), contended_lock="upgrade")
@@ -651,92 +639,14 @@ class UpgradeCoordinator:
             observed_progress=semantic_delta(before_status, after_status) is not None,
         )
 
-    def _reconcile_historical_terminal_state(self, journal: dict[str, Any]) -> dict[str, Any]:
-        """Reconcile a plugin-proven failure while Project upgrade exclusion is held."""
-        active = self._next_active(journal["upgrade"])
-        if active is None or active.get("state") != "repair_required":
-            return journal
-        current = _load_journal(self.cfg)
-        if current is None:
-            return journal
-        upgrade = current["upgrade"]
-        active = self._next_active(upgrade)
-        if (
-            active is None
-            or active.get("state") != "repair_required"
-            or any(item.get("in_flight") for item in upgrade["migrations"].values())
-            or upgrade.get("repair") is not None
-            or upgrade["pause"].get("state") is not None
-            or _load_pause_intent(self.cfg) is not None
-        ):
-            return current
-        plugin = self.registry.get(active["name"])
-        if not self._prerequisites_satisfied(upgrade, plugin.spec):
-            return current
-        with schema_lock(self.cfg.shared_root, blocking=False) as has_schema_lock:
-            if not has_schema_lock:
-                return current
-            can_retry = False
-            try:
-                with migration_json_io_guard():
-                    context = self._context(current, active)
-                    can_retry = plugin.can_retry_historical_failure(context)
-                    if not can_retry:
-                        can_reconcile = plugin.can_reconcile_terminal_state(context)
-            except (OSError, RuntimeError, ValueError, KeyError, TypeError, UpgradeError):
-                return current
-            if can_retry:
-                if _load_pause_intent(self.cfg) is not None:
-                    return current
-                previous_error = active.get("error")
-                active.update(
-                    {
-                        "state": "runnable",
-                        "in_flight": False,
-                        "error": None,
-                        "blocker": None,
-                        "next_retry_at": None,
-                        "next_probe_at": None,
-                        "admission_blocked": False,
-                        "fence_token": int(active.get("fence_token", 0)) + 1,
-                        "holder_id": self.holder_id,
-                        "historical_retry": {
-                            "error": str(previous_error)[:512],
-                            "reconciled_at": utc_now(),
-                        },
-                    }
-                )
-                _save_journal(self.cfg, current)
-                return current
-            if not can_reconcile or _load_pause_intent(self.cfg) is not None:
-                return current
-            previous_error = active.get("error")
-            active.update(
-                {
-                    "state": "completed",
-                    "phase": plugin.spec.phases[-1],
-                    "phase_index": len(plugin.spec.phases) - 1,
-                    "completed_at": utc_now(),
-                    "fence_token": int(active.get("fence_token", 0)) + 1,
-                    "holder_id": self.holder_id,
-                    "error": None,
-                    "blocker": None,
-                    "next_retry_at": None,
-                    "next_probe_at": None,
-                    "admission_blocked": False,
-                    "detail": {"terminal_state_reconciled": True, "historical_error": previous_error},
-                }
-            )
-            _save_journal(self.cfg, current)
-        return current
-
     def advance(self, *, force_retry: bool = False, continuation: tuple[str, str] | None = None) -> dict[str, Any]:
         """Attempt one bounded slice, optionally matching a runnable migration name and phase.
 
         A continuation requires both deadlines to be due, even with force_retry.
         """
         try:
-            before_status = _status_from_journal(self.cfg, _load_journal(self.cfg))
+            self._validate_mutation_root()
+            before_status = _status_from_journal(self.cfg, _load_journal(self.cfg, self.registry))
         except (OSError, KeyError, TypeError, ValueError, UpgradeError) as exc:
             return _with_invocation(self._error_status(exc))
         with exclusive(_upgrade_lock_path(self.cfg), blocking=False) as has_upgrade_lock:
@@ -781,7 +691,7 @@ class UpgradeCoordinator:
         if not isinstance(reason, str) or not reason.strip():
             raise ValueError("pause reason must be a non-empty string")
         discovery = self.discover()
-        journal = _load_journal(self.cfg)
+        journal = _load_journal(self.cfg, self.registry)
         if journal is None and not discovery.get("pending"):
             raise ValueError("no migration is pending for this project")
         _save_pause_intent(self.cfg, reason=reason)
@@ -794,7 +704,7 @@ class UpgradeCoordinator:
                     "migration_blocked": True,
                     "blockers": ["coordinator_busy"],
                 }
-            journal = _load_journal(self.cfg) or self._discover_locked()
+            journal = _load_journal(self.cfg, self.registry) or self._discover_locked()
             if journal is None:
                 _clear_pause_intent(self.cfg)
                 raise ValueError("no migration is pending for this project")
@@ -810,6 +720,7 @@ class UpgradeCoordinator:
         return _status_from_journal(self.cfg, journal)
 
     def inspect_repair(self, target: str) -> dict[str, Any]:
+        self._validate_mutation_root()
         journal, plugin, item = self._repair_context(target)
         context = self._context(journal, item)
         with migration_json_io_guard():
@@ -832,7 +743,7 @@ class UpgradeCoordinator:
         with exclusive(_upgrade_lock_path(self.cfg)) as acquired:
             if not acquired:
                 raise TransientUpgradeError("repair coordinator is busy")
-            current = _load_journal(self.cfg)
+            current = _load_journal(self.cfg, self.registry)
             if current is None or current["upgrade"].get("revision") != repair["plan"]["journal_revision"] - 1:
                 raise ValueError("repair plan became stale while it was being prepared")
             current["upgrade"]["repair"] = repair
@@ -840,6 +751,7 @@ class UpgradeCoordinator:
         return repair
 
     def apply_repair(self, repair_id: str) -> dict[str, Any]:
+        self._validate_mutation_root()
         with exclusive(_upgrade_lock_path(self.cfg), blocking=False) as acquired:
             if not acquired:
                 raise TransientUpgradeError("repair coordinator is busy")
@@ -889,6 +801,7 @@ class UpgradeCoordinator:
         return repair
 
     def validate_repair(self, repair_id: str) -> dict[str, Any]:
+        self._validate_mutation_root()
         with exclusive(_upgrade_lock_path(self.cfg), blocking=False) as acquired:
             if not acquired:
                 raise TransientUpgradeError("repair coordinator is busy")
@@ -918,10 +831,11 @@ class UpgradeCoordinator:
             return repair
 
     def resume(self) -> dict[str, Any]:
+        self._validate_mutation_root()
         with exclusive(_upgrade_lock_path(self.cfg), blocking=False) as acquired:
             if not acquired:
                 raise TransientUpgradeError("upgrade coordinator is busy")
-            journal = _load_journal(self.cfg)
+            journal = _load_journal(self.cfg, self.registry)
             if journal is None:
                 raise ValueError("no migration is pending for this project")
             repair = journal["upgrade"].get("repair")
@@ -1209,7 +1123,7 @@ class UpgradeCoordinator:
         """Return completed migrations whose durable terminal invariant no longer holds."""
         drifted: list[str] = []
         for name, item in journal["upgrade"]["migrations"].items():
-            if item.get("state") != "completed":
+            if name in _BRIDGE_MIGRATIONS or item.get("state") != "completed":
                 continue
             plugin = self.registry.get(name)
             try:
@@ -1246,7 +1160,7 @@ class UpgradeCoordinator:
         return all(migrations.get(name, {}).get("state") in {None, "completed"} for name in spec.conflicts)
 
     def _repair_context(self, target: str | None = None) -> tuple[dict[str, Any], MigrationPlugin, dict[str, Any]]:
-        journal = _load_journal(self.cfg)
+        journal = _load_journal(self.cfg, self.registry)
         if journal is None:
             raise ValueError("no migration is pending for this project")
         migrations = journal["upgrade"]["migrations"]
@@ -1268,6 +1182,8 @@ class UpgradeCoordinator:
     def _error_status(self, exc: Exception) -> dict[str, Any]:
         status = self.status()
         status["state"] = "repair_required"
+        status["pending"] = True
+        status["can_run"] = False
         status["migration_blocked"] = True
         status["admission_blocked"] = True
         status["blockers"] = [str(exc)]
@@ -1341,7 +1257,7 @@ def upgrade_journal_path(cfg: RootConfig) -> Path:
 
 def load_upgrade_journal(cfg: RootConfig) -> dict[str, Any] | None:
     """Load the validated project journal without scanning historical work records."""
-    return _load_journal(cfg)
+    return _load_journal(cfg, DEFAULT_MIGRATIONS)
 
 
 __all__ = [
@@ -1352,4 +1268,5 @@ __all__ = [
     "upgrade_journal_path",
     "load_upgrade_journal",
     "register_migration",
+    "validate_terminal_bridge_journal",
 ]

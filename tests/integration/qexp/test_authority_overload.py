@@ -7,6 +7,7 @@ import pytest
 
 from qqtools.plugins.qexp import authority, authority_work, init_shared_root, lease, scheduler, submit
 from qqtools.plugins.qexp.authority import AuthoritySupervisor
+from qqtools.plugins.qexp.layout import shared_attempt_log_path
 from qqtools.plugins.qexp.lease import ClockCapability
 from qqtools.plugins.qexp.runtime import records
 from qqtools.plugins.qexp.runtime.paths import attempt_path, local_paths
@@ -55,6 +56,7 @@ def test_durable_owners_survive_saturated_discovery_and_clock_loss(
         attempt = scheduler.claim_task(cfg, task.task_id, [number])
         assert attempt is not None and attempt.authority_mode == mode
         assert scheduler.authorize_launch(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token)
+        shared_attempt_log_path(cfg, task.task_id, attempt.attempt_id).touch()
         claim = load_task(cfg, task.task_id).claim_control["active_claim"]
         attempt.authority_mode = claim["authority_mode"]
         assert attempt.authority_mode == "holder_bound"
@@ -114,6 +116,7 @@ def test_durable_owners_survive_saturated_discovery_and_clock_loss(
                 )
                 assert attempt is not None
                 assert scheduler.authorize_launch(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token)
+                shared_attempt_log_path(cfg, task.task_id, attempt.attempt_id).touch()
                 claim = load_task(cfg, task.task_id).claim_control["active_claim"]
                 registration = {
                     "protocol_version": 1,

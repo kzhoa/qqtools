@@ -103,7 +103,14 @@ def test_confirmed_termination_without_exit_observation_finalizes(tmp_path: Path
     atomic_replace(paths["processes"] / f"{attempt.attempt_id}.json", {"process": process})
     atomic_replace(
         paths["termination_decisions"] / attempt.attempt_id / "decision.json",
-        {"termination_decision": {"state": "sigkill_sent", "decision_id": "decision"}},
+        {
+            "termination_decision": {
+                "state": "sigkill_sent",
+                "decision_id": "decision",
+                "authority_outcome": "cancellation_requested",
+                "reason": "cancellation_requested",
+            }
+        },
     )
     monkeypatch.setattr(
         "qqtools.plugins.qexp.authority.send_signals",
@@ -242,12 +249,14 @@ def test_read_logs_uses_attempt_log_written_by_runner(tmp_path: Path, monkeypatc
     assert not orphan_observation.exists()
 
 
-def test_read_logs_prefers_persisted_attempt_log_reference(tmp_path: Path):
+def test_read_logs_reads_canonical_attempt_log_reference(tmp_path: Path):
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
     task = submit(cfg, ["echo", "ok"])
     attempt = claim_task(cfg, task.task_id, [0])
     assert attempt is not None
-    referenced_log = tmp_path / "shared-visible.log"
+    from qqtools.plugins.qexp.layout import shared_attempt_log_path
+
+    referenced_log = shared_attempt_log_path(cfg, task.task_id, attempt.attempt_id)
     referenced_log.write_text("persisted reference\n", encoding="utf-8")
     path = attempt_path(cfg.shared_root, task.task_id, attempt.attempt_number)
     data = read_json(path)

@@ -1,5 +1,6 @@
 """Runner launch reads only the Attempt identified by its authorized claim."""
 
+import json
 import os
 from pathlib import Path
 from types import SimpleNamespace
@@ -80,7 +81,7 @@ def test_runner_reads_one_attempt_without_history_enumeration(tmp_path, monkeypa
 def test_runner_rejects_mismatched_direct_attempt_before_intent_or_spawn(tmp_path, field):
     cfg, task, attempt, value = prepared(tmp_path)
     value["attempt"][field] = 2 if field == "attempt_number" else "another-identity"
-    atomic_replace(attempt_path(cfg.shared_root, task.task_id, 1), value)
+    attempt_path(cfg.shared_root, task.task_id, 1).write_text(json.dumps(value))
 
     def forbidden(*args, **kwargs):
         pytest.fail("mismatched direct Attempt launched a workload")

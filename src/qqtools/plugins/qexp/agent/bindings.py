@@ -12,8 +12,6 @@ from ..layout import load_machine_record, load_root_config
 
 REGISTRY_VERSION = 2
 RECOVERY_REGISTRY_VERSION = 3
-# QQTOOLS-COMPAT-0024: source registry envelopes remain readable for local preparation.
-SOURCE_REGISTRY_VERSION = 1
 
 
 class MachineRegistryError(RuntimeError):
@@ -163,7 +161,7 @@ def decode_registry(value: dict[str, Any]) -> tuple[int, tuple[ProjectBinding, .
     if (
         not isinstance(registry, dict)
         or type(registry.get("version")) is not int
-        or registry["version"] not in {SOURCE_REGISTRY_VERSION, REGISTRY_VERSION, RECOVERY_REGISTRY_VERSION}
+        or registry["version"] not in {REGISTRY_VERSION, RECOVERY_REGISTRY_VERSION}
     ):
         raise MachineRegistryError("machine registry is malformed or unsupported.")
     revision = registry.get("revision")

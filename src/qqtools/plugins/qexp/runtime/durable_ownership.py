@@ -1,13 +1,7 @@
 """Task-first durable ownership transitions for active qexp Attempts.
 
-An authorization or exact running-process adoption changes the shared Task
-before its companion Attempt.  The receipt stored in the Task makes that
-ordering replayable: a later writer can either finish the matching Attempt or
-fail closed when any part of the transition identity changed.
-
-Task-first receipts are the permanent launch contract. QQTOOLS-COMPAT-0021
-retains only historical bounded-lease adoption and partial-write recovery;
-new launch authorizations never publish a bounded execution lease.
+Launch authorization and fenced orphan recovery publish holder-bound ownership
+using a Task-first receipt. Replay completes only the matching Attempt projection.
 """
 
 from __future__ import annotations
@@ -17,8 +11,7 @@ import hashlib
 import json
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
-from pathlib import Path
+from datetime import datetime, timedelta
 from typing import Any, Callable, Literal, Mapping
 
 from ..config_types import RootConfig
@@ -408,9 +401,6 @@ def transition_attempt_ownership(
     mutation_fence: Callable[[], None] | None = None,
     task_writer: Callable[[TaskRecord], None] | None = None,
     attempt_writer: Callable[[AttemptRecord], None] | None = None,
-    replay_only: bool = False,
-    expected_task_revision: int | None = None,
-    expected_attempt_digest: str | None = None,
 ) -> OwnershipTransitionResult:
     """Commit or replay a Task-first bounded-to-holder ownership transition.
 
@@ -426,10 +416,6 @@ def transition_attempt_ownership(
     if not _identity_matches(task, attempt, task.claim_control.get("active_claim") or {}):
         raise OwnershipTransitionConflict("Task and Attempt ownership identity changed")
     persisted_attempt, source_bytes, source_attempt_digest = _read_attempt_source(cfg, task, attempt)
-    if expected_attempt_digest is not None and expected_attempt_digest != source_attempt_digest:
-        raise OwnershipTransitionConflict("ownership transition source Attempt digest changed")
-    if expected_task_revision is not None and type(expected_task_revision) is not int:
-        raise ValueError("expected Task revision must be an integer")
 
     task_work = _clone_task(task)
     attempt_work = _clone_attempt(persisted_attempt)
@@ -439,10 +425,6 @@ def transition_attempt_ownership(
         receipt, _payload = _checked_receipt(raw_receipt)
         if not _receipt_identity_matches(receipt, task_work, attempt_work):
             raise OwnershipTransitionConflict("ownership transition receipt identity changed")
-        if expected_task_revision is not None and receipt.get("source_task_revision") != expected_task_revision:
-            raise OwnershipTransitionConflict("ownership transition Task revision changed")
-        if expected_attempt_digest is not None and receipt.get("source_attempt_digest") != expected_attempt_digest:
-            raise OwnershipTransitionConflict("ownership transition source digest changed")
         if receipt.get("target_phase") != target_phase:
             raise OwnershipTransitionConflict("ownership transition target phase changed")
         if launch_id is not None and launch_id != receipt.get("launch_id"):
@@ -460,7 +442,9 @@ def transition_attempt_ownership(
                 _digest(source_bytes),
                 "idempotent",
             )
-        if not _source_matches_receipt(attempt_work, source_attempt_digest, receipt):
+        if not _source_matches_receipt(attempt_work, source_attempt_digest, receipt) or (
+            target_phase == "starting" and receipt["source_phase"] != "claimed"
+        ):
             raise OwnershipTransitionConflict("ownership transition source Attempt changed")
         _apply_projection(task_work, attempt_work, receipt, target_phase)
         if attempt_writer is None:
@@ -479,47 +463,21 @@ def transition_attempt_ownership(
             "repaired",
         )
 
-    if replay_only:
-        raise OwnershipTransitionConflict("replay-only ownership renewal has no matching receipt")
-    if expected_task_revision is not None and task.meta["revision"] != expected_task_revision:
-        raise OwnershipTransitionConflict("ownership transition Task revision changed")
-    if expected_attempt_digest is not None and source_attempt_digest != expected_attempt_digest:
-        raise OwnershipTransitionConflict("ownership transition source digest changed")
-    claim = task_work.claim_control.get("active_claim") or {}
     source_mode = attempt_work.authority_mode
     if source_mode not in {"bounded_lease", "holder_bound"} or claim.get("authority_mode") != source_mode:
         raise OwnershipTransitionConflict("ownership transition source authority mode changed")
-    legacy_starting_import = (
-        target_phase == "starting"
-        and claim.get("launch_state") == "starting"
-        and source_mode == "bounded_lease"
-        and attempt_work.phase == "starting"
-        and isinstance(claim.get("launch_id"), str)
-        and bool(claim.get("launch_id"))
-        and claim.get("launch_id") == attempt_work.authorization.get("launch_id")
-        and _valid_utc_timestamp(claim.get("launch_authorized_at"))
-        and claim.get("launch_authorized_at") == attempt_work.timestamps.get("launch_authorized_at")
-        and claim.get("launch_handoff_timeout_seconds")
-        == attempt_work.authorization.get("launch_handoff_timeout_seconds")
-    )
     if target_phase == "starting":
-        if not legacy_starting_import and (claim.get("launch_state") != "claimed" or attempt_work.phase != "claimed"):
+        if claim.get("launch_state") != "claimed" or attempt_work.phase != "claimed":
             raise OwnershipTransitionConflict("starting ownership transition is not an uncommitted claim")
-        if legacy_starting_import:
-            if launch_id is not None and launch_id != claim.get("launch_id"):
-                raise OwnershipTransitionConflict("legacy starting launch identity changed")
-            if authorized_at is not None and authorized_at != claim.get("launch_authorized_at"):
-                raise OwnershipTransitionConflict("legacy starting timestamp changed")
-            if launch_handoff_timeout_seconds is not None and launch_handoff_timeout_seconds != claim.get(
-                "launch_handoff_timeout_seconds"
-            ):
-                raise OwnershipTransitionConflict("legacy starting handoff timeout changed")
-    if target_phase == "running" and attempt_work.phase != "running":
-        raise OwnershipTransitionConflict("ownership transition source phase changed")
+    elif (
+        claim.get("launch_state") != "running"
+        or attempt_work.phase != "running"
+        or source_mode != "bounded_lease"
+        or not _valid_utc_timestamp(attempt_work.timestamps.get("recovered_at"))
+    ):
+        raise OwnershipTransitionConflict("running ownership transition requires a fenced recovery")
     launch_id = launch_id or claim.get("launch_id") or attempt_work.authorization.get("launch_id")
     if not isinstance(launch_id, str) or not launch_id:
-        if replay_only:
-            raise OwnershipTransitionConflict("ownership transition launch identity is missing")
         launch_id = uuid.uuid4().hex
     authorized_at = (
         authorized_at or claim.get("launch_authorized_at") or attempt_work.timestamps.get("launch_authorized_at")

@@ -227,14 +227,17 @@ def _render_submission(result: Mapping[str, Any], presentation: Mapping[str, obj
 
         if error:
             message = _value(error.get("message"))
-            if activation_outcome == "failed" and message.startswith(
-                ("project is not registered; run '", "legacy project metadata detected; run '")
-            ):
-                message = message.partition("; run '")[0] + "."
+            if activation_outcome == "failed":
+                if message.startswith(("project is not registered; run '", "legacy project metadata detected; run '")):
+                    message = message.partition("; run '")[0] + "."
+                elif activation.get("follow_up_command") and message.startswith(
+                    "legacy project metadata detected. Select the released qqtools "
+                ):
+                    message = "legacy project metadata detected."
             if activation_outcome == "failed" and message.endswith(
-                " Run 'qexp admin repair identity --dry-run' for a read-only diagnosis."
+                " Run 'qexp admin check --identity' for a read-only diagnosis."
             ):
-                message = message.removesuffix(" Run 'qexp admin repair identity --dry-run' for a read-only diagnosis.")
+                message = message.removesuffix(" Run 'qexp admin check --identity' for a read-only diagnosis.")
             lines.append(f"Error: {message}")
 
         for scheduling in result.get("scheduling_readiness", ()):
@@ -255,10 +258,13 @@ def _render_submission(result: Mapping[str, Any], presentation: Mapping[str, obj
                 case ["project", "register", *_]:
                     instruction = "Register this Project on the local machine runtime with the command below."
                 case ["admin", "migrate", "agent", *_]:
-                    instruction = "Migrate this Project's legacy agent registration with the command below."
+                    instruction = (
+                        "Select the released qqtools 1.3.35 bridge and migrate this Project's legacy agent "
+                        "registration with the command below. Upgrade to 1.4.0 after verifying the migration."
+                    )
                 case ["init", *_]:
                     instruction = "Resume the pending machine replacement with the command below."
-                case ["admin", "repair", "identity", *_]:
+                case ["admin", "check", "--identity", *_]:
                     instruction = "Inspect the runtime identity and any remaining local evidence."
                 case ["--project", _, "status"]:
                     instruction = "Inspect this Project's local binding and agent evidence."
@@ -272,7 +278,7 @@ def _render_submission(result: Mapping[str, Any], presentation: Mapping[str, obj
                 lines.extend(
                     (
                         f"Show: {shlex.join([*locator, 'task', 'show', *task_operand])}",
-                        f"Logs: {shlex.join([*locator, 'task', 'logs', *task_operand])}",
+                        f"Logs: {shlex.join([*locator, 'logs', *task_operand])}",
                     )
                 )
             elif group_name:

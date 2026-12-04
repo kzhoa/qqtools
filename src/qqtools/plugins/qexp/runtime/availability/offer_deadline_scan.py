@@ -56,8 +56,6 @@ def _load_root_cursor(cfg: RootConfig) -> dict[str, int]:
             return {"home_offset": value["home_offset"]}
     except (FileNotFoundError, OSError, TypeError, ValueError):
         pass
-    # QQTOOLS-COMPAT-0020: obsolete lexical and home-only cursors reset to a
-    # bounded root sweep; no shared deadline index enumeration is required.
     return {"home_offset": 0}
 
 

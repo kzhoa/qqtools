@@ -24,7 +24,7 @@ from qqtools.plugins.qexp.runtime.paths import local_paths
 from qqtools.plugins.qexp.runtime.responsibility import responsibility_root
 from qqtools.plugins.qexp.runtime.responsibility_backfill import LANES, ResponsibilityBackfill
 from qqtools.plugins.qexp.runtime.responsibility_capture import WriterCaptureCheckpoint, retain_capture_source
-from qqtools.plugins.qexp.runtime.responsibility_import import RECORD_KEYS
+from qqtools.plugins.qexp.runtime.responsibility_evidence import RECORD_KEYS
 from qqtools.plugins.qexp.runtime.responsibility_source_read import (
     load_source_read_context,
     read_retained_source_locator,
@@ -103,8 +103,8 @@ def test_production_enrollment_completes_source_capture_and_release_without_inli
                     enrollment.advance(controller, bindings, revision)
                 if binding in enrollment._settled:
                     break
-                if has_source_record and completion.read_capture_completion(target, should_sync=False) is not None:
-                    if group_namespace.is_group_authority_isolated(binding.shared_root):
+                if has_source_record and "recovery_group_authority" in operations:
+                    if completion.read_capture_completion(target, should_sync=False) is not None:
                         break
                 if should_restart and not has_restarted and "legacy_capture_scan" in operations:
                     enrollment.stop()
@@ -508,10 +508,11 @@ def test_lost_source_release_result_is_unknown_until_exact_replay(case, monkeypa
 
 
 @pytest.mark.parametrize("change", ["none", "disabled", "digest", "schema_busy", "members", "common_arbiter"])
-def test_group_authority_worker_activates_shared_truth_without_local_effects(case, change):
+def test_group_authority_worker_replays_bridge_activation_without_local_effects(case, change):
     from qqtools.plugins.qexp.runtime.locks import schema_lock
 
     runtime, binding, source, target, _scanner, _capture, ledger, executor = case
+    assert group_namespace.is_group_authority_isolated(binding.shared_root)
     proof = complete_empty_capture(case)
     digest = "f" * 64 if change == "digest" else completion._digest(proof)
     if change == "disabled":
@@ -552,63 +553,14 @@ def test_group_authority_worker_activates_shared_truth_without_local_effects(cas
     assert (source / completion.CAPTURE_FILE).exists()
     if change in {"digest", "schema_busy"}:
         assert evidence["state"] == ("stale" if change == "digest" else "waiting")
-        assert not group_namespace.is_group_authority_isolated(binding.shared_root)
     else:
         assert dict(evidence) == {"state": "active"}
-        assert group_namespace.is_group_authority_isolated(binding.shared_root)
         assert not (binding.shared_root / "groups").exists()
         assert (binding.shared_root / "groups-v2").is_dir()
         replay = executor.prepare_recovery_group_authority(binding, revision, completion_digest=digest)
         assert executor.start(replay.request_id) is not None
         assert consume(executor, replay).evidence["state"] == "active"
-
-
-@pytest.mark.parametrize("failure", ["epoch_before_move", "exception_after_move", "epoch_after_move"])
-def test_group_directory_move_is_fenced_and_ambiguous_publication_remains_unknown(case, monkeypatch, failure):
-    from qqtools.plugins.qexp.agent.project_io import worker
-
-    runtime, binding, _source, _target, *_middle, executor = case
-    proof = complete_empty_capture(case)
-    revision, _ = runtime.load_registry_snapshot()
-    request = executor.prepare_recovery_group_authority(binding, revision, completion_digest=completion._digest(proof))
-    ticks = worker._process_start_time_ticks(os.getpid())
-    assert ticks is not None
-    process = ProjectIOProcess(request, os.getpid(), ticks, request.prepared_at, "running")
-    process_path = executor.paths["project_io_processes"] / f"{request.request_id}.json"
-    atomic_replace(process_path, process.to_dict())
-    original_check = group_namespace.check_mutation_fence
-    original_rename = group_namespace.os.rename
-    moves = []
-
-    def check(path):
-        if path == binding.shared_root / "groups-v2" and failure == "epoch_before_move":
-            executor.fence_epoch()
-        return original_check(path)
-
-    def move(source_path, destination_path, *args, **kwargs):
-        result = original_rename(source_path, destination_path, *args, **kwargs)
-        if destination_path == binding.shared_root / "groups-v2":
-            moves.append(destination_path)
-            if failure == "exception_after_move":
-                raise OSError("Group move result lost after namespace publication")
-            if failure == "epoch_after_move":
-                executor.fence_epoch()
-        return result
-
-    monkeypatch.setattr(group_namespace, "check_mutation_fence", check)
-    monkeypatch.setattr(group_namespace.os, "rename", move)
-    try:
-        assert worker._run(runtime.root, request.request_id) == 0
-        result = executor.load_result(request.request_id)
-        assert result is not None and result.status == "outcome_unknown"
-        assert not result.evidence
-        if failure == "epoch_before_move":
-            assert not moves and (binding.shared_root / "groups").exists()
-        else:
-            assert moves == [binding.shared_root / "groups-v2"]
-            assert not (binding.shared_root / "groups").exists()
-    finally:
-        process_path.unlink(missing_ok=True)
+    assert group_namespace.is_group_authority_isolated(binding.shared_root)
 
 
 def readopt(case):

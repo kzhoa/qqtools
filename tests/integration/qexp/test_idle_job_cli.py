@@ -43,7 +43,7 @@ def test_cli_show_set_disable_preserves_configuration(tmp_path, capsys):
     assert configured["enabled"] is True
     assert configured["gpu_ids"] == [1, 3]
     assert configured["command"] == command
-    assert main([*prefix, "disable", "--format=json"]) == 0
+    assert main([*prefix, "set", "--disable", "--format=json"]) == 0
     disabled = json.loads(capsys.readouterr().out)["idle_job"]
     assert disabled["enabled"] is False
     assert disabled["command"] == command

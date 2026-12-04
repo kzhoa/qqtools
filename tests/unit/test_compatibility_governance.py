@@ -288,29 +288,6 @@ def _registration_downtime_contract():
     }
 
 
-def test_exact_registration_downtime_exception_is_accepted():
-    from scripts.checks.check_compatibility_registry import _validate_operational_contract
-
-    _validate_operational_contract(_registration_downtime_contract(), "QQTOOLS-COMPAT-0024")
-
-
-@pytest.mark.parametrize(
-    "changed",
-    [
-        {"component": "qexp.unrelated"},
-        {"source_versions": ["1.3.26"]},
-        {"target_version": "1.3.29"},
-        {"recovery_level": "L2"},
-    ],
-)
-def test_downtime_exception_cannot_expand_to_other_protocols_or_releases(changed):
-    from scripts.checks.check_compatibility_registry import _validate_operational_contract
-
-    value = {**_registration_downtime_contract(), **changed}
-    with pytest.raises(RegistryError):
-        _validate_operational_contract(value, "QQTOOLS-COMPAT-0024")
-
-
 def test_other_items_still_cannot_require_workload_downtime():
     from scripts.checks.check_compatibility_registry import _validate_operational_contract
 

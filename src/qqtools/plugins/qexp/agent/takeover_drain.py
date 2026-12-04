@@ -18,7 +18,7 @@ from ..runtime.responsibility_completion import (
     is_source_released,
     read_capture_completion,
 )
-from ..runtime.responsibility_import import RECORD_KEYS, recovery_locator
+from ..runtime.responsibility_evidence import RECORD_KEYS, recovery_locator
 from ..runtime.responsibility_process_capture import has_live_runner
 from ..runtime.responsibility_store import BUCKETS, DurableIO, Ledger
 from ..runtime.store import read_json

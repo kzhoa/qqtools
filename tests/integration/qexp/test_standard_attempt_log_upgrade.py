@@ -1,23 +1,31 @@
-from pathlib import Path
+import hashlib
+import json
+import shlex
 
 import pytest
 
 from qqtools.plugins.qexp import init_shared_root, submit
 from qqtools.plugins.qexp.agent.context import MachineRuntime
-from qqtools.plugins.qexp.layout import validate_root_contract
-from qqtools.plugins.qexp.runtime.attempt_logs import log_readiness
+from qqtools.plugins.qexp.agent.setup import initialize_machine
+from qqtools.plugins.qexp.cli.entrypoint import main
+from qqtools.plugins.qexp.layout import shared_attempt_log_path, validate_root_contract
+from qqtools.plugins.qexp.runtime.attempt_logs import log_admission_status, log_readiness
 from qqtools.plugins.qexp.runtime.paths import attempt_path
+from qqtools.plugins.qexp.runtime.records import AttemptRecord, utc_now
+from qqtools.plugins.qexp.runtime.running_publication import publish_running_registration
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
-from qqtools.plugins.qexp.runtime.upgrade import attempt_logs, task_dependencies_v2
-from qqtools.plugins.qexp.runtime.upgrade.attempt_logs import StandardAttemptLogsMigration
-from qqtools.plugins.qexp.runtime.upgrade.framework import MigrationRegistry, UpgradeCoordinator
-from qqtools.plugins.qexp.scheduler import claim_task
-from tests.helpers.qexp.legacy_attempt_logs import restore_pre_bridge_log_layout
+from qqtools.plugins.qexp.runtime.tasks import load_task
+from qqtools.plugins.qexp.scheduler import (
+    authorize_launch,
+    claim_task,
+    finalize_agent_supervised_attempt,
+    renew_project_io_attempt_lease,
+)
 
 pytestmark = pytest.mark.integration
 
 
-def test_new_project_log_inventory_starts_ready_and_reinit_preserves_invalidation(tmp_path):
+def test_new_project_preserves_ready_generation_by_rejecting_private_log_writes(tmp_path):
     cfg = init_shared_root(tmp_path / ".qexp", "owner", runtime_root=tmp_path / "runtime")
     proof = log_readiness(cfg.shared_root)
     assert proof["state"] == "ready"
@@ -26,292 +34,174 @@ def test_new_project_log_inventory_starts_ready_and_reinit_preserves_invalidatio
     path = attempt_path(cfg.shared_root, task.task_id, attempt.attempt_number)
     record = read_json(path)
     record["attempt"]["process"]["log_references"] = [str(tmp_path / "private.log")]
-    atomic_replace(path, record)
+    before = path.read_bytes()
+    with pytest.raises(ValueError, match="standard shared Project path"):
+        atomic_replace(path, record)
+    assert path.read_bytes() == before
+    assert log_readiness(cfg.shared_root) == proof
 
-    init_shared_root(cfg.shared_root, cfg.machine_name, runtime_root=cfg.runtime_root)
-    assert log_readiness(cfg.shared_root)["reason"] == "inventory_generation_mismatch"
 
-
-def test_log_inventory_fences_all_historical_references_and_invalidates_before_publication(tmp_path, monkeypatch):
-    # QQTOOLS-COMPAT-0028: mixed source and bridge registrations.
+@pytest.mark.parametrize(
+    ("log_state", "has_reference"),
+    [("intact", False), ("missing", False), ("missing", True), ("symlink", True)],
+)
+def test_terminal_update_preserves_outcome_and_detects_unverified_log(tmp_path, log_state, has_reference):
     cfg = init_shared_root(tmp_path / ".qexp", "owner", runtime_root=tmp_path / "runtime")
-    restore_pre_bridge_log_layout(cfg)
-    runtime = MachineRuntime(tmp_path / "machine")
-    binding = runtime.add_binding(cfg.shared_root, cfg.machine_name)
     task = submit(cfg, ["true"])
+    queued = submit(cfg, ["true"])
     attempt = claim_task(cfg, task.task_id, [0])
-    path = attempt_path(cfg.shared_root, task.task_id, attempt.attempt_number)
-    source = tmp_path / "private.log"
-    source.write_bytes(b"\xff")
-    current = read_json(path)
-    current["attempt"]["process"]["log_references"] = [str(source)]
-    atomic_replace(path, current)
-    monkeypatch.setattr(task_dependencies_v2, "__version__", "1.3.35")
-    monkeypatch.setattr(attempt_logs, "__version__", "1.3.35")
-    registry = MigrationRegistry([StandardAttemptLogsMigration()])
-    coordinator = UpgradeCoordinator(cfg, registry=registry)
-    registration_path = cfg.shared_root / "machines/owner/registration.json"
-    registration = read_json(registration_path)
-    registration["registration"]["client_version"] = "1.3.34"
-    atomic_replace(registration_path, registration)
-    from qqtools.plugins.qexp.runtime import registration_authority
-
-    monkeypatch.setattr(registration_authority, "__version__", "1.3.35")
-    assert runtime.binding_write_eligible(binding, renew=True)
-    assert read_json(registration_path)["registration"]["registration_protocol"] == "qexp-registration-replacement-v1"
-    assert coordinator.discover()["migrations"]
-    for _ in range(8):
-        waiting = coordinator.advance(force_retry=True)
-        if "writer_floor" in waiting["blockers"]:
-            break
-    assert "writer_floor" in waiting["blockers"]
-    assert log_readiness(cfg.shared_root)["state"] == "pending"
-    assert runtime.binding_write_eligible(binding, renew=True)
-
-    def advance_until(predicate):
-        for _ in range(32):
-            status = UpgradeCoordinator(cfg, registry=registry).advance(force_retry=True)
-            if predicate(status):
-                return status
-        pytest.fail(str(status))
-
-    status = advance_until(lambda s: "nonstandard_or_machine_local_log_reference" in str(s["blockers"]))
-    assert status["migrations"][0]["detail"]["attempt_id"] == attempt.attempt_id
-    assert not list((cfg.shared_root / "logs").rglob("*.log"))
-    assert log_readiness(cfg.shared_root)["state"] == "pending"
-    # Restoring a standard reference emulates completion by an authorized source owner.
-    current["attempt"]["process"]["log_references"] = []
-    atomic_replace(path, current)
-    advance_until(lambda s: s["state"] == "completed")
-    assert log_readiness(cfg.shared_root)["state"] == "ready"
-    validate_root_contract(cfg)
-    receipt_path = cfg.shared_root / "schema/attempt-log-readiness.json"
-    previous_proof = read_json(receipt_path)
-    from qqtools.plugins.qexp.scheduler import authorize_launch
-
+    assert attempt is not None
     assert authorize_launch(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token)
-    assert log_readiness(cfg.shared_root) == previous_proof["attempt_logs"]
-
-    current["attempt"]["process"]["log_references"] = [str(source)]
-
-    def mutate_after_encoding(_stat):
-        current["attempt"]["process"]["log_references"] = []
-
-    atomic_replace(path, current, before_replace=mutate_after_encoding)
-    assert read_json(path)["attempt"]["process"]["log_references"] == [str(source)]
-    atomic_replace(receipt_path, previous_proof)
-    assert log_readiness(cfg.shared_root)["state"] == "pending"
-    current["attempt"]["process"]["log_references"] = []
-    atomic_replace(path, current)
-    advance_until(lambda s: s["state"] == "completed")
-    assert log_readiness(cfg.shared_root)["state"] == "ready"
-
-
-def test_inventory_continues_when_cleanup_unlinks_a_selected_attempt(tmp_path, monkeypatch):
-    from concurrent.futures import ThreadPoolExecutor
-
-    from qqtools.plugins.qexp.runtime.cleanup_maintenance import _advance_cleanup_finalization_step
-    from qqtools.plugins.qexp.runtime.registration_protocol import BRIDGE_REGISTRATION_PROTOCOL
-    from qqtools.plugins.qexp.runtime.upgrade.contracts import UpgradeStorage
-
-    cfg = init_shared_root(tmp_path / ".qexp", "owner", runtime_root=tmp_path / "runtime")
-    restore_pre_bridge_log_layout(cfg)
-    MachineRuntime(tmp_path / "machine").add_binding(cfg.shared_root, cfg.machine_name)
-    registration = cfg.shared_root / "machines/owner/registration.json"
-    document = read_json(registration)
-    document["registration"]["registration_protocol"] = BRIDGE_REGISTRATION_PROTOCOL
-    atomic_replace(registration, document)
-    task = submit(cfg, ["true"])
-    attempt = claim_task(cfg, task.task_id, [0])
-    first = attempt_path(cfg.shared_root, task.task_id, attempt.attempt_number)
-    record = read_json(first)
-    for number in (1, 2):
-        record["attempt"].update(attempt_number=number, attempt_id=f"attempt-{number}", phase="failed")
-        record["attempt"]["process"]["log_references"] = [str(tmp_path / "legacy.log")]
-        atomic_replace(attempt_path(cfg.shared_root, task.task_id, number), record)
-
-    monkeypatch.setattr(attempt_logs, "__version__", "1.3.35")
-    coordinator = UpgradeCoordinator(cfg, registry=MigrationRegistry([StandardAttemptLogsMigration()]))
-    read = UpgradeStorage.read_json_limited
-    deleted = []
-
-    def read_after_cleanup(self, path, *, max_bytes):
-        if path.parent == first.parent and not deleted:
-            with ThreadPoolExecutor(max_workers=1) as worker:
-                step = worker.submit(
-                    _advance_cleanup_finalization_step,
-                    cfg,
-                    tmp_path / "operation.json",
-                    {},
-                    {"task_id": task.task_id},
-                    {"stage": "attempts_delete"},
-                ).result()
-            assert step["state"] == "in_progress"
-            assert not path.exists()
-            deleted.append(path)
-        return read(self, path, max_bytes=max_bytes)
-
-    monkeypatch.setattr(UpgradeStorage, "read_json_limited", read_after_cleanup)
-    for _ in range(32):
-        status = coordinator.advance(force_retry=True)
-        assert status["state"] != "repair_required", status["migrations"][0]["error"]
-        if "nonstandard_or_machine_local_log_reference" in str(status["blockers"]):
-            break
-    else:
-        pytest.fail(str(status))
-
-    assert len(deleted) == 1
-    (survivor,) = first.parent.glob("*.json")
-    record = read_json(survivor)
-    assert status["migrations"][0]["detail"]["attempt_id"] == record["attempt"]["attempt_id"]
-    assert log_readiness(cfg.shared_root)["state"] == "pending"
-    record["attempt"]["process"]["log_references"] = []
-    atomic_replace(survivor, record)
-    for _ in range(16):
-        if coordinator.advance(force_retry=True)["state"] == "completed":
-            break
-    assert log_readiness(cfg.shared_root)["state"] == "ready"
-
-
-def test_owner_recovers_terminal_log_without_overwriting_conflicts(tmp_path, monkeypatch):
-    import hashlib
-    import json
-    import os
-
-    from qqtools.plugins.qexp.infrastructure.host import host_instance_id
-    from qqtools.plugins.qexp.legacy_standard_logs import migrate_terminal_standard_log
-
-    cfg = init_shared_root(tmp_path / ".qexp", "owner", runtime_root=tmp_path / "runtime")
-    restore_pre_bridge_log_layout(cfg)
-    task = submit(cfg, ["true"])
-    attempt = claim_task(cfg, task.task_id, [0])
     path = attempt_path(cfg.shared_root, task.task_id, attempt.attempt_number)
-    source = cfg.runtime_root / "logs" / f"{task.task_id}-{attempt.attempt_id}.log"
-    source.parent.mkdir(exist_ok=True)
-    source.write_bytes(b"\xff\x00\n")
-    original = read_json(path)
-    original["attempt"]["phase"] = "succeeded"
-    original["attempt"]["process"]["log_references"] = [str(source)]
-    atomic_replace(path, original)
-    project = read_json(cfg.shared_root / "project/identity.json")["project"]
-    grants = tmp_path / "grants"
-    monkeypatch.setenv("QEXP_LOG_PUBLICATION_ROOT", str(grants))
-    destination = cfg.shared_root / "logs" / task.task_id / f"{attempt.attempt_id}.log"
+    attempt = AttemptRecord.from_dict(read_json(path))
+    log = shared_attempt_log_path(cfg, task.task_id, attempt.attempt_id)
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_bytes(b"execution output")
+    attempt.phase = "running"
+    attempt.timestamps["process_created_at"] = utc_now()
+    if has_reference:
+        attempt.process["log_references"] = [str(log.relative_to(cfg.shared_root / "logs"))]
+    atomic_replace(path, attempt.to_dict())
+    ready = log_readiness(cfg.shared_root)
+    assert ready["state"] == "ready"
 
-    def recover():
-        return migrate_terminal_standard_log(cfg, task.task_id, attempt.attempt_number)
+    other_log = tmp_path / "private.log"
+    if log_state != "intact":
+        log.unlink()
+    if log_state == "symlink":
+        other_log.write_bytes(b"other execution output")
+        log.symlink_to(other_log)
 
-    with pytest.raises(RuntimeError, match=attempt.attempt_id):
-        recover()
-    assert not destination.exists()
-    grant_path = grants / project["project_id"] / f"{attempt.attempt_id}.json"
-    grant_path.parent.mkdir(mode=0o700, parents=True)
-    info = source.stat()
-    grant = {
-        "version": 1,
-        "authorization": "publish_standard_stdout_stderr",
-        **project,
-        "task_id": task.task_id,
-        "attempt_id": attempt.attempt_id,
-        "machine": "owner",
-        "host_id": "another-host",
-        "source": str(source),
-        "file_identity": [info.st_dev, info.st_ino, info.st_size, info.st_ctime_ns],
-        "sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
-    }
-    grant_path.write_text(json.dumps(grant))
-    os.chmod(grant_path, 0o600)
-    with pytest.raises(RuntimeError, match="witness"):
-        recover()
-    assert not destination.exists()
-    grant["host_id"] = host_instance_id()
-    grant_path.write_text(json.dumps(grant))
-    destination.parent.mkdir(exist_ok=True)
-    destination.write_bytes(b"existing")
-    with pytest.raises(RuntimeError, match="different bytes"):
-        recover()
-    assert destination.read_bytes() == b"existing" and read_json(path) == original
-    destination.unlink()
-    destination.symlink_to(source)
-    with pytest.raises(RuntimeError):
-        recover()
-    destination.unlink()
-    from qqtools.plugins.qexp.runtime import store
-
-    with monkeypatch.context() as interrupted:
-
-        def fail_before_reference(*args):
-            raise OSError("interrupted before reference commit")
-
-        interrupted.setattr(store, "cas_update", fail_before_reference)
-        with pytest.raises(OSError, match="interrupted"):
-            recover()
-    assert destination.read_bytes() == source.read_bytes()
-    assert read_json(path) == original
-    assert recover()["phase"] == "completed"
-    recovered = read_json(path)
-    assert recovered["attempt"]["process"]["log_references"] == [str(destination)]
-    assert destination.read_bytes() == b"\xff\x00\n"
-    assert recover()["phase"] == "completed" and recovered == read_json(path)
-
-
-def test_inventory_visits_untouched_history_while_new_attempts_arrive(tmp_path):
-    from qqtools.plugins.qexp.runtime.upgrade.attempt_logs import _inventory_entry
-
-    names = {f"historical-{index}" for index in range(100)}
-    for name in names:
-        (tmp_path / name).mkdir()
-    position = None
-    seen = set()
-    for index in range(300):
-        entry, position = _inventory_entry(tmp_path, "inventory", position)
-        if entry is None:
-            break
-        seen.add(entry)
-        (tmp_path / f"new-{index}").mkdir()
-    assert names <= seen
-
-
-def test_writer_floor_rescans_a_large_roster_and_blocks_unverified_new_slots(tmp_path, monkeypatch):
-    import copy
-
-    from qqtools.plugins.qexp.runtime.registration_protocol import BRIDGE_REGISTRATION_PROTOCOL
-
-    cfg = init_shared_root(tmp_path / ".qexp", "owner", runtime_root=tmp_path / "runtime")
-    restore_pre_bridge_log_layout(cfg)
-    runtime = MachineRuntime(tmp_path / "machine")
-    runtime.add_binding(cfg.shared_root, cfg.machine_name)
-    machines = cfg.shared_root / "machines"
-    template = read_json(machines / "owner/registration.json")
-    template["registration"]["registration_protocol"] = BRIDGE_REGISTRATION_PROTOCOL
-
-    def add_slot(name):
-        document = copy.deepcopy(template)
-        document["registration"]["machine_name"] = name
-        atomic_replace(machines / name / "registration.json", document)
-
-    add_slot("owner")
-    for i in range(513):
-        add_slot(f"peer-{i}")
-    monkeypatch.setattr(attempt_logs, "__version__", "1.3.35")
-    registry = MigrationRegistry([StandardAttemptLogsMigration()])
-    coordinator = UpgradeCoordinator(cfg, registry=registry)
-    for _ in range(64):
-        result = coordinator.advance(force_retry=True)
-    assert log_readiness(cfg.shared_root)["state"] == "pending"
-    (machines / "returning").symlink_to(machines / "owner", target_is_directory=True)
-    for _ in range(520):
-        result = coordinator.advance(force_retry=True)
-        if "unverified_registration" in result["blockers"]:
-            break
-    assert result["migrations"][0]["detail"]["machine"] == "returning"
-    assert (
-        "standard-attempt-logs-v1"
-        not in read_json(cfg.shared_root / "schema/version.json")["schema"]["required_capabilities"]
+    before = path.read_bytes()
+    revision = load_task(cfg, task.task_id).meta["revision"]
+    observed = renew_project_io_attempt_lease(
+        cfg,
+        task_id=task.task_id,
+        attempt_id=attempt.attempt_id,
+        attempt_number=attempt.attempt_number,
+        fencing_token=attempt.current_fencing_token,
+        reservation_id=attempt.reservation_id,
+        process_identity=attempt.process,
+        expected_task_revision=revision,
+        expected_attempt_digest=hashlib.sha256(before).hexdigest(),
     )
-    (machines / "returning").unlink()
-    add_slot("returning")
-    for _ in range(525):
-        if coordinator.advance(force_retry=True)["state"] == "completed":
-            break
+    assert observed["outcome"] == "not_required", observed
+    assert path.read_bytes() == before
+    assert load_task(cfg, task.task_id).meta["revision"] == revision
+    assert log_readiness(cfg.shared_root) == ready
+
+    assert finalize_agent_supervised_attempt(
+        cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token, was_terminated=False
+    )
+    stored = read_json(path)["attempt"]
+    assert stored["phase"] == "failed"
+    assert stored["result"]["reason"] == "process_exited_without_status"
+    assert stored["process"]["log_references"] == attempt.process["log_references"]
+    assert load_task(cfg, task.task_id).state["projection"] == "failed"
+
+    if log_state == "intact":
+        assert log_readiness(cfg.shared_root) == ready
+        assert claim_task(cfg, queued.task_id, [0]) is not None
+    else:
+        assert log_readiness(cfg.shared_root) == {"state": "pending", "reason": "current_attempt_log_unavailable"}
+        assert claim_task(cfg, queued.task_id, [0]) is None
+    if log_state == "symlink":
+        assert other_log.read_bytes() == b"other execution output"
+
+
+def test_current_log_incident_keeps_diagnostics_and_cancel_available_but_freezes_admission(tmp_path, capsys):
+    cfg = init_shared_root(tmp_path / "project with spaces/.qexp", "owner", runtime_root=tmp_path / "project-runtime")
+    runtime = MachineRuntime(tmp_path / "machine runtime")
+    initialize_machine(runtime, "owner")
+    binding, _ = runtime.ensure_binding(cfg.shared_root, cfg.machine_name)
+
+    def publish_running_attempt(task_id, gpu):
+        attempt = claim_task(cfg, task_id, [gpu], reservation_runtime_root=runtime.root, project_id=binding.project_id)
+        assert attempt is not None
+        assert authorize_launch(
+            cfg, task_id, attempt.attempt_id, attempt.current_fencing_token, reservation_runtime_root=runtime.root
+        )
+        log = shared_attempt_log_path(cfg, task_id, attempt.attempt_id)
+        log.parent.mkdir(parents=True, exist_ok=True)
+        log.write_bytes(b"execution output")
+        manifest = runtime.project_paths(binding.project_id)["processes"] / f"{attempt.attempt_id}.json"
+        assert publish_running_registration(
+            cfg,
+            {
+                "task_id": task_id,
+                "attempt_id": attempt.attempt_id,
+                "fencing_token": attempt.current_fencing_token,
+                "reservation_id": attempt.reservation_id,
+                "process_created_at": utc_now(),
+            },
+            manifest,
+        )
+        return attempt, log
+
+    first = submit(cfg, ["true"])
+    running = submit(cfg, ["true"])
+    queued = submit(cfg, ["true"])
+    attempt, lost_log = publish_running_attempt(first.task_id, 0)
+    publish_running_attempt(running.task_id, 1)
+    path = attempt_path(cfg.shared_root, first.task_id, attempt.attempt_number)
     assert log_readiness(cfg.shared_root)["state"] == "ready"
+    lost_log.unlink()
+    assert finalize_agent_supervised_attempt(
+        cfg,
+        first.task_id,
+        attempt.attempt_id,
+        attempt.current_fencing_token,
+        was_terminated=False,
+        reservation_runtime_root=runtime.root,
+    )
+    assert log_readiness(cfg.shared_root)["reason"] == "current_attempt_log_unavailable"
+
+    common = [
+        "--project",
+        str(cfg.project_root),
+        "--runtime-root",
+        str(cfg.runtime_root),
+        "--machine-runtime-root",
+        str(runtime.root),
+    ]
+    assert main([*common, "submit", "--no-activate", "--format=json", "--", "true"]) != 0
+    rejected = json.loads(capsys.readouterr().out)
+    assert rejected["task_ids"] == []
+    message = rejected["error"]["message"]
+    assert "current Attempt log is unavailable" in message
+    follow_up = shlex.split(message.split("Run ", 1)[1].split(" to identify", 1)[0])
+    assert follow_up[:3] == ["qexp", "admin", "check"]
+    assert main([*follow_up[1:], "--format=json"]) == 0
+    check = json.loads(capsys.readouterr().out)
+    assert any(
+        issue["code"] == "attempt_log_reference_blocked" and issue["path"] == str(path) for issue in check["issues"]
+    )
+
+    assert main([*common, "show", queued.task_id, "--format=json"]) == 0
+    shown = json.loads(capsys.readouterr().out)
+    assert shown["task"]["task_id"] == queued.task_id
+    assert shown["task"]["state"]["projection"].startswith("queued")
+
+    assert claim_task(cfg, queued.task_id, [0], reservation_runtime_root=runtime.root) is None
+    assert load_task(cfg, queued.task_id).claim_control["active_claim"] is None
+
+    assert main([*common, "task", "cancel", running.task_id, "--format=json"]) == 0
+    cancelled = json.loads(capsys.readouterr().out)
+    assert cancelled["outcome"] == "waiting_ack"
+    assert load_task(cfg, running.task_id).control["terminate_running"] is True
+
+
+def test_malformed_previous_verified_generation_does_not_restore_log_readiness(tmp_path):
+    cfg = init_shared_root(tmp_path / ".qexp", "owner", runtime_root=tmp_path / "runtime")
+    generation_path = cfg.shared_root / "schema" / "attempt-log-generation.json"
+    readiness_path = cfg.shared_root / "schema" / "attempt-log-readiness.json"
+    generation = read_json(generation_path)
+    generation["attempt_log_generation"]["previously_verified_generation"] = "malformed"
+    readiness = read_json(readiness_path)
+    readiness["attempt_logs"]["generation"] = "malformed"
+    atomic_replace(generation_path, generation)
+    atomic_replace(readiness_path, readiness)
+
+    assert log_admission_status(cfg.shared_root)["state"] == "unverified"
+    with pytest.raises(RuntimeError, match="Project Attempt log readiness is unverified"):
+        validate_root_contract(cfg)

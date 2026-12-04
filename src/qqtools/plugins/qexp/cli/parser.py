@@ -18,7 +18,6 @@ from ..runtime.records import validate_group_name
 from .command_spec import CommandAudience, ContextKind, OutputMode, bind_command
 from .output import OutputKind
 
-_MACHINE_ASSERTION_OPTIONS = frozenset({"--expect-machine", "--machine"})
 _ORDINARY_COMMANDS = frozenset(
     {
         "status",
@@ -35,6 +34,7 @@ _ORDINARY_COMMANDS = frozenset(
         "top",
         "run",
         "logs",
+        "attach",
         "show",
         "why",
         "cancel",
@@ -50,6 +50,7 @@ _PORCELAIN_COMMANDS_ORDER = (
     "top",
     "run",
     "logs",
+    "attach",
     "show",
     "why",
     "cancel",
@@ -80,26 +81,8 @@ _SETUP_HANDLERS = frozenset(
         "project_init",
         "project_register",
         "use",
-        "admin_migrate_agent",
-        "admin_migrate_log",
-        "admin_migrate_schema6_attest",
     }
 )
-
-
-class _StoreMachineAssertion(argparse.Action):
-    """Retain the canonical option argparse matched, including for abbreviations."""
-
-    def __call__(
-        self,
-        parser: argparse.ArgumentParser,
-        namespace: argparse.Namespace,
-        values: str,
-        option_string: str | None = None,
-    ) -> None:
-        setattr(namespace, self.dest, values)
-        if option_string == "--expect-machine":
-            namespace._expect_machine_explicit = True
 
 
 class _SubmissionParseError(RuntimeError):
@@ -115,6 +98,12 @@ _PARSE_ERROR_TYPE: ContextVar[type[RuntimeError] | None] = ContextVar("qexp_pars
 
 class _QexpArgumentParser(argparse.ArgumentParser):
     """Route parse errors to the selected JSON command contract."""
+
+    def _get_option_tuples(self, option_string: str) -> list:
+        # A retired identity assertion must never select a MachineRuntime path.
+        if option_string.split("=", 1)[0] == "--machine":
+            return []
+        return super()._get_option_tuples(option_string)
 
     def error(self, message: str) -> None:
         error_type = _PARSE_ERROR_TYPE.get()
@@ -143,7 +132,7 @@ class _QexpArgumentParser(argparse.ArgumentParser):
         takeover_error = _takeover_options_error(parsed)
         if takeover_error is not None:
             self.error(takeover_error)
-        return _normalize_machine_assertion(parsed)
+        return parsed
 
 
 class _RootQexpArgumentParser(_QexpArgumentParser):
@@ -183,7 +172,7 @@ class _RootQexpArgumentParser(_QexpArgumentParser):
 
 
 _COMMON_VALUE_OPTIONS = frozenset(
-    {"--project", "-p", "--expect-machine", "--machine", "--runtime-root", "--machine-runtime-root", "--format"}
+    {"--project", "-p", "--expect-machine", "--runtime-root", "--machine-runtime-root", "--format"}
 )
 _COMMON_OPTIONS = _COMMON_VALUE_OPTIONS | frozenset({"--json"})
 _RUN_VALUE_OPTIONS = _COMMON_VALUE_OPTIONS | frozenset(
@@ -295,12 +284,6 @@ def _common_option_conflict(argv: list[str]) -> str | None:
     values: dict[str, str] = {}
     argv = _cli_arguments(argv)
     stop = len(argv)
-    resource = _root_command_index(argv)
-    takeover_action = stop
-    if argv[resource : resource + 1] == ["project"]:
-        action = _root_command_index(argv, resource + 1)
-        if argv[action : action + 1] == ["takeover"]:
-            takeover_action = action
     index = 0
     while index < stop:
         token = argv[index]
@@ -316,10 +299,9 @@ def _common_option_conflict(argv: list[str]) -> str | None:
             values["--format"] = "json"
             index += 1
             continue
-        if name not in _COMMON_VALUE_OPTIONS:
+        if name not in _COMMON_VALUE_OPTIONS and name != "--machine":
             index += 1
             continue
-        is_takeover_target = index > takeover_action and name == "--machine"
         if "=" in token:
             value = token.split("=", 1)[1]
         elif index + 1 < stop:
@@ -329,15 +311,7 @@ def _common_option_conflict(argv: list[str]) -> str | None:
             index += 1
             continue
         normalized = _normalized_common_value(name, value)
-        conflict_name = (
-            "--project"
-            if name in {"-p", "--project"}
-            else "--expect-machine"
-            if name in _MACHINE_ASSERTION_OPTIONS
-            else name
-        )
-        if is_takeover_target:
-            conflict_name = "project takeover --machine"
+        conflict_name = "--project" if name == "-p" else name
         previous = values.get(conflict_name)
         if previous is not None and previous != normalized:
             return f"conflicting values for {conflict_name}: {previous!r} and {value!r}."
@@ -348,11 +322,11 @@ def _common_option_conflict(argv: list[str]) -> str | None:
 
 def _setup_machine_assertion_error(args: argparse.Namespace) -> str | None:
     """Reject the ordinary assertion spelling on setup-only commands."""
-    if not args._expect_machine_explicit:
+    if args.expect_machine is None:
         return None
     command_spec = getattr(args, "command_spec", None)
     handler = getattr(command_spec, "handler", None)
-    if handler not in _SETUP_HANDLERS and not str(handler).startswith("admin_migrate_"):
+    if handler not in _SETUP_HANDLERS:
         return None
     if handler == "init":
         return "qexp init accepts --machine NAME as setup naming; identity assertions are not valid here."
@@ -363,8 +337,6 @@ def _setup_machine_assertion_error(args: argparse.Namespace) -> str | None:
         )
     if handler == "project_init":
         return "qexp project init does not accept a machine identity option."
-    if handler.startswith("admin_migrate_"):
-        return "qexp legacy migration accepts --machine NAME for migration identity; assertions are not valid here."
     return "qexp use does not accept a machine identity assertion."
 
 
@@ -378,21 +350,6 @@ def _takeover_options_error(args: argparse.Namespace) -> str | None:
         if args.apply is None and args.add_primary_worker is not None:
             return "--add-primary-worker requires --plan or --apply."
     return None
-
-
-def _normalize_machine_assertion(args: argparse.Namespace) -> argparse.Namespace:
-    """Expose one assertion destination while retaining legacy handler fields."""
-    if getattr(args, "command", None) not in _ORDINARY_COMMANDS:
-        return args
-    assertion = getattr(args, "expect_machine", None)
-    if assertion is None:
-        assertion = getattr(args, "machine", None)
-    if assertion is not None:
-        args.expect_machine = assertion
-        # A few existing local handlers still consume the legacy destination.
-        # Keep it synchronized while entrypoint validation uses expect_machine.
-        args.machine = assertion
-    return args
 
 
 def _wait_arguments(argv: list[str]) -> list[str] | None:
@@ -473,27 +430,17 @@ def _add_common_options(parser: argparse.ArgumentParser, *, include_format: bool
             parser.add_argument(option, default=argparse.SUPPRESS, **kwargs)
     command_spec = parser.get_default("command_spec")
     handler = getattr(command_spec, "handler", None)
-    is_setup_handler = handler in _SETUP_HANDLERS or str(handler).startswith("admin_migrate_")
-    if is_setup_handler and "--machine" not in parser._option_string_actions:
-        parser.add_argument(
-            "--machine",
-            default=argparse.SUPPRESS,
-            help="Machine name used by this setup, context, or migration command.",
-        )
-    if "--expect-machine" not in parser._option_string_actions and "--machine" not in parser._option_string_actions:
+    if handler not in _SETUP_HANDLERS and "--expect-machine" not in parser._option_string_actions:
         parser.add_argument(
             "--expect-machine",
-            "--machine",
-            dest="expect_machine",
-            action=_StoreMachineAssertion,
             metavar="NAME",
             default=argparse.SUPPRESS,
-            help="Assert the selected local machine identity (--machine is a compatibility alias).",
+            help="Assert the selected local machine identity.",
         )
     # Foreground debugging intentionally has no finite structured result.
     # Keep the option absent even when this recursive helper visits the leaf.
     path = parser.prog.rsplit(" ", 2)[-2:]
-    is_nonfinite_leaf = path in (["agent", "run"], ["task", "logs"], ["qexp", "top"], ["qexp", "logs"])
+    is_nonfinite_leaf = path in (["agent", "run"], ["qexp", "top"], ["qexp", "logs"], ["qexp", "attach"])
     if include_format and not is_nonfinite_leaf:
         _add_output_format(parser)
     for action in parser._actions:
@@ -540,8 +487,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="qexp",
         description=(
             "qexp schema-6 experiment queue. Task placement uses --home-machine NAME and does not remotely start "
-            "an agent. Ordinary commands use --expect-machine NAME as an identity assertion; --machine is a "
-            "compatibility alias."
+            "an agent. Ordinary commands use --expect-machine NAME as an identity assertion."
         ),
         epilog=(
             "Machine setup: qexp init --machine NAME creates or replaces the local identity. Create shared truth "
@@ -549,18 +495,11 @@ def build_parser() -> argparse.ArgumentParser:
             "qexp use only saves local CLI fallback context."
         ),
     )
-    parser.set_defaults(_expect_machine_explicit=False)
     parser.add_argument("-p", "--project", help="Project directory or its .qexp control directory.")
     parser.add_argument(
         "--expect-machine",
-        action=_StoreMachineAssertion,
         metavar="NAME",
         help="Identity assertion for ordinary commands; checks the selected local machine.",
-    )
-    parser.add_argument(
-        "--machine",
-        metavar="NAME",
-        help="Compatibility alias for --expect-machine on ordinary commands; setup commands use it for naming.",
     )
     parser.add_argument("--runtime-root", help="Override the project-local runtime root.")
     parser.add_argument("--machine-runtime-root", help="Override the machine-global runtime root.")
@@ -674,77 +613,6 @@ def build_parser() -> argparse.ArgumentParser:
         context=ContextKind.MACHINE,
         modes=OutputMode.FINITE,
         output_kinds=OutputKind.PROJECT_REGISTER,
-    )
-    project_takeover = project_sub.add_parser(
-        "takeover",
-        help="Plan or manage takeover of an existing Project machine name.",
-        description="Plan, apply, cancel, or inspect a takeover of one explicit Project machine name.",
-    )
-    project_takeover.add_argument("path", metavar="PATH", help="Project directory or .qexp root.")
-    project_takeover.add_argument(
-        "--machine",
-        dest="project_machine",
-        required=True,
-        metavar="NAME",
-        help="Existing Project registration name to take over.",
-    )
-    project_takeover.add_argument(
-        "--expect-machine",
-        action=_StoreMachineAssertion,
-        metavar="NAME",
-        default=argparse.SUPPRESS,
-        help="Assert the local MachineRuntime name independently of the takeover target.",
-    )
-    takeover_actions = project_takeover.add_mutually_exclusive_group(required=True)
-    takeover_actions.add_argument("--plan", action="store_true", help="Show a read-only preview.")
-    takeover_actions.add_argument("--apply", metavar="PLAN_ID", help="Confirm and accept a previewed takeover.")
-    takeover_actions.add_argument("--cancel", metavar="PLAN_ID", help="Request cancellation before shared commit.")
-    takeover_actions.add_argument("--operation-status", metavar="PLAN_ID", help="Inspect an accepted takeover.")
-    project_takeover.add_argument(
-        "--add-primary-worker",
-        action="append",
-        metavar="GROUP",
-        help="Include a primary worker addition for the target machine in this Group. Repeat for each Group.",
-    )
-    project_takeover.add_argument("--recovery-cursor", help="Continue paging local recovery records.")
-    project_takeover.add_argument("--tasks-after", metavar="TASK_ID", help="Show affected Tasks after this ID.")
-    _add_output_format(project_takeover)
-    bind_command(
-        project_takeover,
-        handler="project_takeover",
-        context=ContextKind.MACHINE,
-        modes=OutputMode.FINITE,
-        output_kinds=OutputKind.PROJECT_TAKEOVER,
-    )
-    project_recover = project_sub.add_parser(
-        "recover",
-        help="Recover a retired Project registration on its original MachineRuntime.",
-        description=(
-            "Preview a retired local Project binding on the affected machine. Use the preview's operation ID and "
-            "expected binding token to authorize a disabled replacement. Resume with the operation ID. When the "
-            "offline precheck passes, separately confirm the exact replacement generation to enable scheduling."
-        ),
-    )
-    project_recover.add_argument("selector", help="Registered Project ID or path.")
-    project_recover.add_argument(
-        "--machine-runtime-root", metavar="ROOT", default=argparse.SUPPRESS, help="Select the original MachineRuntime."
-    )
-    project_recover.add_argument("--operation-id", metavar="ID", help="Resume or act on this recovery operation.")
-    project_recover.add_argument("--expected", metavar="TOKEN", help="Expected binding token from the preview.")
-    recovery_action = project_recover.add_mutually_exclusive_group()
-    recovery_action.add_argument(
-        "--authorize-rebind", action="store_true", help="Authorize rebind using --operation-id and --expected."
-    )
-    recovery_action.add_argument(
-        "--confirm-generation", metavar="GENERATION", help="Enable this prechecked generation using --operation-id."
-    )
-    _add_output_format(project_recover)
-    bind_command(
-        project_recover,
-        handler="project_recover",
-        context=ContextKind.MACHINE,
-        modes=OutputMode.FINITE,
-        output_kinds=OutputKind.PROJECT_OPERATION,
     )
     project_list = project_sub.add_parser("list", help="List local Project registrations.")
     _add_output_format(project_list)
@@ -908,7 +776,7 @@ def build_parser() -> argparse.ArgumentParser:
     logs_parser.add_argument(
         "target", nargs="?", default=None, help="Task selector (@last, ID, prefix, or name; defaults to @last)."
     )
-    logs_parser.add_argument("-f", "--follow", action="store_true", help="Stream live log output as it grows.")
+    logs_parser.add_argument("-f", "--follow", action="store_true", help="Stream logs across retry Attempts.")
     logs_parser.add_argument("-n", "--tail", default=None, help="Number of trailing lines to display.")
     logs_parser.add_argument("--attempt", type=_positive_int, default=None, help="Specific Attempt number (1-based).")
     logs_parser.add_argument("--interval", default=None, help="Polling interval in seconds when --follow is set.")
@@ -921,6 +789,18 @@ def build_parser() -> argparse.ArgumentParser:
         output_kinds=(),
     )
 
+    attach_parser = commands.add_parser(
+        "attach", help="Join a Task observer pane read-only without affecting training."
+    )
+    attach_parser.add_argument("task_id", metavar="TASK_ID", help="Task identifier to attach to.")
+    bind_command(
+        attach_parser,
+        handler="task_attach",
+        context=ContextKind.PROJECT_READ,
+        modes=OutputMode.CONTINUOUS,
+        output_kinds=(),
+    )
+
     show_parser = commands.add_parser("show", help="Inspect one Task summary (--details for full evidence).")
     show_parser.add_argument(
         "target", nargs="?", default=None, help="Task selector (@last, ID, prefix, or name; defaults to @last)."
@@ -928,8 +808,9 @@ def build_parser() -> argparse.ArgumentParser:
     show_parser.add_argument(
         "--details", action="store_true", help="Show full Plumbing/control-plane evidence and commands."
     )
-    show_parser.add_argument("-w", "--watch", action="store_true", help="Continuously watch this Task in the terminal.")
+    show_parser.add_argument("-w", "--watch", action="store_true", help="Watch this Task across retry Attempts.")
     show_parser.add_argument("--interval", default=None, help="Polling interval in seconds when --watch is set.")
+    show_parser.add_argument("--observer-attempt-id", default=None, help=argparse.SUPPRESS)
     show_parser.add_argument("--no-input", action="store_true", help="Fail deterministically instead of prompting.")
     _add_output_format(show_parser)
     bind_command(
@@ -1198,25 +1079,6 @@ def build_parser() -> argparse.ArgumentParser:
         modes=OutputMode.FINITE,
         output_kinds=OutputKind.TASK_CANCEL,
     )
-    recover_prelaunch = task_sub.add_parser(
-        "recover-prelaunch",
-        help="Recover an exact expired pre-launch claim or finish its reservation cleanup.",
-    )
-    recover_prelaunch.add_argument("task_id", metavar="TASK", help="Task identifier with expired pre-launch claim.")
-    recover_prelaunch.add_argument(
-        "--expected-target",
-        metavar="TOKEN",
-        required=True,
-        help="Copy the observed target from qexp status.",
-    )
-    _add_output_format(recover_prelaunch)
-    bind_command(
-        recover_prelaunch,
-        handler="task_recover_prelaunch",
-        context=ContextKind.PROJECT_WRITE,
-        modes=OutputMode.FINITE,
-        output_kinds=OutputKind.TASK_RECOVER_PRELAUNCH,
-    )
     retry = task_sub.add_parser(
         "retry",
         help="Queue the next Attempt, or explicitly abandon one active Attempt without stopping it.",
@@ -1238,43 +1100,6 @@ def build_parser() -> argparse.ArgumentParser:
         context=ContextKind.PROJECT_WRITE,
         modes={OutputMode.FINITE, OutputMode.RAW},
         output_kinds=OutputKind.TASK_RETRY,
-    )
-    share = task_sub.add_parser("share", help="Enable immediate or delayed Task sharing.")
-    share.add_argument("task_id", help="Task identifier to share.")
-    share.add_argument("--after", help="Delay before offering work (e.g. 10m, 30s, 2h).")
-    share.add_argument(
-        "--with",
-        dest="helper_machines",
-        action="append",
-        help="Allowed helper machine name(s), comma-separated or repeated.",
-    )
-    _add_output_format(share)
-    bind_command(
-        share,
-        handler="task_share",
-        context=ContextKind.PROJECT_WRITE,
-        modes=OutputMode.FINITE,
-        output_kinds=OutputKind.AVAILABILITY,
-    )
-    unshare = task_sub.add_parser("unshare", help="Return a queued Task to private home placement.")
-    unshare.add_argument("task_id", help="Task identifier to keep private on its home machine.")
-    _add_output_format(unshare)
-    bind_command(
-        unshare,
-        handler="task_unshare",
-        context=ContextKind.PROJECT_WRITE,
-        modes=OutputMode.FINITE,
-        output_kinds=OutputKind.AVAILABILITY,
-    )
-    offer = task_sub.add_parser("offer", help="Offer eligible spillover work immediately.")
-    offer.add_argument("task_id", help="Spillover Task identifier to offer now.")
-    _add_output_format(offer)
-    bind_command(
-        offer,
-        handler="task_offer",
-        context=ContextKind.PROJECT_WRITE,
-        modes=OutputMode.FINITE,
-        output_kinds=OutputKind.AVAILABILITY,
     )
     availability = task_sub.add_parser("availability", help="Atomically update Task spillover availability settings.")
     availability_sub = availability.add_subparsers(dest="availability_action", required=True)
@@ -1453,61 +1278,16 @@ def build_parser() -> argparse.ArgumentParser:
     show = task_sub.add_parser(
         "show",
         help="Show one Task and its bounded Attempt history.",
-        description=(
-            "Show one Task. --watch performs screen refreshes; it does not change progress reporting. "
-            "--follow-retries continues onto a later retry."
-        ),
     )
     show.add_argument("task_id", help="Task identifier to inspect.")
-    show.add_argument("-w", "--watch", action="store_true", help="Continuously refresh this Task in the terminal.")
     show.add_argument("--details", action="store_true", help="Show all available current progress metrics.")
-    show.add_argument("--interval-seconds", default=None, help="Polling interval in seconds when using --watch.")
-    show.add_argument(
-        "--follow-retries",
-        action="store_true",
-        help="Keep watching after termination to follow subsequent retries.",
-    )
-    show.add_argument("--observer-attempt-id", default=None, help=argparse.SUPPRESS)
     _add_output_format(show)
     bind_command(
         show,
         handler="task_show",
         context=ContextKind.PROJECT_READ,
-        modes={OutputMode.FINITE, OutputMode.CONTINUOUS},
-        output_kinds={OutputKind.TASK_SHOW, OutputKind.TASK_WATCH},
-    )
-    attach = task_sub.add_parser("attach", help="Join a Task observer pane read-only without affecting training.")
-    attach.add_argument("task_id", help="Task identifier to attach to.")
-    bind_command(
-        attach,
-        handler="task_attach",
-        context=ContextKind.PROJECT_READ,
-        modes=OutputMode.CONTINUOUS,
-        output_kinds=(),
-    )
-    logs = task_sub.add_parser(
-        "logs",
-        help="Read Task logs or explicitly follow a live byte stream.",
-        description=(
-            "Read finite logs or follow each Attempt and file generation. --follow-retries continues onto a later "
-            "retry."
-        ),
-    )
-    logs.add_argument("task_id", help="Task identifier whose log to read.")
-    logs.add_argument("-f", "--follow", action="store_true", help="Stream live log output as it grows.")
-    logs.add_argument("-n", "--tail", default=None, help="Number of trailing lines to display.")
-    logs.add_argument("--interval-seconds", default=None, help="Polling interval in seconds when using --follow.")
-    logs.add_argument(
-        "--follow-retries",
-        action="store_true",
-        help="Keep following after termination onto a later retry Attempt.",
-    )
-    bind_command(
-        logs,
-        handler="task_logs",
-        context=ContextKind.PROJECT_READ,
-        modes={OutputMode.RAW, OutputMode.CONTINUOUS},
-        output_kinds=(),
+        modes=OutputMode.FINITE,
+        output_kinds=OutputKind.TASK_SHOW,
     )
     wait = task_sub.add_parser("wait", help="Wait for one selected Task lifecycle without mutating it.")
     wait.add_argument("task_id", help="Task identifier to wait on.")
@@ -1579,33 +1359,22 @@ def build_parser() -> argparse.ArgumentParser:
         modes=OutputMode.FINITE,
         output_kinds=OutputKind.GROUP_LIST,
     )
-    show_group = group_sub.add_parser("show", help="Show one Group and its Worker Set.")
+    show_group = group_sub.add_parser("show", help="Show one Group and its Worker Set or live-progress policy.")
     show_group.add_argument("name", type=_group_name, help="Group name.")
+    show_group.add_argument(
+        "--progress", action="store_true", help="Show the live-progress policy for new submissions in this Group."
+    )
     _add_output_format(show_group)
     bind_command(
         show_group,
         handler="group_show",
         context=ContextKind.PROJECT_READ,
         modes=OutputMode.FINITE,
-        output_kinds=OutputKind.GROUP_SHOW,
+        output_kinds={OutputKind.GROUP_SHOW, OutputKind.GROUP_PROGRESS_POLICY},
     )
-    group_config = group_sub.add_parser("config", help="Inspect or set Group defaults for new submissions.")
-    group_config_sub = group_config.add_subparsers(dest="group_config_action", required=True)
-    group_config_show = group_config_sub.add_parser("show", help="Show a Group submission policy.")
-    group_config_show.add_argument("group_name", help="Target Group name.")
-    group_config_show.add_argument("resource", choices=("progress",), help="Group policy resource to inspect.")
-    _add_output_format(group_config_show)
-    bind_command(
-        group_config_show,
-        handler="group_config_show",
-        context=ContextKind.PROJECT_READ,
-        modes=OutputMode.FINITE,
-        output_kinds=OutputKind.GROUP_PROGRESS_POLICY,
-    )
-    group_config_set = group_config_sub.add_parser("set", help="Set a Group submission policy.")
-    group_config_set.add_argument("group_name", help="Target Group name.")
-    group_config_set.add_argument("resource", choices=("progress",), help="Group policy resource to configure.")
-    group_live_progress = group_config_set.add_mutually_exclusive_group(required=True)
+    group_set = group_sub.add_parser("set", help="Set Group defaults for new submissions.")
+    group_set.add_argument("name", help="Group name.")
+    group_live_progress = group_set.add_mutually_exclusive_group(required=True)
     group_live_progress.add_argument(
         "--live-progress",
         dest="live_progress_choice",
@@ -1618,11 +1387,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_false",
         help="Disable live progress by default for new submissions in this Group.",
     )
-    group_config_set.set_defaults(live_progress_choice=None)
-    _add_output_format(group_config_set)
+    group_set.set_defaults(live_progress_choice=None)
+    _add_output_format(group_set)
     bind_command(
-        group_config_set,
-        handler="group_config_set",
+        group_set,
+        handler="group_set",
         context=ContextKind.PROJECT_WRITE,
         modes=OutputMode.FINITE,
         output_kinds=OutputKind.GROUP_PROGRESS_POLICY,
@@ -1651,12 +1420,18 @@ def build_parser() -> argparse.ArgumentParser:
         )
     worker = group_sub.add_parser("worker", help="Manage Group Worker Set membership and lifecycle.")
     worker_sub = worker.add_subparsers(dest="worker_action", required=True)
-    for name in ("list", "add", "set", "drain", "resume", "remove"):
+    for name in ("list", "set", "drain", "resume", "remove"):
         action = worker_sub.add_parser(name, help=f"{name.capitalize()} a Group worker.", allow_abbrev=name != "remove")
         action.add_argument("group_name", help="Target Group name.")
         if name != "list":
             action.add_argument("worker_machine", help="Worker machine name.")
-        if name in {"add", "set"}:
+        if name == "set":
+            action.add_argument(
+                "--add",
+                dest="should_add",
+                action="store_true",
+                help="Add the worker or confirm that its existing policy matches the supplied settings.",
+            )
             action.add_argument(
                 "--role", choices=("primary", "borrow"), help="Worker scheduling role (primary or borrow)."
             )
@@ -1806,8 +1581,37 @@ def build_parser() -> argparse.ArgumentParser:
         modes=OutputMode.FINITE,
         output_kinds=OutputKind.AGENT_RESERVATIONS,
     )
-    agent_config = agent_sub.add_parser("config", help="Inspect or set machine-wide agent resources.")
+    agent_config = agent_sub.add_parser("config", help="Inspect or set machine-wide agent configuration.")
     agent_config_sub = agent_config.add_subparsers(dest="agent_config_resource", required=True)
+    agent_config_show = agent_config_sub.add_parser("show", help="Show the machine agent configuration.")
+    _add_output_format(agent_config_show)
+    bind_command(
+        agent_config_show,
+        handler="agent_config_show",
+        context=ContextKind.MACHINE,
+        modes=OutputMode.FINITE,
+        output_kinds=OutputKind.CONFIG,
+    )
+    agent_config_set = agent_config_sub.add_parser("set", help="Update the machine agent configuration.")
+    agent_config_set.add_argument("--name", help="Local machine agent name.")
+    agent_config_set.add_argument(
+        "--agent-mode",
+        choices=("daemon", "on_demand"),
+        help="Local machine agent lifecycle mode.",
+    )
+    agent_config_set.add_argument(
+        "--log-max-size",
+        type=parse_log_size,
+        help="Set the next agent instance's log rotation trigger. Output may exceed this threshold.",
+    )
+    _add_output_format(agent_config_set)
+    bind_command(
+        agent_config_set,
+        handler="agent_config_set",
+        context=ContextKind.MACHINE,
+        modes=OutputMode.FINITE,
+        output_kinds=OutputKind.CONFIG,
+    )
     gpus = agent_config_sub.add_parser("gpus", help="Inspect or change GPU admission policy.")
     gpus_sub = gpus.add_subparsers(dest="gpu_action", required=True)
     gpu_show = gpus_sub.add_parser("show", help="Show GPU admission policy.")
@@ -1903,23 +1707,13 @@ def build_parser() -> argparse.ArgumentParser:
         modes=OutputMode.FINITE,
         output_kinds=OutputKind.IDLE_JOB,
     )
-    idle_job_disable = idle_job_sub.add_parser("disable", help="Disable the Idle Job.")
-    _add_output_format(idle_job_disable)
-    bind_command(
-        idle_job_disable,
-        handler="agent_config_idle_job_disable",
-        context=ContextKind.MACHINE,
-        modes=OutputMode.FINITE,
-        output_kinds=OutputKind.IDLE_JOB,
-    )
 
     notifications = commands.add_parser(
         "notifications",
         help="Set up, inspect, test, and maintain Feishu notifications.",
         description=(
-            "Convenience commands for Feishu notifications. Global scope applies to the selected MachineRuntime; "
-            "select --scope project explicitly to operate on a Project. Use qexp config show/set/reset notifications "
-            "for detailed configuration fields."
+            "Configure Feishu notifications for the selected MachineRuntime. Pass --scope project "
+            "to inspect or change the selected Project's policy."
         ),
     )
     notifications_sub = notifications.add_subparsers(dest="notifications_action", required=True)
@@ -2005,10 +1799,16 @@ def build_parser() -> argparse.ArgumentParser:
     notification_enabled = notification_set.add_mutually_exclusive_group()
     notification_enabled.add_argument("--enabled", action="store_true", default=None, help="Enable notifications.")
     notification_enabled.add_argument("--disabled", action="store_true", default=None, help="Disable notifications.")
-    notification_set.add_argument(
+    notification_set_webhook = notification_set.add_mutually_exclusive_group()
+    notification_set_webhook.add_argument(
         "--webhook-env",
         metavar="NAME",
         help="Environment variable name supplying the webhook URL.",
+    )
+    notification_set_webhook.add_argument(
+        "--webhook-stdin",
+        action="store_true",
+        help="Read the notification webhook URL from stdin.",
     )
     notification_set_signing = notification_set.add_mutually_exclusive_group()
     notification_set_signing.add_argument(
@@ -2049,14 +1849,17 @@ def build_parser() -> argparse.ArgumentParser:
 
     config = commands.add_parser(
         "config",
-        help="Inspect or set typed Project and global agent configuration.",
+        help="Inspect or set typed Project configuration.",
+    )
+    config_sections = tuple(
+        section for section in configuration_commands.PROJECT_CONFIG_SECTIONS if section != "notifications"
     )
     config_sub = config.add_subparsers(dest="config_action", required=True)
     config_show = config_sub.add_parser("show", help="Show all Project sections or one typed section.")
     config_show.add_argument(
         "section",
         nargs="?",
-        choices=configuration_commands.CONFIG_SECTIONS,
+        choices=config_sections,
         help="Configuration section name to inspect.",
     )
     config_show.add_argument(
@@ -2069,14 +1872,14 @@ def build_parser() -> argparse.ArgumentParser:
     bind_command(
         config_show,
         handler="config_show",
-        context=ContextKind.SECTION,
+        context=ContextKind.PROJECT_READ,
         modes=OutputMode.FINITE,
         output_kinds=OutputKind.CONFIG,
     )
     config_set = config_sub.add_parser("set", help="Set typed options in one configuration section.")
     config_set.add_argument(
         "section",
-        choices=configuration_commands.CONFIG_SECTIONS,
+        choices=config_sections,
         help="Configuration section name to update.",
     )
     config_set.add_argument(
@@ -2084,18 +1887,6 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("global", "project"),
         default="project",
         help="Configuration scope (global or project).",
-    )
-    config_set.add_argument("--provider", help="Provider name (for notification or clock providers).")
-    config_set.add_argument("--name", help="Machine or section display name.")
-    config_set.add_argument(
-        "--agent-mode",
-        choices=("daemon", "on_demand"),
-        help="Local machine agent lifecycle mode.",
-    )
-    config_set.add_argument(
-        "--log-max-size",
-        type=parse_log_size,
-        help=("Set the next agent instance's log rotation trigger (not a strict cap; arbitrary output may overshoot)."),
     )
     config_boolean = config_set.add_mutually_exclusive_group()
     config_boolean.add_argument("--enabled", action="store_true", default=None, help="Enable this feature/policy.")
@@ -2121,22 +1912,18 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         help="Safety margin before lease expiry to commit renewals in seconds.",
     )
-    config_set.add_argument("--webhook-env", help="Environment variable name supplying the webhook URL.")
-    config_set.add_argument("--webhook-stdin", action="store_true", help="Read webhook URL from stdin.")
-    config_set.add_argument("--secret-env", help="Environment variable name supplying the signing secret.")
-    config_set.add_argument("--unset-secret-env", action="store_true", help="Clear configured signing secret.")
     _add_output_format(config_set)
     bind_command(
         config_set,
         handler="config_set",
-        context=ContextKind.SECTION,
+        context=ContextKind.PROJECT_WRITE,
         modes=OutputMode.FINITE,
         output_kinds=OutputKind.CONFIG,
     )
     config_reset = config_sub.add_parser("reset", help="Reset one typed configuration override.")
     config_reset.add_argument(
         "section",
-        choices=configuration_commands.CONFIG_SECTIONS,
+        choices=config_sections,
         help="Configuration section name to reset.",
     )
     config_reset.add_argument(
@@ -2145,33 +1932,120 @@ def build_parser() -> argparse.ArgumentParser:
         default="project",
         help="Configuration scope (global or project).",
     )
-    config_reset.add_argument("--provider", help="Provider name to reset within the section.")
     _add_output_format(config_reset)
     bind_command(
         config_reset,
         handler="config_reset",
-        context=ContextKind.SECTION,
+        context=ContextKind.PROJECT_WRITE,
         modes=OutputMode.FINITE,
         output_kinds=OutputKind.CONFIG,
     )
 
     admin = commands.add_parser("admin", help="Run bounded Project maintenance and machine upgrade operations.")
     admin_sub = admin.add_subparsers(dest="admin_action", required=True)
+    recover_prelaunch = admin_sub.add_parser(
+        "recover-prelaunch",
+        help="Recover an exact expired pre-launch claim or finish its reservation cleanup.",
+    )
+    recover_prelaunch.add_argument("task_id", metavar="TASK", help="Task identifier with expired pre-launch claim.")
+    recover_prelaunch.add_argument(
+        "--expected-target",
+        metavar="TOKEN",
+        required=True,
+        help="Copy the observed target from qexp status.",
+    )
+    _add_output_format(recover_prelaunch)
+    bind_command(
+        recover_prelaunch,
+        handler="task_recover_prelaunch",
+        context=ContextKind.PROJECT_WRITE,
+        modes=OutputMode.FINITE,
+        output_kinds=OutputKind.TASK_RECOVER_PRELAUNCH,
+    )
+    project_takeover = admin_sub.add_parser(
+        "takeover",
+        help="Plan or manage takeover of an existing Project machine name.",
+        description="Plan, apply, cancel, or inspect a takeover of one explicit Project machine name.",
+    )
+    project_takeover.add_argument("path", metavar="PATH", help="Project directory or .qexp root.")
+    project_takeover.add_argument(
+        "--machine",
+        dest="project_machine",
+        required=True,
+        metavar="NAME",
+        help="Existing Project registration name to take over.",
+    )
+    project_takeover.add_argument(
+        "--expect-machine",
+        metavar="NAME",
+        default=argparse.SUPPRESS,
+        help="Assert the local MachineRuntime name independently of the takeover target.",
+    )
+    takeover_actions = project_takeover.add_mutually_exclusive_group(required=True)
+    takeover_actions.add_argument("--plan", action="store_true", help="Show a read-only preview.")
+    takeover_actions.add_argument("--apply", metavar="PLAN_ID", help="Confirm and accept a previewed takeover.")
+    takeover_actions.add_argument("--cancel", metavar="PLAN_ID", help="Request cancellation before shared commit.")
+    takeover_actions.add_argument("--operation-status", metavar="PLAN_ID", help="Inspect an accepted takeover.")
+    project_takeover.add_argument(
+        "--add-primary-worker",
+        action="append",
+        metavar="GROUP",
+        help="Include a primary worker addition for the target machine in this Group. Repeat for each Group.",
+    )
+    project_takeover.add_argument("--recovery-cursor", help="Continue paging local recovery records.")
+    project_takeover.add_argument("--tasks-after", metavar="TASK_ID", help="Show affected Tasks after this ID.")
+    _add_output_format(project_takeover)
+    bind_command(
+        project_takeover,
+        handler="project_takeover",
+        context=ContextKind.MACHINE,
+        modes=OutputMode.FINITE,
+        output_kinds=OutputKind.PROJECT_TAKEOVER,
+    )
+    project_recover = admin_sub.add_parser(
+        "recover",
+        help="Recover a retired Project registration on its original MachineRuntime.",
+        description=(
+            "Preview a retired local Project binding on the affected machine. Use the preview's operation ID and "
+            "expected binding token to authorize a disabled replacement. Resume with the operation ID. When the "
+            "offline precheck passes, separately confirm the exact replacement generation to enable scheduling."
+        ),
+    )
+    project_recover.add_argument("selector", help="Registered Project ID or path.")
+    project_recover.add_argument(
+        "--machine-runtime-root", metavar="ROOT", default=argparse.SUPPRESS, help="Select the original MachineRuntime."
+    )
+    project_recover.add_argument("--operation-id", metavar="ID", help="Resume or act on this recovery operation.")
+    project_recover.add_argument("--expected", metavar="TOKEN", help="Expected binding token from the preview.")
+    recovery_action = project_recover.add_mutually_exclusive_group()
+    recovery_action.add_argument(
+        "--authorize-rebind", action="store_true", help="Authorize rebind using --operation-id and --expected."
+    )
+    recovery_action.add_argument(
+        "--confirm-generation", metavar="GENERATION", help="Enable this prechecked generation using --operation-id."
+    )
+    _add_output_format(project_recover)
+    bind_command(
+        project_recover,
+        handler="project_recover",
+        context=ContextKind.MACHINE,
+        modes=OutputMode.FINITE,
+        output_kinds=OutputKind.PROJECT_OPERATION,
+    )
     for name in ("check", "repair"):
         action_help = (
-            "Repair bounded Project metadata or diagnose MachineRuntime identity (automatic restoration unavailable)."
+            "Repair bounded Project metadata."
             if name == "repair"
-            else f"Run bounded metadata {name} checks."
+            else "Check Project metadata or diagnose MachineRuntime identity."
         )
         action = admin_sub.add_parser(name, help=action_help)
-        if name == "repair":
+        if name == "check":
             action.add_argument(
-                "repair_target",
-                nargs="?",
-                choices=("identity",),
-                help="Diagnose MachineRuntime identity; automatic restoration is unavailable and --dry-run is required.",
+                "--identity",
+                action="store_true",
+                help="Diagnose MachineRuntime identity without writing files or selecting a Project.",
             )
-            action.add_argument("--dry-run", action="store_true", help="Preview repair or identity diagnosis safely.")
+        else:
             action.add_argument(
                 "--retry-intervention",
                 action="store_true",
@@ -2191,9 +2065,9 @@ def build_parser() -> argparse.ArgumentParser:
             context=ContextKind.PROJECT_WRITE if name == "repair" else ContextKind.PROJECT_READ,
             modes=OutputMode.FINITE,
             output_kinds=(
-                OutputKind.DOCTOR_VERIFY
+                {OutputKind.DOCTOR_VERIFY, OutputKind.MACHINE_IDENTITY_DIAGNOSIS}
                 if name == "check"
-                else {OutputKind.DOCTOR_REPAIR, OutputKind.MACHINE_IDENTITY_DIAGNOSIS}
+                else OutputKind.DOCTOR_REPAIR
             ),
         )
     clean = admin_sub.add_parser(
@@ -2311,95 +2185,6 @@ def build_parser() -> argparse.ArgumentParser:
         modes=OutputMode.FINITE,
         output_kinds=OutputKind.UPGRADE_PROJECT,
     )
-    migrate = admin_sub.add_parser("migrate", help="Run explicit schema and legacy-agent migrations.")
-    migrate_sub = migrate.add_subparsers(dest="migrate_action", required=True)
-    schema = migrate_sub.add_parser("schema", help="Convert an explicit Project to schema 6.")
-    schema.add_argument("--to-schema", type=int, required=True, help="Target schema version (must be 6).")
-    _add_output_format(schema)
-    bind_command(
-        schema,
-        handler="admin_migrate_schema",
-        context=ContextKind.EXPLICIT_PROJECT,
-        modes=OutputMode.FINITE,
-        output_kinds=OutputKind.SCHEMA6_UPGRADE,
-    )
-    log = migrate_sub.add_parser(
-        "log", help="Publish one authorized terminal Attempt's standard log on its execution machine."
-    )
-    log.add_argument("--task-id", required=True, help="Task containing the terminal Attempt.")
-    log.add_argument("--attempt-number", type=int, required=True, help="Positive Attempt number in this Task.")
-    _add_output_format(log)
-    bind_command(
-        log,
-        handler="admin_migrate_log",
-        context=ContextKind.EXPLICIT_PROJECT,
-        modes=OutputMode.FINITE,
-        output_kinds=OutputKind.SCHEMA6_UPGRADE,
-    )
-    schema6 = migrate_sub.add_parser("schema6", help="Run drained schema-6 capability activation.")
-    schema6_sub = schema6.add_subparsers(dest="schema6_upgrade_action", required=True)
-    for name in ("check", "start", "status"):
-        action = schema6_sub.add_parser(name, help=f"Schema-6 upgrade {name}.")
-        action.add_argument(
-            "--group-ready-members", action="store_true", help="Select the historical Group member activation session."
-        )
-        if name != "status":
-            action.add_argument(
-                "--capability",
-                action="append",
-                dest="capabilities",
-                choices=("cpu-lane-v1", "task-dependencies-v1"),
-                help="Schema-6 capability to activate (repeatable).",
-            )
-        _add_output_format(action)
-        bind_command(
-            action,
-            handler=f"admin_migrate_schema6_{name}",
-            context=ContextKind.EXPLICIT_PROJECT,
-            modes=OutputMode.FINITE,
-            output_kinds=OutputKind.SCHEMA6_UPGRADE,
-        )
-    attest = schema6_sub.add_parser("attest", help="Attest stopped clients for schema-6 activation.")
-    attest.add_argument(
-        "--group-ready-members", action="store_true", help="Select the historical Group member activation session."
-    )
-    attest.add_argument("--activation-id", required=True, help="Schema-6 capability activation identifier.")
-    attest.add_argument(
-        "--confirm-clients-stopped",
-        action="store_true",
-        help="Confirm all older writers on the shared Project have stopped.",
-    )
-    _add_output_format(attest)
-    bind_command(
-        attest,
-        handler="admin_migrate_schema6_attest",
-        context=ContextKind.EXPLICIT_PROJECT,
-        modes=OutputMode.FINITE,
-        output_kinds=OutputKind.SCHEMA6_UPGRADE,
-    )
-    resume_schema6 = schema6_sub.add_parser("resume", help="Resume schema-6 activation.")
-    resume_schema6.add_argument(
-        "--group-ready-members", action="store_true", help="Select the historical Group member activation session."
-    )
-    resume_schema6.add_argument("--activation-id", required=True, help="Schema-6 capability activation identifier.")
-    _add_output_format(resume_schema6)
-    bind_command(
-        resume_schema6,
-        handler="admin_migrate_schema6_resume",
-        context=ContextKind.EXPLICIT_PROJECT,
-        modes=OutputMode.FINITE,
-        output_kinds=OutputKind.SCHEMA6_UPGRADE,
-    )
-    legacy = migrate_sub.add_parser("agent", help="Migrate legacy Project agent metadata.")
-    _add_output_format(legacy)
-    bind_command(
-        legacy,
-        handler="admin_migrate_agent",
-        context=ContextKind.EXPLICIT_PROJECT,
-        modes=OutputMode.FINITE,
-        output_kinds=OutputKind.AGENT_OPERATION,
-    )
-
     # Add common options to every ordinary parser level so options can appear
     # before or after a command path.  Setup parsers retain their feature-owned
     # explicit options; ``use`` has its own --project selector.

@@ -17,6 +17,7 @@ from qqtools.plugins.qexp.agent.project_io.executor import ProjectIOExecutor
 from qqtools.plugins.qexp.agent.project_io.supervision.coordinator import AttemptSupervisionCoordinator
 from qqtools.plugins.qexp.agent.setup import initialize_machine
 from qqtools.plugins.qexp.infrastructure.process import process_start_time_ticks
+from qqtools.plugins.qexp.layout import shared_attempt_log_path
 from qqtools.plugins.qexp.runtime import attempt_recovery
 from qqtools.plugins.qexp.runtime.paths import attempt_path, local_paths
 from qqtools.plugins.qexp.runtime.resources.cpu_lane import set_cpu_lane_capacity
@@ -27,7 +28,6 @@ from qqtools.plugins.qexp.scheduler import (
     authorize_launch,
     cancel_task,
     claim_task,
-    expire_claim,
     recover_project_io_orphaned_attempt,
     renew_project_io_attempt_lease,
 )
@@ -103,6 +103,7 @@ def _orphan_case(tmp_path: Path, *, is_cpu: bool = False):
     assert ticks is not None
     attempt_file = attempt_path(cfg.shared_root, task.task_id, attempt.attempt_number)
     stored = read_json(attempt_file)
+    shared_attempt_log_path(cfg, task.task_id, attempt.attempt_id).touch()
     stored["attempt"]["phase"] = "running"
     stored["attempt"]["process"].update(
         wrapper_pid=None,
@@ -434,7 +435,6 @@ def test_orphan_recovery_partial_replay_preserves_new_termination_intent(
         recovered_attempt = read_json(attempt_file)["attempt"]
         termination = renew_project_io_attempt_lease(
             cfg,
-            request_id="b" * 32,
             task_id=task.task_id,
             attempt_id=attempt.attempt_id,
             attempt_number=attempt.attempt_number,
@@ -451,7 +451,6 @@ def test_orphan_recovery_partial_replay_preserves_new_termination_intent(
             },
             expected_task_revision=stored.meta["revision"],
             expected_attempt_digest=hashlib.sha256(encoded).hexdigest(),
-            mutation_fence=lambda: None,
         )
         assert termination["outcome"] == "termination_requested"
     finally:

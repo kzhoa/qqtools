@@ -14,7 +14,7 @@ from qqtools.plugins.qexp.runtime.recovery_admission import fence_recovery_admis
 from qqtools.plugins.qexp.runtime.responsibility_store import DurableIO
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
 from qqtools.plugins.qexp.runtime.upgrade import UpgradeCoordinator
-from qqtools.plugins.qexp.runtime.upgrade.production import UpgradeJournalMigration
+from qqtools.plugins.qexp.runtime.upgrade.production import upgrade_journal_manifest_ready
 
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
 
@@ -22,6 +22,9 @@ pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
 @pytest.fixture
 def project(tmp_path):
     cfg = init_shared_root(tmp_path / ".qexp", "machine-a", runtime_root=tmp_path / "legacy-a")
+    schema = read_json(schema_path(cfg))
+    schema["schema"]["required_capabilities"].remove(LOCAL_RECOVERY_CAPABILITY)
+    atomic_replace(schema_path(cfg), schema)
     runtime = MachineRuntime(tmp_path / "runtime-a")
     binding = runtime.add_binding(cfg.shared_root, cfg.machine_name)
     return runtime, binding, cfg
@@ -75,7 +78,7 @@ def test_all_prepared_participants_activate_without_invalidating_upgrade_metadat
     assert set(barriers) == {registration_path(cfg).parent, registration_path(peer_cfg).parent}
     assert LOCAL_RECOVERY_CAPABILITY in read_json(schema_path(cfg))["schema"]["required_capabilities"]
     assert manifest.read_bytes() == original_manifest
-    assert not UpgradeJournalMigration().is_applicable(cfg)
+    assert upgrade_journal_manifest_ready(cfg)
     status = UpgradeCoordinator(cfg).discover()
     assert not status["admission_blocked"] and not status["pending"]
 
@@ -210,15 +213,14 @@ def test_activation_waits_for_existing_upgrade_metadata(project):
     runtime, binding, cfg = project
     prepare(runtime, binding)
     manifest = cfg.shared_root / "operations" / "upgrades" / "protocol-manifest.json"
+    original = manifest.read_bytes()
     manifest.unlink()
-    assert fence(runtime, binding).blockers == ("upgrade_manifest_not_ready",)
+    with pytest.raises(RuntimeError, match="1[.]3[.]35"):
+        fence(runtime, binding)
     coordinator = UpgradeCoordinator(cfg)
-    status = coordinator.discover()
-    for _ in range(6):
-        if not status["pending"]:
-            break
-        status = coordinator.advance()
-    assert status["state"] == "completed"
+    assert coordinator.advance()["admission_blocked"]
+    assert not manifest.exists()
+    manifest.write_bytes(original)
     assert fence(runtime, binding).is_fenced
     assert not coordinator.status()["admission_blocked"]
 
@@ -290,7 +292,7 @@ def test_crash_after_capability_commit_reenters_without_damaging_upgrade_state(p
     assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 43
     restarted = MachineRuntime(runtime.root)
     assert fence(restarted, binding).is_fenced
-    assert not UpgradeJournalMigration().is_applicable(cfg)
+    assert upgrade_journal_manifest_ready(cfg)
     assert not UpgradeCoordinator(cfg).discover()["pending"]
 
 
@@ -308,38 +310,24 @@ def test_recovery_extension_does_not_hide_unrelated_schema_drift(project, damage
     else:
         document["schema"]["created_at"] = "changed"
     atomic_replace(path, document)
-    assert UpgradeJournalMigration().is_applicable(cfg)
+    assert not upgrade_journal_manifest_ready(cfg)
 
 
-def test_upgrade_audit_still_fingerprints_full_schema_before_activation(project):
-    _runtime, _binding, cfg = project
-    manifest = cfg.shared_root / "operations" / "upgrades" / "protocol-manifest.json"
-    manifest.unlink()
-    coordinator = UpgradeCoordinator(cfg)
-    coordinator.discover()
-    assert coordinator.advance()["phase"] == "audit"
-    assert coordinator.advance()["phase"] == "activation"
-    # Out-of-protocol modification, unlike the fence's metadata-ready prerequisite.
-    document = read_json(schema_path(cfg))
-    document["schema"]["required_capabilities"].append(LOCAL_RECOVERY_CAPABILITY)
-    atomic_replace(schema_path(cfg), document)
-    status = coordinator.advance()
-    assert status["state"] == "repair_required"
-    assert "schema version record changed after audit" in status["blockers"][0]
-
-
-def test_pending_upgrade_phase_defers_root_fence_even_after_metadata_activation(project):
+def test_pending_upgrade_phase_defers_root_fence_even_after_metadata_activation(project, monkeypatch):
     runtime, binding, cfg = project
     prepare(runtime, binding)
-    manifest = cfg.shared_root / "operations" / "upgrades" / "protocol-manifest.json"
-    manifest.unlink()
+    from qqtools.plugins.qexp.runtime.upgrade import MigrationRegistry, framework
+    from tests.integration.qexp.test_upgrade_coordinator import _OnlinePlugin
+
+    monkeypatch.setattr(framework, "DEFAULT_MIGRATIONS", MigrationRegistry([_OnlinePlugin()]))
     coordinator = UpgradeCoordinator(cfg)
-    coordinator.discover()
-    for expected in ("audit", "activation", "contraction"):
-        assert coordinator.advance()["phase"] == expected
-    assert not UpgradeJournalMigration().is_applicable(cfg)
+    assert coordinator.discover()["pending"]
+    assert upgrade_journal_manifest_ready(cfg)
     assert fence(runtime, binding).blockers == ("upgrade_coordinator_pending",)
-    assert coordinator.advance()["state"] == "completed"
+    for _ in range(8):
+        if not coordinator.advance()["pending"]:
+            break
+    assert not coordinator.status()["pending"]
     assert fence(runtime, binding).is_fenced
 
 

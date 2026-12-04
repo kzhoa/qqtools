@@ -590,7 +590,7 @@ def dispatch_submission(
                 if isinstance(activation_error, AgentActivationError):
                     follow_up = activation_error.next_action or shlex.join([*prefix, "agent", "start"])
                 elif isinstance(activation_error, MachineRuntimeIdentityError):
-                    follow_up = shlex.join([*prefix, "admin", "repair", "identity", "--dry-run"])
+                    follow_up = shlex.join([*prefix, "admin", "check", "--identity"])
                 else:
                     follow_up = shlex.join([*prefix, "--project", str(request.project.path), "status"])
                 payload["activation"] = {"outcome": "failed", "follow_up_command": follow_up}

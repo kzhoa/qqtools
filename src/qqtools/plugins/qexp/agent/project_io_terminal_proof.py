@@ -434,10 +434,7 @@ def build_termination_observation_proof(
         return None
 
     authority_outcome = decision.get("authority_outcome")
-    if (
-        authority_outcome not in {"cancellation_requested", "holder_safe_deadline_elapsed"}
-        or decision.get("reason") != authority_outcome
-    ):
+    if authority_outcome != "cancellation_requested" or decision.get("reason") != authority_outcome:
         return None
     signal_attempts = decision.get("signal_attempts")
     if (

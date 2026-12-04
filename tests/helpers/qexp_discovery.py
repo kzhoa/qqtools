@@ -3,10 +3,9 @@
 import json
 
 from qqtools.plugins.qexp import init_shared_root
-from qqtools.plugins.qexp.commands.group import create_group
+from qqtools.plugins.qexp.commands.group import create_group, reconcile_group_cancel_operations
 from qqtools.plugins.qexp.runtime.group_discovery.slice_io import SliceIO
-from qqtools.plugins.qexp.runtime.group_namespace import activate_group_authority_locked
-from qqtools.plugins.qexp.runtime.locks import schema_lock
+from qqtools.plugins.qexp.runtime.operation_store import locate_operation_path
 from qqtools.plugins.qexp.runtime.paths import group_path, submission_path
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
 
@@ -53,14 +52,6 @@ def close_source(session):
 def isolated_group(tmp_path, *, tail=1):
     cfg = init_shared_root(tmp_path / "project" / ".qexp", "g1", runtime_root=tmp_path / "runtime")
     create_group(cfg, "experiment")
-    with schema_lock(cfg.shared_root):
-        schema_path = cfg.shared_root / "schema/version.json"
-        schema = read_json(schema_path)
-        capabilities = schema["schema"]["required_capabilities"]
-        if "local-recovery-v1" not in capabilities:
-            capabilities.append("local-recovery-v1")
-        atomic_replace(schema_path, schema)
-        assert activate_group_authority_locked(cfg)
     set_tail(cfg, tail)
     return cfg
 
@@ -88,9 +79,9 @@ def confirmed_source(cfg, coverage, operation, tasks, sequences):
 
 def discover_group(cfg, group="experiment"):
     """Run the real background membership service to a certified checkpoint."""
-    from qqtools.plugins.qexp.runtime.group_discovery.service import GroupDiscoveryService
+    from qqtools.plugins.qexp.runtime.group_discovery.discovery import GroupDiscoveryService
 
-    service = GroupDiscoveryService(cfg.shared_root, group)
+    service = GroupDiscoveryService(cfg.shared_root, group, locator_generation=1)
     try:
         for _ in range(20000):
             if service.advance()["state"] == "complete":
@@ -103,3 +94,13 @@ def discover_group(cfg, group="experiment"):
                 break
             service.advance()
         assert service.is_closed
+
+
+def finish_group_cancel(cfg, group, operation_id):
+    """Advance bounded cancellation until the exact operation completes."""
+    for _ in range(100):
+        control = read_json(locate_operation_path(cfg, "group_control", operation_id))["group_control"]
+        if control["state"] == "completed":
+            return control
+        reconcile_group_cancel_operations(cfg, group)
+    raise AssertionError(f"Group cancellation did not complete: {control}")

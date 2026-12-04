@@ -24,14 +24,13 @@ from ..group_discovery.changes import record_task_change
 from ..group_namespace import read_group
 from ..locks import group_lock, schema_writer_lock, task_lock
 from ..operation_store import (
-    active_operation_path,
     archive_operation,
     iter_active_operation_paths,
     locate_operation_path,
     operation_exists,
     write_active_operation,
 )
-from ..paths import group_path, shared_paths
+from ..paths import shared_paths
 from ..ready import (
     commit_ready_publication,
     discard_ready_generation,
@@ -463,7 +462,7 @@ def apply_availability_transition(
     cfg: RootConfig, request: AvailabilityTransitionRequest
 ) -> AvailabilityTransitionResult:
     if request.after_seconds is not None and request.after_seconds < 0:
-        raise ValueError("share --after must be non-negative.")
+        raise ValueError("Offer delay must be non-negative.")
     operation_id = request.operation_id or new_id()
     initial = load_task(cfg, request.task_id)
     lock_group = initial.group_name
@@ -504,7 +503,10 @@ def apply_availability_transition(
                 request.action in {"manual_offer", "elapsed_offer"}
                 and task.placement_policy["sharing_mode"] != "spillover"
             ):
-                raise ValueError("private Tasks cannot be offered to shared workers; use task share.")
+                raise ValueError(
+                    "Private Tasks cannot be offered to shared workers. "
+                    "Use 'qexp task availability set TASK_ID --sharing spillover'."
+                )
             _validate_common(cfg, task, group)
             before = {
                 "placement_policy": dict(task.placement_policy),
@@ -543,7 +545,8 @@ def apply_availability_transition(
                     )
                 if task.placement_runtime["queue_scope"] != "home":
                     raise ValueError(
-                        "share --after requires a home-queued Task; use 'qexp task unshare TASK_ID' first."
+                        "--offer-after requires a home-queued Task. "
+                        "Use 'qexp task availability set TASK_ID --sharing private' first."
                     )
                 fallback = _normalize_helpers(task, group, request.helper_machines)
                 idempotent = _same_delayed_share(task, fallback, request.after_seconds)
@@ -691,16 +694,13 @@ def apply_availability_transition(
 def reconcile_availability_operations(
     cfg: RootConfig,
     *,
-    include_legacy: bool = True,
     limit: int = 64,
     cursor: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     if type(limit) is not int or limit <= 0:
         raise ValueError("limit must be a positive integer.")
     reconciled: list[dict[str, Any]] = []
-    for path in iter_active_operation_paths(
-        cfg, "availability", limit=limit, include_legacy=include_legacy, cursor=cursor
-    ):
+    for path in iter_active_operation_paths(cfg, "availability", limit=limit, cursor=cursor):
         control: dict[str, Any] = {}
         try:
             operation = _read_operation(cfg, path.stem)

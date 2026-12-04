@@ -1,7 +1,7 @@
 # Recover a retired Project binding
 
 On the affected machine, use the original runtime administrator account. Run
-`qexp project recover --help` and preview the affected binding using the same MachineRuntime
+`qexp admin recover --help` and preview the affected binding using the same MachineRuntime
 root. Verify the Project, shared path, runtime identity, generation, frozen name and retirement
 evidence. Resolve running work, resource reservations and outstanding local evidence first.
 Explicitly authorize rebind only after verifying ownership and permission to reissue the binding.
@@ -17,10 +17,10 @@ and Project ID reported on the affected machine. Each successful step provides t
 command with the appropriate arguments and quoting.
 
 ```sh
-qexp --machine-runtime-root "$runtime" project recover "$project_id" --format=json
-qexp --machine-runtime-root "$runtime" project recover "$project_id" --operation-id "$operation" --expected "$expected" --authorize-rebind
-qexp --machine-runtime-root "$runtime" project recover "$project_id" --operation-id "$operation"
-qexp --machine-runtime-root "$runtime" project recover "$project_id" --operation-id "$operation" --confirm-generation "$successor"
+qexp --machine-runtime-root "$runtime" admin recover "$project_id" --format=json
+qexp --machine-runtime-root "$runtime" admin recover "$project_id" --operation-id "$operation" --expected "$expected" --authorize-rebind
+qexp --machine-runtime-root "$runtime" admin recover "$project_id" --operation-id "$operation"
+qexp --machine-runtime-root "$runtime" admin recover "$project_id" --operation-id "$operation" --confirm-generation "$successor"
 qexp --machine-runtime-root "$runtime" agent status
 qexp --machine-runtime-root "$runtime" agent start
 ```

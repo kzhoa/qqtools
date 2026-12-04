@@ -17,14 +17,13 @@ def test_slow_dependencies_resume_between_workers_without_blocking_other_candida
     )
     independent = SimpleNamespace(depends_on_task_ids=[])
 
-    def slow_edge(cfg, task, dep_id, is_v2):
+    def slow_edge(cfg, dep_id):
         nonlocal now
         reads.append(dep_id)
         now += 60_000_000
         return DependencyGate("ready")
 
     monkeypatch.setattr(dependency_scan, "_dependency_edge", slow_edge)
-    monkeypatch.setattr(dependency_scan, "is_task_dependencies_v2_root", lambda cfg: True)
     for index in range(88):
         budget = SliceBudget(clock_ns=lambda: now)
         scan = dependency_scan.DependencyScan(None, tmp_path, "binding", budget)
@@ -43,12 +42,11 @@ def test_changed_task_invalidates_prefix_and_negative_witness_is_fresh(tmp_path,
     reads = []
     states = {"0": "waiting"}
 
-    def edge(cfg, task, dep_id, is_v2):
+    def edge(cfg, dep_id):
         reads.append(dep_id)
         return DependencyGate(states.get(dep_id, "ready"))
 
     monkeypatch.setattr(dependency_scan, "_dependency_edge", edge)
-    monkeypatch.setattr(dependency_scan, "is_task_dependencies_v2_root", lambda cfg: True)
 
     def visit():
         return dependency_scan.DependencyScan(None, tmp_path, "binding", SliceBudget(clock_ns=lambda: 0))(task).state
@@ -66,21 +64,17 @@ def test_changed_task_invalidates_prefix_and_negative_witness_is_fresh(tmp_path,
 
 
 @pytest.mark.parametrize("parents", [["a"], ["a", "b"]])
-def test_slow_schema_lookup_allows_one_admitted_edge_per_slice(tmp_path, monkeypatch, parents):
+def test_slow_dependency_read_allows_one_admitted_edge_per_slice(tmp_path, monkeypatch, parents):
     now = 0
     reads = []
     task = SimpleNamespace(task_id="child", depends_on_task_ids=parents, meta={"revision": 1}, ready_generation=1)
 
-    def slow_schema(cfg):
+    def edge(cfg, dep_id):
         nonlocal now
         now += 60_000_000
-        return True
-
-    def edge(cfg, task, dep_id, is_v2):
         reads.append(dep_id)
         return DependencyGate("ready")
 
-    monkeypatch.setattr(dependency_scan, "is_task_dependencies_v2_root", slow_schema)
     monkeypatch.setattr(dependency_scan, "_dependency_edge", edge)
     for index in range(len(parents)):
         budget = SliceBudget(clock_ns=lambda: now)
@@ -88,7 +82,7 @@ def test_slow_schema_lookup_allows_one_admitted_edge_per_slice(tmp_path, monkeyp
         assert scan(task).state == ("ready" if index + 1 == len(parents) else "pending")
         assert reads == parents[: index + 1]
         assert budget.records_used == 1
-        assert budget.operations_used == 3
+        assert budget.operations_used == 2
         assert scan(task).state == "pending"
         assert now == (index + 1) * 60_000_000
 
@@ -96,10 +90,9 @@ def test_slow_schema_lookup_allows_one_admitted_edge_per_slice(tmp_path, monkeyp
 def test_abandoned_cursors_expire_while_live_tasks_resume(tmp_path, monkeypatch):
     now = 0
     monkeypatch.setattr(dependency_scan.time, "time", lambda: now)
-    monkeypatch.setattr(dependency_scan, "is_task_dependencies_v2_root", lambda cfg: True)
     reads = []
 
-    def edge(cfg, task, dep_id, is_v2):
+    def edge(cfg, dep_id):
         reads.append(dep_id)
         return DependencyGate("ready")
 

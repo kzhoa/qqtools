@@ -15,11 +15,12 @@ from qqtools.plugins.qexp.agent.project_io.executor import ProjectIOExecutor
 from qqtools.plugins.qexp.agent.project_io.protocol import authority_terminal_transition_digest
 from qqtools.plugins.qexp.agent.setup import initialize_machine
 from qqtools.plugins.qexp.commands.task import retry
+from qqtools.plugins.qexp.layout import shared_attempt_log_path
 from qqtools.plugins.qexp.runtime.paths import attempt_path
 from qqtools.plugins.qexp.runtime.records import AttemptRecord
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
 from qqtools.plugins.qexp.runtime.tasks import load_task, save_task
-from qqtools.plugins.qexp.scheduler import claim_task, expire_claim, fail_attempt
+from qqtools.plugins.qexp.scheduler import cancel_task, claim_task, expire_claim, fail_attempt
 from tests.fixtures.qexp_legacy_ownership import persist_legacy_orphan
 
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
@@ -121,6 +122,7 @@ def test_terminal_controller_observes_real_detached_orphan_identity(
     }
     attempt_file = attempt_path(cfg.shared_root, task.task_id, attempt.attempt_number)
     stored = AttemptRecord.from_dict(read_json(attempt_file))
+    shared_attempt_log_path(cfg, task.task_id, attempt.attempt_id).touch()
     stored.phase = "running"
     stored.process.update(process_identity)
     atomic_replace(attempt_file, stored.to_dict())
@@ -212,6 +214,7 @@ def test_terminal_controller_completes_observation_commit_and_publication(
     assert attempt is not None
     path = attempt_path(cfg.shared_root, task.task_id, attempt.attempt_number)
     stored = AttemptRecord.from_dict(read_json(path))
+    shared_attempt_log_path(cfg, task.task_id, attempt.attempt_id).touch()
     stored.phase = "running"
     process_identity = {
         "wrapper_pid": 101,
@@ -230,6 +233,7 @@ def test_terminal_controller_completes_observation_commit_and_publication(
     task.claim_control["active_claim"]["launch_state"] = "running"
     task.meta["revision"] += 1
     save_task(cfg, task)
+    cancel_task(cfg, task.task_id, terminate_running=True)
     if disabled:
         runtime.set_enabled(binding.project_id, False)
     revision, bindings = runtime.load_registry()
@@ -259,8 +263,8 @@ def test_terminal_controller_completes_observation_commit_and_publication(
             **identity,
             "decision_id": uuid.uuid4().hex,
             "decision_token": attempt.current_fencing_token,
-            "authority_outcome": "lease_expired",
-            "reason": "authority_lost",
+            "authority_outcome": "cancellation_requested",
+            "reason": "cancellation_requested",
             "source_revisions": dict(observed["source_revisions"]),
         }
         committed = _until(

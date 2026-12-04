@@ -322,8 +322,8 @@ Detached agents keep owner-private diagnostic output in a per-instance directory
 to apply it:
 
 ```bash
-qexp config set agent --log-max-size 10MiB
-qexp config show agent
+qexp agent config set --log-max-size 10MiB
+qexp agent config show
 qexp agent restart
 qexp agent status --format json
 ```
@@ -370,10 +370,8 @@ register one Project explicitly with `qexp project register PATH --machine NAME 
 An actively eligible registration still blocks takeover. Ordinary `project register` never adopts
 another runtime's registration.
 
-`--expect-machine NAME` is an optional assertion for operational commands: it checks the local
-MachineRuntime identity before the command runs. The older `--machine NAME` spelling remains an
-equivalent compatibility alias on those commands. Neither spelling selects a Task target or a
-remote machine. Use `--home-machine` to place a Task independently:
+Use `--expect-machine NAME` on operational commands to check the local identity before the
+command runs. Use `--home-machine` to select the Task's placement:
 
 ```bash
 # Run on g3; only the registered g4 Project machine may claim this private Task.
@@ -416,17 +414,16 @@ and the explicit 1.3.15 schema-6 capability activation, see
 [the qexp upgrade guide](docs/spec/qexp_upgrade_guide.md).
 
 ```bash
-qexp task share TASK_ID
-qexp task share TASK_ID --after 10m --with gpu-b,gpu-c
-qexp task unshare TASK_ID
-qexp task offer TASK_ID --format=json
+qexp task availability set TASK_ID --sharing spillover
+qexp task availability set TASK_ID --sharing spillover --offer-after 10m --fallback-machines gpu-b,gpu-c
+qexp task availability set TASK_ID --sharing private
+qexp task availability set TASK_ID --offer-now --format=json
 ```
 
-`share` is the user-facing control for letting eligible Group workers help while the home
-machine remains eligible. `share --after` records a bounded deadline; `unshare` clears the
-shared policy and returns the Task to the home queue. `task offer` is retained for Tasks that
-were already submitted with spillover policy and only moves that existing policy into the shared
-queue. Scripts and other machine consumers must request structured output from finite commands
+With spillover enabled, eligible Group workers can help and the home machine remains eligible.
+`--offer-after` records a deadline. Switching to private returns the Task to its home queue.
+`--offer-now` alone requires an existing spillover policy and moves that Task into the shared queue.
+Scripts and other machine consumers must request structured output from finite commands
 explicitly with `--format=json`; raw and continuous commands do not accept a structured format.
 
 For normal task and cleanup workflows:
@@ -438,7 +435,7 @@ qexp group pause sweep
 qexp task retry TASK_ID
 qexp task wait TASK_ID --timeout 30m
 qexp task list --name demo1 --page-size 50
-qexp task logs TASK_ID -n 100
+qexp logs TASK_ID -n 100
 qexp status
 qexp admin clean --project /path/to/project --task-id TASK_ID --dry-run
 qexp admin clean --project /path/to/project --older-than-days 30 --limit 100
@@ -616,15 +613,15 @@ configuration change. Inspect the existing Task while it runs:
 
 ```bash
 qexp task show TASK_ID
-qexp task show TASK_ID --watch
-qexp task logs TASK_ID --follow
+qexp show TASK_ID --watch
+qexp logs TASK_ID --follow
 ```
 
 For a new Task, enable the independent progress viewer and metric snapshots with
 `qexp submit --live-progress -- python entry.py --config configs/train.yaml`.
 Use `qexp task show TASK_ID --details` for all reported metrics, or add
 `--watch` for a refreshing detailed view. To make this the default for future
-submissions to a Group, run `qexp group config set GROUP progress --live-progress`.
+submissions to a Group, run `qexp group set GROUP --live-progress`.
 Applications outside qpipeline can report already-computed numeric metrics with
 `qqtools.qexp.progress.update(stage="train", current=step, metrics={"loss": loss_value})`.
 These reports are advisory and do not change training output or control.
@@ -662,14 +659,13 @@ machine must run a supporting agent before project-wide enforcement is complete.
 libtmux remains an observation-only diagnostic; training continues through the detached runner.
 
 `qexp show --watch` refreshes a compact terminal-only view every two seconds and rejects `--format`.
-Finite `task logs` and `logs --follow` preserve raw application bytes on stdout; qexp diagnostics
-and stream boundaries use stderr, and structured formats are rejected. Plumbing
-`qexp task show --watch` and `qexp task logs --follow` stop after the selected Task lifecycle by
-default; add `--follow-retries` when they should remain open for a later retry. The flat
-`qexp show --watch` and `qexp logs --follow` convenience viewers follow retries by default and do
-not accept that option. The refresh interval changes viewer reads, not the application's progress
+Finite `logs` and `logs --follow` preserve raw application bytes on stdout. Diagnostics
+and stream boundaries use stderr. Both `show --watch` and `logs --follow` wait for
+later retries, including when no retry arrives. For scripts that must finish, use
+`task wait TASK_ID` followed by `show TASK_ID` or `logs TASK_ID --attempt NUMBER`.
+The refresh interval changes viewer reads, not the application's progress
 reporting policy. Closing either viewer, or a qexp-created tmux log window, never stops training.
-Buffered application output can still appear late, and finite `qexp task logs TASK_ID` remains
+Buffered application output can still appear late, and finite `qexp logs TASK_ID` remains
 available for a later complete read.
 
 The watch frame always includes its canonical Project directory. A direct implicit watch also

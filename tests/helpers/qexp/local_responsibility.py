@@ -11,6 +11,7 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from pathlib import Path
 
+from qqtools.plugins.qexp.runtime.protocol_compatibility import LOCAL_RECOVERY_CAPABILITY
 from qqtools.plugins.qexp.runtime.responsibility_store import (
     BUCKETS,
     DATA_NAME,
@@ -29,6 +30,15 @@ from qqtools.plugins.qexp.runtime.responsibility_store import (
     identity_key,
 )
 from qqtools.plugins.qexp.runtime.responsibility_store import Ledger as StorageLedger
+from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
+
+
+def stage_project_before_recovery_admission(shared_root: Path) -> None:
+    """Stage a compatible Project that still needs the independent recovery fence."""
+    path = shared_root / "schema" / "version.json"
+    schema = read_json(path)
+    schema["schema"]["required_capabilities"].remove(LOCAL_RECOVERY_CAPABILITY)
+    atomic_replace(path, schema)
 
 
 class DurableIO:

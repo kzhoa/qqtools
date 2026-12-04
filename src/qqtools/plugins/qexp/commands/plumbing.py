@@ -934,7 +934,7 @@ def inspect_project_binding(
             shared_registration["runtime_root"] = registration.get("runtime_root")
             reg_cfg = RootConfig.from_canonical_paths(shared_root, shared_root.parent, machine_name, runtime.root)
             if target_project_id is not None:
-                validate_registration(registration, target_project_id, reg_cfg, allow_source=True)
+                validate_registration(registration, target_project_id, reg_cfg)
             shared_registration["write_eligibility"] = registration_state(registration)
         except (OSError, RuntimeError, TypeError, ValueError) as exc:
             shared_registration["error"] = str(exc)

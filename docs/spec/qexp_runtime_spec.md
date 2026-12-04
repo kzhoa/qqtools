@@ -253,7 +253,7 @@ destructive:
 - no mixed-schema runtime is supported
 - no legacy reader or compatibility repair path is provided
 - an unsupported `.qexp` schema fails before any agent or mutating command starts
-- a drained schema-5 root may be upgraded with `qexp admin migrate schema --project PATH --to-schema 6`; migration
+- on the released 1.3.35 bridge, a drained schema-5 root may be upgraded with `qexp admin migrate schema --project PATH --to-schema 6`; migration
   rejects any root with an active claim or running Attempt
 
 Loss of Batch-era scheduling metadata is a known and accepted product risk. The schema-5 to
@@ -267,7 +267,8 @@ API.
 
 1. **Legacy classification**: if any project machine record carries legacy metadata, `init`,
    registration, and agent startup must not implicitly reclassify or overwrite it; only
-   `qexp admin migrate agent --project PATH --machine NAME` performs that conversion.
+   the released 1.3.35 bridge performs that conversion with
+   `qexp admin migrate agent --project PATH --machine NAME`.
 2. **Agent ownership**: one shared `MachineRuntime` root has one global agent and one unified GPU
    reservation set. Projects join it only through controlled bindings. A logical `--machine` name
    is not physical-host identity; projects share this arbitration boundary only when they use the
@@ -290,7 +291,7 @@ no durable runtime data; inaccessible evidence cannot prove an empty runtime. In
 rechecks this condition under the lifecycle lock, without bypassing a validated replacement
 transaction's resume protocol. Read/format failures never authorize a replacement identity.
 
-The machine-level `qexp admin repair identity --dry-run` diagnostic is read-only
+The machine-level `qexp admin check --identity` diagnostic is read-only
 and independent of Project selection and Agent configuration. It checks the
 identity representation, current-generation pointer, local binding registry and
 host continuity before reporting `healthy`. For a seed-derived identity, the
@@ -421,7 +422,7 @@ those values. Read-only project commands may observe shared truth without a loca
 
 The local CLI context is only a canonical `shared_root` locator. Unknown legacy machine/runtime
 fields do not participate in resolution. `project register --machine NAME` accepts one explicit
-Project. The legacy `qexp admin migrate agent --project PATH --machine NAME` workflow requires
+Project. The 1.3.35 bridge’s `qexp admin migrate agent --project PATH --machine NAME` workflow requires
 explicit machine input and may receive an explicit custom legacy runtime. Neither path selects
 ordinary execution or reservation authority before a verified binding exists.
 
@@ -1152,6 +1153,7 @@ submission:
       exists: bool
       revision: int | null
       worker_set_epoch: int | null
+      group_digest: optional SHA-256 of the published Group identity and group fields
     planned_worker_set: list[str]
   commit_plan:
     group_membership_sequences: list[int] | null
@@ -1204,10 +1206,8 @@ Submission rules:
   reinterpreted as inheritance and disables attachment with a bounded diagnostic
 - YAML formatting, key order, and manifest path are not semantic input
 - explicit `--group` overrides manifest `group.name`; omission of both selects no Group
-- `--expect-machine`, its `--machine` compatibility alias, and `QEXP_MACHINE` are identity
-  assertions only; they must match the verified local binding and cannot select Task placement.
-  Equal CLI aliases normalize to one assertion, while conflicting aliases or an environment
-  conflict fail before mutation
+- `--expect-machine` and `QEXP_MACHINE` assert the verified local binding. Conflicting flag or
+  environment values fail before mutation. `--home-machine` selects Task placement
 - `submit --home-machine` resolves `current` to the verified submitting machine; a non-current
   home requires a matching current-generation shared Project machine record but does not trigger
   remote activation or write target-machine local state
@@ -1546,7 +1546,7 @@ evidence exists or cannot be verified, recovery retains authority and capacity f
 The tmux observer is bound to that one launched Attempt and follows its shared log from the
 beginning. It never hosts the runner or training process. Closing the pane therefore terminates
 only the log reader, and application buffering still controls when output becomes visible. The
-Task-scoped `task show --watch` and `task logs --follow` commands independently reselect the
+Task-scoped `show --watch` and `logs --follow` commands independently reselect the
 current Attempt through Task truth, so a retry can move those viewers to a new Attempt without
 repurposing an existing Attempt-bound tmux window. All viewer paths remain outside execution
 authority and perform no Task, Attempt, claim, lease, process, or reservation writes.
@@ -1601,15 +1601,16 @@ supersession is required to queue a successor while the old execution remains un
 ### 9.5 Explicit Legacy Project Migration
 
 An existing Project without the global-agent machine-record marker is migrated only by explicit
-`qexp admin migrate agent --project PATH --machine NAME`. The operation verifies the old PID
+`qexp admin migrate agent --project PATH --machine NAME`. On the released 1.3.35 bridge this operation verifies the old PID
 through Linux process identity and its configured project arguments before signalling it. Process
 exit is checked against the same PID start identity so PID reuse cannot delay the handoff.
 Reservation transfer holds both the legacy and unified reservation locks while it re-reads,
 validates, writes, and removes records.
-After the old agent stops, its local evidence is moved once into the machine runtime. The machine
-agent subsequently drains only immutable registration, observation, and launch-intent records
-that a previously launched runner may still write, deleting each legacy source after the target
-write is durable. It enables the binding before recording the final `active` migration state.
+After the old agent stops, the bridge moves its local evidence into the machine runtime.
+It enables the binding before recording the final `active` migration state. The bridge also
+handles late registration, observation, launch-intent, and event records from pre-migration
+runners. Complete their reconciliation on 1.3.35 before switching to 1.4.0. The new release
+continues capture and cleanup of durable retained source evidence and ledger records.
 Migration progress and the operator-controlled binding state are independent: retrying an
 `active` migration never re-enables a disabled binding. The operation never automatically
 discovers, stops, or registers sibling projects.
@@ -1715,10 +1716,8 @@ eviction as resolution.
 After startup recovery the machine-local maintenance thread packs consecutive
 history records into immutable segments of up to 16 entries and 64 KiB. Each
 maintenance turn takes the nonblocking writer lock and combines at most eight
-source segments from one completed sequence window. New indexes carry
-`layout_version: 2`. During the 1.3.x upgrade, an unmarked index also packs its
-partial final window; the owner writes the version only after no eligible run
-remains. Restarted maintenance resumes from the durable index and pending record. A pending compaction
+source segments from one completed sequence window. History indexes require
+`layout_version: 2`. Restarted maintenance resumes from the durable index and pending record. A pending compaction
 records the source ranges and a digest of the combined contents. The atomic
 history index replacement commits the new layout. Recovery validates the
 indexed contents and makes the index durable before deleting the redundant
@@ -3568,7 +3567,7 @@ active claim. It acquires Group then Task lock and validates:
 
 All queued availability changes use the same durable operation path:
 
-1. acquire Group then Task lock, or only Task lock for standalone idempotent `task unshare`
+1. acquire Group then Task lock, or only Task lock for a standalone idempotent change to private placement
 2. resolve an existing active or archived operation, or write
    `operations/availability/<operation-id>.json` in `prepared` state only when neither exists
 3. re-read Task truth and validate submission, projection, claim, cleanup, cancellation, Group,
@@ -3581,8 +3580,8 @@ All queued availability changes use the same durable operation path:
 Unfinished operation truth is stored in the type-specific `active/` directory. Completion first
 publishes terminal history at the stable operation path and then removes active truth. Regular
 agent maintenance streams at most 64 active availability, Group cancel, and cleanup records of each
-type and never enumerates completed operation history. Existing flat unfinished schema-6 records
-are split once under the project schema lock.
+type. Maintenance resumes from the active-directory cursor and does not enumerate completed
+operation history.
 
 If Task truth is committed but audit or index writing is interrupted, the operation remains
 replayable. Agent startup and `qexp admin repair --project PATH` reconcile incomplete availability operations
@@ -3607,11 +3606,11 @@ product contract.
 
 The first release supports exactly:
 
-- `qexp task share <task-id>`
-- `qexp task share <task-id> --after <duration>`
-- `qexp task share <task-id> --with <machine>`
-- `qexp task unshare <task-id>`
-- `qexp task offer <task-id>`
+- `qexp task availability set <task-id> --sharing spillover`
+- `qexp task availability set <task-id> --sharing spillover --offer-after <duration>`
+- `qexp task availability set <task-id> --sharing spillover --fallback-machines <machine>`
+- `qexp task availability set <task-id> --sharing private`
+- `qexp task availability set <task-id> --offer-now`
 - persisted `after_seconds` eligibility
 
 The manifest does not accept `on_overload`, `min_local_wait_seconds`,
@@ -3653,7 +3652,7 @@ bucket list resets that home's checkpoint and ends its turn. Missing directories
 entries are skipped. Replaced home or bucket identities reset their checkpoints. Directory
 cookies are advisory: entries inserted behind them are revisited after wraparound. Symlinks at
 every scanned level are rejected. Obsolete local cursors restart from a bounded checkpoint
-without rebuilding shared indexes (QQTOOLS-COMPAT-0020).
+without rebuilding shared indexes.
 
 For a fixed finite set of homes, each sweep gives every home a finite turn regardless of
 continued appends within another home. For a fixture containing only `H` home directories
@@ -4745,10 +4744,8 @@ the schema lock. Ready writers then dual-write into that cleared projection for 
 Group mutation, including work outside the final watermark. A missing captured Task is a legal
 cleanup tombstone. The primary rebuild is made active before, and is recoverable across, the final
 member `active` commit; it never performs a final full Task scan.
-This active-state commit jointly enables
-`QQTOOLS-COMPAT-0009` shared schema writer sections. Before it, all writers retain the legacy
-exclusive schema fence. Older writers fail before mutation because they do not recognize the
-required capability.
+On the 1.3.35 bridge, the active-state commit enables shared schema writer sections.
+1.4.0 requires the Group member capability on admission.
 
 The final v1 global state contains the projection identity. Each Group header contains only
 fixed-size directory pointers, counters, one current writable-page pointer, and fixed pointers for
@@ -5426,7 +5423,12 @@ current inventory generation in
 after invalidation cannot restore readiness. Missing, unreadable or mismatched evidence leaves the
 Project unverified. Before publishing an unsafe Attempt reference, a bridge
 writer atomically marks the inventory pending under the log-generation lock.
-Inventory completion takes the same lock. Status reads fixed-size metadata.
+Inventory completion takes the same lock. A new claim holds the shared side after
+acquiring Task authority and verifies readiness there before committing. If a current
+Attempt loses its canonical log, its writer rotates the generation and retains the
+previously verified generation in the invalidation record. A matching Project receipt
+allows inspection and reconciliation of existing work. New submissions and claims
+remain blocked until the restored inventory is certified. Status reads fixed-size metadata.
 
 A standard shared reference denotes `logs/TASK/ATTEMPT.log` in the Project.
 An Attempt that reached process creation requires a regular shared file even

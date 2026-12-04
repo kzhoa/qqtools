@@ -148,12 +148,6 @@ def _render_agent_operation(result: Mapping[str, Any], _presentation: Mapping[st
         readiness_text = "pending"
     else:
         readiness_text = "ready" if readiness else "not ready"
-    migration = result.get("migration")
-    migration_state = result.get("migration_state")
-    migration_updated = None
-    if isinstance(migration, Mapping):
-        migration_state = migration_state or migration.get("state")
-        migration_updated = migration.get("updated_at")
     fields: list[tuple[str, Any]] = [
         ("Configured mode", result.get("configured_agent_mode", result.get("agent_mode"))),
         ("Observed mode", result.get("observed_agent_mode")),
@@ -162,8 +156,6 @@ def _render_agent_operation(result: Mapping[str, Any], _presentation: Mapping[st
         ("Previous PID", result.get("previous_pid")),
         ("Ready", readiness_text),
         ("Projects ready", f"{ready_count}/{len(project_rows)}" if project_rows else "0/0"),
-        ("Migration state", migration_state),
-        ("Migration updated", migration_updated),
         ("Reason", result.get("reason")),
         ("Message", result.get("message")),
         ("Error", result.get("error")),
@@ -706,7 +698,8 @@ def _render_agent_readiness(result: Mapping[str, Any], presentation: Mapping[str
             name = first["machine_name"]
             machine = [f"--machine={name}"] if name.startswith("-") else ["--machine", name]
             step = (
-                "Migrate this Project's existing agent registration explicitly.",
+                "Select the released qqtools 1.3.35 bridge and run the command below to migrate the "
+                "legacy registration. Upgrade to 1.4.0 after verifying the migration.",
                 _machine_command(result, "admin", "migrate", "agent", "--project", path, *machine),
             )
         elif path and first.get("status") == "inventory_only" and first.get("reason") == "not_registered":
@@ -793,21 +786,11 @@ def _validate_agent_operation(result: Any) -> None:
         "project_enabled",
         "project_disabled",
         "project_removed",
-        "project_migrated",
     }
     lifecycle_actions = {"started", "already_running", "restarted", "stopped", "already_stopped"}
     if action in project_actions:
         for key in ("project_id", "shared_root", "machine_name", "enabled"):
             _required(value, key, "agent-operation payload")
-        if action == "project_migrated":
-            for key in ("agent_state", "pid", "is_running"):
-                _required(value, key, "agent-operation payload")
-            if "migration_state" in value and not isinstance(value["migration_state"], str):
-                raise TypeError("agent-operation payload.migration_state must be a string")
-            if "migration" in value:
-                _mapping(value["migration"], "agent-operation payload.migration")
-            if "error" in value:
-                _mapping(value["error"], "agent-operation payload.error")
         return
     if action == "running":
         for key in ("agent_state", "is_running", "machine_runtime_root"):

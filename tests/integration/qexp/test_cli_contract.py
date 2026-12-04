@@ -8,12 +8,11 @@ import pytest
 
 from qqtools.plugins.qexp import init_shared_root, submit
 from qqtools.plugins.qexp.agent.context import MachineRuntime
-from qqtools.plugins.qexp.agent.lifecycle import MachineAgentStartError, MachineAgentStopError
+from qqtools.plugins.qexp.agent.lifecycle import MachineAgentStartError, MachineAgentStopError, get_machine_agent_status
 from qqtools.plugins.qexp.agent.setup import initialize_machine, register_projects
 from qqtools.plugins.qexp.cli.entrypoint import main
 from qqtools.plugins.qexp.commands.group import create_group
-from qqtools.plugins.qexp.layout import load_context, runtime_pid_path
-from qqtools.plugins.qexp.legacy_agent import get_agent_status
+from qqtools.plugins.qexp.layout import load_context
 from qqtools.plugins.qexp.runtime.paths import attempt_path
 from qqtools.plugins.qexp.runtime.records import AttemptRecord
 from qqtools.plugins.qexp.runtime.resources.reservations import active_reservations
@@ -30,8 +29,6 @@ def _base_args(cfg) -> list[str]:
     return [
         "--project",
         str(cfg.shared_root),
-        "--machine",
-        cfg.machine_name,
         "--runtime-root",
         str(cfg.runtime_root),
         "--machine-runtime-root",
@@ -208,69 +205,6 @@ def test_clean_help_documents_group_scope_and_work_directory_boundary(capsys):
     assert "preserving experiment work directories" in output
 
 
-def test_agent_migration_reports_partial_success_when_start_fails(tmp_path: Path, monkeypatch, capsys) -> None:
-    cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
-    base = _base_args(cfg)
-    runtime = MachineRuntime(tmp_path / "machine-runtime")
-    _revision, bindings = runtime.load_registry()
-    binding = bindings[0]
-
-    monkeypatch.setattr("qqtools.plugins.qexp.cli.local_handlers.migrate_project", lambda *_args: binding)
-    monkeypatch.setattr(
-        "qqtools.plugins.qexp.cli.local_handlers.project_migration_state",
-        lambda *_args: {"state": "active", "updated_at": "2026-09-22T10:00:00Z"},
-    )
-
-    def fail_start(*_args, **_kwargs):
-        raise MachineAgentStartError("test start failure")
-
-    monkeypatch.setattr("qqtools.plugins.qexp.cli.local_handlers.ensure_machine_agent_started", fail_start)
-
-    assert main([*base, "admin", "migrate", "agent", "--format=json"]) == 1
-    result = json.loads(capsys.readouterr().out)
-    assert result["outcome"] == "partial"
-    assert result["migration_state"] == "active"
-    assert result["error"]["code"] == "agent_start_failed"
-    assert result["follow_up_command"] == "qexp agent start"
-
-
-def test_schema_migration_reports_already_current_without_synthetic_completion(tmp_path: Path, capsys) -> None:
-    cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
-
-    assert main([*_base_args(cfg), "admin", "migrate", "schema", "--to-schema", "6", "--format=json"]) == 0
-    result = json.loads(capsys.readouterr().out)
-    assert result["phase"] == "already_current"
-    assert result["outcome"] == "no_change"
-    assert result["source_schema"] == 6
-    assert result["target_schema"] == 6
-    assert result["destructive_boundary_reached"] is False
-
-
-def test_committed_schema_migration_retry_reports_no_change(tmp_path: Path, capsys) -> None:
-    cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
-    journal_path = cfg.shared_root.parent / f".{cfg.shared_root.name}.schema6-migration.json"
-    atomic_replace(
-        journal_path,
-        {
-            "migration": {
-                "from_schema": 5,
-                "to_schema": 6,
-                "source_root": str(cfg.shared_root),
-                "stage_root": str(cfg.shared_root.parent / ".qexp.schema6-stage-token" / cfg.shared_root.name),
-                "backup_root": str(cfg.shared_root.parent / ".qexp.schema5-backup-token"),
-                "phase": "committed",
-            }
-        },
-    )
-
-    assert main([*_base_args(cfg), "admin", "migrate", "schema", "--to-schema", "6", "--format=json"]) == 0
-    result = json.loads(capsys.readouterr().out)
-    assert result["phase"] == "already_current"
-    assert result["outcome"] == "no_change"
-    assert result["migration_journal_phase"] == "committed"
-    assert result["destructive_boundary_reached"] is False
-
-
 def test_help_explains_existing_project_machine_join_and_context_only_use(capsys):
     with pytest.raises(SystemExit) as exc_info:
         main(["--help"])
@@ -357,22 +291,22 @@ def test_unexpected_handler_runtime_error_is_not_downgraded(tmp_path: Path, monk
         )
 
 
-def test_use_rejects_removed_global_identity_flag_without_writing_context(tmp_path: Path, monkeypatch, capsys) -> None:
+def test_use_rejects_global_identity_assertion_without_writing_context(tmp_path: Path, monkeypatch, capsys) -> None:
     context_path = tmp_path / "context.json"
     monkeypatch.setattr("qqtools.plugins.qexp.layout._CONTEXT_PATH", context_path)
     root = tmp_path / "project" / ".qexp"
 
-    assert main(["--machine", "gpu-1", "use", "--project", str(root)]) == 2
-    assert "accepts only" in capsys.readouterr().err
+    assert main(["--expect-machine", "gpu-1", "use", "--project", str(root), "--format=json"]) == 2
+    assert "does not accept a machine identity assertion" in json.loads(capsys.readouterr().out)["error"]["message"]
     assert not context_path.exists()
 
 
-def test_use_rejects_removed_subcommand_identity_flags_without_writing_context(tmp_path: Path, monkeypatch) -> None:
+def test_use_rejects_subcommand_identity_assertion_without_writing_context(tmp_path: Path, monkeypatch) -> None:
     context_path = tmp_path / "context.json"
     monkeypatch.setattr("qqtools.plugins.qexp.layout._CONTEXT_PATH", context_path)
     root = tmp_path / "project" / ".qexp"
 
-    assert main(["use", "--project", str(root), "--machine", "gpu-1"]) == 2
+    assert main(["use", "--project", str(root), "--expect-machine", "gpu-1", "--format=json"]) == 2
     assert not context_path.exists()
 
 
@@ -385,8 +319,7 @@ def test_use_mode_conflicts_and_malformed_context_fail_without_rewriting(tmp_pat
         main(["use", "--show"])
     assert main(["use", "--project", str(tmp_path / ".qexp"), "--show"]) == 2
     assert "exactly one" in capsys.readouterr().err
-    assert main(["use", "--clear", "--machine", "gpu-1"]) == 2
-    assert "accepts only" in capsys.readouterr().err
+    assert main(["use", "--clear", "--expect-machine", "gpu-1", "--format=json"]) == 2
     assert context_path.read_text(encoding="utf-8") == "[]"
 
 
@@ -425,15 +358,13 @@ def test_unbound_context_allows_reads_but_mutations_explain_join_and_recovery(
 
 def test_submit_requires_explicit_project_registration(tmp_path: Path, capsys):
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
-    pid_path = runtime_pid_path(cfg)
+    pid_path = cfg.runtime_root / "agent" / "agent.pid"
     pid_path.parent.mkdir(parents=True, exist_ok=True)
     pid_path.write_text("not-a-pid", encoding="utf-8")
 
     args = [
         "--project",
         str(cfg.shared_root),
-        "--machine",
-        cfg.machine_name,
         "--runtime-root",
         str(cfg.runtime_root),
         "--machine-runtime-root",
@@ -536,10 +467,12 @@ def test_agent_run_rejects_format_before_runtime_reads(
 @pytest.mark.parametrize(
     "argv",
     [
-        ["task", "logs", "task-1", "--format=json"],
-        ["--format=human", "task", "logs", "task-1"],
-        ["task", "show", "task-1", "--watch", "--format=human"],
-        ["--format=json", "task", "show", "task-1", "--watch"],
+        ["attach", "task-1", "--format=json"],
+        ["--json", "attach", "task-1"],
+        ["logs", "task-1", "--format=json"],
+        ["--format=human", "logs", "task-1"],
+        ["show", "task-1", "--watch", "--format=human"],
+        ["--format=json", "show", "task-1", "--watch"],
     ],
 )
 def test_raw_and_continuous_task_commands_reject_format_before_project_reads(
@@ -595,10 +528,11 @@ def test_submit_without_activation_persists_task_and_skips_local_agent(tmp_path:
 def test_submit_without_activation_does_not_start_local_agent(tmp_path: Path):
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
 
-    assert get_agent_status(cfg)["is_running"] is False
+    machine = MachineRuntime(cfg.runtime_root.parent / "machine-runtime")
+    initialize_machine(machine, cfg.machine_name)
+    assert get_machine_agent_status(machine)["is_running"] is False
     assert main([*_base_args(cfg), "submit", "--no-activate", "--", "echo", "ok"]) == 0
-    assert get_agent_status(cfg)["is_running"] is False
-    assert not runtime_pid_path(cfg).exists()
+    assert get_machine_agent_status(machine)["is_running"] is False
 
 
 def test_batch_submit_requests_local_agent_activation(tmp_path: Path, monkeypatch):
@@ -645,6 +579,10 @@ def test_retry_can_explicitly_supersede_exact_live_durable_attempt(tmp_path: Pat
     assert authorize_launch(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token)
     path = attempt_path(cfg.shared_root, task.task_id, attempt.attempt_number)
     running_attempt = AttemptRecord.from_dict(read_json(path))
+    log = cfg.shared_root / "logs" / task.task_id / f"{attempt.attempt_id}.log"
+    log.parent.mkdir(exist_ok=True)
+    log.touch()
+    running_attempt.process["log_references"] = [str(log)]
     running_attempt.phase = "running"
     running_attempt.process.update(
         {
@@ -729,8 +667,8 @@ def test_offer_requests_local_agent_activation(tmp_path: Path, monkeypatch):
         lambda cfg, *, reason, **kwargs: reasons.append(reason) or True,
     )
 
-    assert main([*_base_args(cfg), "task", "offer", task.task_id]) == 0
-    assert reasons == ["task-offer"]
+    assert main([*_base_args(cfg), "task", "availability", "set", task.task_id, "--offer-now"]) == 0
+    assert reasons == ["task-availability-set"]
 
 
 def test_group_resume_requests_local_agent_activation(tmp_path: Path, monkeypatch):
@@ -928,10 +866,11 @@ def test_legacy_project_requires_explicit_migration(tmp_path: Path, monkeypatch,
     runtime_root = tmp_path / "machine-runtime"
     initialize_machine(MachineRuntime(runtime_root), "gpu-1")
     record_path = cfg.shared_root / "machines" / cfg.machine_name / "machine.json"
+    registered = register_projects(MachineRuntime(runtime_root), [cfg.shared_root], machine_name="gpu-1")
+    assert registered["projects"][0]["status"] == "registered"
     record = json.loads(record_path.read_text(encoding="utf-8"))
     record["machine"].pop("agent_runtime")
     record_path.write_text(json.dumps(record), encoding="utf-8")
-    register_projects(MachineRuntime(runtime_root), [cfg.shared_root], machine_name="gpu-1")
     base = [*_base_args(cfg), "--machine-runtime-root", str(runtime_root), "agent"]
     monkeypatch.setattr(
         "qqtools.plugins.qexp.cli.local_handlers.ensure_machine_agent_started",
@@ -940,6 +879,7 @@ def test_legacy_project_requires_explicit_migration(tmp_path: Path, monkeypatch,
 
     assert main([*base, "start", "--timeout", "0.1"]) == 2
     output = capsys.readouterr().out
+    assert "1.3.35" in output
     assert "legacy registration" in output
     command = next(line.strip() for line in output.splitlines() if "admin migrate agent" in line)
     assert shlex.split(command) == [
@@ -997,8 +937,6 @@ def test_explicit_machine_runtime_root_submits_through_global_activation(
             [
                 "--project",
                 str(cfg.shared_root),
-                "--machine",
-                cfg.machine_name,
                 "--runtime-root",
                 str(cfg.runtime_root),
                 "--machine-runtime-root",
@@ -1035,3 +973,39 @@ def test_managed_doctor_reads_project_local_process_evidence(tmp_path: Path, cap
     output = json.loads(capsys.readouterr().out)
     assert result == 0
     assert any(issue["code"] == "process_manifest_task_missing" for issue in output["issues"])
+
+
+@pytest.mark.parametrize("proof_state", ["missing", "stale", "malformed"])
+def test_submit_requires_current_project_log_readiness(tmp_path: Path, capsys, proof_state: str):
+    cfg = init_shared_root(tmp_path / ".qexp", "owner", runtime_root=tmp_path / "rt")
+    args = _base_args(cfg)
+    queued = submit(cfg, ["true"])
+    proof = cfg.shared_root / "schema" / "attempt-log-readiness.json"
+    verified = proof.read_bytes()
+    if proof_state == "missing":
+        proof.unlink()
+    elif proof_state == "stale":
+        record = read_json(proof)
+        record["attempt_logs"]["generation"] = "0" * 32
+        atomic_replace(proof, record)
+    else:
+        proof.write_bytes(b"{")
+    before = {
+        path.relative_to(cfg.shared_root): path.read_bytes() for path in cfg.shared_root.rglob("*") if path.is_file()
+    }
+    submit_args = [*args, "submit", "--no-activate", "--format=json", "--", "true"]
+
+    with pytest.raises(RuntimeError, match="1[.]3[.]35"):
+        submit(cfg, ["true"])
+    assert claim_task(cfg, queued.task_id, [0]) is None
+    assert main(submit_args) != 0
+    result = capsys.readouterr()
+    assert "1.3.35" in result.out + result.err
+    after = {
+        path.relative_to(cfg.shared_root): path.read_bytes() for path in cfg.shared_root.rglob("*") if path.is_file()
+    }
+    assert after == before
+
+    proof.write_bytes(verified)
+    assert main(submit_args) == 0
+    assert json.loads(capsys.readouterr().out)["outcome"] == "committed"

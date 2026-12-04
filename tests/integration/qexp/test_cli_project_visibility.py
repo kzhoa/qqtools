@@ -20,15 +20,15 @@ def _runtime_args(tmp_path: Path) -> list[str]:
 _ORDINARY_PROJECT_LEAVES = [
     ["submit", "--format=json", "--no-activate", "--", "echo", "ok"],
     ["status", "--format=json"],
-    ["task", "attach", "task-1"],
+    ["attach", "task-1"],
     ["task", "cancel", "task-1", "--format=json"],
     ["task", "retry", "task-1", "--format=json"],
-    ["task", "share", "task-1", "--format=json"],
-    ["task", "unshare", "task-1", "--format=json"],
-    ["task", "offer", "task-1", "--format=json"],
+    ["task", "availability", "set", "task-1", "--sharing", "spillover", "--format=json"],
+    ["task", "availability", "set", "task-1", "--sharing", "private", "--format=json"],
+    ["task", "availability", "set", "task-1", "--offer-now", "--format=json"],
     ["task", "list", "--format=json"],
     ["task", "show", "task-1", "--format=json"],
-    ["task", "logs", "task-1"],
+    ["logs", "task-1"],
     ["task", "wait", "task-1", "--format=json"],
     ["task", "dependencies", "show", "task-1", "--format=json"],
     ["task", "dependencies", "replace", "task-1", "--depends-on", "task-0", "--format=json"],
@@ -43,13 +43,13 @@ _ORDINARY_PROJECT_LEAVES = [
     ["group", "cancel", "demo", "--format=json"],
     ["group", "retry", "demo", "--format=json"],
     ["group", "worker", "list", "demo", "--format=json"],
-    ["group", "worker", "add", "demo", "gpu-2", "--format=json"],
+    ["group", "worker", "set", "demo", "gpu-2", "--add", "--format=json"],
     ["group", "worker", "set", "demo", "gpu-2", "--format=json"],
     ["group", "worker", "drain", "demo", "gpu-2", "--format=json"],
     ["group", "worker", "resume", "demo", "gpu-2", "--format=json"],
     ["group", "worker", "remove", "demo", "gpu-2", "--format=json"],
-    ["group", "config", "show", "demo", "progress", "--format=json"],
-    ["group", "config", "set", "demo", "progress", "--live-progress", "--format=json"],
+    ["group", "show", "demo", "--progress", "--format=json"],
+    ["group", "set", "demo", "--live-progress", "--format=json"],
     ["machine", "list", "--format=json"],
     ["machine", "show", "gpu-1", "--format=json"],
 ]
@@ -85,6 +85,7 @@ def test_every_implicit_single_project_dispatch_leaf_routes_one_notice(
         observed_before_dispatch.append(capsys.readouterr().err)
         return outcome
 
+    monkeypatch.setattr("qqtools.plugins.qexp.cli.entrypoint.dispatch_porcelain_project", dispatch)
     monkeypatch.setattr("qqtools.plugins.qexp.cli.entrypoint.dispatch_project", dispatch)
     monkeypatch.setattr("qqtools.plugins.qexp.cli.entrypoint.dispatch_submission", dispatch)
     monkeypatch.setattr("qqtools.plugins.qexp.cli.entrypoint.dispatch_notifications", dispatch)
@@ -104,8 +105,8 @@ def test_every_implicit_single_project_dispatch_leaf_routes_one_notice(
     [
         ["notifications", "show", "--scope", "global", "--format=json"],
         ["notifications", "set", "--scope", "global", "--enabled", "--format=json"],
-        ["config", "show", "agent", "--format=json"],
-        ["config", "set", "agent", "--agent-mode", "daemon", "--format=json"],
+        ["agent", "config", "show", "--format=json"],
+        ["agent", "config", "set", "--agent-mode", "daemon", "--format=json"],
         ["project", "list", "--format=json"],
         ["agent", "status", "--format=json"],
     ],
@@ -122,9 +123,6 @@ def test_global_and_machine_dispatch_alternatives_do_not_present_a_project(
     monkeypatch.setenv("QEXP_SHARED_ROOT", str(cfg.shared_root))
     outcome = SimpleNamespace(exit_code=0)
     monkeypatch.setattr("qqtools.plugins.qexp.cli.entrypoint.dispatch_notifications", lambda *_args, **_kwargs: outcome)
-    monkeypatch.setattr(
-        "qqtools.plugins.qexp.cli.entrypoint.dispatch_config_notifications", lambda *_args, **_kwargs: outcome
-    )
     monkeypatch.setattr("qqtools.plugins.qexp.cli.entrypoint.dispatch_local", lambda *_args, **_kwargs: outcome)
     monkeypatch.setattr(
         "qqtools.plugins.qexp.cli.entrypoint._finalize_outcome",

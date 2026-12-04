@@ -7,13 +7,11 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from ...commands.group import reconcile_group_cancel_operations
-from ..group_namespace import GroupNotPublished, GroupPublicationUnavailable, read_group
 from ..records import validate_group_name
 from . import activation, locator
 from .control import GroupControlCursor, advance_group_control_rechecks
 from .discovery import GroupDiscoveryService
 from .maintenance import GroupMaintenance
-from .probe import probe_group_service
 
 _REVISION_KEYS = {"device", "inode", "size", "mtime_ns", "ctime_ns"}
 # RecoverableSource publishes only phase-boundary checkpoints. One isolated
@@ -22,6 +20,8 @@ _REVISION_KEYS = {"device", "inode", "size", "mtime_ns", "ctime_ns"}
 # wall-clock bound remains well below the executor's overdue threshold.
 _DISCOVERY_ADVANCES_PER_SLICE = 20_000
 _DISCOVERY_SLICE_SECONDS = 2.0
+_MAINTENANCE_ADVANCES_PER_SLICE = 128
+_MAINTENANCE_SLICE_SECONDS = 2.0
 
 
 def _revision(value: object, label: str) -> dict[str, int] | None:
@@ -166,44 +166,6 @@ def advance_group_service(
     validate_group_name(group)
     root = Path(cfg.shared_root)
 
-    if lane == "legacy":
-        if activation.group_service_routing_state(root) in {"active", "degraded"}:
-            return {"state": "stale", "continuation": None, "probe": None}
-        try:
-            read_group(root, group)
-        except (FileNotFoundError, GroupNotPublished, GroupPublicationUnavailable):
-            return {
-                "state": "stale",
-                "continuation": None,
-                "probe": probe_group_service(root, probe_state),
-            }
-        state = discovery_continuation(continuation)
-        service = GroupDiscoveryService(root, group, continuation=state)
-        result: dict[str, object] = {"state": "waiting"}
-        deadline = time.monotonic() + _DISCOVERY_SLICE_SECONDS
-        for _ in range(_DISCOVERY_ADVANCES_PER_SLICE):
-            result = service.advance()
-            if result.get("state") in {"complete", "error", "ambiguous", "closed"} or time.monotonic() >= deadline:
-                break
-        outcome = (
-            "quiescent"
-            if result.get("state") == "complete"
-            else "blocked"
-            if result.get("state")
-            in {
-                "error",
-                "ambiguous",
-            }
-            else "progress"
-        )
-        state = service.continuation
-        _close_discovery_owner(service)
-        return {
-            "state": outcome,
-            "continuation": state,
-            "probe": probe_group_service(root, probe_state) if outcome == "quiescent" else None,
-        }
-
     if type(generation) is not int or generation < 1 or not activation.is_group_service_active(root):
         return {"state": "stale", "continuation": None, "probe": None}
     if not _locator_is_current(root, group, lane, generation):
@@ -214,7 +176,6 @@ def advance_group_service(
         service = GroupDiscoveryService(
             root,
             group,
-            mode="locator",
             locator_generation=generation,
             continuation=state,
         )
@@ -245,7 +206,6 @@ def advance_group_service(
         reconciled = reconcile_group_cancel_operations(
             cfg,
             group,
-            include_legacy=False,
             reservation_runtime_root=cfg.runtime_root,
             limit=1,
         )
@@ -264,12 +224,25 @@ def advance_group_service(
 
     if lane == "maintenance":
         maintenance = GroupMaintenance(root, group)
-        result = maintenance.advance(locator_generation=generation)
-        acknowledged = maintenance.acknowledge_if_quiescent(generation)
-        maintenance.request_close()
-        if not maintenance.is_closed:
-            maintenance.advance()
-        outcome = "quiescent" if acknowledged else "blocked" if result.get("state") == "error" else "progress"
+        outcome = "progress"
+        deadline = time.monotonic() + _MAINTENANCE_SLICE_SECONDS
+        try:
+            # A lane can select an object before making its first mutation.
+            # A fresh worker must have time to advance that selected work.
+            for _ in range(_MAINTENANCE_ADVANCES_PER_SLICE):
+                result = maintenance.advance(locator_generation=generation)
+                if result["state"] == "error":
+                    outcome = "blocked"
+                    break
+                if maintenance.acknowledge_if_quiescent(generation):
+                    outcome = "quiescent"
+                    break
+                if time.monotonic() >= deadline:
+                    break
+        finally:
+            maintenance.request_close()
+            if not maintenance.is_closed:
+                maintenance.advance()
         return {"state": outcome, "continuation": None, "probe": None}
 
     raise ValueError(f"unknown Group service lane: {lane!r}")

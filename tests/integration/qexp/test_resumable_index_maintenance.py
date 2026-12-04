@@ -9,7 +9,7 @@ from qqtools.plugins.qexp.cli.entrypoint import main
 from qqtools.plugins.qexp.commands import task as task_commands
 from qqtools.plugins.qexp.commands.group import create_group
 from qqtools.plugins.qexp.config_types import RootConfig
-from qqtools.plugins.qexp.doctor import repair_metadata
+from qqtools.plugins.qexp.doctor import repair_metadata, verify_integrity
 from qqtools.plugins.qexp.runtime import maintenance as maintenance_runtime
 from qqtools.plugins.qexp.runtime import maintenance_full_audit
 from qqtools.plugins.qexp.runtime.locks import task_lock
@@ -38,8 +38,6 @@ def _base_args(cfg) -> list[str]:
     return [
         "--project",
         str(cfg.shared_root),
-        "--machine",
-        cfg.machine_name,
         "--runtime-root",
         str(cfg.runtime_root),
         "--machine-runtime-root",
@@ -89,6 +87,37 @@ def test_full_repair_resumes_one_shared_budget_item_at_a_time(tmp_path: Path) ->
         max_work_items=1,
     )
     assert successor["scope"]["work_generation"] != generation
+
+
+def test_full_repair_resumes_after_check_completes_group_member_audit(tmp_path: Path) -> None:
+    cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
+    create_group(cfg, "exp")
+    submit(cfg, ["true"], group="exp")
+
+    for _ in range(64):
+        progress = repair_metadata(cfg, reservation_runtime_root=cfg.runtime_root, max_work_items=1)
+        identity = progress["build_identity"] or {}
+        if progress["phase"] == "group_ready_members" and identity.get("audit_id"):
+            break
+    else:
+        pytest.fail("full repair did not start a Group ready-members audit")
+
+    for _ in range(16):
+        checked = verify_integrity(cfg, reservation_runtime_root=cfg.runtime_root)["group_ready_members"][
+            "verification"
+        ]
+        assert checked["audit_id"] == identity["audit_id"]
+        assert checked["projection_id"] == identity["projection_id"]
+        if checked["state"] == "completed":
+            break
+    else:
+        pytest.fail("check did not complete the Group ready-members audit")
+
+    resumed = repair_metadata(cfg, reservation_runtime_root=cfg.runtime_root, max_work_items=1)
+    assert resumed["scope"] == progress["scope"]
+    assert resumed["build_identity"] == identity
+    assert resumed["group_ready_members"]["audit"]["audit_id"] == identity["audit_id"]
+    assert resumed["phase"] == "task_observation"
 
 
 def test_full_audit_deadline_rebuild_backs_off_on_task_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -253,50 +282,22 @@ def test_full_audit_cursor_resumes_across_runtime_roots(tmp_path: Path) -> None:
     assert all(result["scope"]["work_generation"] == generation for result in results)
 
 
-def test_stage1_descriptor_migration_fails_closed_without_capture_identity(tmp_path: Path) -> None:
+def test_current_audit_recovers_record_first_checkpoint(tmp_path: Path) -> None:
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
     repair_metadata(cfg, reservation_runtime_root=cfg.runtime_root, max_work_items=1)
+    repair_metadata(cfg, reservation_runtime_root=cfg.runtime_root, max_work_items=1)
     descriptor_path, descriptor = _maintenance_descriptor(cfg)
-    stage2_fields = {
-        "source_capture",
-        "source_revision",
-        "build_identity",
-        "meaningful_progress_at",
-        "due_at",
-        "retry_count",
-    }
-    for field in stage2_fields:
-        descriptor.pop(field)
-    descriptor["schema_version"] = 1
-    atomic_replace(descriptor_path, descriptor)
     pointer_path = descriptor_path.parent / "full-audit.current.json"
     pointer = read_json(pointer_path)
-    pointer["schema_version"] = 1
-    atomic_replace(pointer_path, pointer)
+    assert pointer["progress_revision"] == descriptor["progress_revision"] > 0
+    atomic_replace(pointer_path, {**pointer, "progress_revision": pointer["progress_revision"] - 1})
 
-    migrated = repair_metadata(cfg, reservation_runtime_root=cfg.runtime_root, max_work_items=1)
-
-    assert migrated["outcome"] == "blocked"
-    assert migrated["intervention"]["code"] == "legacy_capture_identity_unknown"
-    _, persisted = _maintenance_descriptor(cfg)
-    assert persisted["schema_version"] == 2
-    assert persisted["state"] == "intervention"
-    converted_pointer = read_json(pointer_path)
-    assert converted_pointer["schema_version"] == 2
-
-    # Simulate interruption after the descriptor rename but before the pointer rename.
-    atomic_replace(pointer_path, pointer)
     with maintenance_full_audit._repair_lock(cfg) as acquired:
         assert acquired
-        maintenance_full_audit.ensure_full_audit_outbox(cfg)
-        assert read_json(pointer_path) == pointer
-    maintenance_full_audit.ensure_full_audit_outbox(cfg)
-    assert read_json(pointer_path) == converted_pointer
-    for _ in range(2):
-        retried = repair_metadata(cfg, reservation_runtime_root=cfg.runtime_root, max_work_items=1)
-        assert retried["intervention"]["code"] == "legacy_capture_identity_unknown"
-        assert read_json(pointer_path) == converted_pointer
-        assert read_json(descriptor_path) == persisted
+        recovered = maintenance_full_audit._load_descriptor(cfg, maintenance_full_audit._read_pointer(cfg))
+    assert recovered == descriptor
+    assert read_json(pointer_path) == pointer
+    assert read_json(descriptor_path) == descriptor
 
 
 def test_maintenance_outbox_selects_queue_order_not_directory_order(

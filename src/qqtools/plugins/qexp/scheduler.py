@@ -6,7 +6,6 @@ import copy
 import hashlib
 import json
 import logging
-import math
 import re
 import time
 import uuid
@@ -20,7 +19,6 @@ from .agent.project_io_terminal import observe_project_io_terminal_state as obse
 from .agent.project_io_terminal import publish_project_io_terminal_transition as publish_project_io_terminal_transition
 from .config_types import RootConfig
 from .domain.policies import group_allows, task_machine_matches
-from .events import write_diagnostic_event, write_event
 from .executor import Executor, append_launch_failure_diagnostic, launch_failure_handle, launch_failure_reason
 from .gpu_policy import GpuReservationPolicy
 from .infrastructure.clock import clock_evidence as _clock_evidence
@@ -30,7 +28,6 @@ from .layout import load_machine_registration
 from .lease import (
     AuthorityResolution,
     AuthorityResolutionOutcome,
-    ClockObservation,
     LeaseFailureDetails,
     LeaseRenewalOutcome,
     LeaseRenewalResult,
@@ -40,10 +37,11 @@ from .lease import (
     persist_clock_observation,
 )
 from .lifecycle import TerminalTransition, commit_terminal_transition_locked, dispatch_task_lifecycle_hooks_noexcept
+from .runtime.attempt_logs import claim_log_admission, log_admission_status
 from .runtime.authority_lock import authority_locks
 from .runtime.authority_scan import is_path_present
 from .runtime.claims import archive_claim
-from .runtime.dependencies import dependency_gate, dependency_locks
+from .runtime.dependencies import dependency_gate
 from .runtime.durable_ownership import (
     OwnershipTransitionConflict,
     process_identity_matches,
@@ -52,9 +50,8 @@ from .runtime.durable_ownership import (
 from .runtime.group_cancellation import has_active_cancellation
 from .runtime.group_discovery.changes import record_task_change
 from .runtime.group_namespace import read_group
-from .runtime.locks import group_lock, schema_writer_lock, task_lock
 from .runtime.operation_store import operation_exists
-from .runtime.paths import attempt_path, group_path, local_paths, shared_paths, task_path
+from .runtime.paths import attempt_path, local_paths, shared_paths, task_path
 from .runtime.process_evidence import inspect_group_identity, inspect_wrapper_identity
 from .runtime.ready import (
     ReadyMarkerRef,
@@ -62,14 +59,11 @@ from .runtime.ready import (
     advance_ready_index_build,
     classification_diagnostic,
     classify_ready_marker,
-    commit_ready_publication,
     delete_stale_ready_marker,
     mark_ready_index_degraded,
-    prepare_ready_transition,
     read_ready_index_state,
     read_ready_index_status,
     retire_current_ready_generation,
-    retire_previous_ready_generation,
 )
 from .runtime.ready import routes as ready_routes
 from .runtime.records import AttemptRecord, TaskRecord, TaskSpec, normalize_group_record, utc_now, validate_identifier
@@ -119,12 +113,15 @@ class BorrowAdmissionRequired(RuntimeError):
     """Raised when a borrow claim is attempted without machine-wide admission."""
 
 
-def _registration_is_current(record: object) -> bool:
+def _registration_is_current(record: object, project_id: str, cfg: RootConfig) -> bool:
+    from .runtime.registration_protocol import validate_registration
+
     if not isinstance(record, dict) or record.get("state") != "eligible":
         return False
     try:
+        validate_registration(record, project_id, cfg)
         expires_at = datetime.fromisoformat(record["eligibility_expires_at"].replace("Z", "+00:00"))
-    except (AttributeError, KeyError, TypeError, ValueError):
+    except (AttributeError, KeyError, RuntimeError, TypeError, ValueError):
         return False
     return expires_at > datetime.now(timezone.utc)
 
@@ -234,7 +231,9 @@ def _claim(
     task = load_task(cfg, task_id)
     if task.placement_policy["home_machine"] != cfg.machine_name and not _eligible(cfg, task):
         return None
-    with authority_locks(cfg, task):
+    with authority_locks(cfg, task), claim_log_admission(cfg.shared_root) as ready:
+        if not ready:
+            return None
         task = load_task(cfg, task_id)
         if not _eligible(cfg, task):
             return None
@@ -465,6 +464,8 @@ def claim_task(
     borrow_admission_grant: _BorrowAdmissionGrant | None = None,
     gpu_policy: GpuReservationPolicy | None = None,
 ) -> AttemptRecord | None:
+    if log_admission_status(cfg.shared_root)["state"] != "ready":
+        return None
     task = load_task(cfg, task_id)
     if task.placement_policy["home_machine"] != cfg.machine_name and not _eligible(cfg, task):
         return None
@@ -559,6 +560,8 @@ def claim_project_io_candidate(
     ):
         return no_claim("offer_mismatch")
 
+    if log_admission_status(cfg.shared_root)["state"] != "ready":
+        return no_claim("attempt_logs_unverified")
     policy = load_lease_policy(cfg)
     capability = clock_capability(cfg, policy)
     authority_mode = "bounded_lease" if capability.is_healthy else "holder_bound"
@@ -571,7 +574,9 @@ def claim_project_io_candidate(
     initial = load_task(cfg, task_id)
     if initial.group_name != candidate.get("group_name"):
         return no_claim("group_changed")
-    with authority_locks(cfg, initial):
+    with authority_locks(cfg, initial), claim_log_admission(cfg.shared_root) as ready:
+        if not ready:
+            return no_claim("attempt_logs_unverified")
         registration_envelope = load_machine_registration(cfg) or {}
         registration = registration_envelope.get("registration")
         if (
@@ -580,7 +585,7 @@ def claim_project_io_candidate(
             or registration.get("shared_root") != str(cfg.shared_root)
             or registration.get("machine_name") != cfg.machine_name
             or registration.get("generation") != registration_generation
-            or not _registration_is_current(registration)
+            or not _registration_is_current(registration, project_id, cfg)
         ):
             return no_claim("candidate_stale")
         task = load_task(cfg, task_id)
@@ -1841,56 +1846,8 @@ def renew_attempt_lease(
                     return LeaseRenewalResult(LeaseRenewalOutcome.AUTHORITY_CHANGED, attempt_id)
                 return LeaseRenewalResult(LeaseRenewalOutcome.TERMINATION_REQUESTED, attempt_id)
             if claim.get("termination_decision_id"):
-                # A historical stop marker is not a new cancellation request.
-                # Its exact local decision must be reconciled separately.
+                # The committed stop must be reconciled with its exact local decision.
                 return LeaseRenewalResult(LeaseRenewalOutcome.AUTHORITY_CHANGED, attempt_id)
-            if (
-                process_identity is not None
-                and claim.get("authority_mode") == "bounded_lease"
-                and attempt.authority_mode == "bounded_lease"
-                and claim.get("launch_state") == "running"
-                and attempt.phase == "running"
-                and claim.get("launch_id") == attempt.authorization.get("launch_id")
-                and isinstance(claim.get("launch_id"), str)
-                and bool(claim.get("launch_id"))
-                and _valid_utc_timestamp(claim.get("launch_authorized_at"))
-                and process_identity_matches(attempt, process_identity)
-                and not task.control.get("cancellation_requested_at")
-                and not task.control.get("terminate_running")
-                and not any(
-                    claim.get(field) is not None
-                    for field in (
-                        "termination_decision_id",
-                        "termination_decision_token",
-                        "termination_committed_at",
-                        "termination_commitment_digest",
-                    )
-                )
-                and not any(
-                    attempt.termination.get(field) is not None
-                    for field in ("requested_at", "requested_by_operation_id", "decision_id", "decision_token")
-                )
-            ):
-                try:
-                    transition_attempt_ownership(
-                        cfg,
-                        task,
-                        attempt,
-                        target_phase="running",
-                        launch_id=claim["launch_id"],
-                        authorized_at=claim["launch_authorized_at"],
-                        task_writer=lambda value: save_task(cfg, value),
-                        attempt_writer=lambda value: atomic_replace(
-                            attempt_path(cfg.shared_root, value.task_id, value.attempt_number), value.to_dict()
-                        ),
-                    )
-                except OwnershipTransitionConflict:
-                    return LeaseRenewalResult(LeaseRenewalOutcome.AUTHORITY_CHANGED, attempt_id)
-                return LeaseRenewalResult(
-                    LeaseRenewalOutcome.NOT_REQUIRED,
-                    attempt_id,
-                    observed_token=fencing_token,
-                )
             if attempt.authority_mode == "holder_bound":
                 return LeaseRenewalResult(LeaseRenewalOutcome.NOT_REQUIRED, attempt_id, observed_token=fencing_token)
             if process_identity is not None and not process_identity_matches(attempt, process_identity):
@@ -1900,8 +1857,8 @@ def renew_attempt_lease(
                     LeaseRenewalOutcome.RETRYABLE_ERROR,
                     attempt_id,
                     error=LeaseFailureDetails(
-                        "LegacyOwnershipEvidenceIncomplete",
-                        "post-launch ownership requires exact legacy adoption evidence",
+                        "InvalidAuthorityMode",
+                        "post-launch ownership requires a holder-bound Attempt",
                     ),
                 )
             capability = clock_capability(cfg, policy)
@@ -1948,7 +1905,6 @@ def renew_attempt_lease(
 def renew_project_io_attempt_lease(
     cfg: RootConfig,
     *,
-    request_id: str,
     task_id: str,
     attempt_id: str,
     attempt_number: int,
@@ -1957,15 +1913,8 @@ def renew_project_io_attempt_lease(
     process_identity: Mapping[str, Any],
     expected_task_revision: int,
     expected_attempt_digest: str,
-    mutation_fence: Callable[[], None],
-    replay_only: bool = False,
 ) -> dict[str, Any]:
-    """Adopt exact legacy ownership or finish an already committed renewal.
-
-    New post-launch ownership is holder-bound. A retained request may complete
-    its Attempt projection only when the Task already records that exact
-    request and its immutable clock plan; it cannot create another lease.
-    """
+    """Observe the lease requirement of an exact running holder without writing shared state."""
 
     def stale(reason: str, *, task_revision: int | None, attempt_digest: str | None) -> dict[str, Any]:
         return {
@@ -1985,59 +1934,6 @@ def renew_project_io_attempt_lease(
         if not isinstance(value, dict):
             raise ValueError("Attempt record must contain a JSON object.")
         return AttemptRecord.from_dict(value), hashlib.sha256(raw).hexdigest()
-
-    def observation_id(record: Mapping[str, Any] | None) -> object:
-        return None if not isinstance(record, Mapping) else record.get("observation_id")
-
-    def validate_clock_observation(observation: ClockObservation) -> None:
-        if observation.observation_id != request_id:
-            raise ValueError("renewal clock observation identity is inconsistent.")
-        if (
-            not isinstance(observation.provider, str)
-            or not observation.provider
-            or len(observation.provider) > 128
-            or not _valid_utc_timestamp(observation.observed_at)
-            or not isinstance(observation.boot_id, str)
-            or not observation.boot_id
-            or len(observation.boot_id) > 128
-        ):
-            raise ValueError("renewal clock observation identity is malformed.")
-        numeric = (
-            observation.monotonic_observed_at,
-            observation.lower_error_seconds,
-            observation.upper_error_seconds,
-            observation.max_drift_rate,
-            observation.provider_margin_seconds,
-        )
-        if any(type(value) not in {int, float} or not math.isfinite(value) for value in numeric):
-            raise ValueError("renewal clock observation contains a non-finite value.")
-        if (
-            observation.monotonic_observed_at < 0
-            or observation.lower_error_seconds > observation.upper_error_seconds
-            or observation.max_drift_rate < 0
-            or observation.provider_margin_seconds < 0
-        ):
-            raise ValueError("renewal clock observation bounds are invalid.")
-
-    def validate_plan(value: object) -> tuple[str, str, float]:
-        if not isinstance(value, Mapping) or set(value) != {
-            "renewed_at",
-            "lease_expires_at",
-            "renew_after_seconds",
-        }:
-            raise ValueError("renewal clock record has no immutable plan.")
-        renewed_at = value["renewed_at"]
-        expires = value["lease_expires_at"]
-        if not _valid_utc_timestamp(renewed_at) or not _valid_utc_timestamp(expires):
-            raise ValueError("renewal plan timestamps are malformed.")
-        renewed_time = datetime.fromisoformat(renewed_at.replace("Z", "+00:00"))
-        expiry_time = datetime.fromisoformat(expires.replace("Z", "+00:00"))
-        if expiry_time <= renewed_time:
-            raise ValueError("renewal plan expiry must follow renewal time.")
-        renew_after = value["renew_after_seconds"]
-        if type(renew_after) not in {int, float} or not math.isfinite(renew_after) or not 0 < renew_after <= 86_400:
-            raise ValueError("renewal plan cadence is invalid.")
-        return renewed_at, expires, float(renew_after)
 
     initial = load_task(cfg, task_id)
     with authority_locks(cfg, initial):
@@ -2081,87 +1977,9 @@ def renew_project_io_attempt_lease(
         if attempt.phase != "running":
             return stale("attempt_not_running", task_revision=task_revision, attempt_digest=attempt_digest)
 
-        # An exact process observation can adopt a legacy running pair into
-        # holder-bound ownership. Replay-only requests may repair only a
-        # receipt whose Task commit already exists; they never create a new
-        # conversion after a worker restart.
-        if (
-            claim.get("authority_mode") in {"bounded_lease", "holder_bound"}
-            and attempt.authority_mode == "bounded_lease"
-            and claim.get("launch_state") == "running"
-            and claim.get("launch_id") == attempt.authorization.get("launch_id")
-            and isinstance(claim.get("launch_id"), str)
-            and bool(claim.get("launch_id"))
-            and _valid_utc_timestamp(claim.get("launch_authorized_at"))
-            and process_identity_matches(attempt, process_identity)
-            and not task.control.get("terminate_running")
-            and not task.control.get("cancellation_requested_at")
-            and not any(
-                claim.get(field) is not None
-                for field in (
-                    "termination_decision_id",
-                    "termination_decision_token",
-                    "termination_committed_at",
-                    "termination_commitment_digest",
-                )
-            )
-            and not any(
-                attempt.termination.get(field) is not None
-                for field in ("requested_at", "requested_by_operation_id", "decision_id", "decision_token")
-            )
-        ):
-
-            def write_task(value: TaskRecord) -> None:
-                task_stat = atomic_replace(
-                    task_path(cfg.shared_root, task_id),
-                    value.to_dict(),
-                    before_replace=lambda _stat: mutation_fence(),
-                )
-                if task_stat is None:
-                    raise OSError("Could not verify durable Task ownership publication.")
-
-            def write_attempt(value: AttemptRecord) -> None:
-                if atomic_replace(attempt_file, value.to_dict()) is None:
-                    raise OSError("Could not verify durable Attempt ownership publication.")
-
-            try:
-                transition = transition_attempt_ownership(
-                    cfg,
-                    task,
-                    attempt,
-                    target_phase="running",
-                    launch_id=claim["launch_id"],
-                    authorized_at=claim["launch_authorized_at"],
-                    mutation_fence=mutation_fence,
-                    task_writer=write_task,
-                    attempt_writer=write_attempt,
-                    replay_only=replay_only,
-                    expected_task_revision=expected_task_revision,
-                    expected_attempt_digest=expected_attempt_digest,
-                )
-            except OwnershipTransitionConflict:
-                return stale("attempt_changed", task_revision=task_revision, attempt_digest=attempt_digest)
-            return {
-                "outcome": "not_required",
-                "reason": None,
-                "lease_expires_at": None,
-                "renew_after_seconds": None,
-                "committed_revisions": {
-                    "task": transition.task_revision,
-                    "attempt_digest": transition.attempt_digest,
-                },
-            }
-
-        attempt_clock = attempt.lease.get("clock_evidence")
-        task_applied = claim.get("clock_observation_id") == request_id
-        attempt_applied = observation_id(attempt_clock) == request_id
-        if attempt_applied and not task_applied:
-            raise RuntimeError("Attempt renewal marker exists without authoritative Task evidence.")
-        if replay_only and not task_applied:
-            return stale("task_changed", task_revision=task_revision, attempt_digest=attempt_digest)
-        if not task_applied and (task_revision != expected_task_revision or attempt_digest != expected_attempt_digest):
+        if task_revision != expected_task_revision or attempt_digest != expected_attempt_digest:
             return stale("attempt_changed", task_revision=task_revision, attempt_digest=attempt_digest)
-        if not task_applied and (
+        if (
             task.control.get("terminate_running") is True
             or task.control.get("cancellation_requested_at") is not None
             or claim.get("termination_decision_id") is not None
@@ -2175,66 +1993,13 @@ def renew_project_io_attempt_lease(
                 "renew_after_seconds": None,
                 "committed_revisions": {"task": task_revision, "attempt_digest": attempt_digest},
             }
-        if claim.get("authority_mode") != attempt.authority_mode:
+        if claim.get("authority_mode") != "holder_bound" or attempt.authority_mode != "holder_bound":
             return stale("attempt_changed", task_revision=task_revision, attempt_digest=attempt_digest)
-        if attempt.authority_mode == "holder_bound":
-            return {
-                "outcome": "not_required",
-                "reason": None,
-                "lease_expires_at": None,
-                "renew_after_seconds": None,
-                "committed_revisions": {"task": task_revision, "attempt_digest": attempt_digest},
-            }
-
-        # QQTOOLS-COMPAT-0021: finish historical Task-first renewal commits,
-        # but never initiate another bounded execution lease.
-        if not task_applied:
-            return stale(
-                "legacy_ownership_evidence_incomplete", task_revision=task_revision, attempt_digest=attempt_digest
-            )
-        observation_path = shared_paths(cfg.shared_root)["clock_observations"] / cfg.machine_name / f"{request_id}.json"
-        try:
-            clock_record = read_json(observation_path)
-        except FileNotFoundError as exc:
-            raise RuntimeError("Authoritative Task renewal is missing its clock observation.") from exc
-        if set(clock_record) != {"clock_observation", "renewal_plan"}:
-            raise ValueError("renewal clock record fields are invalid.")
-        stored_observation = ClockObservation.from_dict(clock_record["clock_observation"])
-        validate_clock_observation(stored_observation)
-        renewed_at, expires, renew_after_seconds = validate_plan(clock_record["renewal_plan"])
-        evidence = {
-            "clock_error_bound_seconds": claim.get("clock_error_bound_seconds"),
-            "provider": claim.get("clock_provider"),
-            "observation_id": claim.get("clock_observation_id"),
-        }
-        if (
-            claim.get("lease_expires_at") != expires
-            or evidence["observation_id"] != request_id
-            or evidence["provider"] != stored_observation.provider
-            or type(evidence["clock_error_bound_seconds"]) not in {int, float}
-            or not math.isfinite(evidence["clock_error_bound_seconds"])
-            or evidence["clock_error_bound_seconds"] < 0
-        ):
-            raise RuntimeError("Authoritative Task renewal evidence is inconsistent.")
-        if attempt_applied:
-            if (
-                attempt.lease.get("expires_at") != expires
-                or attempt.lease.get("renewed_at") != renewed_at
-                or attempt_clock != evidence
-            ):
-                raise RuntimeError("Committed renewal evidence is inconsistent.")
-        else:
-            attempt.lease.update({"renewed_at": renewed_at, "expires_at": expires, "clock_evidence": evidence})
-            mutation_fence()
-            digest = hashlib.sha256()
-            if atomic_replace(attempt_file, attempt.to_dict(), on_persisted_bytes=digest.update) is None:
-                raise OSError("Could not verify durable Attempt renewal publication.")
-            attempt_digest = digest.hexdigest()
         return {
-            "outcome": "renewed",
+            "outcome": "not_required",
             "reason": None,
-            "lease_expires_at": expires,
-            "renew_after_seconds": renew_after_seconds,
+            "lease_expires_at": None,
+            "renew_after_seconds": None,
             "committed_revisions": {"task": task_revision, "attempt_digest": attempt_digest},
         }
 
@@ -2538,193 +2303,6 @@ def commit_project_io_shared_termination(
         return evidence("committed", None, task, attempt, attempt_digest, "committed")
 
 
-def retire_project_io_timeout_decision(
-    cfg: RootConfig,
-    *,
-    machine_name: str,
-    task_id: str,
-    attempt_id: str,
-    attempt_number: int,
-    fencing_token: int,
-    reservation_id: str | None,
-    decision_id: str,
-    decision_token: int,
-    authority_outcome: str,
-    reason: str,
-    process_identity: Mapping[str, Any],
-    source_revisions: Mapping[str, Any],
-    retirement: Mapping[str, Any],
-    mutation_fence: Callable[[], None],
-) -> dict[str, Any]:
-    """Conditionally replace one historical timeout stop reference with a receipt."""
-
-    def evidence(
-        outcome: str,
-        stale_reason: str | None,
-        task: TaskRecord | None,
-        attempt: AttemptRecord | None,
-        attempt_digest: str | None,
-    ) -> dict[str, Any]:
-        value = {
-            "outcome": outcome,
-            "reason": stale_reason,
-            "machine_name": machine_name,
-            "task_id": task_id,
-            "attempt_id": attempt_id,
-            "attempt_number": attempt_number,
-            "fencing_token": fencing_token,
-            "reservation_id": reservation_id,
-            "decision_id": decision_id,
-            "decision_token": decision_token,
-            "authority_outcome": authority_outcome,
-            "decision_reason": reason,
-            "process_identity": dict(process_identity),
-            "source_revisions": dict(source_revisions),
-            "committed_revisions": {
-                "task": None if task is None else task.meta.get("revision"),
-                "attempt_digest": attempt_digest,
-            },
-            "shared_commitment": "committed" if outcome in {"committed", "already_committed"} else None,
-            "authority_granted": False,
-            "local_effects": [],
-        }
-        value["retirement_receipt"] = dict(retirement)
-        return value
-
-    required = {
-        "receipt_version",
-        "operation",
-        "operation_id",
-        "decision_id",
-        "decision_digest",
-        "task_id",
-        "attempt_id",
-        "attempt_number",
-        "fencing_token",
-        "machine_name",
-        "process_identity",
-        "source_state",
-        "source_shared_commitment",
-        "source_authority_outcome",
-        "source_reason",
-    }
-    if not isinstance(retirement, Mapping) or not required.issubset(retirement):
-        raise ValueError("timeout retirement receipt is incomplete")
-    if (
-        retirement.get("operation") != "timeout_decision_retirement"
-        or retirement.get("decision_id") != decision_id
-        or retirement.get("task_id") != task_id
-        or retirement.get("attempt_id") != attempt_id
-        or retirement.get("attempt_number") != attempt_number
-        or retirement.get("fencing_token") != fencing_token
-        or retirement.get("machine_name") != machine_name
-        or retirement.get("process_identity") != process_identity
-        or retirement.get("source_authority_outcome") != "holder_safe_deadline_elapsed"
-        or retirement.get("source_reason") != "holder_safe_deadline_elapsed"
-    ):
-        raise ValueError("timeout retirement receipt identity is inconsistent")
-
-    def read_attempt() -> tuple[AttemptRecord | None, str | None]:
-        path = attempt_path(cfg.shared_root, task_id, attempt_number)
-        try:
-            raw = path.read_bytes()
-        except FileNotFoundError:
-            return None, None
-        value = json.loads(raw.decode("utf-8"))
-        if not isinstance(value, dict):
-            raise ValueError("Attempt record must contain a JSON object.")
-        return AttemptRecord.from_dict(value), hashlib.sha256(raw).hexdigest()
-
-    def exact_attempt(attempt: AttemptRecord | None) -> bool:
-        return (
-            attempt is not None
-            and attempt.task_id == task_id
-            and attempt.attempt_id == attempt_id
-            and attempt.attempt_number == attempt_number
-            and attempt.current_fencing_token == fencing_token
-            and attempt.machine_name == machine_name
-            and attempt.reservation_id == reservation_id
-            and all(attempt.process.get(field) == process_identity.get(field) for field in process_identity)
-        )
-
-    try:
-        initial = load_task(cfg, task_id)
-    except FileNotFoundError:
-        attempt, attempt_digest = read_attempt()
-        return evidence("stale", "task_missing", None, attempt, attempt_digest)
-    with authority_locks(cfg, initial):
-        task = load_task(cfg, task_id)
-        attempt, attempt_digest = read_attempt()
-        if not exact_attempt(attempt):
-            return evidence("stale", "attempt_identity_mismatch", task, attempt, attempt_digest)
-        assert attempt is not None
-        claim = task.claim_control.get("active_claim") or {}
-        active_matches = (
-            task.attempt_control.get("current_attempt_id") == attempt_id
-            and task.attempt_control.get("current_attempt_number") == attempt_number
-            and claim.get("attempt_id") == attempt_id
-            and claim.get("attempt_number") == attempt_number
-            and claim.get("fencing_token") == fencing_token
-            and claim.get("machine_name") == machine_name
-        )
-        existing = (
-            claim.get("termination_decision_retirement")
-            if active_matches
-            else attempt.meta.get("timeout_decision_retirement")
-        )
-        if existing is not None:
-            if existing.get("operation_id") != retirement.get("operation_id"):
-                return evidence("stale", "decision_conflict", task, attempt, attempt_digest)
-            return evidence("already_committed", None, task, attempt, attempt_digest)
-        if task.meta.get("revision") != source_revisions.get("task"):
-            return evidence("stale", "task_changed", task, attempt, attempt_digest)
-        if attempt_digest != source_revisions.get("attempt_digest"):
-            return evidence("stale", "attempt_changed", task, attempt, attempt_digest)
-        active_stop = (
-            claim.get("termination_decision_id") == decision_id
-            and claim.get("termination_decision_token") == decision_token
-        )
-        if active_matches and not active_stop:
-            # A pending local decision has no active shared stop reference; the
-            # receipt itself is still the conditional audit commit.
-            other_stop = claim.get("termination_decision_id") or claim.get("termination_decision_token")
-            if other_stop is not None:
-                return evidence("stale", "decision_conflict", task, attempt, attempt_digest)
-        shared_receipt = {
-            **dict(retirement),
-            "state": "shared_reconciled",
-            "shared_at": utc_now(),
-            "original_shared_commitment": retirement.get("source_shared_commitment"),
-        }
-        mutation_fence()
-        if active_matches:
-            claim["termination_decision_retirement"] = shared_receipt
-            if active_stop:
-                for field in (
-                    "termination_decision_id",
-                    "termination_decision_token",
-                    "termination_committed_at",
-                    "termination_commitment_digest",
-                ):
-                    claim.pop(field, None)
-            task.meta["revision"] += 1
-            task.meta["updated_at"] = utc_now()
-            save_task(cfg, task, mutation_fence=mutation_fence)
-            committed_task = task
-        else:
-            # A successor or an archived claim won the Task pointer.  Annotate
-            # only the historical Attempt; never alter successor control truth.
-            attempt.meta["timeout_decision_retirement"] = shared_receipt
-            atomic_replace(
-                attempt_path(cfg.shared_root, task_id, attempt_number),
-                attempt.to_dict(),
-                before_replace=lambda _stat: mutation_fence(),
-            )
-            committed_task = task
-        refreshed_attempt, refreshed_digest = read_attempt()
-        return evidence("committed", None, committed_task, refreshed_attempt, refreshed_digest)
-
-
 def recover_project_io_orphaned_attempt(
     cfg: RootConfig,
     *,
@@ -2763,7 +2341,14 @@ def recover_project_io_orphaned_attempt(
 
 def _continue_committed_termination(cfg: RootConfig, task_id: str, attempt_id: str, fencing_token: int) -> bool:
     """Let an agent finish a runner's shared termination commitment after a crash."""
-    from .runtime.termination import attempt_control_lock, commit_signal, decision_path, send_signals, update_decision
+    from .runtime.termination import (
+        attempt_control_lock,
+        commit_signal,
+        decision_path,
+        has_termination_authority,
+        send_signals,
+        update_decision,
+    )
 
     with attempt_control_lock(cfg, attempt_id):
         task = load_task(cfg, task_id)
@@ -2782,7 +2367,7 @@ def _continue_committed_termination(cfg: RootConfig, task_id: str, attempt_id: s
         if not path.exists():
             return False
         decision = read_json(path).get("termination_decision", {})
-        if decision.get("decision_token") != fencing_token:
+        if decision.get("decision_token") != fencing_token or not has_termination_authority(decision):
             return False
         if decision.get("state") == "pending":
             update_decision(cfg, attempt_id, decision_id, shared_commitment="committed")

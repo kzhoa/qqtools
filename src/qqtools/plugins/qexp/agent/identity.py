@@ -8,7 +8,7 @@ from typing import Any
 
 from ..runtime.store import read_json
 
-_DIAGNOSIS_GUIDANCE = " Run 'qexp admin repair identity --dry-run' for a read-only diagnosis."
+_DIAGNOSIS_GUIDANCE = " Run 'qexp admin check --identity' for a read-only diagnosis."
 
 
 class MachineRuntimeIdentityError(RuntimeError):

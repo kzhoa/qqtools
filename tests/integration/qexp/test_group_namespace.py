@@ -36,9 +36,38 @@ def project(tmp_path):
     with schema_lock(cfg.shared_root):
         path = cfg.shared_root / "schema/version.json"
         schema = read_json(path)
-        schema["schema"]["required_capabilities"].append("local-recovery-v1")
+        if "local-recovery-v1" not in schema["schema"]["required_capabilities"]:
+            schema["schema"]["required_capabilities"].append("local-recovery-v1")
         atomic_replace(path, schema)
     return cfg
+
+
+@pytest.fixture
+def before_move(project):
+    """A retained namespace before the permanent recovery operation moves its directory."""
+    from shutil import rmtree
+
+    from qqtools.plugins.qexp.runtime.group_discovery import activation, locator
+
+    root = project.shared_root
+    group_namespace.journal_path(root).unlink()
+    activation.activation_path(root).unlink()
+    rmtree(locator.group_service_root(root))
+    (root / "groups-v2/.authority-identity").unlink()
+    if (root / "groups").exists():
+        (root / "groups").rmdir()
+    (root / "groups-v2").rename(root / "groups")
+    path = root / "schema/version.json"
+    value = read_json(path)
+    caps = value["schema"]["required_capabilities"]
+    caps.remove("group-service-v1")
+    caps.remove("group-authority-v2")
+    value["schema"]["writer_capabilities"].remove("ready-v2")
+    atomic_replace(path, value)
+    projected, ready = state.read_state_record(project)
+    ready["writer_capability"] = "ready-v1"
+    state.commit_state_under_lock(root / "indexes/ready/state.json", projected, ready)
+    return project
 
 
 def activate(cfg):
@@ -49,8 +78,8 @@ def activate(cfg):
 @pytest.mark.parametrize(
     "cut", ["schema", "ready", "identity", "prepared", "rename", "root_sync", "moved", "capability", "completed"]
 )
-def test_activation_recovers_every_persistence_boundary(project, monkeypatch, cut):
-    cfg = project
+def test_activation_recovers_every_persistence_boundary(before_move, monkeypatch, cut):
+    cfg = before_move
     original = group_path(cfg.shared_root, "experiment").read_bytes()
     original_identity = (cfg.shared_root / "groups").stat().st_ino
     replace, ready_replace = group_namespace.atomic_replace, state.atomic_replace
@@ -98,13 +127,14 @@ def test_activation_recovers_every_persistence_boundary(project, monkeypatch, cu
     assert group_path(cfg.shared_root, "experiment").read_bytes() == original
     assert state.read_ready_index_state(cfg) == "active"
     assert state.read_state_record(cfg)[1]["writer_capability"] == "ready-v2"
-    validate_root_contract(cfg)
+    with pytest.raises(RuntimeError, match="1[.]3[.]35"):
+        validate_root_contract(cfg)
     ensure_shared_layout(cfg)
     assert not (cfg.shared_root / "groups").exists()
 
 
-def test_old_shadow_never_becomes_truth_after_interrupted_move(project, monkeypatch):
-    cfg = project
+def test_old_shadow_never_becomes_truth_after_interrupted_move(before_move, monkeypatch):
+    cfg = before_move
     old = read_group(cfg.shared_root, "experiment")
     rename = os.rename
 
@@ -124,8 +154,8 @@ def test_old_shadow_never_becomes_truth_after_interrupted_move(project, monkeypa
     assert (cfg.shared_root / "groups/experiment.json").exists()
 
 
-def test_group_reader_retries_path_resolved_before_cutover(project, monkeypatch):
-    cfg = project
+def test_group_reader_retries_path_resolved_before_cutover(before_move, monkeypatch):
+    cfg = before_move
     original = group_namespace.read_json
     has_activated = False
 
@@ -141,26 +171,17 @@ def test_group_reader_retries_path_resolved_before_cutover(project, monkeypatch)
     assert has_activated
 
 
-def test_root_validation_retries_concurrent_namespace_move(project, monkeypatch):
-    has_activated = False
-
-    def resolve_before_move(root):
-        nonlocal has_activated
-        directory = group_directory(root)
-        if not has_activated:
-            has_activated = True
-            assert activate(project)
-        return directory
-
-    monkeypatch.setattr(layout_module, "group_directory", resolve_before_move)
-    validate_root_contract(project)
-    assert has_activated
-    assert not (project.shared_root / "groups").exists()
+def test_root_validation_requires_completed_group_move(before_move):
+    before = group_path(before_move.shared_root, "experiment").read_bytes()
+    with pytest.raises(RuntimeError, match="1[.]3[.]35"):
+        validate_root_contract(before_move)
+    assert group_path(before_move.shared_root, "experiment").read_bytes() == before
+    assert not (before_move.shared_root / "groups-v2").exists()
 
 
 def test_root_validation_still_rejects_missing_groups(project):
-    (project.shared_root / "groups").rename(project.shared_root / "displaced")
-    with pytest.raises(RuntimeError, match="incomplete; missing .*groups"):
+    (project.shared_root / "groups-v2").rename(project.shared_root / "displaced")
+    with pytest.raises(RuntimeError, match="Group authority"):
         validate_root_contract(project)
 
 
@@ -190,11 +211,24 @@ def test_activated_namespace_damage_never_falls_back_to_old_truth(project, damag
 def test_legacy_removal_blocks_without_changing_worker_task_or_capacity(project):
     cfg = project
     task = submit(cfg, ["true"], group="experiment")
-    before_cutover = change_worker(cfg, "experiment", "g1", "remove", terminate_running=True)
-    legacy = before_cutover["worker_control"]
-    assert legacy["operation_type"] == "worker_remove"
+    from qqtools.plugins.qexp.runtime.operation_store import write_active_operation
+
+    legacy = {
+        "operation_type": "worker_remove",
+        "operation_id": "old-removal",
+        "state": "waiting_ack",
+        "group_name": "experiment",
+        "machine_name": "g1",
+        "terminate_running": True,
+    }
+    group = read_group(cfg.shared_root, "experiment")
+    group["worker_control"] = legacy
+    atomic_replace(group_path(cfg.shared_root, "experiment"), group)
+    write_active_operation(
+        cfg, "group_control", legacy["operation_id"], {"meta": {"revision": 1}, "group_control": legacy}
+    )
     before_task = load_task(cfg, task.task_id).to_dict()
-    before_worker = before_cutover["group"]["worker_set"]["g1"]
+    before_worker = group["group"]["worker_set"]["g1"]
     assert activate(cfg)
     controls = reconcile_group_cancel_operations(cfg)
     assert controls[0]["blocked_reason"] == "legacy_worker_incarnation_unknown"
@@ -313,7 +347,7 @@ def test_machine_status_separates_capture_from_group_activation(project, tmp_pat
     initialize_machine(runtime, "gpu-1", agent_mode="on_demand")
     runtime.add_binding(cfg.shared_root, cfg.machine_name)
     before = get_machine_agent_status(runtime)["projects"][0]
-    assert before["group_authority"]["state"] == "waiting"
+    assert before["group_authority"]["state"] == "active"
     assert activate(cfg)
     monkeypatch.setattr(
         group_namespace.DurableIO, "sync_directory", lambda *_args: pytest.fail("status attempted durability repair")

@@ -2,16 +2,17 @@
 
 from __future__ import annotations
 
-import heapq
+import errno
 import os
-from contextlib import nullcontext
+import stat
+from contextlib import ExitStack, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
 from ...config_types import RootConfig
 from ..directory_capture import read_directory_entry
-from ..locks import schema_lock, task_lock
+from ..locks import task_lock
 from ..paths import shared_paths, task_path
 from ..project_activation import project_activation_transaction
 from ..records import TaskRecord, validate_identifier
@@ -40,18 +41,6 @@ def _active_deadline_path(cfg: RootConfig, task: TaskRecord) -> Path:
     )
 
 
-def _deadline_sort_key(path: Path) -> str:
-    return f"{path.parent.name}/{path.name}"
-
-
-def _iter_bucket_paths(buckets: list[Path]) -> Iterator[Path]:
-    for bucket in buckets:
-        with os.scandir(bucket) as entries:
-            for entry in entries:
-                if entry.is_file() and entry.name.endswith(".json"):
-                    yield Path(entry.path)
-
-
 def _sync_directory(path: Path) -> None:
     check_mutation_fence(path)
     descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
@@ -72,7 +61,63 @@ def _sync_directory_chain(directory: Path, root: Path) -> None:
         current = current.parent
 
 
+def _unlink_deadline_record(cfg: RootConfig, stable: Path) -> None:
+    """Remove the locator and its matching active record using pinned directories."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
+    with ExitStack() as stack:
+
+        def open_directory(name: str | Path, parent: int | None = None) -> int:
+            fd = os.open(name, flags, dir_fd=parent)
+            stack.callback(os.close, fd)
+            return fd
+
+        directory = open_directory(cfg.shared_root)
+        for part in stable.parent.relative_to(cfg.shared_root).parts:
+            directory = open_directory(part, directory)
+        try:
+            mode = os.stat(stable.name, dir_fd=directory, follow_symlinks=False).st_mode
+        except FileNotFoundError:
+            return
+        if stat.S_ISLNK(mode):
+            relative = Path(os.readlink(stable.name, dir_fd=directory))
+            if (
+                len(relative.parts) != 4
+                or relative.parts[0] != "active"
+                or ".." in relative.parts
+                or relative.name != stable.name
+            ):
+                raise ValueError("deadline locator does not identify its matching active record")
+            target = stable.parent / relative
+            try:
+                active = open_directory("active", directory)
+                home = open_directory(relative.parts[1], active)
+                bucket = open_directory(relative.parts[2], home)
+                check_mutation_fence(target)
+                os.unlink(stable.name, dir_fd=bucket)
+            except FileNotFoundError:
+                pass
+            else:
+                check_mutation_fence(target.parent)
+                os.fsync(bucket)
+                for path, parent in ((target.parent, home), (target.parent.parent, active)):
+                    check_mutation_fence(path)
+                    try:
+                        os.rmdir(path.name, dir_fd=parent)
+                    except OSError as exc:
+                        if exc.errno not in {errno.ENOENT, errno.ENOTEMPTY, errno.EEXIST}:
+                            raise
+                    os.fsync(parent)
+        elif not stat.S_ISREG(mode):
+            raise ValueError("invalid deadline locator")
+        check_mutation_fence(stable)
+        os.unlink(stable.name, dir_fd=directory)
+        _sync_directory_chain(stable.parent, cfg.shared_root)
+
+
 def remove_deadline_index(cfg: RootConfig, task_id: str, *, _publish_activation: bool = True) -> None:
+    validate_identifier(task_id, "deadline index task_id")
+    if task_id in {".", ".."}:
+        raise ValueError("deadline index task_id must be a safe path component.")
     stable = _deadline_index_path(cfg, task_id)
     if stable.exists() or stable.is_symlink():
         descriptor = None
@@ -99,31 +144,7 @@ def remove_deadline_index(cfg: RootConfig, task_id: str, *, _publish_activation:
                     cursor={"activation_mode": "business"},
                     publish_activation=False,
                 )
-            try:
-                target = stable.resolve(strict=True)
-            except FileNotFoundError:
-                target = None
-            check_mutation_fence(stable)
-            stable.unlink(missing_ok=True)
-            if target is not None:
-                check_mutation_fence(target)
-                target.unlink(missing_ok=True)
-                bucket = target.parent
-                home = bucket.parent
-                _sync_directory(bucket)
-                try:
-                    check_mutation_fence(bucket)
-                    bucket.rmdir()
-                except OSError:
-                    pass
-                _sync_directory(home)
-                try:
-                    check_mutation_fence(home)
-                    home.rmdir()
-                except OSError:
-                    pass
-                _sync_directory(home.parent)
-            _sync_directory_chain(stable.parent, cfg.shared_root)
+            _unlink_deadline_record(cfg, stable)
         if descriptor is not None:
             handoff = activate_work(cfg, descriptor, publish_activation=False)
             retire_work(
@@ -244,54 +265,6 @@ def reconcile_deadline_index(cfg: RootConfig, task_id: str, *, blocking: bool = 
         return True, before != after or after
 
 
-def iter_flat_deadline_paths(cfg: RootConfig, *, limit: int = 64) -> Iterator[Path]:
-    """Yield bounded legacy flat deadline records that still need reconciliation."""
-    if limit <= 0:
-        raise ValueError("deadline limit must be positive.")
-    root = shared_paths(cfg.shared_root)["offer_deadlines"]
-    if not root.exists():
-        return
-    paths = heapq.nsmallest(
-        limit,
-        (
-            Path(entry.path)
-            for entry in os.scandir(root)
-            if not entry.is_symlink()
-            and entry.is_file(follow_symlinks=False)
-            and entry.name.endswith(".json")
-            and entry.name != "layout-v1.json"
-        ),
-        key=lambda path: path.name,
-    )
-    yield from paths
-
-
-def migrate_legacy_deadline_indexes(cfg: RootConfig) -> None:
-    """Move legacy flat deadline records into home/time buckets once."""
-    marker = shared_paths(cfg.shared_root)["offer_deadlines_migration"]
-    if marker.exists():
-        return
-    with schema_lock(cfg.shared_root):
-        if marker.exists():
-            return
-        root = shared_paths(cfg.shared_root)["offer_deadlines"]
-        for path in root.iterdir():
-            if not path.is_file() or path.is_symlink() or path.name == marker.name:
-                continue
-            try:
-                record = read_json(path)["offer_deadline"]
-                home_machine = record["home_machine"]
-                bucket = _deadline_bucket(record["offer_eligible_at"])
-            except (KeyError, TypeError, ValueError):
-                path.unlink(missing_ok=True)
-                continue
-            active = shared_paths(cfg.shared_root)["offer_deadlines_active"] / home_machine / bucket / path.name
-            atomic_replace(active, {"offer_deadline": record})
-            path.unlink(missing_ok=True)
-            path.symlink_to(active.relative_to(path.parent))
-        atomic_replace(marker, {"offer_deadline_layout": {"version": 1}})
-
-
 def rebuild_deadline_indexes(cfg: RootConfig) -> int:
     rebuilt = 0
     indexed: set[str] = set()
@@ -300,8 +273,11 @@ def rebuild_deadline_indexes(cfg: RootConfig) -> int:
         indexed.add(task_id)
         _, changed = reconcile_deadline_index(cfg, task_id)
         rebuilt += int(changed)
-    for index_file in iter_json(shared_paths(cfg.shared_root)["offer_deadlines"]):
-        if index_file.stem not in indexed:
+    paths = shared_paths(cfg.shared_root)
+    for index_file in paths["offer_deadlines"].glob("*.json"):
+        if index_file == paths["offer_deadlines_migration"] or index_file.stem in indexed:
+            continue
+        if index_file.is_symlink() or index_file.is_file():
             _, changed = reconcile_deadline_index(cfg, index_file.stem)
             rebuilt += int(changed)
     return rebuilt

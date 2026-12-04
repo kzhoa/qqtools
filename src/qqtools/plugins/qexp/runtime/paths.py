@@ -27,7 +27,6 @@ def _shared_paths(root: Path) -> dict[str, Path]:
         "group_control_active": root / "operations" / "group-control" / "active",
         "cleanup": root / "operations" / "cleanup",
         "cleanup_active": root / "operations" / "cleanup" / "active",
-        "operations_migration": root / "operations" / "active-layout-v1.json",
         "upgrade": root / "operations" / "upgrades",
         "upgrade_journal": root / "operations" / "upgrades" / "journal.json",
         "upgrade_pause_intent": root / "operations" / "upgrades" / "pause-intent.json",

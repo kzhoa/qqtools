@@ -9,31 +9,17 @@ from pathlib import Path
 from typing import Any
 
 from ..config_types import RootConfig
-from ..layout import is_task_dependencies_root, is_task_dependencies_v2_root
 from ..runtime.cleanup_maintenance import (
-    _advance_cleanup_finalization_step,
-    _advance_cleanup_local_step,
     _cleanup_capture_roots,
     _cleanup_known_attempt,
     _dependency_references,
     _finalize_cleanup_operation,
     _machine_project_id,
-    _persist_cleanup_child_cursor,
-    _read_cleanup_child,
     _reservation_matches_task,
-    advance_cleanup_maintenance_step,
 )
 from ..runtime.dependency_projection import ProjectionUnavailable, mark_degraded, projected_dependents
 from ..runtime.group_namespace import read_group
-from ..runtime.locks import (
-    dependency_lock,
-    exclusive,
-    group_lock,
-    schema_writer_lock,
-    sorted_group_locks,
-    task_lock,
-    task_locks,
-)
+from ..runtime.locks import dependency_lock, group_lock, schema_writer_lock, sorted_group_locks, task_lock, task_locks
 from ..runtime.operation_store import (
     active_operation_path,
     iter_active_operation_paths,
@@ -59,8 +45,16 @@ def _clean_blockers(cfg: RootConfig, task: TaskRecord, *, reservation_runtime_ro
         blockers.append(f"task_state:{task.state['projection']}")
     if task.claim_control.get("active_claim"):
         blockers.append("active_claim")
-    for operation_path in iter_json(shared_paths(cfg.shared_root)["group_control"]):
-        control = read_json(operation_path).get("group_control", {})
+    paths = shared_paths(cfg.shared_root)
+    control_paths = {path.stem: path for path in iter_json(paths["group_control"])}
+    control_paths.update((path.stem, path) for path in iter_json(paths["group_control_active"]))
+    for operation_id in sorted(control_paths):
+        try:
+            operation = read_json(control_paths[operation_id])
+        except FileNotFoundError:
+            # A control operation for another Group can be archived after enumeration.
+            operation = read_json(locate_operation_path(cfg, "group_control", operation_id))
+        control = operation.get("group_control", {})
         if control.get("group_name") != task.group_name:
             continue
         if control.get("operation_type") == "cancel" and task.group_name:
@@ -70,6 +64,9 @@ def _clean_blockers(cfg: RootConfig, task: TaskRecord, *, reservation_runtime_ro
                 barriers = []
             if not any(item.get("operation_id") == control.get("operation_id") for item in barriers):
                 blockers.append(f"group_control_barrier_missing:{control.get('operation_id')}")
+                continue
+            # Cleanup retains the Task outcome while the Group publishes its receipt.
+            if task.state["projection"] == "cancelled":
                 continue
         if control.get("state") == "completed":
             continue
@@ -103,17 +100,14 @@ def _cleanup_start_locks(cfg: RootConfig, task: TaskRecord):
     """Acquire the dependency fence and the applicable complete lock set."""
     with schema_writer_lock(cfg, require_narrow=True):
         with dependency_lock(cfg.shared_root):
-            if is_task_dependencies_v2_root(cfg):
+            try:
+                dependents = projected_dependents(cfg, task.task_id)
+            except ProjectionUnavailable as exc:
                 try:
-                    dependents = projected_dependents(cfg, task.task_id)
-                except ProjectionUnavailable as exc:
-                    try:
-                        mark_degraded(cfg, f"cleanup projection validation failed: {exc}")
-                    except (OSError, ProjectionUnavailable, TypeError, ValueError):
-                        pass
-                    raise
-            else:
-                dependents = []
+                    mark_degraded(cfg, f"cleanup projection validation failed: {exc}")
+                except (OSError, ProjectionUnavailable, TypeError, ValueError):
+                    pass
+                raise
             groups = {task.group_name} if task.group_name else set()
             task_ids = {task.task_id}
             for dependent_id in dependents:
@@ -140,7 +134,7 @@ def _start_cleanup_operation(cfg: RootConfig, task: TaskRecord) -> dict[str, Any
             if task.group_name:
                 from ..runtime.group_discovery.discovery import publish_group_locator_for_transition
 
-                # QQTOOLS-COMPAT-0017: refresh maintenance discovery before
+                # refresh maintenance discovery before
                 # repairing Task cleanup ownership from an existing operation.
                 publish_group_locator_for_transition(cfg, task.group_name, "maintenance", "metadata_cleanup")
             task.control["cleanup_operation_id"] = cleanup.get("operation_id")
@@ -175,7 +169,7 @@ def _start_cleanup_operation(cfg: RootConfig, task: TaskRecord) -> dict[str, Any
     if task.group_name:
         from ..runtime.group_discovery.discovery import publish_group_locator_for_transition
 
-        # QQTOOLS-COMPAT-0017: the maintenance locator precedes cleanup's first
+        # the maintenance locator precedes cleanup's first
         # durable operation or Task-side ownership effect.
         publish_group_locator_for_transition(cfg, task.group_name, "maintenance", "metadata_cleanup")
     from ..runtime.group_activity import record_group_task_activity
@@ -264,7 +258,6 @@ def _finalize_cleanup_if_ready(cfg: RootConfig, operation_path: Path) -> list[st
     operation = read_json(operation_path)
     cleanup = operation.get("cleanup", {})
     task_id = cleanup.get("task_id")
-    group_name = cleanup.get("group_name")
     if not task_id:
         return []
 
@@ -283,50 +276,30 @@ def _finalize_cleanup_if_ready(cfg: RootConfig, operation_path: Path) -> list[st
             return []
         return _finalize_cleanup_operation(cfg, operation)
 
-    if is_task_dependencies_root(cfg):
-        try:
-            task = load_task(cfg, task_id)
-            with _cleanup_start_locks(cfg, task):
-                return finalize_under_task_lock()
-        except FileNotFoundError:
-            cleanup = operation["cleanup"]
-            group_name = cleanup.get("group_name")
-            with schema_writer_lock(cfg, require_narrow=True):
-                with dependency_lock(cfg.shared_root):
-                    if is_task_dependencies_v2_root(cfg):
-                        try:
-                            mark_degraded(cfg, "cleanup target Task missing during finalization")
-                        except (OSError, ProjectionUnavailable, TypeError, ValueError):
-                            pass
-                    groups = [group_name] if group_name else []
-                    with sorted_group_locks(cfg.shared_root, groups):
-                        with task_locks(cfg.shared_root, [task_id]):
-                            return finalize_under_task_lock()
-        except ProjectionUnavailable:
-            return []
-
-    with schema_writer_lock(cfg, blocking=False, require_narrow=True) as has_schema_lock:
-        if not has_schema_lock:
-            return []
-        if group_name:
-            with group_lock(cfg.shared_root, group_name, blocking=False) as has_group_lock:
-                if not has_group_lock:
-                    return []
-                with task_lock(cfg.shared_root, task_id, blocking=False) as has_task_lock:
-                    if not has_task_lock:
-                        return []
-                    return finalize_under_task_lock()
-        with task_lock(cfg.shared_root, task_id, blocking=False) as has_task_lock:
-            if not has_task_lock:
-                return []
+    try:
+        task = load_task(cfg, task_id)
+        with _cleanup_start_locks(cfg, task):
             return finalize_under_task_lock()
+    except FileNotFoundError:
+        group_name = cleanup.get("group_name")
+        with schema_writer_lock(cfg, require_narrow=True):
+            with dependency_lock(cfg.shared_root):
+                try:
+                    mark_degraded(cfg, "cleanup target Task missing during finalization")
+                except (OSError, ProjectionUnavailable, TypeError, ValueError):
+                    pass
+                groups = [group_name] if group_name else []
+                with sorted_group_locks(cfg.shared_root, groups):
+                    with task_locks(cfg.shared_root, [task_id]):
+                        return finalize_under_task_lock()
+    except ProjectionUnavailable:
+        return []
 
 
 def reconcile_cleanup_operations(
     cfg: RootConfig,
     *,
     reservation_runtime_root: Path | None = None,
-    include_legacy: bool = True,
     limit: int = 64,
     cursor: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
@@ -341,7 +314,6 @@ def reconcile_cleanup_operations(
             cfg,
             capture_roots,
             reservation_runtime_root=reservation_runtime_root,
-            include_legacy=include_legacy,
             limit=limit,
             cursor=cursor,
         )
@@ -352,14 +324,11 @@ def _reconcile_cleanup_operations(
     capture_roots: list[Path],
     *,
     reservation_runtime_root: Path | None,
-    include_legacy: bool,
     limit: int,
     cursor: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
-    for operation_path in iter_active_operation_paths(
-        cfg, "cleanup", limit=limit, include_legacy=include_legacy, cursor=cursor
-    ):
+    for operation_path in iter_active_operation_paths(cfg, "cleanup", limit=limit, cursor=cursor):
         operation = read_json(operation_path)
         cleanup = operation.get("cleanup", {})
         if cleanup.get("state") not in {"preparing", "waiting_ack"}:
@@ -499,7 +468,6 @@ def clean(
         result["group_ready_member_archive_cleanup"] = cleanup_group_ready_member_archives(
             cfg, max_work_items=max_work_items
         )
-    from ..scheduler import authority_locks
 
     def inspect_candidate(candidate: TaskRecord) -> None:
         task = load_task(cfg, candidate.task_id)
@@ -527,13 +495,8 @@ def clean(
 
     for candidate in candidates:
         try:
-            if is_task_dependencies_root(cfg):
-                with _cleanup_start_locks(cfg, candidate):
-                    inspect_candidate(candidate)
-            else:
-                with schema_writer_lock(cfg, require_narrow=True):
-                    with authority_locks(cfg, candidate):
-                        inspect_candidate(candidate)
+            with _cleanup_start_locks(cfg, candidate):
+                inspect_candidate(candidate)
         except ProjectionUnavailable as exc:
             result["skipped"][candidate.task_id] = [f"task_dependency_projection_unavailable:{exc}"]
             result["skipped_task_ids"].append(candidate.task_id)

@@ -73,13 +73,10 @@ def validate_group_service_candidate(value: object) -> dict[str, Any]:
     group = value["group"]
     validate_group_name(group)
     lane = value["lane"]
-    if lane not in {"legacy", "control", "membership", "maintenance"}:
+    if lane not in {"control", "membership", "maintenance"}:
         raise ValueError("Group-service candidate lane is invalid.")
     generation = value["generation"]
-    if lane == "legacy":
-        if generation is not None:
-            raise ValueError("legacy Group-service candidate cannot carry a generation.")
-    elif type(generation) is not int or generation < 1:
+    if type(generation) is not int or generation < 1:
         raise ValueError("locator Group-service candidate requires a positive generation.")
     return {"group": group, "lane": lane, "generation": generation}
 
@@ -88,7 +85,7 @@ def _continuation_for(candidate: Mapping[str, Any], value: object) -> dict[str, 
     from ..runtime.group_discovery.advance import control_continuation, discovery_continuation
 
     lane = candidate["lane"]
-    if lane in {"legacy", "membership"}:
+    if lane == "membership":
         return discovery_continuation(value)
     if lane == "control":
         return control_continuation(value)
@@ -101,7 +98,7 @@ def initial_group_service_continuation(candidate: Mapping[str, Any]) -> dict[str
     from ..runtime.group_discovery.advance import initial_control_continuation, initial_discovery_continuation
 
     lane = candidate["lane"]
-    if lane in {"legacy", "membership"}:
+    if lane == "membership":
         return initial_discovery_continuation()
     if lane == "control":
         return initial_control_continuation()
@@ -158,12 +155,9 @@ def validate_group_service_advance_evidence(value: object, candidate: Mapping[st
     if value["state"] not in {"progress", "quiescent", "blocked", "stale"}:
         raise ValueError("Group-service advance state is invalid.")
     continuation = None if value["state"] == "stale" else _continuation_for(candidate, value["continuation"])
-    probe = value["probe"]
-    if probe is not None:
-        if candidate["lane"] != "legacy" or value["state"] not in {"quiescent", "stale"}:
-            raise ValueError("Only settled legacy Group work can carry a follow-up census.")
-        probe = validate_group_service_probe_evidence(probe)
-    return {"state": value["state"], "continuation": continuation, "probe": probe}
+    if value["probe"] is not None:
+        raise ValueError("Group-service advance evidence cannot include a new census.")
+    return {"state": value["state"], "continuation": continuation, "probe": None}
 
 
 __all__ = [
