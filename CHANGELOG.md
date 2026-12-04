@@ -21,6 +21,8 @@
 - qexp now records the required Attempt log writer protocol when a machine
   first registers with an upgraded Project, avoiding an extra lease publication
   on the first guarded operation.
+- qexp records scheduling incidents before publishing Project readiness and
+  preserves the original incident time if publication is interrupted.
 - qneighbor adds the `neighbor_matrix` API and optimizes its CUDA neighbor
   searches. The performance suite covers the Warp and Triton backends.
 
