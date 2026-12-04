@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+## v1.3.35
+
+- Use `qexp run`, `ps`, `top`, `logs`, `why`, and `wait` for everyday Task
+  operations. Use `@last` to refer to the most recently submitted Task in the
+  current Project on this machine. Log reads can continue from a byte offset,
+  and wait reports when its Task selection exceeds the scan budget.
+- qexp reuses reservation snapshots and preserves Group maintenance progress
+  across scheduler rounds. Restart each machine's agent after upgrading to
+  compact its local diagnostic history, and use the upgraded CLI to read it.
+- qexp supports recovery of retired Project bindings and migration of historical
+  Projects and Attempt logs. See the [upgrade guide](docs/spec/qexp_upgrade_guide.md)
+  for source-version requirements, participant attestations, and the evidence
+  needed to recover machine-local logs.
+- qneighbor adds the `neighbor_matrix` API and optimizes its CUDA neighbor
+  searches. The performance suite covers the Warp and Triton backends.
+
 ## v1.3.34
 
 - Fixed qexp recovery after an Attempt exits. When supervision restarts, it
