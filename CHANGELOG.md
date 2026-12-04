@@ -25,6 +25,9 @@
   preserves the original incident time if publication is interrupted.
 - Release validation exercises qexp idle-job launch after a renewed idle
   interval and recovery of an interrupted prelaunch reservation.
+- Legacy qexp migration waits for a competing registration to expire before
+  adopting the Project. Fresh Project I/O workers defer loading Group commands
+  until takeover needs them.
 - qneighbor adds the `neighbor_matrix` API and optimizes its CUDA neighbor
   searches. The performance suite covers the Warp and Triton backends.
 
