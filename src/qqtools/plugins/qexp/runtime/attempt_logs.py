@@ -146,14 +146,37 @@ def require_log_admission(root: Path) -> None:
 
 
 @contextmanager
+def submission_log_admission(root: Path) -> Iterator[None]:
+    """Pin log readiness until a new Submission has a durable recovery record."""
+    from .locks import shared
+
+    with shared(root / "locks/attempt-log-generation.lock"):
+        require_log_admission(root)
+        yield
+
+
+@contextmanager
 def attempt_log_write_guard(path: Path, value: dict) -> Iterator[None]:
     """Protect the inventory proof across publication of an unverified Attempt."""
-    attempt = value["attempt"]
+    root = path.parents[2]
+    attempt = value.get("attempt")
+    if not (
+        isinstance(attempt, dict)
+        and type(attempt.get("attempt_number")) is int
+        and path.name == f"{attempt['attempt_number']}.json"
+    ):
+        # A user-selected directory may be named attempts. Only a Project's
+        # Attempt directory requires numbered Attempt records.
+        try:
+            (root / "schema/version.json").stat()
+        except FileNotFoundError:
+            yield
+            return
+        raise ValueError("Expected a numbered Attempt record in the Project Attempt directory")
     task_id = validate_identifier(attempt["task_id"], "task_id")
     attempt_id = validate_identifier(attempt["attempt_id"], "attempt_id")
     if task_id != path.parent.name or attempt_id in {".", ".."}:
         raise ValueError("Attempt log identity does not match its record")
-    root = path.parents[2]
     relative = Path(task_id) / f"{attempt_id}.log"
     process = attempt["process"]
     references = process.get("log_references")

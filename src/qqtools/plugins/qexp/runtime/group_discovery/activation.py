@@ -8,7 +8,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from ..group_namespace import group_authority_identity, group_directory, is_group_authority_isolated
+from ..group_namespace import group_authority_identity, group_directory, has_completed_group_authority
 from ..locks import schema_lock
 from ..paths import shared_paths
 from ..protocol_compatibility import GROUP_SERVICE_CAPABILITY
@@ -227,7 +227,7 @@ def _require_empty_group_namespace(root: Path) -> None:
 
 def validate_group_service_readiness(root: Path) -> None:
     """A populated isolated namespace requires a completed locator service."""
-    if not is_group_authority_isolated(root):
+    if not has_completed_group_authority(root, _read_capabilities(root)):
         raise RuntimeError("Complete Group authority activation on qqtools 1.3.35 before upgrading.")
     state = group_service_routing_state(root)
     if state == "degraded":

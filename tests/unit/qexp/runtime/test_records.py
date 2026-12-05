@@ -89,3 +89,17 @@ def test_canonical_borrow_worker_encoding_is_readable():
 def test_task_spec_rejects_boolean_gpu_count(tmp_path):
     with pytest.raises(ValueError, match="requested_gpus"):
         TaskSpec(["echo"], str(tmp_path), True)
+
+
+@pytest.mark.parametrize("lane,gpus,cpus", [("gpu", 1, None), ("cpu", 0, 2)])
+def test_task_resource_lane_round_trips(tmp_path, lane, gpus, cpus):
+    spec = TaskSpec(["echo", "ok"], str(tmp_path), gpus, cpus, lane)
+    task = TaskRecord.new(task_id="task-1", machine="gpu-1", spec=spec)
+    assert task.to_dict()["task"]["spec"]["lane"] == lane
+    assert TaskRecord.from_dict(task.to_dict()).spec == spec
+
+
+def test_default_task_spec_serializes_gpu_lane(tmp_path):
+    spec = TaskSpec(["echo", "ok"], str(tmp_path), 1)
+    assert spec.lane == "gpu"
+    assert spec.to_dict()["lane"] == "gpu"

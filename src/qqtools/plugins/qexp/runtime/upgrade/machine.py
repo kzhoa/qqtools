@@ -367,7 +367,7 @@ class MachineUpgradeWorker:
 def inspect_project_upgrade(binding: ProjectBinding) -> dict[str, Any]:
     """Report the admission blocker even when this Project cannot be opened for writes."""
     try:
-        return UpgradeCoordinator(binding.root_config()).status()
+        return UpgradeCoordinator(binding.root_config(require_initialized=False)).status()
     except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
         return {
             "project_id": binding.project_id,

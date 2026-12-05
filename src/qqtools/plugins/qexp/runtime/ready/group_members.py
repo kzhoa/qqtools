@@ -1286,7 +1286,7 @@ def assert_group_ready_member_matches_task(
         or entry.get("partition") != reference.partition
         or entry.get("catalog_page") != reference.catalog_page
         or entry.get("marker_name") != reference.marker_name
-        or entry.get("lane") != (task.spec.lane or "gpu")
+        or entry.get("lane") != (task.spec.lane)
         or entry.get("submission_operation_id") != task.submission_operation_id
     ):
         raise ValueError(f"Group {group_name!r} ready-member entry is stale.")
@@ -1422,7 +1422,7 @@ def publish_group_ready_member(cfg: object, task: TaskRecord, reference: ReadyMa
             "partition": reference.partition,
             "catalog_page": reference.catalog_page,
             "marker_name": reference.marker_name,
-            "lane": task.spec.lane or "gpu",
+            "lane": task.spec.lane,
             "submission_operation_id": task.submission_operation_id,
             "source_revision": task_revision,
             "target_revision": task_revision + 1,

@@ -1,7 +1,7 @@
 ---
 doc_type: spec
 status: active
-updated_at: 2026-12-04
+updated_at: 2026-12-05
 archived_at:
 ---
 
@@ -1066,9 +1066,11 @@ completion of already-committed renewals, and timeout-decision retirement remain
 incomplete ownership evidence cannot authorize another execution lease or signal. The registry
 keeps these items at `legacy_removed` through the final 1.3.30 migration release.
 Temporary compatibility is scheduled for removal in 1.4.0.
-Supported upgrades and running legacy Attempts retain their existing recovery paths. The permanent
-source-evidence importer, ownership receipts, exact identity checks, and historical retirement
-interpretation remain supported after temporary cleanup.
+In 1.4.0, timeout-retirement envelopes and old deadline-only decisions are ignored
+unconditionally. They do not block startup or recovery and do not authorize signals.
+Their files may remain as inert history; no retirement-proof validation or conversion
+is performed. Current ownership receipts and explicit stop decisions retain their
+normal identity checks. Complete other historical recovery obligations on the bridge.
 
 ## Task history pagination
 

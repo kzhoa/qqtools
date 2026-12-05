@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Ignore retired timeout evidence during recovery and startup without replaying signals
+  or validating historical retirement proofs. Upgrade status now reports missing
+  current Project capabilities and activation evidence. Task and ready-marker
+  writes use explicit CPU/GPU lanes.
+
 - Upgrade every existing installation through the released 1.3.35 bridge before
   installing 1.4.0. Verify every registered Project has completed migration and
   has current Attempt log readiness. The historical schema, schema6 and

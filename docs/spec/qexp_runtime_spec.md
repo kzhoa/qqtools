@@ -1,7 +1,7 @@
 ---
 doc_type: spec
 status: active
-updated_at: 2026-11-29
+updated_at: 2026-12-05
 archived_at:
 ---
 
@@ -605,9 +605,8 @@ Rules:
 
 - a grouped Task control operation acquires Group then Task
 - an ungrouped Task operation acquires only the Task lock
-- legacy roots use the exclusive schema lock for operations that create, permanently tombstone,
-  or delete Task identity; an active group-ready-members root uses the shared side of that same
-  lock, then its identity fences
+- current group-ready-members roots use the shared schema lock for operations that create,
+  permanently tombstone, or delete Task identity, followed by their identity fences
 - submission acquires its keyed idempotency lock before its Group lock; same-key retries serialize
   on that lock, while unrelated keys do not
 - dependency submission and editing, reverse-dependency projection repair, and Task-cleanup start
@@ -866,7 +865,8 @@ task:
   spec:
     command: list[str]
     working_directory: str
-    requested_gpus: int
+    lane: gpu | cpu
+    requested_gpus: int  # GPU lane only; CPU lane uses requested_cpus instead
   placement_policy:
     home_machine: str
     sharing_mode: private | spillover
@@ -3149,26 +3149,16 @@ recovery.
 
 ### 11.3.1 Canonical Group namespace and rolling activation
 
-Pre-isolation and isolated roots are permanent supported formats. Automatic
-migration, pre-activation writers and legacy-operation blocking have no scheduled
-removal; they are product compatibility contracts rather than temporary shims.
+Current roots require the completed `group-authority-v2` capability and the matching
+`groups-v2/` directory identity. Pre-isolation roots and unfinished namespace
+activation are unsupported. Complete their conversion on the released 1.3.35
+bridge before installing 1.4.0. Fresh initialization publishes the isolated
+namespace directly. Current enrollment verifies activation rather than migrating it.
 
 Machine agent status exposes `group_authority` separately from local
-`recovery_capture`: waiting, prepared/moved, active, or unavailable. Reading this
-status performs fixed metadata checks without advancing migration.
-
-Machine enrollment advances Group isolation after its retained-writer capture
-completes and the shared all-participant recovery fence is durable. A busy schema
-lock, conflicting upgrade or unfinished ready build defers activation; compatible
-service continues. No per-project activation command or workload drain is used.
-
-Capture completion certifies discovery coverage for the exact registration
-generation; it does not certify that its captured responsibilities have retired.
-Group activation may proceed while the original source remains retained. Source
-release is a separate maintenance transition, requiring the existing retirement
-and durable release-receipt proof. Enrollment remains pending until activation
-and source release both finish. Neither completion alone establishes supervision
-readiness, permits a duplicate launch, nor replaces the all-participant fence.
+`recovery_capture`. Reading status verifies fixed activation metadata without
+advancing migration. Capture and retained-source release remain independent
+recovery obligations; a completed namespace does not certify either one.
 
 Shared recovery registration publication and root admission fencing have one
 domain implementation, independent of MachineRuntime construction and capture.
@@ -3223,15 +3213,10 @@ whose fingerprint predates ready-v1 bootstrap, as well as the already supported
 independently fenced recovery/Group extensions. Unrecognized schema differences
 remain invalid. Audit and repair-plan freshness still fingerprint entire observed
 records; accepting a known terminal manifest does not validate a stale repair.
-If a released agent already recorded the corresponding false-positive metadata
-audit failure, writable upgrade discovery may reconcile that exact historical
-journal after revalidating its terminal manifest under upgrade and schema locks.
-The production migration explicitly opts into this recognition; other migrations
-default to no automatic reconciliation. Explicit pause intents, repair
-transactions, in-flight slices, unrelated errors and changed target evidence
-prevent reconciliation. Success increments the operation fence, retains the
-historical error in diagnostic detail and records completion without rewriting
-schema, manifest or execution records. Read-only status never performs it.
+Historical metadata audit failures must be reconciled on the 1.3.35 bridge.
+Current upgrade status verifies the root contract even when no migration plugin
+is installed. A missing capability, manifest or activation receipt reports a
+blocked Project rather than an idle, complete upgrade.
 
 The selected transition boundaries are:
 
@@ -3239,7 +3224,7 @@ The selected transition boundaries are:
 | --- | --- | --- |
 | Recovery admission / `fence_recovery_admission` | Scheduler authority, registration ownership and schema exclusion; participant validation | Shared capability fence; enrollment retries until all participants qualify |
 | Capture start/completion / `RecoveryCapture.advance` | Scheduler, registry, binding and schema guards around retention/publication; intermediate slices use retained-storage guards | Capture proof bound to source and generation; capture replay resumes it without releasing the source |
-| Group activation / `activate_group_authority` | Current capture proof and source identity, binding ownership, schema exclusion and upgrade readiness | Existing prepared/moved/completed namespace journal; namespace activation resumes partial persistence |
+| Group authority / `activate_group_authority` | Current binding ownership, schema exclusion and completed namespace identity | Verification of the existing completed activation; unfinished conversion requires the bridge |
 | Source release / `release_source` | Local scheduler and registry ownership, exact capture proof, source-parent guards and responsibility retirement | Existing release intent/receipt precedes hold deletion; source maintenance retries without changing Group truth |
 | Group removal / `begin_worker_removal_locked` and replay | Schema/Group locks, canonical namespace identity and worker operation binding | Preparing intent precedes draining; removing precedes operation archive; the shared reconciler resumes or supersedes the operation |
 | Attempt terminal transition / `commit_terminal_transition_locked` | Caller-held authority locks and exact Task/Attempt/token applicability | Attempt result precedes claim archive and Task terminal projection; lifecycle reconciliation/doctor repairs partial persistence |
@@ -3250,10 +3235,8 @@ checks at the enclosing transition. Released cached writers do not acquire new
 Python guards; their enforced boundary remains the qualified namespace and
 writer-floor protocol.
 
-Under the exclusive schema lock, activation first appends `ready-v2` to supported
-schema writers, then selects it in ready state. Current code serves both ready-v1
-and ready-v2 roots; explicit ready-v1 Task persistence rejects the latter. Ready
-Repair and empty-index reconstruction derive the minimum writer floor from
+Current isolated roots require the `ready-v2` writer floor; Task persistence
+rejects ready state below that floor. Ready repair and empty-index reconstruction derive the minimum writer floor from
 durable schema/Group activation metadata, including after loss of ready state. Missing ready state after the ready-v2 schema
 publication rejects current Task writes. This is a Task-record persistence fence, not a
 general fence for every historical Attempt, claim or cleanup writer.
@@ -3261,13 +3244,12 @@ general fence for every historical Attempt, claim or cleanup writer.
 `schema/group-authority.json` records project/root identity, a stable directory
 identity, and prepared/moved/completed phases. A durable `.authority-identity`
 file inside the Group directory supplies a shared identity independent of each
-host's device numbers. Activation renames `groups/` to `groups-v2/` on the same
+host's device numbers. On the 1.3.35 bridge, activation renames `groups/` to `groups-v2/` on the same
 filesystem, synchronizes the root, and publishes `group-authority-v2` and journal
 completion. It performs fixed metadata work rather than copying Group history.
 
-Recovery selects only the directory matching that journal identity. A matching
-destination is authoritative even if the process died before recording the moved
-phase. Missing or mismatched activated identity fails closed. Released writers
+Recovery selects only the directory matching that journal identity. Current admission requires the completed journal; partial bridge transitions
+must finish before upgrading. Missing or mismatched activated identity fails closed. Released writers
 may recreate `groups/`; that shadow is never read as authority and no compatibility
 symlink is installed. Shadows are retained rather than recursively deleted during
 activation. Locks retain their existing `locks/groups/` names.
@@ -4316,16 +4298,10 @@ is written only after the recorded PGID and start-time identity is absent. For e
 termination, the Task lock first commits `termination_decision_id` and token; Recovery CAS then
 rejects that Attempt.
 
-Current decision writers reject `holder_safe_deadline_elapsed` in either the authority outcome
-or reason before reading or writing a decision file. Fixed agents also reject historical
-deadline-only decisions independently at every signal entry. Historical
-`holder_safe_deadline_elapsed` decisions are preserved and gain an audited
-`timeout_decision_retirement` operation. Its local phases are `suppressed -> shared_reconciled ->
-retired`; suppression is durable before signal/recovery lanes proceed, shared reconciliation
-conditionally replaces only the exact old active stop reference with a receipt, and retirement
-never rewrites the old monotonic decision state or successor truth. Unknown delivery, unavailable
-shared state, conflicting identity, or malformed evidence remains pending and cannot authorize a
-signal, recovery, or reservation release.
+Current decision writers and signal entry points require a supported explicit stop
+cause. The 1.4.0 cutover intentionally ignores old deadline-only decisions and
+timeout-retirement envelopes without validating their proof or resuming their
+retirement protocol. See [Discarded timeout evidence in 1.4.0](#discarded-timeout-evidence-in-140).
 
 ### 15.6 Other Return Cases
 
@@ -5424,7 +5400,9 @@ after invalidation cannot restore readiness. Missing, unreadable or mismatched e
 Project unverified. Before publishing an unsafe Attempt reference, a bridge
 writer atomically marks the inventory pending under the log-generation lock.
 Inventory completion takes the same lock. A new claim holds the shared side after
-acquiring Task authority and verifies readiness there before committing. If a current
+acquiring Task authority and verifies readiness there before committing. A new Submission
+rechecks readiness under the shared log-generation lock after acquiring its submission
+fences, and holds it through publication of the outbox, operation and idempotency mapping. If a current
 Attempt loses its canonical log, its writer rotates the generation and retains the
 previously verified generation in the invalidation record. A matching Project receipt
 allows inspection and reconciliation of existing work. New submissions and claims
@@ -5440,3 +5418,19 @@ For historical machine-private files, the execution machine verifies an
 independent file-identity witness and authorization for this Project before
 writing shared bytes. A conflict at the canonical destination preserves both
 the existing file and the original reference.
+
+
+## Discarded timeout evidence in 1.4.0
+
+The owner-approved 1.4.0 cutover discards timeout-retirement evidence as runtime
+input. Records with a `timeout_decision_retirement` envelope and decisions whose
+`authority_outcome` is `holder_safe_deadline_elapsed` are ignored unconditionally
+by recovery, startup reconciliation, diagnostic and capture scans. Their proof,
+state and referenced process are not validated. Existing files may remain inert;
+no conversion, signal replay or retirement repair is performed. Explicit current
+stop decisions retain their normal validation and recovery fences. This changes
+the previous retained-retirement interpretation contract intentionally.
+
+Task persistence and ready markers use explicit `gpu` or `cpu` lanes. The Python
+`TaskSpec` constructor defaults to GPU and serializes that explicit lane; stored
+Task records require the lane field.

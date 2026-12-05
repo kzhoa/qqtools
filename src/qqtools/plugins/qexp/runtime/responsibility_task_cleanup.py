@@ -22,6 +22,7 @@ from .responsibility_evidence import RECORD_KEYS, recovery_locator
 from .responsibility_store import BUCKETS, Conflict, Ledger
 from .store import read_json
 from .tasks import load_task
+from .termination import is_retired_termination_record
 
 if TYPE_CHECKING:
     from ..config_types import RootConfig
@@ -48,7 +49,10 @@ def _candidates(runtime_root: Path, ledger: Ledger | None) -> tuple[dict[str, di
             if not validate_evidence_path(path, runtime_root):
                 continue
             try:
-                value = read_json(path).get(key)
+                envelope = read_json(path)
+                if name == "termination_decisions" and is_retired_termination_record(envelope):
+                    continue
+                value = envelope.get(key)
             except FileNotFoundError:
                 continue
             identity = path.parent.name if name == "termination_decisions" else path.stem

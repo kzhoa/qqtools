@@ -192,13 +192,12 @@ def decode_lease_policy(document: dict[str, Any]) -> LeasePolicy:
     if not isinstance(value, dict):
         raise RuntimeError("qexp lease policy is malformed.")
     value = dict(value)
-    # This supports only the pre-release source tree while it is being cut over; persisted
-    # final schema-6 roots always contain the new key.
-    if "clock_observation_max_age_seconds" not in value and "clock_health_max_age_seconds" in value:
-        value["clock_observation_max_age_seconds"] = value.pop("clock_health_max_age_seconds")
     if isinstance(value.get("clock_provider_priority"), list):
         value["clock_provider_priority"] = tuple(value["clock_provider_priority"])
-    return LeasePolicy(**value)
+    try:
+        return LeasePolicy(**value)
+    except TypeError as exc:
+        raise ValueError(f"Invalid qexp lease policy: {exc}") from exc
 
 
 def load_lease_policy(cfg: RootConfig) -> LeasePolicy:

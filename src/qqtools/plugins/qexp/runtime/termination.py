@@ -55,6 +55,16 @@ def has_termination_authority(decision: Mapping[str, Any]) -> bool:
     return isinstance(outcome, str) and outcome in _TERMINATION_CAUSES and decision.get("reason") == outcome
 
 
+def is_retired_termination_record(value: object) -> bool:
+    """Exclude discarded timeout evidence without interpreting its retirement proof."""
+    if not isinstance(value, Mapping):
+        return False
+    if "timeout_decision_retirement" in value:
+        return True
+    decision = value.get("termination_decision")
+    return isinstance(decision, Mapping) and decision.get("authority_outcome") == "holder_safe_deadline_elapsed"
+
+
 def _require_signal_authority(decision: Mapping[str, Any]) -> None:
     if not has_termination_authority(decision):
         raise RuntimeError("termination signals require explicit stop authority.")
@@ -159,6 +169,11 @@ def termination_check_steps(
             visited += 1
             if entry.name.endswith(".json") and entry.is_file(follow_symlinks=False):
                 record = read_json(Path(entry.path))
+                if is_retired_termination_record(record):
+                    if visited == limit:
+                        yield
+                        visited = 0
+                    continue
                 decision = record.get("termination_decision") if isinstance(record, dict) else None
                 if not isinstance(decision, dict):
                     raise ValueError("local termination decision must be an object")

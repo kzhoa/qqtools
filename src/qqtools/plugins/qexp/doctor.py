@@ -35,7 +35,7 @@ from .runtime.submission_control import (
     read_submission_state,
     request_control_rebuild,
 )
-from .runtime.termination import list_decisions
+from .runtime.termination import is_retired_termination_record, list_decisions
 
 _TASK_OBSERVATION_INSTRUCTIONS = (
     "Paginated list unavailable until the global agent completes the background build; "
@@ -507,7 +507,10 @@ def verify_integrity(
                 _issue(issues, evidence_issue, manifest_path, "high")
     for decision_path in list_decisions(cfg):
         try:
-            decision = read_json(decision_path).get("termination_decision", {})
+            envelope = read_json(decision_path)
+            if is_retired_termination_record(envelope):
+                continue
+            decision = envelope.get("termination_decision", {})
             if decision.get("shared_reconciliation") == "blocked":
                 _issue(issues, "termination_reconciliation_blocked", decision_path, "high")
             if decision.get("state") not in {"confirmed", "superseded"}:

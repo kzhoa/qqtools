@@ -12,7 +12,8 @@ from qqtools.plugins.qexp.agent.setup import initialize_machine
 from qqtools.plugins.qexp.cli.entrypoint import main
 from qqtools.plugins.qexp.commands.status import project_status
 from qqtools.plugins.qexp.runtime.paths import shared_paths
-from qqtools.plugins.qexp.runtime.store import atomic_replace
+from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
+from qqtools.plugins.qexp.runtime.upgrade import UpgradeCoordinator
 
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
 
@@ -51,3 +52,46 @@ def test_generated_upgrade_inspection_command_targets_registered_project(tmp_pat
     assert binding.project_id in json.dumps(inspected)
     assert "repair_required" in json.dumps(inspected)
     assert any("task-dependencies-v2" in reason and "1.3.35" in reason for reason in inspected["blockers"])
+
+
+@pytest.mark.parametrize("damage", ["capability", "manifest", "group_activation"])
+def test_upgrade_status_reports_root_admission_failures(tmp_path, capsys, damage):
+    runtime = MachineRuntime(tmp_path / "machine")
+    initialize_machine(runtime, "gpu-1")
+    cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "partition")
+    binding = register_project(runtime, cfg.shared_root, "gpu-1").binding
+    paths = shared_paths(cfg.shared_root)
+    if damage == "capability":
+        path = paths["schema"] / "version.json"
+        value = read_json(path)
+        value["schema"]["required_capabilities"].remove("task-dependencies-v2")
+        atomic_replace(path, value)
+    elif damage == "manifest":
+        (paths["upgrade"] / "protocol-manifest.json").unlink()
+    else:
+        (paths["schema"] / "group-service.json").unlink()
+    direct = UpgradeCoordinator(cfg).status()
+    assert direct["state"] == "repair_required"
+    assert direct["pending"] and direct["admission_blocked"]
+    with pytest.raises(RuntimeError):
+        binding.root_config()
+    assert (
+        main(
+            [
+                "--machine-runtime-root",
+                str(runtime.root),
+                "admin",
+                "upgrade",
+                "status",
+                "--project",
+                binding.project_id,
+                "--format",
+                "json",
+            ]
+        )
+        == 0
+    )
+    status = json.loads(capsys.readouterr().out)
+    assert status["state"] == "repair_required"
+    assert status["pending"] and status["admission_blocked"]
+    assert status["blockers"]

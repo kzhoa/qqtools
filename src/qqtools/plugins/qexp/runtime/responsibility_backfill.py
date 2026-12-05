@@ -19,6 +19,7 @@ from .responsibility_cleanup import evidence_write_guard
 from .responsibility_evidence import RECORD_KEYS, recovery_locator
 from .responsibility_store import Conflict, Ledger, Unavailable
 from .store import atomic_replace, read_json, read_json_limited
+from .termination import is_retired_termination_record
 
 if TYPE_CHECKING:
     from .responsibility_process_capture import RunnerProcessCapture
@@ -118,6 +119,8 @@ def read_capture_locator(
     except FileNotFoundError:
         if should_require_record:
             raise Unavailable(f"retained backfill evidence disappeared: {path}") from None
+        return None
+    if name == "termination_decisions" and is_retired_termination_record(value):
         return None
     record = value.get(RECORD_KEYS[name])
     if not isinstance(record, dict) or record.get("attempt_id", identity) != identity:

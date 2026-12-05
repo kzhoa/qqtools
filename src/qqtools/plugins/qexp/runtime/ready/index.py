@@ -215,17 +215,13 @@ def write_ready_marker(
         "submission_operation_id": task.submission_operation_id,
         "created_at": utc_now(),
     }
-    if task.spec.lane is None:
-        marker_value["requested_gpus"] = task.spec.requested_gpus
-    elif task.spec.is_cpu_only:
+    if task.spec.is_cpu_only:
         marker_value.update({"lane": "cpu", "requested_cpus": task.spec.requested_cpus})
     else:
         marker_value.update({"lane": "gpu", "requested_gpus": task.spec.requested_gpus})
     marker = {"ready_marker": marker_value}
     if _has_primary_ready_demand(cfg, task):
-        with routes.primary_route_update_transaction(
-            cfg, [(scope, reference.home_machine)], lanes=(task.spec.lane or "gpu",)
-        ):
+        with routes.primary_route_update_transaction(cfg, [(scope, reference.home_machine)], lanes=(task.spec.lane,)):
             atomic_replace(routes.marker_path(cfg.shared_root, reference), marker)
             publish_group_ready_member(cfg, task, reference)
             primary_candidates.sync_task_candidate(cfg, task, reference)
@@ -275,7 +271,7 @@ def delete_ready_marker(cfg: object, task_id: str, generation: int) -> bool:
     group_name: str | None = None
     try:
         marker = read_json(routes.marker_path(cfg.shared_root, reference))["ready_marker"]
-        lane = marker.get("lane", "gpu")
+        lane = marker["lane"]
         group_name = marker.get("group_name")
         if group_name:
             group = read_group(cfg.shared_root, group_name)
@@ -623,10 +619,9 @@ def classify_ready_marker(
             "submission_operation_id",
             "created_at",
         }
-        is_legacy = set(marker) == common | {"requested_gpus"}
         is_gpu = set(marker) == common | {"lane", "requested_gpus"} and marker.get("lane") == "gpu"
         is_cpu = set(marker) == common | {"lane", "requested_cpus"} and marker.get("lane") == "cpu"
-        if not (is_legacy or is_gpu or is_cpu) or marker["schema_version"] != state.READY_PROTOCOL_VERSION:
+        if not (is_gpu or is_cpu) or marker["schema_version"] != state.READY_PROTOCOL_VERSION:
             raise ValueError("ready marker schema is invalid.")
         if (
             marker["task_id"] != reference.task_id

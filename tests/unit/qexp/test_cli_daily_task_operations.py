@@ -48,6 +48,7 @@ def _task(
                 "depends_on_task_ids": [],
                 "ready_generation": 0,
                 "spec": {
+                    "lane": "gpu",
                     "command": ["true"],
                     "working_directory": "/tmp",
                     "requested_gpus": 1,

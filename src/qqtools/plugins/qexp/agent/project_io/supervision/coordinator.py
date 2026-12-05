@@ -29,6 +29,7 @@ from ....runtime.termination import (
     commit_signal,
     create_decision,
     decision_path,
+    is_retired_termination_record,
     termination_decision_digest,
     update_decision,
 )
@@ -1700,18 +1701,6 @@ class AttemptSupervisionCoordinator:
                 )
                 self._record_termination_convergence(signature, "invalid-attempt", result)
                 return result
-            if process is None:
-                process = read_process_record(
-                    paths["processes"] / f"{attempt_id}.json",
-                    paths["root"],
-                    binding,
-                )
-            if process is None or process.parameters["attempt_id"] != attempt_id:
-                result = TerminationConvergence(
-                    "invalid", "termination_decision_invalid", None, process_absent=False, reservation_settled=False
-                )
-                self._record_termination_convergence(signature, attempt_id, result)
-                return result
             if decision is None:
                 try:
                     envelope = read_json_limited(
@@ -1729,8 +1718,25 @@ class AttemptSupervisionCoordinator:
                     )
                     self._record_termination_convergence(signature, attempt_id, result)
                     return result
+                if is_retired_termination_record(envelope):
+                    return TerminationConvergence(
+                        "converged", "retired_record_ignored", None, process_absent=False, reservation_settled=False
+                    )
                 decision = envelope.get("termination_decision") if set(envelope) == {"termination_decision"} else None
             if not isinstance(decision, Mapping):
+                result = TerminationConvergence(
+                    "invalid", "termination_decision_invalid", None, process_absent=False, reservation_settled=False
+                )
+                self._record_termination_convergence(signature, attempt_id, result)
+                return result
+
+            if process is None:
+                process = read_process_record(
+                    paths["processes"] / f"{attempt_id}.json",
+                    paths["root"],
+                    binding,
+                )
+            if process is None or process.parameters["attempt_id"] != attempt_id:
                 result = TerminationConvergence(
                     "invalid", "termination_decision_invalid", None, process_absent=False, reservation_settled=False
                 )

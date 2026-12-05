@@ -1129,3 +1129,38 @@ def test_cancelled_history_finalization_preserves_live_successor(tmp_path: Path)
         for record in reservation_snapshot(runtime.root).active:
             if record["attempt_id"] == successor.attempt_id:
                 release_if_matches(runtime.root, ReservationIdentity.from_record(record), "test_successor_cleanup")
+
+
+def test_discarded_termination_evidence_does_not_block_initial_reconciliation(tmp_path):
+    runtime = MachineRuntime(tmp_path / "machine")
+    initialize_machine(runtime, "gpu-1")
+    cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1")
+    binding = runtime.add_binding(cfg.shared_root, cfg.machine_name)
+    revision, _ = runtime.load_registry()
+    paths = runtime.project_paths(binding.project_id)
+    directory = paths["termination_decisions"] / "finished-attempt"
+    atomic_replace(directory / "retirement-decision.json", {"timeout_decision_retirement": None})
+    atomic_replace(
+        directory / "decision.json",
+        {
+            "termination_decision": {
+                "authority_outcome": "holder_safe_deadline_elapsed",
+                "state": "signal_committed",
+                "shared_commitment": "committed",
+            }
+        },
+    )
+    executor = ProjectIOExecutor(runtime)
+    executor.begin_epoch()
+    controller = ProjectIOController(runtime, executor)
+    coordinator = AttemptSupervisionCoordinator(runtime, controller)
+    try:
+        _until(lambda: controller.advance_binding_validation([binding], revision), bool)
+        for _ in range(16):
+            coordinator._advance_initial_reconciliation([binding], revision)
+        assert coordinator.initially_reconciled(binding, revision)
+        assert not executor.has_unfinished_work()
+        assert len(list(directory.iterdir())) == 2
+    finally:
+        coordinator.close()
+        executor.shutdown()

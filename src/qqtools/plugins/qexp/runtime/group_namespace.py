@@ -261,6 +261,11 @@ def is_group_authority_isolated(root: Path, *, storage: Any | None = None) -> bo
     return True
 
 
+def has_completed_group_authority(root: Path, capabilities: list[str]) -> bool:
+    """Require both the schema fence and completed directory cutover."""
+    return GROUP_AUTHORITY_CAPABILITY in capabilities and is_group_authority_isolated(root)
+
+
 def group_authority_identity(root: Path, *, storage: Any | None = None) -> dict[str, Any]:
     journal = _read_journal(root, storage=storage)
     if journal is None or not is_group_authority_isolated(root, storage=storage):
@@ -375,7 +380,7 @@ def activate_group_authority_locked(cfg: object) -> bool:
     if journal is not None and journal["project_id"] != project_id:
         raise RuntimeError("Group authority journal belongs to another project")
     if journal is not None and journal["phase"] == "completed":
-        if GROUP_AUTHORITY_CAPABILITY not in required or not is_group_authority_isolated(root):
+        if not has_completed_group_authority(root, required):
             raise RuntimeError("Group authority completed without its capability")
         state.assert_ready_writer_compatible(cfg)
         if state.read_state_record(cfg)[1]["writer_capability"] != state.CURRENT_READY_WRITER_CAPABILITY:

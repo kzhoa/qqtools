@@ -100,3 +100,33 @@ def test_recovery_inventory_ignores_nonregular_entries(tmp_path):
     (directory / "unrelated.txt").write_text("invalid")
     with termination.attempt_control_lock(cfg, "attempt"):
         assert not termination.is_recovery_blocked(cfg, "attempt")
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        {"timeout_decision_retirement": None},
+        {"timeout_decision_retirement": {"state": "retired"}},
+        {
+            "termination_decision": {
+                "authority_outcome": "holder_safe_deadline_elapsed",
+                "state": "signal_committed",
+                "shared_commitment": "committed",
+            }
+        },
+    ],
+)
+def test_discarded_termination_evidence_does_not_block_recovery_or_capture(tmp_path, record):
+    from qqtools.plugins.qexp.runtime.responsibility_backfill import read_capture_locator
+    from qqtools.plugins.qexp.runtime.responsibility_task_cleanup import _candidates
+
+    cfg = RootConfig(tmp_path / ".qexp", tmp_path, "probe", tmp_path / "runtime")
+    directory = local_paths(cfg.runtime_root)["termination_decisions"] / "attempt"
+    atomic_replace(directory / "discarded.json", record)
+    with termination.attempt_control_lock(cfg, "attempt"):
+        assert not termination.is_recovery_blocked(cfg, "attempt")
+    assert read_capture_locator(cfg.runtime_root, "termination_decisions", Path("attempt/discarded.json")) is None
+    assert _candidates(cfg.runtime_root, None) == ({}, {})
+    atomic_replace(directory / "current.json", {"termination_decision": {"state": "signal_committed"}})
+    with termination.attempt_control_lock(cfg, "attempt"):
+        assert termination.is_recovery_blocked(cfg, "attempt")

@@ -485,7 +485,7 @@ class UpgradeCoordinator:
         self.registry = registry or DEFAULT_MIGRATIONS
         self.holder_id = holder_id or uuid.uuid4().hex
 
-    def _validate_mutation_root(self) -> None:
+    def _validate_root(self) -> None:
         if self.registry is DEFAULT_MIGRATIONS:
             from ...layout import validate_root_contract
 
@@ -496,6 +496,7 @@ class UpgradeCoordinator:
 
     def status(self) -> dict[str, Any]:
         try:
+            self._validate_root()
             journal = _load_journal(self.cfg, self.registry)
             status = _status_from_journal(self.cfg, journal)
             if journal is not None:
@@ -571,7 +572,7 @@ class UpgradeCoordinator:
 
     def discover(self) -> dict[str, Any]:
         """Discover under nonblocking exclusion; a busy Project remains pending."""
-        self._validate_mutation_root()
+        self._validate_root()
         before_status = _status_from_journal(self.cfg, _load_journal(self.cfg, self.registry))
         with exclusive(_upgrade_lock_path(self.cfg), blocking=False) as acquired:
             if not acquired:
@@ -645,7 +646,7 @@ class UpgradeCoordinator:
         A continuation requires both deadlines to be due, even with force_retry.
         """
         try:
-            self._validate_mutation_root()
+            self._validate_root()
             before_status = _status_from_journal(self.cfg, _load_journal(self.cfg, self.registry))
         except (OSError, KeyError, TypeError, ValueError, UpgradeError) as exc:
             return _with_invocation(self._error_status(exc))
@@ -720,7 +721,7 @@ class UpgradeCoordinator:
         return _status_from_journal(self.cfg, journal)
 
     def inspect_repair(self, target: str) -> dict[str, Any]:
-        self._validate_mutation_root()
+        self._validate_root()
         journal, plugin, item = self._repair_context(target)
         context = self._context(journal, item)
         with migration_json_io_guard():
@@ -751,7 +752,7 @@ class UpgradeCoordinator:
         return repair
 
     def apply_repair(self, repair_id: str) -> dict[str, Any]:
-        self._validate_mutation_root()
+        self._validate_root()
         with exclusive(_upgrade_lock_path(self.cfg), blocking=False) as acquired:
             if not acquired:
                 raise TransientUpgradeError("repair coordinator is busy")
@@ -801,7 +802,7 @@ class UpgradeCoordinator:
         return repair
 
     def validate_repair(self, repair_id: str) -> dict[str, Any]:
-        self._validate_mutation_root()
+        self._validate_root()
         with exclusive(_upgrade_lock_path(self.cfg), blocking=False) as acquired:
             if not acquired:
                 raise TransientUpgradeError("repair coordinator is busy")
@@ -831,7 +832,7 @@ class UpgradeCoordinator:
             return repair
 
     def resume(self) -> dict[str, Any]:
-        self._validate_mutation_root()
+        self._validate_root()
         with exclusive(_upgrade_lock_path(self.cfg), blocking=False) as acquired:
             if not acquired:
                 raise TransientUpgradeError("upgrade coordinator is busy")

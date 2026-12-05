@@ -2,10 +2,12 @@ from pathlib import Path
 
 import pytest
 
+from qqtools.plugins.qexp import submit
+from qqtools.plugins.qexp.agent.setup import initialize_project
 from qqtools.plugins.qexp.layout import load_machine_record, load_root_config, validate_root_contract
 from qqtools.plugins.qexp.machine_config import init_shared_root
 from qqtools.plugins.qexp.runtime.paths import shared_paths
-from qqtools.plugins.qexp.runtime.store import atomic_replace
+from qqtools.plugins.qexp.runtime.store import atomic_replace, create_if_absent, read_json
 
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
 
@@ -70,7 +72,6 @@ def test_interrupted_group_activation_blocks_current_root_before_reinit(tmp_path
 @pytest.mark.parametrize("after_schema", [False, True])
 def test_interrupted_project_init_resumes_only_its_own_empty_root(tmp_path, monkeypatch, after_schema):
     from qqtools.plugins.qexp import layout
-    from qqtools.plugins.qexp.agent.setup import initialize_project
     from qqtools.plugins.qexp.runtime.upgrade import production
 
     root = tmp_path / ".qexp"
@@ -95,3 +96,27 @@ def test_interrupted_project_init_resumes_only_its_own_empty_root(tmp_path, monk
     validate_root_contract(cfg)
     assert not list((root / "machines").iterdir())
     assert initialize_project(root)["action"] == "project_already_initialized"
+
+
+def test_attempts_project_directory_accepts_ordinary_json(tmp_path):
+    project = tmp_path / "attempts"
+    assert initialize_project(project)["created"]
+    record = project / ".qexp" / "1.json"
+    create_if_absent(record, {"attempt": 1})
+    atomic_replace(record, {"attempt": 2})
+    assert read_json(record) == {"attempt": 2}
+    with pytest.raises(ValueError, match="numbered Attempt record"):
+        create_if_absent(project / ".qexp" / "attempts" / "task" / "1.json", {"value": 1})
+
+
+def test_submission_rejects_group_cutover_without_schema_capability(tmp_path):
+    cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
+    paths = shared_paths(cfg.shared_root)
+    path = paths["schema"] / "version.json"
+    schema = read_json(path)
+    schema["schema"]["required_capabilities"].remove("group-authority-v2")
+    atomic_replace(path, schema)
+    with pytest.raises(RuntimeError, match="Group authority"):
+        submit(cfg, ["true"])
+    assert not any(paths["submissions"].iterdir())
+    assert not any(paths["tasks"].iterdir())

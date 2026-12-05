@@ -705,11 +705,7 @@ def classification_diagnostic(
                 "submission_operation_id",
                 "created_at",
             }
-            expected = common | (
-                {"requested_gpus"}
-                if marker.get("lane") is None
-                else {"lane", "requested_cpus" if marker.get("lane") == "cpu" else "requested_gpus"}
-            )
+            expected = common | {"lane", "requested_cpus" if marker.get("lane") == "cpu" else "requested_gpus"}
             fields["unexpected_fields"] = _safe_identifier_list(sorted(set(marker) - expected))
             fields["missing_fields"] = _safe_identifier_list(sorted(expected - set(marker)))
             observed_schema_version = marker.get("schema_version")

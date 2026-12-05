@@ -329,7 +329,7 @@ def list_tasks_page(
             if name is not None and view["name"] != name:
                 continue
             if fields and "resources" in fields:
-                view.update(lane=task.spec.lane or "gpu", cpus=task.spec.requested_cpus)
+                view.update(lane=task.spec.lane, cpus=task.spec.requested_cpus)
             if fields is None or "dependency" in set(fields):
                 view["depends_on_task_ids"] = task.depends_on_task_ids
                 gate = dependency_observation.gate(task)

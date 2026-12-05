@@ -28,6 +28,7 @@ def _task(task_id: str, *, projection: str = "queued") -> TaskRecord:
                 "depends_on_task_ids": [],
                 "ready_generation": 1,
                 "spec": {
+                    "lane": "gpu",
                     "command": ["true"],
                     "working_directory": "/tmp",
                     "requested_gpus": 1,

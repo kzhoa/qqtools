@@ -141,8 +141,8 @@ class ProjectBinding:
             _canonical_paths=True,
         )
 
-    def root_config(self) -> RootConfig:
-        cfg = load_root_config(self.shared_root, self.machine_name, require_initialized=True)
+    def root_config(self, *, require_initialized: bool = True) -> RootConfig:
+        cfg = load_root_config(self.shared_root, self.machine_name, require_initialized=require_initialized)
         record = load_machine_record(cfg) or {}
         machine = record.get("machine")
         runtime_root = machine.get("runtime_root") if isinstance(machine, dict) else None
@@ -150,8 +150,8 @@ class ProjectBinding:
             raise RuntimeError(
                 f"machine {self.machine_name!r} has no valid standalone runtime_root in {self.shared_root}."
             )
-        # Root validation is independent of the local runtime location. Reuse
-        # this call's validated configuration, without caching it across calls.
+        # Runtime selection is independent of root validation. Read-only upgrade
+        # diagnostics defer validation to their coordinator's status classifier.
         return replace(cfg, runtime_root=Path(runtime_root))
 
 

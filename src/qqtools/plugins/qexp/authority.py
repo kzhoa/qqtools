@@ -40,6 +40,7 @@ from .runtime.termination import (
     commit_signal,
     create_decision,
     has_termination_authority,
+    is_retired_termination_record,
     send_signals,
     termination_check_steps,
     update_decision,
@@ -461,7 +462,10 @@ class AuthoritySupervisor:
             return
         decision = None
         for decision_file in iter_json(local_paths(self.cfg.runtime_root)["termination_decisions"] / attempt_id):
-            value = read_json(decision_file).get("termination_decision", {})
+            envelope = read_json(decision_file)
+            if is_retired_termination_record(envelope):
+                continue
+            value = envelope.get("termination_decision", {})
             if not isinstance(value, dict):
                 raise ValueError("local termination decision must be an object")
             if value.get("state") in {"signal_committed", "sigterm_sent", "sigkill_sent", "confirmed"}:

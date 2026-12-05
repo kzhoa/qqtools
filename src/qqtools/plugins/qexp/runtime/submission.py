@@ -9,7 +9,7 @@ from typing import Any, Callable, Iterable, Iterator
 
 from ..layout import is_cpu_lane_root, is_group_ready_members_root, is_submission_group_publication_root
 from ..task_observation import validate_tmux_override
-from .attempt_logs import require_log_admission
+from .attempt_logs import require_log_admission, submission_log_admission
 from .availability import remove_deadline_index, sync_deadline_index
 from .dependencies import resolve_affected_dependency_locks, validate_group_dependencies
 from .dependency_projection import begin_mutation, complete_mutation, read_projection_state, synchronize_task_edges
@@ -1387,9 +1387,10 @@ def submit_specs(
             _reject_cleanup_tombstones(cfg, _plan_specs(plan))
             # The operation outbox is the crash-recovery handoff for this
             # operation. Persist it before the first Submission truth write.
-            work_descriptor = _prepare_submission_work(cfg, operation)
-            create_if_absent(submission_path(cfg.shared_root, plan.operation_id), operation)
-            create_if_absent(mapping_path, {"operation_id": plan.operation_id})
+            with submission_log_admission(cfg.shared_root):
+                work_descriptor = _prepare_submission_work(cfg, operation)
+                create_if_absent(submission_path(cfg.shared_root, plan.operation_id), operation)
+                create_if_absent(mapping_path, {"operation_id": plan.operation_id})
         if work_descriptor is not None:
             from .maintenance_outbox import activate_work
 

@@ -75,19 +75,14 @@ class TaskSpec:
     working_directory: str
     requested_gpus: int
     requested_cpus: int | None = None
-    lane: str | None = None
+    lane: str = "gpu"
 
     def __post_init__(self) -> None:
         if not self.command or any(not isinstance(item, str) for item in self.command):
             raise ValueError("command must be a non-empty list of strings.")
         if not self.working_directory.startswith("/"):
             raise ValueError("working_directory must be absolute.")
-        if self.lane is None:
-            if type(self.requested_gpus) is not int or self.requested_gpus <= 0:
-                raise ValueError("legacy requested_gpus must be a positive integer.")
-            if self.requested_cpus is not None:
-                raise ValueError("legacy TaskSpec cannot contain requested_cpus.")
-        elif self.lane == "gpu":
+        if self.lane == "gpu":
             if type(self.requested_gpus) is not int or self.requested_gpus <= 0:
                 raise ValueError("GPU lane requested_gpus must be a positive integer.")
             if self.requested_cpus is not None:
@@ -98,13 +93,11 @@ class TaskSpec:
             if type(self.requested_cpus) is not int or self.requested_cpus < 1:
                 raise ValueError("CPU lane requested_cpus must be a positive integer.")
         else:
-            raise ValueError("TaskSpec lane must be 'gpu', 'cpu', or null.")
+            raise ValueError("TaskSpec lane must be 'gpu' or 'cpu'.")
 
     def to_dict(self) -> dict[str, Any]:
         value = {"command": list(self.command), "working_directory": self.working_directory}
-        if self.lane is None:
-            value["requested_gpus"] = self.requested_gpus
-        elif self.lane == "gpu":
+        if self.lane == "gpu":
             value.update({"lane": "gpu", "requested_gpus": self.requested_gpus})
         else:
             value.update({"lane": "cpu", "requested_cpus": self.requested_cpus})
@@ -292,7 +285,8 @@ class TaskRecord:
     def from_dict(cls, data: dict[str, Any]) -> "TaskRecord":
         task = data["task"]
         spec_value = dict(task["spec"])
-        if spec_value.get("lane") == "cpu":
+        lane = spec_value.pop("lane")
+        if lane == "cpu":
             spec_value.setdefault("requested_gpus", 0)
         return cls(
             meta=data["meta"],
@@ -303,7 +297,7 @@ class TaskRecord:
             name=task.get("name"),
             depends_on_task_ids=task.get("depends_on_task_ids"),
             ready_generation=task.get("ready_generation", 0),
-            spec=TaskSpec(**spec_value),
+            spec=TaskSpec(lane=lane, **spec_value),
             placement_policy=task["placement_policy"],
             placement_runtime=task["placement_runtime"],
             state=task["state"],

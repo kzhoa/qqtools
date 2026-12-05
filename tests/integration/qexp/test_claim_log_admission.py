@@ -13,6 +13,7 @@ from qqtools.plugins.qexp.agent.context import MachineRuntime
 from qqtools.plugins.qexp.agent.project_io import worker
 from qqtools.plugins.qexp.agent.project_io.executor import ProjectIOExecutor
 from qqtools.plugins.qexp.agent.setup import initialize_machine
+from qqtools.plugins.qexp.runtime import submission
 from qqtools.plugins.qexp.runtime.attempt_logs import log_admission_status, new_generation
 from qqtools.plugins.qexp.runtime.locks import exclusive, task_lock
 from qqtools.plugins.qexp.runtime.paths import attempt_path, task_path
@@ -177,3 +178,37 @@ def test_project_io_claim_rechecks_log_admission_after_task_authority_wait(tmp_p
         )
     finally:
         executor.shutdown()
+
+
+def test_submission_rechecks_log_readiness_after_waiting_for_protocol_lock(tmp_path, monkeypatch):
+    cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
+    protocol_lock = submission._submission_protocol_lock
+
+    @contextmanager
+    def invalidate_before_acquisition(*args, **kwargs):
+        with exclusive(cfg.shared_root / "locks/attempt-log-generation.lock"):
+            atomic_replace(cfg.shared_root / "schema/attempt-log-generation.json", new_generation())
+        with protocol_lock(*args, **kwargs):
+            yield
+
+    monkeypatch.setattr(submission, "_submission_protocol_lock", invalidate_before_acquisition)
+    with pytest.raises(RuntimeError, match="Attempt log readiness"):
+        submit(cfg, ["true"], idempotency_key="blocked")
+    for directory in ("tasks", "operations/submissions", "idempotency/submissions"):
+        assert not any((cfg.shared_root / directory).iterdir())
+
+
+def test_submission_pins_log_generation_through_idempotency_publication(tmp_path, monkeypatch):
+    cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
+    create = submission.create_if_absent
+    published = []
+
+    def observe_create(path, value):
+        with exclusive(cfg.shared_root / "locks/attempt-log-generation.lock", blocking=False) as acquired:
+            assert not acquired
+        create(path, value)
+        published.append(path.parent.relative_to(cfg.shared_root).as_posix())
+
+    monkeypatch.setattr(submission, "create_if_absent", observe_create)
+    submit(cfg, ["true"], idempotency_key="accepted")
+    assert published == ["operations/submissions", "idempotency/submissions"]
