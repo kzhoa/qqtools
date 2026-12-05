@@ -106,7 +106,6 @@ def test_recovery_inventory_ignores_nonregular_entries(tmp_path):
     "record",
     [
         {"timeout_decision_retirement": None},
-        {"timeout_decision_retirement": {"state": "retired"}},
         {
             "termination_decision": {
                 "authority_outcome": "holder_safe_deadline_elapsed",

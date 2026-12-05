@@ -15,7 +15,8 @@ from qqtools.plugins.qexp.agent.setup import (
     set_project_enablement,
 )
 from qqtools.plugins.qexp.cli.entrypoint import main
-from qqtools.plugins.qexp.runtime.store import atomic_replace
+from qqtools.plugins.qexp.machine_config import init_shared_root
+from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
 
 pytestmark = pytest.mark.integration
 
@@ -296,9 +297,12 @@ def test_unactivated_project_rejects_replacement_before_acceptance(enrolled, cap
     schema = json.loads(path.read_text())
     schema["schema"]["required_capabilities"].remove("registration-replacement-v1")
     atomic_replace(path, schema)
+    registry = runtime.paths["registry"]
+    before = registry.read_bytes()
     assert invoke(runtime, root, "--machine", "g2", "--replace-current") == 1
     capsys.readouterr()
-    assert runtime.resolve_project_binding(root / ".qexp") == old
+    assert registry.read_bytes() == before
+    assert runtime.load_registry_uncached()[1] == [old]
     assert not (runtime.root / "project-registration-replacement.json").exists()
 
 
@@ -745,3 +749,16 @@ def test_cancel_revalidates_shared_authority_at_restore(enrolled, monkeypatch):
         register_projects(runtime, [root], cancel_replacement=True)
     assert runtime.resolve_project_binding(root / ".qexp").enabled is False
     assert transaction.read_replacement_intent(runtime) is not None
+
+
+@pytest.mark.parametrize("capability", ["task-dependencies-v1", "group-ready-members-v1"])
+def test_registration_rejects_unactivated_project_without_a_journal(tmp_path, capability):
+    cfg = init_shared_root(tmp_path / "project/.qexp", "gpu-1", runtime_root=tmp_path / "runtime")
+    schema = cfg.shared_root / "schema/version.json"
+    version = read_json(schema)
+    version["schema"]["required_capabilities"].remove(capability)
+    atomic_replace(schema, version)
+    before = {path: path.read_bytes() for path in cfg.shared_root.rglob("*") if path.is_file()}
+    with pytest.raises(RuntimeError, match="1[.]3[.]35"):
+        MachineRuntime(tmp_path / "other-runtime").add_binding(cfg.shared_root, "peer")
+    assert {path: path.read_bytes() for path in cfg.shared_root.rglob("*") if path.is_file()} == before

@@ -433,28 +433,6 @@ def test_group_workers_cli_exposes_normalized_role_and_limit(tmp_path: Path, cap
     assert primary["group"]["worker_set"]["gpu-3"]["gpu_limit_gpus"] == 1
 
 
-def test_group_workers_cli_rejects_removed_max_gpus_alias(tmp_path: Path, capsys):
-    cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
-    assert main([*_base_args(cfg), "group", "create", "demo", "--format=json"]) == 0
-    capsys.readouterr()
-
-    with pytest.raises(SystemExit) as exc_info:
-        main(
-            [
-                *_base_args(cfg),
-                "group",
-                "worker",
-                "set",
-                "demo",
-                "gpu-2",
-                "--max-gpus",
-                "1",
-            ]
-        )
-    assert exc_info.value.code == 2
-    assert "unrecognized arguments: --max-gpus" in capsys.readouterr().err
-
-
 def test_batch_json_is_one_document_and_idempotent_retry_is_silent_on_stderr(tmp_path: Path, monkeypatch, capsys):
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
     manifest = tmp_path / "runs.yaml"

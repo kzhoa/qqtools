@@ -330,12 +330,18 @@ def test_uncommitted_task_cannot_be_referenced_or_edited(tmp_path: Path) -> None
         edit_dependencies(cfg, parent.task_id, [])
 
 
-def test_legacy_dependency_submission_replay_is_rejected(tmp_path: Path) -> None:
+@pytest.fixture
+def dependency_replay(tmp_path: Path):
     cfg = _group_config(tmp_path)
-    specs = [{"task_id": "legacy", "command": ["echo", "legacy"], "depends_on_task_ids": []}]
-    first = submission_runtime.submit_specs(cfg, specs, group_name="experiment", idempotency_key="legacy-key")
+    specs = [{"task_id": "dependency-task", "command": ["echo", "dependency-task"], "depends_on_task_ids": []}]
+    first = submission_runtime.submit_specs(cfg, specs, group_name="experiment", idempotency_key="replay-key")
     operation_path = cfg.shared_root / "operations" / "submissions" / f"{first.operation_id}.json"
     operation = read_json(operation_path)
+    return cfg, specs, operation_path, operation
+
+
+def test_replay_requires_dependency_field_even_with_valid_digest(dependency_replay):
+    cfg, specs, operation_path, operation = dependency_replay
     del operation["submission"]["resolved_context"]["task_specs"][0]["depends_on_task_ids"]
     context = operation["submission"]["resolved_context"]
     operation["submission"]["resolved_context_digest"] = hashlib.sha256(
@@ -344,23 +350,21 @@ def test_legacy_dependency_submission_replay_is_rejected(tmp_path: Path) -> None
     atomic_replace(operation_path, operation)
 
     with pytest.raises(RuntimeError, match="missing required fields: depends_on_task_ids"):
-        submission_runtime.submit_specs(cfg, specs, group_name="experiment", idempotency_key="legacy-key")
+        submission_runtime.submit_specs(cfg, specs, group_name="experiment", idempotency_key="replay-key")
 
 
-def test_legacy_dependency_idempotency_digest_is_rejected(tmp_path: Path) -> None:
-    cfg = _group_config(tmp_path)
-    specs = [{"task_id": "legacy", "command": ["echo", "legacy"], "depends_on_task_ids": []}]
-    first = submission_runtime.submit_specs(cfg, specs, group_name="experiment", idempotency_key="legacy-key")
-    operation_path = cfg.shared_root / "operations" / "submissions" / f"{first.operation_id}.json"
-    operation = read_json(operation_path)
+def test_replay_rejects_conflicting_request_digest(dependency_replay):
+    cfg, specs, operation_path, operation = dependency_replay
     operation["submission"]["raw_request_digest"] = submission_runtime.semantic_digest(
         {
             "group": "experiment",
-            "tasks": [{"task_id": "legacy", "command": ["echo", "legacy"], "home_machine": "current"}],
+            "tasks": [
+                {"task_id": "dependency-task", "command": ["echo", "dependency-task"], "home_machine": "current"}
+            ],
             "worker_set": {},
         }
     )
     atomic_replace(operation_path, operation)
 
     with pytest.raises(submission_runtime.IdempotencyConflict, match="different semantic input"):
-        submission_runtime.submit_specs(cfg, specs, group_name="experiment", idempotency_key="legacy-key")
+        submission_runtime.submit_specs(cfg, specs, group_name="experiment", idempotency_key="replay-key")

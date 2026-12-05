@@ -2,8 +2,10 @@ from pathlib import Path
 
 import pytest
 
+from qqtools.plugins.qexp.agent.context import MachineRuntime
 from qqtools.plugins.qexp.commands.task import submit
 from qqtools.plugins.qexp.executor import Executor
+from qqtools.plugins.qexp.layout import validate_root_contract
 from qqtools.plugins.qexp.machine_config import init_shared_root
 from qqtools.plugins.qexp.project_maintenance import reconcile_project_reservations
 from qqtools.plugins.qexp.runtime.paths import task_path
@@ -138,3 +140,17 @@ def test_cpu_launch_authorization_rejects_a_released_reservation(tmp_path: Path)
 
     assert not authorize_launch(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token)
     assert cpu_reservation_snapshot(cfg.runtime_root)[1] == ()
+
+
+def test_normal_access_rejects_a_legacy_cpu_lane_root(tmp_path: Path) -> None:
+    cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
+    MachineRuntime(cfg.runtime_root).add_binding(cfg.shared_root, cfg.machine_name)
+    path = cfg.shared_root / "schema" / "version.json"
+    schema = read_json(path)
+    del schema["schema"]["required_capabilities"]
+    atomic_replace(path, schema)
+
+    before = path.read_bytes()
+    with pytest.raises(RuntimeError, match="1[.]3[.]35"):
+        validate_root_contract(cfg)
+    assert path.read_bytes() == before

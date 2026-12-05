@@ -2,6 +2,7 @@
 
 import os
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
@@ -40,7 +41,7 @@ def test_preparation_preserves_authority_and_retry_does_not_republish(registered
     for key in ("generation", "runtime_instance_id", "runtime_root", "state", "eligibility_expires_at", "created_at"):
         assert stored[key] == original[key]
     assert stored["version"] == stored["protocol_version"] == 3
-    assert stored["recovery_protocol"] == RECOVERY_PROTOCOL
+    assert stored["recovery_protocol"] == "qexp-local-responsibility-v1"
     assert runtime.registration_status(binding)["write_eligible"]
     assert "local-recovery-v1" in read_json(cfg.shared_root / "schema" / "version.json")["schema"].get(
         "required_capabilities", []
@@ -430,3 +431,35 @@ def test_missing_registration_reports_absent_protocol_diagnostics(registered):
     assert status["state"] == "unregistered" and not status["write_eligible"]
     assert status["registration_version"] is None
     assert status["recovery_protocol"] is None
+
+
+def test_first_registration_rollback_retries_after_registry_restore(tmp_path, monkeypatch):
+    cfg = init_shared_root(tmp_path / "project" / ".qexp", "old", runtime_root=tmp_path / "legacy")
+    runtime = MachineRuntime(tmp_path / "machine")
+    runtime.ensure_layout()
+    revision, bindings = runtime.load_registry()
+    assert bindings == []
+    journal = runtime.paths["registration_transaction"]
+    runtime.registration._save_registration_transaction(
+        revision=revision, bindings=bindings, registrations=[(cfg, None)], machine_records=[]
+    )
+    unlink = os.unlink
+
+    class Interrupted(BaseException):
+        pass
+
+    def interrupt(path, *args, **kwargs):
+        if Path(path) == journal:
+            raise Interrupted
+        return unlink(path, *args, **kwargs)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(os, "unlink", interrupt)
+        with runtime.registry_guard(), pytest.raises(Interrupted):
+            runtime.registration.rollback_pending_locked()
+    assert runtime.load_registry()[1] == []
+    assert journal.exists()
+    with runtime.registry_guard():
+        runtime.registration.rollback_pending_locked()
+    assert not journal.exists()
+    assert runtime.load_registry()[1] == []

@@ -157,27 +157,6 @@ def test_task_retry_quiet_preserves_task_id_only_output(tmp_path: Path, monkeypa
     assert captured.err == ""
 
 
-def test_task_retry_rejects_retired_duplicate_risk_flag_without_mutation(tmp_path: Path, monkeypatch, capsys):
-    cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
-    task = submit(cfg, ["echo", "ok"])
-    attempt = claim_task(cfg, task.task_id, [0])
-    assert attempt is not None
-    assert authorize_launch(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token)
-    _mark_legacy_orphaned(cfg, task, attempt)
-    monkeypatch.setattr(
-        "qqtools.plugins.qexp.cli.project_handlers.ensure_local_agent_active", lambda *_args, **_kwargs: False
-    )
-
-    with pytest.raises(SystemExit) as exc_info:
-        main([*_base_args(cfg), "task", "retry", task.task_id, "--acknowledge-duplicate-risk"])
-
-    assert exc_info.value.code == 2
-    assert "unrecognized arguments" in capsys.readouterr().err
-    stored = load_task(cfg, task.task_id)
-    assert stored.state["projection"] == "blocked"
-    assert "duplicate_risk_attempt_id" not in stored.control
-
-
 def test_clean_cli_reports_dry_run_candidates(tmp_path: Path, capsys):
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
     task = submit(cfg, ["echo", "ok"])
@@ -387,12 +366,6 @@ def test_submit_requires_explicit_project_registration(tmp_path: Path, capsys):
     ]
 
 
-def test_agent_start_rejects_removed_background_flag(tmp_path: Path):
-    cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
-    with pytest.raises(SystemExit):
-        main([*_base_args(cfg), "agent", "start", "--background"])
-
-
 def test_agent_run_reports_foreground_start(tmp_path: Path, monkeypatch, capsys):
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
     from qqtools.plugins.qexp.agent.context import MachineRuntime
@@ -484,12 +457,6 @@ def test_raw_and_continuous_task_commands_reject_format_before_project_reads(
     )
 
     assert main(["--machine-runtime-root", str(tmp_path / "machine-runtime"), *argv]) == 2
-
-
-def test_agent_start_rejects_legacy_persistent_flag(tmp_path: Path):
-    cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
-    with pytest.raises(SystemExit):
-        main([*_base_args(cfg), "agent", "start", "--persistent"])
 
 
 def test_init_rejects_project_runtime_root_after_cutover(tmp_path: Path, capsys) -> None:

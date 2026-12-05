@@ -23,18 +23,6 @@ def test_old_schema_fails_before_mutation(tmp_path: Path):
     assert not (root / "tasks").exists()
 
 
-def test_init_rejects_old_schema_before_lock_mutation(tmp_path: Path):
-    root = tmp_path / ".qexp"
-    root.mkdir()
-    (root / "schema").mkdir()
-    atomic_replace(root / "schema" / "version.json", {"schema": {"version": "4.1"}})
-
-    with pytest.raises(RuntimeError, match="Unsupported qexp schema"):
-        init_shared_root(root, "g1", runtime_root=tmp_path / "rt")
-
-    assert not (root / "locks").exists()
-
-
 def test_init_writes_current_schema_layout(tmp_path: Path):
     cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
     paths = shared_paths(cfg.shared_root)
@@ -44,13 +32,14 @@ def test_init_writes_current_schema_layout(tmp_path: Path):
     assert "hostname" not in load_machine_record(cfg)["machine"]
 
 
-def test_schema5_requires_released_bridge_before_creating_locks(tmp_path: Path):
+@pytest.mark.parametrize(("version", "message"), [("4.1", "Unsupported qexp schema"), (5, r"1\.3\.35")])
+def test_init_rejects_unsupported_schema_before_writing(tmp_path: Path, version, message):
     root = tmp_path / ".qexp"
     schema = root / "schema" / "version.json"
-    atomic_replace(schema, {"schema": {"version": 5}})
+    atomic_replace(schema, {"schema": {"version": version}})
     before = schema.read_bytes()
 
-    with pytest.raises(RuntimeError, match=r"1\.3\.35"):
+    with pytest.raises(RuntimeError, match=message):
         init_shared_root(root, "g1", runtime_root=tmp_path / "rt")
 
     assert schema.read_bytes() == before

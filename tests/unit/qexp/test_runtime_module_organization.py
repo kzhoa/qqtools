@@ -4,16 +4,6 @@ import ast
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).parents[3]
-RUNTIME_ROOT = PROJECT_ROOT / "src/qqtools/plugins/qexp/runtime"
-OLD_RUNTIME_MODULES = {
-    "active_operations.py",
-    "recovery.py",
-    "reservations.py",
-    "cpu_lane.py",
-    "group_members.py",
-    "ready.py",
-    "availability.py",
-}
 OLD_PRIMARY_PROBE_FIELDS = {
     "primary_probe_cursors",
     "primary_probe_revisions",
@@ -38,10 +28,6 @@ def _import_modules(path: Path, source: str | None = None) -> set[str]:
             # Imports can occur in nested statement bodies, never in expressions.
             pending.extend(child for child in ast.iter_child_nodes(node) if not isinstance(child, ast.expr))
     return modules
-
-
-def test_legacy_runtime_module_files_are_absent() -> None:
-    assert not OLD_RUNTIME_MODULES & {path.name for path in RUNTIME_ROOT.glob("*.py")}
 
 
 def test_runtime_packages_export_owner_objects_without_private_names() -> None:

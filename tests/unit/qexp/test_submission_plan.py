@@ -7,6 +7,7 @@ import pytest
 
 from qqtools.plugins.qexp.runtime.records import new_submission
 from qqtools.plugins.qexp.runtime.submission_plan import (
+    _worker_additions,
     decode_submission_plan,
     encode_submission_plan,
     normalize_submission_request,
@@ -213,3 +214,15 @@ def test_decoded_plan_is_recursively_immutable() -> None:
         plan.group_precondition["revision"] = 8
     with pytest.raises(TypeError):
         plan.worker_set_additions["g2"]["scheduling_role"] = "primary"
+
+
+def test_submission_rejects_obsolete_worker_limit_field():
+    with pytest.raises(ValueError, match="obsolete borrow_limit_gpus"):
+        _worker_additions(
+            {
+                "gpu-1": {
+                    "scheduling_role": "borrow",
+                    "borrow_limit_gpus": 2,
+                }
+            }
+        )

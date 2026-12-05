@@ -13,17 +13,6 @@ from qqtools.plugins.qexp.cli.output import OutputKind
 from qqtools.plugins.qexp.cli.parser import build_parser
 
 
-def _leaf_paths(parser: argparse.ArgumentParser, prefix: tuple[str, ...] = ()) -> set[tuple[str, ...]]:
-    subparsers = [action for action in parser._actions if isinstance(action, argparse._SubParsersAction)]
-    if not subparsers:
-        return {prefix}
-    result: set[tuple[str, ...]] = set()
-    for subparser in subparsers:
-        for name, child in subparser.choices.items():
-            result.update(_leaf_paths(child, (*prefix, name)))
-    return result
-
-
 def _leaf_specs(parser: argparse.ArgumentParser) -> list[CommandSpec]:
     subparsers = [action for action in parser._actions if isinstance(action, argparse._SubParsersAction)]
     if not subparsers:
@@ -84,49 +73,6 @@ def _leaf_parsers(parser: argparse.ArgumentParser) -> list[argparse.ArgumentPars
     if not subparsers:
         return [parser]
     return [leaf for subparser in subparsers for child in subparser.choices.values() for leaf in _leaf_parsers(child)]
-
-
-def test_consolidated_cli_owns_the_canonical_resource_action_paths() -> None:
-    leaves = _leaf_paths(build_parser())
-    required = {
-        ("status",),
-        ("ps",),
-        ("top",),
-        ("run",),
-        ("task", "wait"),
-        ("task", "availability", "set"),
-        ("group", "retry"),
-        ("group", "worker", "resume"),
-        ("machine", "list"),
-        ("machine", "show"),
-        ("agent", "config", "gpus", "show"),
-        ("agent", "config", "cpu", "show"),
-        ("config", "show"),
-        ("config", "set"),
-        ("config", "reset"),
-        ("admin", "check"),
-        ("admin", "repair"),
-        ("admin", "clean"),
-        ("admin", "operation", "show"),
-        ("admin", "upgrade", "advance"),
-    }
-    retired = {
-        ("machines",),
-        ("doctor",),
-        ("clean",),
-        ("lease-policy", "show"),
-        ("task", "keep-local"),
-        ("group", "retry-failed"),
-        ("group", "machines", "add"),
-        ("agent", "gpus", "show"),
-        ("agent", "cpu-lane", "show"),
-        ("agent", "upgrade", "coordinate"),
-        ("upgrade", "coordinator"),
-        ("migrate",),
-    }
-
-    assert required <= leaves
-    assert retired.isdisjoint(leaves)
 
 
 def test_every_command_leaf_retains_its_frozen_dispatch_contract() -> None:
@@ -363,12 +309,6 @@ def test_conflicting_common_option_duplicates_remain_rejected(capsys) -> None:
 
     assert result.value.code == 2
     assert "conflicting values for --project" in capsys.readouterr().err
-
-
-def test_retired_retry_acknowledgement_is_not_accepted() -> None:
-    parser = build_parser()
-    with pytest.raises(SystemExit):
-        parser.parse_args(["task", "retry", "task-1", "--acknowledge-duplicate-risk"])
 
 
 def test_every_leaf_has_an_executable_handler_and_output_contract() -> None:

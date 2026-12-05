@@ -119,18 +119,6 @@ tasks:
     }
 
 
-def test_submission_rejects_obsolete_worker_limit_field():
-    with pytest.raises(ValueError, match="obsolete borrow_limit_gpus"):
-        submission_plan._worker_additions(
-            {
-                "gpu-1": {
-                    "scheduling_role": "borrow",
-                    "borrow_limit_gpus": 2,
-                }
-            }
-        )
-
-
 def test_manifest_rejects_duplicate_yaml_machine_keys(tmp_path: Path):
     cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
     manifest = _manifest(

@@ -33,41 +33,6 @@ def test_group_worker_requires_canonical_fields():
         normalize_group_record(group)
 
 
-def test_group_worker_rejects_legacy_limit_field():
-    group = {
-        "group": {
-            "worker_set": {
-                "gpu-1": {
-                    "state": "active",
-                    "scheduling_role": "borrow",
-                    "gpu_limit_gpus": 2,
-                    "borrow_limit_gpus": 2,
-                }
-            }
-        }
-    }
-
-    with pytest.raises(ValueError, match="obsolete borrow_limit_gpus"):
-        normalize_group_record(group)
-
-
-def test_group_worker_rejects_legacy_borrow_state():
-    group = {
-        "group": {
-            "worker_set": {
-                "gpu-1": {
-                    "state": "borrow",
-                    "scheduling_role": "borrow",
-                    "gpu_limit_gpus": 2,
-                }
-            }
-        }
-    }
-
-    with pytest.raises(ValueError, match="Worker state is invalid"):
-        normalize_group_record(group)
-
-
 def test_canonical_borrow_worker_encoding_is_readable():
     group = {
         "group": {
@@ -103,3 +68,13 @@ def test_default_task_spec_serializes_gpu_lane(tmp_path):
     spec = TaskSpec(["echo", "ok"], str(tmp_path), 1)
     assert spec.lane == "gpu"
     assert spec.to_dict()["lane"] == "gpu"
+
+
+@pytest.mark.parametrize(
+    ("change", "error"),
+    [({"borrow_limit_gpus": 2}, "obsolete borrow_limit_gpus"), ({"state": "borrow"}, "Worker state is invalid")],
+)
+def test_group_worker_rejects_invalid_encoding(change, error):
+    worker = {"state": "active", "scheduling_role": "borrow", "gpu_limit_gpus": 2, **change}
+    with pytest.raises(ValueError, match=error):
+        normalize_group_record({"group": {"worker_set": {"gpu-1": worker}}})
