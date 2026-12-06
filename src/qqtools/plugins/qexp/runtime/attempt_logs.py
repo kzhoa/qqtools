@@ -11,6 +11,10 @@ from pathlib import Path
 from .records import validate_identifier
 
 
+class AttemptLogAdmissionError(RuntimeError):
+    """Reject new work while the Project log inventory is unverified."""
+
+
 def attempt_may_have_output(phase: str, timestamps: dict, process: dict) -> bool:
     return phase in {"running", "succeeded"} or bool(
         timestamps.get("process_created_at")
@@ -139,7 +143,7 @@ def claim_log_admission(root: Path) -> Iterator[bool]:
 def require_log_admission(root: Path) -> None:
     readiness = log_admission_status(root)
     if readiness["state"] != "ready":
-        raise RuntimeError(
+        raise AttemptLogAdmissionError(
             f"Project Attempt log readiness is unverified ({readiness['reason']}). "
             "Use qqtools 1.3.35 to recover historical logs."
         )

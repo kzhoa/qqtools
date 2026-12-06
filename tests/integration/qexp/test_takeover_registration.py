@@ -738,6 +738,19 @@ def test_takeover_drain_retains_a_runner_that_has_no_published_ledger(transition
     assert observe_takeover_drain(request) == "drained"
 
 
+def test_takeover_drain_ignores_retired_timeout_evidence(transition):
+    from qqtools.plugins.qexp.agent.takeover_drain import observe_takeover_drain
+
+    request, _, _, _, _ = transition
+    paths = machine_project_paths(request.successor_runtime_root, request.project_id)
+    assert observe_takeover_drain(request) == "drained"
+    atomic_replace(
+        paths["termination_decisions"] / "task-attempt-1" / "retired.json",
+        {"timeout_decision_retirement": {"state": "retired"}},
+    )
+    assert observe_takeover_drain(request) == "drained"
+
+
 def test_drain_requires_durable_legacy_source_release_before_retirement(transition, monkeypatch, tmp_path):
     from qqtools.plugins.qexp.agent import takeover_drain
     from qqtools.plugins.qexp.runtime.responsibility import responsibility_root

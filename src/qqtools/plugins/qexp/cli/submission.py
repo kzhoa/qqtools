@@ -22,6 +22,7 @@ from ..config_types import RootConfig
 from ..layout import load_context
 from ..manifest import UNSET, normalize_command_submission, parse_submission_manifest
 from ..project_resolution import resolve_submission_project
+from ..runtime.attempt_logs import AttemptLogAdmissionError
 from ..runtime.group_namespace import GroupNotPublished
 from ..runtime.paths import idempotency_path, submission_path
 from ..runtime.ready import ReadyMemberPublicationError, validate_failure_diagnostic
@@ -520,6 +521,8 @@ def dispatch_submission(
     request = args._submission_request
     try:
         values = task_commands.submit_request(cfg, request, on_prepared=print_prepared)
+    except AttemptLogAdmissionError as exc:
+        raise SubmissionCommandError(SubmissionInputError(str(exc))) from exc
     except (
         GroupNotPublished,
         IdempotencyConflict,

@@ -14,7 +14,7 @@ from qqtools.plugins.qexp.agent.project_io import worker
 from qqtools.plugins.qexp.agent.project_io.executor import ProjectIOExecutor
 from qqtools.plugins.qexp.agent.setup import initialize_machine
 from qqtools.plugins.qexp.runtime import submission
-from qqtools.plugins.qexp.runtime.attempt_logs import log_admission_status, new_generation
+from qqtools.plugins.qexp.runtime.attempt_logs import log_admission_status, log_readiness, new_generation
 from qqtools.plugins.qexp.runtime.locks import exclusive, task_lock
 from qqtools.plugins.qexp.runtime.paths import attempt_path, task_path
 from qqtools.plugins.qexp.runtime.resources.reservations import (
@@ -212,3 +212,18 @@ def test_submission_pins_log_generation_through_idempotency_publication(tmp_path
     monkeypatch.setattr(submission, "create_if_absent", observe_create)
     submit(cfg, ["true"], idempotency_key="accepted")
     assert published == ["operations/submissions", "idempotency/submissions"]
+
+
+def test_committed_submission_replay_remains_available_during_log_incident(tmp_path):
+    cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
+    first = submit(cfg, ["true"], task_id="stable", idempotency_key="accepted")
+    readiness = log_readiness(cfg.shared_root)
+    generation = new_generation()
+    generation["attempt_log_generation"]["previously_verified_generation"] = readiness["generation"]
+    atomic_replace(cfg.shared_root / "schema/attempt-log-generation.json", generation)
+    assert log_admission_status(cfg.shared_root)["reason"] == "current_attempt_log_unavailable"
+
+    replay = submit(cfg, ["true"], task_id="stable", idempotency_key="accepted")
+    assert replay.task_id == first.task_id
+    with pytest.raises(RuntimeError, match="Attempt log readiness"):
+        submit(cfg, ["true"], task_id="new", idempotency_key="new")

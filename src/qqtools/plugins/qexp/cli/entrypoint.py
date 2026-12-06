@@ -318,7 +318,8 @@ def _resolve_cfg(
         require_project_log_readiness(
             cfg.shared_root,
             machine_runtime.root,
-            allow_current_log_incident=args.command_spec.handler in {"task_cancel", "group_cancel", "porcelain_cancel"},
+            allow_current_log_incident=args.command_spec.handler
+            in {"submit", "porcelain_run", "task_cancel", "group_cancel", "porcelain_cancel"},
         )
         return cfg, execution_context
 

@@ -1313,12 +1313,7 @@ def submit_specs(
     worker_set: list[str] | dict[str, Any] | None = None,
     on_prepared: Callable[[str, str], None] | None = None,
 ) -> RuntimeSubmissionResult:
-    require_log_admission(cfg.shared_root)
     request = normalize_submission_request(specs, group_name=group_name, kind=kind, worker_set=worker_set)
-    if request.group_name is not None:
-        from .group_discovery.activation import ensure_group_service_ready
-
-        ensure_group_service_ready(cfg)
     key = idempotency_key or new_id()
     if not isinstance(key, str):
         raise ValueError("idempotency_key must be a string or null.")
@@ -1375,6 +1370,11 @@ def submit_specs(
                     require_activity_writer(cfg.shared_root)
                 work_descriptor = _prepare_submission_work(cfg, operation)
         else:
+            require_log_admission(cfg.shared_root)
+            if request.group_name is not None:
+                from .group_discovery.activation import ensure_group_service_ready
+
+                ensure_group_service_ready(cfg)
             plan = prepare_submission_plan(
                 cfg,
                 request,

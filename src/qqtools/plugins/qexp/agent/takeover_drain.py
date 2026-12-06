@@ -25,6 +25,7 @@ from ..runtime.store import read_json
 from ..runtime.takeover_registration import RegistrationWitness, TakeoverRegistration
 from ..runtime.tasks import load_task
 from ..runtime.terminal_evidence import load_settled_terminal_attempt
+from ..runtime.termination import is_retired_termination_record
 from .takeover_recovery_preview import _describe_record, _local_directory_present
 
 DrainObservation = Literal["drained", "drain_pending", "drain_unavailable"]
@@ -196,7 +197,9 @@ def _has_unsettled_records(root: Path, paths: dict[str, Path]) -> bool:
         for path in iter_evidence_files(paths[name], recursive=True):
             if not validate_evidence_path(path, root):
                 raise ValueError("Departing publication or termination evidence changed during observation.")
-            read_json(path)
+            value = read_json(path)
+            if name == "termination_decisions" and is_retired_termination_record(value):
+                continue
             present = True
     return present
 

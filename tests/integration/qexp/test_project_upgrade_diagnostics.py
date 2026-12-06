@@ -14,6 +14,8 @@ from qqtools.plugins.qexp.commands.status import project_status
 from qqtools.plugins.qexp.runtime.paths import shared_paths
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
 from qqtools.plugins.qexp.runtime.upgrade import UpgradeCoordinator
+from qqtools.plugins.qexp.runtime.upgrade import production as upgrade_production
+from qqtools.plugins.qexp.runtime.upgrade.machine import discover_registered_upgrades
 
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
 
@@ -75,6 +77,9 @@ def test_upgrade_status_reports_root_admission_failures(tmp_path, capsys, damage
     assert direct["pending"] and direct["admission_blocked"]
     with pytest.raises(RuntimeError):
         binding.root_config()
+    discovered = discover_registered_upgrades(runtime, force=True)["projects"][0]
+    assert discovered["state"] == "repair_required"
+    assert discovered["pending"] and discovered["admission_blocked"]
     assert (
         main(
             [
@@ -95,3 +100,28 @@ def test_upgrade_status_reports_root_admission_failures(tmp_path, capsys, damage
     assert status["state"] == "repair_required"
     assert status["pending"] and status["admission_blocked"]
     assert status["blockers"]
+
+
+def test_upgrade_status_preserves_transient_manifest_io_failure(tmp_path, monkeypatch):
+    runtime = MachineRuntime(tmp_path / "machine")
+    initialize_machine(runtime, "gpu-1")
+    cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "partition")
+    register_project(runtime, cfg.shared_root, "gpu-1")
+    manifest_path = shared_paths(cfg.shared_root)["upgrade"] / "protocol-manifest.json"
+    read = upgrade_production.read_json
+
+    def fail_manifest_read(path):
+        if path == manifest_path:
+            raise OSError("transient manifest storage failure")
+        return read(path)
+
+    monkeypatch.setattr(upgrade_production, "read_json", fail_manifest_read)
+    direct = UpgradeCoordinator(cfg).status()
+    assert direct["state"] == "inaccessible"
+    assert direct["pending"] and not direct["admission_blocked"]
+    assert any("transient manifest storage failure" in blocker for blocker in direct["blockers"])
+
+    discovered = discover_registered_upgrades(runtime, force=True)["projects"][0]
+    assert discovered["state"] == "inaccessible"
+    assert discovered["pending"] and not discovered["admission_blocked"]
+    assert any("transient manifest storage failure" in blocker for blocker in discovered["blockers"])

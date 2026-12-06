@@ -11,7 +11,6 @@ from typing import TYPE_CHECKING, Any, Callable
 from ..config_types import RootConfig
 from ..layout import ensure_machine_layout, ensure_shared_layout, validate_root_contract
 from ..manifest import UNSET, parse_submission_manifest
-from ..runtime.attempt_logs import require_log_admission
 from ..runtime.availability import (
     AvailabilityTransitionRequest,
     AvailabilityTransitionResult,
@@ -80,7 +79,6 @@ def submit(
 ) -> TaskRecord:
     validate_tmux_override(tmux_override)
     validate_root_contract(cfg)
-    require_log_admission(cfg.shared_root)
     ensure_shared_layout(cfg)
     ensure_machine_layout(cfg)
     item = {
@@ -124,7 +122,6 @@ def submit_request(
             kind="single" if request.mode == "command" else "bulk",
             worker_set=request.worker_set if request.workers_declared else None,
         )
-    require_log_admission(cfg.shared_root)
     ensure_shared_layout(cfg)
     ensure_machine_layout(cfg)
     return submit_specs(

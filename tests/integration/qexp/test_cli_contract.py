@@ -13,6 +13,7 @@ from qqtools.plugins.qexp.agent.setup import initialize_machine, register_projec
 from qqtools.plugins.qexp.cli.entrypoint import main
 from qqtools.plugins.qexp.commands.group import create_group
 from qqtools.plugins.qexp.layout import load_context
+from qqtools.plugins.qexp.runtime.attempt_logs import log_readiness, new_generation
 from qqtools.plugins.qexp.runtime.paths import attempt_path
 from qqtools.plugins.qexp.runtime.records import AttemptRecord
 from qqtools.plugins.qexp.runtime.resources.reservations import active_reservations
@@ -976,3 +977,47 @@ def test_submit_requires_current_project_log_readiness(tmp_path: Path, capsys, p
     proof.write_bytes(verified)
     assert main(submit_args) == 0
     assert json.loads(capsys.readouterr().out)["outcome"] == "committed"
+
+
+def test_submit_cli_replays_committed_operation_during_current_log_incident(tmp_path: Path, capsys):
+    cfg = init_shared_root(tmp_path / ".qexp", "owner", runtime_root=tmp_path / "rt")
+    args = _base_args(cfg)
+    replay_args = [
+        *args,
+        "submit",
+        "--no-activate",
+        "--format=json",
+        "--task-id",
+        "stable",
+        "--idempotency-key",
+        "accepted",
+        "--",
+        "true",
+    ]
+    assert main(replay_args) == 0
+    first = json.loads(capsys.readouterr().out)
+    readiness = log_readiness(cfg.shared_root)
+    generation = new_generation()
+    generation["attempt_log_generation"]["previously_verified_generation"] = readiness["generation"]
+    atomic_replace(cfg.shared_root / "schema" / "attempt-log-generation.json", generation)
+
+    assert main(replay_args) == 0
+    replay = json.loads(capsys.readouterr().out)
+    assert replay["operation"]["id"] == first["operation"]["id"]
+    assert replay["task_ids"] == first["task_ids"]
+
+    fresh_args = [
+        *args,
+        "submit",
+        "--no-activate",
+        "--format=json",
+        "--task-id",
+        "new",
+        "--idempotency-key",
+        "new",
+        "--",
+        "true",
+    ]
+    assert main(fresh_args) != 0
+    result = capsys.readouterr()
+    assert "1.3.35" in result.out + result.err

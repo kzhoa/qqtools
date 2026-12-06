@@ -486,9 +486,9 @@ def _discover_registered_upgrades_locked(runtime: MachineRuntime, *, force: bool
             if binding is None:
                 continue
             try:
-                coordinator = UpgradeCoordinator(binding.root_config())
+                coordinator = UpgradeCoordinator(binding.root_config(require_initialized=False))
                 status = coordinator.status()
-                if status.get("state") == "idle" or (
+                if status.get("state") in {"idle", "completed"} or (
                     status.get("state") == "waiting"
                     and all(item.get("state") == "completed" for item in status.get("migrations", ()))
                 ):
@@ -509,7 +509,13 @@ def _discover_registered_upgrades_locked(runtime: MachineRuntime, *, force: bool
     projects: list[dict[str, Any]] = []
     for binding in bindings:
         try:
-            status = UpgradeCoordinator(binding.root_config()).discover()
+            coordinator = UpgradeCoordinator(binding.root_config(require_initialized=False))
+            status = coordinator.status()
+            if status.get("state") in {"idle", "completed"} or (
+                status.get("state") == "waiting"
+                and all(item.get("state") == "completed" for item in status.get("migrations", ()))
+            ):
+                status = coordinator.discover()
         except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
             status = {
                 "project_id": binding.project_id,

@@ -46,7 +46,9 @@ def upgrade_journal_manifest_ready(cfg: RootConfig) -> bool:
         manifest = read_json(paths["upgrade"] / _MANIFEST_NAME)["upgrade_protocol_manifest"]
         schema = read_json(paths["schema"] / "version.json")
         protocol = schema["schema"].get("protocol")
-    except (OSError, AttributeError, KeyError, TypeError, ValueError):
+    except FileNotFoundError:
+        return False
+    except (AttributeError, KeyError, TypeError, ValueError):
         return False
     if not isinstance(protocol, str) or not protocol:
         protocol = _SOURCE_PROTOCOL
