@@ -34,7 +34,7 @@ def test_timing_json_records_each_test_phase(tmp_path: Path, monkeypatch) -> Non
 
     payload = json.loads(timing.path.read_text(encoding="utf-8"))
     assert payload["exit_code"] == 0
-    assert payload["duration_seconds"] == 0.5
+    assert abs(payload["duration_seconds"] - 0.5) < 1e-9
     assert payload["has_skipped"] is False
     assert payload["reports"][0]["nodeid"] == "test_a.py::test_a"
 
