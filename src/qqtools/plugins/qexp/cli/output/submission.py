@@ -14,7 +14,6 @@ from .primitives import (
     _required,
     _required_mapping,
     _required_sequence,
-    _sanitize,
     _section,
     _sequence,
     _value,
@@ -248,13 +247,6 @@ def _render_submission(result: Mapping[str, Any], presentation: Mapping[str, obj
 
         if error:
             message = _value(error.get("message"))
-            if activation_outcome == "failed":
-                if message.startswith(("project is not registered; run '", "legacy project metadata detected; run '")):
-                    message = message.partition("; run '")[0] + "."
-                elif activation.get("follow_up_command") and message.startswith(
-                    "legacy project metadata detected. Select the released qqtools "
-                ):
-                    message = "legacy project metadata detected."
             if activation_outcome == "failed" and message.endswith(
                 " Run 'qexp admin check --identity' for a read-only diagnosis."
             ):
@@ -281,11 +273,6 @@ def _render_submission(result: Mapping[str, Any], presentation: Mapping[str, obj
                     instruction = "Start the local agent with the command below."
                 case ["project", "register", *_]:
                     instruction = "Register this Project on the local machine runtime with the command below."
-                case ["admin", "migrate", "agent", *_]:
-                    instruction = (
-                        "Select the released qqtools 1.3.35 bridge and migrate this Project's legacy agent "
-                        "registration with the command below. Upgrade to 1.4.0 after verifying the migration."
-                    )
                 case ["init", *_]:
                     instruction = "Resume the pending machine replacement with the command below."
                 case ["admin", "check", "--identity", *_]:

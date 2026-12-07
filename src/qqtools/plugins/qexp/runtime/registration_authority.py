@@ -12,13 +12,13 @@ from typing import Any
 from qqtools.version import __version__
 
 from ..config_types import RootConfig
-from ..layout import load_machine_registration, save_machine_registration
+from ..layout import load_machine_registration, save_machine_registration, validate_project_format
 from ..lease import LeasePolicy, lease_expiry, load_lease_policy, parse_utc
 from .locks import exclusive, machine_lock
 from .paths import machine_registration_path, shared_paths
 from .project_activation import project_activation_transaction
 from .records import utc_now
-from .registration_protocol import RECOVERY_PROTOCOL, validate_registration
+from .registration_protocol import read_registration_envelope, validate_registration
 from .responsibility_store import DurableIO
 from .work_budget import diagnostic_increment, diagnostic_observe_ns
 
@@ -47,7 +47,7 @@ def publish_recovery_registration_locked(
     """
     project_id = registration.get("project_id")
     validate_registration_record(registration, project_id, cfg)
-    if registration.get("recovery_protocol") == RECOVERY_PROTOCOL:
+    if registration["recovery_prepared"]:
         if before_shared_write is not None:
             before_shared_write()
         # Replay must complete the directory barrier after a possibly committed
@@ -59,7 +59,7 @@ def publish_recovery_registration_locked(
         return
     updated = {
         **registration,
-        "recovery_protocol": RECOVERY_PROTOCOL,
+        "recovery_prepared": True,
         "updated_at": utc_now(),
         "client_version": __version__,
     }
@@ -88,6 +88,7 @@ def observe_registration_owner(
     cfg: RootConfig, identity: RegistrationIdentity, *, is_current: Callable[[], bool]
 ) -> str:
     """Read positive shared ownership evidence without local guards or renewal."""
+    validate_project_format(cfg)
     with exclusive(shared_paths(cfg.shared_root)["locks"] / "registrations.lock"):
         with machine_lock(cfg.shared_root, cfg.machine_name):
             if not is_current():
@@ -151,9 +152,10 @@ def registration_write_guard(
     ):
         raise ValueError("renewal_horizon_seconds must be a finite nonnegative number.")
     policy = load_lease_policy(cfg)
+    validate_project_format(cfg)
     with exclusive(shared_paths(cfg.shared_root)["locks"] / "registrations.lock"):
         with machine_lock(cfg.shared_root, cfg.machine_name):
-            raw = load_machine_registration(cfg)
+            raw = read_registration_envelope(cfg)
             record = raw.get("registration") if isinstance(raw, dict) else None
             if not isinstance(record, dict):
                 yield None

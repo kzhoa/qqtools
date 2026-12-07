@@ -295,7 +295,7 @@ def test_unactivated_project_rejects_replacement_before_acceptance(enrolled, cap
     runtime, root, old = enrolled
     path = root / ".qexp" / "schema" / "version.json"
     schema = json.loads(path.read_text())
-    schema["schema"]["required_capabilities"].remove("registration-replacement-v1")
+    schema["schema"]["version"] = 6
     atomic_replace(path, schema)
     registry = runtime.paths["registry"]
     before = registry.read_bytes()
@@ -756,7 +756,7 @@ def test_registration_rejects_unactivated_project_without_a_journal(tmp_path, ca
     cfg = init_shared_root(tmp_path / "project/.qexp", "gpu-1", runtime_root=tmp_path / "runtime")
     schema = cfg.shared_root / "schema/version.json"
     version = read_json(schema)
-    version["schema"]["required_capabilities"].remove(capability)
+    version["schema"]["required_capabilities"].append("unknown-" + capability)
     atomic_replace(schema, version)
     before = {path: path.read_bytes() for path in cfg.shared_root.rglob("*") if path.is_file()}
     with pytest.raises(RuntimeError, match="1[.]3[.]35"):

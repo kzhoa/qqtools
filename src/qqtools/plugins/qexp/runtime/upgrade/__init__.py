@@ -22,7 +22,6 @@ from .framework import (
     project_upgrade_status,
     register_migration,
     upgrade_journal_path,
-    validate_terminal_bridge_journal,
 )
 from .machine import (
     MachineUpgradeBudget,
@@ -31,7 +30,6 @@ from .machine import (
     discover_registered_upgrades,
     inspect_registered_upgrades,
 )
-from .production import UPGRADE_JOURNAL_CAPABILITY
 
 __all__ = [
     "DEFAULT_MIGRATIONS",
@@ -57,7 +55,5 @@ __all__ = [
     "project_upgrade_status",
     "load_upgrade_journal",
     "upgrade_journal_path",
-    "validate_terminal_bridge_journal",
     "register_migration",
-    "UPGRADE_JOURNAL_CAPABILITY",
 ]

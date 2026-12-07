@@ -3,13 +3,14 @@ import json
 import pytest
 
 from qqtools.plugins.qexp.agent.context import MachineRuntime
+from qqtools.plugins.qexp.agent.registration import MachineRegistration
 from qqtools.plugins.qexp.agent.setup import initialize_machine, initialize_project, register_projects
 from qqtools.plugins.qexp.cli.entrypoint import main
 from qqtools.plugins.qexp.commands.task import submit
 from qqtools.plugins.qexp.runtime.paths import attempt_path, machine_registration_path, shared_log_path, task_path
 from qqtools.plugins.qexp.runtime.project_readiness import publish_project_readiness
 from qqtools.plugins.qexp.runtime.records import utc_now
-from qqtools.plugins.qexp.runtime.recovery_admission import _participants
+from qqtools.plugins.qexp.runtime.recovery_admission import inspect_recovery_admission
 from qqtools.plugins.qexp.runtime.registration_authority import RegistrationIdentity
 from qqtools.plugins.qexp.runtime.registration_protocol import reservation_path
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
@@ -49,7 +50,7 @@ def expire(binding):
     return path
 
 
-@pytest.mark.parametrize("journal", ["none", "committed", "uncommitted"])
+@pytest.mark.parametrize("journal", ["none", "committed", "uncommitted", "bridge_snapshot"])
 def test_preview_apply_reconnect(peers, capsys, tmp_path, journal):
     cli, peer, binding = peers
     assert main([*cli, "--plan"]) != 0
@@ -68,10 +69,20 @@ def test_preview_apply_reconnect(peers, capsys, tmp_path, journal):
     path = expire(binding)
     if journal != "none":
         revision, bindings = peer.load_registry()
+        snapshot = read_json(path)
+        if journal == "bridge_snapshot":
+            saved = snapshot["registration"]
+            prepared = saved.pop("recovery_prepared")
+            saved.update(
+                version=3,
+                protocol_version=3,
+                registration_protocol="qexp-registration-replacement-v1+standard-logs",
+                recovery_protocol="qexp-local-responsibility-v1" if prepared else None,
+            )
         peer.registration._save_registration_transaction(
             revision=revision - 1 if journal == "committed" else revision,
             bindings=[] if journal == "committed" else bindings,
-            registrations=[(cfg, None if journal == "committed" else read_json(path))],
+            registrations=[(cfg, None if journal == "committed" else snapshot)],
             machine_records=[(cfg, None)],
         )
     assert main([*cli, "--plan"]) == 0
@@ -92,8 +103,8 @@ def test_preview_apply_reconnect(peers, capsys, tmp_path, journal):
         )
         is None
     )
-    dirs, blockers = _participants(binding.project_id, binding.root_config())
-    assert path.parent not in dirs and not any("peer" in b for b in blockers)
+    admission = inspect_recovery_admission(peer, binding)
+    assert admission["state"] == "retired" and admission["blockers"] == []
     register_projects(peer, [binding.shared_root])
     fresh = peer.resolve_project_binding(binding.shared_root)
     assert fresh.registration_generation != binding.registration_generation
@@ -168,3 +179,65 @@ def test_missing_historical_attempt_invalidates_preview(peers, tmp_path, capsys)
     attempt_path(cfg.shared_root, task.task_id, 1).unlink()
     assert main([*cli, "--apply", plan["plan_id"]]) != 0
     assert main([*cli, "--plan"]) != 0
+
+
+@pytest.mark.parametrize("changed_owner_field", [None, "runtime_instance_id", "runtime_root"])
+def test_interrupted_first_registration_can_recover_after_retirement(
+    tmp_path, monkeypatch, capsys, changed_owner_field
+):
+    project = tmp_path / "project"
+    other = tmp_path / "other"
+    initialize_project(project)
+    initialize_project(other)
+    local = MachineRuntime(tmp_path / "local")
+    peer = MachineRuntime(tmp_path / "peer")
+    initialize_machine(local, "local")
+    initialize_machine(peer, "peer")
+    register_projects(local, [project])
+
+    def crash(*args, **kwargs):
+        raise RuntimeError("simulated crash before local registry commit")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(MachineRegistration, "save_registry_locked", crash)
+        result = register_projects(peer, [project])
+        assert "simulated crash" in result["projects"][0]["reason"]
+    path = machine_registration_path(project / ".qexp", "peer")
+    record = read_json(path)
+    record["registration"]["eligibility_expires_at"] = "2000-01-01T00:00:00Z"
+    atomic_replace(path, record)
+    cli = [
+        "--machine-runtime-root",
+        str(local.root),
+        "admin",
+        "machine",
+        "retire",
+        str(project),
+        "--machine",
+        "peer",
+        "--json",
+    ]
+    assert main([*cli, "--plan"]) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert main([*cli, "--apply", plan["plan_id"]]) == 0
+    assert read_json(path)["registration"]["state"] == "retired"
+    if changed_owner_field is not None:
+        record = read_json(path)
+        record["registration"][changed_owner_field] = (
+            "/another/runtime" if changed_owner_field == "runtime_root" else "another-runtime-id"
+        )
+        atomic_replace(path, record)
+    retired_bytes = path.read_bytes()
+    machine_file = path.parent / "machine.json"
+    machine_bytes = machine_file.read_bytes()
+    journal_bytes = peer.paths["registration_transaction"].read_bytes()
+    result = register_projects(peer, [other])
+    assert path.read_bytes() == retired_bytes
+    assert machine_file.read_bytes() == machine_bytes
+    if changed_owner_field is not None:
+        assert result["projects"][0]["status"] == "conflicting"
+        assert "cannot verify retired transaction identity" in result["projects"][0]["reason"]
+        assert peer.paths["registration_transaction"].read_bytes() == journal_bytes
+        return
+    assert result["projects"][0]["status"] == "registered", result["projects"][0].get("reason")
+    assert not peer.paths["registration_transaction"].exists()

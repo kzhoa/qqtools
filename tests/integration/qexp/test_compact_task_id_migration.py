@@ -10,15 +10,54 @@ from qqtools.plugins.qexp.layout import load_root_config
 from qqtools.plugins.qexp.runtime import submission_plan
 from qqtools.plugins.qexp.runtime.dependencies import is_committed_submission_task
 from qqtools.plugins.qexp.runtime.dependency_projection import projected_dependents
-from qqtools.plugins.qexp.runtime.paths import submission_path, task_path
-from qqtools.plugins.qexp.runtime.protocol_compatibility import COMPACT_TASK_ID_CAPABILITY
+from qqtools.plugins.qexp.runtime.paths import ready_state_path, submission_path, task_path
 from qqtools.plugins.qexp.runtime.records import COMPACT_TASK_ID_PATTERN
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
 from qqtools.plugins.qexp.runtime.submission import submit_specs
 from qqtools.plugins.qexp.runtime.tasks import load_task
+from qqtools.plugins.qexp.task_id_migration import COMPACT_TASK_ID_CAPABILITY
 from qqtools.plugins.qexp.task_live_progress import disabled_live_progress_selection, read_task_live_progress
 
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
+
+
+def _bridge_schema(cfg):
+    import hashlib
+
+    from qqtools.plugins.qexp.task_id_migration import SUPPORTED_REQUIRED_CAPABILITIES
+
+    path = cfg.shared_root / "schema/version.json"
+    schema = read_json(path)
+    schema["schema"].update(
+        version=6,
+        minimum_reader_version=6,
+        required_capabilities=sorted(SUPPORTED_REQUIRED_CAPABILITIES),
+        writer_capabilities=["ready-v1", "ready-v2"],
+    )
+    atomic_replace(path, schema)
+    base = dict(
+        schema["schema"],
+        writer_capabilities=["ready-v1"],
+        required_capabilities=["cpu-lane-v1", "group-ready-members-v1", "task-dependencies-v1"],
+    )
+    digest = hashlib.sha256(json.dumps({"schema": base}, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    from qqtools.plugins.qexp.runtime.paths import shared_paths
+
+    atomic_replace(
+        shared_paths(cfg.shared_root)["upgrade"] / "protocol-manifest.json",
+        {
+            "upgrade_protocol_manifest": {
+                "version": 1,
+                "capability": "upgrade-journal-v1",
+                "source_protocol": "schema-6",
+                "protocol": "metadata:upgrade-journal-v1",
+                "target_protocol": "metadata:upgrade-journal-v1",
+                "schema_digest": digest,
+            }
+        },
+    )
+
+    return schema
 
 
 def _legacy(tmp_path, monkeypatch):
@@ -28,7 +67,7 @@ def _legacy(tmp_path, monkeypatch):
         first = submit_specs(cfg, [{"command": ["true"], "live_progress": True}], idempotency_key="old")[0]
     second = submit(cfg, ["true"], depends_on_task_ids=[first.task_id])
     schema = cfg.shared_root / "schema/version.json"
-    doc = read_json(schema)
+    doc = _bridge_schema(cfg)
     doc["schema"]["required_capabilities"].remove(COMPACT_TASK_ID_CAPABILITY)
     atomic_replace(schema, doc)
     return cfg, first, second
@@ -44,9 +83,62 @@ def _apply(cfg):
     )
 
 
+@pytest.mark.parametrize(
+    ("damage", "capability_to_remove"),
+    [
+        ("missing_claims", COMPACT_TASK_ID_CAPABILITY),
+        ("missing_claims", None),
+        ("old_writer", migration.DASHBOARD_CAPABILITY),
+        ("old_writer", None),
+    ],
+)
+def test_cutover_checks_layout_and_retained_writer_before_mutation(tmp_path, damage, capability_to_remove):
+    cfg = init_shared_root(tmp_path / ".qexp", "host", runtime_root=tmp_path / "rt")
+    root = cfg.shared_root
+    schema = _bridge_schema(cfg)
+    if capability_to_remove:
+        schema["schema"]["required_capabilities"].remove(capability_to_remove)
+        atomic_replace(root / "schema/version.json", schema)
+
+    if damage == "missing_claims":
+        (root / "claims").rename(tmp_path / "saved-claims")
+        expected = "claims"
+    else:
+        path = ready_state_path(root)
+        original = read_json(path)
+        stale = read_json(path)
+        stale["ready_index"]["writer_capability"] = "ready-v1"
+        atomic_replace(path, stale)
+        expected = str(path)
+
+    def contents():
+        return {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+    before = contents()
+    for dry_run in (True, False):
+        with pytest.raises(RuntimeError) as failure:
+            migration.migrate(
+                root,
+                dry_run=dry_run,
+                exclusive_storage=True,
+                machines_drained=True,
+                machine_runtime_root=tmp_path / "local-machine",
+            )
+        assert expected in str(failure.value)
+        assert contents() == before
+
+    if damage == "missing_claims":
+        (tmp_path / "saved-claims").rename(root / "claims")
+    else:
+        atomic_replace(path, original)
+    assert _apply(cfg)["state"] == "completed"
+    reopened = load_root_config(root, "host", cfg.runtime_root, require_initialized=True)
+    assert load_task(reopened, submit(reopened, ["true"]).task_id).state["projection"] == "queued"
+
+
 def test_interrupted_cutover_preserves_edges_and_retires_replay_keys(tmp_path, monkeypatch):
     cfg, first, second = _legacy(tmp_path, monkeypatch)
-    with pytest.raises(RuntimeError, match="offline Task ID migration"):
+    with pytest.raises(RuntimeError, match="expected schema 7"):
         load_root_config(cfg.shared_root, "host", require_initialized=True)
     with monkeypatch.context() as patch:
 
@@ -58,7 +150,7 @@ def test_interrupted_cutover_preserves_edges_and_retires_replay_keys(tmp_path, m
             _apply(cfg)
     work = cfg.shared_root / "upgrades/task-id-v140"
     mapping = read_json(work / "rename_map.json")
-    with pytest.raises(RuntimeError, match="task_id_v140_migrating"):
+    with pytest.raises(RuntimeError, match="expected schema 7"):
         submit(cfg, ["true"])
     assert _apply(cfg)["state"] == "completed"
     new_id = mapping[first.task_id]
@@ -126,7 +218,7 @@ def test_resume_rebuild_keeps_invalid_live_progress_disabled(tmp_path, monkeypat
         patch.setattr(migration, "admission_baseline", stop)
         with pytest.raises(InterruptedError):
             _apply(cfg)
-    with pytest.raises(RuntimeError, match="task_id_v140_migrating"):
+    with pytest.raises(RuntimeError, match="expected schema 7"):
         submit(cfg, ["true"])
 
     with pytest.warns(RuntimeWarning, match="Submission live-progress selection is disabled"):
@@ -190,7 +282,7 @@ def test_resume_after_log_move_preserves_attempt_bytes_and_group_membership(tmp_
     attempt.process.update({"log_references": [str(path)], "log_path": str(path)})
     atomic_replace(attempt_path(cfg.shared_root, task.task_id, 1), attempt.to_dict())
     schema = cfg.shared_root / "schema/version.json"
-    doc = read_json(schema)
+    doc = _bridge_schema(cfg)
     doc["schema"]["required_capabilities"].remove(COMPACT_TASK_ID_CAPABILITY)
     atomic_replace(schema, doc)
     with monkeypatch.context() as patch:
@@ -232,7 +324,7 @@ def test_completed_group_cancellation_and_cleanup_keep_membership_slots(tmp_path
     finish_group_cancel(cfg, "work", op)
     assert clean(cfg, task_id=first.task_id)["outcome"] == "completed"
     schema = cfg.shared_root / "schema/version.json"
-    doc = read_json(schema)
+    doc = _bridge_schema(cfg)
     doc["schema"]["required_capabilities"].remove(COMPACT_TASK_ID_CAPABILITY)
     atomic_replace(schema, doc)
     assert _apply(cfg)["state"] == "completed"
@@ -269,13 +361,13 @@ def test_dry_run_and_live_admission_fail_closed(tmp_path, monkeypatch):
         check=True,
     )
     assert json.loads(preview.stdout) == {"state": "ready", "renames": 1}
-    with pytest.raises(RuntimeError, match="offline Task ID migration"):
+    with pytest.raises(RuntimeError, match="expected schema 7"):
         load_root_config(cfg.shared_root, "host")
     with pytest.raises(ValueError, match="exclusive"):
         migration.migrate(cfg.project_root, dry_run=False, machine_runtime_root=runtime.root)
     registered = register_projects(runtime, [cfg.project_root])["projects"][0]
     assert registered["status"] != "registered"
-    assert "offline Task ID migration" in str(registered)
+    assert "expected schema 7" in str(registered)
     assert schema_path.read_bytes() == schema_bytes
     assert task_path(cfg.shared_root, first.task_id).read_bytes() == original
     assert not (cfg.shared_root / "upgrades/task-id-v140").exists()
@@ -298,7 +390,7 @@ def test_resume_refuses_a_map_that_disagrees_with_staged_truth(tmp_path, monkeyp
     with pytest.raises(ValueError, match="rename map"):
         _apply(cfg)
     assert (work / "source/tasks" / f"{first.task_id}.json").read_bytes() == original
-    with pytest.raises(RuntimeError, match="task_id_v140_migrating"):
+    with pytest.raises(RuntimeError, match="expected schema 7"):
         load_root_config(cfg.shared_root, "host")
 
 
@@ -320,7 +412,7 @@ def test_tombstones_reserve_compact_ids_and_retire_legacy_keys(tmp_path, monkeyp
         cancel(cfg, task.task_id)
         clean(cfg, task_id=task.task_id)
     schema_path = cfg.shared_root / "schema/version.json"
-    schema = read_json(schema_path)
+    schema = _bridge_schema(cfg)
     schema["schema"]["required_capabilities"].remove(COMPACT_TASK_ID_CAPABILITY)
     atomic_replace(schema_path, schema)
     ids = iter(["000000000001", "000000000002"])
@@ -337,7 +429,7 @@ def test_tombstones_reserve_compact_ids_and_retire_legacy_keys(tmp_path, monkeyp
 def test_dashboard_only_upgrade_preserves_post_cutover_replay(tmp_path, monkeypatch):
     from qqtools.plugins.qexp import observer
     from qqtools.plugins.qexp.runtime.observation import projection
-    from qqtools.plugins.qexp.runtime.protocol_compatibility import DASHBOARD_CAPABILITY
+    from qqtools.plugins.qexp.task_id_migration import DASHBOARD_CAPABILITY
 
     cfg, first, _ = _legacy(tmp_path, monkeypatch)
     assert _apply(cfg)["state"] == "completed"
@@ -348,7 +440,7 @@ def test_dashboard_only_upgrade_preserves_post_cutover_replay(tmp_path, monkeypa
     operation = submission_path(root, task.submission_operation_id)
     before = operation.read_bytes()
     schema_path = root / "schema/version.json"
-    schema = read_json(schema_path)
+    schema = _bridge_schema(cfg)
     schema["schema"]["required_capabilities"].remove(DASHBOARD_CAPABILITY)
     atomic_replace(schema_path, schema)
     path = task_path(root, task.task_id)
@@ -367,10 +459,10 @@ def test_dashboard_only_upgrade_preserves_post_cutover_replay(tmp_path, monkeypa
         raise InterruptedError("before capability publication")
 
     with monkeypatch.context() as patch:
-        patch.setattr(migration, "_publish_cutover", interrupt)
+        patch.setattr(migration, "_finish_cutover", interrupt)
         with pytest.raises(InterruptedError):
             _apply(cfg)
-    with pytest.raises(RuntimeError, match="task_observation_dashboard_migrating"):
+    with pytest.raises(RuntimeError, match="expected schema 7"):
         submit(cfg, ["true"])
     assert (
         migration.migrate(cfg.project_root, dry_run=True, machine_runtime_root=tmp_path / "rt")["state"]
@@ -378,9 +470,8 @@ def test_dashboard_only_upgrade_preserves_post_cutover_replay(tmp_path, monkeypa
     )
     assert _apply(cfg)["state"] == "completed"
     assert _apply(cfg)["state"] == "current"
-    assert {COMPACT_TASK_ID_CAPABILITY, DASHBOARD_CAPABILITY} <= set(
-        read_json(schema_path)["schema"]["required_capabilities"]
-    )
+    assert read_json(schema_path)["schema"]["version"] == 7
+    assert read_json(schema_path)["schema"]["required_capabilities"] == []
     assert rename_path.read_bytes() == mapping
     assert operation.read_bytes() == before
     assert load_task(cfg, task.task_id).state["phase_changed_at"] == doc["meta"]["updated_at"]
@@ -393,14 +484,14 @@ def test_dashboard_only_upgrade_preserves_post_cutover_replay(tmp_path, monkeypa
 @pytest.mark.parametrize("already_compact", [False, True])
 def test_migration_requires_pending_group_activity_to_drain(tmp_path, already_compact):
     from qqtools.plugins.qexp.runtime.group_activity import record_group_task_activity
-    from qqtools.plugins.qexp.runtime.protocol_compatibility import DASHBOARD_CAPABILITY
+    from qqtools.plugins.qexp.task_id_migration import DASHBOARD_CAPABILITY
 
     cfg = init_shared_root(tmp_path / ".qexp", "host", runtime_root=tmp_path / "rt")
     task = submit(cfg, ["true"], group="work")
     with pytest.raises(InterruptedError), record_group_task_activity(cfg, task):
         raise InterruptedError
     schema_path = cfg.shared_root / "schema/version.json"
-    schema = read_json(schema_path)
+    schema = _bridge_schema(cfg)
     caps = schema["schema"]["required_capabilities"]
     caps.remove(DASHBOARD_CAPABILITY)
     if not already_compact:
@@ -441,7 +532,7 @@ def test_retry_retires_orphan_for_cutover(tmp_path, monkeypatch, has_successor):
 
     path = cfg.shared_root / "schema/version.json"
     original = read_json(path)
-    legacy = read_json(path)
+    legacy = _bridge_schema(cfg)
     legacy["schema"]["required_capabilities"].remove(COMPACT_TASK_ID_CAPABILITY)
     atomic_replace(path, legacy)
     with pytest.raises(ValueError, match="Unresolved Attempt"):
@@ -499,3 +590,146 @@ def test_progress_errors_precede_migration_fence(tmp_path, monkeypatch, channel,
     assert _apply(cfg)["state"] == "completed"
     new = read_json(root / "upgrades/task-id-v140/rename_map.json")[first.task_id]
     assert read_json(root / channel / new / path.name) == {"task_id": new, "update_id": 42}
+
+
+def _registered_bridge(tmp_path):
+    from qqtools.plugins.qexp.layout import project_id
+    from qqtools.plugins.qexp.runtime.records import utc_now
+
+    cfg = init_shared_root(tmp_path / ".qexp", "host", runtime_root=tmp_path / "rt")
+    schema = _bridge_schema(cfg)
+    schema["schema"]["required_capabilities"].remove("idle-job-activation-writers-v1")
+    atomic_replace(cfg.shared_root / "schema/version.json", schema)
+    for name, state in (("host", "eligible"), ("peer", "retired")):
+        directory = cfg.shared_root / "machines" / name
+        metadata = read_json(cfg.shared_root / "machines/host/machine.json")
+        metadata["machine"]["machine_name"] = name
+        atomic_replace(directory / "machine.json", metadata)
+        record = {
+            "generation": name,
+            "project_id": project_id(cfg.shared_root),
+            "shared_root": str(cfg.shared_root),
+            "machine_name": name,
+            "runtime_instance_id": name,
+            "runtime_root": str(tmp_path / name),
+            "state": state,
+            "eligibility_expires_at": utc_now(),
+            "version": 3,
+            "protocol_version": 3,
+            "registration_protocol": "qexp-registration-replacement-v1+standard-logs",
+        }
+        if state == "eligible":
+            record["recovery_protocol"] = "qexp-local-responsibility-v1"
+        else:
+            record.update(
+                retired_at=utc_now(), retired_by_machine="host", retired_reason="offline", retired_generation=name
+            )
+        atomic_replace(directory / "registration.json", {"registration": record})
+    return cfg
+
+
+@pytest.mark.parametrize("interrupt_at", ["peer", "schema", "cleanup"])
+def test_registration_cutover_resumes_from_durable_checkpoint(tmp_path, monkeypatch, interrupt_at):
+    cfg = _registered_bridge(tmp_path)
+    root = cfg.shared_root
+    journal = root / "upgrades/task-id-v140/journal.json"
+    schema = root / "schema/version.json"
+    peer = root / "machines/peer/registration.json"
+    original = read_json(peer)["registration"]
+    replace = migration.atomic_replace
+
+    def interrupt(path, doc):
+        if interrupt_at == "peer" and path == peer:
+            raise InterruptedError
+        replace(path, doc)
+        if (interrupt_at == "schema" and path == schema and doc["schema"]["version"] == 7) or (
+            interrupt_at == "cleanup" and path == journal and doc["phase"] == "cleanup_legacy_artifacts"
+        ):
+            raise InterruptedError
+
+    with monkeypatch.context() as fault:
+        fault.setattr(migration, "atomic_replace", interrupt)
+        with pytest.raises(InterruptedError):
+            _apply(cfg)
+    assert read_json(journal)["phase"] == (
+        "cleanup_legacy_artifacts" if interrupt_at == "cleanup" else "verified_for_cutover"
+    )
+    if interrupt_at != "peer":
+
+        def unexpected(*args):
+            pytest.fail("committed Project advanced the idle checkpoint again")
+
+        monkeypatch.setattr(migration, "project_activation_transaction", unexpected)
+        peer_inode = peer.stat().st_ino
+    assert _apply(cfg)["state"] == "completed"
+    if interrupt_at != "peer":
+        assert peer.stat().st_ino == peer_inode
+    after = read_json(peer)["registration"]
+    assert after["recovery_prepared"] is False
+    assert all(after[key] == original[key] for key in original if key.startswith("retired_"))
+    assert after["version"] == 1
+    with monkeypatch.context() as fault:
+        fault.setattr(migration, "atomic_replace", lambda *_: pytest.fail("current Project was rewritten"))
+        assert _apply(cfg) == {"state": "current"}
+
+
+def test_unprepared_eligible_peer_blocks_before_first_write(tmp_path):
+    cfg = _registered_bridge(tmp_path)
+    path = cfg.shared_root / "machines/host/registration.json"
+    document = read_json(path)
+    del document["registration"]["recovery_protocol"]
+    atomic_replace(path, document)
+
+    def contents():
+        return {p: p.read_bytes() for p in cfg.shared_root.rglob("*") if p.is_file()}
+
+    before = contents()
+    with pytest.raises(ValueError, match="registration_not_prepared:host"):
+        _apply(cfg)
+    assert contents() == before
+
+
+@pytest.mark.parametrize("machine", ["host", "peer"])
+def test_registration_drift_stops_cutover_before_any_more_writes(tmp_path, monkeypatch, machine):
+    cfg = _registered_bridge(tmp_path)
+    root = cfg.shared_root
+    write = migration.atomic_replace
+
+    def interrupt(path, value):
+        if path == root / "machines/peer/registration.json":
+            raise InterruptedError
+        write(path, value)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(migration, "atomic_replace", interrupt)
+        with pytest.raises(InterruptedError):
+            _apply(cfg)
+    path = root / "machines" / machine / "registration.json"
+    value = read_json(path)
+    value["registration"]["runtime_instance_id"] = "changed"
+    atomic_replace(path, value)
+    before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    with pytest.raises(ValueError, match="changed since verified"):
+        _apply(cfg)
+    assert before == {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+
+def test_empty_bridge_without_first_group_service_enrollment(tmp_path):
+    from shutil import rmtree
+
+    from qqtools.plugins.qexp.layout import validate_root_contract
+    from qqtools.plugins.qexp.runtime.group_discovery import activation, locator
+
+    cfg = _registered_bridge(tmp_path)
+    root = cfg.shared_root
+    path = root / "schema/version.json"
+    doc = read_json(path)
+    doc["schema"]["required_capabilities"].remove("group-service-v1")
+    atomic_replace(path, doc)
+    activation.activation_path(root).unlink()
+    rmtree(locator.group_service_root(root))
+    assert migration.migrate(root, dry_run=True, machine_runtime_root=tmp_path / "admin")["state"] == "ready"
+    assert not activation.activation_path(root).exists()
+    assert _apply(cfg)["state"] == "completed"
+    validate_root_contract(cfg)
+    assert activation.is_group_service_active(root)

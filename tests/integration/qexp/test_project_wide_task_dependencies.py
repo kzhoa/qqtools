@@ -55,10 +55,7 @@ def test_fresh_root_enables_project_dependencies_and_empty_projection(tmp_path: 
     cfg = _config(tmp_path)
     schema = read_json(cfg.shared_root / "schema" / "version.json")["schema"]
 
-    assert "task-dependencies-v1" in schema["required_capabilities"]
-    assert "task-dependencies-v2" in schema["required_capabilities"]
-    state = read_json(cfg.shared_root / "indexes" / "task-dependencies" / "state.json")
-    assert state["dependency_projection"]["state"] == "active"
+    assert schema["version"] == 7 and schema["required_capabilities"] == []
 
 
 def test_cross_group_dependency_waits_then_becomes_claimable(tmp_path: Path) -> None:
@@ -252,19 +249,14 @@ def test_project_local_missing_dependency_does_not_search_another_root(tmp_path:
         )
 
 
-def test_process_without_v2_capability_rejects_root_before_mutation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from qqtools.plugins.qexp import layout
-
+def test_unknown_dependency_protocol_rejects_root_before_mutation(tmp_path: Path) -> None:
     cfg = _config(tmp_path)
-    monkeypatch.setattr(
-        layout,
-        "SUPPORTED_REQUIRED_CAPABILITIES",
-        layout.SUPPORTED_REQUIRED_CAPABILITIES - {"task-dependencies-v2"},
-    )
+    path = cfg.shared_root / "schema/version.json"
+    doc = read_json(path)
+    doc["schema"]["required_capabilities"] = ["future-dependency-protocol"]
+    atomic_replace(path, doc)
 
-    with pytest.raises(RuntimeError, match="unsupported capabilities: task-dependencies-v2"):
+    with pytest.raises(RuntimeError, match="expected schema 7"):
         submit(cfg, ["echo", "old-writer"], task_id="dwrter04cf00", working_dir=tmp_path)
 
     assert not (cfg.shared_root / "tasks" / "dwrter04cf00.json").exists()

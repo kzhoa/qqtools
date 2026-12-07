@@ -22,10 +22,9 @@ from ..layout import (
 from ..lease import lease_expiry, load_lease_policy
 from ..machine_config import MACHINE_AGENT_RUNTIME
 from ..runtime.paths import shared_paths
-from ..runtime.protocol_compatibility import REGISTRATION_REPLACEMENT_CAPABILITY
+from ..runtime.project_format import validate_project_schema
 from ..runtime.records import utc_now
 from ..runtime.registration_protocol import (
-    REGISTRATION_PROTOCOL,
     TARGET_REGISTRATION_VERSION,
     _read_protocol_record,
     assert_name_unreserved,
@@ -222,10 +221,8 @@ def _project_capability_active(root: Path) -> bool:
         schema = read_json(schema_path).get("schema")
     except (OSError, ValueError, TypeError, KeyError) as exc:
         raise ReplacementOperationalError("Project schema capability state is unavailable.") from exc
-    capabilities = schema.get("required_capabilities") if isinstance(schema, dict) else None
-    if not isinstance(capabilities, list) or not all(isinstance(item, str) for item in capabilities):
-        raise ReplacementOperationalError("Project schema capability state is malformed.")
-    return REGISTRATION_REPLACEMENT_CAPABILITY in capabilities
+    validate_project_schema(schema)
+    return True
 
 
 def _identity(root: Path) -> str:
@@ -549,9 +546,7 @@ def _target_registration(runtime: Any, intent: dict[str, Any], target_cfg: RootC
         "shared_root": intent["shared_root"],
         "machine_name": intent["requested_machine_name"],
         "generation": intent["target_generation"],
-        "protocol_version": TARGET_REGISTRATION_VERSION,
-        "registration_protocol": REGISTRATION_PROTOCOL,
-        "recovery_protocol": None,
+        "recovery_prepared": False,
         "client_version": __version__,
         "runtime_instance_id": intent["runtime_id"],
         "runtime_root": intent["runtime_root"],

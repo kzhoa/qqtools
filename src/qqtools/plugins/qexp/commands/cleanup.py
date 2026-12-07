@@ -31,7 +31,7 @@ from ..runtime.progress import cleanup_local_progress
 from ..runtime.progress_cleanup_v3 import cleanup_local_progress_v3
 from ..runtime.progress_v2 import cleanup_local_progress_v2
 from ..runtime.ready import retire_current_ready_generation
-from ..runtime.records import SCHEMA_VERSION, AttemptRecord, TaskRecord, new_id, utc_now
+from ..runtime.records import RECORD_SCHEMA_VERSION, AttemptRecord, TaskRecord, new_id, utc_now
 from ..runtime.responsibility_capture import capture_cleanup_guard, cleanup_runtime_guard
 from ..runtime.store import atomic_replace, iter_json, read_json
 from ..runtime.tasks import load_task, save_task
@@ -146,7 +146,7 @@ def _start_cleanup_operation(cfg: RootConfig, task: TaskRecord) -> dict[str, Any
     now = utc_now()
     operation = {
         "meta": {
-            "schema_version": SCHEMA_VERSION,
+            "schema_version": RECORD_SCHEMA_VERSION,
             "revision": 1,
             "created_at": now,
             "updated_at": now,

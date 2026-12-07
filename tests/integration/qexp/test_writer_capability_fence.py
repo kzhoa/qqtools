@@ -52,10 +52,8 @@ def test_cached_task_writer_rejects_before_entering_authority_section(cfg, is_na
     path = task_path(cfg.shared_root, task.task_id)
     original = path.read_bytes()
     if not is_narrow:
-        schema_path = cfg.shared_root / "schema" / "version.json"
-        schema = read_json(schema_path)
-        schema["schema"]["required_capabilities"].remove("group-ready-members-v1")
-        atomic_replace(schema_path, schema)
+        member_state = cfg.shared_root / "indexes/ready/group-members/state.json"
+        member_state.unlink()
     install_gate(cfg, gate)
     has_entered = False
     with pytest.raises(RuntimeError, match="capabilit"):
@@ -96,7 +94,7 @@ def test_ungrouped_submission_rechecks_after_waiting_for_schema_fence(cfg, monke
         thread.join(5)
     assert not thread.is_alive()
     assert len(outcomes) == 1 and isinstance(outcomes[0], RuntimeError), outcomes
-    assert ("unsupported capabilities" if gate == "required" else "ordinary mutation is disabled") in str(outcomes[0])
+    assert ("expected schema 7" if gate == "required" else "ordinary mutation is disabled") in str(outcomes[0])
     assert not list((cfg.shared_root / "tasks").glob("*.json"))
 
 

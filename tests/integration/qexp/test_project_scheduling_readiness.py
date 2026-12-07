@@ -14,6 +14,7 @@ from qqtools.plugins.qexp.runtime.paths import shared_paths
 from qqtools.plugins.qexp.runtime.project_activation_consumers import register_consumer, retire_consumer
 from qqtools.plugins.qexp.runtime.records import utc_now
 from qqtools.plugins.qexp.runtime.registration_authority import RegistrationIdentity
+from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
 
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
 
@@ -43,7 +44,10 @@ def retired(tmp_path):
 
 def test_prebridge_project_is_unchanged_by_readiness_publication(retired):
     _, cfg, identity = retired
-    (cfg.shared_root / "schema/attempt-log-readiness.json").unlink()
+    schema_path = cfg.shared_root / "schema/version.json"
+    schema = read_json(schema_path)
+    schema["schema"]["version"] = 6
+    atomic_replace(schema_path, schema)
 
     def snapshot():
         return {p.relative_to(cfg.shared_root): p.lstat().st_mtime_ns for p in cfg.shared_root.rglob("*")}

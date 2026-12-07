@@ -32,10 +32,10 @@ pytestmark = pytest.mark.integration
 class _OnlinePlugin(MigrationPlugin):
     spec = MigrationSpec(
         name="test-online",
-        source_protocol="schema-6",
-        target_protocol="schema-6-online",
-        compatible_readers=("schema-6", "schema-6-online"),
-        compatible_writers=("schema-6", "schema-6-online"),
+        source_protocol="schema-7",
+        target_protocol="schema-7-online",
+        compatible_readers=("schema-7", "schema-7-online"),
+        compatible_writers=("schema-7", "schema-7-online"),
         phases=("expansion", "backfill", "audit", "activation"),
         work_budget=2,
     )
@@ -384,15 +384,15 @@ def test_pause_intent_survives_a_busy_coordinator(tmp_path: Path) -> None:
 
 def test_registry_sorts_dependencies_and_rejects_cycles() -> None:
     class Z(MigrationPlugin):
-        spec = MigrationSpec("z", "schema-6", "z", ("schema-6",), ("schema-6",))
+        spec = MigrationSpec("z", "schema-7", "z", ("schema-7",), ("schema-7",))
 
     class A(MigrationPlugin):
-        spec = MigrationSpec("a", "schema-6", "a", ("schema-6",), ("schema-6",), dependencies=("z",))
+        spec = MigrationSpec("a", "schema-7", "a", ("schema-7",), ("schema-7",), dependencies=("z",))
 
     assert [plugin.spec.name for plugin in MigrationRegistry([A(), Z()]).values()] == ["z", "a"]
 
     class Loop(MigrationPlugin):
-        spec = MigrationSpec("loop", "schema-6", "loop", ("schema-6",), ("schema-6",), dependencies=("loop",))
+        spec = MigrationSpec("loop", "schema-7", "loop", ("schema-7",), ("schema-7",), dependencies=("loop",))
 
     with pytest.raises(ValueError, match="itself"):
         MigrationRegistry([Loop()])
@@ -404,10 +404,10 @@ def test_repair_snapshot_write_cannot_exceed_migration_io_budget(tmp_path: Path)
     class OversizedRepairSnapshot(MigrationPlugin):
         spec = MigrationSpec(
             "oversized-repair-snapshot",
-            "schema-6",
+            "schema-7",
             "oversized-repair-snapshot",
-            ("schema-6",),
-            ("schema-6",),
+            ("schema-7",),
+            ("schema-7",),
             max_io_bytes_per_slice=32,
         )
 
@@ -452,10 +452,10 @@ def test_upgrade_storage_rejects_actual_json_write_over_io_budget(tmp_path: Path
     class OverIoBudget(MigrationPlugin):
         spec = MigrationSpec(
             "over-io-budget",
-            "schema-6",
+            "schema-7",
             "over-io-budget",
-            ("schema-6",),
-            ("schema-6",),
+            ("schema-7",),
+            ("schema-7",),
             max_io_bytes_per_slice=32,
         )
 
@@ -480,10 +480,10 @@ def test_phase_cannot_bypass_storage_budget_with_global_json_store(tmp_path: Pat
     class BypassStorage(MigrationPlugin):
         spec = MigrationSpec(
             "bypass-storage",
-            "schema-6",
+            "schema-7",
             "bypass-storage",
-            ("schema-6",),
-            ("schema-6",),
+            ("schema-7",),
+            ("schema-7",),
             max_io_bytes_per_slice=32,
         )
 
@@ -506,10 +506,10 @@ def test_activation_predicate_cannot_bypass_storage_budget(tmp_path: Path) -> No
     class PredicateBypass(MigrationPlugin):
         spec = MigrationSpec(
             "predicate-bypass",
-            "schema-6",
+            "schema-7",
             "predicate-bypass",
-            ("schema-6",),
-            ("schema-6",),
+            ("schema-7",),
+            ("schema-7",),
             phases=("audit", "activation"),
         )
 
@@ -537,10 +537,10 @@ def test_phase_result_cannot_exceed_the_declared_record_budget(tmp_path: Path) -
     class OverBudget(MigrationPlugin):
         spec = MigrationSpec(
             "over-budget",
-            "schema-6",
+            "schema-7",
             "over-budget",
-            ("schema-6",),
-            ("schema-6",),
+            ("schema-7",),
+            ("schema-7",),
             work_budget=1,
             max_records_per_slice=1,
         )

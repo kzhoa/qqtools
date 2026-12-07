@@ -308,7 +308,8 @@ def test_agent_start_rejects_a_registered_project_that_becomes_legacy(
     assert main(_invoke(runtime_root, "agent", "start", "--timeout", "0.1", "--format=json")) == 2
     result = _json(capsys)
     assert result["ready"] is False
-    assert result["projects"][0]["reason"] == "legacy_project_requires_migration"
+    assert result["projects"][0]["reason"] == "invalid"
+    assert "expected schema 7" in result["projects"][0]["error"]
 
 
 def test_detachment_archives_unsettled_evidence_without_shared_mutation(

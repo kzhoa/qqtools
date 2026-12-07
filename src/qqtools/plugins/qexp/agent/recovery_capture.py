@@ -10,12 +10,10 @@ from enum import Enum
 from pathlib import Path
 
 from ..config_types import RootConfig
-from ..layout import LOCAL_RECOVERY_CAPABILITY
+from ..layout import validate_project_format
 from ..runtime.authority_scan import is_path_present
 from ..runtime.group_namespace import activate_group_authority_locked
 from ..runtime.locks import exclusive, schema_lock
-from ..runtime.paths import shared_paths
-from ..runtime.registration_protocol import RECOVERY_PROTOCOL
 from ..runtime.responsibility import responsibility_root
 from ..runtime.responsibility_backfill import ResponsibilityBackfill
 from ..runtime.responsibility_capture import CAPTURE_BYTES, CAPTURE_FILE, GENERATION_FILE, is_same_capture_owner
@@ -153,17 +151,13 @@ class RecoveryCapture:
                 if not registered or binding not in runtime.load_registry()[1]:
                     raise Conflict("capture binding changed")
                 with runtime.binding_write_guard(binding) as eligible:
-                    if not eligible or runtime.registration_status(binding)["recovery_protocol"] != RECOVERY_PROTOCOL:
+                    if not eligible or runtime.registration_status(binding)["recovery_prepared"] is not True:
                         raise Conflict("capture registration is not prepared")
                     cfg = replace(binding.root_config(), runtime_root=self.root)
                     with schema_lock(cfg.shared_root, blocking=False) as acquired:
                         if not acquired:
                             raise Conflict("capture admission schema is busy")
-                        capabilities = read_json(shared_paths(cfg.shared_root)["schema"] / "version.json")["schema"][
-                            "required_capabilities"
-                        ]
-                        if LOCAL_RECOVERY_CAPABILITY not in capabilities:
-                            raise Unavailable("capture requires the shared admission fence")
+                        validate_project_format(cfg)
                         yield cfg
 
     def _begin(self) -> None:

@@ -18,7 +18,6 @@ from qqtools.plugins.qexp.runtime import recovery_admission, registration_author
 from qqtools.plugins.qexp.runtime.locks import schema_lock
 from qqtools.plugins.qexp.runtime.responsibility_store import DurableIO
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
-from tests.helpers.qexp.local_responsibility import stage_project_before_recovery_admission
 
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
 
@@ -28,7 +27,6 @@ def case(tmp_path):
     runtime = MachineRuntime(tmp_path / "machine")
     initialize_machine(runtime, "gpu-1")
     cfg = init_shared_root(tmp_path / "project/.qexp", "gpu-1")
-    stage_project_before_recovery_admission(cfg.shared_root)
     binding = runtime.add_binding(cfg.shared_root, cfg.machine_name)
     executor = ProjectIOExecutor(runtime)
     executor.begin_epoch()
@@ -53,10 +51,6 @@ def registration(cfg):
     return read_json(cfg.shared_root / "machines" / cfg.machine_name / "registration.json")["registration"]
 
 
-def capability(cfg):
-    return "local-recovery-v1" in read_json(cfg.shared_root / "schema/version.json")["schema"]["required_capabilities"]
-
-
 @pytest.mark.parametrize("change", ["generation", "instance", "superseded", "invalid", "missing", "expired"])
 def test_recovery_settles_only_positive_superseded_evidence_not_missing_or_invalid_ownership(case, change):
     from qqtools.plugins.qexp.agent.recovery_enrollment import RecoveryEnrollment
@@ -69,7 +63,7 @@ def test_recovery_settles_only_positive_superseded_evidence_not_missing_or_inval
     elif change == "instance":
         record["runtime_instance_id"] = "replacement-instance"
     elif change == "superseded":
-        record["state"] = "superseded"
+        record.update(state="superseded", superseded_by_generation="successor")
     elif change == "invalid":
         record["eligibility_expires_at"] = "not-a-timestamp"
     elif change == "expired":
@@ -84,7 +78,7 @@ def test_recovery_settles_only_positive_superseded_evidence_not_missing_or_inval
     with runtime.registry_guard(), runtime.binding_commit_guard(binding):
         assert executor.start(request.request_id) is not None
         result = consume(executor, request)
-    assert not capability(cfg)
+    assert read_json(cfg.shared_root / "schema/version.json")["schema"]["required_capabilities"] == []
     assert (path.read_bytes() if path.exists() else None) == before
     if change in {"invalid", "missing", "expired"}:
         assert result.evidence.get("state") != "superseded"
@@ -123,10 +117,10 @@ def test_actual_worker_prepares_registration_and_root_while_parent_holds_machine
     assert result.status == "completed"
     assert dict(result.evidence) == {"state": "ready", "registration_prepared": True, "admission_fenced": True}
     current = registration(cfg)
-    assert current["version"] == current["protocol_version"] == 3
+    assert current["version"] == 1
     for key in ("generation", "runtime_root", "runtime_instance_id", "eligibility_expires_at"):
         assert current[key] == original[key]
-    assert capability(cfg)
+    assert read_json(cfg.shared_root / "schema/version.json")["schema"]["required_capabilities"] == []
     assert runtime.paths["registry"].read_bytes() == before
     assert not (runtime.project_paths(binding.project_id)["root"] / "responsibility-writer-capture.json").exists()
 
@@ -143,7 +137,7 @@ def test_valid_registration_journal_is_rolled_back_before_recovery_preparation(c
         machine_records=[(cfg, original_machine)],
     )
     changed = read_json(cfg.shared_root / "machines" / cfg.machine_name / "registration.json")
-    changed["registration"]["state"] = "superseded"
+    changed["registration"].update(state="superseded", superseded_by_generation="successor")
     atomic_replace(cfg.shared_root / "machines" / cfg.machine_name / "registration.json", changed)
 
     request = executor.prepare_recovery_admission(binding, revision)
@@ -183,7 +177,7 @@ def test_registration_rollback_epoch_loss_retains_journal_for_exact_replay(case,
         machine_records=[(cfg, load_machine_record(cfg))],
     )
     changed = read_json(cfg.shared_root / "machines" / cfg.machine_name / "registration.json")
-    changed["registration"]["state"] = "superseded"
+    changed["registration"].update(state="superseded", superseded_by_generation="successor")
     atomic_replace(cfg.shared_root / "machines" / cfg.machine_name / "registration.json", changed)
     original_rollback = MachineRegistration.rollback_pending_locked
 
@@ -224,7 +218,7 @@ def test_local_pending_migration_defers_without_shared_writes(case):
     result = consume(executor, request)
     assert dict(result.evidence) == {"state": "waiting", "registration_prepared": False, "admission_fenced": False}
     assert registration(cfg) == original
-    assert not capability(cfg)
+    assert read_json(cfg.shared_root / "schema/version.json")["schema"]["required_capabilities"] == []
 
 
 def test_schema_busy_does_not_confuse_prepared_registration_with_root_admission(case):
@@ -236,12 +230,12 @@ def test_schema_busy_does_not_confuse_prepared_registration_with_root_admission(
         assert executor.start(request.request_id) is not None
         result = consume(executor, request)
     assert dict(result.evidence) == {"state": "waiting", "registration_prepared": True, "admission_fenced": False}
-    assert registration(cfg)["recovery_protocol"] == "qexp-local-responsibility-v1"
-    assert not capability(cfg)
+    assert registration(cfg)["recovery_prepared"] is True
+    assert read_json(cfg.shared_root / "schema/version.json")["schema"]["required_capabilities"] == []
     retry = executor.prepare_recovery_admission(binding, revision)
     assert executor.start(retry.request_id) is not None
     assert consume(executor, retry).evidence["state"] == "ready"
-    assert capability(cfg)
+    assert read_json(cfg.shared_root / "schema/version.json")["schema"]["required_capabilities"] == []
 
 
 def test_common_arbiter_consumes_recovery_readiness_without_inline_shared_domain(case, monkeypatch):
@@ -259,7 +253,7 @@ def test_common_arbiter_consumes_recovery_readiness_without_inline_shared_domain
             break
         time.sleep(0.01)
     assert completed[binding.project_id]["state"] == "ready"
-    assert capability(cfg)
+    assert read_json(cfg.shared_root / "schema/version.json")["schema"]["required_capabilities"] == []
     assert not executor.unresolved_requests()
 
 
@@ -302,8 +296,8 @@ def test_lost_readiness_after_shared_publication_retains_ambiguous_outcome(case,
     assert result.status == "outcome_unknown"
     assert result.reason_code == "project_io_outcome_unknown"
     assert not result.evidence
-    assert registration(cfg)["recovery_protocol"] == "qexp-local-responsibility-v1"
-    assert capability(cfg)
+    assert registration(cfg)["recovery_prepared"] is True
+    assert read_json(cfg.shared_root / "schema/version.json")["schema"]["required_capabilities"] == []
     assert not (runtime.project_paths(binding.project_id)["root"] / "responsibility-writer-capture.json").exists()
 
 
@@ -324,7 +318,7 @@ def test_local_namespace_durability_failure_prevents_registration_conversion(cas
     assert result.status == "retryable_error"
     assert result.reason_code == "project_io_recovery_admission_failed"
     assert registration(cfg) == original
-    assert not capability(cfg)
+    assert read_json(cfg.shared_root / "schema/version.json")["schema"]["required_capabilities"] == []
 
 
 def test_journal_arrival_before_conversion_defers_without_retiring_snapshot(case, monkeypatch):
@@ -346,7 +340,7 @@ def test_journal_arrival_before_conversion_defers_without_retiring_snapshot(case
     assert result.status == "completed"
     assert dict(result.evidence) == {"state": "waiting", "registration_prepared": False, "admission_fenced": False}
     assert registration(cfg) == original
-    assert not capability(cfg)
+    assert read_json(cfg.shared_root / "schema/version.json")["schema"]["required_capabilities"] == []
     assert read_json(runtime.paths["registration_transaction"]) == journal
 
 
@@ -375,7 +369,7 @@ def test_replay_completes_shared_barriers_without_republishing_registration(case
     result = run_in_process(executor, request)
     assert result.status == "completed" and result.evidence["state"] == "ready"
     assert (cfg.shared_root / "machines" / cfg.machine_name, "recovery_registration_fence") in barriers
-    assert (cfg.shared_root / "schema", "recovery_admission") in barriers
+    assert (cfg.shared_root / "schema", "recovery_admission") not in barriers
     assert (runtime.paths["registration_transaction"].parent, "recovery_registration") not in barriers
     assert registration(cfg) == original_registration
     assert (cfg.shared_root / "schema/version.json").read_bytes() == original_schema

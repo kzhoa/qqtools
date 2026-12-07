@@ -8,12 +8,6 @@ from typing import Any, Literal
 
 from ..locks import exclusive
 from ..paths import ready_state_path, shared_paths
-from ..protocol_compatibility import (
-    CURRENT_READY_WRITER_CAPABILITY,
-    READY_WRITER_CAPABILITY,
-    SUPPORTED_READY_WRITERS,
-    minimum_ready_writer,
-)
 from ..records import utc_now
 from ..store import atomic_replace, check_mutation_fence, read_json
 from .diagnostics import (
@@ -26,9 +20,17 @@ from .diagnostics import (
     serialize_reason,
 )
 
+READY_WRITER_CAPABILITY = "ready-v1"
+CURRENT_READY_WRITER_CAPABILITY = "ready-v2"
+SUPPORTED_READY_WRITERS = frozenset({READY_WRITER_CAPABILITY, CURRENT_READY_WRITER_CAPABILITY})
+
 READY_PROTOCOL_VERSION = 1
 ReadyIndexState = Literal["absent", "building", "active", "degraded"]
 _LOGGER = logging.getLogger(__name__)
+
+
+class ReadyWriterError(RuntimeError):
+    """The persisted ready state disallows this writer."""
 
 
 def ensure_ready_layout(cfg: object) -> None:
@@ -66,14 +68,6 @@ def ensure_ready_layout(cfg: object) -> None:
         )
 
 
-def minimum_ready_writer_capability(cfg: object) -> str:
-    """Recover the writer floor from durable activation metadata, not a projection."""
-    from ..group_namespace import has_group_authority_cutover
-
-    schema = read_json(schema_capability_path(cfg))["schema"]
-    return minimum_ready_writer(schema, has_group_cutover=has_group_authority_cutover(cfg.shared_root))
-
-
 def _activate_empty_ready_index(cfg: object, build_id: str) -> None:
     """Activate a new root's provably empty ready projection."""
     from .protocol import PRIMARY_READY_PROTOCOL_VERSION, projection_state_path
@@ -101,7 +95,7 @@ def _activate_empty_ready_index(cfg: object, build_id: str) -> None:
     record.update(
         {
             "state": "active",
-            "writer_capability": minimum_ready_writer_capability(cfg),
+            "writer_capability": CURRENT_READY_WRITER_CAPABILITY,
             "build": {
                 "build_id": build_id,
                 "phase": "completed",
@@ -161,15 +155,15 @@ def state_lock_path(cfg: object) -> Path:
 def read_state_record(cfg: object) -> tuple[dict[str, Any], dict[str, Any]]:
     """Read and validate the ready-index state record without acquiring its lock."""
     value = read_json(ready_state_path(cfg.shared_root))
-    record = value["ready_index"]
-    if record.get("schema_version") != READY_PROTOCOL_VERSION:
+    record = value.get("ready_index") if isinstance(value, dict) else None
+    if not isinstance(record, dict) or not isinstance(record.get("writer_capability"), (str, type(None))):
+        raise ValueError("ready index state is malformed.")
+    if type(record.get("schema_version")) is not int or record["schema_version"] != READY_PROTOCOL_VERSION:
         raise ValueError("ready index state schema is unsupported.")
     if record.get("state") not in {"absent", "building", "active", "degraded"}:
         raise ValueError("ready index state is invalid.")
-    record.setdefault("writer_capability", None)
-    record.setdefault("revision", 0)
-    record.setdefault("build", None)
-    record.setdefault("degraded_reasons", [])
+    if not {"writer_capability", "revision", "build", "degraded_reasons"}.issubset(record):
+        raise ValueError("ready index state is incomplete.")
     if not isinstance(record["degraded_reasons"], list) or not all(
         isinstance(reason, str) for reason in record["degraded_reasons"]
     ):
@@ -219,75 +213,31 @@ def commit_state_under_lock(path: Path, value: dict[str, Any], record: dict[str,
     atomic_replace(path, value)
 
 
-def schema_capability_path(cfg: object) -> Path:
-    """Return the schema writer-capability record path."""
-    return shared_paths(cfg.shared_root)["schema"] / "version.json"
-
-
-def install_writer_capability_gate(cfg: object) -> None:
-    """Make pre-ready schema readers reject the root before they can mutate Tasks."""
-    path = schema_capability_path(cfg)
-    value = read_json(path)
-    schema = value.get("schema")
-    if not isinstance(schema, dict):
-        raise RuntimeError("qexp schema/version.json is malformed.")
-    capabilities = schema.get("writer_capabilities")
-    if capabilities is None:
-        schema["writer_capabilities"] = [READY_WRITER_CAPABILITY]
-    elif (
-        not isinstance(capabilities, list)
-        or not all(isinstance(item, str) for item in capabilities)
-        or READY_WRITER_CAPABILITY not in capabilities
-    ):
-        raise RuntimeError("qexp schema writer capability gate is incompatible.")
-    else:
-        return
-    atomic_replace(path, value)
-
-
 def assert_ready_writer_compatible(
     cfg: object,
     writer_capability: str | None = CURRENT_READY_WRITER_CAPABILITY,
     *,
     require_schema_gate: bool = True,
 ) -> None:
-    """Reject incompatible writers; only maintenance fencing may defer the schema gate.
+    """Validate the root writer fence and the current ready-index writer."""
+    from ...layout import validate_project_format
 
-    Task persistence always checks the complete gate. Build/audit entry can check
-    writer identity alone so it can diagnose a missing schema marker; that does
-    not authorize Task mutation or allow an unknown ready writer revision.
-    """
-    current_state = read_ready_index_state(cfg)
-    if current_state == "absent":
-        try:
-            minimum_writer = minimum_ready_writer_capability(cfg)
-        except FileNotFoundError:
-            return
-        if minimum_writer == CURRENT_READY_WRITER_CAPABILITY:
-            raise RuntimeError("ready-v2 writer floor has no ready state; Task mutation is disabled.")
-        return
+    if require_schema_gate:
+        validate_project_format(cfg)
     try:
         _value, record = read_state_record(cfg)
-    except (AttributeError, FileNotFoundError, KeyError, TypeError, ValueError) as exc:
-        raise RuntimeError("ready index state is invalid; Task mutation is disabled.") from exc
+    except FileNotFoundError as exc:
+        raise ReadyWriterError("ready-v2 writer floor has no ready state; Task mutation is disabled.") from exc
+    except (AttributeError, KeyError, TypeError, ValueError) as exc:
+        raise ReadyWriterError("ready index state is invalid; Task mutation is disabled.") from exc
+    if record["state"] == "absent":
+        raise ReadyWriterError("ready-v2 writer floor has no ready state; Task mutation is disabled.")
     required = record.get("writer_capability")
-    if required not in SUPPORTED_READY_WRITERS or writer_capability not in {required, CURRENT_READY_WRITER_CAPABILITY}:
-        raise RuntimeError(
-            f"ready index requires writer capability {required!r}; writer declared {writer_capability!r}."
+    if writer_capability != CURRENT_READY_WRITER_CAPABILITY or required != CURRENT_READY_WRITER_CAPABILITY:
+        raise ReadyWriterError(
+            f"Project requires writer capability {CURRENT_READY_WRITER_CAPABILITY!r}. {ready_state_path(cfg.shared_root)} "
+            f"declares {required!r}; writer declared {writer_capability!r}."
         )
-    if not require_schema_gate:
-        return
-    try:
-        schema = read_json(schema_capability_path(cfg))["schema"]
-        capabilities = schema["writer_capabilities"]
-    except (AttributeError, FileNotFoundError, KeyError, TypeError, ValueError) as exc:
-        raise RuntimeError("ready writer schema capability gate is missing.") from exc
-    if (
-        not isinstance(capabilities, list)
-        or not all(isinstance(item, str) for item in capabilities)
-        or required not in capabilities
-    ):
-        raise RuntimeError("ready writer schema capability gate is incompatible.")
 
 
 def mark_ready_index_degraded(cfg: object, reason: ReadyDiagnostic) -> None:

@@ -20,7 +20,6 @@ from ..layout import (
     read_schema_version,
     validate_root_contract,
 )
-from ..machine_config import require_current_machine_metadata
 from ..runtime.authority_scan import iter_evidence_files
 from ..runtime.paths import shared_paths
 from ..runtime.process_evidence import inspect_local_group_identity, inspect_wrapper_identity
@@ -753,8 +752,6 @@ def _load_project_identity(root: Path) -> str:
 
 
 def _validate_project_enrollment(root: Path) -> None:
-    # Legacy machines must migrate on the bridge before later Project cutovers.
-    require_current_machine_metadata(root)
     load_root_config(root, "project-enrollment", require_initialized=True)
 
 

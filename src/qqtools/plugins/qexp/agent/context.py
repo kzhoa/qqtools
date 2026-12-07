@@ -5,7 +5,6 @@ from __future__ import annotations
 import errno
 import math
 import os
-import shlex
 import shutil
 import tempfile
 import time
@@ -28,6 +27,7 @@ from ..runtime.authority_scan import EvidenceScan, is_path_present, iter_evidenc
 from ..runtime.group_discovery.session_owner import GroupSourceOwner
 from ..runtime.locks import exclusive, shared
 from ..runtime.paths import local_paths, machine_project_paths, machine_runtime_paths, shared_paths
+from ..runtime.project_format import UnsupportedFormatError
 from ..runtime.records import utc_now
 from ..runtime.store import atomic_replace, read_json
 from ..runtime.work_budget import AdaptiveBatchSizer
@@ -1204,29 +1204,6 @@ class MachineRuntime:
         if project_matches and root_matches and project_matches[0] != root_matches[0]:
             raise RuntimeError(f"machine registry binding does not match Project truth for {root}.")
         if not matches:
-            for record_path in sorted(shared_paths(root)["machines"].glob("*/machine.json")):
-                try:
-                    record = read_json(record_path)
-                    machine = record.get("machine") if isinstance(record, dict) else None
-                except (OSError, TypeError, ValueError):
-                    raise ValueError(f"qexp machine record is malformed: {record_path}") from None
-                if not isinstance(machine, dict) or machine.get("agent_runtime") != "machine":
-                    command = shlex.join(
-                        [
-                            "qexp",
-                            "admin",
-                            "migrate",
-                            "agent",
-                            "--project",
-                            str(root),
-                            "--machine",
-                            record_path.parent.name,
-                        ]
-                    )
-                    raise ValueError(
-                        "legacy project metadata detected. Select the released qqtools 1.3.35 "
-                        f"bridge and run '{command}'. Upgrade to 1.4.0 after verifying the migration."
-                    )
             raise ProjectBindingRequiredError(
                 f"no local project binding exists for {root}; run 'qexp project register {root}'."
             )
@@ -1246,23 +1223,6 @@ class MachineRuntime:
             or machine.get("shared_root") != str(root)
         ):
             raise ValueError(f"local binding for machine {binding.machine_name!r} does not match Project truth.")
-        if machine.get("agent_runtime") != "machine":
-            command = shlex.join(
-                [
-                    "qexp",
-                    "admin",
-                    "migrate",
-                    "agent",
-                    "--project",
-                    str(root),
-                    "--machine",
-                    binding.machine_name,
-                ]
-            )
-            raise ValueError(
-                "legacy project metadata detected. Select the released qqtools 1.3.35 bridge and "
-                f"run '{command}'. Upgrade to 1.4.0 after verifying the migration."
-            )
         return binding
 
     def verified_execution_context(self, shared_root: str | Path) -> ExecutionContext:

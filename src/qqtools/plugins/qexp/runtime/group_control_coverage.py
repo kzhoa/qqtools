@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import stat
 from pathlib import Path
 
-from .directory_capture import read_directory_entry
 from .paths import shared_paths
 from .records import validate_group_name, validate_identifier
 from .responsibility_store import DurableIO
@@ -45,27 +43,3 @@ def finish_control(root: Path, name: str, operation_id: str) -> None:
     except FileNotFoundError:
         return
     DurableIO().sync_directory(path.parent, "group_control_coverage")
-
-
-def has_empty_control_coverage(cfg: object, name: str) -> bool:
-    from .maintenance_outbox import read_work
-    from .operation_store import operation_exists
-
-    directory = _directory(cfg.shared_root, name)
-    try:
-        if not stat.S_ISDIR(directory.lstat().st_mode):
-            return False
-    except FileNotFoundError:
-        return False
-    entry, _ = read_directory_entry(directory, 0)
-    if entry is None:
-        return True
-    if not entry.endswith(".json"):
-        return False
-    operation_id = validate_identifier(entry[:-5], "operation_id")
-    descriptor = read_work(cfg, kind="group_cancel", target_id=operation_id, work_generation=operation_id)
-    if (descriptor is None and not operation_exists(cfg, "group_control", operation_id)) or (
-        descriptor and descriptor["state"] in {"completed", "superseded"}
-    ):
-        finish_control(cfg.shared_root, name, operation_id)
-    return False

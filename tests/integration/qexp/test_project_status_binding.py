@@ -176,16 +176,16 @@ def test_status_reports_disabled_binding(projects, capsys):
     assert path.read_bytes() == before
 
 
-def test_status_cannot_verify_disabled_registration_with_retired_protocol(projects, capsys):
+@pytest.mark.parametrize("filename", ["registration.json", "machine.json"])
+def test_status_reports_unreadable_binding_format(projects, capsys, filename):
     runtime, root, _ = projects
     assert set_project_enablement(runtime, root, False)["status"] == "committed"
-    path = root / ".qexp" / "machines" / "g3" / "registration.json"
+    path = root / ".qexp" / "machines" / "g3" / filename
     document = read_json(path)
-    record = document["registration"]
-    record["version"] = 1
-    record["protocol_version"] = 1
-    record.pop("registration_protocol")
-    record.pop("recovery_protocol")
+    if filename == "registration.json":
+        del document["registration"]["recovery_prepared"]
+    else:
+        del document["machine"]["agent_runtime"]
     atomic_replace(path, document)
     before = path.read_bytes()
 
@@ -194,7 +194,7 @@ def test_status_cannot_verify_disabled_registration_with_retired_protocol(projec
     participation = json.loads(capsys.readouterr().out)["local_participation"]
     assert participation["state"] == "registered"
     assert participation["binding"] is None
-    assert participation["binding_reason"] == "local_binding_identity_unavailable"
+    assert participation["binding_reason"] == "local_binding_unreadable"
     assert path.read_bytes() == before
 
 

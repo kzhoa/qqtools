@@ -52,19 +52,8 @@ def test_legacy_project_requires_explicit_migration(tmp_path: Path) -> None:
 
     with pytest.raises(RuntimeError) as error:
         ensure_local_agent_active(cfg, reason="submit", machine_runtime=_runtime(tmp_path / "machine-runtime"))
-    assert "1.3.35" in str(error.value)
-    assert shlex.split(error.value.next_action) == [
-        "qexp",
-        "--machine-runtime-root",
-        str(tmp_path / "machine-runtime"),
-        "admin",
-        "migrate",
-        "agent",
-        "--project",
-        str(cfg.shared_root),
-        "--machine",
-        cfg.machine_name,
-    ]
+    assert "expected schema 7" in str(error.value)
+    assert "admin migrate agent" not in str(error.value)
 
 
 def test_registered_project_does_not_start_a_second_machine_agent(

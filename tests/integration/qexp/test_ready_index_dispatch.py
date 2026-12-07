@@ -861,10 +861,6 @@ def test_missing_primary_projection_fails_closed(
     work = tmp_path / "work"
     work.mkdir()
     cfg, _task = _borrow_project(tmp_path, work)
-    state = read_json(ready_state_path(cfg.shared_root))
-    state["ready_index"]["state"] = "active"
-    state["ready_index"]["writer_capability"] = "ready-v1"
-    atomic_replace(ready_state_path(cfg.shared_root), state)
     (shared_paths(cfg.shared_root)["ready_primary"] / "state.json").unlink()
     runtime = MachineRuntime(tmp_path / "machine-runtime")
     binding = runtime.add_binding(cfg.shared_root, cfg.machine_name)
@@ -1249,14 +1245,6 @@ def test_ungrouped_primary_demand_blocks_borrow_admission(tmp_path: Path) -> Non
 
 
 def _activate_ready(cfg) -> None:
-    schema_path = shared_paths(cfg.shared_root)["schema"] / "version.json"
-    schema = read_json(schema_path)
-    schema["schema"]["writer_capabilities"] = ["ready-v1"]
-    atomic_replace(schema_path, schema)
-    value = read_json(ready_state_path(cfg.shared_root))
-    value["ready_index"]["state"] = "active"
-    value["ready_index"]["writer_capability"] = "ready-v1"
-    atomic_replace(ready_state_path(cfg.shared_root), value)
     rebuild_primary_ready_index(cfg)
 
 

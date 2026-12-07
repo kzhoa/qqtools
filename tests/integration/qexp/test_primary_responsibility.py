@@ -188,7 +188,7 @@ def test_unavailable_qualification_never_completes_startup(qualified, damage):
     else:
         path = cfg.shared_root / "schema/version.json"
         schema = read_json(path)
-        schema["schema"]["required_capabilities"].remove("local-recovery-v1")
+        schema["schema"]["version"] = 6
         atomic_replace(path, schema)
     supervisor = AuthoritySupervisor(cfg, work_limit=64, recovery_owner=owner)
     supervisor.recover_startup()

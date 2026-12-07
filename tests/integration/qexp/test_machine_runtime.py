@@ -783,6 +783,11 @@ def test_registry_rejects_duplicate_project_id_and_shared_root(tmp_path: Path) -
         readiness = read_json(readiness_path)
         readiness["attempt_logs"]["project_id"] = project_id
         atomic_replace(readiness_path, readiness)
+        registration_path = cfg.shared_root / "machines" / cfg.machine_name / "registration.json"
+        if registration_path.exists():
+            registration = read_json(registration_path)
+            registration["registration"]["project_id"] = project_id
+            atomic_replace(registration_path, registration)
 
     set_project_id(second, binding.project_id)
     with pytest.raises(ValueError, match="already registered"):

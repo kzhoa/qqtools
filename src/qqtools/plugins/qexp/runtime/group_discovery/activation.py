@@ -8,12 +8,9 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from ..group_namespace import group_authority_identity, group_directory, has_completed_group_authority
-from ..locks import schema_lock
-from ..paths import shared_paths
-from ..protocol_compatibility import GROUP_SERVICE_CAPABILITY
+from ..group_namespace import group_authority_identity, group_directory, is_group_authority_isolated
 from ..records import utc_now
-from ..store import atomic_replace, read_json, read_json_limited, require_json_size
+from ..store import atomic_replace, read_json_limited, require_json_size
 from . import locator
 
 PROTOCOL = "group-service-v1"
@@ -43,20 +40,6 @@ _IDENTITY_FIELDS = frozenset({"project_id", "group_directory_identity"})
 
 def activation_path(root: Path) -> Path:
     return Path(root) / "schema" / "group-service.json"
-
-
-def group_service_routing_state(root: Path) -> str | None:
-    """Distinguish an unused service from unavailable canonical evidence."""
-    try:
-        has_capability = GROUP_SERVICE_CAPABILITY in _read_capabilities(root)
-        record = _read_record(root)
-        if record is None:
-            return "degraded" if has_capability else None
-        if not _has_completed_layout(root, record):
-            return "degraded"
-        return "active" if has_capability else None
-    except (OSError, RuntimeError, ValueError, KeyError, TypeError):
-        return "degraded"
 
 
 def read_group_service_activation_record(root: Path, *, storage: Any | None = None) -> dict[str, Any] | None:
@@ -191,15 +174,6 @@ def _write_record(root: Path, record: dict[str, Any], *, storage: Any | None = N
     return persisted
 
 
-def _read_capabilities(root: Path, *, storage: Any | None = None) -> list[str]:
-    read = storage.read_json_limited if storage is not None else read_json_limited
-    schema = read(root / "schema" / "version.json", max_bytes=MAX_RECORD_BYTES)["schema"]
-    capabilities = schema["required_capabilities"]
-    if not isinstance(capabilities, list) or not all(isinstance(item, str) for item in capabilities):
-        raise RuntimeError("Group service schema capabilities are malformed")
-    return capabilities
-
-
 def _has_completed_layout(root: Path, record: dict[str, Any], *, storage: Any | None = None) -> bool:
     layout = locator.read_group_service_layout_marker(root, storage=storage)
     return record["layout"] == {"revision": layout["revision"], "manifest_digest": layout["manifest_digest"]}
@@ -210,11 +184,7 @@ def is_group_service_active(root: Path, *, storage: Any | None = None) -> bool:
     root = Path(root)
     try:
         record = _read_record(root, storage=storage)
-        return (
-            record is not None
-            and GROUP_SERVICE_CAPABILITY in _read_capabilities(root, storage=storage)
-            and _has_completed_layout(root, record, storage=storage)
-        )
+        return record is not None and _has_completed_layout(root, record, storage=storage)
     except (OSError, RuntimeError, TypeError, ValueError, KeyError):
         return False
 
@@ -222,18 +192,15 @@ def is_group_service_active(root: Path, *, storage: Any | None = None) -> bool:
 def _require_empty_group_namespace(root: Path) -> None:
     with os.scandir(group_directory(root)) as entries:
         if any(entry.name != ".authority-identity" for entry in entries):
-            raise RuntimeError("Project Group service must be completed on qqtools 1.3.35 before upgrading.")
+            raise RuntimeError("Group service requires an empty Group namespace for initialization.")
 
 
 def validate_group_service_readiness(root: Path) -> None:
     """A populated isolated namespace requires a completed locator service."""
-    if not has_completed_group_authority(root, _read_capabilities(root)):
-        raise RuntimeError("Complete Group authority activation on qqtools 1.3.35 before upgrading.")
-    state = group_service_routing_state(root)
-    if state == "degraded":
+    if not is_group_authority_isolated(root):
+        raise RuntimeError("Group authority is not active.")
+    if not is_group_service_active(root):
         raise RuntimeError("Group service activation evidence is unavailable")
-    if state is None:
-        _require_empty_group_namespace(root)
 
 
 def initialize_empty_group_service(cfg: object) -> None:
@@ -272,22 +239,3 @@ def initialize_empty_group_service(cfg: object) -> None:
             "updated_at": now,
         },
     )
-
-
-def ensure_group_service_ready(cfg: object) -> None:
-    """Prepare an unused isolated service before the first Group is created."""
-    root = cfg.shared_root
-    validate_group_service_readiness(root)
-    if is_group_service_active(root):
-        return
-    with schema_lock(root):
-        if is_group_service_active(root):
-            return
-        schema_path = shared_paths(root)["schema"] / "version.json"
-        schema = read_json(schema_path)
-        capabilities = schema["schema"]["required_capabilities"]
-        if GROUP_SERVICE_CAPABILITY in capabilities:
-            raise RuntimeError("Group service activation evidence is unavailable")
-        initialize_empty_group_service(cfg)
-        capabilities.append(GROUP_SERVICE_CAPABILITY)
-        atomic_replace(schema_path, schema)

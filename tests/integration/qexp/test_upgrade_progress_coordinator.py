@@ -21,10 +21,10 @@ pytestmark = pytest.mark.integration
 class _ProgressPlugin(upgrade.MigrationPlugin):
     spec = upgrade.MigrationSpec(
         name="progress-test",
-        source_protocol="schema-6",
+        source_protocol="schema-7",
         target_protocol="metadata:progress-test",
-        compatible_readers=("schema-6",),
-        compatible_writers=("schema-6",),
+        compatible_readers=("schema-7",),
+        compatible_writers=("schema-7",),
         phases=("backfill",),
     )
 
@@ -194,10 +194,10 @@ def test_first_discovery_rechecks_state_without_overwriting_a_concurrent_winner(
             assert child.exitcode == 0
         return original_exclusive(path, **kwargs)
 
-    def record_read(root):
+    def record_read(root, registry):
         if attempted:
             reads_after_attempt.append(True)
-        return original_load(root)
+        return original_load(root, registry)
 
     monkeypatch.setattr(framework, "exclusive", race_before_attempt)
     monkeypatch.setattr(framework, "_load_journal", record_read)
@@ -294,10 +294,10 @@ def test_real_upgrade_lock_loser_rereads_once_and_never_writes(tmp_path, monkeyp
                     assert committed.wait(10)
             return original_exclusive(path, **kwargs)
 
-        def record_read(cfg):
+        def record_read(cfg, registry):
             if attempted:
                 rereads.append(True)
-            return original_load(cfg)
+            return original_load(cfg, registry)
 
         def forbidden_write(*_args, **_kwargs):
             raise AssertionError("upgrade-lock loser wrote the journal")
@@ -328,10 +328,10 @@ def test_schema_lock_contention_is_durable_waiting_without_coordinator_claim(tmp
     plugin = _ProgressPlugin()
     plugin.spec = upgrade.MigrationSpec(
         name="progress-test",
-        source_protocol="schema-6",
+        source_protocol="schema-7",
         target_protocol="metadata:progress-test",
-        compatible_readers=("schema-6",),
-        compatible_writers=("schema-6",),
+        compatible_readers=("schema-7",),
+        compatible_writers=("schema-7",),
         phases=("activation",),
     )
     coordinator.registry = upgrade.MigrationRegistry([plugin])

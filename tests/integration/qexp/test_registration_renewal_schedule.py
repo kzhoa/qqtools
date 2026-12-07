@@ -81,7 +81,7 @@ def test_version_change_forces_one_guarded_publication_before_lease_is_due(regis
             "shared_root",
             "machine_name",
             "generation",
-            "protocol_version",
+            "recovery_prepared",
             "runtime_instance_id",
             "runtime_root",
             "state",

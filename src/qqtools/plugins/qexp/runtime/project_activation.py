@@ -113,7 +113,7 @@ def _read_regular_json(path: Path) -> dict[str, Any]:
     return value
 
 
-def _project_id(root: Path) -> str:
+def read_project_id(root: Path) -> str:
     identity_path = shared_paths(root)["project"] / "identity.json"
     try:
         value = _read_regular_json(identity_path)
@@ -350,7 +350,7 @@ def _snapshot_covers_checkpoint(
 def read_project_activation_snapshot(root: Path) -> dict[str, Any] | None:
     """Read and validate the current bounded activation reconstruction snapshot."""
     root = Path(root)
-    project_id = _project_id(root)
+    project_id = read_project_id(root)
     snapshot = _read_snapshot_record(root, project_id)
     if snapshot is None:
         return None
@@ -389,10 +389,10 @@ def read_project_activation(root: Path) -> dict[str, Any] | None:
             activation_snapshot_path(root).lstat()
         except FileNotFoundError:
             return None
-        if _read_snapshot_record(root, _project_id(root)) is not None:
+        if _read_snapshot_record(root, read_project_id(root)) is not None:
             raise RuntimeError("Project activation snapshot has no matching checkpoint.")
         return None
-    checkpoint = _validate_checkpoint(value, _project_id(root))
+    checkpoint = _validate_checkpoint(value, read_project_id(root))
     _assert_checkpoint_event(root, checkpoint)
     return checkpoint
 
@@ -860,7 +860,7 @@ def recover_project_activation(root: Path) -> dict[str, Any] | None:
     """Recover a pending Project activation under its shared writer lock."""
     root = Path(root)
     with exclusive(root / "locks" / "project-activation-v1.lock"):
-        return _recover_pending_locked(root, _project_id(root))
+        return _recover_pending_locked(root, read_project_id(root))
 
 
 @contextmanager
@@ -874,7 +874,7 @@ def project_activation_transaction(
     reason = _validate_reason(reason)
     root = Path(cfg.shared_root)
     with exclusive(root / "locks" / "project-activation-v1.lock"):
-        project_id = _project_id(root)
+        project_id = read_project_id(root)
         current = _recover_pending_locked(root, project_id, before_write=before_write)
         previous = current["project_activation"] if current is not None else None
         if previous is None:
@@ -1148,6 +1148,6 @@ def compact_project_activation(root: Path) -> dict[str, Any] | None:
     """Compact one bounded event prefix into an authoritative-index snapshot."""
     root = Path(root)
     with exclusive(root / "locks" / "project-activation-v1.lock"):
-        project_id = _project_id(root)
+        project_id = read_project_id(root)
         checkpoint = _recover_pending_locked(root, project_id)
         return _compact_activation_locked(root, project_id, checkpoint)

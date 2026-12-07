@@ -4,15 +4,18 @@ from __future__ import annotations
 
 # QQTOOLS-COMPAT-0029
 import argparse
+import hashlib
 import json
 import os
 import shutil
 import stat
+from dataclasses import replace
 from pathlib import Path
 
 from .agent.context import MachineRuntime
+from .config_types import RootConfig
 from .infrastructure.filesystem import fsync_directory
-from .layout import _OfflineTaskIdConfig, validate_root_contract
+from .layout import _schema_path, validate_project_layout
 from .runtime.attempt_logs import attempt_may_have_output, require_log_admission, shared_log_blocker
 from .runtime.compact_task_records import (
     admission_baseline,
@@ -25,22 +28,205 @@ from .runtime.group_namespace import group_directory
 from .runtime.locks import schema_lock
 from .runtime.operation_store import _operation_is_terminal
 from .runtime.paths import shared_paths
-from .runtime.protocol_compatibility import (
-    COMPACT_TASK_ID_CAPABILITY,
-    DASHBOARD_CAPABILITY,
-    DASHBOARD_MIGRATION_FENCE,
-    OBSERVATION_CAPABILITY,
-    SUPPORTED_REQUIRED_CAPABILITIES,
-    TASK_ID_MIGRATION_FENCE,
-)
+from .runtime.project_activation import project_activation_transaction
+from .runtime.project_format import PROJECT_FORMAT_VERSION, UnsupportedFormatError, validate_project_schema
+from .runtime.ready.state import assert_ready_writer_compatible
 from .runtime.records import COMPACT_TASK_ID_PATTERN, TASK_PHASES, TaskRecord, validate_identifier
+from .runtime.registration_protocol import _read_protocol_record, validate_registration
 from .runtime.store import atomic_replace, read_json
 from .runtime.submission_control import publish_submission
 from .task_observation import decode_task_observation
 
+COMPACT_TASK_ID_CAPABILITY = "compact_task_id_v1"
+TASK_ID_MIGRATION_FENCE = "task_id_v140_migrating"
+DASHBOARD_CAPABILITY = "task_observation_dashboard_v1"
+DASHBOARD_MIGRATION_FENCE = "task_observation_dashboard_migrating"
+STANDARD_ATTEMPT_LOGS_CAPABILITY = "standard-attempt-logs-v1"
+CPU_LANE_CAPABILITY = "cpu-lane-v1"
+TASK_DEPENDENCIES_CAPABILITY = "task-dependencies-v1"
+TASK_DEPENDENCIES_V2_CAPABILITY = "task-dependencies-v2"
+GROUP_READY_MEMBERS_CAPABILITY = "group-ready-members-v1"
+LOCAL_RECOVERY_CAPABILITY = "local-recovery-v1"
+GROUP_AUTHORITY_CAPABILITY = "group-authority-v2"
+GROUP_SERVICE_CAPABILITY = "group-service-v1"
+GROUP_WORKING_SET_CAPABILITY = "group-working-set-v1"
+IDLE_JOB_ACTIVATION_WRITERS_CAPABILITY = "idle-job-activation-writers-v1"
+OBSERVATION_CAPABILITY = "task-observation-v1"
+SUBMISSION_GROUP_PUBLICATION_CAPABILITY = "submission-group-publication-v1"
+REGISTRATION_REPLACEMENT_CAPABILITY = "registration-replacement-v1"
+
+SUPPORTED_REQUIRED_CAPABILITIES = frozenset(
+    {
+        COMPACT_TASK_ID_CAPABILITY,
+        DASHBOARD_CAPABILITY,
+        CPU_LANE_CAPABILITY,
+        STANDARD_ATTEMPT_LOGS_CAPABILITY,
+        TASK_DEPENDENCIES_CAPABILITY,
+        TASK_DEPENDENCIES_V2_CAPABILITY,
+        GROUP_READY_MEMBERS_CAPABILITY,
+        LOCAL_RECOVERY_CAPABILITY,
+        GROUP_AUTHORITY_CAPABILITY,
+        GROUP_SERVICE_CAPABILITY,
+        GROUP_WORKING_SET_CAPABILITY,
+        IDLE_JOB_ACTIVATION_WRITERS_CAPABILITY,
+        OBSERVATION_CAPABILITY,
+        SUBMISSION_GROUP_PUBLICATION_CAPABILITY,
+        REGISTRATION_REPLACEMENT_CAPABILITY,
+    }
+)
+
+
 _SOURCE_DIRECTORIES = ("tasks", "submissions", "cleanup", "availability", "group_control", "idempotency")
 _PROGRESS_DIRECTORIES = ("progress", "progress-v2", "progress-v3")
-_CUTOVER_CAPABILITIES = (COMPACT_TASK_ID_CAPABILITY, OBSERVATION_CAPABILITY, DASHBOARD_CAPABILITY)
+
+
+def _require_completed_bridge_journal(path: Path, record_key: str, *, status_command: str) -> None:
+    error = (
+        f"Cannot verify completed activation in {path.name}. With clients drained, use the released "
+        f"qqtools 1.3.35 bridge to run '{status_command}'. Complete the activation before upgrading to 1.4.0."
+    )
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise RuntimeError(error) from exc
+    if not stat.S_ISREG(mode):
+        raise RuntimeError(error)
+    try:
+        record = read_json(path)
+        journal = record.get(record_key) if isinstance(record, dict) else None
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(error) from exc
+    if not isinstance(journal, dict) or journal.get("phase") != "completed":
+        raise RuntimeError(error)
+
+
+def _bridge_upgrade_journal(cfg):
+    path = shared_paths(cfg.shared_root)["upgrade_journal"]
+    if not path.exists():
+        return None
+    document = read_json(path)
+    upgrade = document["upgrade"]
+    stable_id = read_json(cfg.shared_root / "project/identity.json")["project"]["project_id"]
+    if (
+        upgrade.get("version") != 1
+        or upgrade.get("project_id") != stable_id
+        or not isinstance(upgrade.get("pause"), dict)
+    ):
+        raise ValueError("Invalid Project upgrade journal")
+    entries = upgrade["migrations"]
+    legacy = upgrade.pop("standard_attempt_log_migration", None)
+    if legacy is not None:
+        if (
+            not isinstance(legacy, dict)
+            or legacy.get("name") != STANDARD_ATTEMPT_LOGS_CAPABILITY
+            or STANDARD_ATTEMPT_LOGS_CAPABILITY in entries
+        ):
+            raise ValueError("Invalid Attempt log checkpoint")
+        entries[STANDARD_ATTEMPT_LOGS_CAPABILITY] = legacy
+    for name, item in entries.items():
+        if item.get("name") != name or item.get("state") != "completed" or item.get("in_flight"):
+            raise ValueError(f"Unfinished bridge upgrade: {name}")
+    return document if legacy is not None else None
+
+
+def _bridge_manifest_ready(cfg):
+    path = shared_paths(cfg.shared_root)["upgrade"] / "protocol-manifest.json"
+    try:
+        manifest = read_json(path)["upgrade_protocol_manifest"]
+    except FileNotFoundError:
+        return False
+    protocol = "metadata:upgrade-journal-v1"
+    required = {
+        "version": 1,
+        "capability": "upgrade-journal-v1",
+        "source_protocol": "schema-6",
+        "target_protocol": protocol,
+        "protocol": protocol,
+    }
+    if not isinstance(manifest, dict) or any(manifest.get(k) != v for k, v in required.items()):
+        return False
+    # The released bridge fingerprint predates incremental capability activation.
+    base = read_json(_schema_path(cfg))["schema"].copy()
+    base["required_capabilities"] = [
+        cap
+        for cap in base["required_capabilities"]
+        if cap in {"cpu-lane-v1", "task-dependencies-v1", "group-ready-members-v1"}
+    ]
+    if "writer_capabilities" in base:
+        base["writer_capabilities"] = [v for v in base["writer_capabilities"] if v != "ready-v2"]
+
+    def digest(schema):
+        return hashlib.sha256(
+            json.dumps({"schema": schema}, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
+
+    if digest(base) == manifest.get("schema_digest"):
+        return True
+    return base.pop("writer_capabilities", None) == ["ready-v1"] and digest(base) == manifest.get("schema_digest")
+
+
+def _require_bridge_completion(cfg: RootConfig, *, should_verify_attempt_logs: bool) -> None:
+    from .runtime.attempt_logs import log_readiness
+
+    guidance = (
+        "Finish the Project migration with the released qqtools 1.3.35 bridge and verify "
+        "'qexp admin upgrade status --project PATH' before upgrading to 1.4.0."
+    )
+    caps = read_json(_schema_path(cfg))["schema"].get("required_capabilities", [])
+    if not isinstance(caps, list) or not all(isinstance(item, str) for item in caps):
+        raise RuntimeError(f"qexp schema/version.json has malformed required capabilities. {guidance}")
+    missing = sorted({TASK_DEPENDENCIES_V2_CAPABILITY, REGISTRATION_REPLACEMENT_CAPABILITY}.difference(caps))
+    if missing:
+        raise RuntimeError(f"Project is missing required capabilities ({', '.join(missing)}). {guidance}")
+    if should_verify_attempt_logs:
+        try:
+            readiness = log_readiness(cfg.shared_root)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+            raise RuntimeError(f"Project Attempt log readiness is unverified ({exc}). {guidance}") from exc
+        if readiness["state"] != "ready" and readiness.get("reason") != "current_attempt_log_unavailable":
+            raise RuntimeError(f"Project Attempt log readiness is unverified ({readiness['reason']}). {guidance}")
+    if not _bridge_manifest_ready(cfg):
+        raise RuntimeError(f"Project upgrade protocol manifest is missing, invalid, or incomplete. {guidance}")
+    try:
+        _bridge_upgrade_journal(cfg)
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        raise RuntimeError(f"Project upgrade journal could not verify bridge completion ({exc}). {guidance}") from exc
+
+
+def _validate_bridge(cfg):
+    validate_project_layout(cfg)
+    required = SUPPORTED_REQUIRED_CAPABILITIES - {
+        COMPACT_TASK_ID_CAPABILITY,
+        DASHBOARD_CAPABILITY,
+        OBSERVATION_CAPABILITY,
+        GROUP_SERVICE_CAPABILITY,
+        "idle-job-activation-writers-v1",
+    }
+    caps = read_json(_schema_path(cfg))["schema"]["required_capabilities"]
+    if missing := required.difference(caps):
+        raise ValueError(f"Incomplete bridge capabilities: {sorted(missing)}")
+    from .runtime.group_discovery.activation import validate_group_service_readiness
+    from .runtime.group_working_set_migration import require_active_index
+
+    require_active_index(cfg.shared_root)
+    if GROUP_SERVICE_CAPABILITY in caps:
+        validate_group_service_readiness(cfg.shared_root)
+    else:
+        from .runtime.group_discovery.activation import _require_empty_group_namespace, activation_path
+        from .runtime.group_namespace import is_group_authority_isolated
+
+        if not is_group_authority_isolated(cfg.shared_root) or activation_path(cfg.shared_root).exists():
+            raise ValueError("Incomplete bridge Group service activation")
+        _require_empty_group_namespace(cfg.shared_root)
+    schema_dir = cfg.shared_root / "schema"
+    for filename, key in (
+        ("schema6-upgrade.json", "schema6_upgrade"),
+        ("group-ready-members-upgrade.json", "group_ready_members_upgrade"),
+    ):
+        _require_completed_bridge_journal(schema_dir / filename, key, status_command="qexp admin upgrade status")
+    _require_bridge_completion(cfg, should_verify_attempt_logs=True)
 
 
 def _check_storage_tree(root: Path, *, untouched: Path | None = None) -> None:
@@ -399,7 +585,7 @@ def _rebuild(cfg, source, mapping):
             raise ValueError(f"Ready index verification failed for {path.stem}: {issue}")
 
 
-def _rebuild_observation(cfg: _OfflineTaskIdConfig) -> None:
+def _rebuild_observation(cfg: RootConfig) -> None:
     from .runtime.observation import projection as observation
 
     paths = shared_paths(cfg.shared_root)
@@ -499,11 +685,101 @@ def _local_drain(cfg, runtime):
                 raise ValueError("Project has a local reservation")
 
 
-def _publish_cutover(schema_path: Path, schema: dict, fence: str) -> None:
-    caps = schema["schema"]["required_capabilities"]
-    caps.remove(fence)
-    caps.extend(capability for capability in _CUTOVER_CAPABILITIES if capability not in caps)
-    atomic_replace(schema_path, schema)
+def _registration_checkpoint(cfg, *, verified=None, committed=False):
+    root = cfg.shared_root
+    stable_id = read_json(root / "project/identity.json")["project"]["project_id"]
+    converted = {}
+    pending = []
+    for path in sorted((root / "machines").iterdir()):
+        if not path.is_dir() or path.is_symlink():
+            raise ValueError(f"Invalid machine directory: {path}")
+        name = path.name
+        machine = _read_protocol_record(path / "machine.json")
+        metadata = machine.get("machine") if machine else None
+        expected = {"agent_runtime": "machine", "machine_name": name, "shared_root": str(root), "project_id": stable_id}
+        if not isinstance(metadata, dict) or any(metadata.get(k) != v for k, v in expected.items()):
+            raise ValueError(f"machine_not_prepared:{name}")
+        document = _read_protocol_record(path / "registration.json")
+        if document is None:
+            continue
+        record = dict(document["registration"])
+        if type(record.get("version")) is int and record["version"] == 3 and not committed:
+            if (
+                type(record.get("protocol_version")) is not int
+                or record.pop("protocol_version") != 3
+                or record.pop("registration_protocol", None) != "qexp-registration-replacement-v1+standard-logs"
+                or record.get("recovery_protocol") not in (None, "qexp-local-responsibility-v1")
+            ):
+                raise ValueError(f"invalid_registration:{name}")
+            prepared = record.pop("recovery_protocol", None) is not None
+            record.update(version=1, recovery_prepared=prepared)
+            pending.append(path / "registration.json")
+        elif verified is None:
+            raise ValueError(f"unexpected_registration_format:{name}")
+        validate_registration(record, stable_id, replace(cfg, machine_name=name))
+        if record["state"] == "eligible" and not record["recovery_prepared"]:
+            raise ValueError(f"registration_not_prepared:{name}")
+        converted[name] = record
+    if verified is not None and converted != verified:
+        raise ValueError("Registration identity or generation changed since verified_for_cutover")
+    return converted, pending
+
+
+def _finish_cutover(cfg, schema, journal, *, dry_run=False):
+    root = cfg.shared_root
+    phase = read_json(journal) if journal.exists() else {}
+    committed = schema["schema"]["version"] == PROJECT_FORMAT_VERSION
+    verified = (
+        phase.get("registrations")
+        if phase.get("phase") in {"verified_for_cutover", "cleanup_legacy_artifacts"}
+        else None
+    )
+    if phase.get("phase") in {"verified_for_cutover", "cleanup_legacy_artifacts"} and not isinstance(verified, dict):
+        raise ValueError("Invalid registration checkpoint")
+    if not committed:
+        validate_project_layout(cfg)
+        assert_ready_writer_compatible(cfg, require_schema_gate=False)
+    records, pending = _registration_checkpoint(cfg, verified=verified, committed=committed)
+    if dry_run:
+        return {"state": "interrupted" if verified is not None else "ready", "renames": 0}
+    if verified is None:
+        atomic_replace(journal, {"phase": "verified_for_cutover", "registrations": records})
+        fsync_directory(journal.parent.parent)
+        fsync_directory(root)
+    if not committed:
+        if GROUP_SERVICE_CAPABILITY not in schema["schema"]["required_capabilities"]:
+            from .runtime.group_discovery.activation import initialize_empty_group_service
+
+            initialize_empty_group_service(cfg)
+        if normalized := _bridge_upgrade_journal(cfg):
+            atomic_replace(shared_paths(root)["upgrade_journal"], normalized)
+        for path in pending:
+            atomic_replace(path, {"registration": records[path.parent.name]})
+        if "idle-job-activation-writers-v1" not in schema["schema"]["required_capabilities"]:
+            with project_activation_transaction(cfg, "idle_job_writer_cutover"):
+                pass
+        atomic_replace(
+            root / "schema/version.json",
+            {
+                "schema": {
+                    "name": "qexp-runtime",
+                    "version": PROJECT_FORMAT_VERSION,
+                    "minimum_reader_version": PROJECT_FORMAT_VERSION,
+                    "created_at": schema["schema"]["created_at"],
+                    "required_capabilities": [],
+                }
+            },
+        )
+    atomic_replace(journal, {"phase": "cleanup_legacy_artifacts", "registrations": records})
+    for path in (
+        shared_paths(root)["upgrade"] / "protocol-manifest.json",
+        root / "schema/schema6-upgrade.json",
+        root / "schema/group-ready-members-upgrade.json",
+    ):
+        path.unlink(missing_ok=True)
+        fsync_directory(path.parent)
+    atomic_replace(journal, {"phase": "completed"})
+    return {"state": "completed", "renames": 0}
 
 
 def _require_drained_group_mutations(root: Path) -> None:
@@ -526,12 +802,13 @@ def _require_drained_group_mutations(root: Path) -> None:
 
 
 def _migrate_observation_only(
-    cfg: _OfflineTaskIdConfig, schema_path: Path, schema: dict, *, dry_run: bool
+    cfg: RootConfig, schema_path: Path, schema: dict, *, dry_run: bool
 ) -> dict[str, str | int]:
     caps = schema["schema"]["required_capabilities"]
     fenced = DASHBOARD_MIGRATION_FENCE in caps
     if not fenced:
-        validate_root_contract(cfg)
+        _validate_bridge(cfg)
+    assert_ready_writer_compatible(cfg, require_schema_gate=False)
     require_log_admission(cfg.shared_root)
     list(_terminal_maintenance(cfg, allow_observation_rebuild=True))
     task_ids, _, retained = _inventory(cfg)
@@ -546,8 +823,7 @@ def _migrate_observation_only(
         caps.append(DASHBOARD_MIGRATION_FENCE)
         atomic_replace(schema_path, schema)
     _rebuild_observation(cfg)
-    _publish_cutover(schema_path, schema, DASHBOARD_MIGRATION_FENCE)
-    return {"state": "completed", "renames": 0}
+    return _finish_cutover(cfg, schema, cfg.shared_root / "upgrades/task-id-v140/journal.json")
 
 
 def migrate(
@@ -565,7 +841,7 @@ def migrate(
     if root.is_symlink() or not root.is_dir():
         raise ValueError("Expected an existing Project control directory")
     root = root.resolve()
-    cfg = _OfflineTaskIdConfig(root, root.parent, "offline-migration", root.parent)
+    cfg = RootConfig(root, root.parent, "offline-migration", root.parent)
     paths = shared_paths(root)
     work = root / "upgrades/task-id-v140"
     source = work / "source"
@@ -581,7 +857,40 @@ def migrate(
         if not acquired:
             raise RuntimeError("Project schema lock is busy")
         schema = read_json(schema_path)
-        caps = schema["schema"]["required_capabilities"]
+        if journal.resolve() != journal:
+            raise ValueError("Unsafe migration journal")
+        version = schema["schema"].get("version")
+        phase = read_json(journal)["phase"] if journal.exists() else None
+        if journal.exists() and not isinstance(phase, str):
+            raise ValueError("Invalid migration journal phase")
+        if version == PROJECT_FORMAT_VERSION:
+            validate_project_schema(schema["schema"])
+            if phase in (None, "completed"):
+                return {"state": "current"}
+            if phase not in {"verified_for_cutover", "cleanup_legacy_artifacts"}:
+                raise ValueError("Unexpected unfinished migration journal on committed Project")
+            return _finish_cutover(cfg, schema, journal, dry_run=dry_run)
+        if type(version) is not int or version != 6:
+            raise UnsupportedFormatError(version)
+        if phase == "cleanup_legacy_artifacts":
+            raise ValueError("Legacy cleanup requires a committed Project format")
+        source_schema = schema["schema"]
+        if (
+            source_schema.get("name") != "qexp-runtime"
+            or source_schema.get("minimum_reader_version") != 6
+            or not isinstance(source_schema.get("created_at"), str)
+            or source_schema.get("writer_capabilities") not in (["ready-v1", "ready-v2"], ["ready-v2", "ready-v1"])
+        ):
+            raise ValueError("Invalid bridge schema metadata or ready writer floor")
+        validate_project_schema(
+            {
+                "name": source_schema["name"],
+                "version": PROJECT_FORMAT_VERSION,
+                "minimum_reader_version": PROJECT_FORMAT_VERSION,
+                "created_at": source_schema["created_at"],
+            }
+        )
+        caps = source_schema["required_capabilities"]
         if not isinstance(caps, list) or not all(isinstance(cap, str) for cap in caps) or len(caps) != len(set(caps)):
             raise ValueError("Project schema has malformed required capabilities")
         fences = {TASK_ID_MIGRATION_FENCE, DASHBOARD_MIGRATION_FENCE}.intersection(caps)
@@ -590,18 +899,30 @@ def migrate(
             raise ValueError(f"Project schema requires unsupported capabilities: {', '.join(sorted(unknown))}")
         if DASHBOARD_MIGRATION_FENCE in fences and (len(fences) != 1 or COMPACT_TASK_ID_CAPABILITY not in caps):
             raise ValueError("Invalid observation migration fence without a completed Task ID cutover")
-        if COMPACT_TASK_ID_CAPABILITY in caps and DASHBOARD_CAPABILITY in caps and not fences:
-            if (
-                not dry_run
-                and journal.resolve() == journal
-                and journal.exists()
-                and read_json(journal)["phase"] == "dashboard_verified"
-            ):
-                atomic_replace(journal, {"phase": "completed"})
-            return {"state": "current"}
+        if phase not in {None, "verified_for_cutover"}:
+            if TASK_ID_MIGRATION_FENCE in fences:
+                valid_phases = {"retire_maintenance", "capture", "rebuild", "verified", "dashboard_verified"}
+            elif COMPACT_TASK_ID_CAPABILITY in caps:
+                valid_phases = {"verified", "dashboard_verified", "completed"}
+            else:
+                valid_phases = set()
+            if phase not in valid_phases:
+                raise ValueError("Unexpected offline migration journal phase")
+        if "local-recovery-v1" not in caps:
+            raise ValueError("Project requires prepared local recovery admission")
         observation_only = COMPACT_TASK_ID_CAPABILITY in caps and TASK_ID_MIGRATION_FENCE not in fences
         _check_storage_tree(root, untouched=work if observation_only else None)
         _local_drain(cfg, MachineRuntime(machine_runtime_root))
+        if phase == "verified_for_cutover":
+            return _finish_cutover(cfg, schema, journal, dry_run=dry_run)
+        _registration_checkpoint(cfg)
+        if observation_only and DASHBOARD_CAPABILITY in caps and not fences:
+            _validate_bridge(cfg)
+            require_log_admission(root)
+            list(_terminal_maintenance(cfg))
+            _require_drained_group_mutations(root)
+            _inventory(cfg, validate_submission_observation=True)
+            return _finish_cutover(cfg, schema, journal, dry_run=dry_run)
         if observation_only:
             return _migrate_observation_only(cfg, schema_path, schema, dry_run=dry_run)
 
@@ -610,7 +931,7 @@ def migrate(
                 raise ValueError(f"Unsafe Project migration path {path}")
         mapping = None
         if TASK_ID_MIGRATION_FENCE not in caps:
-            validate_root_contract(cfg)
+            _validate_bridge(cfg)
             require_log_admission(root)
             _require_drained_group_mutations(root)
             list(_terminal_maintenance(cfg))
@@ -711,8 +1032,7 @@ def migrate(
             phase = "dashboard_verified"
         if phase != "dashboard_verified":
             raise ValueError("Invalid offline migration phase")
-        _publish_cutover(schema_path, schema, TASK_ID_MIGRATION_FENCE)
-        atomic_replace(journal, {"phase": "completed"})
+        _finish_cutover(cfg, schema, journal)
         return {"state": "completed", "renames": len(mapping)}
 
 

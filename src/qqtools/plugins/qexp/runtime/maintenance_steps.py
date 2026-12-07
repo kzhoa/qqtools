@@ -597,8 +597,8 @@ def advance_group_ready_members_step(
             },
             build_identity=_copy_mapping(build_identity),
         )
-    if state == "legacy" or (state == "active" and audit.get("state") == "completed"):
-        repaired = ("group_ready_members",) if initial_state != "active" and state == "active" else ()
+    if state == "active" and audit.get("state") == "completed":
+        repaired = ("group_ready_members",) if initial_state != "active" else ()
         return GroupReadyMembersStepResult(
             cursor={},
             completed=True,

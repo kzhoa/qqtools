@@ -1,11 +1,22 @@
 ---
 doc_type: spec
 status: active
-updated_at: 2026-11-24
+updated_at: 2026-12-07
 archived_at:
 ---
 
 # qexp Product Spec
+
+## Project format in 1.4.0
+
+New Projects use Project format 7 with a ready-v2 writer floor and an empty
+required capability list. Opening an unsupported Project fails before mutation.
+Run the single-Project offline migration after preparing the 1.3.35 bridge.
+Task, Group and Attempt metadata keeps record schema 6. Shared registrations
+use version 1 with a boolean `recovery_prepared`. Enrollment publishes a new
+eligible registration as unprepared until the local rollback journal has been
+retired durably. A Project can be inspected or accept unactivated submissions
+before this machine registers. MachineRuntime storage is unchanged.
 
 ## Project registration replacement delivery contract
 
@@ -146,7 +157,7 @@ placement impact changes, the agent reports a stale Group step and keeps the
 newer state. Inspect the updated Group and affected Tasks before authorizing a
 new Group change.
 
-## Schema 6 clock capability and local-safe execution
+## Record schema 6 clock capability and local-safe execution
 
 This section supersedes prior statements that every qexp path needs chrony. Qualified clock
 capability permits `bounded_lease`; without it, machines that already satisfy Task queue scope,
@@ -202,7 +213,7 @@ The schema-6 authority ownership delivery history is recorded in
 
 ## 2. Contract Status
 
-This is the authoritative schema-6 product contract. The installed implementation uses the
+This is the authoritative qexp product contract. The installed implementation uses the
 Group, Task, and Attempt model, including cross-machine claims, leases, and fencing.
 
 Where the current runtime spec conflicts with this document, this document defines the
@@ -1274,7 +1285,10 @@ being treated as free capacity.
 ## 10. Group Worker Set and Runtime Elasticity
 
 A Group Worker Set defines which machines may execute Group Tasks. For shared Tasks, it is
-also the maximum fallback-machine scope.
+also the maximum fallback-machine scope. When a Python submission supplies a per-machine
+`worker_set` mapping, each declaration accepts only `scheduling_role` and `gpu_limit_gpus`.
+Omitting them selects the primary role and no GPU limit. Unknown declaration fields fail
+validation before the submission is recorded.
 
 ### 10.1 Primary and Borrow Resource Pools
 
@@ -3011,12 +3025,9 @@ selector `[-1]` resolves to the last sorted GPU admitted by current machine poli
 and successful discovery. Multiple selectors are deduplicated; invalid IDs,
 empty inventory, and unavailable discovery fail closed.
 
-A fresh Project requires activation-aware writers. A Project created before
-this capability remains open to training during a rolling upgrade. While such
-a Project is enabled, Idle Job waits. Once the participating writers have
-upgraded, the operator may cut over a single registered Project with
-`qexp admin upgrade advance --project PROJECT_ID --enable-idle-job-activation-writers`.
-The Project then rejects older business writers.
+Every schema 7 Project uses activation-aware writers. When introducing this
+guarantee, the offline cutover advances the Project checkpoint to invalidate
+cached Idle Job decisions made by older writers.
 
 A continuous idle interval (default 60 seconds) requires no qexp training
 reservations and no training eligible for local admission across every enabled

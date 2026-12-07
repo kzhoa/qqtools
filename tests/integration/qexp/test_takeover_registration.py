@@ -166,18 +166,17 @@ def test_replaying_same_operation_cannot_replace_its_confirmed_target_witness(tr
     assert load_machine_registration(target) == replacement
 
 
-def test_takeover_preserves_the_target_name_recovery_protocol(transition):
+def test_takeover_requires_successor_to_prepare_recovery(transition):
     request, _, _, target, _ = transition
-    from qqtools.plugins.qexp.runtime.registration_protocol import RECOVERY_PROTOCOL
 
     document = load_machine_registration(target)
-    document["registration"]["recovery_protocol"] = RECOVERY_PROTOCOL
+    document["registration"]["recovery_prepared"] = True
     atomic_replace(machine_registration_path(request.shared_root, "g2"), document)
 
     takeover.reserve_takeover_registration(request, before_mutation=do_not_fence)
     takeover.commit_takeover_registration(request, before_mutation=do_not_fence)
 
-    assert load_machine_registration(target)["registration"]["recovery_protocol"] == RECOVERY_PROTOCOL
+    assert load_machine_registration(target)["registration"]["recovery_prepared"] is False
 
 
 def test_takeover_probe_cannot_create_a_missing_project_root(transition):
@@ -242,7 +241,7 @@ def test_takeover_validates_supported_project_schema_before_reserving(transition
     schema["schema"]["version"] = 999
     atomic_replace(path, schema)
 
-    with pytest.raises(takeover.TakeoverRegistrationConflict, match="schema version"):
+    with pytest.raises(takeover.TakeoverRegistrationConflict, match="expected schema 7"):
         takeover.reserve_takeover_registration(request, before_mutation=do_not_fence)
 
     assert not reservation_path(target).exists()
@@ -812,7 +811,7 @@ def test_drain_requires_durable_legacy_source_release_before_retirement(transiti
     assert (root / SOURCE_RELEASE_FILE).is_file()
 
 
-def test_missing_capability_blocks_confirmation_and_allows_unreserved_abort(transition):
+def test_retired_schema_blocks_confirmation_without_reserving(transition):
     from qqtools.plugins.qexp.agent.project_takeover import TakeoverUsageError, preview_project_takeover
     from qqtools.plugins.qexp.agent.takeover_requests import accept_project_takeover
     from qqtools.plugins.qexp.runtime.paths import shared_paths
@@ -824,28 +823,14 @@ def test_missing_capability_blocks_confirmation_and_allows_unreserved_abort(tran
     plan_id = preview_project_takeover(runtime, root, "g2")["plan_id"]
     path = shared_paths(root)["schema"] / "version.json"
     schema = read_json(path)
-    schema["schema"]["required_capabilities"].remove(takeover.REGISTRATION_REPLACEMENT_CAPABILITY)
+    schema["schema"]["version"] = 6
     atomic_replace(path, schema)
 
     blocked = preview_project_takeover(runtime, root, "g2")
     assert blocked["status"] == "blocked" and blocked["plan_id"] is None
-    assert [item["code"] for item in blocked["blockers"]] == ["registration_replacement_inactive"]
-    with pytest.raises(TakeoverUsageError, match="registration replacement capability"):
+    assert [item["code"] for item in blocked["blockers"]] == ["takeover_schema_unsupported"]
+    with pytest.raises(TakeoverUsageError, match="schema"):
         accept_project_takeover(runtime, root, "g2", plan_id)
-    # A previously accepted request still owns the local slot. Exercise the
-    # worker steps that let the coordinator settle it after capability loss.
-    intent = TakeoverIntent(plan_id=plan_id, transition=request, original_enabled=True)
-    save_takeover_intent(runtime.root, intent, expected=None)
-    params = {"plan_id": plan_id, "transition": request.to_dict()}
-    assert run_takeover_step(runtime.root, {**params, "step": "reserve"}, before_mutation=do_not_fence) == {
-        "outcome": "stale"
-    }
-    requested = replace(intent, is_cancel_requested=True)
-    save_takeover_intent(runtime.root, requested, expected=intent)
-    save_takeover_intent(runtime.root, replace(requested, phase="cancelling"), expected=requested)
-    assert run_takeover_step(runtime.root, {**params, "step": "abort"}, before_mutation=do_not_fence) == {
-        "outcome": "departing_current"
-    }
     assert not reservation_path(target).exists()
 
 

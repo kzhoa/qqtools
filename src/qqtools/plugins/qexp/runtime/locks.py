@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Iterable, Iterator
 
 from .paths import lock_path, shared_paths
+from .project_format import PROJECT_FORMAT_VERSION
 from .store import read_json
 from .work_budget import diagnostic_span
 
@@ -28,10 +29,9 @@ def is_schema_narrow_protocol_active(cfg: object) -> bool:
         return False
     if not isinstance(schema, dict) or not isinstance(state, dict):
         return False
-    capabilities = schema.get("required_capabilities", [])
     return (
-        isinstance(capabilities, list)
-        and GROUP_READY_MEMBERS_CAPABILITY in capabilities
+        schema.get("version") == PROJECT_FORMAT_VERSION
+        and schema.get("required_capabilities", []) == []
         and state.get("schema_version") == 1
         and state.get("required_capability") == GROUP_READY_MEMBERS_CAPABILITY
         and state.get("state") == "active"
@@ -107,49 +107,21 @@ def schema_reader_lock(root: Path, *, blocking: bool = True) -> Iterator[bool]:
         yield acquired
 
 
-def _assert_writer_capabilities(cfg: object, *, require_narrow: bool) -> None:
-    """Validate all writer gates while holding the schema fence, before side effects."""
-    from ..layout import is_group_ready_members_root
-    from .ready.state import assert_ready_writer_compatible
-
-    try:
-        # This reads and validates the full required-capability set, not only
-        # the capability used to select shared versus exclusive locking.
-        is_group_ready_members_root(cfg, require_current_writer=True)
-    except FileNotFoundError:
-        if not require_narrow:
-            # The broad primitive also fences initialization of an empty root.
-            return
-        raise RuntimeError("qexp root has no schema capability record; ordinary mutation is disabled.") from None
-    assert_ready_writer_compatible(cfg, require_schema_gate=require_narrow)
-
-
 @contextmanager
 def schema_writer_lock(cfg: object, *, blocking: bool = True, require_narrow: bool = False) -> Iterator[bool]:
     """Fence an authoritative writer against schema/capability mutation."""
+    from ..layout import validate_project_format
+    from .ready.state import assert_ready_writer_compatible
+
+    validate_project_format(cfg)
     if require_narrow and not is_schema_narrow_protocol_active(cfg):
         if not blocking:
             yield False
             return
-        try:
-            schema_path = shared_paths(cfg.shared_root)["schema"] / "version.json"
-            schema = read_json(schema_path).get("schema", {})
-            capabilities = schema.get("required_capabilities", [])
-        except (FileNotFoundError, KeyError, OSError, TypeError, ValueError):
-            capabilities = []
-        if isinstance(capabilities, list) and GROUP_READY_MEMBERS_CAPABILITY in capabilities:
-            state_path = shared_paths(cfg.shared_root)["ready"] / "group-members" / "state.json"
-            try:
-                state = read_json(state_path).get("group_ready_members", {}).get("state")
-            except (FileNotFoundError, KeyError, OSError, TypeError, ValueError):
-                state = None
-            if state == "degraded":
-                raise RuntimeError("group-ready-members projection is degraded; ordinary mutation is disabled.")
-            raise RuntimeError("group-ready-members projection is not active; ordinary mutation is disabled.")
-        raise RuntimeError(
-            "qexp root requires an active group-ready-members-v1 protocol; "
-            "upgrade the root with a supported release before ordinary mutation."
-        )
+        from .ready.group_members import assert_group_ready_members_writable
+
+        assert_group_ready_members_writable(cfg)
+        raise RuntimeError("group-ready-members projection is not active; ordinary mutation is disabled.")
     root = cfg.shared_root.resolve()
     held_roots = _schema_writer_roots.get()
     if root in held_roots:
@@ -158,7 +130,7 @@ def schema_writer_lock(cfg: object, *, blocking: bool = True, require_narrow: bo
     if is_schema_narrow_protocol_active(cfg):
         with schema_reader_lock(cfg.shared_root, blocking=blocking) as acquired:
             if acquired and is_schema_narrow_protocol_active(cfg):
-                _assert_writer_capabilities(cfg, require_narrow=require_narrow)
+                assert_ready_writer_compatible(cfg)
                 token = _schema_writer_roots.set(held_roots | {root})
                 try:
                     yield True
@@ -170,13 +142,14 @@ def schema_writer_lock(cfg: object, *, blocking: bool = True, require_narrow: bo
             yield False
             return
         if require_narrow and not is_schema_narrow_protocol_active(cfg):
+            validate_project_format(cfg)
             if not blocking:
                 yield False
                 return
             raise RuntimeError(
                 "group-ready-members projection changed before writer admission; ordinary mutation is disabled."
             )
-        _assert_writer_capabilities(cfg, require_narrow=require_narrow)
+        assert_ready_writer_compatible(cfg)
         token = _schema_writer_roots.set(held_roots | {root})
         try:
             yield True

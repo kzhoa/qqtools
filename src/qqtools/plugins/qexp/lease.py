@@ -1,4 +1,4 @@
-"""Clock-capability evidence and fenced lease policy for qexp schema 6."""
+"""Clock-capability evidence and fenced lease policy for qexp."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import Any, Callable
 
 from .config_types import RootConfig
 from .runtime.locks import exclusive

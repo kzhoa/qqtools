@@ -251,15 +251,11 @@ def test_corrupt_truth_is_explicit_failure(tmp_path):
     assert error.value.code == "index_unavailable"
 
 
-def test_legacy_root_build_resumes_after_every_slice(tmp_path):
+def test_missing_observation_index_rebuild_resumes_after_every_slice(tmp_path):
     import shutil
 
     cfg = isolated_group(tmp_path, tail=0)
     seed(cfg, [f"task{n:08d}" for n in range(12)])
-    schema_path = cfg.shared_root / "schema/version.json"
-    schema = read_json(schema_path)
-    schema["schema"]["required_capabilities"].remove("task-observation-v1")
-    atomic_replace(schema_path, schema)
     shutil.rmtree(projection.observation_path(cfg))
     with pytest.raises(ObservationError) as error:
         observer.list_tasks_page(cfg)
@@ -525,56 +521,6 @@ def test_machine_worker_rotates_and_isolates_one_failed_project(tmp_path, monkey
     assert sorted(closed) == ["p-0", "p-1"]
 
 
-@pytest.mark.parametrize("phase", ["prepared", "moved"])
-def test_observation_waits_for_completed_group_isolation(tmp_path, monkeypatch, phase):
-    import shutil
-
-    from qqtools.plugins.qexp import init_shared_root
-    from qqtools.plugins.qexp.runtime import group_namespace
-    from qqtools.plugins.qexp.runtime.locks import schema_lock
-
-    cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "runtime")
-    from tests.helpers.qexp_discovery import restore_pre_isolation_layout
-
-    restore_pre_isolation_layout(cfg)
-    schema_path = cfg.shared_root / "schema/version.json"
-    schema = read_json(schema_path)
-    schema["schema"]["required_capabilities"].remove("task-observation-v1")
-    if "local-recovery-v1" not in schema["schema"]["required_capabilities"]:
-        schema["schema"]["required_capabilities"].append("local-recovery-v1")
-    atomic_replace(schema_path, schema)
-    shutil.rmtree(projection.observation_path(cfg))
-    original = group_namespace.atomic_replace
-
-    def interrupted(path, value):
-        original(path, value)
-        if value.get("group_authority", {}).get("phase") == phase:
-            raise OSError("interrupted Group isolation")
-
-    with monkeypatch.context() as fault:
-        fault.setattr(group_namespace, "atomic_replace", interrupted)
-        with schema_lock(cfg.shared_root), pytest.raises(OSError):
-            group_namespace.activate_group_authority_locked(cfg)
-    assert group_namespace.has_group_authority_cutover(cfg.shared_root)
-    assert not group_namespace.is_group_authority_isolated(cfg.shared_root)
-    owner = ObservationMaintenance(cfg)
-    try:
-        for _ in range(3):
-            owner.advance()
-        assert projection.read_state(cfg) is None
-        assert "task-observation-v1" not in read_json(schema_path)["schema"]["required_capabilities"]
-        with schema_lock(cfg.shared_root):
-            assert group_namespace.activate_group_authority_locked(cfg)
-        for _ in range(20):
-            owner.advance()
-            state = projection.read_state(cfg)
-            if state and state["state"] == "active":
-                break
-        assert state["state"] == "active"
-    finally:
-        owner.close()
-
-
 def test_publisher_finishing_before_maintenance_lock_does_not_restart_history(tmp_path, monkeypatch):
     cfg = isolated_group(tmp_path, tail=0)
     seed(cfg, ["sett00000000"])
@@ -588,7 +534,7 @@ def test_publisher_finishing_before_maintenance_lock_does_not_restart_history(tm
         state = read_state(candidate)
         # The optimistic read sees an in-flight intent. By the time maintenance
         # acquires ownership, the real publisher has completed the same generation.
-        return {**state, "dirty": True} if reads == 2 else state
+        return {**state, "dirty": True} if reads == 1 else state
 
     monkeypatch.setattr(projection, "read_state", observed_during_publication)
     worker = ObservationMaintenance(cfg)

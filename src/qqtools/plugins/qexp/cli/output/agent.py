@@ -343,7 +343,6 @@ _STATUS_REASONS = {
     "invalid": "The Project registration could not be verified.",
     "inventory_entry_removed": "The Project inventory entry was removed during startup.",
     "inventory_mirror_incomplete": "The Project inventory and registry have not converged.",
-    "legacy_project_requires_migration": "The Project still uses a legacy registration.",
     "no_enabled_projects": "This agent mode requires an enabled Project registered here.",
     "not_registered": "The Project is in the inventory and needs registration.",
     "project_roster_unavailable": "The Project inventory or registry could not be read.",
@@ -403,7 +402,10 @@ def _readiness_card(result: Mapping[str, Any], *, restarting: bool = False) -> t
             (
                 f"  Project: {encode_display_text(project['path'])}",
                 *textwrap.wrap(
-                    _reason_text(project["reason"]), width=80, initial_indent="    ", subsequent_indent="    "
+                    project.get("error") or _reason_text(project["reason"]),
+                    width=80,
+                    initial_indent="    ",
+                    subsequent_indent="    ",
                 ),
             )
         )
@@ -763,19 +765,11 @@ def _render_agent_readiness(result: Mapping[str, Any], presentation: Mapping[str
         project_id = str(project.get("project_id"))
         path = paths.get(project_id)
         lines.append(f"Project: {encode_display_text(str(path or project_id))}")
-        lines.append(f"  {_reason_text(project['reason'])}")
+        lines.append(f"  {project.get('error') or _reason_text(project['reason'])}")
     if blockers:
         first = blockers[0]
         path = paths.get(first.get("project_id"))
-        if path and first.get("reason") == "legacy_project_requires_migration" and first.get("machine_name"):
-            name = first["machine_name"]
-            machine = [f"--machine={name}"] if name.startswith("-") else ["--machine", name]
-            step = (
-                "Select the released qqtools 1.3.35 bridge and run the command below to migrate the "
-                "legacy registration. Upgrade to 1.4.0 after verifying the migration.",
-                _machine_command(result, "admin", "migrate", "agent", "--project", path, *machine),
-            )
-        elif path and first.get("status") == "inventory_only" and first.get("reason") == "not_registered":
+        if path and first.get("status") == "inventory_only" and first.get("reason") == "not_registered":
             step = (
                 "Register the enabled Project on this runtime.",
                 _machine_command(result, "project", "register", path),

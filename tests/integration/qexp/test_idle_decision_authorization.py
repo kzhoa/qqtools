@@ -1257,11 +1257,10 @@ def test_stalled_running_ownership_read_defers_stop_without_late_mutation(decisi
 
 @pytest.mark.parametrize("decision", ["registered"], indirect=True)
 @pytest.mark.parametrize(
-    "schema_damage", ["missing_capability", "missing_schema", "malformed", "invalid_name", "invalid_capabilities"]
+    "schema_damage", ["old_version", "missing_schema", "malformed", "invalid_name", "invalid_capabilities"]
 )
 def test_guard_reports_only_verified_cutover(decision, schema_damage):
     from qqtools.plugins.qexp.cli.output.agent import _render_idle_job_status
-    from qqtools.plugins.qexp.layout import IDLE_JOB_ACTIVATION_WRITERS_CAPABILITY
     from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
 
     runtime, _, _, now, tick = decision
@@ -1273,11 +1272,12 @@ def test_guard_reports_only_verified_cutover(decision, schema_damage):
         atomic_replace(schema, {"schema": {"version": 6}})
     else:
         doc = read_json(schema)
-        doc["schema"]["required_capabilities"].remove(IDLE_JOB_ACTIVATION_WRITERS_CAPABILITY)
+        if schema_damage == "old_version":
+            doc["schema"]["version"] = 6
         if schema_damage == "invalid_name":
             doc["schema"]["name"] = None
         if schema_damage == "invalid_capabilities":
-            doc["schema"]["required_capabilities"] = []
+            doc["schema"]["required_capabilities"] = ["unknown"]
         atomic_replace(schema, doc)
     now[0] += 100
     deadline = time.monotonic() + 3
@@ -1285,20 +1285,11 @@ def test_guard_reports_only_verified_cutover(decision, schema_damage):
         status = tick()
         assert status["state"] != "running"
         detail = read_json(runtime.root / "idle-job/status.json").get("idle_job_demand_detail", {})
-        if detail.get("code") == "demand_census_unknown" and (
-            schema_damage != "missing_capability" or detail.get("reason") == "missing_idle_job_activation_writers"
-        ):
+        if detail.get("code") == "demand_census_unknown":
             break
         from qqtools.plugins.qexp.agent.dispatch_loop import dispatch_machine_cycle_locked
 
         assert time.monotonic() < deadline, detail
         dispatch_machine_cycle_locked(runtime, available_gpus=[0], supervise=False, publish_snapshots=False)
     output = _render_idle_job_status({**status, "demand_detail": detail}, details=False)
-    if schema_damage == "missing_capability":
-        assert detail["projects"][0]["project_id"] == binding.project_id
-        assert (
-            f"qexp admin upgrade advance --project {binding.project_id} --enable-idle-job-activation-writers" in output
-        )
-        assert "all writers" in output
-    else:
-        assert not detail.get("reason") and "--enable-idle-job-activation-writers" not in output
+    assert not detail.get("reason") and "--enable-idle-job-activation-writers" not in output

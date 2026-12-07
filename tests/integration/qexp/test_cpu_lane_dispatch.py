@@ -54,10 +54,10 @@ def test_legacy_root_rejects_cpu_only_submission_without_task_write(tmp_path: Pa
     cfg = init_shared_root(tmp_path / "project" / ".qexp", "cpu-host")
     schema_path = cfg.shared_root / "schema" / "version.json"
     schema = read_json(schema_path)
-    del schema["schema"]["required_capabilities"]
+    schema["schema"]["version"] = 6
     atomic_replace(schema_path, schema)
 
-    with pytest.raises(RuntimeError, match="requires cpu-lane-v1"):
+    with pytest.raises(RuntimeError, match="expected schema 7"):
         submit(
             cfg,
             ["echo", "no"],
@@ -147,7 +147,7 @@ def test_normal_access_rejects_a_legacy_cpu_lane_root(tmp_path: Path) -> None:
     MachineRuntime(cfg.runtime_root).add_binding(cfg.shared_root, cfg.machine_name)
     path = cfg.shared_root / "schema" / "version.json"
     schema = read_json(path)
-    del schema["schema"]["required_capabilities"]
+    schema["schema"]["version"] = 6
     atomic_replace(path, schema)
 
     before = path.read_bytes()

@@ -2,8 +2,8 @@
 
 from pathlib import Path
 
-from ..layout import LOCAL_RECOVERY_CAPABILITY
 from .paths import shared_paths
+from .project_format import validate_project_schema
 from .responsibility_capture import capture_admission
 from .responsibility_completion import read_capture_completion
 from .responsibility_store import DurableIO, Unavailable
@@ -37,7 +37,5 @@ def read_discovery_completion(runtime_root: Path, owner: dict) -> dict | None:
     schema = read_json_limited(
         shared_paths(Path(owner["shared_root"]))["schema"] / "version.json", max_bytes=16384
     ).get("schema")
-    capabilities = schema.get("required_capabilities") if isinstance(schema, dict) else None
-    if not isinstance(capabilities, list) or LOCAL_RECOVERY_CAPABILITY not in capabilities:
-        raise Unavailable("primary discovery admission capability is unavailable")
+    validate_project_schema(schema)
     return proof

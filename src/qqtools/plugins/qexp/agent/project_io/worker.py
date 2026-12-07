@@ -275,9 +275,7 @@ def _validate_binding(
     )
     if request.operation_kind == "activation_consumer_retire" and cfg.shared_root != shared_root:
         raise ValueError("Project shared root was redirected before activation consumer retirement.")
-    # The claim path resolves an existing commitment before checking admission
-    # for a new claim. All other bridge requirements still apply here.
-    validate_root_contract(cfg, should_verify_attempt_logs=request.operation_kind != "scheduler_claim")
+    validate_root_contract(cfg)
     project_identity = read_json_limited(
         shared_paths(shared_root)["project"] / "identity.json",
         max_bytes=PROJECT_IO_MAX_RECORD_BYTES,

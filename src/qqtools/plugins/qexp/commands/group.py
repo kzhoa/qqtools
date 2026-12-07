@@ -13,7 +13,6 @@ from pathlib import Path
 from typing import Any, Literal
 
 from ..config_types import RootConfig
-from ..layout import is_group_ready_members_root
 from ..lifecycle import (
     TerminalCommitResult,
     TerminalTransition,
@@ -43,7 +42,7 @@ from ..runtime.ready import (
 from ..runtime.ready.group_members import assert_group_ready_members_writable
 from ..runtime.records import (
     GROUP_DISPATCH_STATES,
-    SCHEMA_VERSION,
+    RECORD_SCHEMA_VERSION,
     AttemptRecord,
     TaskRecord,
     new_group,
@@ -117,7 +116,7 @@ def group_control(
             operation_path = active_operation_path(cfg, "group_control", operation_id)
             operation = {
                 "meta": {
-                    "schema_version": SCHEMA_VERSION,
+                    "schema_version": RECORD_SCHEMA_VERSION,
                     "revision": 1,
                     "created_at": utc_now(),
                     "updated_at": utc_now(),
@@ -379,10 +378,10 @@ def _reconcile_worker_remove_operation(
 
 
 def create_group(cfg: RootConfig, name: str, workers: list[str] | None = None) -> dict[str, Any]:
-    from ..runtime.group_discovery.activation import ensure_group_service_ready
+    from ..runtime.group_discovery.activation import validate_group_service_readiness
 
     path = group_path(cfg.shared_root, validate_group_name(name) or name)
-    ensure_group_service_ready(cfg)
+    validate_group_service_readiness(cfg.shared_root)
     _finalize_pending_submission_before_group_mutation(cfg, name, path)
     with group_record_writer_lock(cfg, name):
         path = group_path(cfg.shared_root, name)
@@ -428,8 +427,7 @@ def change_worker(
     _finalize_pending_submission_before_group_mutation(cfg, group_name, path)
     with group_record_writer_lock(cfg, group_name):
         path = group_path(cfg.shared_root, group_name)
-        if is_group_ready_members_root(cfg):
-            assert_group_ready_members_writable(cfg)
+        assert_group_ready_members_writable(cfg)
         data = read_json(path)
         normalize_group_record(data)
         pending = data["group"].get("pending_submission_commit")
@@ -550,8 +548,7 @@ def add_confirmed_primary_worker(
     validate_identifier(plan_id, "takeover_plan_id")
     root = cfg.shared_root
     with group_record_writer_lock(cfg, group_name):
-        if is_group_ready_members_root(cfg):
-            assert_group_ready_members_writable(cfg)
+        assert_group_ready_members_writable(cfg)
         path = group_path(root, group_name)
         if not validate_evidence_path(path, root):
             return "stale"

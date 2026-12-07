@@ -12,15 +12,13 @@ from pathlib import Path
 from typing import Any
 
 from ...config_types import RootConfig
-from ...layout import LOCAL_RECOVERY_CAPABILITY
+from ...layout import validate_project_format
 from ..directory_capture import read_directory_entry
-from ..group_namespace import is_group_authority_isolated
 from ..locks import exclusive, schema_lock, schema_writer_lock
 from ..paths import shared_paths, task_path
 from ..project_activation import project_activation_transaction
-from ..protocol_compatibility import DASHBOARD_CAPABILITY, OBSERVATION_CAPABILITY
 from ..records import TaskRecord, validate_identifier
-from ..store import atomic_replace, check_mutation_fence, read_json
+from ..store import check_mutation_fence
 from ..tasks import load_task
 from . import projection
 
@@ -41,17 +39,6 @@ def _observation_lock_path(cfg: RootConfig) -> Path:
 
 def _schema_path(cfg: RootConfig) -> Path:
     return shared_paths(cfg.shared_root)["schema"] / "version.json"
-
-
-def _read_schema_capabilities(cfg: RootConfig) -> tuple[dict[str, Any], list[str]]:
-    value = read_json(_schema_path(cfg))
-    schema = value.get("schema")
-    if not isinstance(schema, dict):
-        raise RuntimeError("qexp schema/version.json is malformed.")
-    capabilities = schema.get("required_capabilities")
-    if not isinstance(capabilities, list) or not all(isinstance(item, str) for item in capabilities):
-        raise RuntimeError("qexp schema/version.json has malformed required capabilities.")
-    return value, capabilities
 
 
 def _directory_stamp(path: Path) -> list[int]:
@@ -238,34 +225,6 @@ def _initialize_generation(cfg: RootConfig, state: dict[str, Any]) -> None:
     projection.initialize_generation(cfg, state)
 
 
-def _install_observation_capability(cfg: RootConfig) -> bool:
-    """Append the observation gate while holding the exclusive schema fence."""
-
-    path = _schema_path(cfg)
-    value, capabilities = _read_schema_capabilities(cfg)
-    if OBSERVATION_CAPABILITY in capabilities:
-        return True
-    schema = value["schema"]
-    if not is_group_authority_isolated(cfg.shared_root) or LOCAL_RECOVERY_CAPABILITY not in capabilities:
-        return False
-    schema["required_capabilities"] = [*capabilities, OBSERVATION_CAPABILITY]
-    atomic_replace(path, value)
-    return True
-
-
-def _observation_activation_allowed(cfg: RootConfig, capabilities: list[str]) -> bool:
-    """Allow new roots or a fenced canonical old root to activate."""
-
-    if DASHBOARD_CAPABILITY not in capabilities:
-        return False
-    if OBSERVATION_CAPABILITY in capabilities:
-        return True
-    try:
-        return is_group_authority_isolated(cfg.shared_root) and LOCAL_RECOVERY_CAPABILITY in capabilities
-    except (OSError, RuntimeError, ValueError, KeyError, TypeError):
-        return False
-
-
 def _write_rebuild_diagnostic(cfg: RootConfig, state: dict[str, Any], reason: str) -> dict[str, Any]:
     """Persist a non-queryable diagnostic without making corruption active."""
 
@@ -300,6 +259,7 @@ class ObservationMaintenance:
         if self._closed:
             return {"state": "closed", "reason": None}
         try:
+            validate_project_format(self._cfg)
             state = projection.read_state(self._cfg)
         except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
             return {"state": "degraded", "reason": f"observation_state_unreadable:{exc}"}
@@ -311,12 +271,6 @@ class ObservationMaintenance:
                 state = projection.read_state(self._cfg)
                 if state is None:
                     return {"state": "waiting", "reason": "observation_activation_deferred"}
-            gate_result = self._finish_pending_gate(state)
-            if gate_result is not None:
-                return gate_result
-            state = projection.read_state(self._cfg)
-            if state is None:
-                return {"state": "waiting", "reason": "observation_activation_deferred"}
             current_state = state.get("state")
             dirty = state.get("dirty")
             if current_state == "active" and dirty is False:
@@ -349,9 +303,7 @@ class ObservationMaintenance:
                 state = projection.read_state(self._cfg)
                 if state is not None:
                     return None
-                value, capabilities = _read_schema_capabilities(self._cfg)
-                if not _observation_activation_allowed(self._cfg, capabilities):
-                    return {"state": "waiting", "reason": "observation_activation_deferred"}
+                validate_project_format(self._cfg)
                 while not self._gc.advance(None):
                     if self._gc.blocked_reason:
                         return {"state": "degraded", "reason": self._gc.blocked_reason}
@@ -368,38 +320,8 @@ class ObservationMaintenance:
                     cursor={"projection_generation": new_state["generation"]},
                 )
                 projection.write_state(self._cfg, new_state)
-                if OBSERVATION_CAPABILITY not in capabilities:
-                    value["schema"]["required_capabilities"] = [*capabilities, OBSERVATION_CAPABILITY]
-                    atomic_replace(_schema_path(self._cfg), value)
                 activate_work(self._cfg, descriptor)
                 return {"state": "building", "reason": "observation_initialized"}
-
-    def _finish_pending_gate(self, state: dict[str, Any]) -> dict[str, Any] | None:
-        """Complete state-before-capability recovery before any source capture."""
-
-        try:
-            _value, capabilities = _read_schema_capabilities(self._cfg)
-        except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
-            return {"state": "degraded", "reason": f"observation_schema_unreadable:{exc}"}
-        if DASHBOARD_CAPABILITY not in capabilities:
-            return {"state": "waiting", "reason": "observation_activation_deferred"}
-        if OBSERVATION_CAPABILITY in capabilities:
-            return None
-        if state.get("state") not in {"building", "degraded", "active"}:
-            return {"state": "degraded", "reason": "observation_state_invalid"}
-        with schema_lock(self._cfg.shared_root, blocking=False) as acquired:
-            if not acquired:
-                return {"state": "waiting", "reason": "schema_busy"}
-            try:
-                schema_value, latest = _read_schema_capabilities(self._cfg)
-                if OBSERVATION_CAPABILITY not in latest:
-                    if not _observation_activation_allowed(self._cfg, latest):
-                        return {"state": "waiting", "reason": "observation_activation_deferred"}
-                    schema_value["schema"]["required_capabilities"] = [*latest, OBSERVATION_CAPABILITY]
-                    atomic_replace(_schema_path(self._cfg), schema_value)
-            except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
-                return {"state": "degraded", "reason": f"observation_gate:{exc}"}
-        return None
 
     def _advance_clean_gc(self, state: dict[str, Any]) -> dict[str, Any]:
         with exclusive(_observation_lock_path(self._cfg), blocking=False) as acquired:

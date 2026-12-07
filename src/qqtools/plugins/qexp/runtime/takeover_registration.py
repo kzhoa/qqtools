@@ -14,18 +14,17 @@ from typing import Any, Literal
 from qqtools.version import __version__
 
 from ..config_types import RootConfig
-from ..layout import SCHEMA_VERSION, load_machine_registration, save_machine_record, save_machine_registration
+from ..layout import load_machine_registration, save_machine_record, save_machine_registration
 from ..lease import lease_expiry, load_lease_policy, parse_utc
 from ..machine_config import MACHINE_AGENT_RUNTIME
 from .authority_scan import validate_evidence_path
 from .locks import exclusive, machine_lock, schema_writer_lock
 from .paths import lock_path, machine_path, machine_project_paths, machine_registration_path, shared_paths
-from .protocol_compatibility import REGISTRATION_REPLACEMENT_CAPABILITY
+from .project_format import UnsupportedFormatError, validate_project_schema
 from .records import utc_now
 from .registration_authority import registration_state
 from .registration_protocol import (
     MAX_REGISTRATION_RECORD_BYTES,
-    REGISTRATION_PROTOCOL,
     RESERVATION_VERSION,
     TARGET_REGISTRATION_VERSION,
     _read_protocol_record,
@@ -184,7 +183,7 @@ class TakeoverRegistration:
         )
 
 
-def _validate_shared_project(transition: TakeoverRegistration, *, requires_capability: bool) -> None:
+def _validate_shared_project(transition: TakeoverRegistration) -> None:
     paths = shared_paths(transition.shared_root)
     identity = _read_protocol_record(paths["project"] / "identity.json")
     project = identity.get("project") if identity is not None else None
@@ -198,21 +197,15 @@ def _validate_shared_project(transition: TakeoverRegistration, *, requires_capab
     ):
         raise TakeoverRegistrationConflict("Project identity changed during takeover.")
 
-    has_capability = has_takeover_capability(transition.shared_root)
-    if requires_capability and not has_capability:
-        raise TakeoverRegistrationConflict("Project registration replacement capability is inactive.")
+    validate_takeover_format(transition.shared_root)
 
 
-def has_takeover_capability(root: Path) -> bool:
-    """Check the Project schema and its registration replacement capability."""
-    schema_document = _read_protocol_record(shared_paths(root)["schema"] / "version.json")
-    schema = schema_document.get("schema") if schema_document is not None else {}
-    if not isinstance(schema, dict) or type(schema.get("version")) is not int or schema["version"] != SCHEMA_VERSION:
-        raise TakeoverRegistrationConflict("Project schema version is unsupported during takeover.")
-    capabilities = schema.get("required_capabilities", [])
-    if not isinstance(capabilities, list) or not all(isinstance(item, str) for item in capabilities):
-        raise RuntimeError("Project schema capability state is malformed during takeover.")
-    return REGISTRATION_REPLACEMENT_CAPABILITY in capabilities
+def validate_takeover_format(root: Path) -> None:
+    document = _read_protocol_record(shared_paths(root)["schema"] / "version.json")
+    try:
+        validate_project_schema(document.get("schema") if document else None)
+    except UnsupportedFormatError as exc:
+        raise TakeoverRegistrationConflict(str(exc)) from exc
 
 
 def _directory_identity(path: Path) -> tuple[int, int] | None:
@@ -301,8 +294,6 @@ def _require_mutation_fence(before_mutation: Callable[[], None]) -> None:
 @contextmanager
 def _registration_locks(
     transition: TakeoverRegistration,
-    *,
-    requires_capability: bool = True,
 ) -> Iterator[tuple[RootConfig, RootConfig | None, _RegistrationScope]]:
     root = transition.shared_root
     partition = machine_project_paths(transition.successor_runtime_root, transition.project_id)["root"]
@@ -317,7 +308,7 @@ def _registration_locks(
         key=lambda cfg: cfg.machine_name,
     )
     scope = _RegistrationScope(root, configs, reservation_path(target_cfg).parent)
-    _validate_shared_project(transition, requires_capability=requires_capability)
+    _validate_shared_project(transition)
     with (
         schema_writer_lock(target_cfg),
         exclusive(shared_paths(root)["locks"] / "registrations.lock"),
@@ -327,7 +318,7 @@ def _registration_locks(
             stack.enter_context(machine_lock(root, cfg.machine_name))
         scope.record_acquired_locks()
         scope.check_current()
-        _validate_shared_project(transition, requires_capability=requires_capability)
+        _validate_shared_project(transition)
         yield target_cfg, departing_cfg, scope
 
 
@@ -452,9 +443,7 @@ def _successor_document(
         "shared_root": str(transition.shared_root),
         "machine_name": transition.target.machine_name,
         "generation": transition.successor_generation,
-        "protocol_version": TARGET_REGISTRATION_VERSION,
-        "registration_protocol": REGISTRATION_PROTOCOL,
-        "recovery_protocol": predecessor.get("recovery_protocol"),
+        "recovery_prepared": False,
         "client_version": __version__,
         "runtime_instance_id": transition.successor_runtime_id,
         "runtime_root": str(transition.successor_runtime_root),
@@ -586,10 +575,6 @@ def _release_locked_reservation(
         return False
     if current != _reservation_document(transition):
         return False
-    # Observation and abort can prove an unreserved operation on an older
-    # Project. Removing a reservation still requires the writer capability.
-    if not has_takeover_capability(transition.shared_root):
-        raise TakeoverRegistrationConflict("Project registration replacement capability is inactive.")
     with fenced_mutations(transition.shared_root, scope.mutation_fence(before_mutation)):
         check_mutation_fence(path)
         path.unlink()
@@ -612,7 +597,7 @@ def abort_takeover_registration(
     A committed result preserves the reservation so commit replay can finish.
     """
     _require_mutation_fence(before_mutation)
-    with _registration_locks(transition, requires_capability=False) as (target_cfg, departing_cfg, scope):
+    with _registration_locks(transition) as (target_cfg, departing_cfg, scope):
         document = _read_registration(target_cfg, transition.project_id)
         if document is not None:
             record = document["registration"]
@@ -637,7 +622,7 @@ def observe_takeover_registration(
     transition: TakeoverRegistration,
 ) -> Literal["committed", "unchanged", "changed"]:
     """Classify the shared target identity under the registration fence."""
-    with _registration_locks(transition, requires_capability=False) as (target_cfg, _departing_cfg, _scope):
+    with _registration_locks(transition) as (target_cfg, _departing_cfg, _scope):
         document = _read_registration(target_cfg, transition.project_id)
         if document is None:
             return "changed"

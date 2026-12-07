@@ -5,25 +5,18 @@ from __future__ import annotations
 import os
 from collections.abc import Callable
 from dataclasses import dataclass
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ..config_types import RootConfig
-from ..layout import LOCAL_RECOVERY_CAPABILITY, load_machine_record, load_machine_registration, validate_root_contract
+from ..layout import validate_root_contract
 from .locks import schema_lock
-from .paths import machine_registration_path, shared_paths
 from .registration_authority import (
     RegistrationIdentity,
     publish_recovery_registration_locked,
     registration_state,
     registration_write_guard,
-    validate_registration_record,
 )
-from .registration_protocol import RECOVERY_PROTOCOL, has_recovery_protocol
-from .responsibility_store import DurableIO
-from .store import atomic_replace, read_json
-from .upgrade.framework import UpgradeCoordinator, upgrade_blocks_recovery
-from .upgrade.production import upgrade_journal_manifest_ready
+from .registration_protocol import has_recovery_protocol
 
 if TYPE_CHECKING:
     from ..agent.bindings import ProjectBinding
@@ -43,74 +36,9 @@ class RecoveryPreparation:
 
 
 def _upgrade_blocker(cfg: RootConfig) -> str | None:
-    if not upgrade_journal_manifest_ready(cfg):
-        return "upgrade_manifest_not_ready"
-    status = UpgradeCoordinator(cfg).status()
-    if upgrade_blocks_recovery(status):
-        return "upgrade_coordinator_pending"
-    return None
+    from .upgrade.framework import UpgradeCoordinator, upgrade_blocks_recovery
 
-
-def _participants(project_id: str, cfg: RootConfig) -> tuple[list[Path], list[str]]:
-    directories = []
-    blockers = []
-    with os.scandir(shared_paths(cfg.shared_root)["machines"]) as entries:
-        for entry in entries:
-            if not entry.is_dir(follow_symlinks=False):
-                blockers.append(f"invalid_machine_entry:{entry.name}")
-                continue
-            peer = RootConfig(cfg.shared_root, cfg.project_root, entry.name, cfg.runtime_root)
-            metadata = load_machine_record(peer)
-            machine = metadata.get("machine") if isinstance(metadata, dict) else None
-            if not isinstance(machine, dict) or any(
-                machine.get(key) != value
-                for key, value in {
-                    "machine_name": entry.name,
-                    "project_id": project_id,
-                    "shared_root": str(cfg.shared_root),
-                    "agent_runtime": "machine",
-                }.items()
-            ):
-                blockers.append(f"machine_not_prepared:{entry.name}")
-                continue
-            standalone_root = machine.get("runtime_root")
-            # This path belongs to the peer host. Check its persisted canonical
-            # spelling without resolving that host's symlinks on this machine.
-            if (
-                not isinstance(standalone_root, str)
-                or not standalone_root
-                or "\x00" in standalone_root
-                or not Path(standalone_root).is_absolute()
-                or str(Path(standalone_root)) != standalone_root
-                or ".." in Path(standalone_root).parts
-            ):
-                blockers.append(f"machine_not_prepared:{entry.name}")
-                continue
-            raw = load_machine_registration(peer)
-            record = raw.get("registration") if isinstance(raw, dict) else None
-            try:
-                if not isinstance(record, dict):
-                    raise ValueError("missing registration")
-                validate_registration_record(record, project_id, peer)
-            except (RuntimeError, ValueError):
-                blockers.append(f"invalid_registration:{entry.name}")
-                continue
-            if record.get("state") == "retired":
-                continue
-            if record.get("state") == "superseded":
-                if (
-                    not isinstance(record.get("superseded_by_generation"), str)
-                    or not record["superseded_by_generation"]
-                ):
-                    blockers.append(f"invalid_supersession:{entry.name}")
-                    continue
-            elif record.get("state") != "eligible" or not has_recovery_protocol(record):
-                # An expired or offline registration still owns its logical name.
-                # Heartbeat absence is never evidence of durable retirement.
-                blockers.append(f"registration_not_prepared:{entry.name}")
-                continue
-            directories.append(machine_registration_path(cfg.shared_root, entry.name).parent)
-    return directories, blockers
+    return "upgrade_coordinator_pending" if upgrade_blocks_recovery(UpgradeCoordinator(cfg).status()) else None
 
 
 def _fence_recovery_capability_locked(
@@ -125,32 +53,10 @@ def _fence_recovery_capability_locked(
         if not acquired:
             return RecoveryAdmission(False, ("schema_busy",))
         validate_root_contract(cfg)
-        path = shared_paths(cfg.shared_root)["schema"] / "version.json"
-        schema = read_json(path)
-        capabilities = schema["schema"]["required_capabilities"]
-        io = DurableIO()
-        if not registration_is_current():
-            return RecoveryAdmission(False, ("registration_ineligible",))
-        if LOCAL_RECOVERY_CAPABILITY in capabilities:
-            if before_shared_write is not None:
-                before_shared_write()
-            io.sync_directory(path.parent, "recovery_admission")
-            return RecoveryAdmission(True)
-        if (upgrade_blocker := _upgrade_blocker(cfg)) is not None:
-            return RecoveryAdmission(False, (upgrade_blocker,))
-        directories, blockers = _participants(project_id, cfg)
-        if blockers:
-            return RecoveryAdmission(False, tuple(sorted(blockers)))
-        for directory in directories:
-            if before_shared_write is not None:
-                before_shared_write()
-            io.sync_directory(directory, "recovery_participant")
-        if not registration_is_current():
-            return RecoveryAdmission(False, ("registration_ineligible",))
-        schema["schema"]["required_capabilities"] = [*capabilities, LOCAL_RECOVERY_CAPABILITY]
         if before_shared_write is not None:
             before_shared_write()
-        atomic_replace(path, schema)
+        if not registration_is_current():
+            return RecoveryAdmission(False, ("registration_ineligible",))
         return RecoveryAdmission(True)
 
 
@@ -262,21 +168,11 @@ def inspect_recovery_admission(
             blockers.append("registration_expired")
         elif not status["write_eligible"]:
             blockers.append("registration_ineligible")
-        if status["recovery_protocol"] != RECOVERY_PROTOCOL:
+        if status["recovery_prepared"] is not True:
             blockers.append("local_registration_not_prepared")
         if blockers:
             return {"state": "waiting", "blockers": sorted(blockers), "diagnostic_only": True}
-        if (
-            LOCAL_RECOVERY_CAPABILITY
-            in read_json(shared_paths(cfg.shared_root)["schema"] / "version.json")["schema"]["required_capabilities"]
-        ):
-            return {"state": "admission_fenced", "blockers": [], "diagnostic_only": True}
-        elif (upgrade_blocker := _upgrade_blocker(cfg)) is not None:
-            blockers = [upgrade_blocker]
-        else:
-            _directories, blockers = _participants(binding.project_id, cfg)
-            if not blockers:
-                blockers = ["admission_fence_pending"]
-        return {"state": "waiting", "blockers": sorted(blockers), "diagnostic_only": True}
+        validate_root_contract(cfg)
+        return {"state": "admission_fenced", "blockers": [], "diagnostic_only": True}
     except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
         return {"state": "unavailable", "blockers": [str(exc)], "diagnostic_only": True}

@@ -15,7 +15,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from ..config_types import RootConfig
-from ..layout import is_idle_job_activation_writers_root, validate_root_contract
+from ..layout import validate_project_format
 from ..lease import holder_safe_deadline, load_lease_policy
 from ..runtime import project_activation
 from ..runtime.paths import lock_path, shared_paths
@@ -80,9 +80,7 @@ def _read_checkpoint(binding: ProjectBinding) -> tuple[IdleGuardCheckpoint, int]
     if identity != {"project": {"project_id": binding.project_id, "shared_root": str(root)}}:
         raise ValueError("Idle Job guard Project identity differs from its registry binding.")
     cfg = RootConfig.from_canonical_paths(root, root.parent, binding.machine_name, Path(binding.runtime_root))
-    if not is_idle_job_activation_writers_root(cfg):
-        validate_root_contract(cfg)
-        raise IdleGuardRejection("missing_idle_job_activation_writers", binding.project_id)
+    validate_project_format(cfg)
     envelope = read_registration_document(cfg)
     record = envelope.get("registration") if envelope else None
     validate_registration(record, binding.project_id, cfg)

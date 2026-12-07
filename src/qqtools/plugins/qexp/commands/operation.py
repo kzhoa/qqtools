@@ -12,7 +12,7 @@ from typing import Any
 from ..config_types import RootConfig
 from ..layout import project_id
 from ..runtime.operation_store import active_operation_path, archived_operation_path
-from ..runtime.records import SCHEMA_VERSION, validate_group_name, validate_identifier
+from ..runtime.records import RECORD_SCHEMA_VERSION, validate_group_name, validate_identifier
 from ..runtime.store import read_json
 
 OPERATION_REFERENCE_VERSION = 1
@@ -155,7 +155,7 @@ def _read_operation_record(cfg: RootConfig, storage_kind: str, storage_key: str)
 def _validate_meta(meta: object) -> None:
     if not isinstance(meta, dict):
         raise ValueError("operation envelope metadata is malformed.")
-    if meta.get("schema_version") != SCHEMA_VERSION or type(meta.get("revision")) is not int:
+    if meta.get("schema_version") != RECORD_SCHEMA_VERSION or type(meta.get("revision")) is not int:
         raise ValueError("operation envelope metadata has an invalid schema or revision.")
     if meta["revision"] < 1:
         raise ValueError("operation envelope metadata has invalid revision.")

@@ -101,7 +101,7 @@ def test_malformed_nearest_project_does_not_fall_through_to_ancestor(tmp_path: P
     assert not output.err
     assert error["code"] == "invalid_argument"
     assert str(malformed) in error["message"]
-    assert "uninitialized" in error["message"]
+    assert "expected schema 7" in error["message"]
 
 
 def test_equal_common_duplicates_normalize_and_conflicting_duplicates_fail(tmp_path: Path, capsys) -> None:

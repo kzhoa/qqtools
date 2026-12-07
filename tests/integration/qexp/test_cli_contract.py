@@ -853,20 +853,8 @@ def test_legacy_project_requires_explicit_migration(tmp_path: Path, monkeypatch,
     assert main([*base, "start", "--timeout", "0.1"]) == 2
     output = capsys.readouterr().out
     assert "1.3.35" in output
-    assert "legacy registration" in output
-    command = next(line.strip() for line in output.splitlines() if "admin migrate agent" in line)
-    assert shlex.split(command) == [
-        "qexp",
-        "--machine-runtime-root",
-        str(runtime_root),
-        "admin",
-        "migrate",
-        "agent",
-        "--project",
-        str(cfg.project_root),
-        "--machine",
-        cfg.machine_name,
-    ]
+    assert "expected schema 7" in output
+    assert "admin migrate agent" not in output
 
 
 def test_global_agent_status_and_stop_do_not_require_project_context(tmp_path: Path, monkeypatch, capsys) -> None:
@@ -968,12 +956,12 @@ def test_submit_requires_current_project_log_readiness(tmp_path: Path, capsys, p
     }
     submit_args = [*args, "submit", "--no-activate", "--format=json", "--", "true"]
 
-    with pytest.raises(RuntimeError, match="1[.]3[.]35"):
+    with pytest.raises(RuntimeError, match="Attempt log readiness"):
         submit(cfg, ["true"])
     assert claim_task(cfg, queued.task_id, [0]) is None
     assert main(submit_args) != 0
     result = capsys.readouterr()
-    assert "1.3.35" in result.out + result.err
+    assert "Attempt log readiness" in result.out + result.err
     after = {
         path.relative_to(cfg.shared_root): path.read_bytes() for path in cfg.shared_root.rglob("*") if path.is_file()
     }
@@ -1021,4 +1009,21 @@ def test_submit_cli_replays_committed_operation_during_current_log_incident(tmp_
     ]
     assert main(fresh_args) != 0
     result = capsys.readouterr()
-    assert "1.3.35" in result.out + result.err
+    assert "current Attempt log is unavailable" in result.out + result.err
+
+
+def test_unregistered_machine_submits_without_activation_then_enrolls(tmp_path, capsys):
+    from qqtools.plugins.qexp.agent.setup import initialize_project
+
+    root = tmp_path / "project"
+    initialize_project(root)
+    runtime = MachineRuntime(tmp_path / "machine")
+    initialize_machine(runtime, "newcomer")
+    args = ["--machine-runtime-root", str(runtime.root)]
+    assert main([*args, "--project", str(root), "submit", "--no-activate", "--format=json", "--", "true"]) == 0
+    receipt = json.loads(capsys.readouterr().out)
+    assert receipt["outcome"] == "committed" and len(receipt["task_ids"]) == 1
+    registration = root / ".qexp/machines/newcomer/registration.json"
+    assert not registration.exists()
+    assert main([*args, "project", "register", str(root), "--format=json"]) == 0
+    assert read_json(registration)["registration"]["version"] == 1

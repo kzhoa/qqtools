@@ -11,7 +11,6 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
-from .protocol_compatibility import GROUP_AUTHORITY_CAPABILITY, SUBMISSION_GROUP_PUBLICATION_CAPABILITY
 from .records import normalize_group_record, utc_now, validate_identifier
 from .responsibility_store import DurableIO
 from .store import atomic_replace, check_mutation_fence, read_json, read_json_limited
@@ -113,7 +112,7 @@ def group_directory(root: Path, *, storage: Any | None = None) -> Path:
             schema = _read_limited(root / "schema/version.json", max_bytes=16384, storage=storage)["schema"]
         except FileNotFoundError:
             schema = {}
-        if GROUP_AUTHORITY_CAPABILITY in schema.get("required_capabilities", []):
+        if schema:
             raise RuntimeError("Group authority capability has no migration journal")
         return root / "groups"
     destination = root / _GROUP_DIRECTORY
@@ -261,11 +260,6 @@ def is_group_authority_isolated(root: Path, *, storage: Any | None = None) -> bo
     return True
 
 
-def has_completed_group_authority(root: Path, capabilities: list[str]) -> bool:
-    """Require both the schema fence and completed directory cutover."""
-    return GROUP_AUTHORITY_CAPABILITY in capabilities and is_group_authority_isolated(root)
-
-
 def group_authority_identity(root: Path, *, storage: Any | None = None) -> dict[str, Any]:
     journal = _read_journal(root, storage=storage)
     if journal is None or not is_group_authority_isolated(root, storage=storage):
@@ -352,113 +346,12 @@ def inspect_group_authority(cfg: object) -> dict[str, Any]:
 
 
 def activate_group_authority_locked(cfg: object) -> bool:
-    """Advance fixed metadata under the caller's exclusive schema fence.
+    """Verify the built-in Group authority and its ready writer under the schema fence."""
+    from ..layout import validate_project_format
+    from .ready.state import assert_ready_writer_compatible
 
-    The caller must hold registration authority and have completed retained local
-    writer capture. Returning False defers activation while ready rebuild is busy.
-    """
-    from ..layout import LOCAL_RECOVERY_CAPABILITY
-    from .locks import exclusive
-    from .ready import state
-
-    root = cfg.shared_root
-    schema_path = root / "schema/version.json"
-    schema = read_json(schema_path)
-    required = schema["schema"]["required_capabilities"]
-    if LOCAL_RECOVERY_CAPABILITY not in required:
-        raise RuntimeError("Group authority isolation requires recovery admission")
-    if SUBMISSION_GROUP_PUBLICATION_CAPABILITY not in required:
-        raise RuntimeError("Group authority isolation requires the Submission Group publication writer fence")
-    io = DurableIO()
-
-    def sync_directory(directory: Path, label: str) -> None:
-        check_mutation_fence(directory)
-        io.sync_directory(directory, label)
-
-    journal = _read_journal(root)
-    project_id = read_json(root / "project/identity.json")["project"]["project_id"]
-    if journal is not None and journal["project_id"] != project_id:
-        raise RuntimeError("Group authority journal belongs to another project")
-    if journal is not None and journal["phase"] == "completed":
-        if not has_completed_group_authority(root, required):
-            raise RuntimeError("Group authority completed without its capability")
-        state.assert_ready_writer_compatible(cfg)
-        if state.read_state_record(cfg)[1]["writer_capability"] != state.CURRENT_READY_WRITER_CAPABILITY:
-            raise RuntimeError("Group authority lost its Task writer floor")
-        sync_directory(root, "group_authority_move")
-        sync_directory(root / "schema", "group_authority_completed")
-        return True
-    if GROUP_AUTHORITY_CAPABILITY in required and journal is None:
-        raise RuntimeError("Group authority capability has no migration journal")
-    with exclusive(state.state_lock_path(cfg), blocking=False) as acquired:
-        if not acquired:
-            return False
-        value, ready = state.read_state_record(cfg)
-        if ready["state"] != "active":
-            return False
-        if ready["writer_capability"] not in state.SUPPORTED_READY_WRITERS:
-            raise RuntimeError("Group authority cannot replace an unknown Task writer floor")
-        capabilities = schema["schema"]["writer_capabilities"]
-        if state.CURRENT_READY_WRITER_CAPABILITY not in capabilities:
-            capabilities.append(state.CURRENT_READY_WRITER_CAPABILITY)
-            atomic_replace(schema_path, schema)
-        if ready["writer_capability"] != state.CURRENT_READY_WRITER_CAPABILITY:
-            ready["writer_capability"] = state.CURRENT_READY_WRITER_CAPABILITY
-            state.commit_state_under_lock(root / "indexes/ready/state.json", value, ready)
-        sync_directory(root / "indexes/ready", "group_authority_task_floor")
-    source, destination = root / "groups", root / _GROUP_DIRECTORY
-    if journal is None:
-        if _identity(destination) is not None:
-            raise RuntimeError("Group authority destination exists without a journal")
-        if _identity(source) is None:
-            raise RuntimeError("Group authority source directory is missing")
-        marker = source / _IDENTITY_FILE
-        if not marker.exists():
-            atomic_replace(
-                marker,
-                {
-                    "group_directory": {
-                        "version": 1,
-                        "directory_id": uuid.uuid4().hex,
-                        "project_id": project_id,
-                        "shared_root": str(root),
-                    }
-                },
-            )
-        identity = _directory_identity(source)
-        if identity["project_id"] != project_id or identity["shared_root"] != str(root):
-            raise RuntimeError("Group authority source belongs to another project")
-        sync_directory(source, "group_authority_identity")
-        journal = {
-            "version": 1,
-            "project_id": project_id,
-            "shared_root": str(root),
-            "source": "groups",
-            "destination": _GROUP_DIRECTORY,
-            "source_identity": identity,
-            "phase": "prepared",
-            "prepared_at": utc_now(),
-        }
-        atomic_replace(journal_path(root), {"group_authority": journal})
-    identity = journal["source_identity"]
-    target_identity = _directory_identity(destination)
-    if target_identity is None:
-        if journal["phase"] != "prepared" or _directory_identity(source) != identity:
-            raise RuntimeError("Group authority source identity changed before move")
-        check_mutation_fence(destination)
-        os.rename(source, destination)
-    elif target_identity != identity:
-        raise RuntimeError("Group authority destination identity changed")
-    sync_directory(root, "group_authority_move")
-    journal["phase"] = "moved"
-    atomic_replace(journal_path(root), {"group_authority": journal})
-    # Cached released writers may recreate groups/. It is never selected again.
-    # Keep it as a shadow; no recursive cleanup belongs in activation.
-    if GROUP_AUTHORITY_CAPABILITY not in required:
-        required.append(GROUP_AUTHORITY_CAPABILITY)
-        atomic_replace(schema_path, schema)
-    sync_directory(root / "schema", "group_authority_capability")
-    journal["phase"] = "completed"
-    journal["completed_at"] = utc_now()
-    atomic_replace(journal_path(root), {"group_authority": journal})
+    validate_project_format(cfg)
+    assert_ready_writer_compatible(cfg)
+    if not is_group_authority_isolated(cfg.shared_root):
+        raise RuntimeError("Project Group authority is unavailable")
     return True

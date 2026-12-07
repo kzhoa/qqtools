@@ -7,7 +7,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
 
-from ..layout import is_cpu_lane_root, is_group_ready_members_root, is_submission_group_publication_root
 from ..task_observation import validate_tmux_override
 from .attempt_logs import require_log_admission, submission_log_admission
 from .availability import remove_deadline_index, sync_deadline_index
@@ -433,8 +432,7 @@ def _finalize_submission_group_locked(cfg: Any, submission: dict[str, Any]) -> N
     group_name = submission.get("target_group")
     if not group_name:
         return
-    if is_group_ready_members_root(cfg):
-        assert_group_ready_members_writable(cfg)
+    assert_group_ready_members_writable(cfg)
     group_file = group_path(cfg.shared_root, group_name)
     if not group_file.exists():
         raise SubmissionFinalizationError(
@@ -879,7 +877,7 @@ def _execute_submission_locked(
     group_name = plan.target_group
     if group_name:
         require_activity_writer(cfg.shared_root)
-    is_canonical = is_cpu_lane_root(cfg)
+    is_canonical = True
     prepared_candidates = [
         _new_task_from_resolved(
             item,
@@ -916,8 +914,6 @@ def _execute_submission_locked(
             # publish before the first Group pending or
             # staged membership write; the submission operation owns recovery.
             publish_group_locator_for_transition(cfg, group_name, "membership", "submission_commit")
-            if plan.create_group or plan.worker_set_additions:
-                is_submission_group_publication_root(cfg, is_required=True)
             group_file = group_path(cfg.shared_root, group_name)
             group_was_missing = not group_file.exists()
             if group_was_missing:
@@ -1204,7 +1200,7 @@ def _invoke_prepared_callback(
             item,
             group_name=plan.target_group,
             operation_id=plan.operation_id,
-            is_canonical=is_cpu_lane_root(cfg),
+            is_canonical=True,
         )
         for item in _plan_specs(plan)
     ]
@@ -1367,12 +1363,19 @@ def submit_specs(
     worker_set: list[str] | dict[str, Any] | None = None,
     on_prepared: Callable[[str, str], None] | None = None,
 ) -> RuntimeSubmissionResult:
+    from ..layout import load_machine_record, load_machine_registration, validate_project_format
+
+    validate_project_format(cfg)
+    load_machine_record(cfg)
+    load_machine_registration(cfg)
     request = normalize_submission_request(specs, group_name=group_name, kind=kind, worker_set=worker_set)
     key = idempotency_key or new_id()
     if not isinstance(key, str):
         raise ValueError("idempotency_key must be a string or null.")
     raw_digest = request.raw_request_digest
     mapping_path = idempotency_path(cfg.shared_root, semantic_digest({"project": str(cfg.shared_root), "key": key}))
+    if not mapping_path.exists():
+        require_log_admission(cfg.shared_root)
     policy_snapshot = None
     if (
         request.group_name
@@ -1426,9 +1429,9 @@ def submit_specs(
         else:
             require_log_admission(cfg.shared_root)
             if request.group_name is not None:
-                from .group_discovery.activation import ensure_group_service_ready
+                from .group_discovery.activation import validate_group_service_readiness
 
-                ensure_group_service_ready(cfg)
+                validate_group_service_readiness(cfg.shared_root)
             plan = prepare_submission_plan(
                 cfg,
                 request,

@@ -43,6 +43,7 @@ from ..prelaunch_observation import observe_prelaunch
 from ..runtime.authority_scan import validate_evidence_path
 from ..runtime.observation.projection import _validate_state, observation_path
 from ..runtime.paths import machine_registration_path, shared_paths
+from ..runtime.project_format import UnsupportedFormatError, validate_machine_document
 from ..runtime.project_readiness import read_project_readiness
 from ..runtime.records import validate_identifier
 from ..runtime.registration_authority import registration_state
@@ -218,6 +219,26 @@ def _matching_participation(
     return "unregistered", "no_local_binding_or_inventory", None
 
 
+def _selected_registration(
+    cfg: RootConfig, runtime: MachineRuntime, project_id: str, machine_name: str, reader: _ReadBudget
+) -> dict[str, Any] | None:
+    declaration = machine_path(cfg.shared_root, machine_name)
+    registration_path = machine_registration_path(cfg.shared_root, machine_name)
+    if validate_evidence_path(declaration, cfg.shared_root):
+        machine = reader.read_json(declaration)
+        if machine is not None:
+            validate_machine_document(machine, declaration)
+    if not validate_evidence_path(registration_path, cfg.shared_root):
+        return None
+    raw = reader.read_json(registration_path, max_bytes=MAX_REGISTRATION_RECORD_BYTES)
+    if raw is None:
+        return None
+    registration = raw.get("registration")
+    registration_cfg = RootConfig.from_canonical_paths(cfg.shared_root, cfg.project_root, machine_name, runtime.root)
+    validate_registration(registration, project_id, registration_cfg)
+    return registration
+
+
 def _verified_local_binding(
     cfg: RootConfig, runtime: MachineRuntime, binding: ProjectBinding, reader: _ReadBudget
 ) -> dict[str, object] | None:
@@ -240,18 +261,12 @@ def _verified_local_binding(
         if binding.runtime_instance_id != runtime_id:
             return None
 
-        registration_path = machine_registration_path(cfg.shared_root, machine_name)
-        if not validate_evidence_path(registration_path, cfg.shared_root):
+        registration = _selected_registration(cfg, runtime, binding.project_id, machine_name, reader)
+        if registration is None:
             return None
-        registration_raw = reader.read_json(registration_path, max_bytes=MAX_REGISTRATION_RECORD_BYTES)
-        if registration_raw is None:
-            return None
-        registration = registration_raw.get("registration")
-        registration_cfg = RootConfig.from_canonical_paths(
-            cfg.shared_root, cfg.project_root, machine_name, runtime_root
-        )
-        validate_registration(registration, binding.project_id, registration_cfg)
         write_eligibility = registration_state(registration)
+    except (UnsupportedFormatError, _BoundedReadFailure):
+        raise
     except (OSError, RuntimeError, TypeError, ValueError, OverflowError):
         return None
     if (
@@ -292,7 +307,7 @@ def _agent_observation(
     return {"scope": "machine", "state": state, "observed_at": observed_at, "reason": reason}
 
 
-def _configured_agent_mode(reader: _ReadBudget, runtime: MachineRuntime, warnings: list[str]) -> str | None:
+def _configured_agent(reader: _ReadBudget, runtime: MachineRuntime, warnings: list[str]) -> AgentConfig | None:
     """Read the durable mode without invoking the compatibility/migration loader."""
     path = runtime.paths["global_config"]
     try:
@@ -312,7 +327,7 @@ def _configured_agent_mode(reader: _ReadBudget, runtime: MachineRuntime, warning
     except (TypeError, ValueError):
         warnings.append("agent configuration unavailable (record_malformed).")
         return None
-    return config.agent_mode
+    return config
 
 
 def _task_observation(
@@ -708,7 +723,8 @@ def observe_project_status(
     else:
         observation_failed = False
 
-    configured_agent_mode = _configured_agent_mode(reader, machine_runtime, warnings)
+    configured_agent = _configured_agent(reader, machine_runtime, warnings)
+    configured_agent_mode = configured_agent.agent_mode if configured_agent else None
 
     registry: tuple[ProjectBinding, ...] | None = None
     inventory: list[ProjectInventoryEntry] | None = None
@@ -758,14 +774,18 @@ def observe_project_status(
         )
     except ValueError:
         scheduler_diagnostics = unavailable_summary(machine_runtime.root, "project_id_unavailable")
-    binding_observation = (
-        _verified_local_binding(cfg, machine_runtime, binding, reader) if binding is not None else None
-    )
-    binding_reason = (
-        "local_binding_identity_unavailable"
-        if participation_state == "registered" and binding_observation is None
-        else None
-    )
+    binding_observation = None
+    binding_reason = None
+    try:
+        if binding is not None:
+            binding_observation = _verified_local_binding(cfg, machine_runtime, binding, reader)
+        elif configured_agent is not None and participation_state == "unregistered":
+            _selected_registration(cfg, machine_runtime, selected_project_id, configured_agent.name, reader)
+        if participation_state == "registered" and binding_observation is None:
+            binding_reason = "local_binding_identity_unavailable"
+    except (OSError, UnsupportedFormatError, _BoundedReadFailure) as exc:
+        binding_reason = "local_binding_unreadable"
+        warnings.append(f"Local binding unreadable ({exc}).")
     takeover = _project_takeover(cfg, selected_project_id, machine_runtime, reader, warnings)
     heartbeat, project_snapshot, readiness, recovery, snapshot_warning = _scheduling_observations(
         machine_runtime,

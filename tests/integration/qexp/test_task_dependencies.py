@@ -302,10 +302,10 @@ def test_dependency_edits_require_activated_dependency_capability(tmp_path: Path
     child = submit(cfg, ["echo", "child"], task_id="chdddc900000", group="experiment", working_dir=tmp_path)
     schema_path = cfg.shared_root / "schema" / "version.json"
     schema = read_json(schema_path)
-    schema["schema"]["required_capabilities"].remove("task-dependencies-v1")
+    schema["schema"]["version"] = 6
     atomic_replace(schema_path, schema)
 
-    with pytest.raises(RuntimeError, match="task-dependencies-v1"):
+    with pytest.raises(RuntimeError, match="expected schema 7"):
         edit_dependencies(cfg, child.task_id, [parent.task_id])
 
 

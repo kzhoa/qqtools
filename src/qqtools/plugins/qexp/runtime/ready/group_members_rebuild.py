@@ -21,7 +21,6 @@ from .group_members import (
     assert_group_ready_member_matches_task,
     group_ready_member_digest,
     group_ready_member_groups_root,
-    group_ready_member_identity,
     group_ready_members_root,
     group_ready_members_state_lock_path,
     group_ready_members_state_path,
@@ -33,7 +32,6 @@ from .group_members import (
     read_group_ready_member_directory,
     read_group_ready_member_page_entries,
     read_group_ready_member_writable_index,
-    read_group_ready_members,
     read_group_ready_members_state,
     update_group_ready_member_digest,
 )
@@ -1234,15 +1232,12 @@ def repair_group_ready_members(
     bounded_initialization: bool = False,
 ) -> dict[str, Any]:
     """Rebuild damaged derived membership from durable Task and ready truth."""
-    from ...layout import is_group_ready_members_root
 
     if max_tasks is not None:
         max_work_items = max_tasks
     if type(max_work_items) is not int or not 1 <= max_work_items <= GROUP_MEMBER_PAGE_SIZE:
         raise ValueError(f"max_work_items must be between 1 and {GROUP_MEMBER_PAGE_SIZE}.")
 
-    if not is_group_ready_members_root(cfg):
-        return {"state": "legacy", "required_capability": GROUP_READY_MEMBERS_CAPABILITY}
     try:
         current = read_group_ready_members_state(cfg)
         if current["state"] == "active":
@@ -1274,10 +1269,7 @@ def cleanup_group_ready_member_archives(
     """Delete a bounded archive slice outside the schema lock."""
     if type(max_work_items) is not int or not 1 <= max_work_items <= GROUP_MEMBER_PAGE_SIZE:
         raise ValueError(f"max_work_items must be between 1 and {GROUP_MEMBER_PAGE_SIZE}.")
-    from ...layout import is_group_ready_members_root
 
-    if not is_group_ready_members_root(cfg):
-        return {"state": "completed", "archive_count": 0, "processed": 0}
     audit_result = _cleanup_completed_audit_scratch(cfg, max_work_items)
     if audit_result is not None:
         return audit_result

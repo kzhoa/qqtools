@@ -26,7 +26,7 @@ from ..gpu_policy import (
     resolve_gpu_policy,
 )
 from ..layout import load_machine_record, load_root_config, machine_state_path
-from ..machine_config import is_legacy_agent_project, load_machine_policy, save_machine_config
+from ..machine_config import load_machine_policy, save_machine_config
 from ..machine_dispatch_plan import (
     MachineDispatchSnapshot,
     build_machine_dispatch_plan,

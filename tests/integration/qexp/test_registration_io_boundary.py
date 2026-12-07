@@ -16,7 +16,7 @@ from qqtools.plugins.qexp.layout import load_machine_registration, machine_state
 from qqtools.plugins.qexp.lease import LeasePolicy, save_lease_policy
 from qqtools.plugins.qexp.runtime import registration_authority
 from qqtools.plugins.qexp.runtime.locks import exclusive
-from qqtools.plugins.qexp.runtime.paths import local_paths, task_path
+from qqtools.plugins.qexp.runtime.paths import local_paths, machine_registration_path, task_path
 from qqtools.plugins.qexp.runtime.responsibility_store import DurableIO
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
 from qqtools.version import __version__
@@ -31,16 +31,17 @@ def test_explicit_reactivation_repairs_invalid_expiry_only_for_current_owner(tmp
         record = load_machine_registration(cfg)
         record["registration"]["eligibility_expires_at"] = "unreadable-date"
         if ownership == "superseded":
-            record["registration"]["state"] = "superseded"
+            record["registration"].update(state="superseded", superseded_by_generation="successor")
         elif ownership == "other_generation":
             record["registration"]["generation"] = "other-generation"
-        save_machine_registration(cfg, record)
+        path = machine_registration_path(cfg.shared_root, cfg.machine_name)
+        atomic_replace(path, record)
         from qqtools.plugins.qexp.runtime.project_activation import read_project_activation
 
-        before = load_machine_registration(cfg)
+        before = read_json(path)
         checkpoint = read_project_activation(cfg.shared_root)
         assert runtime.reactivate_binding(binding) is (ownership == "current")
-        after = load_machine_registration(cfg)
+        after = read_json(path)
         assert (read_project_activation(cfg.shared_root) != checkpoint) == (ownership == "current")
         if ownership == "current":
             assert after["registration"]["generation"] == before["registration"]["generation"]
@@ -245,18 +246,19 @@ def test_registration_reactivation_requires_exact_nonsuperseded_ownership(tmp_pa
         record = registration["registration"]
         record["eligibility_expires_at"] = "2000-01-01T00:00:00Z"
         if case == "superseded":
-            record["state"] = "superseded"
+            record.update(state="superseded", superseded_by_generation="successor")
         elif case == "other_runtime":
             record["runtime_instance_id"] = "other-runtime"
         elif case == "other_generation":
             record["generation"] = "replacement-generation"
         elif case == "malformed":
             record["eligibility_expires_at"] = "not-a-time"
-        save_machine_registration(cfg, registration)
+        path = machine_registration_path(cfg.shared_root, cfg.machine_name)
+        atomic_replace(path, registration)
         request = executor.prepare_registration_renew(binding, revision, renewal_horizon_seconds=0.0)
         if case == "disabled":
             runtime.set_enabled(binding.project_id, False)
-        before = load_machine_registration(cfg)
+        before = read_json(path)
         before_task = task_path(cfg.shared_root, task.task_id).read_bytes()
         assert executor.start(request.request_id) is not None
         deadline = time.monotonic() + 5.0
@@ -280,7 +282,7 @@ def test_registration_reactivation_requires_exact_nonsuperseded_ownership(tmp_pa
         else:
             assert result.evidence["outcome"] == "stale"
             assert result.evidence["renewed"] is False
-            assert load_machine_registration(cfg) == before
+            assert read_json(path) == before
         assert task_path(cfg.shared_root, task.task_id).read_bytes() == before_task
     finally:
         executor.shutdown()

@@ -20,7 +20,6 @@ from .agent.lifecycle import (
 from .agent.setup import pending_machine_replacement
 from .config_types import RootConfig
 from .events import write_event
-from .machine_config import is_legacy_agent_project
 
 
 class AgentActivationError(RuntimeError):
@@ -53,16 +52,11 @@ def managed_project_agent_status(
 
 
 def _registration_error(cfg: RootConfig, runtime: MachineRuntime) -> AgentActivationError:
+    from .layout import load_machine_record
+
+    load_machine_record(cfg)
     prefix = ["qexp", "--machine-runtime-root", str(runtime.root)]
     machine = [f"--machine={cfg.machine_name}"] if cfg.machine_name.startswith("-") else ["--machine", cfg.machine_name]
-    if is_legacy_agent_project(cfg):
-        action = ["admin", "migrate", "agent", "--project", str(cfg.shared_root), *machine]
-        command = shlex.join(["qexp", *action])
-        return AgentActivationError(
-            "legacy project metadata detected. Select the released qqtools 1.3.35 bridge and "
-            f"run '{command}'. Upgrade to 1.4.0 after verifying the migration.",
-            next_action=shlex.join([*prefix, *action]),
-        )
     command = shlex.join([*prefix, "project", "register", *machine, str(cfg.project_root)])
     return AgentActivationError(f"project is not registered; run '{command}'.", next_action=command)
 

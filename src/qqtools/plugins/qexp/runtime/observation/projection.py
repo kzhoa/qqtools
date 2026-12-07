@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import re
 import stat
 import uuid
@@ -12,14 +11,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
 from ...infrastructure.filesystem import fsync_directory
+from ...layout import validate_project_format
 from ..locks import exclusive
 from ..paths import shared_paths, task_path
-from ..protocol_compatibility import (
-    DASHBOARD_CAPABILITY,
-    DASHBOARD_MIGRATION_FENCE,
-    OBSERVATION_CAPABILITY,
-    TASK_ID_MIGRATION_FENCE,
-)
 from ..records import TASK_ID_PATTERN, TASK_PHASES
 from ..store import atomic_replace, check_mutation_fence, read_json, read_json_limited, require_json_size
 
@@ -64,25 +58,6 @@ def _project_id(cfg: object) -> str:
     from ...layout import project_id
 
     return project_id(cfg.shared_root)
-
-
-def _schema_has_capability(cfg: object, capability: str = OBSERVATION_CAPABILITY) -> bool:
-    """Read the authoritative capability marker without silently accepting corruption."""
-    path = shared_paths(cfg.shared_root)["schema"] / "version.json"
-    value = read_json(path)
-    schema = value.get("schema")
-    if not isinstance(schema, dict):
-        raise ValueError("qexp schema/version.json is malformed.")
-    capabilities = schema.get("required_capabilities")
-    if capabilities is None:
-        return False
-    if not isinstance(capabilities, list) or not all(type(item) is str for item in capabilities):
-        raise ValueError("qexp schema/version.json has malformed required capabilities.")
-    return (
-        capability in capabilities
-        and DASHBOARD_MIGRATION_FENCE not in capabilities
-        and TASK_ID_MIGRATION_FENCE not in capabilities
-    )
 
 
 def _validate_state(cfg: object, value: object) -> dict[str, Any]:
@@ -474,8 +449,7 @@ def _publish(
     _validate_task_id(task_id)
     if current is not None and current.task_id != task_id:
         raise ValueError("Current Task ID does not match the publication path.")
-    if not _schema_has_capability(cfg, DASHBOARD_CAPABILITY):
-        raise RuntimeError("Task mutation requires completed offline Project migration.")
+    validate_project_format(cfg)
 
     with exclusive(_observation_lock_path(cfg)):
         state, is_clean, previous, descriptor = _prepare_mutation(cfg, task_id, is_save=current is not None)
@@ -529,11 +503,9 @@ def read_candidates(
 ) -> CandidateRead:
     """Read one bounded indexed candidate page under a nonblocking fence."""
     try:
-        has_capability = _schema_has_capability(cfg)
+        validate_project_format(cfg)
     except (OSError, TypeError, ValueError) as exc:
         raise _observation_error("index_unavailable", "Task observation schema is unreadable.", exc) from exc
-    if not has_capability:
-        raise _observation_error("index_not_ready", "Task observation capability is not active.")
     if type(max_candidates) is not int or max_candidates <= 0:
         raise _observation_error("invalid_argument", "max_candidates must be a positive integer.")
 
@@ -583,11 +555,9 @@ def read_prefix_candidates(
 ) -> CandidateRead:
     """Read bounded Task ID prefix matches under a nonblocking observation fence."""
     try:
-        has_capability = _schema_has_capability(cfg)
+        validate_project_format(cfg)
     except (OSError, TypeError, ValueError) as exc:
         raise _observation_error("index_unavailable", "Task observation schema is unreadable.", exc) from exc
-    if not has_capability:
-        raise _observation_error("index_not_ready", "Task observation capability is not active.")
     if not isinstance(prefix, str) or not prefix:
         raise _observation_error("invalid_argument", "prefix must be a non-empty string.")
     if type(max_candidates) is not int or max_candidates <= 0:
@@ -650,11 +620,9 @@ def _check_generation(state: dict[str, Any], expected_generation: str | None) ->
 def check_read(cfg: object, generation: str, revision: int) -> None:
     """Verify that a page's projection snapshot remains valid."""
     try:
-        has_capability = _schema_has_capability(cfg)
+        validate_project_format(cfg)
     except (OSError, TypeError, ValueError) as exc:
         raise _observation_error("index_unavailable", "Task observation schema is unreadable.", exc) from exc
-    if not has_capability:
-        raise _observation_error("index_not_ready", "Task observation capability is not active.")
     with exclusive(_observation_lock_path(cfg), blocking=False) as acquired:
         if not acquired:
             raise _observation_error("index_unavailable", "Task observation publication is in progress.")
@@ -676,7 +644,6 @@ def _observation_error(code: str, message: str, cause: BaseException | None = No
 
 __all__ = [
     "CandidateRead",
-    "OBSERVATION_CAPABILITY",
     "check_read",
     "delete_task_truth",
     "initialize_empty",

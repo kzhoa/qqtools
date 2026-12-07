@@ -11,10 +11,9 @@ from typing import Any
 from ..config_types import RootConfig
 from ..lease import parse_utc
 from .paths import machine_registration_path, shared_paths
+from .project_format import UnsupportedFormatError
 
-TARGET_REGISTRATION_VERSION = 3
-REGISTRATION_PROTOCOL = "qexp-registration-replacement-v1+standard-logs"
-RECOVERY_PROTOCOL = "qexp-local-responsibility-v1"
+TARGET_REGISTRATION_VERSION = 1
 RESERVATION_VERSION = 1
 MAX_REGISTRATION_RECORD_BYTES = 64 * 1024
 
@@ -48,43 +47,39 @@ def _validate_identity(record: dict[str, Any], project_id: str, cfg: RootConfig)
         raise RuntimeError("project machine registration has an unsupported state.")
 
 
-def validate_registration(record: dict[str, Any], project_id: str, cfg: RootConfig) -> None:
-    """Validate one registration envelope against its Project and machine name."""
+def validate_registration_format(record: object) -> None:
     if not isinstance(record, dict):
-        raise RuntimeError("project machine registration is malformed.")
+        raise UnsupportedFormatError("malformed registration envelope")
     if len(json.dumps(record, ensure_ascii=True).encode("utf-8")) > MAX_REGISTRATION_RECORD_BYTES:
         raise RuntimeError("project machine registration exceeds its serialization limit.")
     version = record.get("version")
-    if type(version) is not int or version != TARGET_REGISTRATION_VERSION:
-        raise RuntimeError(
-            "project machine registration uses an unsupported protocol version. "
-            "Complete the released qqtools 1.3.35 bridge before upgrading."
-        )
     if (
-        type(record.get("protocol_version")) is not int
-        or record.get("protocol_version") != TARGET_REGISTRATION_VERSION
-        or record.get("registration_protocol") != REGISTRATION_PROTOCOL
+        type(version) is not int
+        or version != TARGET_REGISTRATION_VERSION
+        or type(record.get("recovery_prepared")) is not bool
+        or {"registration_protocol", "recovery_protocol", "protocol_version"}.intersection(record)
     ):
-        raise RuntimeError(
-            "project machine registration has an unsupported registration protocol. "
-            "Complete the released qqtools 1.3.35 bridge before upgrading."
-        )
-    if record.get("recovery_protocol") not in (None, RECOVERY_PROTOCOL):
-        raise RuntimeError("project machine registration has an unsupported recovery protocol.")
-    _validate_identity(record, project_id, cfg)
+        raise UnsupportedFormatError(f"registration version {version!r}")
+
+
+def validate_registration(record: dict[str, Any], project_id: str, cfg: RootConfig) -> None:
+    """Validate one registration envelope against its Project and machine name."""
+    validate_registration_format(record)
+    _validate_registration_identity(record, project_id, cfg)
+
+
+def _validate_registration_identity(record: dict[str, Any], project_id: str, cfg: RootConfig) -> None:
+    try:
+        if record.get("state") == "superseded":
+            _require_nonempty_string(record.get("superseded_by_generation"), "superseded_by_generation")
+        _validate_identity(record, project_id, cfg)
+    except (RuntimeError, ValueError, TypeError) as exc:
+        raise UnsupportedFormatError(f"registration for {cfg.machine_name}: {exc}") from exc
 
 
 def has_recovery_protocol(record: dict[str, Any]) -> bool:
     """Return whether the current registration declares recovery readiness."""
-    return (
-        isinstance(record, dict)
-        and type(record.get("version")) is int
-        and record["version"] == TARGET_REGISTRATION_VERSION
-        and type(record.get("protocol_version")) is int
-        and record["protocol_version"] == TARGET_REGISTRATION_VERSION
-        and record.get("registration_protocol") == REGISTRATION_PROTOCOL
-        and record.get("recovery_protocol") == RECOVERY_PROTOCOL
-    )
+    return record.get("recovery_prepared") is True
 
 
 def reservation_path(cfg: RootConfig) -> Path:
@@ -132,9 +127,24 @@ def _read_protocol_record(path: Path) -> dict[str, Any] | None:
     return value
 
 
+def read_registration_envelope(cfg: RootConfig) -> dict[str, Any] | None:
+    """Read a current-format envelope before classifying its lease and owner."""
+    try:
+        document = _read_protocol_record(machine_registration_path(cfg.shared_root, cfg.machine_name))
+    except RuntimeError as exc:
+        raise UnsupportedFormatError(str(exc)) from exc
+    if document is not None:
+        validate_registration_format(document.get("registration"))
+    return document
+
+
 def read_registration_document(cfg: RootConfig) -> dict[str, Any] | None:
-    """Read the bounded registration envelope without following a record symlink."""
-    return _read_protocol_record(machine_registration_path(cfg.shared_root, cfg.machine_name))
+    from .project_activation import read_project_id
+
+    document = read_registration_envelope(cfg)
+    if document is not None:
+        _validate_registration_identity(document["registration"], read_project_id(cfg.shared_root), cfg)
+    return document
 
 
 def _validate_reservation(value: dict[str, Any], cfg: RootConfig) -> dict[str, Any]:
@@ -176,8 +186,6 @@ def assert_name_unreserved(cfg: RootConfig, *, transaction_id: str | None = None
 
 __all__ = [
     "MAX_REGISTRATION_RECORD_BYTES",
-    "RECOVERY_PROTOCOL",
-    "REGISTRATION_PROTOCOL",
     "RESERVATION_VERSION",
     "TARGET_REGISTRATION_VERSION",
     "assert_name_unreserved",

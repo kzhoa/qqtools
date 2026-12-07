@@ -16,10 +16,8 @@ from qqtools.plugins.qexp.agent.project_io.controller import ProjectIOController
 from qqtools.plugins.qexp.agent.project_io.executor import ProjectIOExecutor
 from qqtools.plugins.qexp.agent.recovery_enrollment import RecoveryEnrollment
 from qqtools.plugins.qexp.agent.setup import initialize_machine
-from qqtools.plugins.qexp.layout import LOCAL_RECOVERY_CAPABILITY
 from qqtools.plugins.qexp.runtime.store import read_json
 from tests.helpers.qexp.lifecycle import LifecycleDeadline, wait_until
-from tests.helpers.qexp.local_responsibility import stage_project_before_recovery_admission
 
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
 
@@ -107,10 +105,7 @@ def test_all_registered_projects_are_prepared_in_fair_bounded_passes(tmp_path, m
         wait_until("nine-projects-settled", completed, stage="recovery-enrollment:fair-passes", timeout=30)
         assert visited == {binding for binding, _path in entries}
         assert enrollment._settled == visited
-        assert all(
-            read_json(path)["registration"]["recovery_protocol"] == "qexp-local-responsibility-v1"
-            for _binding, path in entries
-        )
+        assert all(read_json(path)["registration"]["recovery_prepared"] is True for _binding, path in entries)
         advance_coordinated(enrollment, controller)
         assert not runtime.recovery_enrollment_pending_projects
 
@@ -133,11 +128,8 @@ def test_pending_project_retries_without_starving_new_or_disabled_bindings(tmp_p
 
             wait_until("peers-settled", others_completed, stage="recovery-enrollment:blocked-peer", timeout=20)
             assert runtime.recovery_enrollment_pending_projects == {first.project_id}
-            assert read_json(first_path)["registration"]["recovery_protocol"] is None
-            assert all(
-                read_json(path)["registration"]["recovery_protocol"] == "qexp-local-responsibility-v1"
-                for _binding, path in others
-            )
+            assert read_json(first_path)["registration"]["recovery_prepared"] is False
+            assert all(read_json(path)["registration"]["recovery_prepared"] is True for _binding, path in others)
             assert disabled in runtime.load_registry()[1]
             added, added_path = register(runtime, tmp_path, "added")
 
@@ -148,8 +140,8 @@ def test_pending_project_retries_without_starving_new_or_disabled_bindings(tmp_p
             wait_until("new-peer-settled", added_completed, stage="recovery-enrollment:new-peer", timeout=20)
             assert first not in enrollment._settled
         settle_coordinated(enrollment, controller)
-        assert read_json(first_path)["registration"]["recovery_protocol"] == "qexp-local-responsibility-v1"
-        assert read_json(added_path)["registration"]["recovery_protocol"] == "qexp-local-responsibility-v1"
+        assert read_json(first_path)["registration"]["recovery_prepared"] is True
+        assert read_json(added_path)["registration"]["recovery_prepared"] is True
         assert added in enrollment._settled
 
 
@@ -245,10 +237,7 @@ def test_real_global_agent_prepares_registered_roots_before_on_demand_exit(tmp_p
     try:
         wait_until(
             "all-registrations-prepared",
-            lambda: all(
-                read_json(path)["registration"]["recovery_protocol"] == "qexp-local-responsibility-v1"
-                for _binding, path in entries
-            ),
+            lambda: all(read_json(path)["registration"]["recovery_prepared"] is True for _binding, path in entries),
             stage="recovery-enrollment:automatic-preparation",
             deadline=startup_deadline,
             on_timeout=lambda: {
@@ -299,7 +288,7 @@ def test_real_global_agent_prepares_registered_roots_before_on_demand_exit(tmp_p
         for binding, _path in entries:
             assert read_capture_completion(runtime.project_paths(binding.project_id)["root"]) is not None
             schema = read_json(binding.shared_root / "schema" / "version.json")["schema"]
-            assert LOCAL_RECOVERY_CAPABILITY in schema["required_capabilities"]
+            assert schema["version"] == 7 and schema["required_capabilities"] == []
         for binding, _path in entries:
             assert runtime.registration_status(binding)["write_eligible"]
     finally:
@@ -321,10 +310,10 @@ def test_failed_worker_start_is_retryable(tmp_path, monkeypatch):
         monkeypatch.setattr(controller.executor, "start", unavailable)
         advance_coordinated(enrollment, controller)
         assert runtime.recovery_enrollment_pending_projects == {binding.project_id}
-        assert read_json(path)["registration"]["recovery_protocol"] is None
+        assert read_json(path)["registration"]["recovery_prepared"] is False
         monkeypatch.setattr(controller.executor, "start", start)
         settle_coordinated(enrollment, controller)
-        assert read_json(path)["registration"]["recovery_protocol"] == "qexp-local-responsibility-v1"
+        assert read_json(path)["registration"]["recovery_prepared"] is True
 
 
 def test_background_preparation_waits_for_migration_then_resumes(tmp_path, monkeypatch):
@@ -361,12 +350,12 @@ def test_background_preparation_waits_for_migration_then_resumes(tmp_path, monke
             return any(value.get("state") == "waiting" for value in observed)
 
         wait_until("migration-deferred", migration_deferred, stage="recovery-enrollment:migration")
-        assert read_json(path)["registration"]["recovery_protocol"] is None
+        assert read_json(path)["registration"]["recovery_prepared"] is False
         assert runtime.recovery_enrollment_pending_projects == {binding.project_id}
         assert read_json(journal_path) == pending
         atomic_replace(journal_path, original)
         settle_coordinated(enrollment, controller)
-        assert read_json(path)["registration"]["recovery_protocol"] == "qexp-local-responsibility-v1"
+        assert read_json(path)["registration"]["recovery_prepared"] is True
 
 
 def test_malformed_binding_does_not_abort_other_projects_in_pass(tmp_path):
@@ -385,11 +374,11 @@ def test_malformed_binding_does_not_abort_other_projects_in_pass(tmp_path):
 
         wait_until("healthy-settled", healthy_completed, stage="recovery-enrollment:damaged-peer", timeout=20)
         assert runtime.recovery_enrollment_pending_projects == {damaged.project_id}
-        assert read_json(damaged_path)["registration"]["recovery_protocol"] is None
-        assert read_json(healthy_path)["registration"]["recovery_protocol"] == "qexp-local-responsibility-v1"
+        assert read_json(damaged_path)["registration"]["recovery_prepared"] is False
+        assert read_json(healthy_path)["registration"]["recovery_prepared"] is True
 
 
-def test_paused_machine_rollout_waits_without_stalling_other_projects(tmp_path, monkeypatch):
+def test_unprepared_peer_remains_locally_blocked_without_stalling_other_projects(tmp_path):
     from qqtools.plugins.qexp.agent.lifecycle import get_machine_agent_status
 
     runtime = MachineRuntime(tmp_path / "machine")
@@ -400,21 +389,12 @@ def test_paused_machine_rollout_waits_without_stalling_other_projects(tmp_path, 
     peer = MachineRuntime(tmp_path / "peer-machine")
     initialize_machine(peer, "gpu-1", agent_mode="on_demand")
     peer_binding = peer.add_binding(peer_cfg.shared_root, peer_cfg.machine_name)
-    stage_project_before_recovery_admission(first.shared_root)
     with coordinated_enrollment(runtime) as (enrollment, controller):
-
-        def other_completed():
-            advance_coordinated(enrollment, controller)
-            return other in enrollment._settled
-
-        wait_until("other-settled", other_completed, stage="recovery-enrollment:paused-rollout", timeout=20)
-        assert runtime.recovery_enrollment_pending_projects == {first.project_id}
+        settle_coordinated(enrollment, controller)
+        assert runtime.recovery_enrollment_pending_projects == set()
         projects = {item["project_id"]: item for item in get_machine_agent_status(runtime)["projects"]}
-        assert projects[first.project_id]["recovery_enrollment"] == {
-            "state": "waiting",
-            "blockers": ["registration_not_prepared:peer"],
-            "diagnostic_only": True,
-        }
+        assert projects[first.project_id]["recovery_enrollment"]["state"] == "admission_fenced"
+        assert peer.registration_status(peer_binding)["recovery_prepared"] is False
         assert projects[other.project_id]["recovery_enrollment"]["state"] == "admission_fenced"
         assert projects[first.project_id]["write_eligible"]
     with peer.scheduler_authority() as acquired:

@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from .config_types import RootConfig
-from .layout import is_group_ready_members_root, validate_root_contract
+from .layout import validate_root_contract
 from .lease import clock_capability
 from .runtime.attempt_logs import attempt_may_have_output, shared_log_blocker
 from .runtime.availability import rebuild_deadline_indexes
@@ -115,8 +115,7 @@ def verify_integrity(
             "high",
             ";".join(ready_status.get("degraded_reasons", [])),
         )
-    has_member_protocol = is_group_ready_members_root(cfg)
-    member_state = group_ready_members_state(cfg) if has_member_protocol else "legacy"
+    member_state = group_ready_members_state(cfg)
     member_verification: dict[str, Any] = {"state": member_state}
     if member_state == "degraded":
         _issue(
@@ -574,7 +573,7 @@ def verify_integrity(
         "next_action": None if is_healthy else repair_command,
         "ready_index": read_ready_index_status(cfg),
         "group_ready_members": {
-            "state": group_ready_members_state(cfg) if has_member_protocol else "legacy",
+            "state": group_ready_members_state(cfg),
             "verification": member_verification,
             "projection_id": member_status.get("projection_id"),
             "archive_count": member_status.get("archive_count", 0),

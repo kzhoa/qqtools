@@ -11,7 +11,8 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-SCHEMA_VERSION = 6
+RECORD_SCHEMA_VERSION = 6
+SCHEMA_VERSION = RECORD_SCHEMA_VERSION
 TASK_ID_PATTERN = re.compile(r"^[A-Za-z0-9._-]+$")
 MACHINE_PATTERN = TASK_ID_PATTERN
 GROUP_PATTERN = TASK_ID_PATTERN
@@ -75,7 +76,7 @@ def validate_group_name(value: str | None) -> str | None:
 def _meta(machine: str, revision: int = 1, created_at: str | None = None) -> dict[str, Any]:
     now = created_at or utc_now()
     return {
-        "schema_version": SCHEMA_VERSION,
+        "schema_version": RECORD_SCHEMA_VERSION,
         "revision": revision,
         "created_at": now,
         "updated_at": now,
@@ -87,7 +88,7 @@ def _check_meta(data: dict[str, Any]) -> None:
     required = {"schema_version", "revision", "created_at", "updated_at", "updated_by"}
     if set(data) != required:
         raise ValueError("record meta has missing or unknown fields.")
-    if data["schema_version"] != SCHEMA_VERSION or not isinstance(data["revision"], int):
+    if data["schema_version"] != RECORD_SCHEMA_VERSION or not isinstance(data["revision"], int):
         raise ValueError("record schema version or revision is invalid.")
 
 

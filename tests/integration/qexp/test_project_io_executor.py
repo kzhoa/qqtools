@@ -674,11 +674,11 @@ def test_submission_control_service_preserves_possible_write_ambiguity(tmp_path:
         executor.shutdown()
 
 
-def test_upgrade_service_requires_completed_bridge_in_fresh_worker(tmp_path: Path) -> None:
+def test_upgrade_service_requires_current_schema_in_fresh_worker(tmp_path: Path) -> None:
     runtime = MachineRuntime(tmp_path / "machine")
     initialize_machine(runtime, "gpu-1")
     cfg, binding, revision = _registered(tmp_path, "project-a", runtime)
-    manifest = shared_paths(cfg.shared_root)["upgrade"] / "protocol-manifest.json"
+    manifest = shared_paths(cfg.shared_root)["schema"] / "version.json"
     completed = manifest.read_bytes()
     manifest.unlink()
     executor = ProjectIOExecutor(runtime)
@@ -1294,7 +1294,7 @@ def test_fresh_worker_refreshes_stale_client_version_without_replacing_owner(tmp
             "shared_root",
             "machine_name",
             "generation",
-            "protocol_version",
+            "recovery_prepared",
             "runtime_instance_id",
             "runtime_root",
             "state",

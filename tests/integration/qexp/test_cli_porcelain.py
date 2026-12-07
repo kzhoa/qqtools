@@ -547,7 +547,6 @@ def test_run_resolves_submission_options_before_forwarding_command_arguments(
     assert Path(environment_project_result["project"]["path"]).resolve() == project_c.resolve()
     monkeypatch.delenv("QEXP_SHARED_ROOT")
 
-    # `--cpu` sets `requested_cpus=1, requested_gpus=0` when `cpu-lane-v1` is active, and fails exit 2 otherwise.
     cpu_ok_exit_code, cpu_ok_payload, _ = _run_json(
         ["run", "-p", str(project_a), "--cpu", "--dry-run", "echo", "cpu"], capsys
     )
@@ -557,15 +556,13 @@ def test_run_resolves_submission_options_before_forwarding_command_arguments(
 
     ver_b = project_b / ".qexp" / "schema" / "version.json"
     ver_data = json.loads(ver_b.read_text(encoding="utf-8"))
-    ver_data["schema"]["required_capabilities"] = [
-        c for c in ver_data["schema"].get("required_capabilities", []) if c != "cpu-lane-v1"
-    ]
+    ver_data["schema"]["version"] = 6
     atomic_replace(ver_b, ver_data)
     cpu_err_exit_code, cpu_err_payload, _ = _run_json(
         ["run", "-p", str(project_b), "--cpu", "--no-activate", "echo", "cpu"], capsys
     )
     assert cpu_err_exit_code == 2
-    assert "cpu-lane-v1" in cpu_err_payload["error"]["message"]
+    assert "expected schema 7" in cpu_err_payload["error"]["message"]
 
     # Dependency targets use the same Project-scoped grammar on both submission commands.
     parent_exit_code, parent_out, _ = _run_json(

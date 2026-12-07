@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any
 from ..locks import exclusive
 from ..paths import shared_paths
 from ..records import TaskRecord, utc_now, validate_identifier
-from ..store import atomic_replace, check_mutation_fence, read_json, read_json_limited, require_json_size
+from ..store import atomic_replace, check_mutation_fence, read_json_limited, require_json_size
 from .group_member_diagnostics import (
     PublicationTracker,
     ReadyMemberCheckError,
@@ -245,9 +245,8 @@ def group_ready_members_state(cfg: object) -> str:
 
 def is_group_ready_member_projection_usable(cfg: object) -> bool:
     """Return whether the installed member protocol is safe for primary probes."""
-    from ...layout import is_group_ready_members_root
 
-    return not is_group_ready_members_root(cfg) or group_ready_members_state(cfg) == "active"
+    return group_ready_members_state(cfg) == "active"
 
 
 def mark_group_ready_members_degraded(cfg: object, reason: str) -> bool:
@@ -1300,10 +1299,7 @@ def publish_group_ready_member(cfg: object, task: TaskRecord, reference: ReadyMa
     group_name = task.group_name
     try:
         tracker.enter("projection.layout_check")
-        from ...layout import is_group_ready_members_root
 
-        if not is_group_ready_members_root(cfg):
-            return
         _assert_group_ready_members_writable_for_publication(cfg, tracker)
         tracker.enter("group.identity_validate")
         try:

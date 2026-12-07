@@ -92,13 +92,9 @@ def log_readiness(root: Path, *, read=None) -> dict:
     """Verify the immutable writer fence, Project identity and completed inventory generation."""
     from functools import partial
 
-    from .protocol_compatibility import STANDARD_ATTEMPT_LOGS_CAPABILITY
     from .store import read_json_limited
 
     read = read or partial(read_json_limited, max_bytes=65536, record_type="Attempt log readiness")
-    schema = read(root / "schema/version.json")["schema"]
-    if STANDARD_ATTEMPT_LOGS_CAPABILITY not in schema.get("required_capabilities", []):
-        return {"state": "pending", "reason": "writer_fence_pending"}
     project = read(root / "project/identity.json")["project"]
     if project.get("shared_root") != str(root) or not project.get("project_id"):
         raise ValueError("Attempt log Project identity is unavailable")
@@ -145,7 +141,7 @@ def require_log_admission(root: Path) -> None:
     if readiness["state"] != "ready":
         raise AttemptLogAdmissionError(
             f"Project Attempt log readiness is unverified ({readiness['reason']}). "
-            "Use qqtools 1.3.35 to recover historical logs."
+            "Restore the verified Attempt log inventory."
         )
 
 
@@ -210,7 +206,6 @@ def attempt_log_write_guard(path: Path, value: dict) -> Iterator[None]:
         raise ValueError(f"Cannot materialize Attempt with invalid standard log destination: {blocker}")
 
     from .locks import exclusive
-    from .protocol_compatibility import STANDARD_ATTEMPT_LOGS_CAPABILITY
     from .store import atomic_replace, check_mutation_fence, read_json
 
     check_mutation_fence(path)
@@ -219,7 +214,7 @@ def attempt_log_write_guard(path: Path, value: dict) -> Iterator[None]:
             schema = read_json(root / "schema/version.json")["schema"]
         except FileNotFoundError:
             schema = {}
-        if STANDARD_ATTEMPT_LOGS_CAPABILITY in schema.get("required_capabilities", []):
+        if schema:
             # Serialize with inventory completion, including a bridge recovery
             # already in progress when the writer discovered the missing log.
             generation = new_generation()

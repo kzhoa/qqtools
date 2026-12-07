@@ -9,7 +9,7 @@ from pathlib import Path
 from stat import S_ISREG
 from typing import Any, Callable
 
-from ..machine_config import is_legacy_agent_project
+from ..layout import validate_root_contract
 from ..models import AGENT_MODE_DAEMON
 from ..runtime.store import read_json, read_json_limited
 from .config import load_agent_config
@@ -348,17 +348,16 @@ def evaluate_readiness(runtime: MachineRuntime | str | Path | None, snapshot: di
                 reasons.append(f"{project_id}:{project['reason']}")
                 continue
             try:
-                if is_legacy_agent_project(binding.root_config()):
-                    project.update(status="conflicting", reason="legacy_project_requires_migration")
-                    authority = None
-                else:
-                    authority = machine_runtime.registration_status(binding)
+                validate_root_contract(binding.root_config())
+                authority = machine_runtime.registration_status(binding)
             except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
-                authority = {"state": "invalid", "write_eligible": False, "error": str(exc)}
+                authority = {"state": "invalid", "error": str(exc), "write_eligible": False}
             if authority is None:
                 pass
             elif not authority.get("write_eligible"):
                 project.update(status="conflicting", reason=authority.get("state", "authority_unavailable"))
+                if authority.get("error"):
+                    project["error"] = authority["error"]
             elif project_id not in reconciled_ids:
                 project.update(status="registered", reason="initial_reconciliation_pending")
             else:

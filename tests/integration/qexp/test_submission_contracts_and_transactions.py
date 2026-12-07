@@ -507,15 +507,21 @@ def test_activation_handles_registry_loss_after_commit(tmp_path, monkeypatch, ca
     assert not runtime.paths["pid"].exists()
 
 
-def test_unexpected_activation_exception_is_not_downgraded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_unexpected_activation_exception_reports_the_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
     project, cfg, machine_runtime = _project(tmp_path)
     monkeypatch.setattr(
         "qqtools.plugins.qexp.cli.submission.ensure_local_agent_active",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("programming defect")),
     )
 
-    with pytest.raises(RuntimeError, match="programming defect"):
-        main([*_submit_prefix(project, cfg, machine_runtime), "--", "echo", "ok"])
+    assert main([*_submit_prefix(project, cfg, machine_runtime), "--", "echo", "ok"]) == 1
+    captured = capsys.readouterr()
+    assert "programming defect" in captured.out
+    assert "Do not submit again." in captured.out
+    task_id = next((cfg.shared_root / "tasks").glob("*.json")).stem
+    assert task_id in captured.out
 
 
 @pytest.mark.parametrize(
@@ -647,14 +653,13 @@ def test_recovery_identifiers_are_disclosed_before_provisional_group_failure(
 
 def test_existing_group_worker_addition_requires_publication_capability(tmp_path: Path) -> None:
     from qqtools.plugins.qexp.commands.task import batch_submit
-    from qqtools.plugins.qexp.runtime.protocol_compatibility import SUBMISSION_GROUP_PUBLICATION_CAPABILITY
 
     _project_root, cfg, _machine_runtime = _project(tmp_path)
     init_shared_root(tmp_path / "project" / ".qexp", "gpu-2", runtime_root=tmp_path / "runtime-2")
     create_group(cfg, "existing", ["gpu-1"])
     schema_path = cfg.shared_root / "schema" / "version.json"
     schema = read_json(schema_path)
-    schema["schema"]["required_capabilities"].remove(SUBMISSION_GROUP_PUBLICATION_CAPABILITY)
+    schema["schema"]["required_capabilities"].append("unknown-publication-extension")
     schema_path.write_text(json.dumps(schema), encoding="utf-8")
     manifest = tmp_path / "runs.yaml"
     manifest.write_text(
@@ -664,7 +669,7 @@ def test_existing_group_worker_addition_requires_publication_capability(tmp_path
 
     submissions = cfg.shared_root / "operations" / "submissions"
     before = set(submissions.glob("*.json"))
-    with pytest.raises(RuntimeError, match=SUBMISSION_GROUP_PUBLICATION_CAPABILITY):
+    with pytest.raises(RuntimeError, match="expected schema 7"):
         batch_submit(cfg, manifest)
 
     assert set(submissions.glob("*.json")) == before

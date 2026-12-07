@@ -39,7 +39,7 @@ from ..ready import (
     reserve_ready_generation,
     retire_previous_ready_generation,
 )
-from ..records import SCHEMA_VERSION, TaskRecord, new_id, normalize_group_record, utc_now
+from ..records import RECORD_SCHEMA_VERSION, TaskRecord, new_id, normalize_group_record, utc_now
 from ..store import atomic_replace, read_json
 from ..submission_control import SubmissionControlUnavailable, read_submission_state
 from ..tasks import load_task, save_task
@@ -97,7 +97,7 @@ def _read_operation(cfg: RootConfig, operation_id: str) -> dict[str, Any]:
 def _operation_meta(cfg: RootConfig) -> dict[str, Any]:
     now = utc_now()
     return {
-        "schema_version": SCHEMA_VERSION,
+        "schema_version": RECORD_SCHEMA_VERSION,
         "revision": 1,
         "created_at": now,
         "updated_at": now,

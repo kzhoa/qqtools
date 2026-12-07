@@ -100,10 +100,10 @@ def test_legacy_root_rejects_submission_until_member_protocol_is_active(tmp_path
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
     schema_path = cfg.shared_root / "schema" / "version.json"
     schema = read_json(schema_path)
-    schema["schema"]["required_capabilities"].remove("group-ready-members-v1")
+    schema["schema"]["version"] = 6
     atomic_replace(schema_path, schema)
 
-    with pytest.raises(RuntimeError, match=r"requires group-ready-members-v1.*1\.3\.35"):
+    with pytest.raises(RuntimeError, match="expected schema 7"):
         submit(cfg, ["echo", "legacy"])
 
 

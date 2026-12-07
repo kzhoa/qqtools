@@ -12,7 +12,6 @@ from pathlib import Path
 from typing import Any
 
 from ..activation import AgentActivationError, ensure_local_agent_active
-from ..agent.bindings import MachineRegistryError
 from ..agent.context import MACHINE_RUNTIME_ENV, ExecutionContext, MachineRuntime, default_machine_runtime_root
 from ..agent.diagnostic_recovery import diagnostics_repair_command, read_scheduler_recovery
 from ..agent.helpers import _active_machine_identity
@@ -25,7 +24,9 @@ from ..project_resolution import resolve_submission_project
 from ..runtime.attempt_logs import AttemptLogAdmissionError
 from ..runtime.group_namespace import GroupNotPublished
 from ..runtime.paths import idempotency_path, submission_path
+from ..runtime.project_format import UnsupportedFormatError
 from ..runtime.ready import ReadyMemberPublicationError, validate_failure_diagnostic
+from ..runtime.ready.state import ReadyWriterError
 from ..runtime.records import COMPACT_TASK_ID_PATTERN
 from ..runtime.store import read_json
 from ..runtime.submission import (
@@ -547,6 +548,15 @@ def dispatch_submission(
     try:
         values = task_commands.submit_request(cfg, request, on_prepared=print_prepared)
     except AttemptLogAdmissionError as exc:
+        from .bootstrap import require_project_log_readiness
+        from .errors import CliUsageError
+
+        try:
+            require_project_log_readiness(cfg.shared_root, execution_context.machine_runtime.root)
+        except CliUsageError as diagnostic:
+            raise SubmissionCommandError(SubmissionInputError(str(diagnostic))) from exc
+        raise SubmissionCommandError(SubmissionInputError(str(exc))) from exc
+    except (ReadyWriterError, UnsupportedFormatError) as exc:
         raise SubmissionCommandError(SubmissionInputError(str(exc))) from exc
     except (
         GroupNotPublished,
@@ -605,13 +615,7 @@ def dispatch_submission(
         else:
             try:
                 started = ensure_local_agent_active(cfg, reason="submit", machine_runtime=runtime)
-            except (
-                AgentActivationError,
-                MachineRegistryError,
-                MachineRuntimeIdentityError,
-                OSError,
-                json.JSONDecodeError,
-            ) as activation_error:
+            except Exception as activation_error:
                 exit_code = 1
                 payload["error"] = {"code": "activation_failed", "message": str(activation_error)}
                 prefix = ["qexp", "--machine-runtime-root", str(runtime.root)]

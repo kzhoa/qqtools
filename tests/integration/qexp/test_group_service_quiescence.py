@@ -145,7 +145,7 @@ def test_schema_fence_prevents_fallback_after_activation_record_damage(tmp_path,
     else:
         atomic_replace(path, dict(record, state="preparing"))
 
-    assert activation.group_service_routing_state(cfg.shared_root) == "degraded"
+    assert not activation.is_group_service_active(cfg.shared_root)
     result = probe.probe_group_service(cfg.shared_root, probe.initial_group_service_probe_state())
     assert result["state"] == "pending" and result["candidate"] is None
 

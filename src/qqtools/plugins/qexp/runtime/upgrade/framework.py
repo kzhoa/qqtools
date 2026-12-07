@@ -12,13 +12,6 @@ from typing import Any, Iterable
 from ...config_types import RootConfig
 from ...runtime.locks import exclusive, schema_lock
 from ...runtime.paths import shared_paths
-from ...runtime.protocol_compatibility import (
-    GROUP_SERVICE_CAPABILITY,
-    GROUP_WORKING_SET_CAPABILITY,
-    REGISTRATION_REPLACEMENT_CAPABILITY,
-    STANDARD_ATTEMPT_LOGS_CAPABILITY,
-    TASK_DEPENDENCIES_V2_CAPABILITY,
-)
 from ...runtime.records import utc_now
 from ...runtime.store import atomic_replace, migration_json_io_guard, read_json
 from ...upgrade_progress import _accepted_progress_pair, semantic_delta, validate_progress_evidence
@@ -33,19 +26,17 @@ from .contracts import (
     UpgradeSliceBudget,
     UpgradeStorage,
 )
-from .production import UPGRADE_JOURNAL_CAPABILITY
 
+# Published plugin names remain reserved after their implementations retire.
+_RESERVED_MIGRATION_NAMES = {
+    "upgrade-journal-v1",
+    "group-service-v1",
+    "group-working-set-v1",
+    "registration-replacement-v1",
+    "task-dependencies-v2",
+    "standard-attempt-logs-v1",
+}
 UPGRADE_JOURNAL_VERSION = 1
-_BRIDGE_MIGRATIONS = frozenset(
-    {
-        UPGRADE_JOURNAL_CAPABILITY,
-        GROUP_SERVICE_CAPABILITY,
-        GROUP_WORKING_SET_CAPABILITY,
-        REGISTRATION_REPLACEMENT_CAPABILITY,
-        TASK_DEPENDENCIES_V2_CAPABILITY,
-        STANDARD_ATTEMPT_LOGS_CAPABILITY,
-    }
-)
 UPGRADE_STATES = frozenset(
     {
         "idle",
@@ -98,7 +89,7 @@ class MigrationRegistry:
     def _compile(self) -> tuple[str, ...]:
         """Reject invalid dependency declarations and precompute a stable execution order."""
         names = set(self._plugins)
-        retired = names & _BRIDGE_MIGRATIONS
+        retired = names & _RESERVED_MIGRATION_NAMES
         if retired:
             raise ValueError(f"historical migration names are reserved: {sorted(retired)}")
         for name, plugin in self._plugins.items():
@@ -325,46 +316,21 @@ def _load_journal(cfg: RootConfig, registry: MigrationRegistry | None) -> dict[s
     if upgrade.get("project_id") != _project_id(cfg):
         raise DeterministicUpgradeError("qexp upgrade journal targets a different project")
     migrations = upgrade["migrations"]
-    bridge = upgrade.pop("standard_attempt_log_migration", None)
-    if bridge is not None:
-        if (
-            not isinstance(bridge, dict)
-            or bridge.get("name") != STANDARD_ATTEMPT_LOGS_CAPABILITY
-            or STANDARD_ATTEMPT_LOGS_CAPABILITY in migrations
-        ):
-            raise DeterministicUpgradeError("malformed bridge migration checkpoint")
-        migrations[STANDARD_ATTEMPT_LOGS_CAPABILITY] = bridge
     installed = None if registry is None else {plugin.spec.name for plugin in registry.values()}
     for name, item in migrations.items():
         if not isinstance(item, dict) or item.get("name") != name:
             raise DeterministicUpgradeError(f"qexp upgrade journal entry {name!r} is malformed: {path}")
-        if name in _BRIDGE_MIGRATIONS:
-            if item.get("state") == "completed" and not item.get("in_flight"):
-                continue
-        elif installed is None or name in installed:
+        if installed is None or name in installed or (item.get("state") == "completed" and not item.get("in_flight")):
             continue
         raise DeterministicUpgradeError(
             f"Migration {name!r} in state {item.get('state')!r} is unsupported by this qqtools version. "
-            "Complete historical migrations with the released qqtools 1.3.35 bridge before upgrading."
         )
     return value
-
-
-def validate_terminal_bridge_journal(cfg: RootConfig) -> None:
-    """Reject unfinished bridge entries while leaving custom entries to their coordinator."""
-    _load_journal(cfg, None)
 
 
 def _save_journal(cfg: RootConfig, journal: dict[str, Any]) -> None:
     journal["upgrade"]["revision"] = int(journal["upgrade"].get("revision", 0)) + 1
     journal["upgrade"]["updated_at"] = utc_now()
-    # Preserve the bridge's durable format when future migrations update the journal.
-    upgrade = journal["upgrade"]
-    name = STANDARD_ATTEMPT_LOGS_CAPABILITY
-    if name in upgrade["migrations"]:
-        migrations = dict(upgrade["migrations"])
-        bridge = migrations.pop(name)
-        journal = {"upgrade": {**upgrade, "migrations": migrations, "standard_attempt_log_migration": bridge}}
     atomic_replace(_journal_path(cfg), journal)
 
 
@@ -1160,8 +1126,9 @@ class UpgradeCoordinator:
     def _completed_migrations_with_drift(self, journal: dict[str, Any]) -> list[str]:
         """Return completed migrations whose durable terminal invariant no longer holds."""
         drifted: list[str] = []
+        registered_names = {plugin.spec.name for plugin in self.registry.values()}
         for name, item in journal["upgrade"]["migrations"].items():
-            if name in _BRIDGE_MIGRATIONS or item.get("state") != "completed":
+            if name not in registered_names or item.get("state") != "completed":
                 continue
             plugin = self.registry.get(name)
             try:
@@ -1306,5 +1273,4 @@ __all__ = [
     "upgrade_journal_path",
     "load_upgrade_journal",
     "register_migration",
-    "validate_terminal_bridge_journal",
 ]

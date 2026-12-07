@@ -7,7 +7,6 @@ import pytest
 
 from qqtools.plugins.qexp.runtime.records import new_submission
 from qqtools.plugins.qexp.runtime.submission_plan import (
-    _worker_additions,
     decode_submission_plan,
     encode_submission_plan,
     normalize_submission_request,
@@ -216,13 +215,11 @@ def test_decoded_plan_is_recursively_immutable() -> None:
         plan.worker_set_additions["g2"]["scheduling_role"] = "primary"
 
 
-def test_submission_rejects_obsolete_worker_limit_field():
-    with pytest.raises(ValueError, match="obsolete borrow_limit_gpus"):
-        _worker_additions(
-            {
-                "gpu-1": {
-                    "scheduling_role": "borrow",
-                    "borrow_limit_gpus": 2,
-                }
-            }
+def test_submission_rejects_unknown_worker_quota_field():
+    with pytest.raises(ValueError, match=r"worker_set\.gpu-1 has unknown field 'gpu_limits_gpus'"):
+        normalize_submission_request(
+            [{"command": ["true"]}],
+            group_name="training",
+            kind="submit",
+            worker_set={"gpu-1": {"scheduling_role": "borrow", "gpu_limits_gpus": 2}},
         )

@@ -165,7 +165,6 @@ def require_project_log_readiness(
         )
         raise CliUsageError(
             f"A current Attempt log is unavailable. Run {command} to identify the Attempt and restore its canonical log. "
-            "Verify the inventory with the released 1.3.35 bridge before admitting new work."
         )
     if readiness["state"] != "ready":
         command = shlex.join(
@@ -180,10 +179,7 @@ def require_project_log_readiness(
                 str(runtime_root),
             ]
         )
-        raise CliUsageError(
-            f"Project Attempt log readiness is unverified ({readiness['reason']}). Run {command}. "
-            "For bridge-only historical logs, complete the migration with the released qqtools 1.3.35 bridge."
-        )
+        raise CliUsageError(f"Project Attempt log readiness is unverified ({readiness['reason']}). Run {command}. ")
 
 
 def maybe_bootstrap_for_porcelain(

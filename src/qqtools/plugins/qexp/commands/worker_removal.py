@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from ..config_types import RootConfig
-from ..layout import LOCAL_RECOVERY_CAPABILITY
+from ..layout import validate_project_format
 from ..lifecycle import TerminalCommitResult
 from ..runtime.group_activity import record_group_activity
 from ..runtime.group_control_step import GroupControlStep, record_effect
@@ -21,7 +21,7 @@ from ..runtime.ready import (
     primary_route_update_transaction,
     sync_primary_ready_group,
 )
-from ..runtime.records import SCHEMA_VERSION, new_id, normalize_group_record, utc_now, validate_identifier
+from ..runtime.records import RECORD_SCHEMA_VERSION, new_id, normalize_group_record, utc_now, validate_identifier
 from ..runtime.responsibility_store import DurableIO
 from ..runtime.store import atomic_replace, read_json
 
@@ -31,10 +31,8 @@ _PENDING_STATES = {"preparing", "converging", "waiting_ack", "blocked"}
 
 def can_bind_worker_removal(cfg: RootConfig) -> bool:
     """Check the released-writer fence while the caller holds the schema lock."""
-    path = shared_paths(cfg.shared_root)["schema"] / "version.json"
-    return LOCAL_RECOVERY_CAPABILITY in read_json(path)["schema"][
-        "required_capabilities"
-    ] and is_group_authority_isolated(cfg.shared_root)
+    validate_project_format(cfg)
+    return is_group_authority_isolated(cfg.shared_root)
 
 
 def _persist_operation(cfg: RootConfig, operation: dict[str, Any]) -> None:
@@ -109,7 +107,7 @@ def begin_worker_removal_locked(
         now = utc_now()
         operation = {
             "meta": {
-                "schema_version": SCHEMA_VERSION,
+                "schema_version": RECORD_SCHEMA_VERSION,
                 "revision": 1,
                 "created_at": now,
                 "updated_at": now,

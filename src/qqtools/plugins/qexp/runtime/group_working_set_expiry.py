@@ -14,9 +14,8 @@ from ..lease import clock_capability
 from . import group_working_set as index
 from .claim_archive_scan import is_pending_archive_clear
 from .group_activity import has_pending_activity, repair_activity_slice
-from .group_control_coverage import has_empty_control_coverage
 from .group_discovery import locator
-from .group_discovery.activation import group_service_routing_state, is_group_service_active
+from .group_discovery.activation import is_group_service_active
 from .group_discovery.coverage import GroupCoverage
 from .group_discovery.member_reader import MemberIdentity
 from .group_namespace import read_group
@@ -69,27 +68,6 @@ def _group_has_control(data: dict[str, Any]) -> bool:
         worker.get("removal_operation_id") is not None and worker["state"] != "removing"
         for worker in group["worker_set"].values()
     )
-
-
-def _no_locator_obligations(cfg: RootConfig, name: str, *, empty: bool) -> bool:
-    root = cfg.shared_root
-    if is_group_service_active(root):
-        return all(locator.read_group_locator(root, name, lane) is None for lane in locator.LANES)
-    if not empty or group_service_routing_state(root) is not None:
-        return False
-    if not has_empty_control_coverage(cfg, name):
-        return False
-    try:
-        (locator.group_service_root(root) / "layout.json").lstat()
-    except FileNotFoundError:
-        for lane in locator.LANES:
-            try:
-                locator.group_locator_path(root, name, lane).lstat()
-            except FileNotFoundError:
-                continue
-            return False
-        return True
-    return all(locator.read_group_locator(root, name, lane) is None for lane in locator.LANES)
 
 
 def _terminal_member(cfg: RootConfig, name: str, member: MemberIdentity) -> bool:
@@ -241,7 +219,9 @@ def _group_is_settled(cfg: RootConfig, name: str, revision: int, cursor: Path) -
     if has_pending_activity(root, name) or _group_has_control(data):
         return False
     tail = next_sequence - 1
-    if not _no_locator_obligations(cfg, name, empty=tail == 0):
+    if not is_group_service_active(root) or any(
+        locator.read_group_locator(root, name, lane) is not None for lane in locator.LANES
+    ):
         return False
     if tail == 0:
         return True

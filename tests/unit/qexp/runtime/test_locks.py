@@ -53,48 +53,38 @@ def test_task_locks_reject_duplicate_identity(tmp_path) -> None:
 
 
 def test_schema_writer_lock_is_reentrant_for_one_writer(tmp_path) -> None:
-    class Config:
-        shared_root = tmp_path / ".qexp"
+    from qqtools.plugins.qexp.machine_config import init_shared_root
 
-    with schema_writer_lock(Config()):
-        with schema_writer_lock(Config(), blocking=False) as acquired:
+    cfg = init_shared_root(tmp_path / ".qexp", "host", runtime_root=tmp_path / "rt")
+
+    with schema_writer_lock(cfg):
+        with schema_writer_lock(cfg, blocking=False) as acquired:
             assert acquired
 
 
 def test_failed_nonblocking_schema_writer_lock_is_not_reentrant(tmp_path) -> None:
-    class Config:
-        shared_root = tmp_path / ".qexp"
+    from qqtools.plugins.qexp.machine_config import init_shared_root
 
-    with schema_lock(Config.shared_root):
-        with schema_writer_lock(Config(), blocking=False) as acquired:
+    cfg = init_shared_root(tmp_path / ".qexp", "host", runtime_root=tmp_path / "rt")
+    with schema_lock(cfg.shared_root):
+        with schema_writer_lock(cfg, blocking=False) as acquired:
             assert not acquired
-            with schema_writer_lock(Config(), blocking=False) as nested:
+            with schema_writer_lock(cfg, blocking=False) as nested:
                 assert not nested
 
 
 def test_malformed_narrow_activation_state_falls_back_to_wide_fence(tmp_path) -> None:
-    class Config:
-        shared_root = tmp_path / ".qexp"
+    from qqtools.plugins.qexp.machine_config import init_shared_root
+
+    cfg = init_shared_root(tmp_path / ".qexp", "host", runtime_root=tmp_path / "rt")
 
     atomic_replace(
-        Config.shared_root / "schema" / "version.json",
-        {
-            "schema": {
-                "required_capabilities": [
-                    "group-ready-members-v1",
-                    "compact_task_id_v1",
-                    "task_observation_dashboard_v1",
-                ]
-            }
-        },
-    )
-    atomic_replace(
-        Config.shared_root / "indexes" / "ready" / "group-members" / "state.json",
+        cfg.shared_root / "indexes" / "ready" / "group-members" / "state.json",
         {"group_ready_members": 1},
     )
 
-    assert is_schema_narrow_protocol_active(Config()) is False
-    with schema_writer_lock(Config(), blocking=False) as acquired:
+    assert is_schema_narrow_protocol_active(cfg) is False
+    with schema_writer_lock(cfg, blocking=False) as acquired:
         assert acquired
 
 
@@ -115,48 +105,48 @@ def test_incomplete_active_member_state_does_not_select_narrow_fence(tmp_path) -
 
 
 def test_group_writer_waits_for_schema_mutation(tmp_path, monkeypatch) -> None:
+    from qqtools.plugins.qexp.machine_config import init_shared_root
     from qqtools.plugins.qexp.runtime import locks
 
-    class Config:
-        shared_root = tmp_path / ".qexp"
+    cfg = init_shared_root(tmp_path / ".qexp", "host", runtime_root=tmp_path / "rt")
 
     monkeypatch.setattr(locks, "is_schema_narrow_protocol_active", lambda _cfg: True)
     entered = Event()
     release = Event()
 
     def hold_schema_mutation() -> None:
-        with schema_lock(Config.shared_root):
+        with schema_lock(cfg.shared_root):
             entered.set()
             release.wait(timeout=2)
 
     thread = Thread(target=hold_schema_mutation)
     thread.start()
     assert entered.wait(timeout=1)
-    with group_writer_lock(Config(), "exp", blocking=False) as acquired:
+    with group_writer_lock(cfg, "exp", blocking=False) as acquired:
         assert not acquired
     release.set()
     thread.join(timeout=2)
 
 
 def test_task_writer_waits_for_schema_mutation(tmp_path, monkeypatch) -> None:
+    from qqtools.plugins.qexp.machine_config import init_shared_root
     from qqtools.plugins.qexp.runtime import locks
 
-    class Config:
-        shared_root = tmp_path / ".qexp"
+    cfg = init_shared_root(tmp_path / ".qexp", "host", runtime_root=tmp_path / "rt")
 
     monkeypatch.setattr(locks, "is_schema_narrow_protocol_active", lambda _cfg: True)
     entered = Event()
     release = Event()
 
     def hold_schema_mutation() -> None:
-        with schema_lock(Config.shared_root):
+        with schema_lock(cfg.shared_root):
             entered.set()
             release.wait(timeout=2)
 
     thread = Thread(target=hold_schema_mutation)
     thread.start()
     assert entered.wait(timeout=1)
-    with task_writer_lock(Config(), "task-a", None, blocking=False) as acquired:
+    with task_writer_lock(cfg, "task-a", None, blocking=False) as acquired:
         assert not acquired
     release.set()
     thread.join(timeout=2)

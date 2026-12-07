@@ -140,18 +140,9 @@ def probe_group_service(root: Path, probe_state: object) -> dict[str, Any]:
     """Advance one fixed-bound read-only census without retaining descriptors."""
     root = Path(root)
     state = validate_group_service_probe_state(probe_state)
-    route = activation.group_service_routing_state(root)
-    if route != "active":
-        outcome = "pending"
-        if route is None:
-            try:
-                activation.validate_group_service_readiness(root)
-            except (OSError, RuntimeError, TypeError, ValueError, KeyError):
-                pass
-            else:
-                outcome = "quiescent"
+    if not activation.is_group_service_active(root):
         return {
-            "state": outcome,
+            "state": "pending",
             "probe_state": initial_group_service_probe_state(),
             "candidate": None,
         }

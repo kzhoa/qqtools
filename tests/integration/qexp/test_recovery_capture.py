@@ -907,7 +907,7 @@ def test_qualified_idle_fails_closed_on_invalid_capture(project, damage):
     elif damage == "capability":
         path = cfg.shared_root / "schema/version.json"
         value = read_json(path)
-        value["schema"]["required_capabilities"].remove("local-recovery-v1")
+        value["schema"]["version"] = 6
         atomic_replace(path, value)
     else:
         binding = replace(binding, registration_generation="other-generation")

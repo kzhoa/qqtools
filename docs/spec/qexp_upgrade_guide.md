@@ -1,7 +1,7 @@
 ---
 doc_type: spec
 status: active
-updated_at: 2026-12-05
+updated_at: 2026-12-07
 archived_at:
 ---
 
@@ -22,7 +22,10 @@ through the upgrade coordinator.
 ## Offline Task ID migration in 1.4.0
 
 After the 1.3.35 bridge completes, disable or unregister the target Project on
-each bound machine and drain its Tasks, claims, reservations and active operations.
+each online bound machine and drain its Tasks, claims, reservations and active operations.
+Fence offline machines from the storage before applying the cutover. An offline
+eligible registration must already carry recovery preparation. A retired peer
+with complete retirement credentials can remain offline throughout.
 At the storage layer give the migration process exclusive write access to that
 Project. Keep that restriction in place across crashes and restarts. Other
 Projects can continue serving work.
@@ -35,6 +38,10 @@ cutover. After interruption, repeat the second command with the same Project.
 python -m qqtools.plugins.qexp.task_id_migration --project PATH --dry-run
 python -m qqtools.plugins.qexp.task_id_migration --project PATH --exclusive-storage --machines-drained
 ```
+
+Dry-run and apply check the required Project directories. When the cutover retains
+the ready index, its state record must already declare the ready-v2 writer floor.
+Resolve a reported layout or writer-floor mismatch on the bridge before retrying.
 
 Before installing the Task ID migration fence, dry-run and apply validate stored Submission
 Task observation settings against the ordered Task IDs. Errors identify the source record.
@@ -56,9 +63,19 @@ The cutover also backfills missing Task phase-change times from the last update
 (or creation time) and rebuilds the dashboard projection. A Project that already
 completed the compact-ID cutover uses the same command and offline prerequisites.
 This observation-only upgrade retains its Task IDs, rename map, Submission
-Operations and idempotency keys. The migrator reports `current` once both
-`compact_task_id_v1` and `task_observation_dashboard_v1` are present and the
-migration fence has cleared.
+Operations and idempotency keys. A Project with both projections already active
+under schema 6 still needs the format cutover.
+
+The cutover requires recovery preparation for every eligible registration,
+including offline peers. Retired peers keep their retirement credentials.
+The migrator records verified registrations in the Project journal before
+converting them to version 1 with a boolean `recovery_prepared`. It invalidates
+older cached Idle Job decisions when required, then commits schema 7 in
+`schema/version.json`. Individual Task, Attempt and Group records keep schema 6.
+After a crash, keep exclusive access and repeat the command to reconcile the
+journal and remove obsolete bridge files. A repeated run reports `current`
+after cleanup. The cutover writes only to the selected Project. MachineRuntime
+files retain their bridge format, including on offline machines.
 
 ## Machine-local diagnostic history upgrade in 1.3.35
 

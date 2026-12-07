@@ -1,27 +1,37 @@
 ---
 doc_type: spec
 status: active
-updated_at: 2026-12-05
+updated_at: 2026-12-07
 archived_at:
 ---
 
 # qexp Runtime Spec
 
+## Project format in 1.4.0
+
+New Projects use Project format 7 with a ready-v2 writer floor and an empty
+required capability list. Opening an unsupported Project fails before mutation.
+Run the single-Project offline migration after preparing the 1.3.35 bridge.
+Task, Group and Attempt metadata keeps record schema 6. Shared registrations
+use version 1 with a boolean `recovery_prepared`. Enrollment publishes a new
+eligible registration as unprepared until the local rollback journal has been
+retired durably. A Project can be inspected or accept unactivated submissions
+before this machine registers. MachineRuntime storage is unchanged.
+
 ## Registration replacement protocol design
 
-The target shared registration envelope retains `registration` and uses integer
-`version = protocol_version = 3`, with `registration_protocol =
-"qexp-registration-replacement-v1"`. Existing Project ID, canonical shared root,
-logical name, runtime ID/root, generation, eligibility expiry, state, creation
-and update times retain their meanings. `recovery_protocol` is either null or
-`qexp-local-responsibility-v1`: protocol conversion must not itself grant recovery
-capture readiness. Source version 1 maps to null; source version 2 retains its
-validated recovery protocol. Recovery preparation changes this field under its
-existing guards without downgrading the registration envelope. Unknown versions,
-invalid identities, nonregular/symlink records, oversized records, invalid dates,
-or unsupported recovery values fail closed. Individual records are bounded to
-64 KiB. Target-only authority paths validate version 3; the registered temporary
-source adapter owns versions 1 and 2 during preparation/conversion.
+The shared registration envelope retains `registration`. Its integer version
+is 1. A boolean `recovery_prepared` records the result of the local rollback
+barrier for the registered generation. Validation checks Project and machine
+identity, state, generation, expiry and the 64 KiB size limit. A retired
+registration must identify its retiring machine, timestamp, reason and matching
+generation. Supersession must name its successor generation. A returning retired
+machine may settle its local rollback transaction after proving the shared
+retirement matches the transaction identity. For interrupted first-time registration,
+an absent prior snapshot is accepted only when the saved roster has no binding
+for that Project/name and the retired record belongs to the current runtime
+identity and root. Replay preserves the shared retirement and machine metadata.
+This recovery correction is L0 and uses the existing persisted formats.
 
 The local registry target is version 2, retaining its revision and binding shape.
 Source registry version 1 is prepared under its existing registry guard before
@@ -127,27 +137,12 @@ startup and inventory reconciliation preserve and explain them. Unrelated
 Project execution and old-name terminal convergence remain available. Project
 listing exposes the durable phase and exact retry/cancel actions.
 
-### Automatic conversion and deployment boundary
+### Registration conversion and deployment
 
-`runtime/upgrade` owns scheduling and the canonical shared migration journal.
-A registration plugin provides readiness, bounded backfill, audit, activation,
-and contraction. Conversion examines registration records, not Task history.
-It preserves generation, names, identities, effective enablement, and recovery
-obligations. New registrations are target-format; source records encountered by
-new writers are prepared under the same registration lock before mutation, so
-backfill cannot overwrite a concurrent change. Activation adds the supported
-`registration-replacement-v1` capability only after successful audit. A replacement
-before activation fails with upgrade-pending and changes no registration intent.
-New root initialization installs the capability directly.
-
-The one-time downtime precondition is defined in the product spec. It supersedes
-workload continuity for this deployment only; no new marker is claimed to fence
-already imported 1.3.27 rollback code. Every later-starting target process still
-prepares its own local registry/journal before shared mutation. Discovery uses
-registry/inventory locators independently of successful target authority
-validation. Inaccessible roots remain pending and retry. Source interpretation
-is confined to compatibility-marked conversion and journal preparation; malformed
-or unsupported records retain their evidence and block the affected Project.
+The offline Project migrator converts all shared registrations after verifying
+the complete roster and recording it durably. Enrollment on schema 7 validates
+the current registration under its ownership lock. A successor generation
+must prepare its own recovery registration.
 
 ## Takeover of an existing registration
 
@@ -173,10 +168,9 @@ handover. The commit rechecks target write eligibility and both registration
 identities under the registration fence. Replay of a committed grant updates
 the exact successor metadata and departing registration before publishing the
 local successor. Before the grant, an abort verifies the departing registration
-and releases only its own reservation. If the registration replacement capability
-is absent, the agent can still settle an unreserved operation after verifying
-Project identity and both registrations. An abort that observes the successor
-preserves the reservation and continues exact commit replay.
+and releases only its own reservation. An abort that observes the successor
+preserves the reservation and continues exact commit replay. An unsupported
+Project format blocks shared takeover mutations.
 
 Confirmed Group additions run after binding publication. Each addition rechecks
 the approved Group and Task placement under the Group writer lock, including
@@ -186,7 +180,7 @@ so a retry can repair the ready projection
 without changing the Group or reapplying completed additions. Per-Group
 outcomes are independent of registration completion.
 
-## Schema 6 clock-capability authority contract
+## Record schema 6 clock-capability authority contract
 
 This section supersedes prior chrony-only, single-skew lease, and bare wall-clock offer rules.
 Each authority operation obtains a provider observation with a conservative UTC error interval,
@@ -245,7 +239,7 @@ Where documents overlap:
 
 ## 2. Status and Cutover
 
-This is the installed schema-6 runtime contract. The Batch-era transition was intentionally
+This is the installed schema-7 Project runtime contract. The Batch-era transition was intentionally
 destructive:
 
 - no Batch-era truth is read or migrated
@@ -760,17 +754,16 @@ Rules:
 ```yaml
 schema:
   name: qexp-runtime
-  version: int
-  minimum_reader_version: int
+  version: 7
+  minimum_reader_version: 7
   created_at: str
-  writer_capabilities: [ready-v1]  # present after ready-index building starts
+  required_capabilities: []
 ```
 
-Installing `writer_capabilities` is the ready-index writer gate. Schema-6 readers predating the
-capability field reject the extended schema envelope before entering a protected mutation workflow.
-Current writers also validate `ready-v1` immediately before every Task create, update, or delete.
-The field and the transition to `building` are committed while holding the schema lock, after any
-in-flight Submission writer exits. The field is never removed on activation or repair.
+Schema 7 requires ready-v2. Ordinary Task writers reject missing or corrupt
+ready state and unknown writer revisions. Explicit repair rebuilds missing
+state or a parseable degraded state with a known writer revision. Repair
+preserves and rejects unknown future writer revisions.
 
 `project/identity.json` contains a stable project ID and canonical shared-root identity.
 Every local runtime root is namespaced by that project ID so two projects using the same
@@ -3162,7 +3155,7 @@ recovery.
 
 ### 11.3.1 Canonical Group namespace and rolling activation
 
-Current roots require the completed `group-authority-v2` capability and the matching
+Current roots require a completed Group authority journal and its matching
 `groups-v2/` directory identity. Pre-isolation roots and unfinished namespace
 activation are unsupported. Complete their conversion on the released 1.3.35
 bridge before installing 1.4.0. Fresh initialization publishes the isolated
@@ -3177,13 +3170,11 @@ Shared recovery registration publication and root admission fencing have one
 domain implementation, independent of MachineRuntime construction and capture.
 Local ownership first retires any registration rollback snapshot durably; the
 shared registration transaction then preserves its exact generation while
-publishing protocol version 2. Root admission acquires shared registration
-ownership before nonblocking schema exclusion, synchronizes participant fences,
-and rechecks current ownership and registration expiry before publishing the
-existing capability. Visible registration or capability bytes after an uncertain
-commit still require the corresponding directory durability barrier on replay.
-These shared transactions do not create capture records or mutate local ledgers;
-neither registration preparation nor root fencing proves capture completion.
+publishing `recovery_prepared: true`. Root admission acquires shared registration
+ownership before nonblocking schema exclusion, verifies the Project format,
+and synchronizes participant fences. Replay repeats the directory durability
+barrier after an uncertain commit. Capture completion requires its own proof.
+
 The local process census compares the canonical absolute roots carried by the
 supported runner launch protocol; it does not resolve Project or foreign runner
 paths while holding its capture checkpoint. MachineRuntime retention and legacy
@@ -3217,19 +3208,10 @@ source directory again; a missing hold after observations cannot be recreated as
 if it were an initial enrollment. These boundaries retain the existing capture
 and source-hold formats and do not grant admission, cleanup or completion authority.
 
-Compatibility interpretation for these existing protocols has one policy owner,
-`runtime/protocol_compatibility.py`. Initialization, writer admission, projection
-repair and upgrade metadata consume its definitions through their existing
-storage/locking boundaries. No additional authoritative record is introduced.
-The upgrade metadata manifest recognizes the exact released initializer state
-whose fingerprint predates ready-v1 bootstrap, as well as the already supported
-independently fenced recovery/Group extensions. Unrecognized schema differences
-remain invalid. Audit and repair-plan freshness still fingerprint entire observed
-records; accepting a known terminal manifest does not validate a stale repair.
-Historical metadata audit failures must be reconciled on the 1.3.35 bridge.
-Current upgrade status verifies the root contract even when no migration plugin
-is installed. A missing capability, manifest or activation receipt reports a
-blocked Project rather than an idle, complete upgrade.
+The runtime validates the shared Project format at the root boundary. The
+offline migrator alone interprets historical capabilities and manifest
+fingerprints. Upgrade status verifies the current root contract even when
+no migration plugin is installed.
 
 The selected transition boundaries are:
 
@@ -3779,7 +3761,7 @@ The durable index state has one revisioned record:
 ready_index:
   schema_version: 1
   state: absent | building | active | degraded
-  writer_capability: ready-v1 | null
+  writer_capability: ready-v2  # null only while absent
   revision: int
   build:
     build_id: str
@@ -4681,7 +4663,7 @@ unresolved action rather than reporting generic inconsistency.
 
 ## 20. Group live-ready membership and joint schema activation
 
-`group-ready-members-v1` is a required schema capability. Its `indexes/ready/group-members`
+Schema 7 includes Group ready membership. Its `indexes/ready/group-members`
 projection is derived only: Group, Task, Submission, ready-marker, and primary-candidate records
 remain authoritative. Every grouped ready generation has one stable
 `group_name + task_id + generation` member identity, a precise locator, and enough marker-route
@@ -4734,7 +4716,7 @@ Group mutation, including work outside the final watermark. A missing captured T
 cleanup tombstone. The primary rebuild is made active before, and is recoverable across, the final
 member `active` commit; it never performs a final full Task scan.
 On the 1.3.35 bridge, the active-state commit enables shared schema writer sections.
-1.4.0 requires the Group member capability on admission.
+Schema 7 includes the Group member writer protocol.
 
 The final v1 global state contains the projection identity. Each Group header contains only
 fixed-size directory pointers, counters, one current writable-page pointer, and fixed pointers for
@@ -5078,12 +5060,9 @@ a name filter, and a version-2 cursor cannot change or remove it. Name filtering
 bounded candidate-page read and before dependency evaluation; nonmatching candidates still advance
 the cursor, and the query never reads more pages merely to fill the requested result size.
 
-New roots initialize an empty active generation. Existing roots wait for the
-already qualified canonical Group isolation and recovery-admission boundary before
-installing `task-observation-v1` under the schema fence. Required-capability checks
-and the retained ready-v2 fence reject incompatible writers. The global agent
-advances builds across registered projects independently of scheduling. No normal
-per-project migration command or training drain is required. Writers publish while
+New roots initialize an empty active generation. The offline cutover establishes
+the projection on bridged Projects. The global agent advances repairs across
+registered Projects independently of scheduling. Writers publish while
 building. Durable bounded directory capture and namespace revision checks prevent
 activation from overtaking uncaptured truth. Concurrent namespace replacement can
 defer completion without disabling compatible scheduling.
@@ -5108,9 +5087,8 @@ Projection version 2 maintains six phase counts and six recency trees alongside
 the Task ID partitions. Each key consists of twelve digits encoding seconds until
 9999-12-31T23:59:59Z, a hyphen, and the Task ID. The same publication fence covers
 Task creation, phase changes, deletion and index updates. A rebuild derives
-both counts and ordering from Task truth. The `task_observation_dashboard_v1`
-required capability fences older writers. Existing Projects receive this
-capability during the offline 1.4.0 cutover.
+both counts and ordering from Task truth. The offline cutover verifies the dashboard projection before committing
+schema 7. Fresh Projects initialize it with the root.
 
 `observer.read_dashboard_summary` copies counts and sample identities (Task ID,
 phase and phase-change timestamp) under one generation and revision. Only a
@@ -5285,14 +5263,11 @@ to the census and retains matching locks through the local decision. An empty
 roster needs only the local fences. Changes to the roster, checkpoints, policy,
 executor epoch or launch handoff membership invalidate the continuous interval.
 
-A nonempty roster requires the `idle-job-activation-writers-v1` Project
-writer capability at every root. Before the explicit cutover, training remains
-available and the new controller treats the Project as unknown for Idle Job.
-The operator selects one registered Project. Under schema exclusion, cutover
-checks its on-disk identity, publishes pending activation, writes the writer
-floor and advances the checkpoint. This invalidates censuses taken while an
-older writer could still commit. Registration renewals additionally require overlapping observed
-safe lease horizons because they can proceed under registration locks alone.
+A nonempty roster requires schema 7 at every participating root. When the
+bridge lacked activation-aware Idle Job writers, the offline migrator advances
+the Project checkpoint before committing schema 7. Registration renewals
+require overlapping safe lease horizons because they can proceed under
+registration locks alone.
 
 | Authoritative change | Writer exclusion and evidence before visibility | What the next guard requires |
 | --- | --- | --- |

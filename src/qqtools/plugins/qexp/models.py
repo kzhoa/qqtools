@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from .runtime.records import (
     ATTEMPT_PHASES,
-    GROUP_DISPATCH_STATES,
+    RECORD_SCHEMA_VERSION,
     SCHEMA_VERSION,
     TASK_PHASES,
     AttemptRecord,
@@ -42,6 +42,7 @@ __all__ = [
     "PHASE_QUEUED",
     "PHASE_RUNNING",
     "PHASE_SUCCEEDED",
+    "RECORD_SCHEMA_VERSION",
     "SCHEMA_VERSION",
     "TASK_PHASES",
     "TaskRecord",

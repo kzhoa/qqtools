@@ -8,7 +8,6 @@ from pathlib import Path
 
 from ..config_types import RootConfig
 from ..layout import load_machine_registration, load_root_config
-from ..machine_config import require_current_machine_metadata
 from .context import MachineRuntime, ProjectBinding, default_machine_runtime_root
 
 
@@ -70,7 +69,6 @@ def register_project(
             f"qexp registration preflight failed for installed qqtools {__version__}: {exc} "
             "Install a supported qqtools version before registering this project."
         ) from exc
-    require_current_machine_metadata(cfg.shared_root)
     previous = machine_runtime.matching_binding(cfg)
     binding, is_added = machine_runtime.ensure_binding(
         shared_root,

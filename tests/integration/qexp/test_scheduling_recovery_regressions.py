@@ -1376,11 +1376,6 @@ def _enable_bound_worker_removal(cfg):
     from qqtools.plugins.qexp.runtime.locks import schema_lock
 
     with schema_lock(cfg.shared_root):
-        path = cfg.shared_root / "schema/version.json"
-        value = read_json(path)
-        if "local-recovery-v1" not in value["schema"]["required_capabilities"]:
-            value["schema"]["required_capabilities"].append("local-recovery-v1")
-        atomic_replace(path, value)
         assert activate_group_authority_locked(cfg)
 
 

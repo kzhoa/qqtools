@@ -19,9 +19,10 @@ from ..agent.identity import MachineRuntimeIdentityError
 from ..commands import context as context_commands
 from ..commands import wait as wait_commands
 from ..config_types import RootConfig
-from ..layout import context_path
+from ..layout import context_path, load_machine_record, load_machine_registration
 from ..notifications import notification_runtime
 from ..runtime.observation.api import ObservationError
+from ..runtime.project_format import UnsupportedFormatError
 from ..runtime.ready import format_failure_diagnostic
 from ..task_list_fields import ENRICHED_FIELDS, resolve_task_fields
 from .bootstrap import maybe_bootstrap_for_porcelain, require_project_log_readiness
@@ -299,6 +300,25 @@ def _resolve_cfg(
         try:
             execution_context = machine_runtime.verified_execution_context(selection.shared_root)
         except ProjectBindingRequiredError as exc:
+            if args.command_spec.handler in {"submit", "porcelain_run"} and getattr(args, "no_activate", False):
+                from ..agent.identity import MachineRuntimeUninitializedError
+
+                try:
+                    machine_name = load_agent_config(machine_runtime).name
+                except MachineRuntimeUninitializedError:
+                    machine_name = None
+                if machine_name is not None:
+                    if assertion is not None and assertion != machine_name:
+                        raise CliUsageError(f"Machine identity assertion expected {assertion!r}, got {machine_name!r}.")
+                    cfg = context_commands.config_for_selection(
+                        selection,
+                        machine_name=machine_name,
+                        runtime_root=machine_runtime.root,
+                        require_initialized=True,
+                    )
+                    load_machine_record(cfg)
+                    if load_machine_registration(cfg) is None:
+                        return cfg, ExecutionContext(cfg, machine_runtime)
             if args.command_spec.handler in {"submit", "porcelain_run"}:
                 shared_root = selection.shared_root
                 blocker = str(exc).removesuffix(f"; run 'qexp project register {shared_root}'.")
@@ -351,9 +371,12 @@ def _resolve_cfg(
     if args.command_spec.handler != "status" or assertion is not None:
         try:
             execution_context = machine_runtime.verified_execution_context(selection.shared_root)
+        except UnsupportedFormatError:
+            raise
         except (ValueError, RuntimeError):
             pass
     if execution_context is not None:
+        load_machine_registration(execution_context.cfg)
         verified_machine = execution_context.cfg.machine_name
         if assertion is not None and assertion != verified_machine:
             raise CliUsageError(
@@ -377,6 +400,17 @@ def _resolve_cfg(
         runtime_root=runtime,
         require_initialized=True,
     )
+    if args.command_spec.handler != "status":
+        try:
+            local_name = load_agent_config(machine_runtime).name
+        except (OSError, RuntimeError, ValueError):
+            pass
+        else:
+            local_cfg = RootConfig.from_canonical_paths(
+                cfg.shared_root, cfg.project_root, local_name, machine_runtime.root
+            )
+            load_machine_record(local_cfg)
+            load_machine_registration(local_cfg)
     return cfg, ExecutionContext(cfg, machine_runtime)
 
 
@@ -617,7 +651,7 @@ def main(argv: list[str] | None = None) -> int:
                 selection,
                 require_binding=_requires_verified_binding(args),
             )
-        except CliUsageError as exc:
+        except (CliUsageError, UnsupportedFormatError) as exc:
             if handler in {"submit", "porcelain_run"}:
                 raise SubmissionCommandError(SubmissionInputError(str(exc))) from exc
             raise
@@ -778,7 +812,7 @@ def main(argv: list[str] | None = None) -> int:
         if handler == "task_list" and (args.page_size is not None or args.cursor is not None):
             code = "invalid_argument" if isinstance(exc, ValueError) else "index_unavailable"
             return _emit_observation_error(ObservationError(code, str(exc)), args.format)
-        if isinstance(exc, MachineRuntimeIdentityError):
+        if isinstance(exc, (MachineRuntimeIdentityError, UnsupportedFormatError)):
             return _emit_user_error(CliOperationalError(str(exc)), getattr(args, "format", "human"))
         raise
     except Exception:

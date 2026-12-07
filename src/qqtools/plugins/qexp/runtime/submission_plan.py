@@ -12,7 +12,6 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Mapping
 
-from ..layout import is_cpu_lane_root, is_group_ready_members_root, is_submission_group_publication_root
 from ..lease import clock_capability, new_timed_offer_proof, persist_clock_observation
 from ..task_live_progress import (
     build_live_progress_selection,
@@ -99,9 +98,10 @@ def _worker_additions(
             raise ValueError(f"worker_set must not contain duplicate machine {machine!r}.")
         if not isinstance(declaration, Mapping):
             raise ValueError(f"worker_set.{machine} must be a mapping.")
+        for field in declaration:
+            if field not in {"scheduling_role", "gpu_limit_gpus"}:
+                raise ValueError(f"worker_set.{machine} has unknown field {field!r}.")
         role = declaration.get("scheduling_role", "primary")
-        if "borrow_limit_gpus" in declaration:
-            raise ValueError(f"worker_set.{machine} has obsolete borrow_limit_gpus.")
         limit = declaration.get("gpu_limit_gpus")
         if role not in {"primary", "borrow"}:
             raise ValueError(f"worker_set.{machine}.scheduling_role is invalid.")
@@ -553,7 +553,7 @@ def _resolve_submission_plan(
         raise ValueError("idempotency_key must be a non-empty string.")
     submitting_machine = cfg.machine_name
     working_directory = str(Path.cwd())
-    is_canonical = is_cpu_lane_root(cfg)
+    is_canonical = True
     resolved = _resolved_specs(
         request.specs,
         submitting_machine,
@@ -574,8 +574,7 @@ def _resolve_submission_plan(
     if request.group_name:
         lock_context = group_lock(cfg.shared_root, request.group_name) if acquire_group_lock else nullcontext()
         with lock_context:
-            if is_group_ready_members_root(cfg):
-                assert_group_ready_members_writable(cfg)
+            assert_group_ready_members_writable(cfg)
             group_file = group_path(cfg.shared_root, request.group_name)
             if group_file.exists():
                 group_reader = read_group_raw if acquire_group_lock else read_group
@@ -588,8 +587,6 @@ def _resolve_submission_plan(
         worker_additions = dict(request.worker_set_additions)
         if group is None and not request.worker_set_declared:
             worker_additions = {submitting_machine: {"scheduling_role": "primary", "gpu_limit_gpus": None}}
-        if group is None or worker_additions:
-            is_submission_group_publication_root(cfg, is_required=True)
         planned_workers = _planned_worker_set(group, worker_additions)
         _validate_placement_against_workers(resolved, group_name=request.group_name, planned_workers=planned_workers)
     else:

@@ -30,7 +30,7 @@ from ..commands.last_pointer import TargetUnavailableError, read_last_task_id
 from ..commands.summary import build_ps_summary, build_task_why
 from ..config_types import RootConfig
 from ..gpu_policy import parse_gpu_id_list, reset_gpu_policy, set_gpu_policy, show_gpu_policy
-from ..layout import is_cpu_lane_root, load_context, project_id
+from ..layout import load_context, project_id
 from ..manifest import UNSET, normalize_command_submission, parse_submission_manifest, read_submission_manifest
 from ..project_resolution import resolve_submission_project
 from ..runtime.observation.api import ObservationError
@@ -229,28 +229,6 @@ def prepare_porcelain_run_request(
 
     if mode == "command":
         effective_name = args.name if args.name is not None else derive_task_name(command)
-        if use_cpu_flag:
-            from ..agent.config import load_agent_config
-            from ..layout import load_root_config
-
-            machine_name = load_agent_config(MachineRuntime(runtime_root), require_initialized=True).name
-            project_config = load_root_config(
-                selection.control_root, machine_name=machine_name, runtime_root=runtime_root
-            )
-            try:
-                has_cpu_lane = is_cpu_lane_root(project_config)
-            except RuntimeError as exc:
-                if "cpu-lane-v1" in str(exc):
-                    has_cpu_lane = False
-                else:
-                    raise
-            if not has_cpu_lane:
-                raise SubmissionInputError(
-                    "--cpu requires the cpu-lane-v1 capability. On the released qqtools 1.3.35 bridge, "
-                    f"run `qexp admin migrate schema6 check --project {shlex.quote(str(selection.path))}`. "
-                    "Complete schema-6 activation and verify readiness before upgrading to 1.4.0."
-                )
-
         try:
             item, field_sources = normalize_command_submission(
                 command,

@@ -11,7 +11,6 @@ from typing import Any, NamedTuple
 from ...config_types import RootConfig
 from ...models import PHASE_BLOCKED, PHASE_FAILED, PHASE_QUEUED, PHASE_RUNNING, TERMINAL_PHASES
 from ..locks import exclusive
-from ..protocol_compatibility import DASHBOARD_CAPABILITY
 from ..records import TaskRecord
 from ..tasks import load_task
 from . import projection
@@ -139,12 +138,7 @@ def _read_snapshot(
 ) -> tuple[_Snapshot, dict[str, _Candidate]]:
     state = None
     try:
-        try:
-            capable = projection._schema_has_capability(cfg, DASHBOARD_CAPABILITY)
-        except FileNotFoundError:
-            capable = False
-        if not capable:
-            return _Snapshot("absent"), {}
+        projection.validate_project_format(cfg)
 
         with exclusive(projection._observation_lock_path(cfg), blocking=False) as acquired:
             if not acquired:

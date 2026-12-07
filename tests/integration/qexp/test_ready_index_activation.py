@@ -162,21 +162,34 @@ def _finish_build(cfg, *, max_tasks: int = 64) -> dict:
     return record
 
 
-def test_build_backfills_legacy_task_and_activates_atomically(tmp_path: Path) -> None:
+@pytest.mark.parametrize("damage", ["missing", "degraded", "unknown", "corrupt", "malformed"])
+def test_schema_7_ready_writer_repair(tmp_path, damage):
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
-    legacy = _make_legacy_task(cfg, "000000000001")
-    _reset_ready_index_for_legacy_build(cfg)
-
-    record = _finish_build(cfg, max_tasks=1)
-
-    rebuilt = load_task(cfg, legacy.task_id)
-    schema = read_json(shared_paths(cfg.shared_root)["schema"] / "version.json")["schema"]
-    assert record["state"] == "active"
-    assert record["build"]["watermark"]["task_count"] == 1
-    assert record["build"]["processed"] == 1
-    assert schema["writer_capabilities"] == [READY_WRITER_CAPABILITY, "ready-v2"]
-    assert rebuilt.ready_generation == 1
-    assert classify_ready_marker(cfg, _ready_reference(cfg, rebuilt)).classification == "claimable"
+    path = ready_state_path(cfg.shared_root)
+    if damage == "missing":
+        path.unlink()
+    elif damage == "malformed":
+        atomic_replace(path, {"ready_index": []})
+    elif damage == "corrupt":
+        path.write_text("{")
+    else:
+        value = read_json(path)
+        value["ready_index"].update(state="degraded", writer_capability="future" if damage == "unknown" else "ready-v1")
+        atomic_replace(path, value)
+    before = path.read_bytes() if path.exists() else None
+    with pytest.raises(RuntimeError):
+        submit(cfg, ["true"])
+    if damage in {"unknown", "corrupt", "malformed"}:
+        with pytest.raises((RuntimeError, ValueError)):
+            advance_ready_index_build(cfg, is_repair=True)
+        assert path.read_bytes() == before
+    else:
+        result = advance_ready_index_build(cfg, is_repair=True)
+        while result["state"] == "building":
+            result = advance_ready_index_build(cfg, is_repair=True)
+        assert result["writer_capability"] == "ready-v2"
+        assert result["state"] == "active"
+        assert submit(cfg, ["true"]).task_id
 
 
 def test_build_gate_waits_for_inflight_schema_writer(tmp_path: Path) -> None:
@@ -505,18 +518,13 @@ def test_final_audit_rechecks_schema_writer_gate(tmp_path: Path) -> None:
     assert first["build"]["phase"] == "audit"
     schema_path = shared_paths(cfg.shared_root)["schema"] / "version.json"
     schema = read_json(schema_path)
-    del schema["schema"]["writer_capabilities"]
+    schema["schema"]["required_capabilities"] = ["unknown-extension"]
     atomic_replace(schema_path, schema)
 
-    record = advance_ready_index_build(cfg, max_tasks=1)
-    assert record["build"]["phase"] == "primary-rebuild"
-    record = advance_ready_index_build(cfg, max_tasks=1)
-
-    assert record["state"] == "degraded"
-    assert any(
-        "reason=build_failed" in reason and "exception_type=RuntimeError" in reason
-        for reason in record["degraded_reasons"]
-    )
+    before = ready_state_path(cfg.shared_root).read_bytes()
+    with pytest.raises(RuntimeError, match="expected schema 7"):
+        advance_ready_index_build(cfg, max_tasks=1)
+    assert ready_state_path(cfg.shared_root).read_bytes() == before
 
 
 def test_missing_referenced_partition_degrades_active_index(tmp_path: Path) -> None:

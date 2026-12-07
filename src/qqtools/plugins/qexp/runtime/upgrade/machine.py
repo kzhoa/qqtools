@@ -12,6 +12,7 @@ from typing import Any
 
 from ...agent.context import MachineRuntime, ProjectBinding
 from ...runtime.store import atomic_replace, read_json
+from ..project_format import UnsupportedFormatError
 from .framework import UpgradeCoordinator, pending_upgrade_requires_completion, upgrade_blocks_idle_census
 
 
@@ -380,15 +381,16 @@ def inspect_project_upgrade(binding: ProjectBinding) -> dict[str, Any]:
     try:
         return UpgradeCoordinator(binding.root_config(require_initialized=False)).status()
     except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
+        unsupported = isinstance(exc, UnsupportedFormatError)
         return {
             "project_id": binding.project_id,
             "shared_root": str(binding.shared_root),
-            "state": "inaccessible",
+            "state": "repair_required" if unsupported else "inaccessible",
             "phase": None,
             "source_protocol": None,
             "target_protocol": None,
             "pending": True,
-            "admission_blocked": False,
+            "admission_blocked": unsupported,
             "migration_blocked": True,
             "last_progress_at": None,
             "blockers": [f"registered_root_inaccessible:{exc}"],
@@ -528,12 +530,14 @@ def _discover_registered_upgrades_locked(runtime: MachineRuntime, *, force: bool
             ):
                 status = coordinator.discover()
         except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
+            unsupported = isinstance(exc, UnsupportedFormatError)
             status = {
                 "project_id": binding.project_id,
-                "state": "inaccessible",
+                "state": "repair_required" if unsupported else "inaccessible",
+                "blockers": [str(exc)],
                 "pending": True,
                 "can_run": False,
-                "admission_blocked": False,
+                "admission_blocked": unsupported,
                 "next_probe_at": None,
                 "error": str(exc),
             }

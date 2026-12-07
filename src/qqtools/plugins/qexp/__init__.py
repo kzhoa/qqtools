@@ -1,4 +1,4 @@
-"""qexp public package surface for schema 6.
+"""qexp public package surface.
 
 Public names are resolved lazily so lightweight process entrypoints do not import
 the entire scheduler and upgrade graph before they can start.

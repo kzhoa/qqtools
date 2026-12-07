@@ -180,8 +180,16 @@ def begin_ready_index_build(
     bounded_initialization: bool = False,
 ) -> dict[str, Any]:
     """Start or resume the single durable ready-index build."""
+    from ...layout import validate_project_format
+
+    validate_project_format(cfg)
     if type(max_tasks) is not int or not 1 <= max_tasks <= READY_BUILD_PAGE_SIZE:
         raise ValueError(f"max_tasks must be between 1 and {READY_BUILD_PAGE_SIZE}.")
+    if ready_state_path(cfg.shared_root).exists():
+        _, record = state.read_state_record(cfg)
+        writer = record.get("writer_capability")
+        if writer is not None and writer not in state.SUPPORTED_READY_WRITERS:
+            raise RuntimeError("ready repair cannot replace an unknown writer capability.")
     state.ensure_ready_layout(cfg)
     current_state = state.read_ready_index_state(cfg)
     if current_state == "active" or (current_state == "degraded" and not is_repair):
@@ -223,7 +231,6 @@ def begin_ready_index_build(
                 if current_state == "active" or (current_state == "degraded" and not is_repair):
                     return record
                 if current_state in {"absent", "degraded"}:
-                    floor = state.minimum_ready_writer_capability(cfg)
                     recorded = record.get("writer_capability")
                     if recorded is not None and recorded not in state.SUPPORTED_READY_WRITERS:
                         raise RuntimeError("ready repair cannot replace an unknown writer capability.")
@@ -235,12 +242,10 @@ def begin_ready_index_build(
                         phase="build",
                         cursor={"mode": "build", "build_id": build_id},
                     )
-                    state.install_writer_capability_gate(cfg)
+
                     reset_projection = current_state == "degraded" and is_repair
                     record["state"] = "building"
-                    record["writer_capability"] = (
-                        floor if floor == state.CURRENT_READY_WRITER_CAPABILITY else recorded or floor
-                    )
+                    record["writer_capability"] = state.CURRENT_READY_WRITER_CAPABILITY
                     record["build"] = {
                         "build_id": build_id,
                         "phase": "reset-projection" if reset_projection else "inventory",
