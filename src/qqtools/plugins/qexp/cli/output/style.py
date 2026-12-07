@@ -12,6 +12,7 @@ GREEN = "\x1b[32m"
 CYAN = "\x1b[36m"
 YELLOW = "\x1b[33m"
 RED = "\x1b[31m"
+BOLD = "\x1b[1m"
 DIM = "\x1b[2m"
 RESET = "\x1b[0m"
 
@@ -92,6 +93,16 @@ def style_text(text: str, ansi_code: str | None, *, color: bool) -> str:
     return f"{ansi_code}{text}{RESET}"
 
 
+def style_bold(text: str, *, color: bool) -> str:
+    """Style sanitized heading/primary text with bold ANSI attributes."""
+    return style_text(text, BOLD, color=color)
+
+
+def style_state(value: str, *, color: bool) -> str:
+    """Style a sanitized state token with its semantic ANSI color."""
+    return style_text(value, state_ansi(value), color=color)
+
+
 def style_dim(text: str, *, color: bool) -> str:
     """Style sanitized metadata/divider text with dim ANSI attributes."""
     return style_text(text, DIM, color=color)
@@ -144,7 +155,11 @@ def style_lines(text: str, *, color: bool) -> str:
 
 
 __all__ = [
+    "style_bold",
+    "style_dim",
     "style_lines",
+    "style_state",
+    "BOLD",
     "CYAN",
     "DIM",
     "GREEN",
@@ -155,7 +170,6 @@ __all__ = [
     "split_styled_segments",
     "state_ansi",
     "state_rich_style",
-    "style_dim",
     "style_key_value_line",
     "style_padded_state",
     "style_text",

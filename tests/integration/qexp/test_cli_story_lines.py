@@ -44,9 +44,12 @@ def cli(tmp_path, monkeypatch, capsys):
                     hints.append(args)
         return captured.out, hints
 
-    _, [initialize] = invoke("init", "--machine", "story")
-    _, [register] = invoke(*initialize)
-    _, [overview] = invoke(*register)
+    _, init_hints = invoke("init", "--machine", "story")
+    initialize = next(h for h in init_hints if parser.parse_args(h).command_spec.handler == "project_init")
+    _, reg_hints = invoke(*initialize)
+    register = next(h for h in reg_hints if parser.parse_args(h).command_spec.handler == "project_register")
+    _, post_reg_hints = invoke(*register)
+    overview = next(h for h in post_reg_hints if parser.parse_args(h).command_spec.handler == "porcelain_ps")
     invoke(*overview)
     try:
         yield invoke
@@ -75,8 +78,8 @@ def test_failure_diagnosis_missing_log_and_retry(cli, tmp_path):
     cli("cpus", "1")
     cli("run", "--cpu", "--", sys.executable, "-c", "print('training failed'); raise SystemExit(7)")
     cli("wait", "@last", "--timeout", "90s", codes=(1,))
-    ps, _ = cli("ps")
-    why = shlex.split(re.search(r"run `(qexp why [^`]+)`", ps).group(1))[1:]
+    _, ps_hints = cli("ps")
+    why = next(h for h in ps_hints if h[0] == "why")
     _, actions = cli(*why)
     task_id = why[1]
     assert actions == [["logs", task_id, "--tail", "100"], ["retry", task_id]]

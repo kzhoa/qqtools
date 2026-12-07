@@ -215,12 +215,12 @@ def test_control_text_is_escaped_and_never_emits_ansi():
     ],
 )
 def test_invalid_list_options_fail_before_project_resolution(monkeypatch, options):
-    from qqtools.plugins.qexp.cli import entrypoint
+    from qqtools.plugins.qexp.cli import dispatch, entrypoint
 
     def forbidden(*args, **kwargs):
         raise AssertionError("invalid presentation must fail before Project reads")
 
-    monkeypatch.setattr(entrypoint.context_commands, "resolve_project", forbidden)
+    monkeypatch.setattr(dispatch.context_commands, "resolve_project", forbidden)
     assert entrypoint.main(["task", "list", *options]) == 2
 
 

@@ -267,7 +267,7 @@ def test_reservation_verification_error_is_fail_closed_and_project_isolated(
         raise OSError("shared root unavailable")
 
     monkeypatch.setattr(
-        "qqtools.plugins.qexp.agent.helpers.reconcile_reservation",
+        "qqtools.plugins.qexp.project_maintenance.reconcile_reservation",
         fail_verification,
     )
 

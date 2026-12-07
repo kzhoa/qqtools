@@ -538,6 +538,8 @@ def dispatch_submission(
     def print_prepared(operation_id: str, idempotency_key: str) -> None:
         args._submission_prepared_operation_id = operation_id
         args._submission_prepared_key = idempotency_key
+        if porcelain_run and args.format != "json" and not args.quiet:
+            return
         print(
             f"qexp: prepared operation_id={operation_id} idempotency_key={idempotency_key}",
             file=sys.stderr,
@@ -587,7 +589,7 @@ def dispatch_submission(
                 presentation["pointer_warning"] = pointer_warning
         if porcelain_run and request.normalized_specs:
             first_task_spec = request.normalized_specs[0]
-            if first_task_spec.get("lane") == "cpu":
+            if first_task_spec["requested_gpus"] == 0:
                 resource_summary = f"{first_task_spec.get('requested_cpus', 1)} CPU"
             else:
                 resource_summary = f"{first_task_spec.get('requested_gpus', 1)} GPU"

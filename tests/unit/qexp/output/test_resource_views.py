@@ -129,7 +129,7 @@ def test_context_mutations_confirm_selected_and_cleared_state() -> None:
     cleared = _human(OutputKind.CONTEXT, {"action": "cleared", "shared_root": None, "changed": False})
 
     assert "selected" in selected.lower()
-    assert "/work/project/.qexp" in selected
+    assert "/work/project" in selected
     assert "already clear" in cleared.lower()
 
 

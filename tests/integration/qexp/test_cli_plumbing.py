@@ -13,7 +13,6 @@ from typing import Any
 
 import pytest
 
-from qqtools.plugins.qexp import layout as qexp_layout
 from qqtools.plugins.qexp.agent.config import load_agent_config
 from qqtools.plugins.qexp.agent.context import MachineRuntime
 from qqtools.plugins.qexp.agent.inventory import load_inventory, save_inventory_locked
@@ -79,7 +78,7 @@ def _setup_cli_workspace(
     monkeypatch.setenv("HOME", str(home_dir))
     monkeypatch.setenv("QEXP_MACHINE_RUNTIME_ROOT", str(runtime_root))
     monkeypatch.setenv("TERM", "dumb")
-    monkeypatch.setattr(qexp_layout, "_CONTEXT_PATH", home_dir / ".qqtools" / "qexp-context.json")
+    monkeypatch.setattr("qqtools.plugins.qexp.saved_context._CONTEXT_PATH", home_dir / ".qqtools" / "qexp-context.json")
     monkeypatch.chdir(tmp_path)
 
     activation_calls: list[str] = []

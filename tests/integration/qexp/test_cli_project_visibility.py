@@ -85,12 +85,12 @@ def test_every_implicit_single_project_dispatch_leaf_routes_one_notice(
         observed_before_dispatch.append(capsys.readouterr().err)
         return outcome
 
-    monkeypatch.setattr("qqtools.plugins.qexp.cli.entrypoint.dispatch_porcelain_project", dispatch)
-    monkeypatch.setattr("qqtools.plugins.qexp.cli.entrypoint.dispatch_project", dispatch)
-    monkeypatch.setattr("qqtools.plugins.qexp.cli.entrypoint.dispatch_submission", dispatch)
-    monkeypatch.setattr("qqtools.plugins.qexp.cli.entrypoint.dispatch_notifications", dispatch)
+    monkeypatch.setattr("qqtools.plugins.qexp.cli.dispatch.dispatch_porcelain_project", dispatch)
+    monkeypatch.setattr("qqtools.plugins.qexp.cli.dispatch.dispatch_project", dispatch)
+    monkeypatch.setattr("qqtools.plugins.qexp.cli.dispatch.dispatch_submission", dispatch)
+    monkeypatch.setattr("qqtools.plugins.qexp.cli.dispatch.dispatch_notifications", dispatch)
     monkeypatch.setattr(
-        "qqtools.plugins.qexp.cli.entrypoint._finalize_outcome",
+        "qqtools.plugins.qexp.cli.dispatch._finalize_outcome",
         lambda _args, selected_outcome, **_kwargs: selected_outcome.exit_code,
     )
 
@@ -122,10 +122,10 @@ def test_global_and_machine_dispatch_alternatives_do_not_present_a_project(
     runtime.ensure_binding(cfg.shared_root, cfg.machine_name)
     monkeypatch.setenv("QEXP_SHARED_ROOT", str(cfg.shared_root))
     outcome = SimpleNamespace(exit_code=0)
-    monkeypatch.setattr("qqtools.plugins.qexp.cli.entrypoint.dispatch_notifications", lambda *_args, **_kwargs: outcome)
-    monkeypatch.setattr("qqtools.plugins.qexp.cli.entrypoint.dispatch_local", lambda *_args, **_kwargs: outcome)
+    monkeypatch.setattr("qqtools.plugins.qexp.cli.dispatch.dispatch_notifications", lambda *_args, **_kwargs: outcome)
+    monkeypatch.setattr("qqtools.plugins.qexp.cli.dispatch.dispatch_local", lambda *_args, **_kwargs: outcome)
     monkeypatch.setattr(
-        "qqtools.plugins.qexp.cli.entrypoint._finalize_outcome",
+        "qqtools.plugins.qexp.cli.dispatch._finalize_outcome",
         lambda _args, selected_outcome: selected_outcome.exit_code,
     )
 
@@ -175,7 +175,7 @@ def test_saved_context_notice_uses_the_actual_context_locator(
 ) -> None:
     cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
     context_path = Path.home() / ".qqtools" / "visibility-test-context.json"
-    monkeypatch.setattr("qqtools.plugins.qexp.layout._CONTEXT_PATH", context_path)
+    monkeypatch.setattr("qqtools.plugins.qexp.saved_context._CONTEXT_PATH", context_path)
     outside = tmp_path / "outside"
     outside.mkdir()
     monkeypatch.chdir(outside)
@@ -238,7 +238,7 @@ def test_human_status_failure_after_selection_uses_one_stderr_fallback(
         argv.extend(("--project", str(cfg.project_root)))
     argv.append("status")
     monkeypatch.setattr(
-        "qqtools.plugins.qexp.cli.entrypoint.dispatch_project",
+        "qqtools.plugins.qexp.cli.dispatch.dispatch_project",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("status render failed")),
     )
 
@@ -284,7 +284,7 @@ def test_file_submission_reports_manifest_ancestor_instead_of_invocation_cwd(
     manifest.parent.mkdir()
     manifest.write_text("tasks:\n  - command: [echo, ok]\n", encoding="utf-8")
     context_path = tmp_path / "missing-context.json"
-    monkeypatch.setattr("qqtools.plugins.qexp.layout._CONTEXT_PATH", context_path)
+    monkeypatch.setattr("qqtools.plugins.qexp.saved_context._CONTEXT_PATH", context_path)
     monkeypatch.chdir(cwd_cfg.project_root)
     outcome = SimpleNamespace(exit_code=0)
     observed: list[str] = []
@@ -293,9 +293,9 @@ def test_file_submission_reports_manifest_ancestor_instead_of_invocation_cwd(
         observed.append(capsys.readouterr().err)
         return outcome
 
-    monkeypatch.setattr("qqtools.plugins.qexp.cli.entrypoint.dispatch_submission", dispatch)
+    monkeypatch.setattr("qqtools.plugins.qexp.cli.dispatch.dispatch_submission", dispatch)
     monkeypatch.setattr(
-        "qqtools.plugins.qexp.cli.entrypoint._finalize_outcome",
+        "qqtools.plugins.qexp.cli.dispatch._finalize_outcome",
         lambda _args, selected_outcome: selected_outcome.exit_code,
     )
 
@@ -312,7 +312,7 @@ def test_corrupt_saved_context_still_preempts_submission_discovery_but_not_ordin
     cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
     context_path = tmp_path / "broken-context.json"
     context_path.write_text("[]", encoding="utf-8")
-    monkeypatch.setattr("qqtools.plugins.qexp.layout._CONTEXT_PATH", context_path)
+    monkeypatch.setattr("qqtools.plugins.qexp.saved_context._CONTEXT_PATH", context_path)
     monkeypatch.chdir(cfg.project_root)
 
     assert main([*_runtime_args(tmp_path), "task", "list", "--format=json"]) == 0

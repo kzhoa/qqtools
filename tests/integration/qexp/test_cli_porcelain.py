@@ -13,7 +13,6 @@ from typing import Any
 
 import pytest
 
-from qqtools.plugins.qexp import layout as qexp_layout
 from qqtools.plugins.qexp.agent.context import MachineRuntime
 from qqtools.plugins.qexp.agent.setup import initialize_machine, register_projects
 from qqtools.plugins.qexp.cli.bootstrap import maybe_bootstrap_for_porcelain
@@ -74,7 +73,7 @@ def _setup_cli_workspace(
     monkeypatch.setenv("HOME", str(home_dir))
     monkeypatch.setenv("QEXP_MACHINE_RUNTIME_ROOT", str(runtime_root))
     monkeypatch.setenv("TERM", "dumb")
-    monkeypatch.setattr(qexp_layout, "_CONTEXT_PATH", home_dir / ".qqtools" / "qexp-context.json")
+    monkeypatch.setattr("qqtools.plugins.qexp.saved_context._CONTEXT_PATH", home_dir / ".qqtools" / "qexp-context.json")
     monkeypatch.chdir(tmp_path)
 
     activation_calls: list[str] = []
@@ -248,7 +247,8 @@ def test_cli_groups_help_and_validates_output_modes(
     bare_exit_code, help_out, _ = _run_cli([], capsys)
     assert bare_exit_code == 0
     assert "Everyday Commands (Porcelain)" in help_out
-    assert "Imperative, Debug & Ops Commands (Plumbing)" in help_out
+    assert "Setup & Plumbing Commands (Plumbing)" in help_out
+    assert "Admin & Recovery Commands (Admin)" in help_out
     for cmd in ("ps", "top", "run", "resolve", "admin"):
         assert cmd in help_out
 
@@ -467,6 +467,30 @@ def test_last_task_pointer_tracks_local_commits_per_project(
     unavailable_target_exit_code, unavail_payload, _ = _run_json(["show", "@last", "-p", str(project_root)], capsys)
     assert unavailable_target_exit_code == 1
     assert unavail_payload["error"]["code"] == "target_unavailable"
+
+
+def test_run_reports_committed_task_when_agent_start_fails(tmp_path, monkeypatch, capsys):
+    from qqtools.plugins.qexp.activation import AgentActivationError
+
+    workspace = _setup_cli_workspace(tmp_path, monkeypatch)
+    project = str(workspace["project_root"])
+
+    def fail_start(*args, **kwargs):
+        raise AgentActivationError("scheduler unavailable")
+
+    monkeypatch.setattr("qqtools.plugins.qexp.cli.submission.ensure_local_agent_active", fail_start)
+    code, out, err = _run_cli(["run", "--cpu", "-p", project, "--", "true"], capsys)
+    assert code == 1
+    assert "1 CPU" in out
+    assert "do not resubmit" in out and "scheduler unavailable" in out
+    assert "operation_id" not in err and "idempotency_key" not in err
+    assert "Scheduling readiness" not in out and "task show" not in out
+    next_line = next(line for line in out.splitlines() if line.startswith("Next: "))
+    start, show = next_line.removeprefix("Next: ").split("  |  ")
+    assert build_parser().parse_args(shlex.split(start)[1:]).command_spec.handler == "agent_start"
+    args = build_parser().parse_args(shlex.split(show)[1:])
+    assert args.command_spec.handler == "porcelain_show"
+    assert args.project == project or Path(args.project) == Path(project) / ".qexp"
 
 
 def test_run_resolves_submission_options_before_forwarding_command_arguments(
@@ -1269,14 +1293,17 @@ def test_failed_task_copyable_hints_and_json_note(tmp_path, monkeypatch, capsys,
     expected = ["qexp", "why", task_id]
     if selection == "explicit":
         expected += ["--project", str(project)]
-    assert f"run `{shlex.join(expected)}`" in output
+    hint = next(line.strip() for line in output.splitlines() if line.strip().startswith("hint: "))
+    why, retry = hint.removeprefix("hint: ").split("  |  ")
+    assert shlex.split(why) == expected
+    assert shlex.split(retry) == ["qexp", "retry", *expected[2:]]
     code, payload, _ = _run_json(["ps", *locator], capsys)
     assert code == 0
     row = next(row for row in payload["projects"][0]["tasks"] if row["task_id"] == task_id)
     assert "no report yet" in row["note"]
     if selection == "parent":
         monkeypatch.setattr(
-            "qqtools.plugins.qexp.cli.entrypoint.implicit_project_directory",
+            "qqtools.plugins.qexp.cli.dispatch.implicit_project_directory",
             lambda: pytest.fail("parent selection should reuse the resolved Project"),
         )
     for view, expected in (("show", ["why", "retry"]), ("why", ["logs", "retry"])):

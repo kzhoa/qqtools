@@ -220,7 +220,7 @@ def test_use_context_save_failure_is_bounded_and_format_independent(
     def fail_save_context(*args, **kwargs):
         raise OSError(30, "Read-only file system", "/readonly/.qqtools/qexp-context.json")
 
-    monkeypatch.setattr("qqtools.plugins.qexp.cli.local_handlers.save_context", fail_save_context)
+    monkeypatch.setattr("qqtools.plugins.qexp.saved_context.save_context", fail_save_context)
 
     assert main(["use", "--project", str(tmp_path / ".qexp"), "--format", output_format]) == 1
 
@@ -235,16 +235,40 @@ def test_use_context_save_failure_is_bounded_and_format_independent(
         assert "Read-only file system" in captured.err
 
 
+def test_concurrent_use_writers_publish_complete_contexts(tmp_path, monkeypatch):
+    import os
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from qqtools.plugins.qexp import saved_context
+
+    locator = tmp_path / "context.json"
+    monkeypatch.setattr(saved_context, "_CONTEXT_PATH", locator)
+    barrier = Barrier(2)
+    replace = os.replace
+
+    def overlap_replaces(source, destination):
+        if destination == locator:
+            barrier.wait(timeout=5)
+        return replace(source, destination)
+
+    monkeypatch.setattr(os, "replace", overlap_replaces)
+    roots = [tmp_path / name / ".qexp" for name in ("a", "b")]
+    with ThreadPoolExecutor(2) as pool:
+        assert list(pool.map(saved_context.save_context, roots)) == [locator, locator]
+    assert saved_context.load_context() in [{"shared_root": str(root)} for root in roots]
+
+
 def test_use_saves_only_a_stable_shared_root_and_show_has_a_fixed_contract(tmp_path: Path, monkeypatch, capsys) -> None:
     context_path = tmp_path / "context.json"
-    monkeypatch.setattr("qqtools.plugins.qexp.layout._CONTEXT_PATH", context_path)
+    monkeypatch.setattr("qqtools.plugins.qexp.saved_context._CONTEXT_PATH", context_path)
     project = tmp_path / "project" / ".qexp"
     other_directory = tmp_path / "other"
     other_directory.mkdir()
     monkeypatch.chdir(tmp_path)
 
     assert main(["use", "--project", "project/.qexp"]) == 0
-    assert str(project) in capsys.readouterr().out
+    assert f"Selected default project: {project.parent} (" in capsys.readouterr().out
     assert json.loads(context_path.read_text(encoding="utf-8")) == {"shared_root": str(project)}
     monkeypatch.chdir(other_directory)
     assert main(["use", "--show", "--format=json"]) == 0
@@ -274,7 +298,7 @@ def test_unexpected_handler_runtime_error_is_not_downgraded(tmp_path: Path, monk
 
 def test_use_rejects_global_identity_assertion_without_writing_context(tmp_path: Path, monkeypatch, capsys) -> None:
     context_path = tmp_path / "context.json"
-    monkeypatch.setattr("qqtools.plugins.qexp.layout._CONTEXT_PATH", context_path)
+    monkeypatch.setattr("qqtools.plugins.qexp.saved_context._CONTEXT_PATH", context_path)
     root = tmp_path / "project" / ".qexp"
 
     assert main(["--expect-machine", "gpu-1", "use", "--project", str(root), "--format=json"]) == 2
@@ -284,7 +308,7 @@ def test_use_rejects_global_identity_assertion_without_writing_context(tmp_path:
 
 def test_use_rejects_subcommand_identity_assertion_without_writing_context(tmp_path: Path, monkeypatch) -> None:
     context_path = tmp_path / "context.json"
-    monkeypatch.setattr("qqtools.plugins.qexp.layout._CONTEXT_PATH", context_path)
+    monkeypatch.setattr("qqtools.plugins.qexp.saved_context._CONTEXT_PATH", context_path)
     root = tmp_path / "project" / ".qexp"
 
     assert main(["use", "--project", str(root), "--expect-machine", "gpu-1", "--format=json"]) == 2
@@ -293,7 +317,7 @@ def test_use_rejects_subcommand_identity_assertion_without_writing_context(tmp_p
 
 def test_use_mode_conflicts_and_malformed_context_fail_without_rewriting(tmp_path: Path, monkeypatch, capsys) -> None:
     context_path = tmp_path / "context.json"
-    monkeypatch.setattr("qqtools.plugins.qexp.layout._CONTEXT_PATH", context_path)
+    monkeypatch.setattr("qqtools.plugins.qexp.saved_context._CONTEXT_PATH", context_path)
     context_path.write_text("[]", encoding="utf-8")
 
     with pytest.raises(ValueError, match="Expected JSON object"):
@@ -306,7 +330,7 @@ def test_use_mode_conflicts_and_malformed_context_fail_without_rewriting(tmp_pat
 
 def test_use_clear_is_idempotent_and_empty_show_is_explicit(tmp_path: Path, monkeypatch, capsys) -> None:
     context_path = tmp_path / "context.json"
-    monkeypatch.setattr("qqtools.plugins.qexp.layout._CONTEXT_PATH", context_path)
+    monkeypatch.setattr("qqtools.plugins.qexp.saved_context._CONTEXT_PATH", context_path)
 
     assert main(["use", "--clear"]) == 0
     assert "clear" in capsys.readouterr().out.lower()
@@ -318,7 +342,7 @@ def test_unbound_context_allows_reads_but_mutations_explain_join_and_recovery(
     tmp_path: Path, monkeypatch, capsys
 ) -> None:
     context_path = tmp_path / "context.json"
-    monkeypatch.setattr("qqtools.plugins.qexp.layout._CONTEXT_PATH", context_path)
+    monkeypatch.setattr("qqtools.plugins.qexp.saved_context._CONTEXT_PATH", context_path)
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
     assert main(["use", "--project", str(cfg.shared_root)]) == 0
 
@@ -454,7 +478,7 @@ def test_raw_and_continuous_task_commands_reject_format_before_project_reads(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, argv: list[str]
 ) -> None:
     monkeypatch.setattr(
-        "qqtools.plugins.qexp.cli.entrypoint._resolve_cfg",
+        "qqtools.plugins.qexp.cli.dispatch._resolve_cfg",
         lambda *_args, **_kwargs: pytest.fail("format rejection resolved Project state"),
     )
 

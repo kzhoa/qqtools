@@ -96,7 +96,7 @@ def test_qexp_machine_remains_an_assertion_source(tmp_path, monkeypatch, capsys)
 
 def test_help_distinguishes_assertion_setup_and_placement(capsys) -> None:
     with pytest.raises(SystemExit) as exc_info:
-        main(["--help"])
+        main(["--help-all"])
     assert exc_info.value.code == 0
     root_help = " ".join(capsys.readouterr().out.split())
     assert "--expect-machine" in root_help

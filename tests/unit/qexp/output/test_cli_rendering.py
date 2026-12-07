@@ -109,7 +109,7 @@ def test_submission_preview_quotes_shell_arguments() -> None:
         "activation": None,
     }
     human = render(CliOutput(OutputKind.SUBMISSION, payload), "human")
-    assert "command=python train.py --msg 'hello world'" in human
+    assert "cmd: python train.py --msg 'hello world'" in human
 
 
 def test_group_retry_and_legacy_task_list_format_lists_without_python_repr() -> None:

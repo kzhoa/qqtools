@@ -117,7 +117,7 @@ def _ensure_machine_initialized(
         )
 
     if not interactive:
-        raise CliUsageError("MachineRuntime is not initialized yet; run 'qexp init --machine NAME' first.")
+        raise CliUsageError("This machine is not initialized for qexp yet; run 'qexp init --machine NAME' first.")
 
     confirmed = _ask_yes_no(
         "This machine is not initialized for qexp yet. Initialize it now? [Y/n] ",
@@ -129,7 +129,7 @@ def _ensure_machine_initialized(
         raise CliUsageError("Aborted. Run 'qexp init --machine NAME' when ready.")
     name = _ask_machine_name(prompt_fn=prompt_fn, stderr=stderr)
     try:
-        initialize_machine(runtime, name, agent_mode="on_demand")
+        initialize_machine(runtime, name, agent_mode="daemon")
     except (SetupUsageError, ValueError) as exc:
         raise CliUsageError(str(exc)) from exc
     except SetupOperationalError as exc:

@@ -64,7 +64,7 @@ def test_project_selection_precedence_is_explicit_environment_cwd_then_saved(
     cwd = init_shared_root(tmp_path / "cwd" / ".qexp", "gpu-1", runtime_root=tmp_path / "r3")
     saved = init_shared_root(tmp_path / "saved" / ".qexp", "gpu-1", runtime_root=tmp_path / "r4")
     context_path = tmp_path / "context.json"
-    monkeypatch.setattr("qqtools.plugins.qexp.layout._CONTEXT_PATH", context_path)
+    monkeypatch.setattr("qqtools.plugins.qexp.saved_context._CONTEXT_PATH", context_path)
     assert main(["use", "--project", str(saved.shared_root)]) == 0
     capsys.readouterr()
     nested = cwd.project_root / "nested"
@@ -215,7 +215,7 @@ def test_admin_maintenance_requires_explicit_project_even_with_fallback_context(
         monkeypatch.chdir(cfg.project_root)
     else:
         context_path = tmp_path / "context.json"
-        monkeypatch.setattr("qqtools.plugins.qexp.layout._CONTEXT_PATH", context_path)
+        monkeypatch.setattr("qqtools.plugins.qexp.saved_context._CONTEXT_PATH", context_path)
         assert main(["use", "--project", str(cfg.shared_root)]) == 0
         capsys.readouterr()
 

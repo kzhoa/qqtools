@@ -13,14 +13,18 @@ APPENDIX_A_ALLOWLIST = frozenset(
         "qexp run: -f",
         "qexp submit: -f",
         "qexp run: -n",
+        "qexp submit: -n",
         "qexp init: --machine",
         "qexp project register: --machine",
         "qexp admin takeover: --machine",
         "qexp admin machine retire: --machine",
     }
 )
-_PORCELAIN = set("ps top run logs attach show why cancel retry wait gpus cpus notify use".split())
-_TIER3 = re.compile(r"\b(fencing|cas|tombstone|generation|writer_floor|journal|reconciliation)\b", re.I)
+_PORCELAIN = set("ps history top run logs attach show why cancel retry wait gpus cpus notify use".split())
+_TIER3 = re.compile(
+    r"\b(fencing|cas|tombstone|generation|writer_floor|journal|reconciliation|machineruntime|schema-6|control-plane|snapshot|activation|lease|idempotency|plumbing)\b",
+    re.I,
+)
 _FLAGS = {
     **dict.fromkeys(["-p", "--project"], "project"),
     **dict.fromkeys(["-n", "--tail"], "tail"),
@@ -89,8 +93,12 @@ def _violations(parser):
         text = node.format_help()
         if path and ("(Porcelain)" in text or "(Plumbing)" in text):
             findings.add(f"{node.prog}: heading")
-        if path and path[0] in _PORCELAIN and _TIER3.search(text):
-            findings.add(f"{node.prog}: jargon")
+        if path and path[0] in _PORCELAIN:
+            prose = re.sub(r"^Plumbing: [^\n]+$", "", text, flags=re.MULTILINE)
+            if _TIER3.search(prose):
+                findings.add(f"{node.prog}: jargon")
+            if node.get_default("command_spec") and "Plumbing: " not in text:
+                findings.add(f"{node.prog}: missing equivalent")
         if path:
             for option in re.findall(r"--(?:expect-machine|runtime-root|machine-runtime-root|machine)(?![-\w])", text):
                 findings.add(f"{node.prog}: {option}")
@@ -168,6 +176,18 @@ def test_expert_option_reference(args, capsys):
     assert result.value.code == 0
     help_text = capsys.readouterr().out
     assert all(option in help_text for option in ("--runtime-root", "--machine-runtime-root", "--expect-machine"))
+
+
+def test_default_root_help_hides_expert_globals_and_groups_three_tiers(capsys):
+    with pytest.raises(SystemExit) as result:
+        build_parser().parse_args(["--help"])
+    assert result.value.code == 0
+    help_text = capsys.readouterr().out
+    assert "schema-6" not in help_text
+    for hidden in ("--runtime-root", "--machine-runtime-root", "--expect-machine"):
+        assert hidden not in help_text
+    for heading in ("(Porcelain)", "(Plumbing)", "(Admin)"):
+        assert heading in help_text
 
 
 @pytest.mark.parametrize(

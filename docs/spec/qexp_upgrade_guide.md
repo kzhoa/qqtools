@@ -37,6 +37,15 @@ Project. The second confirms the drain and storage restriction and applies the
 cutover. After interruption, repeat the second command with the same Project.
 
 ```sh
+qexp admin migrate PATH --dry-run
+qexp admin migrate PATH --exclusive-storage --machines-drained
+```
+
+The underlying registered L3 module entrypoint remains available with identical
+semantics (and accepts `--machine-runtime-root` when targeting a non-default
+local runtime):
+
+```sh
 python -m qqtools.plugins.qexp.task_id_migration --project PATH --dry-run
 python -m qqtools.plugins.qexp.task_id_migration --project PATH --exclusive-storage --machines-drained
 ```

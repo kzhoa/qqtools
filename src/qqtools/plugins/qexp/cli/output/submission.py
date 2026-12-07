@@ -134,13 +134,18 @@ def _render_submission(result: Mapping[str, Any], presentation: Mapping[str, obj
     if outcome == "preview":
         preview = result.get("preview") or {}
         tasks = preview.get("tasks", ()) if isinstance(preview, Mapping) else ()
-        lines = [f"Preview of {len(tasks)} Task{'s' if len(tasks) != 1 else ''}. No Tasks were submitted."]
-        if project_path:
-            lines.append(f"Project: {encode_display_text(str(project_path))}")
-        lines.append(
-            f"Group action: {preview.get('group_action', 'unknown') if isinstance(preview, Mapping) else 'unknown'}"
+        proj_display = encode_display_text(str(project_path)) if project_path else None
+        unit = "task" if len(tasks) == 1 else "tasks"
+        header = (
+            f"Dry run — {len(tasks)} {unit} would be submitted to {proj_display} (nothing written):"
+            if proj_display
+            else f"Dry run — {len(tasks)} {unit} would be submitted (nothing written):"
         )
-        for index, task in enumerate(tasks):
+        lines = [header]
+        group_action = preview.get("group_action") if isinstance(preview, Mapping) else None
+        if group_action and group_action != "none":
+            lines.append(f"  group action: {group_action}")
+        for index, task in enumerate(tasks, start=1):
             if not isinstance(task, Mapping):
                 continue
             raw_command = task.get("command")
@@ -151,16 +156,18 @@ def _render_submission(result: Mapping[str, Any], presentation: Mapping[str, obj
                 and raw_command
                 else _value(raw_command)
             )
-            lines.append(
-                f"Task {index}: name={_value(task.get('name'))} command={command_text} "
-                f"GPUs={_value(task.get('requested_gpus'))} CPUs={_value(task.get('requested_cpus'))} "
-                f"home={_value(task.get('home_machine'))} cwd={_value(task.get('working_directory'))}"
-            )
+            gpus = task.get("requested_gpus")
+            cpus = task.get("requested_cpus")
+            res = f"{cpus} CPU" if (cpus and not gpus) else f"{gpus or 0} GPU"
+            home = _value(task.get("home_machine"))
+            lines.append(f"  {index}. {_value(task.get('name'))}  ({res} · home {home})")
+            lines.append(f"     cmd: {command_text}")
+            lines.append(f"     cwd: {_value(task.get('working_directory'))}")
             if task.get("key") or task.get("depends_on_keys"):
-                lines.append(f"  key={_value(task.get('key'))} depends_on_keys={_value(task.get('depends_on_keys'))}")
+                lines.append(f"     key: {_value(task.get('key'))}  depends_on: {_value(task.get('depends_on_keys'))}")
             sources = task.get("sources")
             if sources:
-                lines.append(f"  Sources: {_value(sources)}")
+                lines.append(f"     sources: {_value(sources)}")
         gaps = preview.get("evidence_gaps", ()) if isinstance(preview, Mapping) else ()
         if gaps:
             lines.append(f"Evidence gaps: {_value(gaps)}")
@@ -176,8 +183,7 @@ def _render_submission(result: Mapping[str, Any], presentation: Mapping[str, obj
             mode == "command"
             and presentation.get("porcelain_run")
             and len(task_ids) == 1
-            and activation_outcome != "failed"
-            and not error
+            and (not error or activation_outcome == "failed")
         ):
             tid = str(task_ids[0])
             task = presentation.get("task")
@@ -187,14 +193,31 @@ def _render_submission(result: Mapping[str, Any], presentation: Mapping[str, obj
             lines = [encode_display_text(f"Submitted {tid} ({name}) · {res_text} · {machine}")]
             if presentation.get("pointer_warning"):
                 lines.append(str(presentation["pointer_warning"]))
-            lines.append(
-                format_next(
-                    [("ps",), task_action("logs", tid, "-f")],
-                    current=("run",),
-                    presentation=presentation,
-                    project=project_path,
+            if activation_outcome == "failed":
+                reason = encode_display_text(str(error.get("message") or "agent failed to start")).rstrip(".")
+                lines.append(f"Warning: Task is saved (do not resubmit), but the local agent did not start: {reason}.")
+                follow_up = activation.get("follow_up_command")
+                start = "qexp agent start"
+                if isinstance(follow_up, str) and follow_up:
+                    action = shlex.split(follow_up)
+                    if action[:2] == ["qexp", "--machine-runtime-root"] and not presentation.get(
+                        "machine_runtime_root"
+                    ):
+                        action = ["qexp", *action[3:]]
+                    start = format_action(action[1:], presentation)
+                locator = presentation.get("machine_runtime_root")
+                prefix = ("--machine-runtime-root", locator) if isinstance(locator, str) else ()
+                show = format_action((*prefix, *task_action("show", tid)), presentation, project=project_path)
+                lines.append(f"Next: {start}  |  {show}")
+            else:
+                lines.append(
+                    format_next(
+                        [("ps",), task_action("logs", tid, "-f")],
+                        current=("run",),
+                        presentation=presentation,
+                        project=project_path,
+                    )
                 )
-            )
             return "\n".join(lines)
         heading = f"Submitted {len(task_ids)} Task{'s' if len(task_ids) != 1 else ''}."
         if mode == "command" and len(task_ids) == 1 and not error and activation_outcome != "failed":

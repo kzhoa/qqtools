@@ -101,38 +101,50 @@ def _watch_ps_loop(
     cursor = getattr(args, "cursor", None)
     color = should_use_color(stream=sys.stdout)
     is_tty = sys.stdout.isatty() and os.environ.get("TERM") != "dumb"
+
+    def _next_frame() -> str:
+        payload = build_ps_summary(
+            runtime,
+            cfg=cfg,
+            all_projects=all_projects,
+            limit=limit,
+            cursor=cursor,
+        )
+        continuation_command = _ps_continuation(args, payload.get("next_cursor"))
+        presentation: dict[str, object] = {
+            "color": color,
+            "details": details,
+            "project_line": project_line,
+            "implicit_directory": implicit_directory,
+        }
+        if is_tty:
+            presentation["terminal_width"] = shutil.get_terminal_size().columns
+        if continuation_command is not None:
+            presentation["continuation_command"] = continuation_command
+        return render(CliOutput(OutputKind.SUMMARY, payload, presentation), "human")
+
     rendered_first = False
     try:
+        if is_tty:
+            from rich.console import Console
+            from rich.live import Live
+            from rich.text import Text
+
+            console = Console(file=sys.stdout, force_terminal=True)
+            frame = _next_frame()
+            with Live(Text.from_ansi(frame), console=console, auto_refresh=False, transient=False) as live:
+                if on_project_presented is not None:
+                    on_project_presented()
+                rendered_first = True
+                while True:
+                    time.sleep(interval)
+                    live.update(Text.from_ansi(_next_frame()), refresh=True)
         while True:
-            payload = build_ps_summary(
-                runtime,
-                cfg=cfg,
-                all_projects=all_projects,
-                limit=limit,
-                cursor=cursor,
-            )
-            continuation_command = _ps_continuation(args, payload.get("next_cursor"))
-            presentation: dict[str, object] = {
-                "color": color,
-                "details": details,
-                "project_line": project_line,
-                "implicit_directory": implicit_directory,
-            }
-            if is_tty:
-                presentation["terminal_width"] = shutil.get_terminal_size().columns
-            if continuation_command is not None:
-                presentation["continuation_command"] = continuation_command
-            frame = render(CliOutput(OutputKind.SUMMARY, payload, presentation), "human")
-            if is_tty:
-                if rendered_first:
-                    sys.stdout.write("\x1b[H\x1b[J")
-                sys.stdout.write(frame + "\n")
-                sys.stdout.flush()
-            else:
-                if rendered_first:
-                    sys.stdout.write("\n---\n")
-                sys.stdout.write(frame + "\n")
-                sys.stdout.flush()
+            frame = _next_frame()
+            if rendered_first:
+                sys.stdout.write("\n---\n")
+            sys.stdout.write(frame + "\n")
+            sys.stdout.flush()
             if not rendered_first and on_project_presented is not None:
                 on_project_presented()
             rendered_first = True
@@ -494,6 +506,36 @@ def dispatch_porcelain_project(
                 {"project_line": project_line, "details": bool(getattr(args, "details", False))},
             ),
         )
+
+    if handler == "porcelain_history":
+        from ..runtime.observation.api import list_history_page
+
+        page_size = int(args.page_size) if getattr(args, "page_size", None) is not None else 20
+        page = list_history_page(
+            cfg,
+            phase=getattr(args, "phase", None),
+            group=getattr(args, "group", None),
+            page_size=page_size,
+            cursor=getattr(args, "cursor", None),
+        )
+        presentation: dict[str, object] = {
+            "project_root": str(cfg.project_root),
+            "project_line": project_line,
+        }
+        next_cursor = page.get("next_cursor")
+        if next_cursor:
+            cont_cmd = ["qexp", "history"]
+            if getattr(args, "project", None) is not None:
+                cont_cmd.extend(["--project", str(args.project)])
+            if getattr(args, "phase", None):
+                cont_cmd.extend(["--phase", str(args.phase)])
+            if getattr(args, "group", None):
+                cont_cmd.extend(["--group", str(args.group)])
+            if getattr(args, "page_size", None) is not None:
+                cont_cmd.extend(["--page-size", str(page_size)])
+            cont_cmd.extend(["--cursor", str(next_cursor)])
+            presentation["continuation_command"] = shlex.join(cont_cmd)
+        return CommandOutcome(0, CliOutput(OutputKind.HISTORY, page, presentation))
 
     if handler == "porcelain_top":
         return _watch_ps_loop(args, runtime, cfg, project_line, on_project_presented)

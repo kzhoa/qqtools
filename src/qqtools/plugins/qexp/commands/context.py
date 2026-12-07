@@ -14,6 +14,7 @@ from pathlib import Path
 from ..cli.project_presentation import encode_display_text
 from ..config_types import RootConfig
 from ..layout import context_path, load_context, load_root_config
+from ..saved_context import normalize_project_path
 
 
 class ProjectSelectionError(ValueError):
@@ -26,14 +27,6 @@ class ProjectSelection:
 
     shared_root: Path
     source: str
-
-
-def normalize_project_path(value: str | os.PathLike[str]) -> Path:
-    """Normalize a project directory or a ``.qexp`` control directory."""
-    path = Path(value).expanduser()
-    if path.name != ".qexp":
-        path /= ".qexp"
-    return path.resolve()
 
 
 def _validate_project_path(path: Path, *, source: str) -> Path:

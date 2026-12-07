@@ -1,4 +1,3 @@
-import inspect
 from typing import Optional, Type, Union
 
 
@@ -74,6 +73,8 @@ def is_override(
 
     if not hasattr(base_class, method_name):
         return False
+
+    import inspect
 
     mro = inspect.getmro(sub_class)
     for cls in mro:

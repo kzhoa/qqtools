@@ -93,10 +93,10 @@ def _foreground_command(
     if raise_after_start:
         source_lines.extend(
             (
-                "from qqtools.plugins.qexp.agent import lifecycle",
+                "from qqtools.plugins.qexp.agent.control_plane import _MachineControlPlane",
                 "def fail_cycle(_self):",
                 "    raise RuntimeError('post-handshake boom')",
-                "lifecycle._MachineControlPlane.start = fail_cycle",
+                "_MachineControlPlane.start = fail_cycle",
             )
         )
     source_lines.append(f"run_machine_agent_loop({str(runtime.root)!r}, loop_interval=0.05, available_gpus=[])")

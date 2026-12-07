@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import TypeAlias
+from typing import TYPE_CHECKING, TypeAlias
 
 from ..machine_dispatch_plan import (
     PrimaryProbeRouteDecision,
@@ -13,7 +13,9 @@ from ..machine_dispatch_plan import (
     begin_primary_probe_route,
     finish_primary_probe_route,
 )
-from ..runtime.ready import ReadyCursor
+
+if TYPE_CHECKING:
+    from ..runtime.ready import ReadyCursor
 
 RouteKey: TypeAlias = tuple[str, str, str]
 

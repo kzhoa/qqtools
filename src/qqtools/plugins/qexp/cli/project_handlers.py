@@ -86,6 +86,8 @@ def _task_page_output(
             "task",
             "list",
         ]
+        if getattr(args, "order", "task-id") != "task-id":
+            command.extend(("--order", args.order))
         view = getattr(args, "view", None)
         raw_fields = getattr(args, "fields", None)
         if view is not None:
@@ -500,11 +502,36 @@ def dispatch_project(
                 presentation["continuation_command"] = shlex.join(cmd)
             return CommandOutcome(0, CliOutput(OutputKind.TASK_LOG_READ, result, presentation))
         elif handler == "task_list":
+            order = getattr(args, "order", "task-id")
+            task_fields = getattr(args, "task_fields", None)
+            if order == "latest":
+                if args.limit is not None:
+                    raise ObservationError(
+                        "invalid_argument",
+                        "--limit cannot be combined with --order latest; use --page-size and --cursor.",
+                        2,
+                    )
+                if args.name is not None:
+                    raise ObservationError(
+                        "invalid_argument",
+                        "--name cannot be combined with --order latest.",
+                        2,
+                    )
+                from ..runtime.observation.api import list_history_page
+
+                page_size = _parse_page_size(args.page_size)
+                page = list_history_page(
+                    cfg,
+                    phase=args.phase,
+                    group=args.group,
+                    page_size=page_size,
+                    cursor=args.cursor,
+                )
+                return CommandOutcome(0, _task_page_output(cfg, args, page, page_size))
             # Exact-name lookup is index-backed even when callers do not opt into
             # explicit pagination.  This keeps the daily lookup path bounded and
             # gives it the same cursor/filter integrity guarantees as a page query.
             is_paginated = args.page_size is not None or args.cursor is not None or args.name is not None
-            task_fields = getattr(args, "task_fields", None)
             should_observe_reservations = args.format == "json" or "location" in (task_fields or ())
             if is_paginated:
                 if args.limit is not None:

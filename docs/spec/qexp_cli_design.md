@@ -145,7 +145,7 @@ shared directory `/shared/proj` (not yet initialized).
   - `Next: qexp ps  |  qexp logs <id> -f`
 - **Decides:** Watch overall status (`ps`) or follow logs (`logs -f`).
 - **Failure branch:** Local agent fails to start -> clearly states the Task **is submitted** (do not resubmit), states the failure cause in Tier-1/2 terms, and prints `Next: qexp agent start  |  qexp show <id>`.
-- **Observed baseline gap:** Current failure path prints Tier-3 `operation_id`/`idempotency_key` on stderr, prints `Scheduling readiness: unknown`, and mixes Plumbing `task show` with Porcelain `logs` in its hints.
+- Human output gives the cause and a scoped recovery command. The prepared operation and retry key remain available to scripting clients.
 
 #### Step 5: Observe the Task running
 - **Intent:** Verify the Task actually started and see its output.
@@ -293,7 +293,7 @@ Rules:
 
 ### 4.1 Porcelain
 
-- **Purpose:** Daily stories (S1, S3, S4, S6, S7). Flat verbs: `run`, `ps`, `top`, `show`,
+- **Purpose:** Daily stories (S1, S3, S4, S6, S7). Flat verbs: `run`, `ps`, `history`, `top`, `show`,
   `logs`, `why`, `cancel`, `retry`, `wait`, `gpus`, `cpus`, `notify`, `use`.
 - **Composition rule:** Each Porcelain command declares its Plumbing equivalent(s) in its help
   text and in §4.4. Porcelain may:
@@ -333,7 +333,7 @@ Maintain this table alongside the parser. The parity lint (§9) reads it.
 
 | Porcelain | Plumbing equivalent | Known parity gaps (allowlisted until resolved) |
 | --- | --- | --- |
-| `run` | `submit` | Both use `--depends-on`; run adds `--cpu`, `--no-input` and `-n` |
+| `run` | `submit` | Both use `--depends-on`; run adds `--cpu` and `--no-input`. Both accept `-n/--name` |
 | `show` | `task show` | Watch, refresh interval, observer attachment and prompt controls are Porcelain-only |
 | `logs` | `task log-read` | Both select an Attempt; Porcelain follows/tails bytes and Plumbing returns a finite byte range |
 | `cancel` | `task cancel`, `group cancel` | Multi-target and phase handles are Porcelain-only; `--all` meanings differ |
@@ -343,7 +343,9 @@ Maintain this table alongside the parser. The parity lint (§9) reads it.
 | `cpus [N]` | `agent config cpu show/set` | Singular vs plural resource word |
 | `notify ...` | `notifications ...` | Porcelain adds `--no-input` and enable/disable verbs; Plumbing provides set/reset |
 | `ps`, `top` | `task list`, `machine list`, `agent status` | Composite view (acceptable) |
+| `history` | `task list --order latest` | Merged terminal newest-first history; `--page-size`/`--cursor` without exact total count |
 | `why` | `task show --details`, `task log-read` | Composite view (acceptable) |
+| `attach` | none (interactive observer pane) | Opens the read-only viewer |
 | `use` | none (local context) | Local CLI preference, not domain semantics (acceptable) |
 
 ---
@@ -462,6 +464,20 @@ Rules:
 7. **Structured progress only:** Format progress strictly from structured fields (stage,
    current/total, unit, percent). Never parse free-form message strings to synthesize fields.
 
+A complete, idle Project shows up to five recent terminal Tasks in `ps`. Partial
+observation reports unavailable counts. In a multi-Project overview each history
+hint selects its own Project. `history --page-size N` merges terminal phases by
+newest transition, retains the selected phase and Group in its continuation,
+and reports no exact total. An empty page with a cursor still has more to inspect.
+
+For example, an empty history in the current Project renders as follows.
+
+```text
+Project: /shared/proj
+No completed tasks match this filter.
+Next: qexp ps
+```
+
 ### 6.3 Errors
 
 A human error prints:
@@ -521,7 +537,7 @@ may only shrink.
 
 ## Appendix A: Retained exceptions
 
-- Submission accepts `-f/--file` on both surfaces and `run -n/--name`.
+- Submission accepts `-f/--file` and `-n/--name` on both surfaces.
 - Machine naming and takeover require visible `--machine` help on `init`, `project register`, `admin machine retire` and `admin takeover`. Ordinary identity assertions use `--expect-machine`.
 - `agent config cpu` names the CPU lane; `cpus` controls its capacity. `task attempts` lists records and `task attempt show` addresses one record.
 - Participation uses enable/disable commands. Existing settings commands retain their documented enable/disable switches.

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import json
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -47,6 +48,7 @@ class OutputKind(str, Enum):
     UPGRADE_ADVANCE = "upgrade-advance"
     UPGRADE_PROJECT = "upgrade-project"
     UPGRADE_REPAIR = "upgrade-repair"
+    OFFLINE_MIGRATION = "offline-migration"
     SUBMISSION = "submission"
     CONTEXT = "context"
     DOCTOR_VERIFY = "doctor-verify"
@@ -66,6 +68,7 @@ class OutputKind(str, Enum):
     READY_INSPECT = "ready-inspect"
     PROJECT_BINDING = "project-binding"
     SUMMARY = "summary"
+    HISTORY = "history"
     TASK_WHY = "task-why"
     BATCH_MUTATION = "batch-mutation"
     MULTI_WAIT = "multi-wait"
@@ -120,20 +123,98 @@ def _build_registry(*contract_maps: Mapping[OutputKind, OutputContract]) -> dict
     return registry
 
 
-from . import admin, agent, config, group, machine, plumbing, porcelain, setup, submission, task
-
-_REGISTRY: dict[OutputKind, OutputContract] = _build_registry(
-    task.CONTRACTS,
-    group.CONTRACTS,
-    machine.CONTRACTS,
-    setup.CONTRACTS,
-    agent.CONTRACTS,
-    config.CONTRACTS,
-    admin.CONTRACTS,
-    submission.CONTRACTS,
-    plumbing.CONTRACTS,
-    porcelain.CONTRACTS,
+_OUTPUT_MODULES: tuple[str, ...] = (
+    "task",
+    "group",
+    "machine",
+    "setup",
+    "agent",
+    "config",
+    "admin",
+    "submission",
+    "plumbing",
+    "porcelain",
 )
+
+_KIND_TO_MODULE: dict[OutputKind, str] = {
+    OutputKind.TASK_LIST: "task",
+    OutputKind.TASK_PAGE: "task",
+    OutputKind.TASK_SHOW: "task",
+    OutputKind.TASK_WATCH: "task",
+    OutputKind.TASK_CANCEL: "task",
+    OutputKind.TASK_RETRY: "task",
+    OutputKind.TASK_RECOVER_PRELAUNCH: "task",
+    OutputKind.DEPENDENCIES: "task",
+    OutputKind.AVAILABILITY: "task",
+    OutputKind.TASK_WAIT: "task",
+    OutputKind.GROUP_LIST: "group",
+    OutputKind.GROUP_SHOW: "group",
+    OutputKind.GROUP_STATE_CHANGE: "group",
+    OutputKind.GROUP_RETRY: "group",
+    OutputKind.GROUP_CANCEL: "group",
+    OutputKind.GROUP_WORKER_CHANGE: "group",
+    OutputKind.GROUP_MACHINES: "group",
+    OutputKind.GROUP_PROGRESS_POLICY: "group",
+    OutputKind.MACHINES: "machine",
+    OutputKind.STATUS: "machine",
+    OutputKind.MACHINE_SHOW: "machine",
+    OutputKind.MACHINE_IDENTITY_DIAGNOSIS: "machine",
+    OutputKind.MACHINE_INIT: "setup",
+    OutputKind.PROJECT_OPERATION: "setup",
+    OutputKind.PROJECT_REGISTER: "setup",
+    OutputKind.PROJECT_TAKEOVER: "setup",
+    OutputKind.PROJECT_LIST: "setup",
+    OutputKind.CONTEXT: "setup",
+    OutputKind.AGENT_OPERATION: "agent",
+    OutputKind.AGENT_STATUS: "agent",
+    OutputKind.AGENT_CONFIG: "agent",
+    OutputKind.AGENT_READINESS: "agent",
+    OutputKind.SCHEDULER_DIAGNOSTICS: "agent",
+    OutputKind.CPU_LANE: "agent",
+    OutputKind.IDLE_JOB: "agent",
+    OutputKind.GPU_POLICY: "agent",
+    OutputKind.CONFIG: "config",
+    OutputKind.UPGRADE_REGISTRY_STATUS: "admin",
+    OutputKind.UPGRADE_ADVANCE: "admin",
+    OutputKind.UPGRADE_PROJECT: "admin",
+    OutputKind.UPGRADE_REPAIR: "admin",
+    OutputKind.OFFLINE_MIGRATION: "admin",
+    OutputKind.DOCTOR_VERIFY: "admin",
+    OutputKind.DOCTOR_REPAIR: "admin",
+    OutputKind.CLEAN: "admin",
+    OutputKind.OPERATION: "admin",
+    OutputKind.SUBMISSION: "submission",
+    OutputKind.RESOLVE: "plumbing",
+    OutputKind.TASK_ATTEMPTS: "plumbing",
+    OutputKind.TASK_ATTEMPT_SHOW: "plumbing",
+    OutputKind.TASK_LOG_READ: "plumbing",
+    OutputKind.AGENT_RESERVATIONS: "plumbing",
+    OutputKind.READY_INSPECT: "plumbing",
+    OutputKind.PROJECT_BINDING: "plumbing",
+    OutputKind.SUMMARY: "porcelain",
+    OutputKind.HISTORY: "porcelain",
+    OutputKind.TASK_WHY: "porcelain",
+    OutputKind.BATCH_MUTATION: "porcelain",
+    OutputKind.MULTI_WAIT: "porcelain",
+}
+
+_LOADED_CONTRACTS: dict[OutputKind, OutputContract] = {}
+_FULL_REGISTRY: dict[OutputKind, OutputContract] | None = None
+
+
+def _load_full_registry() -> dict[OutputKind, OutputContract]:
+    global _FULL_REGISTRY
+    if _FULL_REGISTRY is None:
+        modules = [importlib.import_module(f".{name}", __package__) for name in _OUTPUT_MODULES]
+        _FULL_REGISTRY = _build_registry(*(module.CONTRACTS for module in modules))
+        _LOADED_CONTRACTS.update(_FULL_REGISTRY)
+    return _FULL_REGISTRY
+
+
+def __getattr__(name: str) -> Any:
+    if name == "_REGISTRY":
+        return _load_full_registry()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def render(output: CliOutput[Any], output_format: str) -> str:
@@ -154,8 +235,16 @@ def render(output: CliOutput[Any], output_format: str) -> str:
 def _contract_for(kind: Any) -> OutputContract:
     if not isinstance(kind, OutputKind):
         raise TypeError(f"unknown CLI output kind {kind!r}")
+    contract = _LOADED_CONTRACTS.get(kind)
+    if contract is not None:
+        return contract
+    module_name = _KIND_TO_MODULE.get(kind)
+    if module_name is None:
+        raise ValueError(f"no renderer registered for CLI output kind {kind.value!r}")
+    module = importlib.import_module(f".{module_name}", __package__)
+    _LOADED_CONTRACTS.update(module.CONTRACTS)
     try:
-        return _REGISTRY[kind]
+        return _LOADED_CONTRACTS[kind]
     except KeyError as exc:
         raise ValueError(f"no renderer registered for CLI output kind {kind.value!r}") from exc
 

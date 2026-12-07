@@ -8,15 +8,13 @@ import time
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Callable, ContextManager, Mapping
+from typing import TYPE_CHECKING, Any, Callable, ContextManager, Mapping
 
 from ..config_types import RootConfig
-from ..executor import Executor, append_launch_failure_diagnostic, launch_failure_handle, launch_failure_reason
 from ..gpu_policy import GpuPolicyView
 from ..layout import machine_state_path
 from ..machine_config import load_machine_policy
 from ..machine_state import publish_machine_snapshots
-from ..project_maintenance import reconcile_reservation
 from ..runtime.authority_scan import iter_evidence_entries
 from ..runtime.paths import local_paths, shared_paths
 from ..runtime.records import TaskSpec, utc_now
@@ -28,10 +26,12 @@ from ..runtime.resources.reservations import (
 )
 from ..runtime.store import atomic_replace, iter_json, read_json, read_json_limited, replace_snapshot_if_changed
 from ..runtime.work_budget import diagnostic_increment, diagnostic_span
-from ..scheduler import fail_attempt, resume_starting_attempt
 from .config import load_agent_config
 from .context import MachineRuntime, ProjectBinding
 from .takeover_intent import read_takeover_intent
+
+if TYPE_CHECKING:
+    from ..executor import Executor
 
 
 def _pid_alive(pid: int) -> bool:
@@ -436,6 +436,8 @@ def _reconcile_machine_reservations(
         diagnostic_increment("recovery.reservations.snapshotted", len(snapshot.active))
         if not snapshot.active:
             return snapshot
+        from ..project_maintenance import reconcile_reservation
+
         revision, bindings = runtime.load_registry_snapshot()
         binding_by_project = {binding.project_id: binding for binding in bindings}
         runtime_id = runtime.observe_instance_id()
@@ -485,6 +487,13 @@ def _recover_starting_reservations(
     launch_recovered: Callable[[RootConfig, str, Any, str], None] | None = None,
 ) -> dict[str, list[str]]:
     """Recover starting Attempts from exact active-reservation identities."""
+    from ..executor import append_launch_failure_diagnostic, launch_failure_handle, launch_failure_reason
+    from ..scheduler import fail_attempt
+
+    resume_fn = globals().get("resume_starting_attempt")
+    if resume_fn is None:
+        from ..scheduler import resume_starting_attempt as resume_fn
+
     launched: dict[str, list[str]] = {}
     with diagnostic_span("recovery.starting_attempts"):
         for reservation in reservations:
@@ -502,7 +511,7 @@ def _recover_starting_reservations(
                 continue
             diagnostic_increment("recovery.starting.checked")
             try:
-                attempt = resume_starting_attempt(
+                attempt = resume_fn(
                     cfg,
                     identity.task_id,
                     reservation_runtime_root=runtime.root,
@@ -554,3 +563,11 @@ def _recover_starting_reservations(
                                 cleanup_error,
                             )
     return launched
+
+
+def __getattr__(name: str) -> Any:
+    if name == "resume_starting_attempt":
+        from ..scheduler import resume_starting_attempt
+
+        return resume_starting_attempt
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

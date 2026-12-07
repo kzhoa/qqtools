@@ -10,7 +10,9 @@ Complete workflow:
 6. Save as YAML file
 """
 
+import argparse
 import os
+import sys
 
 import yaml
 from prompt_toolkit import print_formatted_text, prompt
@@ -95,10 +97,33 @@ def prompt_save_location():
     return save_dir, file_name
 
 
-def main():
+def _build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="qcgen",
+        description="Interactive wizard to generate a qConfig YAML configuration file.",
+    )
+    parser.add_argument(
+        "-o",
+        "--output",
+        default=None,
+        help="Destination YAML file path (skips the interactive save-location prompt).",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
     """Main interactive workflow"""
+    args = _build_arg_parser().parse_args([] if argv is None else argv)
     pretty.install()
 
+    try:
+        return _run_interactive(output_path=args.output)
+    except (KeyboardInterrupt, EOFError):
+        print("\nAborted.", file=sys.stderr)
+        return 130
+
+
+def _run_interactive(*, output_path: str | None = None) -> int:
     print_formatted_text("\n" + "=" * 60)
     print_formatted_text("✨ Welcome to qConfigGen - qConfig Configuration Generator ✨")
     print_formatted_text("=" * 60)
@@ -157,11 +182,15 @@ def main():
     config["runner"] = runner_config
 
     # Step 6: Save configuration
-    print_formatted_text("\n📌 Step 6/6: Save Configuration")
-    save_dir, file_name = prompt_save_location()
-
-    # Save to file
-    file_path = os.path.join(save_dir, file_name)
+    if output_path is not None:
+        file_path = output_path
+        parent_dir = os.path.dirname(file_path)
+        if parent_dir:
+            os.makedirs(parent_dir, exist_ok=True)
+    else:
+        print_formatted_text("\n📌 Step 6/6: Save Configuration")
+        save_dir, file_name = prompt_save_location()
+        file_path = os.path.join(save_dir, file_name)
     # Use custom dump to insert blank lines between top-level sections
     # By default, respect config key order. Adjust `order` if you want a specific layout.
     dump_yaml_with_gaps(config, file_path, order=None, gap_lines=1)
@@ -183,6 +212,7 @@ def main():
     if config.get("model"):
         print_formatted_text(f"  - Model Params: {list(config['model'].keys())}")
     print_formatted_text("\n" + "=" * 60 + "\n")
+    return 0
 
 
 if __name__ == "__main__":

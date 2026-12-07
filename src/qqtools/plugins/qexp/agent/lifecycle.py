@@ -11,24 +11,19 @@ import threading
 import time
 import traceback
 import uuid
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
-from ..executor import Executor
 from ..gpu_policy import show_gpu_policy
 from ..notification_cleanup import cleanup_credentials
-from ..notifications import notification_runtime
 from ..runtime.group_namespace import inspect_group_authority
 from ..runtime.records import utc_now
 from ..runtime.recovery_admission import inspect_recovery_admission
 from ..runtime.store import atomic_replace, read_json
-from ..runtime.upgrade.machine import inspect_registered_upgrades
-from . import dispatch_loop as _dispatch
 from . import idle_exit
 from .config import load_agent_config
 from .context import MachineRuntime
-from .control_plane import _MachineControlPlane
 from .control_plane_health import read_control_plane_health
 from .diagnostic_recovery import (
     maintain_scheduler_diagnostics,
@@ -51,18 +46,13 @@ from .helpers import (
     _publish_process_status,
     _read_pid,
 )
-from .idle_job import IdleJobSupervisor
-from .idle_job_diagnostics import display_demand_detail
-from .idle_job_integration import advance_machine_idle_job
-from .idle_job_status import idle_job_status
 from .inventory import BindingIndex, load_inventory, observe_live_bindings, reconcile_live_bindings_locked
-from .project_io.controller import ProjectIOController
 from .project_io.executor import ProjectIOExecutor
 from .project_io_stop import publish_project_stop_snapshots
-from .readiness import machine_project_readiness
-from .recovery_capture import inspect_recovery_capture
-from .recovery_enrollment import RecoveryEnrollment
 from .scheduler_diagnostics import SchedulerDiagnosticStore, unavailable_summary
+
+if TYPE_CHECKING:
+    from ..executor import Executor
 
 
 class MachineAgentStartBlockedError(RuntimeError):
@@ -81,6 +71,15 @@ def get_machine_agent_status(
     runtime: MachineRuntime | str | Path | None = None, *, probe_local_pid: bool = True
 ) -> dict[str, Any]:
     """Return machine-agent process and project-registry status."""
+    from ..runtime.upgrade.machine import inspect_registered_upgrades
+    from .idle_job_status import idle_job_status
+    from .readiness import machine_project_readiness
+    from .recovery_capture import inspect_recovery_capture
+
+    display_fn = globals().get("display_demand_detail")
+    if display_fn is None:
+        from .idle_job_diagnostics import display_demand_detail as display_fn
+
     machine_runtime = runtime if isinstance(runtime, MachineRuntime) else MachineRuntime(runtime)
     machine_runtime.require_initialized()
     agent_config = load_agent_config(machine_runtime)
@@ -277,7 +276,7 @@ def get_machine_agent_status(
         idle_job["state"] = "stopping" if idle_job.get("state") == "stopping" else "blocked"
         idle_job["reason"] = "agent_unavailable"
         idle_job["supervision_active"] = False
-    idle_job["demand_detail"] = display_demand_detail(
+    idle_job["demand_detail"] = display_fn(
         idle_job.get("demand_detail"),
         agent_instance_id=identity[1] if running and identity is not None else None,
     )
@@ -432,8 +431,7 @@ def run_machine_agent_loop(
     readiness_view_initialized = False
     cycle_completed = False
     idle_since: float | None = None
-    recovery_enrollment = RecoveryEnrollment(machine_runtime)
-    machine_runtime.recovery_enrollment = recovery_enrollment
+    recovery_enrollment = None
     emitted_gpu_warning_fingerprint: str | None = None
     idle_shutdown_guard = None
     agent_revision = 0
@@ -522,7 +520,7 @@ def run_machine_agent_loop(
     with (
         retain_idle_shutdown_guard(),
         machine_runtime.scheduler_authority(blocking=False) as acquired,
-        notification_runtime(machine_runtime.root),
+        ExitStack() as service_context,
     ):
         if not acquired:
             raise RuntimeError("machine scheduler authority is already held.")
@@ -571,11 +569,6 @@ def run_machine_agent_loop(
             project_io_executor = ProjectIOExecutor(machine_runtime)
             project_io_executor.begin_epoch()
             machine_runtime.project_io_executor = project_io_executor
-            # Establish the sole Project-I/O owner before any control-plane
-            # thread starts.  The lifecycle must never expose a production
-            # window where the legacy authority supervisor can claim a turn.
-            _dispatch._project_io_controller(machine_runtime)
-            idle_job_supervisor = IdleJobSupervisor(machine_runtime, runtime_id=machine_runtime.instance_id)
             previous_term = signal.signal(signal.SIGTERM, request_stop)
             previous_int = signal.signal(signal.SIGINT, request_stop)
             previous_hup = signal.signal(signal.SIGHUP, request_stop)
@@ -615,6 +608,22 @@ def run_machine_agent_loop(
                 capture_mode=capture_mode,
             )
             is_status_published = True
+            from ..notifications import notification_runtime
+            from . import dispatch_loop as _dispatch
+            from .control_plane import _MachineControlPlane
+            from .idle_job import IdleJobSupervisor
+            from .idle_job_integration import advance_machine_idle_job
+            from .project_io.controller import ProjectIOController
+            from .recovery_enrollment import RecoveryEnrollment
+
+            service_context.enter_context(notification_runtime(machine_runtime.root))
+            recovery_enrollment = RecoveryEnrollment(machine_runtime)
+            machine_runtime.recovery_enrollment = recovery_enrollment
+            # Establish the sole Project-I/O owner before any control-plane
+            # thread starts.  The lifecycle must never expose a production
+            # window where the legacy authority supervisor can claim a turn.
+            _dispatch._project_io_controller(machine_runtime)
+            idle_job_supervisor = IdleJobSupervisor(machine_runtime, runtime_id=machine_runtime.instance_id)
             try:
                 recovery_thread = threading.Thread(
                     target=maintain_scheduler_diagnostics,
@@ -993,7 +1002,8 @@ def run_machine_agent_loop(
 
             # Record the transition before stopping any long-lived service.
             run_cleanup_step("publish_stopping_evidence", publish_stopping_evidence)
-            run_cleanup_step("recovery_enrollment_stop", recovery_enrollment.stop)
+            if recovery_enrollment is not None:
+                run_cleanup_step("recovery_enrollment_stop", recovery_enrollment.stop)
 
             if control_plane is None:
                 record_cleanup_step("control_plane_stop")
@@ -1009,14 +1019,14 @@ def run_machine_agent_loop(
 
             def close_progress_observation() -> None:
                 controller = getattr(machine_runtime, "project_io_controller", None)
-                if isinstance(controller, ProjectIOController):
+                if controller is not None and isinstance(controller, ProjectIOController):
                     controller.progress.close()
 
             run_cleanup_step("progress_observation_close", close_progress_observation)
 
             def close_idle_job_observation() -> None:
                 controller = getattr(machine_runtime, "project_io_controller", None)
-                if isinstance(controller, ProjectIOController):
+                if controller is not None and isinstance(controller, ProjectIOController):
                     controller.close_idle_job_observation()
 
             run_cleanup_step("idle_job_observation_close", close_idle_job_observation)
@@ -1286,7 +1296,7 @@ def ensure_machine_agent_started(
 
 def _stop_machine_agent_locked(machine_runtime: MachineRuntime, *, timeout: float) -> bool:
     from ..runtime.resources.idle_job import read_idle_job_ownership
-    from .idle_job import DEFAULT_SHUTDOWN_EXTRA_SECONDS
+    from .idle_job import DEFAULT_SHUTDOWN_EXTRA_SECONDS, IdleJobSupervisor
     from .idle_job_config import load_idle_job_config
 
     try:
@@ -1379,4 +1389,14 @@ def restart_machine_agent(
 
 # Public lifecycle entry point retained for internal test and CLI orchestration.
 def dispatch_machine_cycle_locked(*args, **kwargs):
-    return _dispatch.dispatch_machine_cycle_locked(*args, **kwargs)
+    from . import dispatch_loop
+
+    return dispatch_loop.dispatch_machine_cycle_locked(*args, **kwargs)
+
+
+def __getattr__(name: str) -> Any:
+    if name == "display_demand_detail":
+        from .idle_job_diagnostics import display_demand_detail
+
+        return display_demand_detail
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

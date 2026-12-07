@@ -1,5 +1,4 @@
 import contextvars
-import inspect
 from contextlib import contextmanager
 from functools import wraps
 from typing import Any, Callable, Optional, Type, Union
@@ -197,6 +196,8 @@ def use_ctx(cls_or_name: Union[Type, str, None] = None, *args: str, **aliases: s
             with qt.ctx(layers=12, global_dropout=0.3):
                 model = Transformer(layers=24)  # layers=24, dropout=0.3, heads=8
     """
+
+    import inspect
 
     # Pre-compute the injection mapping dictionary during the import phase
     inject_map = {}

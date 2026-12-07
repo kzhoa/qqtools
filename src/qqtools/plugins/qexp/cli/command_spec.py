@@ -83,6 +83,11 @@ def _detailed_help(parser: argparse.ArgumentParser, spec: CommandSpec) -> str:
             "Use the original MachineRuntime administrator account on the affected host with access to the local "
             "binding and shared registration. Rebind requires explicit authorization."
         )
+    elif spec.handler == "admin_migrate":
+        scope = "One explicitly specified offline Project (schema 6 or interrupted cutover)."
+        prerequisite = (
+            "Complete the 1.3.35 bridge, drain all bound machines, and enforce exclusive storage write access."
+        )
     elif spec.handler == "admin_check":
         scope = "Selected MachineRuntime identity with --identity, or one explicit Project for metadata checks."
         prerequisite = (
@@ -90,9 +95,12 @@ def _detailed_help(parser: argparse.ArgumentParser, spec: CommandSpec) -> str:
             "Identity diagnosis requires no Project or Agent configuration."
         )
     elif spec.handler in {"porcelain_gpus", "porcelain_cpus"}:
-        scope = "Machine-wide GPU or CPU capacity on this MachineRuntime."
-        prerequisite = "Initialize the MachineRuntime first."
-    elif spec.handler.startswith(("notifications_", "porcelain_notify_")):
+        scope = "Machine-wide GPU or CPU capacity on this machine."
+        prerequisite = "Initialize this machine first."
+    elif spec.handler.startswith("porcelain_notify_"):
+        scope = "Global machine default or one Project, selected by --scope."
+        prerequisite = "Initialize this machine first (and register the Project for Project scope)."
+    elif spec.handler.startswith("notifications_"):
         scope = "One MachineRuntime or one Project within that MachineRuntime, selected by --scope."
         prerequisite = "Initialize the MachineRuntime and register the selected Project for Project scope."
     elif machine_wide:
@@ -218,6 +226,7 @@ def _detailed_help(parser: argparse.ArgumentParser, spec: CommandSpec) -> str:
         "use": "qexp use --project PATH",
         "submit": "qexp submit --project PATH -- COMMAND [ARG...]",
         "porcelain_ps": "qexp ps",
+        "porcelain_history": "qexp history",
         "porcelain_top": "qexp top",
         "porcelain_run": "qexp run --gpus 1 -- python train.py",
         "porcelain_logs": "qexp logs @last -n 50",
@@ -239,17 +248,50 @@ def _detailed_help(parser: argparse.ArgumentParser, spec: CommandSpec) -> str:
         "group_worker_set": "qexp group worker set GROUP_NAME WORKER_MACHINE --role primary",
         "config_set": "qexp config set progress --interval 30 --project PATH",
         "admin_check": "qexp admin check --identity",
+        "admin_migrate": "qexp admin migrate PATH --dry-run",
         "admin_ready_inspect": "qexp admin ready inspect --project PATH",
     }
     example = example_overrides.get(spec.handler, " ".join((parser.prog, *positional, *required_options)))
     if spec.context is ContextKind.REGISTERED_PROJECT or (explicit_project and "--project" not in example):
         example += " --project PATH"
+    plumbing_equivalents = {
+        "use": "none (local preference)",
+        "task_attach": "none (interactive observer pane)",
+        "porcelain_ps": "task list, machine list, agent status",
+        "porcelain_history": "task list --order latest",
+        "porcelain_top": "task list, machine list, agent status",
+        "porcelain_run": "submit",
+        "porcelain_logs": "task log-read",
+        "porcelain_show": "task show",
+        "porcelain_why": "task show --details, task log-read",
+        "porcelain_cancel": "task cancel, group cancel",
+        "porcelain_retry": "task retry, group retry",
+        "porcelain_wait": "task wait",
+        "porcelain_gpus": "agent config gpus show/set/reset",
+        "porcelain_cpus": "agent config cpu show/set",
+        "porcelain_notify_setup": "notifications setup",
+        "porcelain_notify_show": "notifications show",
+        "porcelain_notify_test": "notifications test",
+        "porcelain_notify_enable": "notifications set --enabled",
+        "porcelain_notify_disable": "notifications set --disabled",
+    }
+    plumbing = plumbing_equivalents.get(spec.handler)
+    if plumbing:
+        notes = []
+        if spec.handler.startswith("porcelain_notify_") or spec.handler in {"porcelain_gpus", "porcelain_cpus"}:
+            notes.append(prerequisite)
+        if activation:
+            notes.append(activation)
+        if spec.handler in {"porcelain_show", "porcelain_ps", "porcelain_top", "porcelain_logs"}:
+            notes.append(output)
+        return "\n".join([*notes, f"Plumbing: {plumbing}", f"Example: {example}"])
     return "\n".join(
         (
             f"Scope: {scope}",
             f"Prerequisite: {prerequisite}",
             *((f"Activation: {activation}",) if activation else ()),
             f"Output: {output}",
+            *((f"Plumbing: {plumbing}",) if plumbing else ()),
             f"Example: {example}",
         )
     )

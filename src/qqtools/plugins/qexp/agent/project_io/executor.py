@@ -33,7 +33,6 @@ from ...runtime.store import atomic_replace, read_json_bytes_limited, read_json_
 from ...runtime.work_budget import RuntimeDiagnostics
 from ..group_service_transport import GroupServiceRequestSpec
 from ..takeover_intent import TakeoverIntent
-from ..takeover_transport import takeover_registration_parameters
 from .protocol import (
     IDLE_DECISION_GUARD_PROJECT_ID,
     PROJECT_IO_CAPACITY,
@@ -1992,6 +1991,8 @@ class ProjectIOExecutor:
             shared_root = self.root
             registration_generation = self.runtime_id
         elif operation_kind == "takeover_registration":
+            from ..takeover_transport import takeover_registration_parameters
+
             parameters = takeover_registration_parameters(parameters)
             transition = parameters["transition"]
             if transition["successor_runtime_root"] != str(self.root):

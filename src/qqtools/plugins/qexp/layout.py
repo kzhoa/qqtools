@@ -6,7 +6,6 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from .cli.project_presentation import encode_display_text
 from .config_types import RootConfig
 from .lease import default_lease_policy_document
 from .runtime.group_namespace import group_directory, initialize_group_authority
@@ -22,6 +21,10 @@ from .runtime.project_format import (
 from .runtime.records import utc_now
 from .runtime.registration_protocol import validate_registration
 from .runtime.store import atomic_replace, read_json, read_json_limited
+from .saved_context import clear_context as clear_context
+from .saved_context import context_path as context_path
+from .saved_context import load_context as load_context
+from .saved_context import save_context as save_context
 
 
 def _schema_path(cfg: RootConfig) -> Path:
@@ -294,49 +297,6 @@ def load_root_config(
     elif _schema_path(cfg).exists() and pending_initialization(cfg) is None:
         validate_project_format(cfg)
     return cfg
-
-
-_CONTEXT_PATH = Path.home() / ".qqtools" / "qexp-context.json"
-
-
-def context_path() -> Path:
-    """Return the current local Project-context file locator."""
-    return _CONTEXT_PATH
-
-
-def save_context(shared_root: str | Path) -> Path:
-    """Save the canonical local default-project locator."""
-    locator = context_path()
-    locator.parent.mkdir(parents=True, exist_ok=True)
-    root = Path(shared_root).expanduser().resolve()
-    atomic_replace(locator, {"shared_root": str(root)})
-    return locator
-
-
-def load_context() -> dict[str, Any] | None:
-    locator = context_path()
-    if not locator.exists():
-        return None
-    display_locator = encode_display_text(str(locator))
-    try:
-        context = read_json(locator)
-    except ValueError as exc:
-        detail = encode_display_text(str(exc))
-        raise ValueError(f"qexp CLI context at {display_locator} is malformed: {detail}") from exc
-    if not isinstance(context, dict):
-        raise ValueError(f"qexp CLI context at {display_locator} must be an object.")
-    shared_root = context.get("shared_root")
-    if not isinstance(shared_root, str) or not shared_root:
-        raise ValueError(f"qexp CLI context at {display_locator} shared_root must be a non-empty string.")
-    return context
-
-
-def clear_context() -> bool:
-    locator = context_path()
-    if not locator.exists():
-        return False
-    locator.unlink()
-    return True
 
 
 def machine_state_path(cfg: RootConfig, name: str) -> Path:

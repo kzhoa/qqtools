@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shlex
 import textwrap
 from collections.abc import Mapping, Sequence
 from typing import Any
@@ -660,11 +661,92 @@ def _validate_operation(result: Any) -> None:
         _required(value, key, "operation payload")
 
 
+def _validate_offline_migration(result: Any) -> None:
+    value = _mapping(result, "offline-migration payload")
+    for key in ("project", "dry_run", "state", "blocker", "renames", "phase"):
+        _required(value, key, "offline-migration payload")
+    _required_bool(value, "dry_run", "offline-migration payload")
+
+
+def _render_offline_migration(result: Mapping[str, Any], presentation: Mapping[str, object]) -> str:
+    project = str(result["project"])
+    dry_run = bool(result["dry_run"])
+    state = str(result["state"])
+    renames = result.get("renames")
+    phase = result.get("phase")
+    blocker = result.get("blocker")
+    quoted_project = shlex.quote(project)
+    runtime_root = presentation.get("machine_runtime_root")
+    runtime_prefix = (
+        f"--machine-runtime-root {shlex.quote(str(runtime_root))} "
+        if isinstance(runtime_root, str) and runtime_root
+        else ""
+    )
+    migrate_cmd = f"qexp {runtime_prefix}admin migrate {quoted_project}"
+    stripped = project.rstrip("/")
+    control_root = stripped if stripped == ".qexp" or stripped.endswith("/.qexp") else f"{stripped}/.qexp"
+    if state == "blocked":
+        mode = "Migration dry run" if dry_run else "Migration"
+        lines = [
+            f"{mode} for {project} (schema 6 -> 1.4.0 schema 7)",
+            f"  [blocked]     {blocker}",
+            "  [not checked] downstream checks after the blocker were not run",
+            "  [manual]      confirm all remote machines are drained and storage write access is exclusive",
+            "",
+            "Cannot apply yet (blocked).",
+            f"Next: resolve the blocker above, then rerun {migrate_cmd} --dry-run",
+        ]
+        return "\n".join(lines)
+    if state == "current":
+        return (
+            f"Project at {project} is already on 1.4.0 format (schema 7).\n"
+            f"Next: qexp {runtime_prefix}ps -p {quoted_project}"
+        )
+    if state == "interrupted":
+        phase_label = phase or "fenced"
+        return "\n".join(
+            (
+                f"Migration dry run for {project} (interrupted cutover at phase: {phase_label})",
+                f"  [verified]    migration fence detected (phase: {phase_label})",
+                "  [manual]      keep exclusive storage access and drained machines until cutover finishes",
+                "",
+                "Interrupted migration can be resumed safely.",
+                f"Next: {migrate_cmd} --exclusive-storage --machines-drained",
+            )
+        )
+    if state == "ready":
+        count_text = (
+            f"{renames} tasks ready for compact-ID rename" if renames is not None else "task inventory verified"
+        )
+        return "\n".join(
+            (
+                f"Migration dry run for {project} (schema 6 -> 1.4.0 schema 7)",
+                "  [verified]    storage layout, local drain, and registration reservations clear",
+                "  [verified]    1.3.35 bridge complete",
+                f"  [verified]    {count_text} (rename map will be saved)",
+                "  [manual]      confirm all remote machines are drained and storage write access is exclusive",
+                "",
+                "Ready to apply once remote drain and exclusive storage are enforced.",
+                f"Next: {migrate_cmd} --exclusive-storage --machines-drained",
+            )
+        )
+    count_text = f": {renames} tasks renamed" if renames is not None else ""
+    return "\n".join(
+        (
+            f"Migrated {project} to 1.4.0 format (schema 7){count_text}.",
+            f"Rename map: {control_root}/upgrades/task-id-v140/rename_map.json",
+            f"Next: restore storage access, then run qexp {runtime_prefix}project register {quoted_project} "
+            f"(or qexp {runtime_prefix}project enable {quoted_project})",
+        )
+    )
+
+
 CONTRACTS = {
     OutputKind.UPGRADE_REGISTRY_STATUS: OutputContract(_validate_upgrade_registry, _render_upgrade_registry),
     OutputKind.UPGRADE_ADVANCE: OutputContract(_validate_upgrade_advance, _render_upgrade_advance),
     OutputKind.UPGRADE_PROJECT: OutputContract(_validate_upgrade_project, _render_upgrade_project),
     OutputKind.UPGRADE_REPAIR: OutputContract(_validate_upgrade_repair, _render_upgrade_repair),
+    OutputKind.OFFLINE_MIGRATION: OutputContract(_validate_offline_migration, _render_offline_migration),
     OutputKind.DOCTOR_VERIFY: OutputContract(_validate_doctor_verify, _render_doctor),
     OutputKind.DOCTOR_REPAIR: OutputContract(_validate_doctor_repair, _render_doctor),
     OutputKind.CLEAN: OutputContract(_validate_clean, _render_clean),

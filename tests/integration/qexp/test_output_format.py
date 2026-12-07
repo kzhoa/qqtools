@@ -63,12 +63,12 @@ def test_task_list_defaults_to_human_and_json_is_explicit(tmp_path: Path, capsys
 def test_human_and_json_each_execute_once_and_emit_once(tmp_path: Path, monkeypatch, capsys) -> None:
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
     submit(cfg, ["echo", "ok"])
-    from qqtools.plugins.qexp.cli import entrypoint, project_handlers
+    from qqtools.plugins.qexp.cli import dispatch, project_handlers
 
     workflow_calls: list[str] = []
     render_calls: list[str] = []
     original_list_tasks = project_handlers.observer.list_tasks
-    original_render = entrypoint.render
+    original_render = dispatch.render
 
     def counted_list_tasks(*args, **kwargs):
         workflow_calls.append("list")
@@ -79,7 +79,7 @@ def test_human_and_json_each_execute_once_and_emit_once(tmp_path: Path, monkeypa
         return original_render(output, output_format)
 
     monkeypatch.setattr(project_handlers.observer, "list_tasks", counted_list_tasks)
-    monkeypatch.setattr(entrypoint, "render", counted_render)
+    monkeypatch.setattr(dispatch, "render", counted_render)
 
     assert main([*_base_args(cfg), "task", "list"]) == 0
     human = capsys.readouterr()
@@ -498,11 +498,10 @@ def test_project_list_human_and_json_share_the_registry_result(tmp_path: Path, c
     assert main(base) == 0
     human = capsys.readouterr().out
     lines = human.splitlines()
-    assert lines[0] == "Registry revision: 1; inventory revision: 1"
-    assert lines[1].startswith("Project ID")
-    assert binding["project_id"] in human
-    assert str(cfg.shared_root) in human
+    assert lines[0] == "Enrolled projects (1):"
+    assert str(cfg.shared_root.parent) in human
     assert cfg.machine_name in human
+    assert "enabled" in human
 
     assert main([*base, "--format=json"]) == 0
     payload = json.loads(capsys.readouterr().out)

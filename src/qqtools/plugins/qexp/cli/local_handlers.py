@@ -56,7 +56,7 @@ from ..commands import configuration as configuration_commands
 from ..commands import context as context_commands
 from ..commands import plumbing as plumbing_commands
 from ..gpu_policy import parse_gpu_id_list, reset_gpu_policy, set_gpu_policy, show_gpu_policy
-from ..layout import clear_context, enable_idle_job_activation_writers, load_context, save_context
+from ..layout import enable_idle_job_activation_writers, save_context
 from ..runtime.attempt_logs import log_readiness
 from ..runtime.resources.cpu_lane import get_cpu_lane_policy, set_cpu_lane_capacity
 from ..runtime.upgrade.framework import UpgradeCoordinator
@@ -80,7 +80,6 @@ LOCAL_HANDLERS = frozenset(
         "project_disable",
         "project_remove",
         "resolve",
-        "use",
         "agent_start",
         "agent_run",
         "agent_name",
@@ -108,6 +107,7 @@ LOCAL_HANDLERS = frozenset(
         "admin_upgrade_validate",
         "admin_upgrade_resume",
         "admin_check",
+        "admin_migrate",
     }
 )
 
@@ -753,60 +753,6 @@ def dispatch_local(
             "ready": True,
         }
         return CommandOutcome(0, CliOutput(OutputKind.AGENT_OPERATION, operation))
-    if handler == "use":
-        use_path = getattr(args, "use_path", None)
-        use_flag_project = args.project
-        if use_path is not None and (use_flag_project is not None or args.show or args.clear):
-            raise CliUsageError("positional PATH cannot be combined with --project, --show, or --clear.")
-        use_project = use_path if use_path is not None else use_flag_project
-        is_selecting = use_project is not None
-        selected_count = sum((is_selecting, args.show, args.clear))
-        if selected_count > 1:
-            raise CliUsageError("Choose exactly one of PATH, --project, --show, or --clear.")
-        if args.runtime_root is not None or args.machine_runtime_root is not None:
-            raise CliUsageError(
-                "qexp use accepts only --project, --show, or --clear options. A positional PATH also selects a Project."
-            )
-        if args.clear:
-            changed = clear_context()
-            return CommandOutcome(
-                0,
-                CliOutput(
-                    OutputKind.CONTEXT,
-                    {"action": "cleared", "shared_root": None, "changed": changed},
-                ),
-            )
-        if args.show or selected_count == 0:
-            context = load_context()
-            return CommandOutcome(
-                0,
-                CliOutput(OutputKind.CONTEXT, {"shared_root": context["shared_root"] if context else None}),
-            )
-        if not use_project:
-            raise CliUsageError("use requires a non-empty --project.")
-        previous = load_context()
-        normalized = context_commands.normalize_project_path(use_project)
-        try:
-            save_context(normalized)
-        except OSError as exc:
-            raise CliOperationalError(
-                str(exc),
-                code="context_write_failed",
-                next_action="Check permissions for the qexp saved-context file.",
-            ) from exc
-        previous_root = previous.get("shared_root") if previous is not None else None
-        selected_root = str(normalized)
-        return CommandOutcome(
-            0,
-            CliOutput(
-                OutputKind.CONTEXT,
-                {
-                    "action": "selected",
-                    "shared_root": selected_root,
-                    "changed": previous_root != selected_root,
-                },
-            ),
-        )
     if handler == "agent_reservations":
         runtime = MachineRuntime(args.machine_runtime_root)
         try:
@@ -1026,6 +972,50 @@ def dispatch_local(
                 },
             ),
         )
+
+    if handler == "admin_migrate":
+        from ..task_id_migration import migrate as run_offline_migration
+
+        project_path = Path(args.path)
+        runtime_root_arg = getattr(args, "machine_runtime_root", None)
+        machine_runtime_root = Path(runtime_root_arg) if runtime_root_arg is not None else None
+        dry_run = bool(getattr(args, "dry_run", False))
+        exclusive_storage = bool(getattr(args, "exclusive_storage", False))
+        machines_drained = bool(getattr(args, "machines_drained", False))
+        if not dry_run and not (exclusive_storage and machines_drained):
+            raise CliUsageError(
+                "admin migrate requires --dry-run, or both --exclusive-storage and --machines-drained to apply."
+            )
+        presentation: dict[str, object] = {}
+        if runtime_root_arg is not None:
+            presentation["machine_runtime_root"] = str(runtime_root_arg)
+        try:
+            result = run_offline_migration(
+                project=project_path,
+                machine_runtime_root=machine_runtime_root,
+                dry_run=dry_run,
+                exclusive_storage=exclusive_storage,
+                machines_drained=machines_drained,
+            )
+        except (OSError, KeyError, RuntimeError, ValueError) as exc:
+            payload = {
+                "project": str(project_path),
+                "dry_run": dry_run,
+                "state": "blocked",
+                "blocker": str(exc),
+                "renames": None,
+                "phase": None,
+            }
+            return CommandOutcome(1, CliOutput(OutputKind.OFFLINE_MIGRATION, payload, presentation))
+        payload = {
+            "project": str(project_path),
+            "dry_run": dry_run,
+            "state": result.get("state"),
+            "blocker": None,
+            "renames": result.get("renames"),
+            "phase": result.get("phase"),
+        }
+        return CommandOutcome(0, CliOutput(OutputKind.OFFLINE_MIGRATION, payload, presentation))
 
     if handler.startswith("admin_upgrade_"):
         runtime = MachineRuntime(args.machine_runtime_root)

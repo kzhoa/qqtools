@@ -4,16 +4,17 @@ from __future__ import annotations
 
 import sys
 from contextlib import closing
-from typing import ContextManager
+from typing import TYPE_CHECKING, ContextManager
 
-from ..executor import Executor
 from ..runtime.paths import shared_paths
 from ..runtime.resources.reservations import reservation_snapshot
-from . import dispatch_loop
 from .config import load_agent_config
 from .context import MachineRuntime
 from .helpers import _binding_config
 from .takeover_intent import read_takeover_intent
+
+if TYPE_CHECKING:
+    from ..executor import Executor
 
 
 def can_exit_when_idle(runtime: MachineRuntime, *, has_consumed_binding: bool) -> bool:
@@ -126,6 +127,8 @@ def confirm_idle_shutdown(
                     guard.__exit__(None, None, None)
                     return None
             else:
+                from . import dispatch_loop
+
                 dispatch_loop.dispatch_machine_cycle_locked(
                     runtime,
                     available_gpus=available_gpus,

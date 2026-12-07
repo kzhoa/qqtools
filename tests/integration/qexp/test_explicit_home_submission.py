@@ -289,7 +289,7 @@ def test_expect_machine_checks_project_binding_name_when_it_differs_from_global_
 
 @pytest.mark.parametrize(
     "argv",
-    [["--help"], ["submit", "--help"]],
+    [["--help-all"], ["submit", "--help"]],
 )
 def test_help_separates_identity_and_home_placement(argv: list[str], capsys: pytest.CaptureFixture[str]) -> None:
     with pytest.raises(SystemExit) as exc_info:
@@ -360,7 +360,7 @@ def test_saved_machine_and_legacy_runtime_do_not_override_verified_context(
 ) -> None:
     shared_root, runtime = _setup_project(tmp_path)
     context_path = tmp_path / "saved-context.json"
-    monkeypatch.setattr("qqtools.plugins.qexp.layout._CONTEXT_PATH", context_path)
+    monkeypatch.setattr("qqtools.plugins.qexp.saved_context._CONTEXT_PATH", context_path)
     context_path.write_text(
         json.dumps(
             {

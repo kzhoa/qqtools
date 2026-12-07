@@ -90,6 +90,7 @@ def test_every_command_leaf_retains_its_frozen_dispatch_contract() -> None:
         ("use",): ("use", "none", "context"),
         ("resolve",): ("resolve", "none", "resolve"),
         ("ps",): ("porcelain_ps", "project-read", "summary"),
+        ("history",): ("porcelain_history", "project-read", "history"),
         ("top",): ("porcelain_top", "project-read", "raw-logs"),
         ("run",): ("porcelain_run", "project-write", "submission"),
         ("logs",): ("porcelain_logs", "project-read", "raw-logs"),
@@ -182,6 +183,7 @@ def test_every_command_leaf_retains_its_frozen_dispatch_contract() -> None:
         ("admin", "repair"): ("admin_repair", "project-write", "doctor-repair"),
         ("admin", "clean"): ("admin_clean", "project-write", "clean"),
         ("admin", "ready", "inspect"): ("admin_ready_inspect", "project-read", "ready-inspect"),
+        ("admin", "migrate"): ("admin_migrate", "none", "offline-migration"),
         ("admin", "operation", "show"): ("admin_operation_show", "project-read", "operation"),
         ("admin", "upgrade", "status"): ("admin_upgrade_status", "machine", "upgrade"),
         ("admin", "upgrade", "advance"): ("admin_upgrade_advance", "machine", "upgrade"),
@@ -205,8 +207,7 @@ def test_normalized_leaf_help_matches_the_characterization_baseline() -> None:
     # argparse produces distinct stable normalized forms on Python 3.12 and the
     # standard Python 3.13 toolchain even though the parser definitions match.
     assert hashlib.sha256(text.encode()).hexdigest() in {
-        "e429e127a86b855ea075c6a19c642f21a8c05dca468ed3e51b72158a9597c670",
-        "2d6f9c2ba2392034d1a8def34a4c8529d832ced9b53ff3db06510adb1407fc92",
+        "5f5c7b82d180829a13ad90a9c3d56bd4b9415fb11ca2f466da51b049678926c0",
     }
 
 
@@ -349,8 +350,12 @@ def test_every_leaf_help_discloses_its_operational_contract() -> None:
     root = build_parser()
     for parser in _leaf_parsers(root):
         help_text = parser.format_help()
-        for heading in ("Scope:", "Prerequisite:", "Output:", "Example:"):
-            assert heading in help_text, (parser.prog, heading)
+        if "Plumbing: " in help_text:
+            assert "Scope:" not in help_text and "Prerequisite:" not in help_text
+        else:
+            for heading in ("Scope:", "Prerequisite:", "Output:"):
+                assert heading in help_text, (parser.prog, heading)
+        assert "Example: " in help_text
         example = next(
             line.removeprefix("Example: ") for line in parser.epilog.splitlines() if line.startswith("Example: ")
         )
@@ -408,7 +413,9 @@ def test_agent_log_size_is_parsed_once_at_the_config_boundary() -> None:
 
 
 def test_main_dispatches_leaf_execution_from_command_spec_handler() -> None:
-    source = inspect.getsource(main)
+    from qqtools.plugins.qexp.cli.dispatch import dispatch_command
+
+    source = inspect.getsource(dispatch_command)
 
     for argparse_destination in (
         "task_action",
