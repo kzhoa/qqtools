@@ -201,8 +201,11 @@ recovery protocol.
 
 Document authority is divided as follows:
 
-- this product spec owns user-visible concepts, commands, state semantics, and safety
+- this product spec owns user-visible concepts, command semantics, state semantics, and safety
   requirements
+- [`qexp_cli_design.md`](qexp_cli_design.md) owns CLI surface design: story-line evaluation,
+  concept tiers, Porcelain/Plumbing/Admin tier rules, option and target grammar, human-output
+  rules, help contracts, and CLI conformance checks
 - `qexp_runtime_spec.md` owns storage layout and the concrete concurrency, lease, fencing,
   compensation, and repair protocols once rewritten for the new schema
 - the scheduling pitch records rationale and delivery tracking but is not a competing
@@ -252,6 +255,8 @@ pitch or delivery change description, with explicit approval.
 
 - New project activation: `qexp init --machine NAME -> qexp project init -> qexp project register -> qexp agent start`
 - New project submission: `qexp init --machine NAME -> qexp project init -> qexp project register -> qexp submit -- <command>`
+- New project submission and observation (Porcelain, approved 2026-12-07):
+  `qexp init --machine NAME -> qexp project init -> qexp project register -> qexp run -- <command> -> qexp ps / qexp show @last / qexp logs @last` (additive to the `submit` workflow above; see [`qexp_cli_design.md`](qexp_cli_design.md) §2.4)
 - Legacy Project migration uses the released 1.3.35 bridge: run
   `qexp admin migrate agent --project PATH --machine NAME` there, verify the
   binding and original Attempt outcome, then upgrade to 1.4.0. The owner
@@ -2414,7 +2419,9 @@ stack.
 
 ## 16. CLI Surface
 
-The command rule is:
+The CLI surface is organized into Porcelain, Plumbing, and Admin tiers governed by
+[`qexp_cli_design.md`](qexp_cli_design.md) (story-line evaluation, concept tiers, option and
+target grammar, human output, and help contracts). Within Plumbing, the command rule remains:
 
 > Create work with `submit`; operate an existing object with resource then action.
 
@@ -3039,6 +3046,9 @@ See the [operator recovery procedure](../qexp-project-recovery.md) for the previ
 rebind, resume, confirmation and agent startup commands.
 
 ## Dual-surface CLI, local submission pointer, and Task-scoped Attempt diagnostics
+
+Surface tier rules, Porcelain–Plumbing parity, option/target grammar, and human-output contracts
+are governed by [`qexp_cli_design.md`](qexp_cli_design.md).
 
 `qexp` preserves its imperative Plumbing command surface (`submit`, `status`,
 `resolve`, `task`, `group`, `project`, `machine`, `agent`, `notifications`,
