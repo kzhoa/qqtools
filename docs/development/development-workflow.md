@@ -92,8 +92,7 @@ Dispatch the existing governance workflow from current `dev`:
 gh workflow run repository-governance.yml --ref dev -f operation=promote-dev-to-main
 ```
 
-The exact `dev` commit must pass the release source profile and installed-artifact
-E2E. The release gate reuses a recent complete release-profile Dev Preflight push
+The exact `dev` commit must pass the release source profile. The release gate reuses a recent complete release-profile Dev Preflight push
 run for that SHA, waiting for it to finish if necessary. Feature-profile and
 provenance-only runs are not release evidence, so missing release evidence causes
 the complete release source profile to execute.
@@ -111,9 +110,6 @@ require a local terminal or agent session to remain open. Keep the run URL and
 candidate SHA to inspect the result. Dispatch success means submitted, not
 promoted; a failed gate or credential check leaves main unchanged. Enable Actions
 notifications in GitHub notification settings for completion/failure updates.
-Post-promotion workflows run separately and have their own results. Main's
-artifact workflow verifies successful release-gate jobs for the exact SHA instead
-of rebuilding and retesting the same commit.
 
 ## Reusing gate evidence
 
@@ -124,10 +120,7 @@ completed `Release preflight (Python 3.13)` aggregate job. Its source checks,
 six qexp shards, full-coverage reconciliation, and parallel 600-second wall-time
 check must all pass; `Release source checks` alone is not reusable evidence.
 See [test governance](test-governance.md) for shard and report semantics. An attested feature promotion whose duplicate job
-was skipped is not release evidence. Artifact evidence comes from
-`repository-governance.yml` release dispatches and must include the Python 3.12
-and 3.14 smoke jobs and the Python 3.13 installed E2E job. Evidence jobs must finish
-successfully; skipped jobs are not evidence. The run attempt is fixed while
+was skipped is not release evidence. Evidence jobs must finish successfully. The run attempt is fixed while
 waiting, and the newest eligible run takes precedence over older successes.
 
 An in-progress source run is awaited for up to 20 minutes. A failed/cancelled
@@ -217,8 +210,7 @@ does not permit other direct changes to `dev`.
    gh workflow run repository-governance.yml --ref dev -f operation=promote-dev-to-main
    ```
 
-   This workflow validates the exact `dev` commit with repository preflight and
-   installed-artifact E2E, verifies that `main` is its ancestor, and fast-forwards
+   This workflow validates the exact `dev` commit with release preflight, verifies that `main` is its ancestor, and fast-forwards
    `main` to it. It aborts if `dev` advances during validation. Confirm the run
    succeeded and that remote `main` points to the recorded release commit before
    creating a tag; otherwise investigate or dispatch again from the new intended
@@ -241,8 +233,7 @@ does not permit other direct changes to `dev`.
    that commit is not an ancestor of `dev`. Never move a published tag.
 7. **Verify publication.** The tag starts `publish.yml`, which checks that the
    tagged commit is reachable from `main` and that the tag, package version, and
-   changelog agree. It builds the distributions, runs `release-e2e` against the
-   exact wheel, creates the GitHub Release, and publishes to PyPI. Confirm the
+   changelog agree. It builds the distributions, creates the GitHub Release, and publishes to PyPI. Confirm the
    workflow, release assets, release notes, and both PyPI distributions before
    declaring the release complete. If publication fails, inspect which outputs
    already exist and follow the

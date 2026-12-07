@@ -34,7 +34,6 @@ REQUIRED_SECTIONS = (
 )
 
 ALLOWED_WORKFLOWS = {
-    "ci.yml",
     "dev-preflight.yml",
     "publish.yml",
     "repository-governance.yml",

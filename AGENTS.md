@@ -81,12 +81,10 @@ Reserve `promote:` commit subjects for ready-to-integrate promotion requests.
 
 ## Dev release promotion
 
-Dispatch from current `dev`; validate preflight and installed-artifact E2E
+Dispatch from current `dev`; validate release preflight
 against that exact commit. Abort if `dev` advances. Verify `main` ancestry and
 fast-forward it to the validated commit without another squash or merge-back.
-Main push workflows verify exact-commit evidence from the release gates, or run
-the full artifact gate when reusable evidence is unavailable. Release tags must
-point to commits reachable from `main`. Follow the development workflow for
+Release tags must point to commits reachable from `main`. Follow the development workflow for
 dispatch commands and owner-credential promotion of workflow changes.
 
 ## Validation
@@ -113,9 +111,8 @@ Running `./scripts/dev preflight` locally is recommended, and may be required by
 an explicit task or risk-specific policy, but it is not a universal local
 prerequisite for feature promotion. The configured promotion workflow must run
 complete preflight against the exact candidate and pass before `dev` advances.
-Release additionally requires the configured installed-artifact gate. A known
-baseline failure may be investigated during development but does not waive a
-mandatory gate. Post-push checks never replace candidate validation.
+A known baseline failure may be investigated during development but does not
+waive a mandatory gate. Post-push checks never replace candidate validation.
 The documented owner-only release metadata exception deliberately validates its
 exact `dev` SHA after push and blocks `dev`-to-`main` promotion until that run
 succeeds.

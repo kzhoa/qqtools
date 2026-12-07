@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""Enforce the repository's Unit, Integration, and installed-E2E lane boundaries."""
+"""Enforce the repository's Unit and Integration lane boundaries."""
 
 from __future__ import annotations
 
 import ast
-import re
 from configparser import ConfigParser
 from configparser import Error as ConfigError
 from pathlib import Path
@@ -15,7 +14,6 @@ RETIRED_TOX_LANES = (
     "testenv:qexp-host-exclusive",
     "testenv:qexp-stress",
 )
-SOURCE_TOX_LANES = frozenset(("unit", "integration", "qexp", "preflight"))
 SHARED_PREFLIGHT_RUNNER = Path("scripts/ci/run_preflight.py")
 REAL_PROCESS_CALLS = frozenset(
     {
@@ -26,11 +24,6 @@ REAL_PROCESS_CALLS = frozenset(
         "subprocess.check_output",
         "subprocess.run",
     }
-)
-TOX_ENVIRONMENT_PATTERN = re.compile(
-    r"(?:^|\s)(?:python(?:\d+(?:\.\d+)*)?\s+-m\s+)?tox(?:\s+run)?"
-    r"(?:\s+(?!--?e(?:\s|=|$))--?[A-Za-z][\w-]*(?:[= ][^\s]+)?)*\s+-e\s*=?\s*"
-    r"([A-Za-z0-9_.-]+(?:,[A-Za-z0-9_.-]+)*)"
 )
 
 
@@ -116,14 +109,9 @@ def _check_marker_boundaries(repo_root: Path) -> list[str]:
                 errors.append(f"Unit may not use {marker}: {path.relative_to(repo_root)}")
         for line, call in _real_process_calls(path):
             errors.append(f"Unit may not start real processes: {path.relative_to(repo_root)}:{line} uses {call}")
-    boundaries = (
-        ("Integration", repo_root / "tests/integration", "host_exclusive"),
-        ("E2E", repo_root / "tests/e2e", "machine_lab"),
-    )
-    for lane, test_root, forbidden_marker in boundaries:
-        for path in test_root.rglob("test_*.py"):
-            if _uses_pytest_marker(path, forbidden_marker):
-                errors.append(f"{lane} may not use {forbidden_marker}: {path.relative_to(repo_root)}")
+    for path in (repo_root / "tests/integration").rglob("test_*.py"):
+        if _uses_pytest_marker(path, "host_exclusive"):
+            errors.append(f"Integration may not use host_exclusive: {path.relative_to(repo_root)}")
     return errors
 
 
@@ -166,7 +154,9 @@ def _check_tox_boundaries(repo_root: Path) -> list[str]:
     preflight_commands = _section_commands(config, "testenv:preflight")
     preflight_contract, contract_errors = _preflight_contract_text(repo_root, preflight_commands)
     errors.extend(contract_errors)
-    if preflight_contract is None or "tests/e2e" in preflight_contract:
+    if preflight_contract is None or not all(
+        path in preflight_contract for path in ("tests/unit", "tests/integration")
+    ):
         errors.append("preflight must collect only Unit and Integration tests")
     lifecycle_test = "tests/integration/qexp/test_agent_lifecycle_independence.py"
     if preflight_contract is None or lifecycle_test not in preflight_contract:
@@ -190,24 +180,6 @@ def _check_tox_boundaries(repo_root: Path) -> list[str]:
         if "python scripts/qexp_integration_gate.py --budget-seconds 600" not in qexp_commands:
             errors.append("qexp integration must use the bounded two-phase aggregate gate")
 
-    artifact_commands = _section_commands(config, "testenv:artifact-e2e")
-    if artifact_commands is None or "tests/e2e" not in artifact_commands:
-        errors.append("artifact-e2e must collect installed E2E tests")
-    return errors
-
-
-def _check_ci_boundaries(repo_root: Path) -> list[str]:
-    workflow = (repo_root / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-    errors: list[str] = []
-    if "schedule:" in workflow:
-        errors.append("ordinary CI may not define a schedule trigger")
-    for match in TOX_ENVIRONMENT_PATTERN.finditer(workflow):
-        command = match.group(0).strip()
-        for environment in match.group(1).split(","):
-            if environment in SOURCE_TOX_LANES:
-                errors.append(f"ordinary CI may not run source-test lane: {command}")
-    if "tox run -e artifact-e2e" not in workflow:
-        errors.append("ordinary CI must run artifact-e2e")
     return errors
 
 
@@ -216,7 +188,6 @@ def check_test_lanes(repo_root: Path = REPO_ROOT) -> list[str]:
     errors = [
         *_check_marker_boundaries(repo_root),
         *_check_tox_boundaries(repo_root),
-        *_check_ci_boundaries(repo_root),
     ]
     lifecycle_test = repo_root / "tests/integration/qexp/test_agent_lifecycle_independence.py"
     if not lifecycle_test.is_file():

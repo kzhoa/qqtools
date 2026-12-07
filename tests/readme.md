@@ -11,7 +11,6 @@ Run the following commands from the repository root.
 | --- | --- |
 | `unit/` | Local deterministic behavior |
 | `integration/` | Real component collaboration; historical `functional/` remains here |
-| `e2e/` | Installed public workflows, including qexp in `e2e/qexp/` |
 | `helpers/` and `fixtures/` | Shared test support and consumed assets |
 | `demo/` | Manual demonstrations |
 
@@ -31,7 +30,7 @@ Run the following commands from the repository root.
 The qpipeline/qexp real-training case and LMDB process/GC cases carry the
 `slow` marker: feature preflight excludes them, release preflight runs them once,
 and maintainers run their node IDs explicitly when changing those workflows.
-All source and installed-artifact pytest phases report their 20 longest durations.
+Source pytest phases report their 20 longest durations.
 Use `--durations=100` for a longer report. Complete storage crash matrices are
 `slow`: run the storage file when changing recovery behavior; release runs all
 matrices, while feature preflight retains representative crash coverage.
@@ -80,14 +79,9 @@ repository-defined tox environments directly:
 ./scripts/dev test tests/unit/qexp -q
 tox run -e qexp-integration
 ./scripts/dev test tests/integration/qexp/test_machine_lab.py -q
-tox run -e artifact-e2e
-tox run -e artifact-smoke
-tox run -e release-e2e --installpkg /path/to/selected.whl
 ```
 
-Bare `tox` runs only the complete source preflight. Run `artifact-smoke` under
-each supported Python version for installed-package imports and CLI startup;
-missing interpreters fail.
+Bare `tox` runs the complete source preflight.
 
 The complete qexp Integration gate runs ordinary and lifecycle collections as
 two four-worker phases. It lets both phases finish and rejects a successful run
@@ -95,8 +89,7 @@ that exceeds the shared 600-second soft budget, preserving their complete timing
 reports. A shared 1200-second hard timeout still terminates a stuck process tree.
 Reports go to `qexp-gate-reports/`; `QEXP_GATE_REPORT_DIR` overrides that location.
 
-Default source pytest collection excludes E2E. `artifact-e2e` builds a wheel
-from the checkout; `release-e2e` validates the selected exact wheel. See
+See
 [test governance](../docs/development/test-governance.md#integration-ci-and-release-gates)
 for when each gate is required.
 

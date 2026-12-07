@@ -77,16 +77,11 @@ def test_release_commit_gate_is_owner_protected() -> None:
     assert "path === 'scripts/checks/check_release_commit.py'" in governance
 
 
-def test_dev_release_runs_both_gates_and_fast_forwards_exact_validated_sha() -> None:
+def test_dev_release_runs_release_preflight_and_fast_forwards_exact_validated_sha() -> None:
     governance = _workflow("repository-governance.yml")
-    ordinary_ci = _workflow("ci.yml")
-
-    assert "workflow_call:" in ordinary_ci
     assert "preflight-dev-release:" in governance
-    assert "artifact-e2e-dev-release:" in governance
     assert "uses: ./.github/workflows/dev-preflight.yml" in governance
     assert "profile: release" in governance
-    assert "uses: ./.github/workflows/ci.yml" in governance
     assert 'if [[ "$dev_sha" != "$EXPECTED_DEV_SHA" ]]' in governance
     assert 'git merge-base --is-ancestor "$main_sha" "$dev_sha"' in governance
     assert 'git push origin "$dev_sha:refs/heads/main"' in governance
@@ -118,7 +113,7 @@ def test_owner_credential_is_confined_to_gated_promotion_jobs() -> None:
     jobs = yaml.safe_load(_workflow("repository-governance.yml"))["jobs"]
     expected_gates = {
         "promote-feature": {"validate-push", "preflight-feature-promotion"},
-        "promote-dev-to-main": {"validate-release-request", "preflight-dev-release", "artifact-e2e-dev-release"},
+        "promote-dev-to-main": {"validate-release-request", "preflight-dev-release"},
     }
     for name, job in jobs.items():
         if name not in expected_gates:

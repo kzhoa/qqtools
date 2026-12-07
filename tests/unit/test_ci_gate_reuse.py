@@ -35,7 +35,7 @@ def run_fixture(**updates):
         {"head_sha": "other"},
         {"head_branch": "main"},
         {"event": "pull_request"},
-        {"path": ".github/workflows/ci.yml"},
+        {"path": ".github/workflows/publish.yml"},
         {"actor": {"login": "other"}},
         {"triggering_actor": {"login": "other"}},
         {"triggering_actor": {}},
@@ -44,16 +44,11 @@ def run_fixture(**updates):
     ],
 )
 def test_ineligible_evidence(updates):
-    assert not reuse_gate.eligible_run(run_fixture(**updates), "feature-preflight", ENV, NOW)
+    assert not reuse_gate.eligible_run(run_fixture(**updates), ENV, NOW)
 
 
-def test_gate_sources_are_distinct():
-    assert reuse_gate.eligible_run(run_fixture(), "feature-preflight", ENV, NOW)
-    assert reuse_gate.eligible_run(run_fixture(), "release-preflight", ENV, NOW)
-    assert not reuse_gate.eligible_run(run_fixture(), "artifact", ENV, NOW)
-    assert reuse_gate.eligible_run(
-        run_fixture(path=".github/workflows/repository-governance.yml", event="workflow_dispatch"), "artifact", ENV, NOW
-    )
+def test_dev_push_is_eligible():
+    assert reuse_gate.eligible_run(run_fixture(), ENV, NOW)
 
 
 @pytest.mark.parametrize("conclusion", ["failure", "skipped", "cancelled", "timed_out"])

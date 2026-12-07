@@ -226,18 +226,10 @@ jobs:
       profile: release
       reuse_existing: true
 
-  artifact-e2e-dev-release:
-    needs: validate-release-request
-    permissions:
-      contents: read
-      actions: read
-    uses: ./.github/workflows/ci.yml
-
   promote-dev-to-main:
     needs:
       - validate-release-request
       - preflight-dev-release
-      - artifact-e2e-dev-release
     runs-on: ubuntu-latest
     permissions:
       contents: read

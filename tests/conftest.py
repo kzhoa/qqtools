@@ -17,8 +17,6 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 SRC_ROOT = PROJECT_ROOT / "src"
 SYSTEM_TEST_TMP_ROOT = Path("/tmp")
 FALLBACK_TEST_TMP_ROOT = PROJECT_ROOT / "tmp"
-INSTALLED_E2E_ROOT = PROJECT_ROOT / "tests" / "e2e"
-INSTALLED_E2E_PYTEST_INI = PROJECT_ROOT / "tests" / "e2e" / "installed_artifact_pytest.ini"
 PRESERVE_TEST_ARTIFACTS_ENV = "QQTOOLS_PRESERVE_TEST_ARTIFACTS"
 TEST_TMUX_BASE_ENV = "QQTOOLS_TEST_TMUX_BASE"
 TEST_SOURCE_ROOT_ENV = "QQTOOLS_TEST_SOURCE_ROOT"
@@ -28,7 +26,7 @@ def pytest_addoption(parser):
     parser.addoption("--run-stress", action="store_true", help="Include optional stress/performance qualification")
     parser.addoption(
         "--lifecycle-gate",
-        choices=("representative", "full", "installed"),
+        choices=("representative", "full"),
     )
     parser.addoption("--qexp-collection-manifest", type=Path)
     parser.addoption("--qexp-timing-json", type=Path)
@@ -321,14 +319,6 @@ def qexp_resource_scope(tmp_path: Path, request: pytest.FixtureRequest):
     violations = TestResourceScope.cleanup_violations(scope.root)
     if violations:
         pytest.fail("qexp test resource cleanup failed:\n" + "\n".join(violations))
-
-
-def pytest_ignore_collect(collection_path, config):
-    """Reserve installed-wheel e2e tests for their isolated pytest config."""
-    path = Path(str(collection_path)).resolve()
-    if path != INSTALLED_E2E_ROOT and INSTALLED_E2E_ROOT not in path.parents:
-        return None
-    return config.inipath is None or Path(config.inipath).resolve() != INSTALLED_E2E_PYTEST_INI
 
 
 def _build_case_tmp_dir_name(nodeid: str, name: str) -> str:

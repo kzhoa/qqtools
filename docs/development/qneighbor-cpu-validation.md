@@ -187,7 +187,7 @@ The full qneighbor run passed 133 tests after the implementation change. Two
 additional CPU geometry/boundary tests were then added; the final focused CPU
 suite passed all 36 tests. The moved Torch fallback was exercised on CUDA FP64
 in the full run. Repository Ruff and diff-whitespace checks passed. This is
-feature validation, not an integration/release preflight or installed-wheel gate.
+feature validation, not an integration/release preflight.
 
 Self-review: the four-function import surface needs no setup step; explicit
 CPU imports do not probe CUDA dependencies. Real-world input coverage includes

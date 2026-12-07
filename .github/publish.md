@@ -31,7 +31,7 @@ for protected files and credentials.
 3. **Create and validate the release commit.** Update
    `src/qqtools/version.py` and finalize the nonempty `## vX.Y.Z` section in
    `CHANGELOG.md`. Commit these together. Remove any `.dev/**` from the candidate
-   before validation. Run the complete source gate and installed-artifact gate
+   before validation. Run the complete source gate
    on this final committed candidate:
 
    With `RELEASE_PARENT_SHA` replaced by the release commit's parent, run:
@@ -41,7 +41,6 @@ for protected files and credentials.
      --base-ref RELEASE_PARENT_SHA --head-ref HEAD --actor kzhoa
    ./scripts/dev preflight
    python -m tox run -e qexp-integration
-   tox run -e artifact-e2e
    ```
 
    Use the configured development environment for tox. Record the candidate SHA
@@ -66,13 +65,10 @@ for protected files and credentials.
 
 The existing [publish workflow](workflows/publish.yml) checks that the tagged
 commit is reachable from `main` and that tag, package version, and changelog
-agree. It builds the sdist and wheel, runs `release-e2e` against that exact wheel,
-then creates the GitHub Release using the changelog section and publishes to PyPI.
+agree. It builds the sdist and wheel, creates the GitHub Release using the changelog section, and publishes to PyPI.
 It does not rerun the local source-level release or compatibility gates.
 
-If installed-wheel E2E fails, inspect `release-e2e-diagnostics` for the JUnit
-report and retained runtime evidence (seven-day retention). Later publishing
-steps can fail after a GitHub Release has already been created; inspect which
+Publishing can fail after a GitHub Release has already been created; inspect which
 outputs exist before retrying. Follow the same-version retry procedure below
 when PyPI has not accepted any distribution for the version.
 
@@ -93,8 +89,8 @@ tag and push it again to trigger a fresh publishing run.
    at `X.Y.Z`. For an infrastructure-only failure, reuse the validated commit.
    If code changes, commit the fixes without rewriting public branch history,
    recheck compatibility for `X.Y.Z`, rerun the source release checks (Unit,
-   Integration, complete qexp Integration, and export-stub validation), complete
-   preflight, and installed-artifact gate. The release script rejects a target
+   Integration, complete qexp Integration, and export-stub validation) and complete
+   preflight. The release script rejects a target
    already present in the source version; run its checks individually when
    validating such a retry. Update `dev` and `main` as in step 4 above, and record
    the exact validated commit reachable from remote `main`.

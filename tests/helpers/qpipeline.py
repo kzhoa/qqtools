@@ -1,4 +1,4 @@
-"""Small qpipeline fixtures shared by integration and e2e tests."""
+"""Small qpipeline fixtures shared by integration tests."""
 
 import torch
 import torch.nn as nn

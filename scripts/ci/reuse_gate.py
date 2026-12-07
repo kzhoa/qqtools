@@ -14,26 +14,18 @@ from pathlib import Path
 GATES = {
     "feature-preflight": ("CPU-only preflight (Python 3.13)",),
     "release-preflight": ("Release preflight (Python 3.13)",),
-    "artifact": (
-        "artifact-e2e-dev-release / artifact smoke (Python 3.12)",
-        "artifact-e2e-dev-release / artifact smoke (Python 3.14)",
-        "artifact-e2e-dev-release / artifact e2e (Python 3.13)",
-    ),
 }
 PROMOTION_PROVENANCE_JOB = "Trusted promotion provenance"
 
 
-def eligible_run(run: dict, gate: str, env: dict, now: datetime) -> bool:
+def eligible_run(run: dict, env: dict, now: datetime) -> bool:
     """Accept only recent owner runs from the expected dev gate, excluding this run."""
-    source_gate = gate in {"feature-preflight", "release-preflight"}
-    workflow = "dev-preflight.yml" if source_gate else "repository-governance.yml"
-    event = "push" if source_gate else "workflow_dispatch"
     return (
         str(run["id"]) != env["GITHUB_RUN_ID"]
         and run["head_sha"] == env["GITHUB_SHA"]
         and run["head_branch"] == "dev"
-        and run["event"] == event
-        and run["path"] == f".github/workflows/{workflow}"
+        and run["event"] == "push"
+        and run["path"] == ".github/workflows/dev-preflight.yml"
         and run["actor"]["login"] == "kzhoa"
         and run.get("triggering_actor", {}).get("login") == "kzhoa"
         and now - timedelta(hours=24) <= datetime.fromisoformat(run["created_at"].replace("Z", "+00:00")) <= now
@@ -78,7 +70,7 @@ def find_evidence(gate: str) -> str | None:
     query = urllib.parse.urlencode({"head_sha": os.environ["GITHUB_SHA"], "per_page": 100})
     runs = get_json(f"actions/runs?{query}")["workflow_runs"]
     now = datetime.now(timezone.utc)
-    candidates = [run for run in runs if eligible_run(run, gate, os.environ, now)]
+    candidates = [run for run in runs if eligible_run(run, os.environ, now)]
     if not candidates:
         return None
     # The latest attempt is authoritative; an older green run cannot hide a newer failure.

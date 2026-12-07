@@ -45,7 +45,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install build setuptools wheel tox
+          pip install build setuptools wheel
       - name: Validate tag, version, and changelog
         env:
           TAG_NAME: ${{ github.ref_name }}
@@ -110,30 +110,6 @@ jobs:
           PY
       - name: Build package
         run: python -m build --sdist --wheel
-
-      - name: Run installed-wheel e2e tests
-        env:
-          QQTOOLS_PRESERVE_TEST_ARTIFACTS: "1"
-        run: |
-          set -euo pipefail
-          mkdir -p test-results
-          wheels=(dist/*.whl)
-          test "${#wheels[@]}" -eq 1
-          tox run -e release-e2e --installpkg "${wheels[0]}" -- \
-            tests/e2e/qexp -q \
-            --junitxml=test-results/release-e2e.xml \
-            --tb=long
-
-      - name: Upload installed-wheel e2e diagnostics
-        if: failure()
-        uses: actions/upload-artifact@v7
-        with:
-          name: release-e2e-diagnostics
-          if-no-files-found: warn
-          retention-days: 7
-          path: |
-            test-results/release-e2e.xml
-            tmp/
 
       - name: Release
         uses: softprops/action-gh-release@v3

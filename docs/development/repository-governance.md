@@ -34,7 +34,6 @@ guide or application code does not implicitly authorize workflow edits.
 
 The allowlist is:
 
-- `.github/workflows/ci.yml`
 - `.github/workflows/dev-preflight.yml`
 - `.github/workflows/publish.yml`
 - `.github/workflows/repository-governance.yml`

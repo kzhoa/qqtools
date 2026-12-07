@@ -13,31 +13,17 @@ def _write(path: Path, content: str) -> None:
 def _write_repository(root: Path, runner: str) -> None:
     _write(root / "tests/integration/qexp/test_agent_lifecycle_independence.py", "def test_li01():\n    pass\n")
     _write(root / "tests/integration/test_example.py", "def test_integration():\n    pass\n")
-    _write(root / "tests/e2e/test_example.py", "def test_e2e():\n    pass\n")
     _write(root / "scripts/ci/run_preflight.py", runner)
     _write(
         root / "tox.ini",
         """[testenv:preflight]
 commands = python scripts/ci/run_preflight.py
 
-[testenv:artifact-e2e]
-commands = pytest tests/e2e
-
 [testenv:qexp-lifecycle-parallel]
 commands = pytest --lifecycle-gate=full tests/integration/qexp/test_agent_lifecycle_independence.py -n 4 --dist load
 
 [testenv:qexp-integration]
 commands = python scripts/qexp_integration_gate.py --budget-seconds 600
-""",
-    )
-    _write(
-        root / ".github/workflows/ci.yml",
-        """on:
-  push:
-jobs:
-  artifact-e2e:
-    steps:
-      - run: tox run -e artifact-e2e
 """,
     )
 

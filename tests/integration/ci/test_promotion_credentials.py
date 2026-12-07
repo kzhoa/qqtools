@@ -186,7 +186,6 @@ def test_prepare_promotion_builds_attested_subject_for_exact_squash_commit(tmp_p
     assert subject["source_ref"] == "refs/heads/feat/example"
 
 
-@pytest.mark.parametrize("workflow", ["dev-preflight.yml", "ci.yml"])
 @pytest.mark.parametrize(
     ("evidence", "reused", "fresh", "success"),
     [
@@ -199,8 +198,8 @@ def test_prepare_promotion_builds_attested_subject_for_exact_squash_commit(tmp_p
         ("success", "false", "", False),
     ],
 )
-def test_gate_result_requires_evidence_or_all_fresh_jobs(workflow, evidence, reused, fresh, success):
-    jobs = yaml.safe_load((ROOT / ".github/workflows" / workflow).read_text())["jobs"]
+def test_gate_result_requires_evidence_or_all_fresh_jobs(evidence, reused, fresh, success):
+    jobs = yaml.safe_load((ROOT / ".github/workflows/dev-preflight.yml").read_text())["jobs"]
     result = subprocess.run(
         ["bash", "-c", jobs["gate-result"]["steps"][0]["run"]],
         env={

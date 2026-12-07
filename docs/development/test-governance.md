@@ -14,8 +14,7 @@ describes promotion; [developer tooling](developer-tooling.md) describes setup.
   command manifest. Local and CI setup must run the same gate.
 - [CONTRACT_MATRIX.md](../../tests/CONTRACT_MATRIX.md) maps public behavior to
   regression evidence. Coverage alone does not prove a public contract.
-- The stable workflows and exact-SHA release profile define installed-artifact
-  and versioned-release validation.
+- The exact-SHA release profile defines versioned-release validation.
 
 Historical main-first ADRs are background, not an alternative to the current
 feature/dev/main contract. Investigate and repair drift between current policy
@@ -24,13 +23,12 @@ and executable configuration rather than bypassing either.
 ## Layers and asset placement
 
 Placement follows the behavior boundary, not the source directory or desired
-execution frequency. Only Unit, Integration, and E2E are formal test layers.
+execution frequency. The formal test layers are Unit and Integration.
 
 | Location | Evidence or asset |
 | --- | --- |
 | `tests/unit/` | Deterministic local logic, models, decisions, and state transitions |
 | `tests/integration/` | Real component collaboration, including filesystem, locks, processes, and lightweight training |
-| `tests/e2e/` | Installed public CLI, YAML, or Python workflows |
 | `tests/helpers/` | Shared fixture construction, mock data, and assertion helpers; no test cases |
 | `tests/fixtures/` | Static or executable fixtures consumed by tests |
 | `tests/demo/` | Manual demonstrations, not regression protection |
@@ -39,8 +37,6 @@ execution frequency. Only Unit, Integration, and E2E are formal test layers.
 Unit tests should be fast and repeatable, without real network access, long
 training, or complete multi-component workflows. Integration tests must assert
 effective state, output, or side effects, not merely absence of exceptions.
-E2E covers public delivery boundaries without duplicating internal combinations
-already proven by Unit or Integration.
 
 Do not add regression tests solely to preserve the cleanup history of a completed
 refactor, such as asserting that old module files, imports, names, or source text
@@ -77,8 +73,7 @@ Use the standard entry point with explicit paths or node IDs for narrow checks:
 Without explicit paths, `test` selects Unit tests. Maintainers may invoke tox or
 pytest directly with the correct interpreter and dependencies; source checks
 must import the current checkout. Do not widen a check solely to use a named
-tox environment. Installed-artifact checks must instead reject checkout `src/`
-imports, as described below.
+tox environment.
 
 Run added or changed tests; writing a test or collecting it is not execution
 evidence. For moves, renames, or marker changes, collect the affected paths and
@@ -124,28 +119,15 @@ The configured feature-promotion workflow must run complete preflight against
 the exact candidate with `.dev/**` removed and must not change `dev` unless it
 succeeds. It attests the resulting squash commit through GitHub OIDC/Sigstore;
 the `dev` push verifies that provenance instead of repeating the identical source
-gate. Promotion from `dev` to `main` validates repository preflight and
-installed-artifact E2E against the exact `dev` commit before the fast-forward. A
+gate. Promotion validates the release preflight against the exact `dev` commit before the fast-forward. A
 provenance-only Dev Preflight push run is not reusable preflight evidence, so the
-release runs the complete source gate. Main push artifact CI may reuse the
-release artifact jobs under the
-[evidence rules](development-workflow.md#reusing-gate-evidence).
+release runs the complete source gate.
 Post-push checks are not substitutes for these pre-promotion gates. The sole
 exception is the standard administrator release's owner-only commit limited to
 `src/qqtools/version.py` and `CHANGELOG.md`: compatibility planning runs before
 the version bump, then the direct `dev` push must obtain complete release-profile
 Dev Preflight evidence for its exact SHA before `dev`-to-`main` promotion can
 begin.
-
-Ordinary main/PR artifact CI validates installed wheels using the matrix in its
-stable workflow. Canonical Python runs `artifact-e2e`; the other configured
-versions run `artifact-smoke`. Source Unit/Integration coverage belongs to the
-shared preflight, including the dev and promotion workflows.
-
-`artifact-e2e` builds a non-editable wheel from the current checkout.
-`release-e2e --installpkg <wheel>` validates the exact selected release artifact.
-Installed tests clear `PYTHONPATH` and reject checkout `src/` imports. Use these
-lanes for affected public delivery boundaries and whenever policy requires them.
 
 For a versioned release, Dev Preflight recognizes the owner-only metadata commit
 and runs the release source profile against its exact SHA. That profile checks
@@ -175,13 +157,10 @@ of artifacts for a new run attempt; partial reruns cannot reuse stale shards.
 Local `--profile release` and `qexp-integration` retain the complete sequential
 two-phase gate and its 600-second total budget.
 
-Tagged publishing separately runs `release-e2e` against the selected wheel before
-publication. These distinct gates cannot substitute for one another.
-
 The qpipeline/qexp real-training case and LMDB child-process/GC cases are marked
 `slow`. Feature preflight excludes them from the general Integration collection;
 run their nodes explicitly when changing those workflows. Release preflight runs
-them once. Source and installed-artifact pytest configurations print the 20 slowest
+them once. The source pytest configuration prints the 20 slowest
 setup/call/teardown durations in every phase. Override with `--durations=100`
 when investigating a larger set.
 
@@ -316,10 +295,7 @@ production default authority, default tmux socket, or resources that can collide
 with a developer's real qexp agents. Leaked participants, process groups, cleanup
 diagnostics, or test-owned tmux sockets must fail the owning test.
 
-`machine_lab` belongs only to Integration; `host_exclusive` belongs only to
-installed-wheel E2E. `qexp_fast_io` changes fixture I/O behavior, not assertions
-or test classification. Production default host authority is verified only
-through installed-wheel public entry points.
+`machine_lab` belongs only to Integration. `qexp_fast_io` changes fixture I/O behavior.
 
 Read the [product compatibility policy](../spec/qexp_product_spec.md#compatibility-policy)
 and runtime invariants before changing protected behavior. Do not rewrite a

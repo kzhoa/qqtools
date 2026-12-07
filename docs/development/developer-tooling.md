@@ -126,14 +126,12 @@ commands, not identical dependencies or hardware.
 
 Keep the exact tox, tox-uv, and uv versions synchronized in inline script metadata,
 `[tox] requires`, and the `dev`/`ci-preflight` extras. A regression test checks
-consistency. Tox can provision these tools when invoked from a bare installation,
-so existing artifact CI commands also select the uv backend without workflow edits.
+consistency. Tox can provision these tools when invoked from a bare installation.
 The preflight CI bootstrap installs the pinned tools directly in the setup-python
 interpreter; preserve this so its system-site-packages environment sees CPU PyTorch.
 Python minor
 changes require updating the script range, runner guard, IDE validation, and CI
 configuration together; workflow changes require explicit owner approval.
-Other version-specific tox lanes retain their own interpreter requirements.
 Project dependency versions are not fully locked. Reusing caches does not
 promise offline operation or byte-for-byte reproducibility.
 
@@ -157,8 +155,7 @@ once. The standard entry point selects different commands in the same named tox
 environment; assigning two environment names the same directory would cause tox
 to rebuild on every switch. Direct `tox -e preflight` uses a small tool-only
 wrapper that delegates to `unit`, without another full dependency installation.
-Run commands serially. Installed-wheel and CI environments remain isolated,
-but reuse uv's download/install cache.
+Run commands serially. CI environments can reuse the uv cache.
 For a cache on a different filesystem from the environments, `UV_LINK_MODE=copy`
 explicitly accepts copying. For link-based reuse, place a personal `UV_CACHE_DIR`
 on the same filesystem as the environments, provided it supports linking. Neither
@@ -167,34 +164,13 @@ choice removes shared-filesystem I/O costs, and neither belongs in committed mac
 ## Selecting tox gates
 
 Bare `tox` runs only `preflight`, which already includes Unit and the required
-Integration selection. Run `unit` or a scoped qexp lane while developing; run
-`artifact-e2e` separately when installed delivery behavior or release policy
-requires it. The redundant `base` lane and automatic `cleanup` lane are removed;
-validation preserves `tmp/` diagnostics instead of deleting them afterward.
+Integration selection. Run `unit` or a scoped qexp lane while developing.
+Validation preserves `tmp/` diagnostics.
 The unused pytest-cov dependency and obsolete pip-cache override are removed;
 tox-uv uses the uv cache settings described above.
 The CI release profile uses the same shared Python runner as ordinary preflight
 and replaces representative qexp coverage with the qexp integration gate.
-`release-e2e` inherits the installed E2E environment and still accepts
-`--installpkg` for the exact wheel selected by publishing.
-
-For local Python compatibility checks, select each interpreter explicitly:
-
-Python 3.12 is the minimum tested version. Package metadata continues to allow
-Python 3.11 installations, but CI no longer validates that interpreter.
-
-```bash
-uv run --no-project --python 3.12 --with 'tox==4.61.5' --with 'tox-uv==1.36.0' --with 'uv==0.12.16' python -m tox run -e artifact-smoke
-uv run --no-project --python 3.14 --with 'tox==4.61.5' --with 'tox-uv==1.36.0' --with 'uv==0.12.16' python -m tox run -e artifact-smoke
-```
-
-This lane installs a wheel, verifies that imports come from site-packages, and
-exercises `qexp --help`. It does not rerun the source Unit suite or
-install pytest/coverage tools. Missing interpreters fail instead of silently
-skipping a claimed compatibility check; install the requested Python with uv
-beforehand. Full source validation stays on Python 3.13. CI keeps Python 3.13
-installed E2E plus smoke checks on 3.12 and 3.14. This is installation and
-CLI-startup compatibility evidence, not full functional coverage on every minor.
+Source validation runs on Python 3.13.
 
 The unused `check_qexp_shared_filesystem.py` probe has been removed following
 [ADR-QEXP-0003](../adr/qexp/0003-remove-filesystem-qualification-gate.md).
