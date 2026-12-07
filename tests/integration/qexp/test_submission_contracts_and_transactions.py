@@ -405,7 +405,7 @@ def test_manifest_human_separates_submission_from_activation(tmp_path, monkeypat
 
     output = capsys.readouterr().out
     if outcome == "preview":
-        assert "no tasks were submitted" in output.splitlines()[0].lower()
+        assert "nothing written" in output.splitlines()[0].lower()
         assert not calls
         assert not list((cfg.shared_root / "tasks").glob("*.json"))
         return

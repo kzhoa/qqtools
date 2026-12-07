@@ -100,10 +100,10 @@ def validate_project_layout(cfg: RootConfig) -> None:
         "indexes",
     }
     missing = [name for name in required if not (cfg.shared_root / name).is_dir()]
-    group_directory(cfg.shared_root)
     missing.sort()
     if missing:
         raise RuntimeError(f"qexp Project root is incomplete; missing {missing}.")
+    group_directory(cfg.shared_root)
     required_subdirs = [
         shared_paths(cfg.shared_root)["availability"],
         shared_paths(cfg.shared_root)["offer_deadlines"],

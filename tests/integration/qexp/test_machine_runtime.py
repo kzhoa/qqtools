@@ -777,8 +777,23 @@ def test_registry_rejects_duplicate_project_id_and_shared_root(tmp_path: Path) -
     binding = runtime.add_binding(first.shared_root, first.machine_name)
 
     def set_project_id(cfg, project_id):
+        from qqtools.plugins.qexp.runtime.group_discovery.locator import group_service_root
+        from qqtools.plugins.qexp.runtime.group_namespace import authority_path
+
         identity_path = cfg.shared_root / "project" / "identity.json"
         atomic_replace(identity_path, {"project": {"project_id": project_id, "shared_root": str(cfg.shared_root)}})
+        for pin_path in (authority_path(cfg.shared_root), cfg.shared_root / "groups-v2" / ".authority-identity"):
+            if pin_path.exists():
+                pin = read_json(pin_path)
+                pin["group_directory"]["project_id"] = project_id
+                atomic_replace(pin_path, pin)
+        layout_path = group_service_root(cfg.shared_root) / "layout.json"
+        if layout_path.exists():
+            layout = read_json(layout_path)
+            body = layout.get("group_service_layout", layout)
+            body["identity"]["project_id"] = project_id
+            body["identity"]["group_directory_identity"]["project_id"] = project_id
+            atomic_replace(layout_path, layout)
         readiness_path = cfg.shared_root / "schema" / "attempt-log-readiness.json"
         readiness = read_json(readiness_path)
         readiness["attempt_logs"]["project_id"] = project_id

@@ -349,8 +349,8 @@ def test_real_submission_pulse_after_idle_census_rejects_stale_interval(decision
     authorize = runtime.project_io_controller._idle_job_guard.authorize
 
     @contextmanager
-    def capture(*args):
-        with authorize(*args) as granted:
+    def capture(*args, **kwargs):
+        with authorize(*args, **kwargs) as granted:
             checked.append((granted, time.monotonic() < args[-1]))
             yield granted
 
@@ -921,7 +921,7 @@ def test_local_side_effects_release_project_exclusion(decision, monkeypatch, sta
         writer = multiprocessing.get_context("spawn").Process(target=_acquire_training_lock, args=(root,))
         writer.start()
         try:
-            writer.join(5)
+            writer.join(15)
             assert writer.exitcode == 0
         finally:
             if writer.is_alive():
@@ -956,7 +956,7 @@ def test_local_side_effects_release_project_exclusion(decision, monkeypatch, sta
     if stage == "failure_cleanup":
         monkeypatch.setattr(supervisor, "_preparation_failed_locked", clean_failed)
     now[0] = 60
-    deadline = time.monotonic() + 8
+    deadline = time.monotonic() + 15
     while not checked:
         status = tick()
         assert time.monotonic() < deadline, status

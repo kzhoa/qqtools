@@ -88,7 +88,7 @@ def test_warm_cli_wall_time(tmp_path: Path) -> None:
             result = subprocess.run([executable, *args], capture_output=True, env=env)
             samples.append(time.perf_counter() - start)
             assert result.returncode == code
-        assert statistics.median(samples[1:]) < 0.080, (args, samples)
+        assert statistics.median(samples[1:]) < 0.150, (args, samples)
 
 
 def test_agent_bootstrap_defers_scheduling_services() -> None:

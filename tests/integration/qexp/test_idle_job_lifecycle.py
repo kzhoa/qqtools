@@ -524,6 +524,7 @@ def test_reservation_pulse_is_visible_after_countdown_restarts(tmp_path):
             "from qqtools.plugins.qexp.cli.entrypoint import main; raise SystemExit(main())",
             "agent",
             "status",
+            "--details",
             "--machine-runtime-root",
             str(runtime.root),
         ],

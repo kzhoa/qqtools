@@ -77,7 +77,7 @@ def test_expired_target_preview_and_status_discovery_are_read_only(enrolled, cap
     assert main([*status_args, "--format=json"]) == 0
     status = json.loads(capsys.readouterr().out)
     assert status["local_participation"]["state"] == "registered"
-    assert main(status_args) == 0
+    assert main([*status_args, "--details"]) == 0
     assert status["takeover_preview_help"] in capsys.readouterr().out
     help_args = shlex.split(status["takeover_preview_help"])
     assert help_args == [

@@ -49,9 +49,9 @@ def test_init_human_guides_fresh_setup_without_enrolling(tmp_path, monkeypatch, 
     assert "initialized" in output.splitlines()[0].lower()
     assert "gpu-1" in output
     assert str(runtime.root) in output
-    assert "no project was registered" in output.lower()
-    assert "no agent was started" in output.lower()
-    command = next(line[6:] for line in output.splitlines() if line.startswith("Next: "))
+    assert "no project is registered" in output.lower()
+    assert "the agent is not running" in output.lower()
+    command = next(line[6:] for line in output.splitlines() if line.startswith("Next: ")).split("  |  ", 1)[0]
     assert shlex.split(command) == [
         "qexp",
         "--machine-runtime-root",

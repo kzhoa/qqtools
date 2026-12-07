@@ -53,6 +53,7 @@ from .scheduler_diagnostics import SchedulerDiagnosticStore, unavailable_summary
 
 if TYPE_CHECKING:
     from ..executor import Executor
+    from .control_plane import _MachineControlPlane
 
 
 class MachineAgentStartBlockedError(RuntimeError):
@@ -524,6 +525,9 @@ def run_machine_agent_loop(
     ):
         if not acquired:
             raise RuntimeError("machine scheduler authority is already held.")
+        from ..notifications import notification_runtime
+
+        service_context.enter_context(notification_runtime(machine_runtime.root))
         start_ticks = _pid_start_time_ticks(os.getpid())
         if start_ticks is None:
             raise RuntimeError("could not determine machine agent process identity.")
@@ -608,15 +612,16 @@ def run_machine_agent_loop(
                 capture_mode=capture_mode,
             )
             is_status_published = True
-            from ..notifications import notification_runtime
             from . import dispatch_loop as _dispatch
-            from .control_plane import _MachineControlPlane
             from .idle_job import IdleJobSupervisor
             from .idle_job_integration import advance_machine_idle_job
             from .project_io.controller import ProjectIOController
             from .recovery_enrollment import RecoveryEnrollment
 
-            service_context.enter_context(notification_runtime(machine_runtime.root))
+            control_plane_cls = globals().get("_MachineControlPlane")
+            if control_plane_cls is None:
+                from .control_plane import _MachineControlPlane as control_plane_cls
+
             recovery_enrollment = RecoveryEnrollment(machine_runtime)
             machine_runtime.recovery_enrollment = recovery_enrollment
             # Establish the sole Project-I/O owner before any control-plane
@@ -649,7 +654,7 @@ def run_machine_agent_loop(
                     capture_health_state.update(health="degraded", error="log_service_start_failed")
                     publish_agent_evidence(capture_health="degraded", capture_error="log_service_start_failed")
                     write_managed_log(f"machine agent log service startup failed: {type(exc).__name__}\n")
-            control_plane = _MachineControlPlane(
+            control_plane = control_plane_cls(
                 machine_runtime,
                 instance_id=instance_id,
                 loop_interval=loop_interval,
@@ -949,6 +954,10 @@ def run_machine_agent_loop(
                         wait_seconds = project_io_controller.pending_wait_seconds(wait_seconds)
                     except (OSError, RuntimeError, ValueError, KeyError, TypeError):
                         pass
+                if recovery_enrollment is not None and any(
+                    not capture.is_parked for capture in recovery_enrollment._captures.values()
+                ):
+                    wait_seconds = min(wait_seconds, 0.1)
                 scheduler_wakeup.wait(wait_seconds)
         except BaseException as exc:
             primary_exception = exc
@@ -1399,4 +1408,8 @@ def __getattr__(name: str) -> Any:
         from .idle_job_diagnostics import display_demand_detail
 
         return display_demand_detail
+    if name == "_MachineControlPlane":
+        from .control_plane import _MachineControlPlane
+
+        return _MachineControlPlane
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

@@ -589,11 +589,12 @@ def _render_project_list(result: Mapping[str, Any], _presentation: Mapping[str, 
         if project.get("mount_available") is False:
             notes.append("mount unavailable")
         if project.get("inventory_converged") is False:
-            notes.append("sync pending")
+            inventory_state = "enabled" if project.get("inventory_enabled", True) else "disabled"
+            notes.append(f"effective: {enabled}, inventory: {inventory_state}")
         note_text = f"  ({', '.join(notes)})" if notes else ""
         lines.append(f"  {marker} {proj_dir}   {machine}   {enabled}{note_text}")
     if any(not project.get("inventory_converged", True) for project in projects):
-        lines.append("Warning: some project enablement mirrors are still syncing.")
+        lines.append("Warning: registry enablement is effective; some project inventory mirrors are still syncing.")
     first_dir = _display_project_dir(projects[0].get("shared_root", ""))
     if first_dir:
         lines.append(f"Next: qexp ps -p {first_dir}")

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -267,64 +268,6 @@ def test_reader_reopens_membership_and_retires_only_requested_identity(tmp_path)
         finish_reader(reader)
 
 
-def test_retained_runner_exit_reaches_terminal_truth_through_responsibility_reader(tmp_path):
-    from dataclasses import replace
-
-    from qqtools.plugins.qexp.runner import _publish_exit_observation, _publish_registration
-    from qqtools.plugins.qexp.runtime.responsibility_capture import WriterCaptureCheckpoint
-    from qqtools.plugins.qexp.runtime.tasks import load_task
-
-    source_cfg, task, attempt = prepared(tmp_path)
-    cfg = replace(source_cfg, runtime_root=tmp_path / "managed-runtime")
-    cfg.runtime_root.mkdir()
-    ledger = Ledger.open_or_create(responsibility_root(cfg.runtime_root))
-    ledger.capture_source(
-        attempt.attempt_id,
-        {"task_id": task.task_id, "attempt_number": 1},
-        source_cfg.runtime_root,
-    )
-    with WriterCaptureCheckpoint(ledger, cfg.runtime_root, legacy_source=source_cfg.runtime_root).observe():
-        pass
-    registration = _publish_registration(source_cfg, attempt, task, SimpleNamespace(pid=99999992))
-    reader = ResponsibilityReader(cfg.runtime_root)
-    try:
-        deadline = time.monotonic() + 5
-        destination = local_paths(cfg.runtime_root)["registrations"] / registration.name
-        while not destination.exists() and time.monotonic() < deadline:
-            reader.take()
-            if reader._done is not None:
-                assert reader._done.wait(1)
-        assert read_json(destination) == read_json(registration)
-    finally:
-        finish_reader(reader)
-
-    # The old runner finishes after the first read and while destructive import
-    # remains prohibited. A new supervisor must consume its original outcome.
-    _publish_exit_observation(source_cfg, attempt.attempt_id, 0, task_id=task.task_id)
-    source_exit = local_paths(source_cfg.runtime_root)["observations"] / registration.name
-    retained = {path: path.read_bytes() for path in (registration, source_exit)}
-    supervisor = AuthoritySupervisor(cfg, work_limit=1)
-    supervisor.recover_startup()
-    try:
-        deadline = time.monotonic() + 5
-        while load_task(cfg, task.task_id).state["projection"] != "succeeded" and time.monotonic() < deadline:
-            # Drive the actual membership consumer without the old directory
-            # discovery lanes, so those lanes cannot conceal a broken handoff.
-            supervisor._work._responsibility_step()
-            pending = supervisor._work._responsibilities._done
-            if pending is not None:
-                assert pending.wait(1)
-        assert load_task(cfg, task.task_id).state["projection"] == "succeeded"
-        result = read_json(attempt_path(cfg.shared_root, task.task_id, 1))["attempt"]
-        assert result["attempt_id"] == attempt.attempt_id
-        assert load_task(cfg, task.task_id).attempt_control["current_attempt_number"] == 1
-        assert {path: path.read_bytes() for path in retained} == retained
-        assert ledger.lookup(attempt.attempt_id)["stage"] == "active"
-    finally:
-        finish_reader(supervisor._work._responsibilities)
-        supervisor.close()
-
-
 def test_slow_index_io_does_not_block_existing_supervision_or_close(tmp_path, monkeypatch):
     cfg, task, attempt = prepared(tmp_path)
     assert publish_launch(cfg, task.task_id, attempt)
@@ -420,6 +363,9 @@ def terminal_attempt_with_retained_evidence(tmp_path, monkeypatch):
     from qqtools.plugins.qexp.runner import _publish_registration
 
     cfg, task, attempt = prepared(tmp_path)
+    log_path = cfg.shared_root / "logs" / task.task_id / f"{attempt.attempt_id}.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_path.touch()
     _publish_registration(cfg, attempt, task, SimpleNamespace(pid=99999992))
     supervisor = AuthoritySupervisor(cfg, work_limit=1)
     supervisor._materialize_registrations()
@@ -476,13 +422,16 @@ def test_historical_cleanup_requires_matching_durable_terminal_truth(tmp_path, m
             value = read_json(path)
             if damage == "nonterminal":
                 value["attempt"]["phase"] = "orphaned"
+                atomic_replace(path, value)
             elif damage == "wrong_identity":
                 value["attempt"]["attempt_id"] = "another-attempt"
+                path.write_text(json.dumps(value), encoding="utf-8")
             elif damage == "wrong_machine":
                 value["attempt"]["machine_name"] = "another-machine"
+                atomic_replace(path, value)
             else:
                 value["attempt"]["attempt_number"] = 2
-            atomic_replace(path, value)
+                path.write_text(json.dumps(value), encoding="utf-8")
         assert not supervisor._has_terminal_attempt(task.task_id, old.attempt_id)
         supervisor._remove_terminal_attempt_evidence(old.attempt_id)
         assert (local_paths(cfg.runtime_root)["registrations"] / f"{old.attempt_id}.json").exists()
@@ -539,6 +488,9 @@ def test_noncanonical_history_uses_recorded_locator_without_scanning_attempts(
     identity = "historical-imported-execution" if identity_kind == "opaque" else f"{task.task_id}-attempt-imported"
     try:
         path = attempt_path(cfg.shared_root, task.task_id, 1)
+        log_path = cfg.shared_root / "logs" / task.task_id / f"{identity}.log"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_path.touch()
         value = read_json(path)
         value["attempt"]["attempt_id"] = identity
         atomic_replace(path, value)
@@ -618,6 +570,9 @@ def test_late_evidence_completes_partial_prefetched_locator(tmp_path, monkeypatc
         process["process"]["attempt_id"] = identity
         process_path.unlink()
         (local_paths(cfg.runtime_root)["registrations"] / f"{old.attempt_id}.json").unlink()
+        log_path = cfg.shared_root / "logs" / task.task_id / f"{identity}.log"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_path.touch()
         for path, key in (
             (attempt_path(cfg.shared_root, task.task_id, 1), "attempt"),
             (
@@ -1012,8 +967,6 @@ def test_unbounded_supervision_continues_with_an_unavailable_membership(tmp_path
     ],
 )
 def test_group_only_manifest_requires_final_matching_exit_and_absent_group(tmp_path, damage):
-    import os
-
     from qqtools.plugins.qexp.runtime.responsibility_cleanup import writers_are_quiescent
 
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")

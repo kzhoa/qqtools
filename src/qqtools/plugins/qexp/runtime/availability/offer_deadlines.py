@@ -41,6 +41,10 @@ def _active_deadline_path(cfg: RootConfig, task: TaskRecord) -> Path:
     )
 
 
+def _sync_directory_fd(descriptor: int, _path: Path) -> None:
+    os.fsync(descriptor)
+
+
 def _sync_directory(path: Path) -> None:
     check_mutation_fence(path)
     descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
@@ -98,7 +102,7 @@ def _unlink_deadline_record(cfg: RootConfig, stable: Path) -> None:
                 pass
             else:
                 check_mutation_fence(target.parent)
-                os.fsync(bucket)
+                _sync_directory_fd(bucket, target.parent)
                 for path, parent in ((target.parent, home), (target.parent.parent, active)):
                     check_mutation_fence(path)
                     try:
@@ -106,7 +110,7 @@ def _unlink_deadline_record(cfg: RootConfig, stable: Path) -> None:
                     except OSError as exc:
                         if exc.errno not in {errno.ENOENT, errno.ENOTEMPTY, errno.EEXIST}:
                             raise
-                    os.fsync(parent)
+                    _sync_directory_fd(parent, path.parent)
         elif not stat.S_ISREG(mode):
             raise ValueError("invalid deadline locator")
         check_mutation_fence(stable)

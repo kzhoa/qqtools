@@ -296,12 +296,18 @@ def test_deadline_index_syncs_links_before_activation_commit(tmp_path: Path, mon
     create_group(cfg, "experiment")
     synced: set[Path] = set()
     original_sync = offer_deadline_module._sync_directory
+    original_sync_fd = offer_deadline_module._sync_directory_fd
 
     def record_sync(path: Path) -> None:
         synced.add(path)
         original_sync(path)
 
+    def record_sync_fd(descriptor: int, path: Path) -> None:
+        synced.add(path)
+        original_sync_fd(descriptor, path)
+
     monkeypatch.setattr(offer_deadline_module, "_sync_directory", record_sync)
+    monkeypatch.setattr(offer_deadline_module, "_sync_directory_fd", record_sync_fd)
     task = submit(
         cfg,
         ["echo", "ok"],

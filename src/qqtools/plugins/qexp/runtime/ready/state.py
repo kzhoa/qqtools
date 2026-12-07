@@ -218,6 +218,7 @@ def assert_ready_writer_compatible(
     writer_capability: str | None = CURRENT_READY_WRITER_CAPABILITY,
     *,
     require_schema_gate: bool = True,
+    allow_absent: bool = False,
 ) -> None:
     """Validate the root writer fence and the current ready-index writer."""
     from ...layout import validate_project_format
@@ -230,9 +231,16 @@ def assert_ready_writer_compatible(
         raise ReadyWriterError("ready-v2 writer floor has no ready state; Task mutation is disabled.") from exc
     except (AttributeError, KeyError, TypeError, ValueError) as exc:
         raise ReadyWriterError("ready index state is invalid; Task mutation is disabled.") from exc
-    if record["state"] == "absent":
-        raise ReadyWriterError("ready-v2 writer floor has no ready state; Task mutation is disabled.")
     required = record.get("writer_capability")
+    if record["state"] == "absent":
+        if allow_absent and (required is None or required == CURRENT_READY_WRITER_CAPABILITY):
+            if writer_capability != CURRENT_READY_WRITER_CAPABILITY:
+                raise ReadyWriterError(
+                    f"Project requires writer capability {CURRENT_READY_WRITER_CAPABILITY!r}. "
+                    f"{ready_state_path(cfg.shared_root)} declares {required!r}; writer declared {writer_capability!r}."
+                )
+            return
+        raise ReadyWriterError("ready-v2 writer floor has no ready state; Task mutation is disabled.")
     if writer_capability != CURRENT_READY_WRITER_CAPABILITY or required != CURRENT_READY_WRITER_CAPABILITY:
         raise ReadyWriterError(
             f"Project requires writer capability {CURRENT_READY_WRITER_CAPABILITY!r}. {ready_state_path(cfg.shared_root)} "
