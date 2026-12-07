@@ -892,7 +892,8 @@ def test_dispatch_uses_isolated_validation_and_services_healthy_peer(
         assert time.monotonic() - cycle_started < 1.0
         healthy_result = next((item for item in results if item["project_id"] == healthy.project_id), None)
         blocked_validation = any(
-            request.project_id == blocked.project_id and request.operation_kind == "validate_binding"
+            request.project_id == blocked.project_id
+            and request.operation_kind in {"validate_binding", "scheduling_readiness_publish"}
             for request in executor.unresolved_requests()
         )
         if blocked_validation and healthy_result is not None and healthy_result["status"] == "dispatched":

@@ -80,12 +80,20 @@ def test_use_show_avoids_agent_and_upgrade_imports(tmp_path: Path) -> None:
 def test_warm_cli_wall_time(tmp_path: Path) -> None:
     """Time fresh console processes after warming the interpreter and file cache."""
     executable = Path(sys.executable).with_name("qexp")
+    if executable.exists():
+        command_prefix = [str(executable)]
+    else:
+        command_prefix = [
+            sys.executable,
+            "-c",
+            "from qqtools.plugins.qexp.cli.entrypoint import main; raise SystemExit(main())",
+        ]
     env = {**os.environ, "PYTHONPATH": str(_SRC_ROOT), "HOME": str(tmp_path)}
     for args, code in ((["--help"], 0), (["use", "--show"], 0), (["--unknown-option"], 2)):
         samples = []
         for _ in range(8):
             start = time.perf_counter()
-            result = subprocess.run([executable, *args], capture_output=True, env=env)
+            result = subprocess.run([*command_prefix, *args], capture_output=True, env=env)
             samples.append(time.perf_counter() - start)
             assert result.returncode == code
         assert statistics.median(samples[1:]) < 0.150, (args, samples)
