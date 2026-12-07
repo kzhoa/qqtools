@@ -325,7 +325,8 @@ def test_attempts_page_in_numeric_order_and_show_reads_only_selected_attempt(
     # A valid Attempt payload at the requested path must still identify that path.
     mismatched_attempt = read_json(attempt_path(cfg.shared_root, task_id, 10))
     mismatched_attempt["attempt"]["attempt_number"] = 9
-    atomic_replace(attempt_path(cfg.shared_root, task_id, 10), mismatched_attempt)
+    # Simulate external corruption. The production writer rejects mismatched record numbers.
+    attempt_path(cfg.shared_root, task_id, 10).write_text(json.dumps(mismatched_attempt), encoding="utf-8")
     with pytest.raises(ValueError, match="identity"):
         plumbing_commands.show_task_attempt(cfg, task_id, 10)
     _write_attempt(cfg, task_id, 10)
@@ -370,14 +371,15 @@ def test_attempts_page_in_numeric_order_and_show_reads_only_selected_attempt(
     )
     assert human_exit_code == 0
     assert "Continue with:" in attempts_human
-    continue_line = next(line for line in attempts_human.splitlines() if line.startswith("Continue with:"))
-    _assert_cli_command_parses(continue_line.removeprefix("Continue with:").strip())
+    continuation = attempts_human.partition("Continue with:")[2].strip()
+    _assert_cli_command_parses(continuation)
     show_cmds = [
         line[line.index("qexp task attempt show ") :].strip()
         for line in attempts_human.splitlines()
         if "qexp task attempt show " in line
     ]
-    assert len(show_cmds) == 2
+    assert len(show_cmds) == 1
+    assert f"Next: {show_cmds[0]}" in attempts_human
     for cmd in show_cmds:
         _assert_cli_command_parses(cmd)
 

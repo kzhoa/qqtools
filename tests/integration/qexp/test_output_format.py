@@ -337,7 +337,7 @@ def test_group_human_outputs_project_summary_and_operation_context(tmp_path: Pat
 
     assert main([*_base_args(cfg), "group", "show", "demo"]) == 0
     show = capsys.readouterr().out
-    assert "Workers: gpu-1=active" in show
+    assert "Workers: gpu-1\n" in show
     assert "added_by_operation" not in show
 
     assert main([*_base_args(cfg), "group", "pause", "demo"]) == 0
@@ -640,11 +640,12 @@ def test_group_and_machine_human_output_do_not_query_task_history_for_presentati
     assert "demo" in group_list
     assert main([*base, "group", "show", "demo"]) == 0
     group_show = capsys.readouterr().out
-    assert "Task summary: -" in group_show
-    assert "Queue summary: -" in group_show
+    assert "Task summary: —" in group_show
+    assert "Queue summary: —" in group_show
     assert main([*base, "machine", "list"]) == 0
     machines = capsys.readouterr().out
-    assert machines == "No results.\n" or "Task summary" in machines.splitlines()[0]
+    assert "gpu-1" in machines
+    assert "Task summary" not in machines.splitlines()[0]
 
 
 @pytest.mark.parametrize(

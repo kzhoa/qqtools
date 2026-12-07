@@ -26,6 +26,16 @@ class ProjectPresentationState:
         self.is_presented = True
 
 
+def implicit_project_directory() -> str | None:
+    """Resolve an ordinary argument-free invocation for human follow-up commands."""
+    from ..commands.context import ProjectSelectionError, resolve_project
+
+    try:
+        return str(resolve_project().shared_root.parent)
+    except (ProjectSelectionError, OSError, RuntimeError):
+        return None
+
+
 def encode_display_text(value: str) -> str:
     """Escape control characters so displayed text stays on one physical line."""
     if not isinstance(value, str):

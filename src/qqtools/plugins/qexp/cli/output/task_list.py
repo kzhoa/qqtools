@@ -3,11 +3,20 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 
 from ...task_list_fields import FIELD_HEADINGS
-from .primitives import _EM_DASH, _display_width, _pad, _parse_iso_timestamp, _sanitize, _truncate_text, _wrap_text
+from .primitives import (
+    _EM_DASH,
+    _display_width,
+    _pad,
+    _parse_iso_timestamp,
+    _sanitize,
+    _truncate_text,
+    _wrap_text,
+    format_continuation,
+)
 from .readiness import task_readiness_fields
 from .style import state_ansi, style_dim, style_key_value_line, style_padded_state, style_text
 
@@ -435,7 +444,7 @@ def _value_for_field(
     if field_name == "requested-gpus":
         return _human(row.get("gpus", row.get("requested_gpus")))
     if field_name == "group":
-        return _human(row.get("group", row.get("group_name")))
+        return _text_field(row.get("group", row.get("group_name")), 24, context)
     if field_name == "home":
         return _human(row.get("home_machine"))
     if field_name == "queue":
@@ -531,38 +540,6 @@ def _render_plain_table(fields: tuple[str, ...], rows: Sequence[_RenderedRow], *
     return "\n".join(lines)
 
 
-def _render_wrapped_table(
-    fields: tuple[str, ...], rows: Sequence[_RenderedRow], widths: Sequence[int], *, color: bool = False
-) -> str:
-    headers = [FIELD_HEADINGS.get(field_name, field_name) for field_name in fields]
-    wrapped_headers = [_wrap_text(header, widths[index]) for index, header in enumerate(headers)]
-    lines = [
-        "  ".join(
-            _pad(parts[line] if line < len(parts) else "", widths[index]) for index, parts in enumerate(wrapped_headers)
-        ).rstrip()
-        for line in range(max(map(len, wrapped_headers)))
-    ]
-    divider = "  ".join("-" * widths[index] for index in range(len(headers))).rstrip()
-    lines.append(style_dim(divider, color=True) if color else divider)
-    state_indices = {index for index, field_name in enumerate(fields) if field_name == "state"}
-    for row in rows:
-        wrapped: list[list[str]] = []
-        for index, value in enumerate(row.values):
-            wrapped.append(_identity_lines(row, widths[index]) if index == 0 else _wrap_text(value, widths[index]))
-        height = max(len(value) for value in wrapped)
-        for line_index in range(height):
-            cells: list[str] = []
-            for index in range(len(wrapped)):
-                cell_value = wrapped[index][line_index] if line_index < len(wrapped[index]) else ""
-                if color and index in state_indices and cell_value:
-                    cells.append(style_padded_state(cell_value, widths[index], color=True))
-                else:
-                    cells.append(_pad(cell_value, widths[index]))
-            lines.append("  ".join(cells).rstrip())
-        lines.extend(_continuation_lines(row, _table_width(widths)))
-    return "\n".join(lines)
-
-
 def _render_blocks(
     fields: tuple[str, ...], rows: Sequence[_RenderedRow], terminal_width: int, *, color: bool = False
 ) -> str:
@@ -591,6 +568,8 @@ def _render_table_or_blocks(
 ) -> str:
     if not rows:
         return "No Tasks."
+    if terminal_width and 0 < terminal_width < 90:
+        return _render_blocks(fields, rows, terminal_width, color=color)
     if terminal_width is None or terminal_width < 1:
         return _render_plain_table(fields, rows, color=color)
     headers = [FIELD_HEADINGS.get(field_name, field_name) for field_name in fields]
@@ -598,17 +577,23 @@ def _render_table_or_blocks(
     for row in rows:
         for index, value in enumerate(row.values):
             widths[index] = max(widths[index], _display_width(value))
-    widths[0] = min(widths[0], terminal_width)
-    minimums = [min(12, width) for width in widths]
-    while _table_width(widths) > terminal_width:
-        candidates = [index for index in range(1, len(widths)) if widths[index] > minimums[index]]
-        if not candidates:
-            break
-        index = max(candidates, key=lambda item: widths[item])
-        widths[index] -= 1
-    if _table_width(widths) > terminal_width:
+    # Keep the identity intact. Use cards when even the minimum table cannot fit.
+    minimums = [
+        (_display_width(header) if field in {"name", "group", "reason"} else width)
+        for field, header, width in zip(fields, headers, widths, strict=True)
+    ]
+    if _table_width(minimums) > terminal_width:
         return _render_blocks(fields, rows, terminal_width, color=color)
-    return _render_wrapped_table(fields, rows, widths, color=color)
+    while _table_width(widths) > terminal_width:
+        index = max(range(len(widths)), key=lambda i: widths[i] - minimums[i])
+        widths[index] -= 1
+    fitted = [
+        replace(
+            row, values=tuple(_truncate_text(value, width)[0] for value, width in zip(row.values, widths, strict=True))
+        )
+        for row in rows
+    ]
+    return _render_plain_table(fields, fitted, color=color)
 
 
 def _footer(context: _RenderContext, *, color: bool = False) -> list[str]:
@@ -636,6 +621,8 @@ def render_task_list(tasks: Sequence[Mapping[str, object]], presentation: Mappin
     )
     color = bool(presentation.get("color", False))
     context = _RenderContext(presentation)
+    if presentation.get("view") == "progress" and all(_reporting_policy(row, context) != "enabled" for row in tasks):
+        fields = tuple(f for f in fields if f != "overall-progress")
     rows = _render_rows(tasks, fields, context)
     if "report-age" in fields:
         context.add_note("report_age", "Report age: since agent acceptance; not a heartbeat.")
@@ -662,7 +649,7 @@ def render_task_page(page: Mapping[str, object], presentation: Mapping[str, obje
         lines.append("End of results.")
     command = presentation.get("continuation_command")
     if command is not None:
-        lines.append(style_key_value_line(f"Continue with: {_human(command)}", color=color))
+        lines.append(style_key_value_line(format_continuation(command), color=color))
     return "\n".join(lines)
 
 

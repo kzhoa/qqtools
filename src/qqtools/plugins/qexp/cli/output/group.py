@@ -19,6 +19,7 @@ from .primitives import (
     _table,
     _task_summary,
     _value,
+    format_continuation,
 )
 
 _MAX_GROUP_PROGRESS_POLICY_REVISION = (1 << 63) - 1
@@ -90,21 +91,23 @@ def _group_values(result: Mapping[str, Any], presentation: Mapping[str, object])
     worker_set = group.get("worker_set", {})
     workers = (
         ", ".join(
-            f"{machine}={worker.get('state')}"
+            (f"{machine}={worker.get('state')}" if worker.get("state") not in {None, "active"} else machine)
             for machine, worker in sorted(worker_set.items())
             if isinstance(worker, Mapping)
         )
         if isinstance(worker_set, Mapping)
         else None
     )
+    if isinstance(worker_set, Mapping) and not worker_set:
+        workers = "none"
     raw_tasks = result.get("tasks")
     if isinstance(raw_tasks, Sequence) and not isinstance(raw_tasks, (str, bytes)):
         task_values = [item for item in raw_tasks if isinstance(item, Mapping)]
         task_summary = _task_summary(task_values, group=name)
         queue_summary = _queue_summary(task_values, name)
     else:
-        task_summary = result.get("task_summary", "-")
-        queue_summary = result.get("queue_summary", "-")
+        task_summary = result.get("task_summary", "—")
+        queue_summary = result.get("queue_summary", "—")
     return (
         name,
         group.get("dispatch_state"),
@@ -138,6 +141,8 @@ def _render_group_list(result: Mapping[str, Any], presentation: Mapping[str, obj
     rendered = _table(
         ("Group", "Dispatch", "Workers", "Task summary", "Control operation", "Reason"),
         rows,
+        prune_empty=True,
+        value_formatter=lambda v: "—" if v is None or v == "-" else _value(v),
         empty_message="No Groups matched in this slice." if has_more else "No Groups.",
     )
     lines = [rendered]
@@ -145,7 +150,7 @@ def _render_group_list(result: Mapping[str, Any], presentation: Mapping[str, obj
         lines.append(f"Stop reason: {result['stop_reason']}")
     command = presentation.get("continuation_command")
     if command is not None:
-        lines.append(f"Continue with: {_value(command)}")
+        lines.append(format_continuation(command))
     return "\n".join(lines)
 
 

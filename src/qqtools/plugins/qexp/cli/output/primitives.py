@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import math
+import os
+import shlex
 import unicodedata
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
@@ -215,6 +217,101 @@ def _value(value: Any) -> str:
     return str(value)
 
 
+def _scoped_action(action: Sequence[str], presentation: Mapping[str, object], project: str | None) -> list[str]:
+    argv = list(action)
+    end = argv.index("--") if "--" in argv else len(argv)
+    options = argv[:end]
+    if "--project" in options:
+        index = options.index("--project")
+        target = argv[index + 1]
+        # Admin actions can require an explicit locator or use a Project ID as their selector.
+        if "admin" not in options and target.removesuffix("/.qexp") == presentation.get("implicit_directory"):
+            del argv[index : index + 2]
+    elif project and project.removesuffix("/.qexp") != presentation.get("implicit_directory"):
+        argv[end:end] = ["--project", project]
+    return argv
+
+
+def _shell_command(argv: Sequence[str]) -> str:
+    words = ["qexp"]
+    for value in argv:
+        if value.isprintable() or not value:
+            words.append(shlex.quote(value))
+            continue
+        # Only directory locators can carry control bytes in generated qexp actions.
+        # POSIX command substitution strips trailing newlines, so append /. in that case.
+        encoded = "".join(f"\\0{byte:03o}" for byte in os.fsencode(value))
+        fmt = "%b/." if value.endswith("\n") else "%b"
+        words.append(f'"$(printf {fmt} {shlex.quote(encoded)})"')
+    return " ".join(words)
+
+
+def format_action(action: Sequence[str], presentation: Mapping[str, object], *, project: str | None = None) -> str:
+    """Render a shell-copyable command for the selected Project."""
+    return _shell_command(_scoped_action(action, presentation, project))
+
+
+def _action_identity(action: Sequence[str]) -> tuple[tuple[str, ...], tuple[tuple[str, str], ...]]:
+    """Compare operands and normalized switches of generated qexp actions."""
+    argv = iter(action)
+    operands = []
+    options = []
+    aliases = {"-p": "--project", "-n": "--tail", "-f": "--follow"}
+    for token in argv:
+        if token == "--":
+            operands.extend(argv)
+            break
+        if not token.startswith("-"):
+            operands.append(token)
+            continue
+        flag, sep, value = token.partition("=")
+        flag = aliases.get(flag, flag)
+        if not sep and flag in {"--project", "--tail", "--machine-runtime-root", "--attempt", "--view", "--format"}:
+            value = next(argv)
+        options.append((flag, value))
+    return tuple(operands), tuple(sorted(options))
+
+
+def format_next(
+    candidates: Sequence[Sequence[str]],
+    *,
+    current: Sequence[str],
+    presentation: Mapping[str, object],
+    project: str | None = None,
+) -> str:
+    """Filter canonical actions after resolving their Project locators."""
+    seen = {_action_identity(_scoped_action(current, presentation, project))}
+    commands = []
+    for candidate in candidates:
+        argv = _scoped_action(candidate, presentation, project)
+        identity = _action_identity(argv)
+        if identity in seen:
+            continue
+        seen.add(identity)
+        commands.append(_shell_command(argv))
+        if len(commands) == 2:
+            break
+    return "Next: " + "  |  ".join(commands) if commands else ""
+
+
+def task_action(command: str, task_id: str, *options: str) -> tuple[str, ...]:
+    if task_id.startswith("-"):
+        return (command, *options, "--", task_id)
+    return (command, task_id, *options)
+
+
+def format_continuation(command: object, width: int = 120) -> str:
+    text = str(command)
+    if _display_width("Continue with: " + text) <= width:
+        return "Continue with: " + text
+    return "Continue with:\n  " + text
+
+
+def format_task_chip(task_id: object) -> str:
+    text = _sanitize(task_id)
+    return "…" + text[-10:] if len(text) > 11 else text
+
+
 def _present(value: Any) -> bool:
     """Return whether a value carries a useful human-facing fact.
 
@@ -232,12 +329,24 @@ def _table(
     *,
     empty_message: str = "No results.",
     value_formatter: Callable[[Any], str] = _value,
+    prune_empty: bool = False,
+    card_width: int | None = None,
     column_limits: Sequence[int | None] | None = None,
     cell_styler: Callable[[int, str, str], str] | None = None,
     divider_styler: Callable[[str], str] | None = None,
 ) -> str:
     if not rows:
         return empty_message
+    if prune_empty:
+        indices = [
+            i
+            for i in range(len(headers))
+            if i == 0 or any(_present(row[i]) and row[i] not in ("-", "—") for row in rows)
+        ]
+        if column_limits is not None:
+            column_limits = [column_limits[i] for i in indices if i < len(column_limits)]
+        headers = [headers[i] for i in indices]
+        rows = [[row[i] for i in indices] for row in rows]
     text_rows: list[list[str]] = []
     for row in rows:
         formatted = [value_formatter(value) for value in row]
@@ -247,14 +356,13 @@ def _table(
                 if limit is not None:
                     formatted[index], _ = _truncate_text(cell, limit)
         text_rows.append(formatted)
-    widths = [_display_width(header) for header in headers]
-    for row in text_rows:
-        for index, value in enumerate(row):
-            widths[index] = max(widths[index], _display_width(value))
-    if column_limits is not None:
-        for index, limit in enumerate(column_limits):
-            if index < len(widths) and limit is not None:
-                widths[index] = min(limit, widths[index])
+    widths = [
+        max(_display_width(header), *(_display_width(row[i]) for row in text_rows)) for i, header in enumerate(headers)
+    ]
+    if card_width is not None and (card_width < 90 or sum(widths) + 2 * (len(headers) - 1) > card_width):
+        return "\n\n".join(
+            "\n".join(f"{label}: {value}" for label, value in zip(headers, row, strict=True)) for row in text_rows
+        )
 
     def render_plain(row: Sequence[str]) -> str:
         return "  ".join(_pad(value, widths[index]) for index, value in enumerate(row)).rstrip()

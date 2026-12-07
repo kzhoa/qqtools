@@ -24,6 +24,8 @@ from .primitives import (
     _section,
     _sequence,
     _table,
+    format_continuation,
+    format_next,
 )
 from .style import style_dim, style_key_value_line, style_lines, style_padded_state
 
@@ -187,8 +189,6 @@ def _render_task_attempts(result: Mapping[str, Any], presentation: Mapping[str, 
                 item.get("wrapper_pid"),
                 item.get("exit_code"),
                 _attempt_elapsed(item, now=obs_now),
-                item["log_path"],
-                item["show_command"],
             )
         )
     cell_styler = (
@@ -198,7 +198,7 @@ def _render_task_attempts(result: Mapping[str, Any], presentation: Mapping[str, 
     )
     divider_styler = (lambda line: style_dim(line, color=True)) if color else None
     table = _table(
-        ("#", "Attempt ID", "State", "Machine", "Res", "PID", "Exit", "Elapsed", "Log", "Show"),
+        ("#", "Attempt ID", "State", "Machine", "Res", "PID", "Exit", "Elapsed"),
         rows,
         empty_message=f"No Attempts recorded for Task {_sanitize(result['task_id'])}.",
         value_formatter=lambda value: _sanitize(value, empty=_EM_DASH),
@@ -206,9 +206,20 @@ def _render_task_attempts(result: Mapping[str, Any], presentation: Mapping[str, 
         divider_styler=divider_styler,
     )
     lines = [table]
+    if items:
+        task_id = result["task_id"]
+        operand = ("--", task_id) if task_id.startswith("-") else (task_id,)
+        lines.append(
+            format_next(
+                [("task", "attempt", "show", *operand, str(items[0]["attempt_number"]))],
+                current=("task", "attempts", *operand),
+                presentation=presentation,
+                project=result.get("project_root"),
+            )
+        )
     command = presentation.get("continuation_command")
     if command is not None:
-        lines.append(style_key_value_line(f"Continue with: {_sanitize(command)}", color=color))
+        lines.append(style_key_value_line(format_continuation(command), color=color))
     return "\n".join(lines)
 
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import os
 import shlex
+import shutil
 import sys
 import time
 from collections.abc import Callable
@@ -13,6 +14,7 @@ from typing import Any
 
 from .. import observer
 from ..activation import ensure_local_agent_active
+from ..agent.config import load_agent_config
 from ..agent.context import ExecutionContext, MachineRuntime
 from ..commands import logs as log_commands
 from ..commands import notifications as notification_commands
@@ -43,8 +45,9 @@ from .naming import derive_task_name
 from .notification_handlers import _webhook_input
 from .outcome import CommandOutcome
 from .output import CliOutput, OutputKind, render
-from .output.primitives import _sanitize
+from .output.primitives import _sanitize, format_action, task_action
 from .output.style import should_use_color
+from .project_presentation import implicit_project_directory
 from .submission import SubmissionInputError, dispatch_submission
 from .target_resolver import PHASE_HANDLES, resolve_target
 
@@ -87,7 +90,10 @@ def _watch_ps_loop(
     args: argparse.Namespace,
     runtime: MachineRuntime,
     cfg: RootConfig | None,
+    project_line: str | None = None,
+    on_project_presented: Callable[[], None] | None = None,
 ) -> CommandOutcome:
+    implicit_directory = implicit_project_directory()
     interval = _parse_positive_interval(getattr(args, "interval", None))
     all_projects = bool(getattr(args, "all", False))
     details = bool(getattr(args, "details", False))
@@ -106,7 +112,14 @@ def _watch_ps_loop(
                 cursor=cursor,
             )
             continuation_command = _ps_continuation(args, payload.get("next_cursor"))
-            presentation: dict[str, object] = {"color": color, "details": details}
+            presentation: dict[str, object] = {
+                "color": color,
+                "details": details,
+                "project_line": project_line,
+                "implicit_directory": implicit_directory,
+            }
+            if is_tty:
+                presentation["terminal_width"] = shutil.get_terminal_size().columns
             if continuation_command is not None:
                 presentation["continuation_command"] = continuation_command
             frame = render(CliOutput(OutputKind.SUMMARY, payload, presentation), "human")
@@ -120,6 +133,8 @@ def _watch_ps_loop(
                     sys.stdout.write("\n---\n")
                 sys.stdout.write(frame + "\n")
                 sys.stdout.flush()
+            if not rendered_first and on_project_presented is not None:
+                on_project_presented()
             rendered_first = True
             time.sleep(interval)
     except KeyboardInterrupt:
@@ -342,7 +357,8 @@ def dispatch_porcelain_local(handler: str, args: argparse.Namespace) -> CommandO
     runtime = MachineRuntime(getattr(args, "machine_runtime_root", None))
     if handler in PORCELAIN_LOCAL_HANDLERS:
         try:
-            runtime.require_initialized()
+            runtime.require_identity()
+            machine_config = load_agent_config(runtime, require_initialized=True)
         except (ValueError, RuntimeError, OSError) as exc:
             raise CliOperationalError(str(exc)) from exc
     if handler == "porcelain_gpus":
@@ -365,7 +381,7 @@ def dispatch_porcelain_local(handler: str, args: argparse.Namespace) -> CommandO
             action = "updated"
         result["machine_runtime_root"] = str(runtime.root)
         result["action"] = action
-        return CommandOutcome(0, CliOutput(OutputKind.GPU_POLICY, result))
+        return CommandOutcome(0, CliOutput(OutputKind.GPU_POLICY, result, {"machine_name": machine_config.name}))
 
     if handler == "porcelain_cpus":
         capacity_argument = getattr(args, "capacity", None)
@@ -390,6 +406,7 @@ def dispatch_porcelain_local(handler: str, args: argparse.Namespace) -> CommandO
                     "cpu_lane": policy.to_dict,
                     "action": action,
                 },
+                {"machine_name": machine_config.name},
             ),
         )
 
@@ -498,18 +515,22 @@ def dispatch_porcelain_project(
 
     if handler == "porcelain_ps":
         if getattr(args, "watch", False):
-            return _watch_ps_loop(args, runtime, cfg)
+            return _watch_ps_loop(args, runtime, cfg, project_line, on_project_presented)
         try:
             payload = build_ps_summary(runtime, cfg=cfg, all_projects=False)
         except ValueError as exc:
             raise CliUsageError(str(exc)) from exc
         return CommandOutcome(
             0,
-            CliOutput(OutputKind.SUMMARY, payload, {"details": bool(getattr(args, "details", False))}),
+            CliOutput(
+                OutputKind.SUMMARY,
+                payload,
+                {"project_line": project_line, "details": bool(getattr(args, "details", False))},
+            ),
         )
 
     if handler == "porcelain_top":
-        return _watch_ps_loop(args, runtime, cfg)
+        return _watch_ps_loop(args, runtime, cfg, project_line, on_project_presented)
 
     if handler == "porcelain_run":
         return dispatch_submission(args, cfg, execution_context, porcelain_run=True)
@@ -550,7 +571,13 @@ def dispatch_porcelain_project(
             raise CliOperationalError(
                 str(exc),
                 code=exc.code,
-                next_action=shlex.join(["qexp", "show", task_id, "--details", "--project", str(cfg.project_root)]),
+                next_action=shlex.join(["qexp", "show", task_id, "--details", "--project", str(cfg.project_root)])
+                if args.format == "json"
+                else format_action(
+                    task_action("show", task_id, "--details"),
+                    presentation={"implicit_directory": implicit_project_directory()},
+                    project=str(cfg.project_root),
+                ),
             ) from exc
 
     if handler == "porcelain_show":
@@ -699,7 +726,7 @@ def dispatch_porcelain_project(
                 timeout_seconds=timeout_seconds,
                 poll_interval_seconds=poll_interval,
             )
-            return CommandOutcome(code, CliOutput(OutputKind.TASK_WAIT, result))
+            return CommandOutcome(code, CliOutput(OutputKind.TASK_WAIT, result, {"porcelain": True}))
 
         resolved_ids: list[str] = []
         if group_name is not None:

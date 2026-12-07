@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shlex
 from collections.abc import Mapping, Sequence
 from textwrap import fill
 from typing import Any
@@ -19,6 +20,8 @@ from .primitives import (
     _sequence,
     _table,
     _task_summary,
+    _value,
+    format_action,
 )
 from .readiness import project_readiness_fields
 
@@ -80,6 +83,8 @@ def _render_machines(result: Any, _presentation: Mapping[str, object]) -> str:
             "Reason",
         ),
         [_machine_values(item) for item in machines],
+        prune_empty=True,
+        value_formatter=lambda v: "—" if v is None else _value(v),
         empty_message="No Machines.",
     )
 
@@ -122,7 +127,7 @@ def _scheduler_scope(identity: Mapping[str, Any]) -> str | None:
     return "; ".join(scope) if scope else None
 
 
-def _scheduler_finding_text(item: Any) -> str | None:
+def _scheduler_finding_text(item: Any, *, details: bool = True) -> str | None:
     if not isinstance(item, Mapping):
         return None
     identity = item.get("identity")
@@ -133,7 +138,7 @@ def _scheduler_finding_text(item: Any) -> str | None:
     if reason is None:
         return None
     fields = [reason]
-    scope = _scheduler_scope(identity)
+    scope = _scheduler_scope(identity if details else {**identity, "project_id": None})
     if scope:
         fields.append(scope)
     observed_at = item.get("last_observed_at") or item.get("observed_at") or item.get("first_observed_at")
@@ -212,14 +217,14 @@ def _render_prelaunch_claim(claim: Mapping[str, Any], primary_command: str | Non
     return evidence
 
 
-def _render_snapshot_warning(warning: Mapping[str, Any]) -> str:
+def _render_snapshot_warning(warning: Mapping[str, Any], *, details_enabled: bool) -> str:
     machine = encode_display_text(warning["machine_name"])
     failures = warning.get("consecutive_failures")
     failure_reason = _status_reason(warning.get("publication_failure_reason"))
     details = _section(
         "Project snapshot publication overdue",
         (
-            ("Binding", f"{machine}, generation {warning['registration_generation']}"),
+            ("Binding", f"{machine}, generation {warning['registration_generation']}" if details_enabled else machine),
             ("Last successful publication", warning.get("last_success_at") or "unknown"),
             ("Publication age", _status_age(warning.get("age_seconds"))),
             ("Publication stage", _status_reason(warning.get("publication_stage"))),
@@ -260,6 +265,9 @@ def _render_status(result: Mapping[str, Any], presentation: Mapping[str, object]
     primary = result.get("primary_action")
     primary_command = primary["command"] if primary is not None else None
 
+    displayed_command = primary_command
+    if primary_command and primary_command.startswith("qexp "):
+        displayed_command = format_action(shlex.split(primary_command)[1:], presentation)
     project_line = presentation.get("project_line")
     implicit = presentation.get("implicit_project") is True and isinstance(project_line, str)
     if implicit:
@@ -379,14 +387,14 @@ def _render_status(result: Mapping[str, Any], presentation: Mapping[str, object]
         sections = ["\n".join([*lines, *evidence])]
     else:
         explanation = fill(primary["explanation"], width=80, break_long_words=False, break_on_hyphens=False)
-        sections = ["\n".join(lines), f"Next: {primary_command}\n{explanation}", "\n".join(evidence)]
+        sections = ["\n".join(lines), f"Next: {displayed_command}\n{explanation}", "\n".join(evidence)]
     if takeover is not None:
         if takeover["operation_status_command"] == primary_command:
             takeover = {**takeover, "operation_status_command": None}
         sections.append(_render_status_takeover(takeover))
     sections.extend(_render_prelaunch_claim(claim, primary_command) for claim in result.get("prelaunch_claims", ()))
     if snapshot_warning is not None:
-        sections.append(_render_snapshot_warning(snapshot_warning))
+        sections.append(_render_snapshot_warning(snapshot_warning, details_enabled=bool(presentation.get("details"))))
 
     repair_preview = None
     if isinstance(recovery, Mapping) and recovery.get("state") in {
@@ -444,11 +452,28 @@ def _render_status(result: Mapping[str, Any], presentation: Mapping[str, object]
             if isinstance(samples, Sequence) and not isinstance(samples, (str, bytes))
             else ()
         )
+        if snapshot_warning is not None:
+            bounded_samples = [
+                item
+                for item in bounded_samples
+                if not (
+                    isinstance(item, Mapping)
+                    and not presentation.get("details")
+                    and isinstance(identity := item.get("identity"), Mapping)
+                    and presentation.get("snapshot_warning_instance") is not None
+                    and identity.get("target_id") == presentation["snapshot_warning_instance"]
+                    and identity.get("reason_code") == "project_snapshot_overdue"
+                    and all(
+                        snapshot_warning.get(key) and snapshot_warning[key] == identity.get(key)
+                        for key in ("project_id", "runtime_id", "registration_generation")
+                    )
+                )
+            ]
         if scheduler.get("status") != "unavailable" or active_count is not None:
             diagnostic_fields.append(("Active findings", active_count))
             diagnostic_fields.append(("Displayed findings", len(bounded_samples)))
         for index, item in enumerate(bounded_samples, 1):
-            finding = _scheduler_finding_text(item)
+            finding = _scheduler_finding_text(item, details=bool(presentation.get("details")))
             if finding:
                 diagnostic_fields.append((f"Finding {index}", finding))
         if scheduler.get("truncated") is True:
@@ -468,7 +493,8 @@ def _render_status(result: Mapping[str, Any], presentation: Mapping[str, object]
             if participation_state in {"unregistered", "inventory_only"}:
                 labels[0] = "To run Tasks on this machine"
             sections.append(_section("Next actions", tuple(zip(labels, actions, strict=True))))
-    sections.append(_details((("Project takeover preview help", result.get("takeover_preview_help")),)))
+    if takeover is not None or presentation.get("details"):
+        sections.append(_details((("Project takeover preview help", result.get("takeover_preview_help")),)))
     return "\n\n".join(section for section in sections if section)
 
 

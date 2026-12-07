@@ -28,10 +28,6 @@ _FALLBACK_SCAN_LIMIT = 200
 _PICKER_LIMIT = 20
 
 
-def _short_id(task_id: str) -> str:
-    return task_id[:6] if len(task_id) > 6 else task_id
-
-
 def _task_age(created_at: object) -> str:
     parsed = _parse_iso_timestamp(created_at)
     if parsed is None:
@@ -120,8 +116,7 @@ def _prompt_candidate_picker(
     err_stream.write(f"Multiple Tasks match {query!r}:\n")
     for idx, row in enumerate(rows, start=1):
         err_stream.write(
-            f"  {idx}) {_short_id(row['task_id'])}  {_sanitize(row['name'])}  "
-            f"{_sanitize(row['state'])}  {_sanitize(row['age'])}  ({row['task_id']})\n"
+            f"  {idx}) {row['task_id']}  {_sanitize(row['name'])}  {_sanitize(row['state'])}  {_sanitize(row['age'])}\n"
         )
     prompt = f"Select [1-{len(rows)}] (default 1): "
     if prompt_fn is not None:

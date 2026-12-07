@@ -156,7 +156,6 @@ shared directory `/shared/proj` (not yet initialized).
   - Single `Project:` header (not duplicated on stdout and stderr), machine/agent state, GPU/CPU occupancy, accurate active summary, and the running Task row with a copyable ID.
 - **Decides:** Leave it running, stream logs with `qexp logs @last -f`, or inspect details with `qexp show @last`.
 - **Failure branch:** Run outside `/shared/proj` without `use` -> prints `Project is required` and `Next: cd <project>  |  qexp use <project>`.
-- **Observed baseline gap:** `ps` prints `Project:` twice (stdout + stderr) and slices the Task ID to 6 characters.
 
 **S1 Metrics (baseline vs. target):**
 - Mandatory steps: 5 (init, project init, project register, run, ps) — justified by separation of machine identity, shared truth, and local enrollment.
@@ -204,7 +203,6 @@ active local agent on `g3`.
   - `Next: qexp logs <task_id> --tail 100  |  qexp retry <task_id>`
 - **Decides:** Fix code/config and retry, or inspect more logs.
 - **Failure branch:** Log file missing -> states log is unavailable and prints `Next: qexp show <task_id> --details`.
-- **Observed baseline gap:** Current `why` slices Task ID to 6 chars, repeats `--project <abs-path>` in `Next:`, and suggests Plumbing `task attempts` instead of `retry` for failed Tasks.
 
 #### Step 5: Retry the failed Task
 - **Intent:** Re-run the Task after fixing the issue.
@@ -250,7 +248,6 @@ or `blocked`.
   - `Next:` tailored to the finding (e.g., `qexp agent start` if stopped, `qexp agent status --details` if snapshot is overdue).
 - **Decides:** Start/restart the agent, or drill into agent diagnostics (`--details` / Plumbing).
 - **Failure branch:** Machine identity missing or damaged -> directs user to `qexp init --machine NAME` (if fresh) or `qexp admin check --identity` (if damaged).
-- **Observed baseline gap:** Current `status` prints 25+ lines of Tier-3 diagnostics, repeats overdue findings, and prints `admin takeover --help` even on a healthy registration.
 
 #### Step 4: Remediate and verify
 - **Intent:** Restore scheduling and confirm Tasks begin running.
@@ -426,8 +423,10 @@ Rules:
 
 ### 6.2 Human Output Rules
 
-1. **Project identity once:** On a terminal, Project identity appears at most once per invocation
-   across stdout and stderr combined. Raw streams (`logs`, `-q`) never emit `Project:` on stdout.
+1. **Project identity once:** Single-Project human `ps`, `ps --watch` and `top` integrate the
+   selection line and source suffix on stdout, once per visible frame, including redirected output.
+   Failures before the first flushed frame use stderr. Finite JSON keeps its stderr notice.
+   Raw streams (`logs`, `-q`) never emit `Project:` on stdout.
 2. **Copyable Task IDs:** Always print the full Task ID anywhere an ID is presented as copyable
    (single-Task headers, tables, diagnostics, and `Next:` hints). Never slice Task IDs to a fixed
    length (such as `[:6]`) or emit unverified short prefixes. When terminal width is tight, wrap or
@@ -441,6 +440,7 @@ Rules:
    Never recommend an action semantically equivalent to the current invocation (progressive
    drill-downs such as `show X` -> `show X --details` or `logs X --tail 50` -> `logs X -f` remain
    allowed).
+   Commands requiring an explicit Project keep their locator.
 4. **Honest placeholders:** Use `—` (em-dash) for *unknown or not applicable*. State known zeros
    or empty sets explicitly (`0 free`, `none`, `0/2`). Never conflate "known zero" with "stale or
    unknown".

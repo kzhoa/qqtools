@@ -493,7 +493,12 @@ def _render_context(result: Mapping[str, Any], _presentation: Mapping[str, objec
     if action == "cleared":
         state = "cleared" if result.get("changed", False) else "already clear"
         return _details((("Context", state),))
-    return f"shared_root: {result.get('shared_root') or '<not set>'}"
+    root = result.get("shared_root")
+    return (
+        f"Saved Project: {encode_display_text(str(root).removesuffix('/.qexp'))}"
+        if root
+        else "Saved Project: none (cwd discovery applies inside a Project)"
+    )
 
 
 def _validate_machine_init(result: Any) -> None:

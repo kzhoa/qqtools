@@ -2234,7 +2234,9 @@ directory, manifest directory, and saved-context selection append `(from $QEXP_S
 `(from parent directory)`, `(from manifest directory)`, or the home-abbreviated context-file path.
 Discovery in invocation cwd itself has no suffix. The default channel is stderr so finite JSON,
 quiet IDs, and application-log stdout retain their existing byte contracts. Human status and Task
-watch use their integrated Project fields instead. Explicit selection adds no default notice;
+watch use integrated Project fields. Single-Project human `ps`, `ps --watch`, and `top` integrate
+the full selection line on stdout, including redirected output. Continuous dashboards show it
+once per visible frame. A failure before the first flushed frame reports it on stderr. Explicit selection adds no default notice;
 machine/global, multi-Project, setup, inventory, saved-context management, help, syntax-error, and
 pre-selection failure paths do not perform discovery merely to print one.
 
@@ -3086,7 +3088,13 @@ The flat `logs` command, `task log-read`, and the log tail in `why` read regular
 files within the selected Project’s shared `logs/` directory. They reject symlink
 references. Recover authorized standard historical logs with the released 1.3.35 bridge before upgrading.
 
-Passing `--details` on finite human observations (`show`, `ps`, `why`) adds
+Copyable human Task references use the full ID. Non-copyable GPU slot labels may show an
+ellipsis and suffix. Follow-up hints contain at most two distinct actions chosen for the current
+view and Task state. They omit the Project locator only when ordinary selection would resolve
+the same Project from the same directory and environment.
+
+Passing `--details` on finite human observations (`show`, `ps`, `why`, `status`, `agent status`,
+`config show`) and resource shortcuts (`gpus`, `cpus`, including edits) adds
 Plumbing evidence and copyable Plumbing follow-up commands while emitting
 identical finite JSON to non-`--details` calls. Target resolution distinguishes
 read-only lookups (interactive TTY numbered picker for `logs`, `show`, `why`,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import shlex
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from typing import Any
@@ -25,15 +26,14 @@ from .primitives import (
     _section,
     _sequence,
     _table,
+    _truncate_text,
+    format_action,
+    format_continuation,
+    format_next,
+    format_task_chip,
+    task_action,
 )
 from .style import style_dim, style_key_value_line, style_lines, style_padded_state
-
-
-def _short_id(task_id: object) -> str:
-    text = _sanitize(task_id)
-    if text == _EM_DASH:
-        return text
-    return text[:6] if len(text) > 6 else text
 
 
 def _resource_label(lane: object, gpus: object, cpus: object) -> str:
@@ -65,9 +65,16 @@ def _gpu_slots_line(slots: Sequence[Mapping[str, Any]]) -> str:
     for slot in slots:
         gid = slot.get("gpu_id")
         tid = slot.get("task_id")
-        label = _short_id(tid) if _present(tid) else "free"
+        label = format_task_chip(tid) if _present(tid) else "free"
         parts.append(f"[{gid}: {label}]")
     return " ".join(parts)
+
+
+def _machine_resources(machine: Mapping[str, Any]) -> str:
+    if not machine.get("initialized") or machine.get("agent_state") == "unavailable":
+        return f"GPUs:    {_EM_DASH}   CPUs: {_EM_DASH}"
+    cpu = machine.get("cpu_lane") or {}
+    return f"GPUs:    {_gpu_slots_line(machine.get('gpu_slots') or ())}   CPUs: {cpu.get('reserved_slots', _EM_DASH)}/{cpu.get('capacity', _EM_DASH)} used"
 
 
 def _validate_summary(result: Any) -> None:
@@ -93,18 +100,16 @@ def _render_project_summary(
     details: bool,
     color: bool,
     show_machine_header: bool,
+    presentation: Mapping[str, object],
 ) -> str:
     lines: list[str] = []
     m_name = _sanitize(machine.get("machine_name"), empty="uninitialized")
     agent_state = _sanitize(machine.get("agent_state"), empty="unknown")
     proj_root = _sanitize(proj.get("project_root"))
-    lines.append(style_key_value_line(f"Project: {proj_root}  ({m_name} · agent {agent_state})", color=color))
+    lines.append(style_key_value_line(str(presentation.get("project_line") or f"Project: {proj_root}"), color=color))
     if show_machine_header:
-        cpu_lane = machine.get("cpu_lane") if isinstance(machine.get("cpu_lane"), Mapping) else {}
-        gpu_text = _gpu_slots_line(machine.get("gpu_slots") or ())
-        cpu_used = cpu_lane.get("reserved_slots", 0)
-        cpu_cap = cpu_lane.get("capacity", 0)
-        lines.append(style_key_value_line(f"GPUs:    {gpu_text}   CPUs: {cpu_used}/{cpu_cap} used", color=color))
+        lines.append(f"Machine: {m_name} · agent {agent_state}")
+        lines.append(style_key_value_line(_machine_resources(machine), color=color))
 
     status = proj.get("status")
     if status == "unavailable":
@@ -129,14 +134,21 @@ def _render_project_summary(
     rows: list[tuple[Any, ...]] = []
     for task in proj.get("tasks") or ():
         tid = str(task.get("task_id") or "")
+        note = _truncate_text(_sanitize(task.get("note")), 36)[0]
+        if task.get("phase") == "failed":
+            why = format_action(task_action("why", tid), presentation, project=proj["project_root"])
+            code = task.get("exit_code")
+            note = (f"exit {code} · " if code is not None else "") + f"run `{why}`"
+        elif task.get("phase") == "blocked" and task.get("depends_on_task_ids"):
+            note = f"waiting on {task['depends_on_task_ids'][0]}"
         rows.append(
             (
-                tid if details else _short_id(tid),
-                task.get("name"),
-                task.get("phase"),
+                _sanitize(tid),
+                _sanitize(task.get("name")),
+                _sanitize(task.get("phase")),
                 _resource_label(task.get("lane"), task.get("requested_gpus"), task.get("requested_cpus")),
                 _row_elapsed(task, now=obs_now),
-                task.get("note"),
+                note,
             )
         )
     cell_styler = (
@@ -149,8 +161,9 @@ def _render_project_summary(
         ("ID", "NAME", "STATE", "RES", "ELAPSED", "PROGRESS / NOTE"),
         rows,
         empty_message="No Tasks.",
-        value_formatter=lambda value: _sanitize(value, empty=_EM_DASH),
-        column_limits=(None, 28, None, None, None, 44),
+        value_formatter=str,
+        card_width=presentation.get("terminal_width"),
+        column_limits=(None, 28, None, None, None, None),
         cell_styler=cell_styler,
         divider_styler=divider_styler,
     )
@@ -163,7 +176,7 @@ def _render_project_summary(
             )
         )
     if proj.get("continuation_command"):
-        parts.append(style_key_value_line(f"Continue with: {_sanitize(proj['continuation_command'])}", color=color))
+        parts.append(style_key_value_line(format_continuation(proj["continuation_command"]), color=color))
     if details:
         parts.append(
             style_lines(
@@ -171,15 +184,13 @@ def _render_project_summary(
                     (
                         f"Project ID: {_sanitize(proj.get('project_id'))}",
                         f"Shared root: {_sanitize(proj.get('shared_root'))}",
-                        "Next: "
-                        + "   |   ".join(
-                            (
-                                shlex.join(["qexp", "agent", "reservations"]),
-                                shlex.join(
-                                    ["qexp", "admin", "ready", "inspect", "--project", str(proj.get("project_root"))]
-                                ),
-                                shlex.join(["qexp", "project", "binding", "--project", str(proj.get("project_root"))]),
-                            )
+                        format_next(
+                            [
+                                ("agent", "reservations"),
+                                ("admin", "ready", "inspect", "--project", proj["project_root"]),
+                            ],
+                            current=("ps", "--details"),
+                            presentation=presentation,
                         ),
                     )
                 ),
@@ -196,14 +207,9 @@ def _render_summary(result: Mapping[str, Any], presentation: Mapping[str, object
     projects = list(result["projects"])
     if not projects:
         m_name = _sanitize(machine.get("machine_name"), empty="uninitialized")
-        cpu_lane = machine.get("cpu_lane") if isinstance(machine.get("cpu_lane"), Mapping) else {}
         header = [
             style_key_value_line(f"Machine: {m_name} ({_sanitize(machine.get('agent_state'))})", color=color),
-            style_key_value_line(
-                f"GPUs:    {_gpu_slots_line(machine.get('gpu_slots') or ())}   "
-                f"CPUs: {cpu_lane.get('reserved_slots', 0)}/{cpu_lane.get('capacity', 0)} used",
-                color=color,
-            ),
+            style_key_value_line(_machine_resources(machine), color=color),
             "No registered Projects found.",
         ]
         return "\n".join(header)
@@ -215,13 +221,12 @@ def _render_summary(result: Mapping[str, Any], presentation: Mapping[str, object
             details=details,
             color=color,
             show_machine_header=(idx == 0),
+            presentation=presentation,
         )
         for idx, proj in enumerate(projects)
     ]
     if result.get("next_cursor") and presentation.get("continuation_command"):
-        rendered.append(
-            style_key_value_line(f"Continue with: {_sanitize(presentation['continuation_command'])}", color=color)
-        )
+        rendered.append(style_key_value_line(format_continuation(presentation["continuation_command"]), color=color))
     return "\n\n".join(rendered)
 
 
@@ -277,13 +282,18 @@ def _render_task_why(result: Mapping[str, Any], presentation: Mapping[str, objec
         state_summary = f"{phase} ({reason})"
 
     lines = [
-        f"Task:     {task_id if details else _short_id(task_id)} ({name})",
+        f"Task:     {task_id} ({name})",
         f"State:    {state_summary}",
-        f"Command:  {_sanitize(cmd_text)}",
+        f"Command:  {_sanitize(cmd_text) if details else _truncate_text(_sanitize(cmd_text), 70)[0]}",
     ]
     deps = task.get("depends_on_task_ids")
     if isinstance(deps, Sequence) and not isinstance(deps, (str, bytes)) and deps:
-        lines.append(f"Depends:  {_format_bounded_list(deps, limit=10)}")
+        gate = raw_task.get("dependency_gate") or {}
+        reasons = {r["task_id"]: r.get("reason") for r in gate.get("reasons", ())}
+        states = [
+            f"{dep} ({reasons.get(dep, 'succeeded' if gate.get('state') == 'ready' else _EM_DASH)})" for dep in deps
+        ]
+        lines.append(f"Depends:  {_format_bounded_list(states, limit=10)}")
     scheduling = raw_task.get("scheduling_readiness")
     if isinstance(scheduling, Mapping):
         lines.append(f"Ready:    {_sanitize(scheduling.get('summary') or scheduling.get('status'))}")
@@ -326,11 +336,27 @@ def _render_task_why(result: Mapping[str, Any], presentation: Mapping[str, objec
         ]
         blocks.append(style_lines(_section("Plumbing Diagnostics", tuple(detail_pairs)), color=color))
 
-    actions = [_sanitize(item) for item in (result.get("next_actions") or ()) if item]
-    if not details:
-        actions = actions[:2]
-    if actions:
-        blocks.append(style_key_value_line(f"Next:     {'   |   '.join(actions)}", color=color))
+    show_details = task_action("show", task_id, "--details")
+    logs = task_action("logs", task_id, "--tail", "100")
+    if phase in {"queued", "blocked"}:
+        actions = [("status",), show_details]
+    elif result.get("log_error"):
+        actions = [show_details]
+    elif phase == "failed":
+        actions = [logs, task_action("retry", task_id)]
+    else:
+        actions = [show_details, logs]
+    blocks.append(
+        style_key_value_line(
+            format_next(
+                actions,
+                current=task_action("why", task_id),
+                presentation=presentation,
+                project=result.get("project_root"),
+            ),
+            color=color,
+        )
+    )
     return "\n\n".join(blocks)
 
 
@@ -355,18 +381,7 @@ def _render_batch_mutation(result: Mapping[str, Any], presentation: Mapping[str,
     accepted = result["accepted"]
     skipped = result["skipped"]
     failed = result["failed"]
-    summary = style_lines(
-        _section(
-            f"{action} Summary",
-            (
-                ("Project ID", _sanitize(result.get("project_id"))),
-                ("Accepted", len(accepted)),
-                ("Skipped", len(skipped)),
-                ("Failed", len(failed)),
-            ),
-        ),
-        color=color,
-    )
+    summary = f"{action}: {len(accepted)} accepted · {len(skipped)} skipped · {len(failed)} failed"
     if result.get("error"):
         return summary + "\n" + _sanitize(result["error"]["message"])
     rows = [
@@ -430,7 +445,9 @@ def _render_multi_wait(result: Mapping[str, Any], presentation: Mapping[str, obj
         divider_styler=divider_styler,
     )
     footer = style_key_value_line(f"Aggregate exit code: {result['aggregate_exit_code']}", color=color)
-    return "\n\n".join((table, footer))
+    counts = Counter(item["outcome"] for item in result["results"])
+    heading = "Wait: " + (" · ".join(f"{n} {name}" for name, n in counts.items()) or "0 Tasks")
+    return "\n\n".join((heading, table, footer))
 
 
 CONTRACTS: dict[OutputKind, OutputContract] = {

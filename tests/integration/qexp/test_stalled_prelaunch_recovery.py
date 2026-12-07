@@ -357,6 +357,15 @@ def test_snapshot_warning_explains_age_and_scope_without_recovery_action(machine
         details={"consecutive_failures": failures},
     )
     args = ["--machine-runtime-root", str(runtime.root), "--project", str(cfg.project_root), "status"]
+    assert main(args) == 0
+    human = capsys.readouterr().out
+    assert "Project snapshot publication overdue" in human
+    assert "Finding 1:" not in human
+    assert f"generation {binding.registration_generation}" not in human
+    assert main([*args, "--details"]) == 0
+    detailed = capsys.readouterr().out
+    assert f"generation {binding.registration_generation}" in detailed
+    assert "Finding 1:" in detailed
     for _ in range(2):
         observed = cli(capsys, args)
         warning = observed["project_snapshot_warning"]

@@ -310,7 +310,7 @@ def test_use_clear_is_idempotent_and_empty_show_is_explicit(tmp_path: Path, monk
     assert main(["use", "--clear"]) == 0
     assert "clear" in capsys.readouterr().out.lower()
     assert main(["use", "--show"]) == 0
-    assert capsys.readouterr().out == "shared_root: <not set>\n"
+    assert capsys.readouterr().out == "Saved Project: none (cwd discovery applies inside a Project)\n"
 
 
 def test_unbound_context_allows_reads_but_mutations_explain_join_and_recovery(

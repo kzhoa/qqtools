@@ -5,6 +5,7 @@ import shlex
 
 import pytest
 
+from qqtools.plugins.qexp import layout
 from qqtools.plugins.qexp.agent.context import MachineRuntime
 from qqtools.plugins.qexp.agent.setup import (
     initialize_machine,
@@ -65,7 +66,9 @@ def test_status_observes_exact_local_registration_without_enumerating_peers(proj
     assert main(status_args(runtime, root)) == 0
     output = capsys.readouterr().out
     assert "Local binding: g3" in output
-    assert "Project takeover preview help" in output
+    assert "Project takeover preview help" not in output
+    assert main([*status_args(runtime, root), "--details"]) == 0
+    assert "Project takeover preview help" in capsys.readouterr().out
     assert "--machine=g2" not in output
     assert "--machine g2" not in output
 
@@ -98,14 +101,13 @@ def test_status_distinguishes_expiry_and_unverified_binding(projects, capsys, sc
     assert path.read_bytes() == before
 
 
-def test_status_uses_persisted_project_id(projects, capsys, tmp_path):
+def test_status_uses_persisted_project_id(projects, capsys, tmp_path, monkeypatch):
     runtime, _, _ = projects
     root = tmp_path / "project with a stable identity"
-    initialize_project(root)
-    identity_path = root / ".qexp" / "project" / "identity.json"
-    identity = read_json(identity_path)
-    identity["project"]["project_id"] = "retained project id"
-    atomic_replace(identity_path, identity)
+    # Issue the retained ID at initialization so every identity-bound record agrees.
+    with monkeypatch.context() as patch:
+        patch.setattr(layout, "project_id", lambda shared_root: "retained project id")
+        initialize_project(root)
     assert register_projects(runtime, [root], machine_name="g4")["projects"][0]["status"] == "registered"
 
     assert main([*status_args(runtime, root), "--format=json"]) == 0
@@ -160,7 +162,21 @@ def test_status_honors_the_registration_input_size_limit(projects, capsys):
     assert json.loads(capsys.readouterr().out)["local_participation"]["binding"] is None
 
 
-def test_status_reports_disabled_source_protocol_binding(projects, capsys):
+def test_status_reports_disabled_binding(projects, capsys):
+    runtime, root, _ = projects
+    assert set_project_enablement(runtime, root, False)["status"] == "committed"
+    path = root / ".qexp" / "machines" / "g3" / "registration.json"
+    before = path.read_bytes()
+
+    assert main([*status_args(runtime, root), "--format=json"]) == 0
+
+    binding = json.loads(capsys.readouterr().out)["local_participation"]["binding"]
+    assert binding["machine_name"] == "g3"
+    assert binding["enabled"] is False
+    assert path.read_bytes() == before
+
+
+def test_status_cannot_verify_disabled_registration_with_retired_protocol(projects, capsys):
     runtime, root, _ = projects
     assert set_project_enablement(runtime, root, False)["status"] == "committed"
     path = root / ".qexp" / "machines" / "g3" / "registration.json"
@@ -175,7 +191,10 @@ def test_status_reports_disabled_source_protocol_binding(projects, capsys):
 
     assert main([*status_args(runtime, root), "--format=json"]) == 0
 
-    assert json.loads(capsys.readouterr().out)["local_participation"]["binding"]["enabled"] is False
+    participation = json.loads(capsys.readouterr().out)["local_participation"]
+    assert participation["state"] == "registered"
+    assert participation["binding"] is None
+    assert participation["binding_reason"] == "local_binding_identity_unavailable"
     assert path.read_bytes() == before
 
 

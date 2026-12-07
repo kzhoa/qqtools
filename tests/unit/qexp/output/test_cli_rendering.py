@@ -261,3 +261,14 @@ def test_semantic_tty_coloring_escapes_untrusted_ansi_before_styling() -> None:
     json_rendered = render(CliOutput(OutputKind.TASK_LIST, payload, {"color": True}), "json")
     assert "\x1b" not in json_rendered
     assert json.loads(json_rendered) == payload
+
+
+def test_table_column_limits_follow_retained_columns() -> None:
+    table = _table(
+        ("ID", "Empty", "Name", "Task"),
+        [("1", None, "abcdef", "task-123")],
+        prune_empty=True,
+        column_limits=(None, 1, 4),
+        card_width=80,
+    )
+    assert table.splitlines() == ["ID: 1", "Name: abc…", "Task: task-123"]

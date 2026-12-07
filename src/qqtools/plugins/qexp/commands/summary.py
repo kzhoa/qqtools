@@ -156,6 +156,7 @@ def _progress_note(item: dict[str, Any]) -> str | None:
             ]
             if parts:
                 return " · ".join(parts)
+    # These historical note strings are part of the finite JSON contract.
     phase = item.get("phase")
     deps = item.get("depends_on_task_ids")
     if phase == "blocked" and isinstance(deps, list) and deps:

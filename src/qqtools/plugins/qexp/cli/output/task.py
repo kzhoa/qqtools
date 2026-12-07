@@ -28,7 +28,11 @@ from .primitives import (
     _section,
     _sequence,
     _table,
+    _truncate_text,
     _value,
+    format_continuation,
+    format_next,
+    task_action,
 )
 from .readiness import candidate_readiness_fields, task_confirmation_fields, task_readiness_fields
 from .style import style_dim, style_key_value_line, style_lines, style_padded_state
@@ -108,7 +112,9 @@ def _task_rows(tasks: Sequence[Mapping[str, Any]]) -> list[tuple[Any, ...]]:
     return rows
 
 
-def _render_task_table(tasks: Sequence[Mapping[str, Any]], *, color: bool = False) -> str:
+def _render_task_table(
+    tasks: Sequence[Mapping[str, Any]], *, color: bool = False, terminal_width: int | None = None
+) -> str:
     include_queue = any(item.get("queue_scope") not in {None, "", "home"} for item in tasks)
     include_machine = any(item.get("claim_machine") not in {None, ""} for item in tasks)
     include_dependency = any(
@@ -133,6 +139,8 @@ def _render_task_table(tasks: Sequence[Mapping[str, Any]], *, color: bool = Fals
     return _table(
         headers,
         _task_rows(tasks),
+        column_limits=(None, 36, None, None, 24),
+        card_width=terminal_width,
         empty_message="No Tasks.",
         value_formatter=lambda value: _sanitize(value, empty=_EM_DASH),
         cell_styler=cell_styler,
@@ -143,7 +151,9 @@ def _render_task_table(tasks: Sequence[Mapping[str, Any]], *, color: bool = Fals
 def _render_task_list(result: Any, presentation: Mapping[str, object]) -> str:
     if isinstance(presentation.get("fields"), tuple):
         return _render_selected_task_list(result, presentation)
-    return _render_task_table(result, color=bool(presentation.get("color", False)))
+    return _render_task_table(
+        result, color=bool(presentation.get("color", False)), terminal_width=presentation.get("terminal_width")
+    )
 
 
 def _render_task_page(result: Mapping[str, Any], presentation: Mapping[str, object]) -> str:
@@ -153,7 +163,7 @@ def _render_task_page(result: Mapping[str, Any], presentation: Mapping[str, obje
     if not result["items"] and result.get("next_cursor") is not None:
         rendered = "No matches in this page; more candidates remain."
     else:
-        rendered = _render_task_table(result["items"], color=color)
+        rendered = _render_task_table(result["items"], color=color, terminal_width=presentation.get("terminal_width"))
     stop_reason = result["stop_reason"]
     lines = [rendered]
     if result.get("next_cursor") is not None or stop_reason not in {"exhausted", "complete", "completed"}:
@@ -162,7 +172,7 @@ def _render_task_page(result: Mapping[str, Any], presentation: Mapping[str, obje
         lines.append("End of results.")
     command = presentation.get("continuation_command")
     if command is not None:
-        lines.append(style_key_value_line(f"Continue with: {_value(command)}", color=color))
+        lines.append(style_key_value_line(format_continuation(command), color=color))
     return "\n".join(lines)
 
 
@@ -232,9 +242,16 @@ def _progress_diagnostics(result: Mapping[str, Any]) -> tuple[tuple[str, object]
     return tuple(fields)
 
 
+def _task_resource_field(spec: Mapping[str, Any]) -> tuple[str, str]:
+    if spec.get("lane") == "cpu":
+        return "requested_cpus", "CPU"
+    return "requested_gpus", "GPU"
+
+
 def _render_task_show(result: Mapping[str, Any], presentation: Mapping[str, object]) -> str:
     task = result.get("task", result)
     spec = task.get("spec", {})
+    resource_key, resource_unit = _task_resource_field(spec)
     placement = task.get("placement_policy", {})
     runtime = task.get("placement_runtime", {})
     state = task.get("state", {})
@@ -279,30 +296,47 @@ def _render_task_show(result: Mapping[str, Any], presentation: Mapping[str, obje
     progress_observation, progress_version = _task_progress(result)
     if presentation.get("porcelain") and not presentation.get("details"):
         task_id = _sanitize(task.get("task_id"))
-        short_id = task_id[:6] if len(task_id) > 6 and task_id != _EM_DASH else task_id
         name = _sanitize_optional(task.get("name"))
-        header_title = f"{short_id} ({name})" if name else short_id
-        res_text = (
-            f"{spec.get('requested_cpus')} CPU" if spec.get("lane") == "cpu" else f"{spec.get('requested_gpus')} GPU"
-        )
-        compact_progress = format_progress_compact(progress_observation, progress_version=progress_version)
+        header_title = f"{task_id} ({name})" if name else task_id
+        progress = dict(format_progress_compact(progress_observation, progress_version=progress_version))
+        updated = progress.get("Progress reported")
+        advanced = progress.get("Progress advanced")
+        phase = state.get("projection")
         compact_lines = [
             ("Task", header_title),
             ("State", _sanitize_optional(state.get("projection"))),
             ("Reason", _sanitize_optional(state.get("reason"))),
-            ("Resources", res_text),
+            ("Resources", f"{spec[resource_key]} {resource_unit}"),
             ("Machine", _sanitize_optional(current_attempt.get("machine_name") or placement.get("home_machine"))),
             ("Elapsed", elapsed_text),
             ("Dependencies", deps_text),
-            *compact_progress,
+            ("Group", task.get("group_name")),
+            ("Progress", " · ".join(str(progress[k]) for k in ("Stage", "Progress") if progress.get(k))),
+            ("Overall", progress.get("Overall") if progress.get("Overall") != "not provided" else None),
+            ("Message", _truncate_text(_sanitize(progress["Message"]), 68)[0] if progress.get("Message") else None),
+            ("Updated", updated),
+            ("Advanced", advanced if advanced != updated else None),
         ]
-        rendered = _section("Task", tuple(compact_lines))
-        project_args = ["--project", str(presentation["project_root"])] if presentation.get("project_root") else []
-        next_cmds = [
-            shlex.join(["qexp", "logs", task_id, "-f", *project_args]),
-            shlex.join(["qexp", "show", task_id, "--details", *project_args]),
-        ]
-        rendered = f"{rendered}\n\nNext:     {'   |   '.join(next_cmds)}"
+        rendered = _details(tuple(compact_lines))
+        if phase == "failed":
+            actions = [task_action("why", task_id), task_action("retry", task_id)]
+        else:
+            if phase in {"queued", "blocked"}:
+                first = task_action("why", task_id)
+            elif phase in {"succeeded", "cancelled"}:
+                first = task_action("logs", task_id, "--tail", "50")
+            elif phase in {"running", "starting", "claimed"}:
+                first = task_action("logs", task_id, "-f")
+            else:
+                first = task_action("why", task_id)
+            actions = [first, task_action("show", task_id, "--details")]
+        hint = format_next(
+            actions,
+            current=task_action("show", task_id),
+            presentation=presentation,
+            project=presentation.get("project_root"),
+        )
+        rendered = f"{rendered}\n\n{hint}"
         return style_lines(rendered, color=color)
     if presentation.get("details"):
         progress_fields = format_progress_details(
@@ -345,7 +379,7 @@ def _render_task_show(result: Mapping[str, Any], presentation: Mapping[str, obje
         _section(
             "Configuration",
             (
-                ("GPUs", spec.get("requested_gpus")),
+                (f"{resource_unit}s", spec[resource_key]),
                 ("Dependencies", deps_text),
                 ("Dependency gate", result.get("dependency_gate")),
                 ("TMUX observer override", result.get("observation", {}).get("tmux_override")),
@@ -390,13 +424,15 @@ def _render_task_show(result: Mapping[str, Any], presentation: Mapping[str, obje
         task_id = str(task.get("task_id") or "")
         proj_root = presentation.get("project_root")
         attempt_num = current_attempt.get("attempt_number") if isinstance(current_attempt, Mapping) else None
-        next_cmds = [shlex.join(["qexp", "task", "attempts", task_id])]
+        operand = ("--", task_id) if task_id.startswith("-") else (task_id,)
+        actions = [("task", "attempts", *operand)]
         if type(attempt_num) is int and attempt_num >= 1:
-            next_cmds.append(shlex.join(["qexp", "task", "attempt", "show", task_id, str(attempt_num)]))
-        next_cmds.append(shlex.join(["qexp", "agent", "reservations"]))
-        if isinstance(proj_root, str) and proj_root:
-            next_cmds.append(shlex.join(["qexp", "admin", "ready", "inspect", "--project", proj_root]))
-        sections.append(f"Next:     {'   |   '.join(next_cmds)}")
+            actions.append(("task", "attempt", "show", *operand, str(attempt_num)))
+        sections.append(
+            format_next(
+                actions, current=task_action("show", task_id, "--details"), presentation=presentation, project=proj_root
+            )
+        )
     rendered = "\n\n".join(section for section in sections if section)
     return style_lines(rendered, color=color)
 
@@ -545,6 +581,18 @@ def _render_availability(result: Mapping[str, Any], _presentation: Mapping[str, 
 
 def _render_task_wait(result: Mapping[str, Any], _presentation: Mapping[str, object]) -> str:
     outcome = result.get("outcome")
+    if _presentation.get("porcelain"):
+        table = _table(
+            ("Task ID", "Outcome", "Reason", "Exit code"),
+            [(result.get("task_id"), outcome, result.get("reason"), result.get("task_exit_code"))],
+            value_formatter=_sanitize,
+        )
+        lines = [f"Wait: 1 {outcome}", table]
+        if outcome in {"timeout", "timed_out"}:
+            lines.append("No mutation made.")
+        if result.get("error"):
+            lines.append(_details((("Error", result["error"]),)))
+        return "\n\n".join(lines)
     fields: list[tuple[str, Any]] = [("Task ID", result.get("task_id")), ("Outcome", outcome)]
     reason = result.get("reason")
     if reason:
@@ -623,7 +671,8 @@ def _validate_task_show(result: Any) -> None:
     for key in ("task_id", "name", "group_name", "depends_on_task_ids"):
         _required(task, key, "task-show payload.task")
     spec = _required_mapping(task, "spec", "task-show payload.task")
-    for key in ("command", "requested_gpus"):
+    resource_key, _ = _task_resource_field(spec)
+    for key in ("command", resource_key):
         _required(spec, key, "task-show payload.task.spec")
     placement = _required_mapping(task, "placement_policy", "task-show payload.task")
     _required(placement, "home_machine", "task-show payload.task.placement_policy")

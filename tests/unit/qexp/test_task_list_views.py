@@ -288,3 +288,17 @@ def test_redirected_failure_reasons_immediately_follow_their_own_tasks():
         < text.index("task-c")
         < text.index("Reason: reason-c")
     )
+
+
+@pytest.mark.parametrize("width", [80, 120, None])
+def test_progress_preset_prunes_disabled_overall_and_preserves_identity(width):
+    from qqtools.plugins.qexp.cli.output.task_list import render_task_list
+
+    item = row(task_id="lf-stab-01-mix-c-s233", reporting_policy={"state": "disabled"})
+    metadata = {"view": "progress", "fields": resolve_task_fields("progress", None), "terminal_width": width}
+    text = render_task_list([item], metadata)
+    assert "Overall" not in text
+    assert item["task_id"] in text
+    assert text.startswith("Task:") if width == 80 else text.startswith("Task ")
+    enabled = row(reporting_policy={"state": "enabled"})
+    assert "Overall" in render_task_list([item, enabled], metadata)

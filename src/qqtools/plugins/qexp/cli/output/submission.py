@@ -18,6 +18,9 @@ from .primitives import (
     _section,
     _sequence,
     _value,
+    format_action,
+    format_next,
+    task_action,
 )
 from .readiness import task_confirmation_fields, task_readiness_fields
 
@@ -168,22 +171,33 @@ def _render_submission(result: Mapping[str, Any], presentation: Mapping[str, obj
         activation_outcome = activation.get("outcome")
         error = result.get("error")
         error = error if isinstance(error, Mapping) else {}
-        if presentation.get("porcelain_run") and len(task_ids) == 1 and activation_outcome != "failed" and not error:
+        if (
+            mode == "command"
+            and presentation.get("porcelain_run")
+            and len(task_ids) == 1
+            and activation_outcome != "failed"
+            and not error
+        ):
             tid = str(task_ids[0])
-            short = tid[:6] if len(tid) > 6 else tid
             task = presentation.get("task")
             name = _value(task.get("name")) if isinstance(task, Mapping) else tid
             res_text = _value(presentation.get("resource_summary"))
             machine = _value(presentation.get("machine_name"))
-            lines = [encode_display_text(f"Submitted {short} ({name}) · {res_text} · {machine}")]
+            lines = [encode_display_text(f"Submitted {tid} ({name}) · {res_text} · {machine}")]
             if presentation.get("pointer_warning"):
                 lines.append(str(presentation["pointer_warning"]))
-            project_args = ["--project", str(project_path)] if project_path else []
-            next_logs = shlex.join(["qexp", "logs", tid, "-f", *project_args])
-            next_watch = shlex.join(["qexp", "show", tid, "--watch", *project_args])
-            lines.append(_sanitize(f"Next: {next_logs}   |   {next_watch}"))
+            lines.append(
+                format_next(
+                    [task_action("logs", tid, "-f"), task_action("show", tid, "--watch")],
+                    current=("run",),
+                    presentation=presentation,
+                    project=project_path,
+                )
+            )
             return "\n".join(lines)
         heading = f"Submitted {len(task_ids)} Task{'s' if len(task_ids) != 1 else ''}."
+        if mode == "command" and len(task_ids) == 1 and not error and activation_outcome != "failed":
+            heading = f"Submitted Task {task_ids[0]}."
         lines = [heading]
         if activation_outcome == "failed":
             lines[0] = f"{heading} Local agent activation failed."
@@ -205,7 +219,7 @@ def _render_submission(result: Mapping[str, Any], presentation: Mapping[str, obj
             if activation_status:
                 lines.extend((activation_status, "Check Task status to verify execution."))
 
-        locator = ["qexp"]
+        locator: list[str] = []
         runtime_root = presentation.get("machine_runtime_root")
         if isinstance(runtime_root, str) and runtime_root:
             locator.extend(("--machine-runtime-root", runtime_root))
@@ -221,7 +235,9 @@ def _render_submission(result: Mapping[str, Any], presentation: Mapping[str, obj
             lines.extend((f"Task ID: {task_id}", f"Name: {_value(name)}", f"Group: {_value(group_name)}"))
         else:
             lines.append("Task IDs:" if task_ids else "Task IDs: none")
-            lines.extend(f"  {task_id}" for task_id in task_ids)
+            lines.extend(f"  {task_id}" for task_id in task_ids[:8])
+            if len(task_ids) > 8:
+                lines.append(f"  … (+{len(task_ids) - 8} more)")
             if group_name:
                 lines.append(f"Group: {group_name}")
 
@@ -240,7 +256,10 @@ def _render_submission(result: Mapping[str, Any], presentation: Mapping[str, obj
                 message = message.removesuffix(" Run 'qexp admin check --identity' for a read-only diagnosis.")
             lines.append(f"Error: {message}")
 
+        visible_ids = set(task_ids[:8])
         for scheduling in result.get("scheduling_readiness", ()):
+            if scheduling["task_id"] not in visible_ids:
+                continue
             title = "Scheduling" if task_id is not None else f"Scheduling for {scheduling['task_id']}"
             fields = (*task_readiness_fields(scheduling), *task_confirmation_fields(scheduling))
             lines.extend(("", _section(title, fields)))
@@ -277,17 +296,18 @@ def _render_submission(result: Mapping[str, Any], presentation: Mapping[str, obj
                 task_operand = ["--", task_id] if task_id.startswith("-") else [task_id]
                 lines.extend(
                     (
-                        f"Show: {shlex.join([*locator, 'task', 'show', *task_operand])}",
-                        f"Logs: {shlex.join([*locator, 'logs', *task_operand])}",
+                        f"Show: {format_action([*locator, 'task', 'show', *task_operand], presentation)}",
+                        f"Logs: {format_action([*locator, 'logs', *task_operand], presentation)}",
                     )
                 )
             elif group_name:
                 group_operand = ["--", group_name] if group_name.startswith("-") else [group_name]
-                lines.append(f"Inspect: {shlex.join([*locator, 'group', 'show', *group_operand])}")
-            elif task_ids:
+                label = "Inspect" if activation_outcome == "failed" else "Next"
+                lines.append(f"{label}: {format_action([*locator, 'group', 'show', *group_operand], presentation)}")
+            elif task_ids and activation_outcome != "failed":
                 first = task_ids[0]
                 task_operand = ["--", first] if first.startswith("-") else [first]
-                lines.append(f"Show first Task: {shlex.join([*locator, 'task', 'show', *task_operand])}")
+                lines.append(f"Next: {format_action([*locator, 'task', 'show', *task_operand], presentation)}")
 
         recovery = result.get("diagnostic_recovery")
         if (

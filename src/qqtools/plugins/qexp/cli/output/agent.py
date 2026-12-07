@@ -59,7 +59,7 @@ def _status_mapping_fields(value: Any) -> list[tuple[str, Any]]:
     return fields
 
 
-def _render_affected_projects(value: object) -> str:
+def _render_affected_projects(value: object, names: Mapping[str, str]) -> str:
     if not isinstance(value, Mapping):
         return ""
     raw_items = value.get("items")
@@ -72,14 +72,14 @@ def _render_affected_projects(value: object) -> str:
         detail = str(item.get("stage"))
         if item.get("reason_code") is not None:
             detail += f" ({item.get('reason_code')})"
-        lines.append(f"  {item.get('project_id')}: {detail}")
+        lines.append(f"  {names.get(item['project_id'], item['project_id'])}: {detail}")
     omitted = value.get("omitted_count")
     if lines and type(omitted) is int and omitted > 0:
         lines.append(f"  … {omitted} additional publication entries omitted")
     return "Affected Projects\n" + "\n".join(lines) if lines else ""
 
 
-def _render_registration_renewals(value: object) -> list[str]:
+def _render_registration_renewals(value: object, names: Mapping[str, str]) -> list[str]:
     if not isinstance(value, Mapping):
         return []
     lines = []
@@ -97,7 +97,7 @@ def _render_registration_renewals(value: object) -> list[str]:
             details.append(f"cause {cause}")
         if (retry_at := item["next_retry_at"]) is not None:
             details.append(f"next retry {retry_at}")
-        lines.append(f"  {item['project_id']}: {', '.join(details)}")
+        lines.append(f"  {names.get(item['project_id'], item['project_id'])}: {', '.join(details)}")
     if not lines:
         return []
     if omitted := value["omitted_count"]:
@@ -199,11 +199,16 @@ _IDLE_JOB_WAIT_MESSAGES = {
 }
 
 
-def _render_idle_job_status(status: Mapping[str, Any]) -> str:
+def _render_idle_job_status(
+    status: Mapping[str, Any], *, details: bool = True, project_names: Mapping[str, str] | None = None
+) -> str:
     fields = {key: value for key, value in status.items() if key not in {"demand_detail", "interval_detail"}}
     rendered = _status_section("Idle Job", _status_mapping_fields(fields))
+    if not details:
+        rendered = f"Idle Job: {status.get('state', '—')} ({_reason_text(status.get('reason') or 'unknown')})"
+    project_names = project_names or {}
     interval = status.get("interval_detail")
-    if isinstance(interval, Mapping):
+    if details and isinstance(interval, Mapping):
         rendered += f"\n  Idle elapsed when last observed: {interval['idle_elapsed_seconds']:.1f} seconds"
         if (reset := interval.get("last_reset")) is not None:
             rendered += f"\n  Last idle reset: {reset['check']} after {reset['elapsed_seconds']:.1f} seconds at {reset['reset_at']}"
@@ -226,14 +231,15 @@ def _render_idle_job_status(status: Mapping[str, Any]) -> str:
         if isinstance(raw_projects, list)
         else []
     )
-    names = [project["project_id"] for project in projects]
+    names = [project_names.get(p["project_id"], p["project_id"]) for p in projects]
     live = detail.get("live") is True
     code = detail.get("code")
     count = detail.get("project_count")
     lines = []
+    repairs = []
     if code == "upgrade_blocks_idle":
         repairs = [
-            project["project_id"]
+            project_names.get(project["project_id"], project["project_id"])
             for project in projects
             if project.get("state") == "repair_required" and project.get("migration") and project.get("phase")
         ]
@@ -248,7 +254,8 @@ def _render_idle_job_status(status: Mapping[str, Any]) -> str:
             lines.append(f"Upgrades needing repair: {', '.join(repairs)}")
     else:
         message = _IDLE_JOB_WAIT_MESSAGES.get(code, "Waiting to confirm whether training is idle.")
-    if names and (code != "upgrade_blocks_idle" or count != 1 or not repairs):
+    repairs_in_message = code == "upgrade_blocks_idle" and count == 1 and bool(repairs)
+    if names and not repairs_in_message:
         if type(count) is int and count > len(names):
             lines.append(f"Blocking Projects ({len(names)} of {count} shown): {', '.join(names)}")
         else:
@@ -258,6 +265,10 @@ def _render_idle_job_status(status: Mapping[str, Any]) -> str:
     elapsed = detail.get("elapsed_seconds")
     if live and type(elapsed) in {int, float}:
         lines.append(f"Elapsed wait: {elapsed:.1f} seconds")
+    if not details:
+        if names and not repairs_in_message:
+            message += " " + ", ".join(names[:3])
+        lines = []
     for project in projects:
         if command := project.get("detail_command"):
             lines.append(f"Inspect: {command}")
@@ -434,6 +445,11 @@ def _render_agent_restart(result: Mapping[str, Any]) -> str:
 
 
 def _render_agent_status(result: Mapping[str, Any], _presentation: Mapping[str, object]) -> str:
+    names = {
+        p["project_id"]: encode_display_text(str(p["shared_root"]).removesuffix("/.qexp") or "/")
+        for p in result.get("projects") or ()
+        if p.get("shared_root")
+    }
     active = result.get("agent_state") == "active"
     name = result.get("agent_name")
     if active:
@@ -447,6 +463,16 @@ def _render_agent_status(result: Mapping[str, Any], _presentation: Mapping[str, 
     lines.extend(_agent_scope_lines(result))
     if reason := result.get("stop_reason"):
         lines.append(f"Stop reason: {_reason_text(reason)}")
+    if _presentation.get("details"):
+        metadata = _details(
+            (
+                ("Runtime ID", result.get("runtime_id")),
+                ("Config revision", result.get("requested_policy_revision")),
+                ("Version", result.get("version")),
+            )
+        )
+        if metadata:
+            lines.append(metadata)
     readiness, readiness_step = _readiness_card(result)
     lines.extend(readiness)
 
@@ -460,7 +486,7 @@ def _render_agent_status(result: Mapping[str, Any], _presentation: Mapping[str, 
     if isinstance(control, Mapping):
         heartbeat = control.get("heartbeat") or {}
         authority = control.get("authority") or {}
-        affected = _render_affected_projects(control.get("project_snapshot_publications"))
+        affected = _render_affected_projects(control.get("project_snapshot_publications"), names)
         for label, lane in (("Heartbeat", heartbeat), ("Authority", authority)):
             state = lane.get("state")
             if state in {"degraded", "stalled", "retrying"} or (active and state in {"stopped", "unknown"}):
@@ -482,7 +508,7 @@ def _render_agent_status(result: Mapping[str, Any], _presentation: Mapping[str, 
             control_step = diagnostics_step
         if batch_error := control.get("snapshot_batch_error"):
             lines.append(f"Project snapshot batch error: {batch_error}")
-        lines.extend(_render_registration_renewals(control.get("project_registration_renewals")))
+        lines.extend(_render_registration_renewals(control.get("project_registration_renewals"), names))
 
     recovery, recovery_step = _diagnostic_recovery_card(result)
     lines.extend(recovery)
@@ -493,7 +519,11 @@ def _render_agent_status(result: Mapping[str, Any], _presentation: Mapping[str, 
         if envelope in {"degraded", "exceeded"} or (active and envelope == "unknown"):
             lines.append(f"Project I/O isolation is {envelope}.")
             for project_id in (isolation.get("blocking_project_ids") or ())[:4]:
-                lines.append(f"  Project ID: {encode_display_text(project_id)}")
+                lines.append(
+                    f"  Project: {names[project_id]}"
+                    if project_id in names
+                    else f"  Project ID: {encode_display_text(project_id)}"
+                )
             warnings_step = diagnostics_step
         elif envelope == "healthy" and isolation.get("active_worker_count", 0) > 0:
             lines.extend(("Project I/O activity", "  State: in progress"))
@@ -563,7 +593,9 @@ def _render_agent_status(result: Mapping[str, Any], _presentation: Mapping[str, 
     idle_step = None
     idle_job = result.get("idle_job")
     if isinstance(idle_job, Mapping) and idle_job.get("state") in {"waiting", "blocked", "failed", "stopping"}:
-        for line in _render_idle_job_status(idle_job).splitlines():
+        for line in _render_idle_job_status(
+            idle_job, details=bool(_presentation.get("details")), project_names=names
+        ).splitlines():
             command = line.strip().removeprefix("Inspect: ")
             if command != line.strip():
                 if idle_step is None:
@@ -587,7 +619,14 @@ def _render_agent_status(result: Mapping[str, Any], _presentation: Mapping[str, 
         if message:
             lines.extend(textwrap.wrap(str(message), width=80, break_long_words=False, break_on_hyphens=False))
     if step := control_step or recovery_step or readiness_step or publication_step or idle_step or warnings_step:
-        lines.extend(_next_step(*step))
+        if step[1] != _machine_command(result, "agent", "status"):
+            lines.extend(_next_step(*step))
+        elif not _presentation.get("details"):
+            lines.extend(
+                _next_step(
+                    "Inspect detailed readiness evidence.", _machine_command(result, "agent", "status", "--details")
+                )
+            )
     return "\n".join(lines)
 
 
@@ -723,6 +762,8 @@ def _render_agent_readiness(result: Mapping[str, Any], presentation: Mapping[str
 
 def _render_cpu_lane(result: CpuLanePayload, _presentation: Mapping[str, object]) -> str:
     lane = result["cpu_lane"]
+    if _presentation.get("details") is False:
+        return f"Machine: {_presentation.get('machine_name') or '—'}\nCPU capacity: {lane['capacity']} slots"
     return _details(
         (
             ("Outcome", str(result.get("action", "shown")).replace("_", " ")),
@@ -753,6 +794,32 @@ def _render_idle_job(result: Mapping[str, Any], _presentation: Mapping[str, obje
 def _render_gpu_policy(result: Mapping[str, Any], _presentation: Mapping[str, object]) -> str:
     warnings = result.get("warnings") or []
     warning_values = [item.get("message", item) if isinstance(item, Mapping) else item for item in warnings]
+    if _presentation.get("details") is False:
+
+        def ids(key: str) -> str:
+            value = result.get(key)
+            return "—" if value is None else ", ".join(map(str, value)) or "none"
+
+        free = result.get("unreserved_gpu_ids")
+        status = result.get("visible_status")
+        free_text = (
+            f"{len(free)} free"
+            if free is not None and status in {"available", "empty"}
+            else f"free — ({status or 'unknown'})"
+        )
+        lines = [
+            f"Machine: {_presentation.get('machine_name') or '—'}  (agent {'running' if result.get('agent_running') else 'stopped'})",
+            f"Visible: {ids('visible_gpu_ids')}  (mode: {result.get('mode')} · discovered: {ids('discovered_gpu_ids')})",
+            f"In use: {ids('reserved_gpu_ids')}  ({free_text})",
+        ]
+        if result.get("configured_gpu_ids") is not None and result.get("configured_gpu_ids") != result.get(
+            "visible_gpu_ids"
+        ):
+            lines[1] += f" · configured: {ids('configured_gpu_ids')}"
+        if result.get("draining_gpu_ids"):
+            lines.append(f"Draining: {ids('draining_gpu_ids')}")
+        lines.extend(f"Warning: {message}" for message in warning_values)
+        return "\n".join(lines)
     return _details(
         (
             ("Outcome", str(result.get("action", "shown")).replace("_", " ")),

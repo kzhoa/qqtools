@@ -104,6 +104,7 @@ def test_selected_third_party_producer_projects_both_versions_and_details(tmp_pa
     if scoped:
         assert view["selected_progress_protocol_version"] == 3
         assert view["progress_scoped"]["progress"]["overall"]["current"] == 8
+        assert "Overall: Training: 80%" in render(CliOutput(OutputKind.TASK_SHOW, view, {"porcelain": True}), "human")
         assert "Training: 80%" in render(CliOutput(OutputKind.TASK_SHOW, view, {"details": True}), "human")
     assert "Task ID" in render(CliOutput(OutputKind.TASK_SHOW, view), "human")
     assert "Metric loss" in render(CliOutput(OutputKind.TASK_SHOW, view, {"details": True}), "human")

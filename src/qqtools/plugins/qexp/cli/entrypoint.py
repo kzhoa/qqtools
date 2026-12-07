@@ -7,6 +7,7 @@ import contextvars
 import json
 import os
 import shlex
+import shutil
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -41,7 +42,7 @@ from .porcelain_handlers import (
     prepare_porcelain_run_request,
 )
 from .project_handlers import _validate_continuous_options, dispatch_project
-from .project_presentation import ProjectPresentationState, format_project_line
+from .project_presentation import ProjectPresentationState, format_project_line, implicit_project_directory
 from .submission import (
     SubmissionCommandError,
     SubmissionInputError,
@@ -202,11 +203,32 @@ def _finalize_outcome(
         output_format = getattr(args, "format", "human")
         output = outcome.output
         assert output is not None
-        if output_format == "human" and "color" not in output.presentation:
-            color = should_use_color(stream=sys.stdout, output_format=output_format)
-            if color:
-                output = CliOutput(output.kind, output.payload, {**output.presentation, "color": True})
-        print(render(output, output_format))
+        if output_format == "human":
+            presentation = dict(output.presentation)
+            if output.kind in {
+                OutputKind.TASK_SHOW,
+                OutputKind.TASK_WHY,
+                OutputKind.SUBMISSION,
+                OutputKind.SUMMARY,
+                OutputKind.TASK_ATTEMPTS,
+                OutputKind.STATUS,
+            }:
+                selection = getattr(args, "_resolved_project_selection", None)
+                if (
+                    selection
+                    and selection.source in {"cwd", "environment", "saved"}
+                    and output.kind != OutputKind.SUBMISSION
+                ):
+                    presentation["implicit_directory"] = str(selection.shared_root.parent)
+                else:
+                    presentation["implicit_directory"] = implicit_project_directory()
+            if hasattr(args, "details"):
+                presentation["details"] = args.details
+            if output.kind in {OutputKind.SUMMARY, OutputKind.TASK_LIST, OutputKind.TASK_PAGE} and sys.stdout.isatty():
+                presentation["terminal_width"] = shutil.get_terminal_size().columns
+            presentation.setdefault("color", should_use_color(stream=sys.stdout, output_format=output_format))
+            output = CliOutput(output.kind, output.payload, presentation)
+        print(render(output, output_format), flush=on_presented is not None)
         if on_presented is not None:
             on_presented()
     return outcome.exit_code
@@ -360,7 +382,11 @@ def _resolve_cfg(
 
 def _defer_project_presentation(args: argparse.Namespace) -> bool:
     """Return whether successful output must carry Project identity itself."""
-    return args.command_spec.handler == "status" and getattr(args, "format", "human") == "human"
+    return (
+        args.command_spec.handler in {"status", "porcelain_ps", "porcelain_top"}
+        and not getattr(args, "all", False)
+        and getattr(args, "format", "human") == "human"
+    )
 
 
 def _present_selection(
@@ -376,7 +402,9 @@ def _present_selection(
         context_path(),
     )
     presentation = ProjectPresentationState(line)
-    is_deferred = _defer_project_presentation(args)
+    is_deferred = _defer_project_presentation(args) and (
+        args.command_spec.handler == "status" or selection.source not in {"explicit", "cli"}
+    )
     if not is_deferred and selection.source not in {"explicit", "cli"}:
         print(line, file=sys.stderr, flush=True)
         presentation.mark_presented()
@@ -612,19 +640,20 @@ def main(argv: list[str] | None = None) -> int:
                         runtime=execution_context.machine_runtime,
                     ),
                 )
-        is_human_status = handler == "status" and getattr(args, "format", "human") == "human"
         is_watch = handler == "porcelain_show" and args.watch
         is_implicit = selection.source not in {"explicit", "cli"}
         project_line = (
             project_presentation.line
-            if project_presentation is not None and (is_watch or is_human_status and is_implicit)
+            if project_presentation is not None and (is_watch or presentation_deferred and is_implicit)
             else None
         )
         on_project_presented = (
-            project_presentation.mark_presented if project_presentation is not None and is_watch else None
+            project_presentation.mark_presented
+            if project_presentation is not None and (is_watch or presentation_deferred)
+            else None
         )
-        on_status_presented = (
-            project_presentation.mark_presented if project_presentation is not None and is_human_status else None
+        on_finite_presented = (
+            project_presentation.mark_presented if project_presentation is not None and presentation_deferred else None
         )
         with notification_runtime(execution_context.machine_runtime.root):
             if handler.startswith("porcelain_"):
@@ -643,7 +672,7 @@ def main(argv: list[str] | None = None) -> int:
                     selection.source,
                     project_line=project_line,
                 )
-            return _finalize_outcome(args, outcome, on_presented=on_status_presented)
+            return _finalize_outcome(args, outcome, on_presented=on_finite_presented)
     except ObservationError as exc:
         _emit_deferred_fallback(project_presentation, is_deferred=presentation_deferred)
         if handler in {"porcelain_cancel", "porcelain_retry"} and resolved_cfg is not None:
@@ -756,5 +785,6 @@ def main(argv: list[str] | None = None) -> int:
         _emit_deferred_fallback(project_presentation, is_deferred=presentation_deferred)
         raise
     finally:
+        _emit_deferred_fallback(project_presentation, is_deferred=presentation_deferred)
         _ACTIVE_COMMAND_SPEC.reset(command_spec_token)
     return 0

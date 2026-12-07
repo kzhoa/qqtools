@@ -30,3 +30,21 @@ def test_config_show_expands_nested_values_into_readable_sections() -> None:
     assert "Values:" not in human
     assert "Retention" not in human
     assert json.loads(render(CliOutput(OutputKind.CONFIG, result), "json")) == result
+
+
+def test_concise_config_handles_section_errors_and_missing_effective_values() -> None:
+    sections = {
+        "lease": {"status": "error", "error": "read failed"},
+        "idle": {"status": "error", "error": {"message": "bad policy"}},
+        "notifications": {"values": {}},
+    }
+    human = render(CliOutput(OutputKind.CONFIG, {"sections": sections}, {"details": False}), "human")
+    assert human.splitlines() == [
+        "lease: unavailable",
+        "  read failed",
+        "",
+        "idle: unavailable",
+        "  bad policy",
+        "",
+        "notifications: defaults",
+    ]

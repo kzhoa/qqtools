@@ -78,3 +78,21 @@ def test_format_project_line_uses_actual_abbreviated_context_file(tmp_path: Path
 def test_format_project_line_rejects_missing_context_or_unknown_source(source: str, kwargs: dict[str, object]) -> None:
     with pytest.raises(ValueError):
         format_project_line(Path("project"), source=source, **kwargs)
+
+
+def test_next_compares_aliases_scope_and_options_without_hiding_drilldowns():
+    from qqtools.plugins.qexp.cli.output.primitives import format_next
+
+    context = {"implicit_directory": "/shared/project"}
+    hint = format_next(
+        [
+            ("logs", "-n", "50", "shared-id", "--project", "/shared/project"),
+            ("logs", "shared-id", "--follow"),
+            ("logs", "shared-id", "-f"),
+            ("why", "shared-id"),
+            ("retry", "shared-id"),
+        ],
+        current=("logs", "shared-id", "--tail", "50"),
+        presentation=context,
+    )
+    assert hint == "Next: qexp logs shared-id --follow  |  qexp why shared-id"

@@ -466,9 +466,33 @@ def _status_from_journal(cfg: RootConfig, journal: dict[str, Any] | None) -> dic
     }
 
 
+def _waiting_for_attempt_log_writers(status: dict[str, Any]) -> bool:
+    """A passive writer-floor wait consumes no local training resources."""
+    if (
+        status.get("state") != "waiting"
+        or status.get("admission_blocked") is not False
+        or status.get("migration_blocked") is not False
+    ):
+        return False
+    migrations = status.get("migrations")
+    if not isinstance(migrations, list) or not all(isinstance(item, dict) for item in migrations):
+        return False
+    pending = [item for item in migrations if item.get("state") != "completed"]
+    if len(pending) != 1:
+        return False
+    migration = pending[0]
+    return (
+        migration.get("name") == "standard-attempt-logs-v1"
+        and migration.get("phase") == "activation"
+        and migration.get("state") == "waiting"
+        and migration.get("blocker") == "writer_floor"
+        and not migration.get("error")
+    )
+
+
 def pending_upgrade_requires_completion(status: dict[str, Any]) -> bool:
     """Return whether upgrade work must finish before agent idle exit."""
-    return bool(status.get("pending"))
+    return bool(status.get("pending")) and not _waiting_for_attempt_log_writers(status)
 
 
 class UpgradeCoordinator:

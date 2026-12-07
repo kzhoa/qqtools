@@ -61,6 +61,7 @@ def _task_list_presentation(
     return {
         "fields": fields,
         "terminal_width": terminal_width,
+        "view": getattr(args, "view", None),
         "details_command": details_command,
     }
 
@@ -743,12 +744,13 @@ def dispatch_project(
                     )
         return CommandOutcome(0, CliOutput(kind, result))
     if handler == "status":
-        result = status_commands.project_status(
+        result, warning_instance = status_commands.observe_project_status(
             cfg,
             selection_source=selection_source,
             machine_runtime=execution_context.machine_runtime,
         )
         presentation = {"project_line": project_line, "implicit_project": True} if project_line is not None else {}
+        presentation["snapshot_warning_instance"] = warning_instance
         return CommandOutcome(0, CliOutput(OutputKind.STATUS, result, presentation))
     if handler in {"machine_list", "machine_show"}:
         if handler == "machine_list":

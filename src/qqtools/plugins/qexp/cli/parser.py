@@ -685,7 +685,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ps_parser.add_argument("-w", "--watch", action="store_true", help="Continuously refresh the terminal overview.")
     ps_parser.add_argument(
-        "--details", action="store_true", help="Include full Task IDs and Plumbing follow-up commands."
+        "--details", action="store_true", help="Include Project metadata and Plumbing follow-up commands."
     )
     ps_parser.add_argument(
         "--limit", type=_positive_int, default=None, help="Projects per page when --all is set (1-16)."
@@ -825,9 +825,7 @@ def build_parser() -> argparse.ArgumentParser:
     why_parser.add_argument(
         "target", nargs="?", default=None, help="Task selector (@last, ID, prefix, or name; defaults to @last)."
     )
-    why_parser.add_argument(
-        "--details", action="store_true", help="Include full IDs, fencing/ready diagnostics, and Plumbing commands."
-    )
+    why_parser.add_argument("--details", action="store_true", help="Include fencing and readiness diagnostics.")
     why_parser.add_argument("--no-input", action="store_true", help="Fail deterministically instead of prompting.")
     _add_output_format(why_parser)
     bind_command(
@@ -885,6 +883,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     gpus_parser = commands.add_parser("gpus", help="View or set visible GPUs on this machine.")
+    gpus_parser.add_argument("--details", action="store_true", help="Show full human-readable evidence.")
     gpus_parser.add_argument("spec", nargs="?", default=None, help="GPU list (e.g. 0,1), 'all', or 'none'.")
     gpus_parser.add_argument("--no-input", action="store_true", help="Disable interactive TTY bootstrap prompts.")
     _add_output_format(gpus_parser)
@@ -897,6 +896,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     cpus_parser = commands.add_parser("cpus", help="View or set CPU slot capacity on this machine.")
+    cpus_parser.add_argument("--details", action="store_true", help="Show full human-readable evidence.")
     cpus_parser.add_argument(
         "capacity", nargs="?", default=None, help="Non-negative integer CPU slot capacity (including 0)."
     )
@@ -1058,6 +1058,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     status = commands.add_parser("status", help="Show a bounded Project overview and next actions.")
+    status.add_argument("--details", action="store_true", help="Show full human-readable evidence.")
     _add_output_format(status)
     bind_command(
         status,
@@ -1482,6 +1483,8 @@ def build_parser() -> argparse.ArgumentParser:
             else f"{name.capitalize()} the machine-wide local agent."
         )
         action = agent_sub.add_parser(name, help=help_text)
+        if name == "status":
+            action.add_argument("--details", action="store_true", help="Show full human-readable evidence.")
         if name != "run":
             _add_output_format(action)
         if name == "run":
@@ -1856,6 +1859,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     config_sub = config.add_subparsers(dest="config_action", required=True)
     config_show = config_sub.add_parser("show", help="Show all Project sections or one typed section.")
+    config_show.add_argument("--details", action="store_true", help="Show full human-readable evidence.")
     config_show.add_argument(
         "section",
         nargs="?",

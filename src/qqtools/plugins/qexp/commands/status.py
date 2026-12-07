@@ -656,7 +656,19 @@ def project_status(
     selection_source: str,
     machine_runtime: MachineRuntime,
 ) -> dict[str, object]:
-    """Return a bounded Project overview without Task or machine enumeration."""
+    """Return the public bounded status payload."""
+    result, _ = observe_project_status(cfg, selection_source=selection_source, machine_runtime=machine_runtime)
+    return result
+
+
+def observe_project_status(
+    cfg: RootConfig,
+    *,
+    selection_source: str,
+    machine_runtime: MachineRuntime,
+) -> tuple[dict[str, object], str | None]:
+    """Return the overview and the exact agent instance behind its snapshot warning."""
+
     reader = _ReadBudget()
     selected_project_id = _project_identity(cfg, reader)
     warnings: list[str] = []
@@ -857,7 +869,7 @@ def project_status(
     if takeover is not None:
         result["takeover"] = takeover
     result["primary_action"] = _primary_status_action(machine_runtime, result, prelaunch_actions)
-    return result
+    return result, agent_record["instance_id"] if snapshot_warning is not None else None
 
 
 def _project_snapshot_warning(

@@ -6,6 +6,7 @@ import contextlib
 import io
 import json
 import shlex
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -19,6 +20,7 @@ from qqtools.plugins.qexp.cli.bootstrap import maybe_bootstrap_for_porcelain
 from qqtools.plugins.qexp.cli.entrypoint import main
 from qqtools.plugins.qexp.cli.errors import CliOperationalError, CliUsageError
 from qqtools.plugins.qexp.cli.naming import derive_task_name
+from qqtools.plugins.qexp.cli.output.primitives import format_next, task_action
 from qqtools.plugins.qexp.cli.parser import build_parser
 from qqtools.plugins.qexp.commands.last_pointer import pointer_path, read_last_task_id
 from qqtools.plugins.qexp.layout import load_root_config, project_id, shared_attempt_log_path
@@ -202,6 +204,24 @@ def test_live_overview_renders_before_interrupt(tmp_path, monkeypatch, capsys, c
     code, output, _ = _run_cli([*command, "-p", str(workspace["project_root"])], capsys)
     assert code == 130
     assert "g1" in output
+
+
+@pytest.mark.parametrize(("flags", "unit"), [(["--cpu"], "CPU"), ([], "GPU")])
+def test_show_last_displays_requested_resources(tmp_path, monkeypatch, capsys, flags, unit):
+    workspace = _setup_cli_workspace(tmp_path, monkeypatch)
+    monkeypatch.chdir(workspace["project_root"])
+    code, submission, _ = _run_json(["run", *flags, "--no-activate", "--", "echo", "ok"], capsys)
+    assert code == 0
+    task_id = submission["task_ids"][0]
+
+    code, summary, _ = _run_cli(["show", "@last"], capsys)
+    assert code == 0
+    assert task_id in summary
+    assert f"Resources: 1 {unit}" in summary.splitlines()
+
+    code, details, _ = _run_cli(["show", "@last", "--details"], capsys)
+    assert code == 0
+    assert f"  {unit}s: 1" in details.splitlines()
 
 
 def test_show_watch_renders_selected_task(tmp_path, monkeypatch, capsys):
@@ -1186,3 +1206,206 @@ def test_batch_observation_error_preserves_accepted_tasks(tmp_path, monkeypatch,
     assert [row["task_id"] for row in result["accepted"]] == ["first"]
     assert result["failed"] == [{"task_id": "second", "reason": "index_unavailable"}]
     assert load_task(workspace["cfg"], "second").state["projection"] == "queued"
+
+
+@pytest.mark.parametrize("command", [["ps", "--watch"], ["top"]])
+def test_dashboard_project_notice_per_flushed_frame(tmp_path, monkeypatch, capsys, command):
+    workspace = _setup_cli_workspace(tmp_path, monkeypatch)
+    monkeypatch.setenv("QEXP_SHARED_ROOT", str(workspace["cfg"].shared_root))
+    frames = []
+
+    def capture_frame(_interval):
+        frames.append(capsys.readouterr())
+        if len(frames) == 2:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr("qqtools.plugins.qexp.cli.porcelain_handlers.time.sleep", capture_frame)
+    assert main(command) == 130
+    line = f"Project: {workspace['project_root']} (from $QEXP_SHARED_ROOT)"
+    for frame in frames:
+        assert frame.out.splitlines().count(line) == 1
+        assert frame.err == ""
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize("command", [["ps"], ["ps", "--watch"], ["top"]])
+def test_dashboard_failure_before_first_frame(tmp_path, monkeypatch, capsys, command):
+    workspace = _setup_cli_workspace(tmp_path, monkeypatch)
+    monkeypatch.chdir(workspace["project_root"])
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("frame unavailable")
+
+    monkeypatch.setattr("qqtools.plugins.qexp.cli.porcelain_handlers.build_ps_summary", fail)
+    with pytest.raises(RuntimeError, match="frame unavailable"):
+        main(command)
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == f"Project: {workspace['project_root']}\n"
+
+
+@pytest.mark.parametrize("selection", ["cwd", "parent", "environment", "saved", "explicit"])
+def test_failed_task_copyable_hints_and_json_note(tmp_path, monkeypatch, capsys, selection):
+    workspace = _setup_cli_workspace(tmp_path, monkeypatch)
+    project = workspace["project_root"]
+    task_id = "lf-stab-01-mix-c-s233"
+    for tid in (task_id, "lf-stab-01-mix-c-s234"):
+        _submit_task(project, capsys, task_id=tid, name=tid, cmd=["true"])
+    _mark_task_phase(workspace["cfg"], task_id, phase="failed")
+    locator = ["-p", str(project)] if selection == "explicit" else []
+    if selection == "cwd":
+        monkeypatch.chdir(project)
+    elif selection == "parent":
+        child = project / "sub"
+        child.mkdir()
+        monkeypatch.chdir(child)
+    elif selection == "environment":
+        monkeypatch.setenv("QEXP_SHARED_ROOT", str(project))
+    elif selection == "saved":
+        assert _run_cli(["use", "-p", str(project)], capsys)[0] == 0
+
+    code, output, err = _run_cli(["ps", *locator], capsys)
+    assert code == 0 and err == ""
+    assert output.count("Project: ") == 1
+    expected = ["qexp", "why", task_id]
+    if selection == "explicit":
+        expected += ["--project", str(project)]
+    assert f"run `{shlex.join(expected)}`" in output
+    code, payload, _ = _run_json(["ps", *locator], capsys)
+    assert code == 0
+    row = next(row for row in payload["projects"][0]["tasks"] if row["task_id"] == task_id)
+    assert "no report yet" in row["note"]
+    if selection == "parent":
+        monkeypatch.setattr(
+            "qqtools.plugins.qexp.cli.entrypoint.implicit_project_directory",
+            lambda: pytest.fail("parent selection should reuse the resolved Project"),
+        )
+    for view, expected in (("show", ["why", "retry"]), ("why", ["logs", "retry"])):
+        code, output, _ = _run_cli([view, task_id, *locator], capsys)
+        assert code == 0
+        hint = next(line for line in output.splitlines() if line.startswith("Next: "))
+        actions = [shlex.split(command) for command in hint[6:].split("  |  ")]
+        assert [args[1] for args in actions] == expected
+        for args in actions:
+            assert args[2] == task_id
+            assert ("--project" in args) == (selection == "explicit")
+            _assert_cli_command_parses(shlex.join(args))
+
+
+@pytest.mark.parametrize("argv", [["gpus"], ["cpus"], ["status"], ["agent", "status"], ["config", "show"]])
+def test_details_flag_preserves_json_bytes(tmp_path, monkeypatch, capsys, argv):
+    workspace = _setup_cli_workspace(tmp_path, monkeypatch)
+    monkeypatch.chdir(workspace["project_root"])
+    # Responses with live timestamps are compared at one observation instant.
+    from datetime import datetime as real_datetime
+    from datetime import timezone
+
+    from qqtools.plugins.qexp.commands import status
+
+    class FrozenDateTime(real_datetime):
+        @classmethod
+        def now(cls, tz=None):
+            instant = real_datetime(2026, 12, 7, tzinfo=timezone.utc)
+            return instant.astimezone(tz) if tz else instant.replace(tzinfo=None)
+
+    monkeypatch.setattr(status, "datetime", FrozenDateTime)
+    baseline = _run_cli([*argv, "--json"], capsys)
+    assert baseline[0] == 0
+    for flags in (["--details", "--json"], ["--json", "--details"]):
+        assert _run_cli([*argv, *flags], capsys) == baseline
+
+
+def test_logs_preserve_raw_stdout_with_redirection_and_pipe(tmp_path, monkeypatch, capsys):
+    import subprocess
+
+    workspace = _setup_cli_workspace(tmp_path, monkeypatch)
+    cfg, project = workspace["cfg"], workspace["project_root"]
+    task_id = "lf-stab-logs"
+    _submit_task(project, capsys, task_id=task_id)
+    attempt = _mark_task_phase(cfg, task_id, phase="failed")
+    path = shared_attempt_log_path(cfg, task_id, attempt.attempt_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    contents = b"\x00training\r\n\xffno newline"
+    path.write_bytes(contents)
+    monkeypatch.chdir(project)
+    command = ["logs", task_id]
+    destination = tmp_path / "captured.log"
+    with destination.open("w", encoding="utf-8") as stream, contextlib.redirect_stdout(stream):
+        assert main(command) == 0
+    assert destination.read_bytes() == contents
+    expected_notice = f"Project: {project}\n"
+    assert capsys.readouterr().err == expected_notice
+
+    with subprocess.Popen(["cat"], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as consumer:
+        with io.TextIOWrapper(consumer.stdin, encoding="utf-8") as stream, contextlib.redirect_stdout(stream):
+            assert main(command) == 0
+        assert consumer.stdout.read() == contents
+        assert consumer.wait(timeout=10) == 0
+    assert capsys.readouterr().err == expected_notice
+
+
+@pytest.mark.parametrize("task_count", [1, 10])
+def test_manifest_confirmation_keeps_group_and_bounds_ids(tmp_path, monkeypatch, capsys, task_count):
+    directory = tmp_path / "batch\rworkspace"
+    directory.mkdir()
+    project = _setup_cli_workspace(directory, monkeypatch)["project_root"]
+    task_ids = [f"lf-stab-01-mix-c-{i:03d}" for i in range(task_count)]
+    manifest = project / "batch.json"
+    manifest.write_text(json.dumps({"tasks": [{"task_id": tid, "command": ["true"]} for tid in task_ids]}))
+    code, output, _ = _run_cli(
+        ["run", "-p", str(project), "--no-activate", "--group", "sweep", "-f", str(manifest)], capsys
+    )
+    assert code == 0
+    assert f"Submitted {task_count} Task" in output and "Group: sweep" in output
+    for tid in task_ids[:8]:
+        assert tid in output
+    if task_count > 8:
+        assert "… (+2 more)" in output
+        assert task_ids[-1] not in output
+    assert output.count("Next:") == 1
+    hint = next(line for line in output.splitlines() if line.startswith("Next:"))
+    assert "$(printf " in hint and "\r" not in output
+
+
+@pytest.mark.parametrize(
+    ("command", "change", "field"), [("cpus", "3", "CPU capacity: 3"), ("gpus", "none", "Visible:")]
+)
+def test_details_on_resource_mutation_expands_confirmation(tmp_path, monkeypatch, capsys, command, change, field):
+    _setup_cli_workspace(tmp_path, monkeypatch)
+    code, concise, _ = _run_cli([command, change], capsys)
+    assert code == 0 and "Revision:" not in concise and field in concise
+    assert "Machine: g1" in concise
+    code, expanded, _ = _run_cli([command, change, "--details"], capsys)
+    assert code == 0 and "Revision:" in expanded
+
+
+@pytest.mark.parametrize("phase", ["failed", "queued", "blocked"])
+def test_why_without_logs_recommends_available_actions(tmp_path, monkeypatch, capsys, phase):
+    workspace = _setup_cli_workspace(tmp_path, monkeypatch)
+    monkeypatch.chdir(workspace["project_root"])
+    task_id = "task-without-logs"
+    _submit_task(workspace["project_root"], capsys, task_id=task_id)
+    attempt = _mark_task_phase(workspace["cfg"], task_id, phase=phase, with_attempt=phase == "failed")
+    if attempt is not None:
+        shared_attempt_log_path(workspace["cfg"], task_id, attempt.attempt_id).unlink()
+
+    code, output, _ = _run_cli(["why", task_id], capsys)
+    assert code == 0
+    assert "Log note:" in output
+    expected = [f"qexp show {task_id} --details"]
+    if phase in {"queued", "blocked"}:
+        expected.insert(0, "qexp status")
+    assert output.splitlines()[-1] == "Next: " + "  |  ".join(expected)
+
+
+def test_next_shell_command_preserves_project_path_and_task_operand():
+    context = {"implicit_directory": "/shared/project"}
+    path = "/elsewhere/work with\ttab"
+    hint = format_next([task_action("why", "-task")], current=("ps",), presentation=context, project=path)
+    shell_args = hint.removeprefix("Next: qexp ")
+    assert shell_args.isprintable()
+    completed = subprocess.run(
+        ["sh", "-c", f"set -- {shell_args}; printf '%s' \"$3\""], capture_output=True, check=True
+    )
+    assert completed.stdout.decode() == path
+    assert shell_args.endswith("-- -task")
