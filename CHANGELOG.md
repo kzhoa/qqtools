@@ -25,7 +25,8 @@
 - `qexp ps` and `top` show active work and recent failures with exact Project-wide
   counts when the Dashboard index is ready. Idle Projects show their latest terminal Tasks.
 - Improved qexp CLI startup latency, human-readable output formatting, and `history`
-  viewing and pagination.
+  viewing and pagination. Detailed status and upgrade diagnostics remain available
+  with `--details`.
 - Use `run --depends-on`, `cancel @queued`, `retry @failed`, and unsuffixed durations.
   For cleanup, `--older-than 30d` means thirty days and `--older-than 30` means thirty seconds.
   Plumbing Task commands accept unique ID prefixes and `@last`. Machine-wide commands
