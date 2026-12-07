@@ -119,11 +119,11 @@ def test_generic_invocation_delta_can_continue(monkeypatch):
 
 
 @pytest.mark.parametrize("case", ["passive", "repair", "admission", "other_migration", "error", "other_blocker"])
-def test_idle_during_attempt_log_writer_wait(monkeypatch, case):
+def test_idle_during_passive_writer_wait(monkeypatch, case):
     def transform(status):
         status.update(state="waiting", migration_blocked=False)
         item = status["migrations"][0]
-        item.update(name="standard-attempt-logs-v1", phase="activation", state="waiting", blocker="writer_floor")
+        item.update(phase="activation", state="waiting", blocker="writer_floor", detail={"allows_agent_exit": True})
         if case == "repair":
             status["migration_blocked"] = True
         elif case == "admission":

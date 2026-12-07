@@ -73,7 +73,6 @@ def initialize_empty_log_inventory(root: Path, project_id: str) -> bool:
     if any((root / "attempts").iterdir()) or any((root / "machines").iterdir()):
         return False
     generation = new_generation()
-    atomic_replace(root / "schema/attempt-log-enrollment.json", {"project_id": project_id})
     atomic_replace(root / "schema/attempt-log-generation.json", generation)
     atomic_replace(
         root / "schema/attempt-log-readiness.json",

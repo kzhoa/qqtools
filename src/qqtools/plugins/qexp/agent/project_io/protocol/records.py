@@ -1863,9 +1863,14 @@ def _validate_evidence(request: ProjectIORequest, status: str, value: Mapping[st
             raise ValueError("takeover_registration failures must be fenced or unknown with empty evidence.")
         return evidence
     if status == "completed":
+        idle_key = set()
+        if request.operation_kind in {"registration_renew", "validate_binding"} and "upgrade_idle" in evidence:
+            if type(evidence["upgrade_idle"]) is not bool:
+                raise ValueError("upgrade_idle must be boolean")
+            idle_key.add("upgrade_idle")
         if request.operation_kind == "validate_binding":
             expected = {"project_id", "shared_root", "schema_version", "required_capabilities"}
-            _require_exact_keys(evidence, frozenset(expected), "validate_binding evidence")
+            _require_exact_keys(evidence, frozenset(expected | idle_key), "validate_binding evidence")
             if evidence["project_id"] != request.project_id or evidence["shared_root"] != request.canonical_shared_root:
                 raise ValueError("completed binding evidence does not match the request identity.")
             if type(evidence["schema_version"]) is not int or evidence["schema_version"] <= 0:
@@ -2178,7 +2183,7 @@ def _validate_evidence(request: ProjectIORequest, status: str, value: Mapping[st
         elif request.operation_kind == "registration_renew":
             _require_exact_keys(
                 evidence,
-                frozenset({"outcome", "renewed", "eligibility_expires_at", "renew_after_seconds", "reason"}),
+                frozenset({"outcome", "renewed", "eligibility_expires_at", "renew_after_seconds", "reason"} | idle_key),
                 "registration_renew evidence",
             )
             if evidence["outcome"] not in {"eligible", "stale"} or type(evidence["renewed"]) is not bool:

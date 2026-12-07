@@ -24,7 +24,7 @@ pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
 
 def activate(cfg) -> dict[str, object]:
     assert activation.is_group_service_active(cfg.shared_root)
-    return activation.read_group_service_activation_record(cfg.shared_root)
+    return locator.read_group_service_layout_marker(cfg.shared_root)
 
 
 def test_layout_precreates_exact_identity_bound_shards(tmp_path):
@@ -132,18 +132,18 @@ def test_active_locator_traversal_does_not_enumerate_group_history(tmp_path, mon
     assert found == expected
 
 
-@pytest.mark.parametrize("damage", ["missing", "preparing"])
+@pytest.mark.parametrize("damage", ["missing", "wrong_manifest"])
 def test_schema_fence_prevents_fallback_after_activation_record_damage(tmp_path, monkeypatch, damage):
     from qqtools.plugins.qexp.runtime.group_discovery import discovery as service
     from qqtools.plugins.qexp.runtime.group_discovery import probe
 
     cfg = isolated_group(tmp_path, tail=0)
     record = activate(cfg)
-    path = activation.activation_path(cfg.shared_root)
+    path = locator.group_service_root(cfg.shared_root) / "layout.json"
     if damage == "missing":
         path.unlink()
     else:
-        atomic_replace(path, dict(record, state="preparing"))
+        atomic_replace(path, dict(record, manifest_digest="0" * 64))
 
     assert not activation.is_group_service_active(cfg.shared_root)
     result = probe.probe_group_service(cfg.shared_root, probe.initial_group_service_probe_state())

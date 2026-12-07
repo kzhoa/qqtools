@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- qexp accepts the released 1.3.35 bridge for offline conversion. Current Projects
+  pin their Group directory and indexes directly. Ready index repair requires a
+  current writer floor. The online upgrade coordinator stays available for new
+  plugins. Isolated binding checks report idle without an upgrade worker when
+  the registry and upgrade state are empty.
+
 - `qexp ps` and `top` show active work and recent failures with exact Project-wide
   counts when the Dashboard index is ready. Idle Projects show their latest terminal Tasks.
 - Use `run --depends-on`, `cancel @queued`, `retry @failed`, and unsuffixed durations.
@@ -186,7 +192,7 @@
   fleet downtime: stop training and all old qexp processes on every participating machine,
   prohibit old-process restart, and upgrade all packages before starting any new agent.
   Agents then convert registered Projects automatically; see the
-  [upgrade guide](docs/spec/qexp_upgrade_guide.md#registration-replacement-upgrade-target-1328).
+  [upgrade guide](docs/spec/qexp_1_3_35_bridge.md#registration-replacement-upgrade-target-1328).
 - feat: support resumable replacement of a Project registration's machine name while preserving
   Project identity, historical attribution, and explicit drain/cancellation recovery.
 - feat: allow machine-level qexp daemon startup before Project registration, and add opt-in
@@ -223,7 +229,7 @@
 - compat: align the first durable-ownership and timeout-retirement release with 1.3.27,
   extending legacy removal to 1.3.28 and temporary-transition purge to 1.3.29. Preserve direct
   rolling upgrades from 1.3.23, 1.3.25, and 1.3.26 without interrupting training; see the
-  [upgrade guide](docs/spec/qexp_upgrade_guide.md#durable-attempt-ownership-rollout).
+  [upgrade guide](docs/spec/qexp_1_3_35_bridge.md#durable-attempt-ownership-rollout).
 - feat: let qexp Group helpers offer eligible elapsed Tasks across machine homes through bounded,
   resumable deadline scans without making historical sweeps part of steady-state scheduling.
 - fix: reconcile qexp agent termination with durable runner exits, preserving exact terminal
@@ -317,7 +323,7 @@
 - fix: make implicit Project selection visible and allow explicit adoption during Project registration.
 - upgrade: release the new maintenance protocols in 1.3.23 with 1.3.22 as the released source.
   Upgrade the package and restart each machine agent; see the
-  [upgrade and recovery guide](docs/spec/qexp_upgrade_guide.md#release-1323).
+  [upgrade and recovery guide](docs/spec/qexp_1_3_35_bridge.md#release-1323).
 
 - fix: recover released qexp runner reservation identity after agent upgrade, preserve restart
   readiness and new-Task admission, and prevent continuous progress from starving upgrade discovery.

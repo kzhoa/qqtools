@@ -3211,7 +3211,11 @@ and source-hold formats and do not grant admission, cleanup or completion author
 The runtime validates the shared Project format at the root boundary. The
 offline migrator alone interprets historical capabilities and manifest
 fingerprints. Upgrade status verifies the current root contract even when
-no migration plugin is installed.
+no migration plugin is installed. Binding validation and registration renewal can certify
+an empty online upgrade state in the isolated worker. The controller binds that observation
+to the exact registration, registry revision and executor epoch. A later observation of a
+journal invalidates cached idle state and schedules coordinator discovery. Unavailable
+plugins with unfinished work preserve the journal and block admission to that Project.
 
 The selected transition boundaries are:
 
@@ -3236,21 +3240,14 @@ durable schema/Group activation metadata, including after loss of ready state. M
 publication rejects current Task writes. This is a Task-record persistence fence, not a
 general fence for every historical Attempt, claim or cleanup writer.
 
-`schema/group-authority.json` records project/root identity, a stable directory
-identity, and prepared/moved/completed phases. A durable `.authority-identity`
-file inside the Group directory supplies a shared identity independent of each
-host's device numbers. On the 1.3.35 bridge, activation renames `groups/` to `groups-v2/` on the same
-filesystem, synchronizes the root, and publishes `group-authority-v2` and journal
-completion. It performs fixed metadata work rather than copying Group history.
+The 1.3.35 bridge records its directory move in `schema/group-authority.json`.
+The exclusive offline migrator verifies its completed phase, Project identity and
+directory UUID. Format 7 pins that UUID in `project/group-directory.json` and compares it
+with `groups-v2/.authority-identity` and the Project identity. Fresh initialization creates
+the same directory and pin directly. A missing or mismatched pin blocks access.
+Released writers may have left a shadow `groups/` directory. Group operations use
+the pinned directory under existing schema and Group locks.
 
-Recovery selects only the directory matching that journal identity. Current admission requires the completed journal; partial bridge transitions
-must finish before upgrading. Missing or mismatched activated identity fails closed. Released writers
-may recreate `groups/`; that shadow is never read as authority and no compatibility
-symlink is installed. Shadows are retained rather than recursively deleted during
-activation. Locks retain their existing `locks/groups/` names.
-
-Current writers resolve Group paths inside schema/Group fences. Read-only access
-retries a concurrent namespace change; enumeration uses the shared schema fence.
 Initialization, validation, doctor, scheduling and observation use the canonical
 namespace. Shared operation records grant no authority by themselves: cancellation
 requires the exact canonical barrier, grouped submission finalization requires

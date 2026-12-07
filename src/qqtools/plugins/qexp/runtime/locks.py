@@ -239,7 +239,7 @@ def group_writer_lock(cfg: object, name: str, *, blocking: bool = True) -> Itera
 
 @contextmanager
 def group_record_writer_lock(cfg: object, name: str, *, blocking: bool = True) -> Iterator[bool]:
-    from .group_working_set_migration import require_active_index
+    from .group_working_set import require_active_index
 
     with group_writer_lock(cfg, name, blocking=blocking) as acquired:
         if acquired:

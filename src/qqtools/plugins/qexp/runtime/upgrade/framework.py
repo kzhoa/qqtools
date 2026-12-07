@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from ...config_types import RootConfig
-from ...runtime.locks import exclusive, schema_lock
+from ...runtime.locks import exclusive, schema_lock, shared
 from ...runtime.paths import shared_paths
 from ...runtime.records import utc_now
 from ...runtime.store import atomic_replace, migration_json_io_guard, read_json
@@ -181,6 +181,34 @@ def _current_protocol(cfg: RootConfig) -> str:
     if type(version) is int:
         return f"schema-{version}"
     raise DeterministicUpgradeError("qexp schema protocol is missing or malformed")
+
+
+def has_empty_upgrade_state(cfg: RootConfig) -> bool:
+    """Observe empty online state on an already validated binding without writing."""
+    from ..ready.state import assert_ready_writer_compatible
+
+    if DEFAULT_MIGRATIONS.values():
+        return False
+    paths = shared_paths(cfg.shared_root)
+    lock = paths["locks"] / "upgrade.lock"
+    try:
+        assert_ready_writer_compatible(cfg, require_schema_gate=False)
+        with shared(lock, blocking=False, create=False) as acquired:
+            for key in ("upgrade_journal", "upgrade_pause_intent"):
+                try:
+                    paths[key].lstat()
+                except FileNotFoundError:
+                    continue
+                return False
+            if not acquired:
+                try:
+                    lock.lstat()
+                except FileNotFoundError:
+                    return True
+                return False
+            return True
+    except (OSError, RuntimeError, ValueError):
+        return False
 
 
 def _timestamp_after(seconds: float) -> str:
@@ -448,10 +476,8 @@ def _passive_writer_wait(status: dict[str, Any], permission: str) -> bool:
         return False
     migration = pending[0]
     return (
-        (
-            migration.get("name") == "standard-attempt-logs-v1"
-            or (isinstance(migration.get("detail"), dict) and migration["detail"].get(permission) is True)
-        )
+        isinstance(migration.get("detail"), dict)
+        and migration["detail"].get(permission) is True
         and migration.get("in_flight") is False
         and not status.get("error")
         and migration.get("phase") == "activation"
@@ -491,15 +517,19 @@ class UpgradeCoordinator:
     def _validate_root(self) -> None:
         if self.registry is DEFAULT_MIGRATIONS:
             from ...layout import validate_root_contract
+            from ..ready.state import assert_ready_writer_compatible
 
             try:
                 validate_root_contract(self.cfg)
+                assert_ready_writer_compatible(self.cfg, require_schema_gate=False)
             except RuntimeError as exc:
                 raise DeterministicUpgradeError(str(exc)) from exc
 
     def status(self) -> dict[str, Any]:
+        root_state = "unverified"
         try:
             self._validate_root()
+            root_state = "ready"
             journal = _load_journal(self.cfg, self.registry)
             status = _status_from_journal(self.cfg, journal)
             if journal is not None:
@@ -528,6 +558,7 @@ class UpgradeCoordinator:
                     if (protocol in plugin.spec.compatible_readers or protocol == plugin.spec.source_protocol)
                     and _is_applicable(plugin, self.cfg, for_status=True)
                 ]
+            status["root_state"] = root_state
             return status
         except OSError as exc:
             # A registered root can be temporarily unavailable. Preserve that distinction so
@@ -536,6 +567,7 @@ class UpgradeCoordinator:
             return {
                 "project_id": _safe_project_id(self.cfg),
                 "shared_root": str(self.cfg.shared_root),
+                "root_state": root_state,
                 "state": "inaccessible",
                 "phase": None,
                 "source_protocol": None,
@@ -556,6 +588,7 @@ class UpgradeCoordinator:
             return {
                 "project_id": _safe_project_id(self.cfg),
                 "shared_root": str(self.cfg.shared_root),
+                "root_state": root_state,
                 "state": "repair_required",
                 "phase": None,
                 "source_protocol": None,
@@ -566,7 +599,9 @@ class UpgradeCoordinator:
                 "admission_blocked": True,
                 "migration_blocked": True,
                 "last_progress_at": None,
-                "blockers": [f"journal_unreadable:{exc}"],
+                "blockers": [
+                    f"root_validation_failed:{exc}" if root_state == "unverified" else f"journal_unreadable:{exc}"
+                ],
                 "pause": None,
                 "repair": None,
                 "progress": None,

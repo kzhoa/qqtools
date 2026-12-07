@@ -232,7 +232,7 @@ def begin_ready_index_build(
                     return record
                 if current_state in {"absent", "degraded"}:
                     recorded = record.get("writer_capability")
-                    if recorded is not None and recorded not in state.SUPPORTED_READY_WRITERS:
+                    if recorded is not None and recorded != state.READY_WRITER_CAPABILITY:
                         raise RuntimeError("ready repair cannot replace an unknown writer capability.")
                     build_id = uuid.uuid4().hex
                     descriptor = prepare_target_work(
@@ -426,7 +426,7 @@ def _advance_build_cursor(
 
 
 def _active_incompatible_writers(cfg: object) -> list[str]:
-    """Return recently active machine agents that did not advertise ready-v1."""
+    """Return active agents whose advertised writer cannot maintain the current index."""
     incompatible: list[str] = []
     machines = shared_paths(cfg.shared_root)["machines"]
     try:

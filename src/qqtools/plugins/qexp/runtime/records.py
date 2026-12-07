@@ -25,7 +25,7 @@ GROUP_DISPATCH_STATES = ("active", "paused")
 WORKER_STATES = ("active", "draining", "removing")
 WORKER_ROLES = ("primary", "borrow")
 SUBMISSION_STATES = ("preparing", "committing", "committed", "aborted", "blocked")
-AUTHORITY_MODES = ("bounded_lease", "holder_bound", "legacy_migrated")
+AUTHORITY_MODES = ("bounded_lease", "holder_bound")
 
 
 def utc_now() -> str:
@@ -343,7 +343,7 @@ class AttemptRecord:
     current_fencing_token: int
     token_history: list[int]
     lease: dict[str, Any]
-    authority_mode: str
+    authority_mode: str | None
     authorization: dict[str, Any]
     process: dict[str, Any]
     termination: dict[str, Any]
@@ -357,10 +357,11 @@ class AttemptRecord:
         validate_identifier(self.machine_name, "machine_name")
         if self.phase not in ATTEMPT_PHASES:
             raise ValueError("attempt phase is invalid.")
-        if self.authority_mode not in AUTHORITY_MODES:
+        if self.authority_mode is None:
+            if self.phase not in {"succeeded", "failed", "cancelled"}:
+                raise ValueError("Only a terminal Attempt may have no execution authority.")
+        elif self.authority_mode not in AUTHORITY_MODES:
             raise ValueError("attempt authority mode is invalid.")
-        if self.authority_mode == "legacy_migrated" and self.phase in {"claimed", "starting", "running", "orphaned"}:
-            raise ValueError("legacy-migrated attempts cannot retain execution authority.")
         _check_meta(self.meta)
 
     @classmethod

@@ -10,8 +10,13 @@ from typing import Any, Callable, Iterator
 
 from ..config_types import RootConfig
 from .group_namespace import GroupPublicationUnavailable, _submission_state, group_visibility
-from .group_working_set import GroupWorkingSetUnavailable, is_index_initialized, next_check_time, refresh_group
-from .group_working_set_migration import require_active_index
+from .group_working_set import (
+    GroupWorkingSetUnavailable,
+    is_index_initialized,
+    next_check_time,
+    refresh_group,
+    require_active_index,
+)
 from .locks import exclusive, group_writer_lock
 from .observation.tree import IndexTree
 from .operation_store import locate_operation_path

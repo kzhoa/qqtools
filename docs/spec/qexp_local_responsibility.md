@@ -157,7 +157,10 @@ or an advisory backfill EOF does not establish complete local obligation coverag
 
 A completed 1.3.35 legacy agent migration can leave an immutable absolute
 `legacy_source` in an Attempt's membership. 1.4.0 retains this field and the
-existing ledger, source holds, and cleanup receipts. A canonical Attempt ID
+existing ledger, source holds, and cleanup receipts. The cross-root reader and scan
+cursor continue processing process, registration, exit, launch-intent, termination,
+wrapper and diagnostic evidence under a capture-generation hold. An offline peer
+can still own that source when the shared Project completes its cutover. A canonical Attempt ID
 supplies its exact Task and Attempt number. An unclassified identity retains
 unknown fields as null. Later capture or matching authoritative Attempt truth
 can fill those fields while the membership is active. Cleanup handoff freezes
@@ -167,7 +170,7 @@ Complete per-Project agent migration and reconcile pre-migration runners on the
 1.3.35 bridge before installing 1.4.0. The installed bridge owns the transfer of
 records and pending event outboxes from a legacy runtime. The current agent
 continues bounded discovery and cleanup of durable retained evidence. Follow the
-[per-Project runtime handoff](qexp_upgrade_guide.md#per-project-runtime-handoff).
+[per-Project runtime handoff](qexp_1_3_35_bridge.md#per-project-runtime-handoff).
 
 Cleanup checks known source writers before handoff and durably cleans the source
 before the destination. One slice processes at most one populated root and eight

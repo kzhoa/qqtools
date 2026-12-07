@@ -19,7 +19,7 @@ from .group_discovery.activation import is_group_service_active
 from .group_discovery.coverage import GroupCoverage
 from .group_discovery.member_reader import MemberIdentity
 from .group_namespace import read_group
-from .group_working_set_migration import index_active
+from .group_working_set import is_index_initialized
 from .locks import group_writer_lock, task_lock
 from .operation_store import active_operation_path, archived_operation_path
 from .paths import attempt_path, shared_paths
@@ -283,7 +283,7 @@ def _finish_candidate(
 def expire_due_groups(cfg: RootConfig, *, now: float | None = None, limit: int = 8) -> int:
     """Repair activity and examine at most ``limit`` scheduled working-set entries."""
     root = cfg.shared_root
-    if not index_active(root):
+    if not is_index_initialized(root):
         return 0
     index.recover_index(root, blocking=False)
     repair_activity_slice(cfg, limit)

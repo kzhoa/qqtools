@@ -385,6 +385,7 @@ def inspect_project_upgrade(binding: ProjectBinding) -> dict[str, Any]:
         return {
             "project_id": binding.project_id,
             "shared_root": str(binding.shared_root),
+            "root_state": "unverified",
             "state": "repair_required" if unsupported else "inaccessible",
             "phase": None,
             "source_protocol": None,
@@ -533,6 +534,7 @@ def _discover_registered_upgrades_locked(runtime: MachineRuntime, *, force: bool
             unsupported = isinstance(exc, UnsupportedFormatError)
             status = {
                 "project_id": binding.project_id,
+                "root_state": "unverified",
                 "state": "repair_required" if unsupported else "inaccessible",
                 "blockers": [str(exc)],
                 "pending": True,

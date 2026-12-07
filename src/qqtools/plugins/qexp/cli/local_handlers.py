@@ -167,12 +167,7 @@ def _report_attempt_log_readiness(status: dict, root: Path) -> None:
         readiness = log_readiness(root)
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         readiness = {"state": "unverified", "reason": str(exc)}
-    for item in status.get("migrations", []):
-        if item.get("name") == "standard-attempt-logs-v1" and item.get("blocker"):
-            readiness = {**readiness, "reason": item["blocker"], **(item.get("detail") or {})}
     status["attempt_logs"] = readiness
-    if readiness["state"] != "ready":
-        status["pending"] = True
 
 
 def _upgrade_payload(
@@ -1061,17 +1056,9 @@ def dispatch_local(
                     else advance_registered_upgrades(runtime, force_discovery=True)
                 )
                 if action == "status":
-                    pending = set(result.get("pending_project_ids", []))
                     for project in result.get("projects", []):
                         if project.get("shared_root") and isinstance(project.get("upgrade"), dict):
                             _report_attempt_log_readiness(project["upgrade"], Path(project["shared_root"]))
-                            if project["upgrade"]["attempt_logs"]["state"] != "ready":
-                                pending.add(project["project_id"])
-                    if pending:
-                        result["pending_project_ids"] = sorted(pending)
-                        result["all_roots_complete"] = False
-                        if result.get("aggregate_state") == "complete":
-                            result["aggregate_state"] = "pending"
                     result["installed_version"] = __version__
                     result["discovery_scope"] = "local_registered_projects"
                 result = _upgrade_payload(result, action)

@@ -350,6 +350,7 @@ def _render_upgrade_project(result: Mapping[str, Any], _presentation: Mapping[st
         (
             ("Installed qqtools", result.get("installed_version")),
             ("Project", result.get("project_id")),
+            ("Root health", result.get("root_state")),
             ("State", result.get("state")),
             ("Phase", result.get("phase")),
             ("Progress", _progress_summary(result)),

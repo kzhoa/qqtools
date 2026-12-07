@@ -18,6 +18,14 @@ eligible registration as unprepared until the local rollback journal has been
 retired durably. A Project can be inspected or accept unactivated submissions
 before this machine registers. MachineRuntime storage is unchanged.
 
+The offline converter accepts a completed released 1.3.35 bridge and its own
+interrupted conversion. Fresh and converted Projects use the same Group directory
+pin, locator layout and root-bound working-set index. The agent reports the ready-v2
+writer capability. A v1 ready writer declaration blocks writes and index repair.
+Terminal bridge Attempts with no execution authority store a null authority mode,
+preserving their attribution, outcome and retry restrictions. The online migration coordinator remains available for future
+plugins, including bounded advancement, progress reporting, pause and recovery.
+
 ## Project registration replacement delivery contract
 
 `qexp project register PATH --machine NAME --replace-current` replaces exactly

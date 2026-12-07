@@ -41,13 +41,13 @@ def activate(cfg):
         return activate_group_authority_locked(cfg)
 
 
-def test_root_validation_requires_completed_group_move(project):
-    path = group_namespace.journal_path(project.shared_root)
+def test_root_validation_requires_matching_directory_pin(project):
+    path = group_namespace.authority_path(project.shared_root)
     document = read_json(path)
-    document["group_authority"]["phase"] = "moved"
+    document["group_directory"]["directory_id"] = "0" * 32
     atomic_replace(path, document)
     before = path.read_bytes()
-    with pytest.raises(RuntimeError, match="Group authority is not active"):
+    with pytest.raises(RuntimeError, match="Group authority destination identity changed"):
         validate_root_contract(project)
     assert path.read_bytes() == before
 
@@ -65,7 +65,7 @@ def test_activated_namespace_damage_never_falls_back_to_old_truth(project, damag
     assert activate(cfg)
     atomic_replace(cfg.shared_root / "groups/experiment.json", old)
     if damage == "missing_journal":
-        group_namespace.journal_path(cfg.shared_root).unlink()
+        group_namespace.authority_path(cfg.shared_root).unlink()
     else:
         destination = cfg.shared_root / "groups-v2"
         destination.rename(cfg.shared_root / "displaced")
@@ -227,7 +227,7 @@ def test_machine_status_separates_capture_from_group_activation(project, tmp_pat
     )
     active = get_machine_agent_status(runtime)["projects"][0]
     assert active["group_authority"] == {"state": "active", "directory": "groups-v2", "diagnostic_only": True}
-    group_namespace.journal_path(cfg.shared_root).write_text("broken")
+    group_namespace.authority_path(cfg.shared_root).write_text("broken")
     assert group_namespace.inspect_group_authority(cfg)["state"] == "unavailable"
 
 

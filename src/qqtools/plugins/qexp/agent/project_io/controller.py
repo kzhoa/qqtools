@@ -355,6 +355,7 @@ class ProjectIOController:
         self._borrow_grants: dict[str, BorrowAdmissionGrant] = {}
         self._pending_claim_offers: dict[str, _PendingClaimOffer] = {}
         self._offer_recovery_cursor: str | None = None
+        self._upgrade_probe_required: set[ValidationIdentity] = set()
         self._upgrade_status: dict[ValidationIdentity, Mapping[str, Any]] = {}
         self._upgrade_due: dict[ValidationIdentity, float] = {}
         self._submission_cursors: dict[ValidationIdentity, Mapping[str, Any]] = {}
@@ -548,11 +549,31 @@ class ProjectIOController:
             return
         self._start_observation_request(request, service_key)
 
+    def _observe_upgrade_idle(self, identity: ValidationIdentity, idle: bool | None) -> None:
+        if idle is True:
+            self._upgrade_probe_required.discard(identity)
+            self._upgrade_status[identity] = {
+                "state": "idle",
+                "pending": False,
+                "can_run": False,
+                "admission_blocked": False,
+                "idle_blocking": False,
+                "next_probe_at": None,
+            }
+            self._upgrade_due.pop(identity, None)
+        else:
+            self._upgrade_probe_required.add(identity)
+        if idle is not True and not self._upgrade_status.get(identity, {}).get("pending"):
+            self._upgrade_status.pop(identity, None)
+            self._upgrade_due.pop(identity, None)
+
     @_admission_operation
     def advance_upgrade_work(
         self,
         bindings: Sequence[ProjectBinding],
         registry_revision: int,
+        *,
+        await_health_observation: bool = False,
     ) -> None:
         """Apply exact journal summaries locally and offer one fair upgrade slice."""
         status, unresolved = self._poll_admission_executor()
@@ -569,6 +590,7 @@ class ProjectIOController:
         self._upgrade_status = {key: value for key, value in self._upgrade_status.items() if key in current}
         self._upgrade_due = {key: value for key, value in self._upgrade_due.items() if key in current}
 
+        self._upgrade_probe_required.intersection_update(current)
         owners = {self._request_identity(request).request_owner for request in unresolved}
         for request in unresolved:
             if request.operation_kind != "upgrade_service":
@@ -644,6 +666,13 @@ class ProjectIOController:
         self.runtime.upgrade_registry_revision = registry_revision
         for identity, binding in current.items():
             evidence = self._upgrade_status.get(identity)
+            if (
+                await_health_observation
+                and binding.enabled
+                and evidence is None
+                and identity not in self._upgrade_probe_required
+            ):
+                continue
             if (evidence is not None and not evidence["pending"]) or self._upgrade_due.get(
                 identity, 0.0
             ) > self._monotonic():
@@ -959,9 +988,11 @@ class ProjectIOController:
             if identity not in current_bindings:
                 continue
             if result.status == "completed":
+                self._observe_upgrade_idle(identity, result.evidence.get("upgrade_idle"))
                 self._validated.add(identity)
                 self._backoff.pop(identity, None)
             else:
+                self._observe_upgrade_idle(identity, False)
                 self._record_failure(identity)
 
         current_identities = set(current_bindings)
@@ -4237,6 +4268,7 @@ class ProjectIOController:
                 evidence = dict(consumed.evidence)
                 completions[binding.project_id] = evidence
                 if evidence.get("outcome") == "eligible":
+                    self._observe_upgrade_idle(identity, evidence.get("upgrade_idle"))
                     expires_at = datetime.fromisoformat(evidence["eligibility_expires_at"].replace("Z", "+00:00"))
                     remaining = max(0.0, (expires_at - datetime.now(timezone.utc)).total_seconds())
                     self._service_backoff.pop(service_key, None)
@@ -4250,11 +4282,13 @@ class ProjectIOController:
                     outcome = "renewed" if evidence["renewed"] else "eligible"
                     self._registration_renewal_health.record(identity, outcome=outcome)
                 else:
+                    self._observe_upgrade_idle(identity, False)
                     self._validated.discard(identity)
                     self._record_registration_renewal_failure(
                         service_key, outcome="stale", blocking_reason="request_result_stale"
                     )
             else:
+                self._observe_upgrade_idle(identity, False)
                 if consumed.status == "fenced":
                     self._validated.discard(identity)
                 self._record_registration_renewal_failure(

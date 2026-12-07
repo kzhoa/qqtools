@@ -10,9 +10,8 @@ from typing import Any
 from ..config_types import RootConfig
 from ..runtime.group_activity import has_any_activity_repair
 from ..runtime.group_control_step import GroupSettlementPending
-from ..runtime.group_working_set import GroupWorkingSetUnavailable, next_check_time
+from ..runtime.group_working_set import GroupWorkingSetUnavailable, is_index_initialized, next_check_time
 from ..runtime.group_working_set_expiry import expire_due_groups
-from ..runtime.group_working_set_migration import index_active
 from ..runtime.maintenance_outbox import (
     activate_work,
     next_descriptor_retry,
@@ -438,7 +437,7 @@ def _advance_group_working_set(cfg: RootConfig) -> datetime | None:
     root = cfg.shared_root
     next_check = None
     try:
-        if not index_active(root):
+        if not is_index_initialized(root):
             return None
         expire_due_groups(cfg, limit=1)
         next_check = next_check_time(root, blocking=False)

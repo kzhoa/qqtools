@@ -4,33 +4,40 @@ import time
 
 import pytest
 
+from qqtools.plugins.qexp import init_shared_root
 from qqtools.plugins.qexp.runtime import group_observation_policy as policy
+from qqtools.plugins.qexp.runtime.group_namespace import group_directory
 from qqtools.plugins.qexp.runtime.records import new_group
 from qqtools.plugins.qexp.runtime.store import atomic_replace
 
 
+@pytest.fixture
+def project_root(tmp_path):
+    return init_shared_root(tmp_path / ".qexp", "machine-a", runtime_root=tmp_path / "partition").shared_root
+
+
 def _published_group(root, name="training", *, creation_operation_id=None):
     group = new_group(name, "machine-a", creation_operation_id=creation_operation_id)
-    path = root / "groups" / f"{name}.json"
+    path = group_directory(root) / f"{name}.json"
     atomic_replace(path, group)
     return group
 
 
-def test_group_policy_defaults_then_set_increments_without_mutating_group(tmp_path):
-    group = _published_group(tmp_path)
-    initial = policy.inspect_group_policy(tmp_path, "training")
+def test_group_policy_defaults_then_set_increments_without_mutating_group(project_root):
+    group = _published_group(project_root)
+    initial = policy.inspect_group_policy(project_root, "training")
     assert initial["live_progress"] is False
     assert initial["source"] == "default"
     assert initial["revision"] == 0
 
-    first = policy.set_group_policy(tmp_path, "training", True)
-    second = policy.set_group_policy(tmp_path, "training", False)
+    first = policy.set_group_policy(project_root, "training", True)
+    second = policy.set_group_policy(project_root, "training", False)
     assert first["revision"] == 1
     assert second["revision"] == 2
     assert second["live_progress"] is False
     assert second["applies_to"] == "new_submissions"
-    assert json.loads((tmp_path / "groups" / "training.json").read_text()) == group
-    stored = policy.read_policy_record(tmp_path, "training")
+    assert json.loads((group_directory(project_root) / "training.json").read_text()) == group
+    stored = policy.read_policy_record(project_root, "training")
     assert stored == {
         "version": 1,
         "revision": 2,
@@ -39,34 +46,34 @@ def test_group_policy_defaults_then_set_increments_without_mutating_group(tmp_pa
     }
 
 
-def test_group_recreation_cannot_inherit_policy_at_same_timestamp(tmp_path, monkeypatch):
-    previous = _published_group(tmp_path)
-    policy.set_group_policy(tmp_path, "training", True)
+def test_group_recreation_cannot_inherit_policy_at_same_timestamp(project_root, monkeypatch):
+    previous = _published_group(project_root)
+    policy.set_group_policy(project_root, "training", True)
     replacement = new_group("training", "machine-a", creation_operation_id="operation-b")
     replacement["meta"]["created_at"] = previous["meta"]["created_at"]
     monkeypatch.setattr(policy.group_namespace, "read_group", lambda root, name: replacement)
 
-    inspected = policy.inspect_group_policy(tmp_path, "training")
+    inspected = policy.inspect_group_policy(project_root, "training")
     assert inspected["live_progress"] is False
     assert inspected["source"] == "default"
     assert inspected["revision"] == 0
-    result = policy.set_group_policy(tmp_path, "training", True)
+    result = policy.set_group_policy(project_root, "training", True)
     assert result["revision"] == 1
     assert result["group_identity"]["creation_operation_id"] == "operation-b"
 
 
-def test_malformed_policy_is_command_error_and_oversized_record_rejected(tmp_path):
-    _published_group(tmp_path)
-    path = tmp_path / "group-observation" / "training.json"
-    path.parent.mkdir()
+def test_malformed_policy_is_command_error_and_oversized_record_rejected(project_root):
+    _published_group(project_root)
+    path = project_root / "group-observation" / "training.json"
+    path.parent.mkdir(exist_ok=True)
     path.write_text('{"version": 1, "revision": true}', encoding="utf-8")
     with pytest.raises(ValueError):
-        policy.inspect_group_policy(tmp_path, "training")
+        policy.inspect_group_policy(project_root, "training")
     with pytest.raises(ValueError):
-        policy.set_group_policy(tmp_path, "training", True)
+        policy.set_group_policy(project_root, "training", True)
     path.write_text("{" + " " * 4096 + "}", encoding="utf-8")
     with pytest.raises(ValueError):
-        policy.read_policy_record(tmp_path, "training")
+        policy.read_policy_record(project_root, "training")
 
 
 def test_submission_policy_read_times_out_without_replacing_blocked_worker(tmp_path, monkeypatch):
@@ -109,13 +116,13 @@ def test_policy_snapshot_permission_failure_is_advisory(tmp_path, monkeypatch):
     assert "PermissionError" in snapshot["reason"]
 
 
-def test_policy_set_refuses_identity_change_before_replace(tmp_path, monkeypatch):
-    original = _published_group(tmp_path)
+def test_policy_set_refuses_identity_change_before_replace(project_root, monkeypatch):
+    original = _published_group(project_root)
     replacement = new_group("training", "machine-a", creation_operation_id="different-operation")
     replacement["meta"]["created_at"] = original["meta"]["created_at"]
     groups = iter((original, replacement))
     monkeypatch.setattr(policy.group_namespace, "read_group", lambda *_args: next(groups))
 
     with pytest.raises(RuntimeError, match="identity changed"):
-        policy.set_group_policy(tmp_path, "training", True)
-    assert not (tmp_path / "group-observation" / "training.json").exists()
+        policy.set_group_policy(project_root, "training", True)
+    assert not (project_root / "group-observation" / "training.json").exists()

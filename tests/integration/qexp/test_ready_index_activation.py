@@ -162,7 +162,7 @@ def _finish_build(cfg, *, max_tasks: int = 64) -> dict:
     return record
 
 
-@pytest.mark.parametrize("damage", ["missing", "degraded", "unknown", "corrupt", "malformed"])
+@pytest.mark.parametrize("damage", ["missing", "degraded", "old_writer", "unknown", "corrupt", "malformed"])
 def test_schema_7_ready_writer_repair(tmp_path, damage):
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
     path = ready_state_path(cfg.shared_root)
@@ -174,12 +174,15 @@ def test_schema_7_ready_writer_repair(tmp_path, damage):
         path.write_text("{")
     else:
         value = read_json(path)
-        value["ready_index"].update(state="degraded", writer_capability="future" if damage == "unknown" else "ready-v1")
+        value["ready_index"].update(
+            state="degraded", writer_capability={"unknown": "future", "old_writer": "ready-v1"}.get(damage, "ready-v2")
+        )
         atomic_replace(path, value)
     before = path.read_bytes() if path.exists() else None
-    with pytest.raises(RuntimeError):
-        submit(cfg, ["true"])
-    if damage in {"unknown", "corrupt", "malformed"}:
+    if damage != "degraded":
+        with pytest.raises(RuntimeError):
+            submit(cfg, ["true"])
+    if damage in {"old_writer", "unknown", "corrupt", "malformed"}:
         with pytest.raises((RuntimeError, ValueError)):
             advance_ready_index_build(cfg, is_repair=True)
         assert path.read_bytes() == before

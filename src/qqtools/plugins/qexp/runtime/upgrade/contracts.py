@@ -101,16 +101,9 @@ class MigrationSpec:
             raise ValueError("migration max_io_bytes_per_slice must be a positive integer")
         if self.interruption_budget_seconds <= 0:
             raise ValueError("migration interruption budget must be positive")
-        l3_exception = (
-            self.name == "registration-replacement-v1"
-            and self.source_protocol == "registration-v1-v2"
-            and self.target_protocol == "registration-v3"
-            and self.normal_level == "L3"
-            and self.recovery_level == "L3"
-        )
-        if self.normal_level not in {"L0", "L1", "L2", "L3"} or (self.normal_level == "L3" and not l3_exception):
+        if self.normal_level not in {"L0", "L1", "L2"}:
             raise ValueError("migration normal_level must be L0, L1, or L2")
-        if self.recovery_level not in {"L0", "L1", "L2", "L3"} or (self.recovery_level == "L3" and not l3_exception):
+        if self.recovery_level not in {"L0", "L1", "L2"}:
             raise ValueError("L3 workload drain is not a supported qexp recovery level")
         if self.normal_level == "L2" and self.recovery_level != "L2":
             raise ValueError("migration recovery level cannot be less disruptive than normal level")

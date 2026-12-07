@@ -14,7 +14,7 @@ from .agent.context import MachineRuntime
 from .config_types import RootConfig
 from .prelaunch_observation import observe_prelaunch, observe_task_prelaunch
 from .progress_selection import select_progress_protocol, selected_progress_observation
-from .runtime import group_working_set, group_working_set_migration
+from .runtime import group_working_set
 from .runtime.dependencies import DependencyObservation, dependency_gate
 from .runtime.group_namespace import GroupNotPublished, iter_published_groups, read_group
 from .runtime.locks import schema_reader_lock
@@ -710,7 +710,7 @@ def list_groups_page(
     items = []
     examined = 0
     with schema_reader_lock(root):
-        group_working_set_migration.require_active_index(root)
+        group_working_set.require_active_index(root)
         batch = group_working_set.group_candidates(root, after, all_groups=all_groups, limit=budget + 1)
         for examined, name in enumerate(batch.keys[:budget], start=1):
             try:

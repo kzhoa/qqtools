@@ -51,6 +51,7 @@ def test_generated_upgrade_inspection_command_targets_registered_project(tmp_pat
     assert main([*command[1:], "--format", "json"]) == 0
     inspected = json.loads(capsys.readouterr().out)
     assert binding.project_id in json.dumps(inspected)
+    assert inspected["root_state"] == "ready"
     assert "repair_required" in json.dumps(inspected)
     assert any("task-dependencies-v2" in reason and "unsupported" in reason for reason in inspected["blockers"])
 
@@ -70,8 +71,9 @@ def test_upgrade_status_reports_root_admission_failures(tmp_path, capsys, damage
     elif damage == "schema_version":
         atomic_replace(paths["schema"] / "version.json", {"schema": {"version": 6}})
     else:
-        (paths["schema"] / "group-service.json").unlink()
+        (cfg.shared_root / "operations/group-service-v1/layout.json").unlink()
     direct = UpgradeCoordinator(cfg).status()
+    assert direct["root_state"] == "unverified"
     assert direct["state"] == "repair_required"
     assert direct["pending"] and direct["admission_blocked"]
     with pytest.raises(RuntimeError):
@@ -101,26 +103,68 @@ def test_upgrade_status_reports_root_admission_failures(tmp_path, capsys, damage
     assert status["blockers"]
 
 
-def test_upgrade_status_preserves_transient_schema_io_failure(tmp_path, monkeypatch):
+@pytest.mark.parametrize("record", ["schema", "group_layout"])
+def test_upgrade_status_preserves_transient_io_failure(tmp_path, monkeypatch, record):
+    from qqtools.plugins.qexp.runtime.group_discovery import locator
+
     runtime = MachineRuntime(tmp_path / "machine")
     initialize_machine(runtime, "gpu-1")
     cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "partition")
     register_project(runtime, cfg.shared_root, "gpu-1")
-    schema_path = shared_paths(cfg.shared_root)["schema"] / "version.json"
-    read = layout._read_regular_json
+    if record == "schema":
+        record_path = shared_paths(cfg.shared_root)["schema"] / "version.json"
+        module, reader = layout, "read_json_limited"
+    else:
+        record_path = locator.group_service_root(cfg.shared_root) / "layout.json"
+        module, reader = locator, "_read_json"
+    read = getattr(module, reader)
 
-    def fail_schema_read(path):
-        if path == schema_path:
-            raise OSError("transient schema storage failure")
-        return read(path)
+    def fail_read(path, **kwargs):
+        if path == record_path:
+            raise OSError("transient storage failure")
+        return read(path, **kwargs)
 
-    monkeypatch.setattr(layout, "_read_regular_json", fail_schema_read)
+    monkeypatch.setattr(module, reader, fail_read)
     direct = UpgradeCoordinator(cfg).status()
     assert direct["state"] == "inaccessible"
     assert direct["pending"] and not direct["admission_blocked"]
-    assert any("transient schema storage failure" in blocker for blocker in direct["blockers"])
+    assert any("transient storage failure" in blocker for blocker in direct["blockers"])
 
     discovered = discover_registered_upgrades(runtime, force=True)["projects"][0]
     assert discovered["state"] == "inaccessible"
     assert discovered["pending"] and not discovered["admission_blocked"]
-    assert any("transient schema storage failure" in blocker for blocker in discovered["blockers"])
+    assert any("transient storage failure" in blocker for blocker in discovered["blockers"])
+
+
+def test_project_status_distinguishes_unavailable_attempt_log_from_upgrade_work(tmp_path, capsys):
+    from qqtools.plugins.qexp.runtime.attempt_logs import new_generation
+
+    runtime = MachineRuntime(tmp_path / "machine")
+    initialize_machine(runtime, "gpu-1")
+    cfg = init_shared_root(tmp_path / "project/.qexp", "gpu-1", runtime_root=tmp_path / "partition")
+    binding = register_project(runtime, cfg.shared_root, "gpu-1").binding
+    generation = cfg.shared_root / "schema/attempt-log-generation.json"
+    value = new_generation()
+    value["attempt_log_generation"]["previously_verified_generation"] = read_json(generation)["attempt_log_generation"][
+        "generation"
+    ]
+    atomic_replace(generation, value)
+    assert (
+        main(
+            [
+                "--machine-runtime-root",
+                str(runtime.root),
+                "admin",
+                "upgrade",
+                "status",
+                "--project",
+                binding.project_id,
+                "--format",
+                "json",
+            ]
+        )
+        == 0
+    )
+    status = json.loads(capsys.readouterr().out)
+    assert status["attempt_logs"]["reason"] == "current_attempt_log_unavailable"
+    assert status["state"] == "idle" and status["pending"] is False

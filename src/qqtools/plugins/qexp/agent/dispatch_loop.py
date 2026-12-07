@@ -1758,7 +1758,7 @@ def _dispatch_machine_cycle_locked(
         )
         _advance_registration_renewals(runtime, project_io_controller, registry_revision, registered)
         _advance_activation_working_set(runtime, project_io_controller, registry_revision, registered)
-        project_io_controller.advance_upgrade_work(registered, registry_revision)
+        project_io_controller.advance_upgrade_work(registered, registry_revision, await_health_observation=True)
         resident_bindings = runtime.working_set.resident_bindings(service_filter)
         project_io_controller.advance_submission_control(resident_bindings, registry_revision)
         project_io_controller.advance_observation_maintenance(resident_bindings, registry_revision)

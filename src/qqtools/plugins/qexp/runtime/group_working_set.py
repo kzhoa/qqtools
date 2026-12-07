@@ -249,7 +249,15 @@ class _Index:
 def is_index_initialized(root: Path) -> bool:
     """Check the completion marker written after all initial roots are durable."""
     marker = _Index(root).initialized
-    return _regular_file(marker, optional=True) and read_json_limited(marker, max_bytes=128) == {"version": 1}
+    return _regular_file(marker, optional=True) and read_json_limited(marker, max_bytes=8192) == {
+        "version": 1,
+        "root": str(root),
+    }
+
+
+def require_active_index(root: Path) -> None:
+    if not is_index_initialized(root):
+        raise GroupWorkingSetUnavailable("Project has no certified Group working-set index.")
 
 
 def initialize_index(root: Path) -> None:
@@ -270,7 +278,7 @@ def initialize_index(root: Path) -> None:
             _sync_directory(tree.root_path.parent)
         for directory in (index.base / "partitions", index.base, index.indexes, root):
             _sync_directory(directory)
-        atomic_replace(index.initialized, {"version": 1})
+        atomic_replace(index.initialized, {"version": 1, "root": str(root)})
 
 
 def recover_index(root: Path, *, blocking: bool = True) -> None:

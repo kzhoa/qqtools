@@ -42,8 +42,21 @@ def provisional_group_reader():
         _internal_provisional_read.reset(token)
 
 
-def journal_path(root: Path) -> Path:
-    return root / "schema" / "group-authority.json"
+def authority_path(root: Path) -> Path:
+    return root / "project/group-directory.json"
+
+
+_authority_override = ContextVar("offline_group_authority", default=None)
+
+
+@contextmanager
+def pinned_group_authority(root: Path, identity: dict):
+    """Use a verified directory pin during an exclusive offline conversion."""
+    token = _authority_override.set((root, identity))
+    try:
+        yield
+    finally:
+        _authority_override.reset(token)
 
 
 def _identity(path: Path) -> dict[str, int] | None:
@@ -82,59 +95,9 @@ def _read_limited(path: Path, *, max_bytes: int, storage: Any | None = None) -> 
     return read_json_limited(path, max_bytes=max_bytes)
 
 
-def _read_journal(root: Path, *, storage: Any | None = None) -> dict[str, Any] | None:
-    try:
-        value = _read_limited(journal_path(root), max_bytes=8192, storage=storage)["group_authority"]
-    except FileNotFoundError:
-        return None
-    if (
-        not isinstance(value, dict)
-        or type(value.get("version")) is not int
-        or value["version"] != 1
-        or value.get("shared_root") != str(root)
-        or value.get("source") != "groups"
-        or value.get("destination") != _GROUP_DIRECTORY
-        or value.get("phase") not in {"prepared", "moved", "completed"}
-        or not isinstance(value.get("project_id"), str)
-        or not isinstance(value.get("source_identity"), dict)
-        or value["source_identity"].get("project_id") != value["project_id"]
-        or value["source_identity"].get("shared_root") != str(root)
-    ):
-        raise RuntimeError("Group authority journal is invalid")
-    return value
-
-
 def group_directory(root: Path, *, storage: Any | None = None) -> Path:
-    """Select current truth, including an interrupted atomic directory move."""
-    journal = _read_journal(root, storage=storage)
-    if journal is None:
-        try:
-            schema = _read_limited(root / "schema/version.json", max_bytes=16384, storage=storage)["schema"]
-        except FileNotFoundError:
-            schema = {}
-        if schema:
-            raise RuntimeError("Group authority capability has no migration journal")
-        return root / "groups"
-    destination = root / _GROUP_DIRECTORY
-    identity = journal["source_identity"]
-    target = _directory_identity(destination, storage=storage)
-    if target is not None:
-        if target != identity:
-            raise RuntimeError("Group authority destination identity changed")
-        return destination
-    source = root / "groups"
-    if journal["phase"] == "prepared" and _directory_identity(source, storage=storage) == identity:
-        # The rename can occur between the two stats. Prefer its destination.
-        target = _directory_identity(destination, storage=storage)
-        if target is not None:
-            if target != identity:
-                raise RuntimeError("Group authority destination identity changed")
-            return destination
-        return source
-    # Retry the destination after a concurrent source rename.
-    if _directory_identity(destination, storage=storage) == identity:
-        return destination
-    raise RuntimeError("Group authority directory is missing or changed")
+    group_authority_identity(root, storage=storage)
+    return root / _GROUP_DIRECTORY
 
 
 def _read_group_record(directory: Path, name: str) -> dict[str, Any]:
@@ -150,16 +113,7 @@ def _read_group_record(directory: Path, name: str) -> dict[str, Any]:
 
 def read_group_raw(root: Path, name: str) -> dict[str, Any]:
     """Read one Group without applying Submission publication filtering."""
-    directory = group_directory(root)
-    try:
-        value = _read_group_record(directory, name)
-    except FileNotFoundError:
-        current = group_directory(root)
-        if current == directory:
-            raise
-        return _read_group_record(current, name)
-    current = group_directory(root)
-    return value if current == directory else _read_group_record(current, name)
+    return _read_group_record(group_directory(root), name)
 
 
 def _submission_state(root: Path, operation_id: str, *, should_request_repair: bool = True) -> str:
@@ -222,17 +176,10 @@ def group_visibility(
 
 
 def read_group(root: Path, name: str) -> dict[str, Any]:
-    """Read one published Group, retrying a concurrent namespace cutover."""
+    """Read one Group from the pinned directory and apply publication visibility."""
+    value = read_group_raw(root, name)
     if _internal_provisional_read.get():
-        return read_group_raw(root, name)
-    directory = group_directory(root)
-    try:
-        value = read_group_raw(root, name)
-    except FileNotFoundError:
-        raise
-    current = group_directory(root)
-    if current != directory:
-        value = read_group_raw(root, name)
+        return value
     return group_visibility(root, name, value)
 
 
@@ -247,38 +194,37 @@ def iter_published_groups(root: Path) -> list[dict[str, Any]]:
     return result
 
 
-def has_group_authority_cutover(root: Path) -> bool:
-    return _read_journal(root) is not None
-
-
 def is_group_authority_isolated(root: Path, *, storage: Any | None = None) -> bool:
-    journal = _read_journal(root, storage=storage)
-    if journal is None or journal["phase"] != "completed":
-        return False
-    if group_directory(root, storage=storage) != root / _GROUP_DIRECTORY:
-        raise RuntimeError("Group authority completed without its canonical directory")
+    group_authority_identity(root, storage=storage)
     return True
 
 
 def group_authority_identity(root: Path, *, storage: Any | None = None) -> dict[str, Any]:
-    journal = _read_journal(root, storage=storage)
-    if journal is None or not is_group_authority_isolated(root, storage=storage):
-        raise RuntimeError("Group authority namespace is not active")
-    return {"project_id": journal["project_id"], "directory_identity": journal["source_identity"]}
+    override = _authority_override.get()
+    if override is not None and override[0] == root:
+        pinned = override[1]
+    else:
+        try:
+            pinned = _read_limited(authority_path(root), max_bytes=4096, storage=storage)["group_directory"]
+        except (FileNotFoundError, KeyError) as exc:
+            raise RuntimeError("Group authority directory pin is missing") from exc
+    identity = _directory_identity(root / _GROUP_DIRECTORY, storage=storage)
+    project = _read_limited(root / "project/identity.json", max_bytes=4096, storage=storage)["project"]
+    if (
+        identity is None
+        or identity != pinned
+        or identity["shared_root"] != str(root)
+        or project != {"project_id": identity["project_id"], "shared_root": str(root)}
+    ):
+        raise RuntimeError("Group authority destination identity changed")
+    return {"project_id": identity["project_id"], "directory_identity": identity}
 
 
 def initialize_group_authority(root: Path, project_id: str) -> None:
-    """Create canonical Group authority before publishing a fresh schema."""
-    journal = _read_journal(root)
-    if journal is not None:
-        if journal["project_id"] != project_id or not is_group_authority_isolated(root):
-            raise RuntimeError("Fresh Group authority initialization has conflicting evidence")
+    """Pin the canonical directory before publishing a fresh Project."""
+    if authority_path(root).exists():
+        group_authority_identity(root)
         return
-
-    source = root / "groups"
-    with os.scandir(source) as entries:
-        if next(entries, None) is not None:
-            raise RuntimeError("Fresh Group authority initialization requires an empty Group namespace")
     destination = root / _GROUP_DIRECTORY
     check_mutation_fence(destination)
     if _identity(destination) is None:
@@ -303,44 +249,16 @@ def initialize_group_authority(root: Path, project_id: str) -> None:
     io = DurableIO()
     io.sync_directory(destination, "group_authority_identity")
     io.sync_directory(root, "group_authority_move")
-    now = utc_now()
-    atomic_replace(
-        journal_path(root),
-        {
-            "group_authority": {
-                "version": 1,
-                "project_id": project_id,
-                "shared_root": str(root),
-                "source": "groups",
-                "destination": _GROUP_DIRECTORY,
-                "source_identity": identity,
-                "phase": "completed",
-                "prepared_at": now,
-                "completed_at": now,
-            }
-        },
-    )
-
-    source.rmdir()
-    io.sync_directory(root, "group_authority_initialization")
+    atomic_replace(authority_path(root), {"group_directory": identity})
 
 
 def inspect_group_authority(cfg: object) -> dict[str, Any]:
-    """Report fixed activation metadata without migration or history reads."""
-    from .ready import state
+    from .ready.state import assert_ready_writer_compatible
 
     try:
-        journal = _read_journal(cfg.shared_root)
         directory = group_directory(cfg.shared_root)
-        result = {"state": "waiting", "directory": directory.name, "diagnostic_only": True}
-        if journal is not None:
-            result["state"] = journal["phase"]
-            if journal["phase"] == "completed":
-                state.assert_ready_writer_compatible(cfg)
-                if state.read_state_record(cfg)[1]["writer_capability"] != state.CURRENT_READY_WRITER_CAPABILITY:
-                    raise RuntimeError("Group authority lost its Task writer floor")
-                result["state"] = "active"
-        return result
+        assert_ready_writer_compatible(cfg)
+        return {"state": "active", "directory": directory.name, "diagnostic_only": True}
     except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
         return {"state": "unavailable", "detail": str(exc), "diagnostic_only": True}
 

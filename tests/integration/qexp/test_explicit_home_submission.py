@@ -425,7 +425,7 @@ def test_single_submit_rejects_remote_home_not_declared_in_new_group(
         == 2
     )
     assert "not an active worker" in capsys.readouterr().err
-    assert not (shared_root / "groups" / "missing.json").exists()
+    assert not group_path(shared_root, "missing").exists()
     assert not list((shared_root / "tasks").glob("*.json"))
 
     assert main(_args(shared_root, runtime, "group", "create", "exp", "--workers", "g4")) == 0

@@ -2,7 +2,9 @@
 
 Since 1.4.0, existing Projects must complete Group authority isolation on 1.3.35.
 Populated Projects also require the active Group service and its locator layout.
-The mixed-version and bootstrap procedures below describe the bridge releases.
+On format 7 the canonical directory pin and the identity-bound locator layout certify
+readiness. The cutover consumes the completed bridge bootstrap record. The mixed-version
+and bootstrap procedures below describe the bridge releases.
 See the [upgrade guide](qexp_upgrade_guide.md#historical-migration-support-matrix).
 
 ## Purpose and boundary
@@ -173,7 +175,7 @@ listed writer either publishes the required locator or is fenced from the activa
 ### Membership lane
 
 An admitted membership locator creates or reuses one bounded `GroupDiscoveryService` in activated
-locator mode. That constructor requires matching active `schema/group-service.json` evidence and
+locator mode. That constructor requires the current identity-bound locator layout and
 never creates a `SubmissionSourceSweep`. It resumes an already durable active source and processes
 only membership-source debt. Missing or mismatched activation evidence fails closed. The exceptional
 bootstrap/rebuild coordinator is the only component allowed to enumerate retained Submission

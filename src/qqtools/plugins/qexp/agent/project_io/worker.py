@@ -275,7 +275,8 @@ def _validate_binding(
     )
     if request.operation_kind == "activation_consumer_retire" and cfg.shared_root != shared_root:
         raise ValueError("Project shared root was redirected before activation consumer retirement.")
-    validate_root_contract(cfg)
+    # Claim replay reads existing evidence before enforcing log admission for a new claim.
+    validate_root_contract(cfg, check_attempt_logs=request.operation_kind != "scheduler_claim")
     project_identity = read_json_limited(
         shared_paths(shared_root)["project"] / "identity.json",
         max_bytes=PROJECT_IO_MAX_RECORD_BYTES,
@@ -318,12 +319,17 @@ def _validate_binding(
             or not _registration_is_eligible(registration)
         ):
             raise ValueError("machine registration does not match the current request binding.")
-    return {
+    evidence = {
         "project_id": identity["project_id"],
         "shared_root": identity["shared_root"],
         "schema_version": schema["version"],
         "required_capabilities": list(required_capabilities),
     }
+    if request.operation_kind in {"registration_renew", "validate_binding"}:
+        from ...runtime.upgrade.framework import has_empty_upgrade_state
+
+        evidence["upgrade_idle"] = has_empty_upgrade_state(cfg)
+    return evidence
 
 
 def _read_worker_registry(
@@ -2533,6 +2539,7 @@ def _upgrade_service(
 ) -> dict[str, Any]:
     """Use the shared upgrade journal as the sole recovery authority."""
     from ...runtime.upgrade.framework import (
+        DeterministicUpgradeError,
         UpgradeCoordinator,
         pending_upgrade_requires_completion,
         upgrade_blocks_idle_census,
@@ -2558,7 +2565,12 @@ def _upgrade_service(
     with fenced_mutations(cfg.shared_root, before_shared_mutation):
         coordinator = UpgradeCoordinator(cfg)
         started_at = time.monotonic()
-        status = coordinator.discover()
+        try:
+            status = coordinator.discover()
+        except DeterministicUpgradeError:
+            status = coordinator.status()
+            if status["state"] != "repair_required":
+                raise
         invocation = status.get("invocation", {})
         if (
             status.get("pending")
@@ -3146,6 +3158,8 @@ def _run(
                 evidence = _machine_snapshot_publish(request, root, paths, snapshot_write_possible)
             elif request.operation_kind == "registration_renew":
                 evidence = _registration_renew(request, root, paths, registration_write_possible)
+                if evidence["outcome"] == "eligible":
+                    evidence["upgrade_idle"] = binding_evidence["upgrade_idle"]
             elif request.operation_kind == "authority_service":
                 evidence = _authority_service_observe(request, root, paths)
             elif request.operation_kind == "authority_renewal":

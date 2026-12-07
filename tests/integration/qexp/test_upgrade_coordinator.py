@@ -120,6 +120,52 @@ def online_migration(monkeypatch):
     monkeypatch.setattr(framework, "DEFAULT_MIGRATIONS", MigrationRegistry([plugin]))
 
 
+def test_registered_machines_resume_the_same_plugin_journal(tmp_path, monkeypatch, capsys):
+    import json
+
+    from qqtools.plugins.qexp.cli.entrypoint import main
+    from qqtools.plugins.qexp.runtime.upgrade import framework
+
+    cfg = _config(tmp_path)
+    machines = []
+    for name in ("first", "second"):
+        machine = MachineRuntime(tmp_path / name)
+        initialize_machine(machine, name)
+        machine.add_binding(cfg.shared_root, name)
+        machines.append(machine)
+
+    monkeypatch.setattr(framework, "DEFAULT_MIGRATIONS", MigrationRegistry([_OnlinePlugin()]))
+
+    def admin(machine, action, *options):
+        argv = [
+            "--machine-runtime-root",
+            str(machine.root),
+            "admin",
+            "upgrade",
+            action,
+            "--project",
+            str(cfg.shared_root),
+            "--format",
+            "json",
+            *options,
+        ]
+        assert main(argv) == 0
+        return json.loads(capsys.readouterr().out)
+
+    first, second = machines
+    assert admin(first, "advance")["state"] == "runnable"
+    assert admin(second, "pause", "--reason", "inspect backfill")["state"] == "paused"
+    assert admin(MachineRuntime(first.root), "status")["state"] == "paused"
+    repair_id = admin(first, "plan", "--target", "test-online")["repair_id"]
+    assert admin(second, "apply", "--repair-id", repair_id)["state"] == "applied"
+    assert admin(first, "validate", "--repair-id", repair_id)["state"] == "validated"
+    assert admin(first, "resume")["state"] == "runnable"
+    for machine in [second, first] * 4:
+        if admin(machine, "advance")["state"] == "completed":
+            break
+    assert admin(second, "status")["state"] == "completed"
+
+
 def test_machine_upgrade_discovery_is_cached_until_registry_changes(
     tmp_path: Path, monkeypatch, online_migration
 ) -> None:

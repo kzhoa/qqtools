@@ -96,6 +96,10 @@ def test_producer_offers_healthy_binding_even_when_first_binding_is_occupied(tmp
     second_cfg, second, revision, bindings = _registered(tmp_path, "second", runtime)
     ordered = sorted(((first, first_cfg), (second, second_cfg)), key=lambda pair: pair[0].project_id)
     (blocked, blocked_cfg), (healthy, _healthy_cfg) = ordered
+    if service == "upgrade":
+        from qqtools.plugins.qexp.runtime.upgrade.framework import _empty_journal
+
+        atomic_replace(shared_paths(_healthy_cfg.shared_root)["upgrade_journal"], _empty_journal(_healthy_cfg))
     executor = ProjectIOExecutor(runtime)
     executor.begin_epoch()
     controller = ProjectIOController(runtime, executor)
@@ -193,6 +197,53 @@ def test_submission_control_service_repairs_healthy_peer_without_inline_domain_i
             time.sleep(0.02)
         else:
             raise AssertionError("Submission lanes did not settle after release")
+    finally:
+        executor.shutdown()
+
+
+def test_validation_observes_idle_and_renewal_detects_peer_migration(tmp_path):
+    runtime = MachineRuntime(tmp_path / "machine")
+    initialize_machine(runtime, "gpu-1")
+    cfg, binding, revision, bindings = _registered(tmp_path, "project", runtime)
+    _, peer, revision, bindings = _registered(tmp_path, "peer", runtime)
+    executor = ProjectIOExecutor(runtime)
+    executor.begin_epoch()
+    controller = ProjectIOController(runtime, executor)
+    try:
+        controller.advance_binding_validation([], revision)
+        controller.advance_upgrade_work(bindings, revision, await_health_observation=True)
+        assert binding.project_id in runtime.upgrade_admission_blocked_projects
+        assert not any(r.operation_kind == "upgrade_service" for r in executor.unresolved_requests())
+        for item in bindings:
+            _advance_until_validated(controller, bindings, revision, item.project_id)
+        controller.advance_upgrade_work(bindings, revision)
+        assert runtime.upgrade_discovery_complete
+        assert not runtime.upgrade_pending_projects
+        assert not any(r.operation_kind == "upgrade_service" for r in executor.unresolved_requests())
+
+        path = shared_paths(cfg.shared_root)["upgrade_journal"]
+        journal = {
+            "upgrade": {
+                "version": 1,
+                "project_id": binding.project_id,
+                "pause": {},
+                "migrations": {"future-plugin": {"name": "future-plugin", "state": "waiting"}},
+            }
+        }
+        atomic_replace(path, journal)
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            controller.advance_registration_renewals(bindings, revision, renewal_horizon_seconds=10)
+            controller.advance_upgrade_work(bindings, revision)
+            identity = controller._binding_identity(binding, revision, controller._observed_executor_epoch)
+            if controller._upgrade_status.get(identity, {}).get("state") == "repair_required":
+                break
+            time.sleep(0.02)
+        else:
+            pytest.fail("an unfinished peer migration with a missing plugin was not reported")
+        assert binding.project_id in runtime.upgrade_admission_blocked_projects
+        assert peer.project_id not in runtime.upgrade_admission_blocked_projects
+        assert read_json(path) == journal
     finally:
         executor.shutdown()
 

@@ -59,16 +59,17 @@ def validate_project_format(cfg: RootConfig) -> None:
     validate_project_schema(schema)
 
 
-def validate_root_contract(cfg: RootConfig) -> None:
+def validate_root_contract(cfg: RootConfig, *, check_attempt_logs: bool = True) -> None:
     validate_project_format(cfg)
     validate_project_layout(cfg)
     from .runtime.attempt_logs import log_admission_status
     from .runtime.group_discovery.activation import validate_group_service_readiness
-    from .runtime.group_working_set_migration import require_active_index
+    from .runtime.group_working_set import require_active_index
 
-    readiness = log_admission_status(cfg.shared_root)
-    if readiness["state"] != "ready" and readiness.get("reason") != "current_attempt_log_unavailable":
-        raise RuntimeError(f"Project Attempt log readiness is unverified ({readiness['reason']}).")
+    if check_attempt_logs:
+        readiness = log_admission_status(cfg.shared_root)
+        if readiness["state"] != "ready" and readiness.get("reason") != "current_attempt_log_unavailable":
+            raise RuntimeError(f"Project Attempt log readiness is unverified ({readiness['reason']}).")
     require_active_index(cfg.shared_root)
     validate_group_service_readiness(cfg.shared_root)
 
@@ -96,13 +97,7 @@ def validate_project_layout(cfg: RootConfig) -> None:
         "indexes",
     }
     missing = [name for name in required if not (cfg.shared_root / name).is_dir()]
-    groups = group_directory(cfg.shared_root)
-    if not groups.is_dir():
-        # Activation can atomically move the canonical directory after it was
-        # resolved. Re-resolve with journal identity checks before failing.
-        groups = group_directory(cfg.shared_root)
-        if not groups.is_dir():
-            missing.append(groups.name)
+    group_directory(cfg.shared_root)
     missing.sort()
     if missing:
         raise RuntimeError(f"qexp Project root is incomplete; missing {missing}.")
@@ -119,7 +114,7 @@ def ensure_shared_layout(cfg: RootConfig) -> None:
     paths = shared_paths(cfg.shared_root)
     for name, path in paths.items():
         if name == "groups":
-            path = group_directory(cfg.shared_root)
+            continue
         if name in {
             "lease_policy",
             "notifications",
@@ -210,7 +205,7 @@ def initialize_shared_root(cfg: RootConfig) -> None:
             from .runtime.attempt_logs import initialize_empty_log_inventory
             from .runtime.dependency_projection import initialize_empty_projection
             from .runtime.group_discovery.activation import initialize_empty_group_service
-            from .runtime.group_working_set_migration import initialize_fresh as initialize_group_working_set
+            from .runtime.group_working_set import initialize_index as initialize_group_working_set
 
             stable_id = project_id(cfg.shared_root)
             if not initialize_empty_log_inventory(cfg.shared_root, stable_id):
