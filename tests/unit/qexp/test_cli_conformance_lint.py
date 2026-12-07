@@ -16,6 +16,7 @@ APPENDIX_A_ALLOWLIST = frozenset(
         "qexp init: --machine",
         "qexp project register: --machine",
         "qexp admin takeover: --machine",
+        "qexp admin machine retire: --machine",
     }
 )
 _PORCELAIN = set("ps top run logs attach show why cancel retry wait gpus cpus notify use".split())

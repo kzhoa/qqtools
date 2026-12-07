@@ -222,7 +222,7 @@ def read_project_readiness(cfg: RootConfig, machine_name: str, *, read=None) -> 
             return _unknown("readiness_registration_changed", record=record)
         if current is not None:
             state = registration_state(current)
-            if state == "superseded" or (record["status"] == "ready" and state != "eligible"):
+            if state in {"superseded", "retired"} or (record["status"] == "ready" and state != "eligible"):
                 return _unknown("readiness_registration_unavailable", generation=generation, record=record)
         now = datetime.now(timezone.utc)
         if not _age_is_current(record["published_at"], now):
@@ -410,10 +410,9 @@ def _deliver_event(
         registration = _current_registration(cfg, identity.project_id)
         is_recovery = event.event_type == "project_scheduling_recovered"
         if registration is not None:
-            if (
-                _identity_of(registration, generation_key="generation") != identity
-                or registration_state(registration) == "superseded"
-            ):
+            if _identity_of(registration, generation_key="generation") != identity or registration_state(
+                registration
+            ) in {"superseded", "retired"}:
                 raise RuntimeError("Project scheduling notification registration changed.")
         if is_recovery and (
             registration is None
@@ -494,7 +493,7 @@ def publish_project_readiness(
             registration = None
         if registration is not None and (
             _identity_of(registration, generation_key="generation") != identity
-            or registration_state(registration) == "superseded"
+            or registration_state(registration) in {"superseded", "retired"}
         ):
             return None
         if confirmed_at is None:

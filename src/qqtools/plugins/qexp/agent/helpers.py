@@ -78,10 +78,11 @@ def _unregistered_partition_evidence(runtime: MachineRuntime, registered: frozen
             if entry.name not in registered:
                 with closing(iter_evidence_entries(Path(entry.path), recursive=True)) as evidence:
                     for path in evidence:
-                        yield path is not None
+                        yield path
 
 
 def _observe_unregistered_partitions(runtime: MachineRuntime, bindings, *, continuation_due: bool = False) -> str:
+    runtime._partition_evidence = None
     registered = frozenset(binding.project_id for binding in bindings)
     previous = getattr(runtime, "_machine_only_partition_scan", None)
     try:
@@ -114,7 +115,10 @@ def _observe_unregistered_partitions(runtime: MachineRuntime, bindings, *, conti
         for entry in range(4096 if continuation_due else 64):
             if entry >= 64 and time.monotonic() >= finish_by:
                 break
-            if next(scan):
+            if path := next(scan):
+                relative = path.relative_to(runtime.paths["projects"])
+                runtime._partition_evidence = (relative.parts[0], str(Path(*relative.parts[1:])))
+
                 scan.close()
                 runtime._machine_only_partition_scan = None
                 return "blocked"

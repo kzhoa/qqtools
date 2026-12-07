@@ -135,8 +135,9 @@ def _recovery_admission(
                 and migration_context() == migration
             )
 
-        if observe_registration_owner(cfg, identity, is_current=observation_is_current) == "superseded":
-            return {"state": "superseded", "registration_prepared": False, "admission_fenced": False}
+        state = observe_registration_owner(cfg, identity, is_current=observation_is_current)
+        if state in {"superseded", "retired"}:
+            return {"state": state, "registration_prepared": False, "admission_fenced": False}
         worker_identity.require_current_claim_binding(cfg)
         machine_record = load_machine_record(cfg)
         machine = machine_record.get("machine") if isinstance(machine_record, dict) else None

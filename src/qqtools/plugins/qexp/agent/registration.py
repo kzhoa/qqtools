@@ -400,7 +400,7 @@ class MachineRegistration:
                     or expected["runtime_root"] != binding.runtime_root
                     or expected["generation"] != binding.registration_generation
                     or expected["shared_root"] != str(binding.shared_root)
-                    or expected["state"] != "eligible"
+                    or expected["state"] not in {"eligible", "retired"}
                 ):
                     raise RuntimeError("registration recovery cannot prove committed publication; journal retained.")
                 for cfg in configs:
@@ -420,7 +420,8 @@ class MachineRegistration:
                 for cfg in configs:
                     if before_effect is not None:
                         before_effect()
-                    save_machine_registration(cfg, {"registration": shared_records[cfg.machine_name]})
+                    if expected["state"] != "retired":
+                        save_machine_registration(cfg, {"registration": shared_records[cfg.machine_name]})
                 if before_effect is not None:
                     before_effect()
                 path.unlink()
@@ -451,6 +452,10 @@ class MachineRegistration:
                     and current["runtime_instance_id"] == self._current_instance_id()
                     and current["runtime_root"] == str(self.root)
                 )
+                if current is not None and current["state"] == "retired":
+                    # An offline runtime can resume rollback after remote retirement.
+                    item["record"] = {"registration": current}
+                    continue
                 if old_record is None and current is not None:
                     # Before Project-wide cutover the slot itself is the only
                     # writer fence. After cutover a partial local acquisition
@@ -471,6 +476,8 @@ class MachineRegistration:
             for item in registrations:
                 cfg = load_root_config(item["shared_root"], item["machine_name"], require_initialized=True)
                 registration_path = machine_registration_path(cfg.shared_root, cfg.machine_name)
+                if (shared_records[cfg.machine_name] or {}).get("state") == "retired":
+                    continue
                 record = item.get("record")
                 if before_effect is not None:
                     before_effect()
@@ -482,6 +489,8 @@ class MachineRegistration:
             for item in machine_records:
                 cfg = load_root_config(item["shared_root"], item["machine_name"], require_initialized=True)
                 record_path = machine_path(cfg.shared_root, cfg.machine_name)
+                if (shared_records[cfg.machine_name] or {}).get("state") == "retired":
+                    continue
                 record = item.get("record")
                 if before_effect is not None:
                     before_effect()
@@ -684,7 +693,7 @@ class MachineRegistration:
             and current.runtime_root in {None, str(self.root)}
         ):
             same_owner = True
-        retired_same_owner = force_new_generation
+        retired_same_owner = force_new_generation or bool(registration and registration["state"] == "retired")
         if not retired_same_owner and same_owner and current is None and isinstance(registration, dict):
             consumer = read_consumer_progress(
                 cfg.shared_root,
@@ -717,7 +726,7 @@ class MachineRegistration:
             registration.get("generation")
             if same_owner and registration and not retired_same_owner
             else current.registration_generation
-            if same_owner and current is not None and current.registration_generation
+            if same_owner and not retired_same_owner and current is not None and current.registration_generation
             else uuid.uuid4().hex
         )
         now = utc_now()
@@ -808,7 +817,11 @@ class MachineRegistration:
         """Supersede a matching generation while its registration fence is held."""
         raw = load_machine_registration(cfg)
         record = raw.get("registration") if isinstance(raw, dict) else None
-        if not isinstance(record, dict) or record.get("generation") != binding.registration_generation:
+        if (
+            not isinstance(record, dict)
+            or record.get("generation") != binding.registration_generation
+            or record.get("state") == "retired"
+        ):
             return
         validate_registration_record(record, binding.project_id, cfg)
         record.update(

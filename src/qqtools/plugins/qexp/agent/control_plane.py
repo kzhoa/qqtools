@@ -315,8 +315,8 @@ class _MachineControlPlane:
             try:
                 with _measure_authority_phase(project_sample, "registration_status"):
                     registration_status = self._runtime.registration_status(binding)
-                if registration_status["state"] == "superseded":
-                    project_sample["observation_status"] = "superseded"
+                if registration_status["state"] in {"superseded", "retired"}:
+                    project_sample["observation_status"] = registration_status["state"]
                     old_supervisor = self._supervisors.pop(binding.project_id, None)
                     if old_supervisor is not None:
                         old_supervisor.close()

@@ -200,7 +200,11 @@ _IDLE_JOB_WAIT_MESSAGES = {
 
 
 def _render_idle_job_status(
-    status: Mapping[str, Any], *, details: bool = True, project_names: Mapping[str, str] | None = None
+    status: Mapping[str, Any],
+    *,
+    details: bool = True,
+    project_names: Mapping[str, str] | None = None,
+    runtime_root: str | None = None,
 ) -> str:
     fields = {key: value for key, value in status.items() if key not in {"demand_detail", "interval_detail"}}
     rendered = _status_section("Idle Job", _status_mapping_fields(fields))
@@ -270,6 +274,30 @@ def _render_idle_job_status(
             message += " " + ", ".join(names[:3])
         lines = []
     for project in projects:
+        project_id = project["project_id"]
+        if path := project.get("evidence_path"):
+            lines.append(f"Local partition evidence: projects/{project_id}/{path}")
+        if blocker := project.get("blocker"):
+            peers = ", ".join(project.get("machines", []))
+            lines.append(f"Upgrade blocker: {blocker}" + (f" ({peers})" if peers else ""))
+        if reason := detail.get("reason"):
+            lines.append(f"{project_names.get(project_id, project_id)}: {reason.replace('_', ' ')}")
+            if reason == "missing_idle_job_activation_writers":
+                lines.append(
+                    "After upgrading all writers for this Project, run "
+                    + shlex.join(
+                        [
+                            "qexp",
+                            *(("--machine-runtime-root", runtime_root) if runtime_root else ()),
+                            "admin",
+                            "upgrade",
+                            "advance",
+                            "--project",
+                            project_id,
+                            "--enable-idle-job-activation-writers",
+                        ]
+                    )
+                )
         if command := project.get("detail_command"):
             lines.append(f"Inspect: {command}")
     return "\n".join((rendered, *(f"  {line}" for line in (message, *lines))))
@@ -327,6 +355,7 @@ _STATUS_REASONS = {
     "snapshot_observation_unavailable": "A current Project snapshot observation is unavailable.",
     "stale_agent_identity": "The status record does not match the current agent process.",
     "stale_runtime_generation": "The status record is from another runtime identity.",
+    "retired": "This Project registration was retired. Register the Project again on this machine.",
     "superseded": "The local Project registration has been superseded.",
     "unregistered": "The current Project registration is missing.",
 }
@@ -562,7 +591,7 @@ def _render_agent_status(result: Mapping[str, Any], _presentation: Mapping[str, 
     project_warnings = []
     for project in result.get("projects") or ():
         eligibility = project.get("eligibility") or {}
-        if project.get("state") in {"superseded", "conflicting"} or eligibility.get("state") in {
+        if project.get("state") in {"superseded", "retired", "conflicting"} or eligibility.get("state") in {
             "invalid",
             "expired",
             "revoked",
@@ -571,7 +600,7 @@ def _render_agent_status(result: Mapping[str, Any], _presentation: Mapping[str, 
     for project in project_warnings[:3]:
         path = project.get("shared_root") or project.get("project_id")
         state = project.get("state")
-        reason = state if state in {"superseded", "conflicting"} else project["eligibility"]["state"]
+        reason = state if state in {"superseded", "retired", "conflicting"} else project["eligibility"]["state"]
         displayed_path = str(path).removesuffix("/.qexp") or "/"
         if any(
             displayed_path == item["path"]
@@ -594,7 +623,10 @@ def _render_agent_status(result: Mapping[str, Any], _presentation: Mapping[str, 
     idle_job = result.get("idle_job")
     if isinstance(idle_job, Mapping) and idle_job.get("state") in {"waiting", "blocked", "failed", "stopping"}:
         for line in _render_idle_job_status(
-            idle_job, details=bool(_presentation.get("details")), project_names=names
+            idle_job,
+            details=bool(_presentation.get("details")),
+            project_names=names,
+            runtime_root=result.get("machine_runtime_root"),
         ).splitlines():
             command = line.strip().removeprefix("Inspect: ")
             if command != line.strip():
@@ -612,6 +644,8 @@ def _render_agent_status(result: Mapping[str, Any], _presentation: Mapping[str, 
                             "Inspect the Project upgrade affecting the Idle Job.",
                             _machine_command(result, "admin", "upgrade", "status", "--project", parts[-1]),
                         )
+            elif "After upgrading all writers for this Project" in line:
+                lines.append(line)
             else:
                 lines.extend(textwrap.wrap(line, width=80, break_long_words=False, break_on_hyphens=False))
     for warning in (result.get("warnings") or ())[:3]:

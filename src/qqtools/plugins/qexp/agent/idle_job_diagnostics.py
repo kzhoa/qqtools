@@ -16,6 +16,7 @@ from ..runtime.upgrade.contracts import PHASES
 from ..runtime.upgrade.framework import UPGRADE_STATES
 from ..upgrade_progress import validate_progress_evidence
 from .bindings import ProjectBinding
+from .idle_guard_digest import GUARD_REASONS
 
 DEMAND_DETAIL_MEMBER = "idle_job_demand_detail"
 INTERVAL_DETAIL_MEMBER = "idle_job_interval_detail"
@@ -111,7 +112,7 @@ def demand_check(value: object) -> str | None:
 
 
 def _validate_project(value: object) -> dict[str, Any] | None:
-    if not isinstance(value, dict) or set(value) != _PROJECT_FIELDS:
+    if not isinstance(value, dict) or set(value) - {"blocker", "machines", "evidence_path"} != _PROJECT_FIELDS:
         return None
     if not _bounded_text(value["project_id"], 256):
         return None
@@ -125,12 +126,30 @@ def _validate_project(value: object) -> dict[str, Any] | None:
         return None
     if value["detail_command"] is not None and not _bounded_text(value["detail_command"], 8192):
         return None
+    if "blocker" in value and not _safe_token(value["blocker"]):
+        return None
+    if "machines" in value and not (
+        isinstance(value["machines"], list)
+        and len(value["machines"]) <= 3
+        and all(_safe_token(m) for m in value["machines"])
+    ):
+        return None
+    if "evidence_path" in value:
+        path = value["evidence_path"]
+        if not _bounded_text(path, 512) or Path(path).is_absolute() or ".." in Path(path).parts:
+            return None
     return dict(value)
 
 
 def validate_demand_detail(value: object) -> dict[str, Any] | None:
     """Copy valid optional detail independently of the required status member."""
-    if not isinstance(value, dict) or set(value) != _DETAIL_FIELDS:
+    if not isinstance(value, dict) or set(value) - {"reason"} != _DETAIL_FIELDS:
+        return None
+    if "reason" in value and (
+        value["code"] != "demand_census_unknown"
+        or not isinstance(value["reason"], str)
+        or value["reason"] not in GUARD_REASONS
+    ):
         return None
     if demand_check(value["code"]) is None:
         return None
@@ -171,6 +190,21 @@ def _select_migration(status: Mapping[str, Any]) -> dict[str, Any] | None:
     return active
 
 
+def upgrade_blocker_detail(status: Mapping[str, Any]) -> dict[str, Any]:
+    migration = _select_migration(status)
+    if migration is None or not _safe_token(migration.get("blocker")):
+        return {}
+    result = {key: migration[key] for key in ("name", "phase", "state", "blocker")}
+    detail = migration.get("detail")
+    if isinstance(detail, Mapping):
+        names = detail.get("blocking_machines", detail.get("machines"))
+        if isinstance(names, list):
+            result["machines"] = [name for name in names[:3] if _safe_token(name)]
+        elif _safe_token(machine := detail.get("machine", detail.get("machine_name"))):
+            result["machines"] = [machine]
+    return result
+
+
 def _last_progress_at(migration: dict[str, Any]) -> str | None:
     if migration.get("in_flight"):
         return None
@@ -203,7 +237,9 @@ def _project_detail(
             and cached_status.get("shared_root") == str(binding.shared_root)
         ):
             migration = _select_migration(cached_status)
+    blocker = upgrade_blocker_detail(cached_status) if migration is not None else {}
     return {
+        **{key: blocker[key] for key in ("blocker", "machines") if key in blocker},
         "project_id": project_id,
         "migration": migration["name"] if migration is not None else None,
         "phase": migration["phase"] if migration is not None else None,
@@ -244,9 +280,17 @@ def build_demand_observation(
     return {"code": code, "project_count": count, "projects": projects}
 
 
-def _scope(detail: Mapping[str, Any]) -> frozenset[tuple[str, str | None, str | None, str | None]]:
+def _scope(detail: Mapping[str, Any]) -> frozenset[tuple]:
     return frozenset(
-        (project["project_id"], project["migration"], project["phase"], project["state"])
+        (
+            project["project_id"],
+            project["migration"],
+            project["phase"],
+            project["state"],
+            project.get("blocker"),
+            tuple(project.get("machines", ())),
+            project.get("evidence_path"),
+        )
         for project in detail["projects"]
     )
 
@@ -270,6 +314,7 @@ def observe_demand_detail(
         and previous["agent_instance_id"] == agent_instance_id
         and previous["code"] == observation["code"]
         and previous["project_count"] == observation["project_count"]
+        and previous.get("reason") == observation.get("reason")
         and _scope(previous) == _scope(observation)
     ):
         observation["since"] = previous["since"]

@@ -71,6 +71,9 @@ def _detailed_help(parser: argparse.ArgumentParser, spec: CommandSpec) -> str:
     elif spec.handler == "project_register":
         scope = "The local MachineRuntime's Project registration inventory."
         prerequisite = "Pass --machine NAME to select the Project registration name; this is setup naming."
+    elif spec.handler == "project_machine_retire":
+        scope = "One expired peer registration in the selected Project."
+        prerequisite = "Preview on a registered peer machine. Resolve outstanding ownership before applying the plan."
     elif spec.handler == "project_takeover":
         scope = "One existing Project registration on the selected MachineRuntime."
         prerequisite = "Pass PATH and --machine NAME to select the target registration."

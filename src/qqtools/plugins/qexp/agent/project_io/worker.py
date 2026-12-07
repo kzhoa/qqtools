@@ -2534,7 +2534,12 @@ def _upgrade_service(
     write_possible: list[bool],
 ) -> dict[str, Any]:
     """Use the shared upgrade journal as the sole recovery authority."""
-    from ...runtime.upgrade.framework import UpgradeCoordinator, pending_upgrade_requires_completion
+    from ...runtime.upgrade.framework import (
+        UpgradeCoordinator,
+        pending_upgrade_requires_completion,
+        upgrade_blocks_idle_census,
+    )
+    from ..idle_job_diagnostics import upgrade_blocker_detail
 
     cfg = load_root_config(Path(request.canonical_shared_root), request.parameters["machine_name"])
 
@@ -2575,14 +2580,21 @@ def _upgrade_service(
                 ):
                     break
                 status = coordinator.advance(continuation=identity)
-    return {
+    exit_blocking = pending_upgrade_requires_completion(status)
+    summary = {
         "state": status["state"],
         "pending": bool(status.get("pending")),
         "can_run": bool(status.get("can_run")),
         "admission_blocked": bool(status.get("admission_blocked")) or status["state"] == "inaccessible",
-        "idle_blocking": pending_upgrade_requires_completion(status),
+        "idle_blocking": exit_blocking,
         "next_probe_at": _upgrade_next_probe(status),
     }
+    census_blocking = upgrade_blocks_idle_census(status)
+    if census_blocking != exit_blocking:
+        summary["census_blocking"] = census_blocking
+    if migration := upgrade_blocker_detail(status):
+        summary["migration"] = migration
+    return summary
 
 
 def _maintenance_descriptor_advance(

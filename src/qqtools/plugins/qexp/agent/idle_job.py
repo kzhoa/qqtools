@@ -46,7 +46,7 @@ from ..runtime.store import atomic_replace, json_encoded_size, read_json_limited
 from . import idle_job_status as idle_status
 from .bindings import ProjectBinding
 from .config import load_agent_config
-from .idle_guard_digest import IDLE_DECISION_SECONDS
+from .idle_guard_digest import IDLE_DECISION_SECONDS, IdleGuardRejection
 from .idle_job_config import (
     IdleJobConfig,
     command_argv,
@@ -1411,6 +1411,11 @@ class IdleJobSupervisor:
                     self._retry_at = None
                     return self._publish(state="waiting", reason="preparing")
             return result
+        except IdleGuardRejection as exc:
+            detail = build_demand_observation("demand_census_unknown", project_ids=(exc.project_id,))
+            detail["reason"] = exc.reason
+            self.set_demand_observation("unknown", detail, agent_instance_id=self._pending_agent_instance_id)
+            return self._settle_stop(boot_id, config, "unknown_demand", expected_owner=owner)
         except _IdleDecisionRejected as exc:
             return self._reject_idle_decision(boot_id, config, str(exc), owner)
         except (OSError, RuntimeError, TypeError, ValueError, KeyError):

@@ -37,7 +37,14 @@ def _validate_identity(record: dict[str, Any], project_id: str, cfg: RootConfig)
         raise RuntimeError("project machine registration has an invalid eligibility expiry.") from exc
     if expiry.tzinfo is None or expiry.utcoffset() is None:
         raise RuntimeError("project machine registration has an invalid eligibility expiry.")
-    if record.get("state") not in {"eligible", "superseded"}:
+    if record.get("state") == "retired":
+        if record.get("retired_generation") != record["generation"]:
+            raise RuntimeError("retirement does not match the registration generation.")
+        for field in ("retired_at", "retired_by_machine", "retired_reason"):
+            _require_nonempty_string(record.get(field), field)
+        if parse_utc(record["retired_at"]).utcoffset() is None:
+            raise RuntimeError("retirement timestamp must identify a UTC instant.")
+    elif record.get("state") not in {"eligible", "superseded"}:
         raise RuntimeError("project machine registration has an unsupported state.")
 
 

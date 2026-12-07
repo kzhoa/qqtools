@@ -62,6 +62,16 @@ New Projects use the target protocol directly. Delivery requires released-source
 fixtures, crash/retry tests, and actual stop/upgrade/start verification; this
 contract alone is not evidence that those checks have passed.
 
+## Retiring an expired peer registration
+
+On a current-format 1.4.0 Project, an operator on another registered machine can preview retirement
+with `qexp admin machine retire PATH --machine NAME --plan`. Inspect the generation, lease expiry,
+and unresolved work. Resolve active claims and non-terminal Attempts before running
+`qexp admin machine retire PATH --machine NAME --apply PLAN_ID`. A changed registration, competing
+reservation, or changed ownership evidence requires a fresh preview. Historical Tasks, Attempts,
+logs and machine metadata stay accessible. On return, the retired machine must run
+`qexp project register PATH` to acquire a fresh generation. Local removal uses `qexp project remove`.
+
 ## Project takeover after machine loss
 
 To inspect a registration after machine loss, run

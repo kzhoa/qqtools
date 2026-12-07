@@ -624,6 +624,11 @@ class ProjectIOController:
         self.runtime.upgrade_idle_blocked_projects = unknown | {
             identity.project_id for identity, evidence in self._upgrade_status.items() if evidence["idle_blocking"]
         }
+        self.runtime.upgrade_census_blocked_projects = unknown | {
+            identity.project_id
+            for identity, evidence in self._upgrade_status.items()
+            if evidence.get("census_blocking", evidence["idle_blocking"])
+        }
         self.runtime.upgrade_admission_blocked_projects = unknown | {
             identity.project_id for identity, evidence in self._upgrade_status.items() if evidence["admission_blocked"]
         }
@@ -652,6 +657,17 @@ class ProjectIOController:
                 partial(self._prepare_upgrade_request, binding, registry_revision, key),
                 "upgrade",
             )
+
+    def upgrade_wait_detail(self, binding: ProjectBinding, revision: int) -> dict[str, Any] | None:
+        identity = self._binding_identity(binding, revision, self._observed_executor_epoch)
+        summary = self._upgrade_status.get(identity, {}).get("migration")
+        if summary is None:
+            return None
+        return {
+            "project_id": binding.project_id,
+            "shared_root": str(binding.shared_root),
+            "migrations": [dict(summary, detail={"machines": list(summary.get("machines", []))})],
+        }
 
     def _prepare_upgrade_request(
         self,
@@ -1884,7 +1900,9 @@ class ProjectIOController:
         if project_count == 0:
             yield True
             return
-        with self._idle_job_guard.authorize(revision, epoch, digest, project_count, deadline) as granted:
+        with self._idle_job_guard.authorize(
+            revision, epoch, digest, project_count, deadline, report_rejection=True
+        ) as granted:
             yield granted
 
     @_admission_operation

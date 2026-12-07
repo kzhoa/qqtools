@@ -85,7 +85,7 @@ def recovery_admission_evidence(value: Mapping[str, Any]) -> dict[str, Any]:
     if not (
         (state == "ready" and prepared and fenced)
         or (state == "waiting" and not fenced)
-        or (state in ("stale", "superseded") and not prepared and not fenced)
+        or (state in ("stale", "superseded", "retired") and not prepared and not fenced)
     ):
         raise ValueError("recovery admission evidence does not match its state")
     return dict(value)

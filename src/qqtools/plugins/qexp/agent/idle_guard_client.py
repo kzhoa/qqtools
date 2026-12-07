@@ -12,7 +12,7 @@ from collections.abc import Iterator, Sequence
 from contextlib import contextmanager, suppress
 from typing import TYPE_CHECKING
 
-from .idle_guard_digest import LOCKS_PER_PROJECT, MAX_REGISTRATION_HORIZON_NS
+from .idle_guard_digest import GUARD_REASONS, LOCKS_PER_PROJECT, MAX_REGISTRATION_HORIZON_NS, IdleGuardRejection
 from .project_io.protocol import PROJECT_IO_OVERDUE_SECONDS, ProjectIORequest
 from .project_io.transport import ProjectIOProtocolError
 
@@ -23,7 +23,7 @@ _OPERATION = "idle_decision_guard"
 _MAX_DESCRIPTORS_PER_PACKET = 100
 _DESCRIPTOR_SIZE = array("i").itemsize
 _ANCILLARY_SIZE = socket.CMSG_SPACE(_MAX_DESCRIPTORS_PER_PACKET * _DESCRIPTOR_SIZE)
-_RESULT_SIZE = len(b"ok:") + 64 + 1 + len(str(MAX_REGISTRATION_HORIZON_NS))
+_RESULT_SIZE = 512
 _RESULT_PATTERN = re.compile(rb"ok:([0-9a-f]{64})(?::([1-9][0-9]{0,18}))?")
 
 
@@ -93,6 +93,11 @@ def _receive_check(
         if packet == b"fds" and count > 0 and len(descriptors) <= descriptor_limit:
             continue
         if count == 0:
+            if packet.startswith(b"reject:") and packet.count(b":") >= 2:
+                _, reason, project = packet.decode("utf-8", errors="replace").split(":", 2)
+                if reason in GUARD_REASONS and project.isprintable() and len(project) <= 256:
+                    raise IdleGuardRejection(reason, project)
+                raise ProjectIOProtocolError("Invalid guard rejection.")
             if packet == b"unknown":
                 return None
             if len(descriptors) == descriptor_limit and (matched := _RESULT_PATTERN.fullmatch(packet)):
@@ -254,7 +259,16 @@ class IdleGuardClient:
         return previous is None or previous[0] != scope or time.monotonic_ns() < previous[1]
 
     @contextmanager
-    def authorize(self, revision: int, epoch: str, digest: str, project_count: int, deadline: float) -> Iterator[bool]:
+    def authorize(
+        self,
+        revision: int,
+        epoch: str,
+        digest: str,
+        project_count: int,
+        deadline: float,
+        *,
+        report_rejection: bool = False,
+    ) -> Iterator[bool]:
         """Grant only fresh matching evidence and hold every lock through the caller's scope."""
         channel, request = self._channel, self._request
         if not self.live(revision, epoch):
@@ -289,6 +303,10 @@ class IdleGuardClient:
                     and received[0] == digest
                     and self._registration_covers_decision((revision, epoch, digest), received[1], deadline)
                 )
+            except IdleGuardRejection:
+                self._note_response(request)
+                if report_rejection and self._channel is channel and time.monotonic() < deadline:
+                    raise
             except TimeoutError:
                 # Startup can legitimately take longer than one decision turn.
                 # Once a check has been sent, its late response must never be reused.

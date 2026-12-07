@@ -51,6 +51,16 @@ Move those values to `--gpu-ids`. Static validation cannot detect changes hidden
 inside scripts; commands must honor the injected environment. GPU visibility and
 process groups are lifecycle mechanisms, not security or hardware isolation.
 
+## Diagnosing an unknown demand check
+
+`qexp agent status` identifies the Project when its activation writer capability is missing.
+After upgrading all writers for that Project, run
+`qexp admin upgrade advance --project PROJECT_ID --enable-idle-job-activation-writers`.
+Unreadable schema evidence keeps demand unknown. JSON status preserves `demand_detail.code`
+and includes an optional `reason` for a verified guard rejection. For an unregistered partition,
+inspect the reported evidence path under the MachineRuntime. For an upgrade wait, the status
+includes the migration blocker and named blocking peers when available.
+
 ## Training handoff and shutdown
 
 A continuous idle interval starts only after scheduling and recovery evidence

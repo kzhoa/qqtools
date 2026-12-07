@@ -79,8 +79,8 @@ def registration_state(record: dict[str, Any]) -> str:
         expires_at = parse_utc(record["eligibility_expires_at"])
     except (KeyError, TypeError, ValueError):
         return "invalid"
-    if record.get("state") == "superseded":
-        return "superseded"
+    if record.get("state") in {"retired", "superseded"}:
+        return record["state"]
     return "eligible" if expires_at > datetime.now(timezone.utc) else "expired"
 
 

@@ -14,7 +14,7 @@ def _status():
         "can_run": True,
         "admission_blocked": False,
         "next_probe_at": None,
-        "migrations": [{"name": "migration", "phase": "backfill", "state": "runnable"}],
+        "migrations": [{"name": "migration", "phase": "backfill", "state": "runnable", "in_flight": False}],
         "invocation": {
             "slice_committed": True,
             "meaningful_progress": True,
@@ -138,3 +138,23 @@ def test_idle_during_attempt_log_writer_wait(monkeypatch, case):
     _, evidence = _run(monkeypatch, transform=transform)
     assert evidence["pending"]
     assert evidence["idle_blocking"] == (case != "passive")
+
+
+def test_future_passive_wait_permissions_are_independent(monkeypatch):
+    def passive(status):
+        status.update(state="waiting", migration_blocked=False)
+        status["migrations"][0].update(
+            phase="activation",
+            state="waiting",
+            blocker="writer_floor",
+            in_flight=False,
+            detail={"allows_idle_census": True},
+        )
+
+    _, evidence = _run(monkeypatch, transform=passive)
+    assert evidence["idle_blocking"] and not evidence["census_blocking"]
+    status = _status()
+    passive(status)
+    assert framework.upgrade_blocks_recovery(status)
+    status["migrations"][0]["in_flight"] = True
+    assert framework.upgrade_blocks_idle_census(status)

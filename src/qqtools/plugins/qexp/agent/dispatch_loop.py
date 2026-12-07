@@ -1779,7 +1779,9 @@ def _dispatch_machine_cycle_locked(
         resident_supervised = list(resident_bindings)
     else:
         resident_supervised = [
-            binding for binding in resident_bindings if runtime.registration_status(binding)["state"] != "superseded"
+            binding
+            for binding in resident_bindings
+            if runtime.registration_status(binding)["state"] not in {"superseded", "retired"}
         ]
     omitted_dormant_enabled = runtime.working_set.has_dormant_enabled_binding()
     supervised = resident_supervised

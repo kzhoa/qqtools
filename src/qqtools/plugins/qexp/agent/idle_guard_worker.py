@@ -15,7 +15,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from ..config_types import RootConfig
-from ..layout import is_idle_job_activation_writers_root
+from ..layout import is_idle_job_activation_writers_root, validate_root_contract
 from ..lease import holder_safe_deadline, load_lease_policy
 from ..runtime import project_activation
 from ..runtime.paths import lock_path, shared_paths
@@ -26,6 +26,7 @@ from .idle_guard_digest import (
     IDLE_DECISION_SECONDS,
     MAX_REGISTRATION_HORIZON_NS,
     IdleGuardCheckpoint,
+    IdleGuardRejection,
     idle_guard_digest,
 )
 from .project_io.protocol import ProjectIORequest
@@ -80,7 +81,8 @@ def _read_checkpoint(binding: ProjectBinding) -> tuple[IdleGuardCheckpoint, int]
         raise ValueError("Idle Job guard Project identity differs from its registry binding.")
     cfg = RootConfig.from_canonical_paths(root, root.parent, binding.machine_name, Path(binding.runtime_root))
     if not is_idle_job_activation_writers_root(cfg):
-        raise ValueError("Idle Job guard requires Project activation writer support.")
+        validate_root_contract(cfg)
+        raise IdleGuardRejection("missing_idle_job_activation_writers", binding.project_id)
     envelope = read_registration_document(cfg)
     record = envelope.get("registration") if envelope else None
     validate_registration(record, binding.project_id, cfg)
@@ -90,7 +92,7 @@ def _read_checkpoint(binding: ProjectBinding) -> tuple[IdleGuardCheckpoint, int]
         or record["runtime_root"] != binding.runtime_root
         or record["state"] != "eligible"
     ):
-        raise ValueError("Idle Job guard registration differs from its eligible registry binding.")
+        raise IdleGuardRejection("registration_ineligible", binding.project_id)
     policy = load_lease_policy(cfg)
     try:
         safe_expiry = holder_safe_deadline(record["eligibility_expires_at"], policy.max_clock_skew_seconds)
@@ -100,7 +102,7 @@ def _read_checkpoint(binding: ProjectBinding) -> tuple[IdleGuardCheckpoint, int]
     monotonic_now_ns = time.monotonic_ns()
     remaining = safe_expiry - datetime.now(timezone.utc)
     if remaining <= timedelta(seconds=IDLE_DECISION_SECONDS):
-        raise ValueError("Idle Job guard requires registration eligibility through the decision deadline.")
+        raise IdleGuardRejection("registration_expiring_soon", binding.project_id)
     # Account for UTC sampling precision when converting to integer nanoseconds.
     remaining_us = remaining // timedelta(microseconds=1) - 1
     registration_horizon_ns = monotonic_now_ns + remaining_us * 1_000
@@ -112,7 +114,7 @@ def _read_checkpoint(binding: ProjectBinding) -> tuple[IdleGuardCheckpoint, int]
     except FileNotFoundError:
         pass
     else:
-        raise RuntimeError("Idle Job guard found a pending Project activation.")
+        raise IdleGuardRejection("activation_pending", binding.project_id)
     current = checkpoint["project_activation"] if checkpoint is not None else {}
     row = (
         binding.project_id,
@@ -126,7 +128,12 @@ def _read_checkpoint(binding: ProjectBinding) -> tuple[IdleGuardCheckpoint, int]
 
 def _answer_check(channel: socket.socket, bindings: tuple[ProjectBinding, ...]) -> None:
     try:
-        opened = [_send_project_locks(channel, binding.shared_root) for binding in bindings]
+        opened = []
+        for binding in bindings:
+            try:
+                opened.append(_send_project_locks(channel, binding.shared_root))
+            except BlockingIOError as exc:
+                raise IdleGuardRejection("lock_busy", binding.project_id) from exc
         observations = [_read_checkpoint(binding) for binding in bindings]
         digest = idle_guard_digest(row for row, _ in observations)
         horizon_ns = min((deadline_ns for _, deadline_ns in observations), default=None)
@@ -136,6 +143,9 @@ def _answer_check(channel: socket.socket, bindings: tuple[ProjectBinding, ...]) 
             for path, lock_stat in locks:
                 if not os.path.samestat(lock_stat, path.lstat()):
                     raise RuntimeError("Idle Job guard Project lock changed during the check.")
+    except IdleGuardRejection as exc:
+        channel.send(f"reject:{exc.reason}:{exc.project_id}".encode("utf-8"))
+        return
     except _UNAVAILABLE_ERRORS:
         channel.send(b"unknown")
         return

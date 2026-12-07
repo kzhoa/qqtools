@@ -105,6 +105,18 @@ def _tick_with_unknown_demand(
                 # Isolated upgrade results contain flags, so their presence supersedes the legacy cache.
                 upgrade_bindings = getattr(runtime, "upgrade_binding_by_id", None)
                 upgrade_projects = getattr(runtime, "upgrade_discovery_projects", None)
+            controller = getattr(runtime, "project_io_controller", None)
+            if code == "upgrade_blocks_idle" and isinstance(controller, ProjectIOController):
+                from itertools import islice
+
+                sample = set(islice(project_ids or (), 3))
+                upgrade_bindings = {b.project_id: b for b in bindings if b.project_id in sample}
+                upgrade_projects = {
+                    pid: controller.upgrade_wait_detail(b, registry_revision) for pid, b in upgrade_bindings.items()
+                }
+            partition = getattr(runtime, "_partition_evidence", None) if code == "partition_unknown" else None
+            if partition:
+                project_ids = (partition[0],)
             detail = build_demand_observation(
                 code,
                 project_ids=project_ids,
@@ -113,6 +125,8 @@ def _tick_with_unknown_demand(
                 upgrade_bindings=upgrade_bindings if isinstance(upgrade_bindings, Mapping) else None,
                 upgrade_projects=upgrade_projects if isinstance(upgrade_projects, Mapping) else None,
             )
+            if partition and partition[1].isprintable() and len(partition[1]) <= 512:
+                detail["projects"][0]["evidence_path"] = partition[1]
         except _ORDINARY_ERRORS:
             detail = build_demand_observation(code)
     return _safe_tick(supervisor, "unknown", demand_detail=detail, agent_instance_id=agent_instance_id)
@@ -297,7 +311,7 @@ def advance_machine_idle_job(
             return tick_with_unknown_demand("launch_handoff_pending")
         if getattr(runtime, "upgrade_discovery_unknown", False):
             return tick_with_unknown_demand("upgrade_evidence_unknown")
-        if upgrade_blockers := getattr(runtime, "upgrade_idle_blocked_projects", set()):
+        if upgrade_blockers := runtime.upgrade_census_blocked_projects:
             return tick_with_unknown_demand(
                 "upgrade_blocks_idle", project_ids=upgrade_blockers, bindings=observed_bindings
             )

@@ -871,3 +871,19 @@ def test_expired_successor_cannot_write_groups_until_renewal(transition, monkeyp
         monkeypatch.setattr(takeover, "registration_state", lambda record: "expired")
         with pytest.raises(takeover.TakeoverRegistrationConflict, match="must renew"):
             check_mutation_fence(path)
+
+
+def test_retirement_apply_preserves_competing_takeover(transition):
+    from qqtools.plugins.qexp.agent.machine_retirement import retire_machine
+
+    request, _, _, cfg, _ = transition
+    runtime = MachineRuntime(request.successor_runtime_root)
+    plan = retire_machine(runtime, str(cfg.shared_root), cfg.machine_name, None)
+    takeover.reserve_takeover_registration(request, before_mutation=do_not_fence)
+    claim = reservation_path(cfg)
+    original = claim.read_bytes(), load_machine_registration(cfg)
+    with pytest.raises(RuntimeError, match="reserved"):
+        retire_machine(runtime, str(cfg.shared_root), cfg.machine_name, plan["plan_id"])
+    assert (claim.read_bytes(), load_machine_registration(cfg)) == original
+    takeover.commit_takeover_registration(request, before_mutation=do_not_fence)
+    assert load_machine_registration(cfg)["registration"]["generation"] == request.successor_generation

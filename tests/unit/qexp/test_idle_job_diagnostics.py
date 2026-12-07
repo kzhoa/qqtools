@@ -43,6 +43,9 @@ def demand_context(tmp_path, monkeypatch):
             self.calls = 0
             self.demand = "idle"
 
+        def upgrade_wait_detail(self, binding, revision):
+            return None
+
         def observe_idle_job_demand(self, *args, **kwargs):
             self.calls += 1
             return self.demand, "current-epoch"
@@ -74,7 +77,7 @@ def demand_context(tmp_path, monkeypatch):
     ("field", "code"),
     [
         ("upgrade_discovery_unknown", "upgrade_evidence_unknown"),
-        ("upgrade_idle_blocked_projects", "upgrade_blocks_idle"),
+        ("upgrade_census_blocked_projects", "upgrade_blocks_idle"),
         ("recovery_enrollment_pending_projects", "recovery_enrollment_pending"),
         ("maintenance_retry_idle_blocked_projects", "maintenance_retry_pending"),
         ("pending_launch_handoffs", "launch_handoff_pending"),
@@ -93,12 +96,12 @@ def test_first_returning_check_retains_original_decision(demand_context, field, 
 def test_upgrade_discovery_precedes_upgrade_block_and_authority(demand_context):
     runtime, binding, _, advance = demand_context
     runtime.upgrade_discovery_unknown = True
-    runtime.upgrade_idle_blocked_projects = {binding.project_id}
+    runtime.upgrade_census_blocked_projects = {binding.project_id}
     runtime.authority_ready_generations = {}
     assert advance().observations[-1][1]["code"] == "upgrade_evidence_unknown"
     runtime.upgrade_discovery_unknown = False
     assert advance().observations[-1][1]["code"] == "upgrade_blocks_idle"
-    runtime.upgrade_idle_blocked_projects.clear()
+    runtime.upgrade_census_blocked_projects.clear()
     detail = advance().observations[-1][1]
     assert detail["code"] == "authority_unready"
     assert detail["projects"][0]["project_id"] == binding.project_id
@@ -107,7 +110,7 @@ def test_upgrade_discovery_precedes_upgrade_block_and_authority(demand_context):
 def test_upgrade_sampling_has_total_and_never_probes_projects(demand_context, monkeypatch):
     runtime, binding, _, advance = demand_context
     bindings = tuple(replace(binding, project_id=f"project-{i}") for i in range(7))
-    runtime.upgrade_idle_blocked_projects = {b.project_id for b in bindings}
+    runtime.upgrade_census_blocked_projects = {b.project_id for b in bindings}
 
     def forbidden(*args, **kwargs):
         pytest.fail("diagnostics performed a Project-root probe")
@@ -117,7 +120,7 @@ def test_upgrade_sampling_has_total_and_never_probes_projects(demand_context, mo
     detail = first.observations[-1][1]
     assert detail["project_count"] == 7
     assert len(detail["projects"]) == 3
-    assert {p["project_id"] for p in detail["projects"]} <= runtime.upgrade_idle_blocked_projects
+    assert {p["project_id"] for p in detail["projects"]} <= runtime.upgrade_census_blocked_projects
     assert all(p["migration"] is None for p in detail["projects"])
     for _ in range(4):
         advance(first, bindings=bindings)
@@ -155,7 +158,7 @@ def test_cached_repair_requires_current_matching_binding(demand_context, stale):
     # The synchronous discovery cache has full migration evidence; the isolated
     # controller's old startup cache is deliberately never treated as current.
     runtime.project_io_controller = None
-    runtime.upgrade_idle_blocked_projects = {binding.project_id}
+    runtime.upgrade_census_blocked_projects = {binding.project_id}
     runtime.upgrade_registry_revision = 7
     runtime.upgrade_binding_by_id = {
         binding.project_id: replace(binding, registration_generation="old") if stale else binding
@@ -178,7 +181,7 @@ def test_cached_repair_requires_current_matching_binding(demand_context, stale):
 
 def test_controller_does_not_reuse_stale_startup_migration(demand_context):
     runtime, binding, _, advance = demand_context
-    runtime.upgrade_idle_blocked_projects = {binding.project_id}
+    runtime.upgrade_census_blocked_projects = {binding.project_id}
     runtime.upgrade_registry_revision = 7
     runtime.upgrade_binding_by_id = {binding.project_id: binding}
     runtime.upgrade_discovery_projects = {
@@ -212,7 +215,7 @@ def test_repeated_agent_decisions_add_no_project_io_or_status_publications(deman
     baseline = [supervisor.tick(demand="unknown")["reason"] for _ in range(4)]
     baseline_count = len(writes)
     writes.clear()
-    runtime.upgrade_idle_blocked_projects = {binding.project_id}
+    runtime.upgrade_census_blocked_projects = {binding.project_id}
 
     def forbidden(*args, **kwargs):
         pytest.fail("a diagnostic added Project-root I/O")
@@ -226,3 +229,40 @@ def test_repeated_agent_decisions_add_no_project_io_or_status_publications(deman
     assert len(writes) == baseline_count == 4
     assert controller.calls == 0
     assert all(w["idle_job_demand_detail"]["code"] == "upgrade_blocks_idle" for w in writes)
+
+
+def test_orphan_partition_reports_sample(demand_context):
+    runtime, _, _, advance = demand_context
+    path = runtime.paths["projects"] / "offline" / "maintenance-cursors" / "old.json"
+    path.parent.mkdir(parents=True)
+    path.write_text("{}")
+    detail = advance(partition_observation=None).observations[-1][1]
+    assert detail["code"] == "partition_unknown"
+    assert detail["projects"][0]["project_id"] == "offline"
+    assert detail["projects"][0]["evidence_path"] == "maintenance-cursors/old.json"
+
+
+def test_cached_writer_floor_names_the_peer(demand_context):
+    runtime, binding, _, advance = demand_context
+    runtime.project_io_controller = None
+    runtime.upgrade_registry_revision = 7
+    runtime.upgrade_binding_by_id = {binding.project_id: binding}
+    runtime.upgrade_census_blocked_projects = {binding.project_id}
+    runtime.upgrade_discovery_projects = {
+        binding.project_id: {
+            "project_id": binding.project_id,
+            "shared_root": str(binding.shared_root),
+            "migrations": [
+                {
+                    "name": "migration",
+                    "phase": "activation",
+                    "state": "waiting",
+                    "blocker": "writer_floor",
+                    "detail": {"machine": "peer"},
+                }
+            ],
+        }
+    }
+    project = advance().observations[-1][1]["projects"][0]
+    assert project["blocker"] == "writer_floor" and project["machines"] == ["peer"]
+    assert binding.project_id in project["detail_command"]

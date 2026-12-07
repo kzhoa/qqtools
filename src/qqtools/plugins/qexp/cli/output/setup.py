@@ -71,6 +71,19 @@ def _render_machine_init(result: Mapping[str, Any], presentation: Mapping[str, o
 
 def _render_project_operation(result: Mapping[str, Any], _presentation: Mapping[str, object]) -> str:
     action = str(result.get("action") or "project operation")
+    if action == "machine_retirement":
+        return _operation(
+            "Machine retirement",
+            result["status"],
+            (
+                ("Project", result["shared_root"]),
+                ("Machine", result["machine_name"]),
+                ("Generation", result["generation"]),
+                ("Lease expiry", result["eligibility_expires_at"]),
+                ("Unresolved work", result["unresolved_work"]),
+                ("Plan ID", result["plan_id"]),
+            ),
+        )
     if action == "project_recovery":
         return _render_project_recovery(result)
     status = result.get("status", result.get("state"))

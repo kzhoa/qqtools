@@ -428,6 +428,7 @@ def _ignores_project(handler: str) -> bool:
         "project_disable",
         "project_remove",
         "project_takeover",
+        "project_machine_retire",
     }
 
 
@@ -2040,6 +2041,29 @@ def build_parser() -> argparse.ArgumentParser:
         context=ContextKind.PROJECT_WRITE,
         modes=OutputMode.FINITE,
         output_kinds=OutputKind.TASK_RECOVER_PRELAUNCH,
+    )
+    admin_machine = admin_sub.add_parser("machine", help="Manage Project machine registrations.")
+    retire = admin_machine.add_subparsers(dest="machine_action", required=True).add_parser(
+        "retire", help="Retire an expired peer registration."
+    )
+    retire.add_argument("path", metavar="PATH", help="Project directory or .qexp root.")
+    retire.add_argument(
+        "--machine",
+        dest="project_machine",
+        metavar="NAME",
+        required=True,
+        help="Name of the expired peer registration to retire.",
+    )
+    retire_action = retire.add_mutually_exclusive_group(required=True)
+    retire_action.add_argument("--plan", action="store_true", help="Inspect ownership and preview retirement.")
+    retire_action.add_argument("--apply", metavar="PLAN_ID", help="Confirm a previewed retirement.")
+    _add_output_format(retire)
+    bind_command(
+        retire,
+        handler="project_machine_retire",
+        context=ContextKind.MACHINE,
+        modes=OutputMode.FINITE,
+        output_kinds=OutputKind.PROJECT_OPERATION,
     )
     project_takeover = admin_sub.add_parser(
         "takeover",

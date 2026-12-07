@@ -798,7 +798,7 @@ def _running_registration_generation(cfg: Any, machine_name: str) -> str:
 
     registration = read_json(machine_registration_path(cfg.shared_root, machine_name)).get("registration", {})
     generation = identifier(registration.get("generation"))
-    if registration.get("state") == "superseded":
+    if registration.get("state") in {"superseded", "retired"}:
         raise ValueError("progress machine registration is superseded")
     return generation
 

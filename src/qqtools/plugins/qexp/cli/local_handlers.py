@@ -72,6 +72,7 @@ LOCAL_HANDLERS = frozenset(
         "project_init",
         "project_register",
         "project_takeover",
+        "project_machine_retire",
         "project_recover",
         "project_list",
         "project_binding",
@@ -540,6 +541,16 @@ def dispatch_local(
             "recovery_precheck_timeout",
         }
         return CommandOutcome(int(failed), CliOutput(OutputKind.PROJECT_OPERATION, result))
+    if handler == "project_machine_retire":
+        from ..agent.machine_retirement import retire_machine
+
+        try:
+            result = retire_machine(
+                MachineRuntime(args.machine_runtime_root), args.path, args.project_machine, args.apply
+            )
+        except (OSError, RuntimeError, KeyError, ValueError, TypeError) as exc:
+            raise CliOperationalError(str(exc)) from exc
+        return CommandOutcome(int(result["status"] == "blocked"), CliOutput(OutputKind.PROJECT_OPERATION, result))
     if handler.startswith("project_"):
         if handler == "project_takeover":
             selected_groups = tuple(args.add_primary_worker or ())

@@ -263,7 +263,7 @@ class RecoveryEnrollment:
             return
         if operation == "recovery_admission" and state == "ready":
             self._prepare(capture)
-        elif operation == "recovery_admission" and state == "superseded":
+        elif operation == "recovery_admission" and state in {"superseded", "retired"}:
             self._settled = self._settled.union((capture.binding,))
             capture.parameters = None
         elif operation == "recovery_source_hold" and state == "retained":

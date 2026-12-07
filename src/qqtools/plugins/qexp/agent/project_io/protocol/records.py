@@ -2268,7 +2268,8 @@ def _validate_evidence(request: ProjectIORequest, status: str, value: Mapping[st
         elif request.operation_kind == "upgrade_service":
             _require_exact_keys(
                 evidence,
-                frozenset({"state", "pending", "can_run", "admission_blocked", "idle_blocking", "next_probe_at"}),
+                frozenset({"state", "pending", "can_run", "admission_blocked", "idle_blocking", "next_probe_at"})
+                | (evidence.keys() & {"census_blocking", "migration"}),
                 "upgrade_service evidence",
             )
             if evidence["state"] not in {
@@ -2283,6 +2284,24 @@ def _validate_evidence(request: ProjectIORequest, status: str, value: Mapping[st
                 "inaccessible",
             }:
                 raise ValueError("upgrade_service state is invalid.")
+            if "census_blocking" in evidence and type(evidence["census_blocking"]) is not bool:
+                raise ValueError("Invalid census_blocking flag.")
+            if "migration" in evidence:
+                summary = evidence["migration"]
+                if not isinstance(summary, dict) or set(summary) - {"machines"} != {
+                    "name",
+                    "phase",
+                    "state",
+                    "blocker",
+                }:
+                    raise ValueError("Invalid upgrade blocker summary.")
+                for key in ("name", "phase", "state", "blocker"):
+                    _require_identifier(summary[key], key)
+                names = summary.get("machines", [])
+                if not isinstance(names, list) or len(names) > 3:
+                    raise ValueError("Invalid blocking machine sample.")
+                for machine in names:
+                    _require_identifier(machine, "machine")
             for name in ("pending", "can_run", "admission_blocked", "idle_blocking"):
                 if type(evidence[name]) is not bool:
                     raise ValueError(f"upgrade_service {name} must be a boolean.")

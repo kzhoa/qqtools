@@ -9,7 +9,7 @@ from typing import Any
 
 from .cli.project_presentation import encode_display_text
 from .config_types import RootConfig
-from .lease import default_lease_policy_document
+from .lease import default_lease_policy_document, parse_utc
 from .runtime.group_namespace import group_directory, initialize_group_authority
 from .runtime.locks import schema_lock
 from .runtime.paths import local_paths, machine_path, machine_registration_path, shared_log_path, shared_paths
@@ -168,7 +168,18 @@ def _idle_job_writer_schema(cfg: RootConfig) -> tuple[dict[str, Any], list[str]]
     value = _read_regular_json(_schema_path(cfg))
     if _schema_version(value) != SCHEMA_VERSION:
         raise RuntimeError(f"Idle Job writer activation requires qexp schema {SCHEMA_VERSION}.")
-    capabilities = value["schema"].get("required_capabilities", [])
+    schema = value["schema"]
+    minimum = schema["minimum_reader_version"]
+    if (
+        schema["name"] != "qexp-runtime"
+        or type(schema["version"]) is not int
+        or type(minimum) is not int
+        or not 0 < minimum <= SCHEMA_VERSION
+        or not isinstance(schema["created_at"], str)
+        or parse_utc(schema["created_at"]).utcoffset() is None
+    ):
+        raise ValueError("Malformed Idle Job writer schema metadata.")
+    capabilities = value["schema"].get("required_capabilities")
     if (
         not isinstance(capabilities, list)
         or not all(isinstance(item, str) for item in capabilities)
@@ -183,10 +194,7 @@ def _idle_job_writer_schema(cfg: RootConfig) -> tuple[dict[str, Any], list[str]]
 
 def is_idle_job_activation_writers_root(cfg: RootConfig) -> bool:
     """Read the Idle Job writer floor under the caller's schema fence."""
-    try:
-        _, capabilities = _idle_job_writer_schema(cfg)
-    except FileNotFoundError:
-        return False
+    _, capabilities = _idle_job_writer_schema(cfg)
     return IDLE_JOB_ACTIVATION_WRITERS_CAPABILITY in capabilities
 
 

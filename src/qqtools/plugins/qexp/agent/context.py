@@ -182,6 +182,7 @@ class MachineRuntime:
         # classifies pending upgrades that still carry an idle-exit obligation
         # into this separate set.
         self.upgrade_idle_blocked_projects: set[str] = set()
+        self.upgrade_census_blocked_projects: set[str] = set()
         self.recovery_enrollment_pending_projects: set[str] = set()
         self.upgrade_runnable_projects: set[str] = set()
         self.upgrade_probe_deadlines: dict[str, float] = {}
@@ -1093,8 +1094,8 @@ class MachineRuntime:
             else self.registration_status(binding, runtime_id=runtime_id)
         )
         registration_state = registration["state"]
-        if registration_state == "superseded":
-            return "superseded"
+        if registration_state in {"superseded", "retired"}:
+            return registration_state
         if binding.enabled:
             return "enabled"
         return "draining" if self.binding_blockers(binding, read_only=runtime_id is not None) else "disabled"

@@ -5486,3 +5486,22 @@ Committed admission baselines preserve Submission ownership, immutable Group
 membership sequences and frozen observation choices. Old replay keys expire.
 The final schema publication follows reconstruction of Ready, dependency and
 Task observation indexes. See the [offline procedure](qexp_upgrade_guide.md#offline-task-id-migration-in-140).
+
+
+## Explicit retirement of a peer generation
+
+Retirement is an L1 operation within the current-format 1.4.0 baseline. The caller inventories
+Task and Attempt ownership before taking the Project registration and target machine locks.
+Under those locks it verifies Project identity, the local binding, the expired generation,
+the clock skew allowance, absence of a name reservation, and the inventory under the schema fence.
+An incomplete inventory or a changed preview prevents publication. The registration records
+`state=retired`, `retired_generation`, `retired_at`, `retired_by_machine`, and `retired_reason`.
+Recovery participant admission omits this generation. Ordinary renewal and reactivation
+cannot restore it. Same-name explicit registration creates a new generation.
+
+A migration waiting at activation on `writer_floor` may declare `allows_idle_census`,
+`allows_recovery_admission`, or `allows_agent_exit` independently in its phase result detail.
+Each declaration requires the sole pending migration, no local slice in flight, clear blocking
+flags and no error. The established standard Attempt log wait retains its existing permissions.
+Census permission still requires the full Idle Job proof. Recovery still verifies its manifest
+and every participating machine. The on-demand agent stays resident for other pending probes.

@@ -22,7 +22,7 @@ from .registration_authority import (
 from .registration_protocol import RECOVERY_PROTOCOL, has_recovery_protocol
 from .responsibility_store import DurableIO
 from .store import atomic_replace, read_json
-from .upgrade.framework import UpgradeCoordinator, pending_upgrade_requires_completion
+from .upgrade.framework import UpgradeCoordinator, upgrade_blocks_recovery
 from .upgrade.production import upgrade_journal_manifest_ready
 
 if TYPE_CHECKING:
@@ -46,7 +46,7 @@ def _upgrade_blocker(cfg: RootConfig) -> str | None:
     if not upgrade_journal_manifest_ready(cfg):
         return "upgrade_manifest_not_ready"
     status = UpgradeCoordinator(cfg).status()
-    if pending_upgrade_requires_completion(status):
+    if upgrade_blocks_recovery(status):
         return "upgrade_coordinator_pending"
     return None
 
@@ -94,6 +94,8 @@ def _participants(project_id: str, cfg: RootConfig) -> tuple[list[Path], list[st
                 validate_registration_record(record, project_id, peer)
             except (RuntimeError, ValueError):
                 blockers.append(f"invalid_registration:{entry.name}")
+                continue
+            if record.get("state") == "retired":
                 continue
             if record.get("state") == "superseded":
                 if (
@@ -253,8 +255,8 @@ def inspect_recovery_admission(
             if runtime_id is None
             else runtime.registration_status(binding, runtime_id=runtime_id)
         )
-        if status["state"] == "superseded":
-            return {"state": "superseded", "blockers": [], "diagnostic_only": True}
+        if status["state"] in {"superseded", "retired"}:
+            return {"state": status["state"], "blockers": [], "diagnostic_only": True}
         blockers = []
         if status["state"] == "expired":
             blockers.append("registration_expired")

@@ -522,7 +522,7 @@ may only shrink.
 ## Appendix A: Retained exceptions
 
 - Submission accepts `-f/--file` on both surfaces and `run -n/--name`.
-- Machine naming and takeover require visible `--machine` help on `init`, `project register` and `admin takeover`. Ordinary identity assertions use `--expect-machine`.
+- Machine naming and takeover require visible `--machine` help on `init`, `project register`, `admin machine retire` and `admin takeover`. Ordinary identity assertions use `--expect-machine`.
 - `agent config cpu` names the CPU lane; `cpus` controls its capacity. `task attempts` lists records and `task attempt show` addresses one record.
 - Participation uses enable/disable commands. Existing settings commands retain their documented enable/disable switches.
 - `ps --all` expands Project scope. Task and Group cancellation and worker removal retain their documented scope and confirmation rules.
