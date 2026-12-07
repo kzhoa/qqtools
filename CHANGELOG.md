@@ -42,7 +42,10 @@
   writes use explicit CPU/GPU lanes.
 - Bounded scheduler dependency scans and deferred settled terminal rechecks.
   Recover interrupted qexp registrations after machine retirement and clarify
-  machine retirement CLI help.
+  machine retirement CLI help. Bound daemon startup waits while recovery
+  enrollment advances for disabled Projects, allow absent ready-index repair
+  without blocking on online upgrade checks, and surface divergent enablement
+  mirrors in `qexp project list`.
 
 ## v1.3.35
 
