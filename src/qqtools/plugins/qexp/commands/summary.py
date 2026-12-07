@@ -21,17 +21,12 @@ from ..config_types import RootConfig
 from ..layout import load_root_config, project_id, validate_root_contract
 from ..progress_format import format_progress_compact
 from ..runtime.observation.api import ObservationError
-from ..runtime.paths import shared_paths
-from ..runtime.records import TaskRecord
-from ..runtime.store import bounded_json_files, read_json
-from ..task_list_observation import enrich_task_rows
 from .logs import LogUnavailableError
 from .plumbing import inspect_agent_reservations, inspect_ready_index, read_task_log_range
 
 _DEFAULT_PROJECT_LIMIT = 16
 _DEFAULT_TASK_LIMIT = 50
 _DEFAULT_TOTAL_BUDGET = 800
-_SUMMARY_ENRICHMENT_FIELDS = ("summary", "overall-progress")
 _PROJECT_CURSOR_FIELDS = frozenset({"v", "offset"})
 _CANONICAL_BASE64_PATTERN = re.compile(r"^(?:[A-Za-z0-9_-]{4})*(?:[A-Za-z0-9_-]{2}(?:==)?|[A-Za-z0-9_-]{3}=?){0,1}$")
 
@@ -160,11 +155,11 @@ def _progress_note(item: dict[str, Any]) -> str | None:
     phase = item.get("phase")
     deps = item.get("depends_on_task_ids")
     if phase == "blocked" and isinstance(deps, list) and deps:
-        return f"waiting on {deps[0][:6]}"
+        return f"waiting on {deps[0]}"
     if phase == "failed":
         code = item.get("exit_code")
         prefix = f"exit {code} · " if code is not None else ""
-        return f"{prefix}run `qexp why {item['task_id'][:6]}`"
+        return f"{prefix}run `qexp why {item['task_id']}`"
     reason = item.get("reason")
     return str(reason) if reason else None
 
@@ -175,114 +170,56 @@ def _summarize_project_tasks(
     selected_project_id: str,
     task_limit: int,
 ) -> dict[str, Any]:
-    counts = {"running": 0, "queued": 0, "blocked": 0, "failed": 0, "succeeded": 0, "cancelled": 0}
-    try:
-        page = observer.list_tasks_page(
-            cfg,
-            page_size=task_limit,
-            fields=("resources", "dependency", *_SUMMARY_ENRICHMENT_FIELDS),
-            candidate_limit=task_limit,
-        )
-        items = list(page.get("items", ()))
-        next_cursor = page.get("next_cursor")
-        partial = next_cursor is not None
-    except ObservationError as exc:
-        if exc.code != "index_not_ready":
-            return {
-                "project_id": selected_project_id,
-                "project_root": str(cfg.project_root),
-                "shared_root": str(cfg.shared_root),
-                "status": "unavailable",
-                "counts": None,
-                "observed_total": 0,
-                "tasks": [],
-                "error": str(exc),
-                "continuation_command": None,
-            }
-        tasks_dir = shared_paths(cfg.shared_root)["tasks"]
-        files, partial = bounded_json_files(tasks_dir, task_limit) if tasks_dir.is_dir() else ([], False)
-        next_cursor = None
-        items = []
-        task_records: list[TaskRecord] = []
-        for path in files:
-            try:
-                task_record = TaskRecord.from_dict(read_json(path))
-                if task_record.task_id != path.stem:
-                    partial = True
-                    continue
-                task_records.append(task_record)
-                items.append(
-                    {
-                        "task_id": task_record.task_id,
-                        "name": task_record.name,
-                        "phase": task_record.state.get("projection"),
-                        "reason": task_record.state.get("reason"),
-                        "lane": task_record.spec.lane,
-                        "gpus": task_record.spec.requested_gpus,
-                        "cpus": task_record.spec.requested_cpus,
-                        "depends_on_task_ids": list(task_record.depends_on_task_ids),
-                        "created_at": task_record.meta.get("created_at"),
-                    }
-                )
-            except (OSError, TypeError, ValueError, KeyError):
-                partial = True
-                continue
-        if task_records:
-            try:
-                items = enrich_task_rows(cfg, task_records, items, _SUMMARY_ENRICHMENT_FIELDS)
-            except (OSError, ValueError, KeyError, TypeError, AttributeError):
-                partial = True
-
+    dashboard = observer.read_dashboard_summary(
+        cfg,
+        total_limit=task_limit,
+        active_limit=task_limit,
+        recent_failed_limit=min(5, task_limit),
+        recent_terminal_limit=min(5, task_limit),
+    )
+    active = dashboard["active_samples"]
+    items = active + dashboard["recent_failed_samples"] if active else dashboard["recent_terminal_samples"]
+    counts = dashboard["phase_counts"]
     rows: list[dict[str, Any]] = []
     for raw in items:
         if not isinstance(raw, dict):
             continue
         phase = str(raw.get("phase") or "unknown")
-        if phase in counts:
-            counts[phase] += 1
         rows.append(
             {
                 "task_id": str(raw.get("task_id") or ""),
                 "name": raw.get("name"),
                 "phase": phase,
-                "lane": raw.get("lane") or ("cpu" if (raw.get("cpus") and not raw.get("gpus")) else "gpu"),
-                "requested_gpus": raw.get("gpus") if raw.get("gpus") is not None else raw.get("requested_gpus"),
-                "requested_cpus": raw.get("cpus") if raw.get("cpus") is not None else raw.get("requested_cpus"),
+                "lane": raw.get("lane"),
+                "requested_gpus": raw.get("requested_gpus"),
+                "requested_cpus": raw.get("requested_cpus"),
                 "created_at": raw.get("created_at"),
                 "started_at": raw.get("started_at"),
                 "finished_at": raw.get("finished_at"),
                 "note": _progress_note(raw),
-                "depends_on_task_ids": list(raw.get("depends_on_task_ids") or ()),
+                "depends_on_task_ids": raw.get("depends_on_task_ids"),
                 "exit_code": raw.get("exit_code"),
             }
         )
 
-    continuation_command = (
-        shlex.join(
-            [
-                "qexp",
-                "task",
-                "list",
-                "--project",
-                str(cfg.project_root),
-                "--page-size",
-                str(task_limit),
-                *(["--cursor", next_cursor] if next_cursor else []),
-            ]
-        )
-        if partial
-        else None
-    )
     return {
         "project_id": selected_project_id,
         "project_root": str(cfg.project_root),
         "shared_root": str(cfg.shared_root),
-        "status": "partial" if partial else "complete",
+        "status": "complete" if dashboard["counts_exact"] else "partial",
         "counts": counts,
+        "counts_exact": dashboard["counts_exact"],
+        "observation_state": dashboard["observation_state"],
+        "observation_generation": dashboard["generation"],
+        "observation_revision": dashboard["revision"],
+        "reads_consumed": dashboard["reads_consumed"],
+        "completeness": dashboard["completeness"],
         "observed_total": len(rows),
         "tasks": rows,
         "error": None,
-        "continuation_command": continuation_command,
+        "continuation_command": shlex.join(["qexp", "task", "list", "--project", str(cfg.project_root)])
+        if sum(counts.values()) > len(rows)
+        else None,
     }
 
 
@@ -334,23 +271,9 @@ def build_ps_summary(
             if budget_left <= 0:
                 break
             per_project = min(task_limit, budget_left)
-            if not shared_root.is_dir() or not os.access(shared_root, os.R_OK | os.X_OK):
-                projects.append(
-                    {
-                        "project_id": selected_project_id,
-                        "project_root": str(shared_root.parent),
-                        "shared_root": str(shared_root),
-                        "status": "unavailable",
-                        "counts": None,
-                        "observed_total": 0,
-                        "tasks": [],
-                        "error": f"shared root is inaccessible: {shared_root}",
-                        "continuation_command": None,
-                    }
-                )
-                consumed += 1
-                continue
             try:
+                if not shared_root.is_dir() or not os.access(shared_root, os.R_OK | os.X_OK):
+                    raise OSError(f"shared root is inaccessible: {shared_root}")
                 project_config = load_root_config(shared_root, machine_name=machine_name, runtime_root=runtime.root)
                 validate_root_contract(project_config)
             except (OSError, ValueError, RuntimeError) as exc:
@@ -361,6 +284,12 @@ def build_ps_summary(
                         "shared_root": str(shared_root),
                         "status": "unavailable",
                         "counts": None,
+                        "counts_exact": False,
+                        "observation_state": "unavailable",
+                        "observation_generation": None,
+                        "observation_revision": None,
+                        "reads_consumed": 0,
+                        "completeness": None,
                         "observed_total": 0,
                         "tasks": [],
                         "error": str(exc),
@@ -373,7 +302,7 @@ def build_ps_summary(
                 project_config, selected_project_id=selected_project_id, task_limit=per_project
             )
             projects.append(summary)
-            budget_left -= summary["observed_total"]
+            budget_left -= max(summary["observed_total"], summary["reads_consumed"])
             consumed += 1
         if offset + consumed < len(entries):
             next_cursor = _encode_project_cursor(offset + consumed)

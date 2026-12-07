@@ -60,7 +60,7 @@ def _task(
                     "fallback_machines": [],
                 },
                 "placement_runtime": {"queue_scope": "home", "offer_clock_evidence": None},
-                "state": {"projection": projection, "reason": reason},
+                "state": {"phase_changed_at": "2026-09-21T00:00:00Z", "projection": projection, "reason": reason},
                 "control": {"cleanup_operation_id": None, "cleanup_state": None},
                 "attempt_control": {
                     "next_attempt_number": next_attempt_number,

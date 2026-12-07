@@ -28,7 +28,7 @@ def retained_tasks(root, history_count):
     expected = {}
     for group in ("dense", "sparse"):
         create_group(cfg, group)
-        task = submit(cfg, ["true"], task_id=f"a-{group}", group=group)
+        task = submit(cfg, ["true"], task_id="a00000000001" if group == "dense" else "a00000000002", group=group)
         templates[group] = task.to_dict()
         operations[group] = read_json(submission_path(cfg.shared_root, task.submission_operation_id))
         members[group].append(task.task_id)
@@ -39,7 +39,7 @@ def retained_tasks(root, history_count):
         task = record["task"]
         identifier = f"history-{index:06d}"
         task["task_id"] = identifier
-        task["state"] = {"projection": "cancelled", "reason": "scale_fixture_completed_cancellation"}
+        task["state"].update({"projection": "cancelled", "reason": "scale_fixture_completed_cancellation"})
         task["group_membership_sequence"] = len(members[group]) + 1
         task_path(cfg.shared_root, identifier).write_text(json.dumps(record), encoding="utf-8")
         members[group].append(identifier)
@@ -85,4 +85,16 @@ def build_observation(cfg, expected):
         else:
             tree._persist_built(tree._build_split("", tuple(sorted(identifiers))))
         catalog.add(partition_key(phase, group))
+    recency = defaultdict(list)
+    for identifier, (phase, _group) in expected.items():
+        timestamp = read_json(task_path(cfg.shared_root, identifier))["task"]["state"]["phase_changed_at"]
+        recency[phase].append(projection._recency_key(identifier, timestamp))
+    for phase, keys in recency.items():
+        tree = projection.recency_tree(base, phase)
+        if len(keys) > 128:
+            tree._persist_built(tree._build_split("", tuple(sorted(keys))))
+        else:
+            for key in keys:
+                tree.add(key)
+        state["counts"][phase] = len(keys)
     projection.write_state(cfg, state)

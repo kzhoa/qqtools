@@ -78,7 +78,15 @@ def test_malformed_narrow_activation_state_falls_back_to_wide_fence(tmp_path) ->
 
     atomic_replace(
         Config.shared_root / "schema" / "version.json",
-        {"schema": {"required_capabilities": ["group-ready-members-v1"]}},
+        {
+            "schema": {
+                "required_capabilities": [
+                    "group-ready-members-v1",
+                    "compact_task_id_v1",
+                    "task_observation_dashboard_v1",
+                ]
+            }
+        },
     )
     atomic_replace(
         Config.shared_root / "indexes" / "ready" / "group-members" / "state.json",

@@ -229,7 +229,6 @@ tasks:
     [
         ([], "exactly one"),
         (["--file", "runs.yaml", "--", "echo", "ok"], "exactly one"),
-        (["--file", "runs.yaml", "--task-id", "x"], "command mode"),
         (["--quiet", "--format", "json", "--", "echo", "ok"], "--quiet"),
         (["--quiet", "--dry-run", "--", "echo", "ok"], "--quiet"),
     ],
@@ -248,6 +247,14 @@ def test_invalid_mode_combinations_fail_before_resolution_or_activation(
     captured = capsys.readouterr()
     assert message in captured.err
     assert activation == []
+
+
+@pytest.mark.parametrize("command", ["run", "submit"])
+def test_custom_task_id_is_rejected_by_parser(command, capsys):
+    with pytest.raises(SystemExit) as rejected:
+        main([command, "--task-id", "custom", "--", "true"])
+    assert rejected.value.code == 2
+    assert "--task-id" in capsys.readouterr().err
 
 
 def test_json_parser_failure_uses_complete_result_schema(capsys: pytest.CaptureFixture[str]) -> None:
@@ -374,12 +381,12 @@ def test_manifest_human_separates_submission_from_activation(tmp_path, monkeypat
     from qqtools.plugins.qexp.activation import AgentActivationError
 
     project, cfg, runtime = _project(tmp_path, "training project")
-    task_ids = ["train-" + "x" * 84, "train-b"]
+    task_ids = ["train-" + "x" * 54, "train-b"]
     manifest = tmp_path / "training manifest.yaml"
     manifest.write_text(
         "group:\n  name: study\n  workers: [gpu-1]\ntasks:\n"
         + "".join(
-            f"  - task_id: {task_id}\n    command: [echo, ok]\n    requested_gpus: 0\n    requested_cpus: 1\n"
+            f"  - key: {task_id}\n    command: [echo, ok]\n    requested_gpus: 0\n    requested_cpus: 1\n"
             for task_id in task_ids
         ),
         encoding="utf-8",
@@ -400,7 +407,7 @@ def test_manifest_human_separates_submission_from_activation(tmp_path, monkeypat
     if outcome == "preview":
         assert "no tasks were submitted" in output.splitlines()[0].lower()
         assert not calls
-        assert all(not (cfg.shared_root / "tasks" / f"{task_id}.json").exists() for task_id in task_ids)
+        assert not list((cfg.shared_root / "tasks").glob("*.json"))
         return
 
     assert "submitted" in output.splitlines()[0].lower()
@@ -435,8 +442,9 @@ def test_activation_read_failure_keeps_committed_ids(tmp_path, monkeypatch, caps
 
     monkeypatch.setattr(MachineRuntime, "matching_binding", fail_binding_read)
     options = ["--quiet"] if output_format == "quiet" else ["--format", output_format]
-    task_id = "already-submitted"
-    assert main([*_submit_prefix(project, cfg, runtime), *options, "--task-id", task_id, "--", "echo", "ok"]) == 1
+    task_id = "123456789abc"
+    monkeypatch.setattr("qqtools.plugins.qexp.runtime.submission_plan.new_task_id", lambda: task_id)
+    assert main([*_submit_prefix(project, cfg, runtime), *options, "--", "echo", "ok"]) == 1
     captured = capsys.readouterr()
     if output_format == "quiet":
         assert captured.out.splitlines() == [task_id]
@@ -449,7 +457,7 @@ def test_activation_read_failure_keeps_committed_ids(tmp_path, monkeypatch, caps
             follow_up = result["activation"]["follow_up_command"]
         else:
             assert "Do not submit again." in captured.out
-            assert "Task ID: already-submitted" in captured.out
+            assert f"Task ID: {task_id}" in captured.out
             follow_up = next(
                 line.removeprefix("Next: ") for line in captured.out.splitlines() if line.startswith("Next: ")
             )
@@ -476,7 +484,8 @@ def test_activation_handles_registry_loss_after_commit(tmp_path, monkeypatch, ca
     assert register_projects(runtime, [project])["projects"][0]["status"] == "registered"
     cfg = runtime.verified_execution_context(project / ".qexp").cfg
     assert runtime.paths["inventory"].is_file()
-    task_id = "already-submitted"
+    task_id = "123456789abc"
+    monkeypatch.setattr("qqtools.plugins.qexp.runtime.submission_plan.new_task_id", lambda: task_id)
 
     def remove_registry_before_activation(*args, **kwargs):
         assert (cfg.shared_root / "tasks" / f"{task_id}.json").is_file()
@@ -489,10 +498,10 @@ def test_activation_handles_registry_loss_after_commit(tmp_path, monkeypatch, ca
     monkeypatch.setattr(
         "qqtools.plugins.qexp.cli.submission.ensure_local_agent_active", remove_registry_before_activation
     )
-    assert main([*_submit_prefix(project, cfg, runtime), "--task-id", task_id, "--", "echo", "ok"]) == 1
+    assert main([*_submit_prefix(project, cfg, runtime), "--", "echo", "ok"]) == 1
     captured = capsys.readouterr()
     assert "Do not submit again." in captured.out
-    assert "Task ID: already-submitted" in captured.out
+    assert f"Task ID: {task_id}" in captured.out
     assert "machine registry" in captured.out
     assert "task show" in captured.out
     assert not runtime.paths["pid"].exists()

@@ -216,14 +216,14 @@ def test_submission_pins_log_generation_through_idempotency_publication(tmp_path
 
 def test_committed_submission_replay_remains_available_during_log_incident(tmp_path):
     cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
-    first = submit(cfg, ["true"], task_id="stable", idempotency_key="accepted")
+    first = submit(cfg, ["true"], task_id="stabef379000", idempotency_key="accepted")
     readiness = log_readiness(cfg.shared_root)
     generation = new_generation()
     generation["attempt_log_generation"]["previously_verified_generation"] = readiness["generation"]
     atomic_replace(cfg.shared_root / "schema/attempt-log-generation.json", generation)
     assert log_admission_status(cfg.shared_root)["reason"] == "current_attempt_log_unavailable"
 
-    replay = submit(cfg, ["true"], task_id="stable", idempotency_key="accepted")
+    replay = submit(cfg, ["true"], task_id="stabef379000", idempotency_key="accepted")
     assert replay.task_id == first.task_id
     with pytest.raises(RuntimeError, match="Attempt log readiness"):
-        submit(cfg, ["true"], task_id="new", idempotency_key="new")
+        submit(cfg, ["true"], task_id="new115000000", idempotency_key="new")

@@ -37,9 +37,9 @@ def _base_args(cfg) -> list[str]:
 def _manifest(path: Path) -> Path:
     path.write_text(
         "tasks:\n"
-        "  - task_id: diagnostic-first\n"
+        "  - key: diagnostic-first\n"
         "    command: [echo, first]\n"
-        "  - task_id: diagnostic-second\n"
+        "  - key: diagnostic-second\n"
         "    command: [echo, SECRET_COMMAND_SENTINEL]\n",
         encoding="utf-8",
     )
@@ -69,7 +69,7 @@ def _operation(cfg) -> dict[str, object]:
     return read_json(paths[0])["submission"]
 
 
-def _assert_safe_diagnostic(diagnostic: dict[str, object]) -> None:
+def _assert_safe_diagnostic(cfg, diagnostic: dict[str, object]) -> None:
     assert diagnostic["version"] == 1
     assert diagnostic["component"] == "group_ready_members"
     assert diagnostic["operation"] == "publish"
@@ -77,7 +77,7 @@ def _assert_safe_diagnostic(diagnostic: dict[str, object]) -> None:
     assert diagnostic["check_id"].startswith("write.member_page.")
     assert diagnostic["reason_code"] == "storage_write_failure"
     assert diagnostic["exception_type"] == "OSError"
-    assert diagnostic["task_id"] == "diagnostic-second"
+    assert diagnostic["task_id"] == _operation(cfg)["resolved_context"]["task_ids"][1]
     assert diagnostic["generation"] == 1
     assert diagnostic["group_name"] == "diagnostic-group"
     assert diagnostic["input_index"] == 1
@@ -116,14 +116,14 @@ def test_nonfirst_publication_failure_is_durable_bounded_and_json_visible(
     assert exit_code == 1
     payload = json.loads(captured.out)
     assert payload["error"]["code"] == "submission_aborted"
-    _assert_safe_diagnostic(payload["error"]["diagnostic"])
+    _assert_safe_diagnostic(cfg, payload["error"]["diagnostic"])
     assert captured.out.count("\n") == 1
     assert "Traceback" not in captured.err
 
     operation = _operation(cfg)
     assert operation["state"] == "aborted"
     assert "ready-member publication failed" in operation["failure_reason"]
-    _assert_safe_diagnostic(operation["failure_diagnostic"])
+    _assert_safe_diagnostic(cfg, operation["failure_diagnostic"])
 
     state = read_json(shared_paths(cfg.shared_root)["ready_group_members"] / "state.json")["group_ready_members"]
     assert state["state"] == "degraded"
@@ -190,7 +190,7 @@ def test_human_and_quiet_failures_keep_stdout_contract_and_render_diagnostic(
     line = diagnostic_lines[0]
     assert "stage=member_page_write" in line
     assert "reason=storage_write_failure" in line
-    assert "task=diagnostic-second" in line
+    assert f"task={_operation(cfg)['resolved_context']['task_ids'][1]}" in line
     assert "input_index=1" in line
     assert "SECRET" not in captured.err
     assert "Traceback" not in captured.err
@@ -234,7 +234,7 @@ def test_abort_write_failure_preserves_in_memory_diagnostic_without_claiming_abo
 
     captured = capsys.readouterr()
     payload = json.loads(captured.out)
-    _assert_safe_diagnostic(payload["error"]["diagnostic"])
+    _assert_safe_diagnostic(cfg, payload["error"]["diagnostic"])
     assert payload["operation"]["state"] != "aborted"
     assert payload["error"]["code"] != "submission_aborted"
     assert "SECRET_ABORT_SENTINEL" not in captured.out
@@ -388,7 +388,7 @@ def test_degradation_persistence_failure_does_not_replace_primary_diagnostic(
 
     captured = capsys.readouterr()
     diagnostic = json.loads(captured.out)["error"]["diagnostic"]
-    _assert_safe_diagnostic(diagnostic)
+    _assert_safe_diagnostic(cfg, diagnostic)
     assert _operation(cfg)["failure_diagnostic"] == diagnostic
     state = read_json(shared_paths(cfg.shared_root)["ready_group_members"] / "state.json")
     assert state["group_ready_members"]["state"] == "active"
@@ -428,7 +428,7 @@ def test_cleanup_failure_retains_durable_primary_diagnostic(
 
     captured = capsys.readouterr()
     diagnostic = json.loads(captured.out)["error"]["diagnostic"]
-    _assert_safe_diagnostic(diagnostic)
+    _assert_safe_diagnostic(cfg, diagnostic)
     operation = _operation(cfg)
     assert operation["state"] == "aborted"
     assert operation["failure_diagnostic"] == diagnostic

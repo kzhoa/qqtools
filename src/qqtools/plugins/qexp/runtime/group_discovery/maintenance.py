@@ -1424,26 +1424,32 @@ def enqueue_source_cleanup(root: Path, group: str, operation_id: str, revision: 
         return
     cfg = SimpleNamespace(shared_root=root)
     with group_writer_lock(cfg, group):
-        from .discovery import publish_group_locator_for_transition
+        enqueue_source_cleanup_locked(root, group, operation_id, revision)
 
-        # create the maintenance wake-up before adding
-        # source cleanup debt or clearing the active membership source owner.
-        publish_group_locator_for_transition(cfg, group, "maintenance", "source_cleanup")
-        coverage = GroupCoverage(root, group)
-        directory = coverage.directory
-        record = {
-            "version": 1,
-            "group": group,
-            "operation_id": operation_id,
-            "revision": _revision_dict(revision),
-        }
-        require_json_size(record, max_bytes=_MAX_RECORD_BYTES, record_type="source_cleanup_debt")
-        sources = directory / "maintenance" / "sources"
-        _ensure_directory_chain(sources, directory)
-        path = sources / f"{_source_debt_digest(operation_id, revision)}.json"
-        atomic_replace(path, record)
-        _sync_directory(directory / "maintenance")
-        _sync_directory(directory)
+
+def enqueue_source_cleanup_locked(root: Path, group: str, operation_id: str, revision: SourceRevision) -> None:
+    """Publish cleanup while holding the Group writer lock or the exclusive schema lock."""
+    cfg = SimpleNamespace(shared_root=root)
+    from .discovery import publish_group_locator_for_transition
+
+    # create the maintenance wake-up before adding
+    # source cleanup debt or clearing the active membership source owner.
+    publish_group_locator_for_transition(cfg, group, "maintenance", "source_cleanup")
+    coverage = GroupCoverage(root, group)
+    directory = coverage.directory
+    record = {
+        "version": 1,
+        "group": group,
+        "operation_id": operation_id,
+        "revision": _revision_dict(revision),
+    }
+    require_json_size(record, max_bytes=_MAX_RECORD_BYTES, record_type="source_cleanup_debt")
+    sources = directory / "maintenance" / "sources"
+    _ensure_directory_chain(sources, directory)
+    path = sources / f"{_source_debt_digest(operation_id, revision)}.json"
+    atomic_replace(path, record)
+    _sync_directory(directory / "maintenance")
+    _sync_directory(directory)
 
 
 def _entry_name(entry: os.DirEntry[str]) -> str:

@@ -86,7 +86,7 @@ Every story line is evaluated against these targets:
 | ID | Story | Tier | Status |
 | --- | --- | --- | --- |
 | S1 | Fresh machine, first Project: init -> create Project -> enroll -> submit -> observe running | Porcelain + setup | Normative (§2.4) |
-| S2 | Second machine joins an existing shared Project | Porcelain + setup | Planned |
+| S2 | Second machine joins an existing shared Project | Porcelain + setup | Normative (§2.4.1) |
 | S3 | Daily loop: submit -> inspect -> read logs -> diagnose failure -> retry | Porcelain | Normative (§2.5) |
 | S4 | Parameter sweep: submit manifest as Group, watch progress, cancel subset, add controls | Porcelain | Planned (behavior in product spec §11.2, §11.5) |
 | S5 | Borrow capacity: home machine busy, share work, other machines pick it up | Porcelain + Plumbing | Planned (behavior in product spec §11.3, §11.4) |
@@ -114,7 +114,7 @@ shared directory `/shared/proj` (not yet initialized).
 - **Target Sees:**
   - Confirmation of machine name `g3` and agent mode (`daemon`).
   - Clear note that no Project is registered and no agent is started yet.
-  - `Next:` commands for creating a new Project (`qexp project init <path>`) or registering an existing one (`qexp project register <path>`).
+  - A `Next:` command to initialize the current directory, or register an already discovered Project.
 - **Decides:** Whether to create a new Project or enroll an existing one.
 - **Failure branch:** Machine already initialized -> prints clear message that identity exists and suggests keeping it or replacing explicitly with `--yes` (never silently overwrites).
 - **Observed baseline gap:** Current output exposes `MachineRuntime root:` (Tier 3) and prints `--machine-runtime-root ...` in the hint even when using the default runtime.
@@ -127,17 +127,15 @@ shared directory `/shared/proj` (not yet initialized).
   - `Next: qexp project register /shared/proj`
 - **Decides:** Run the printed registration command.
 - **Failure branch:** Path is unreadable or already malformed -> prints path and cause, suggests fixing permissions or inspecting with `qexp admin check`.
-- **Observed baseline gap:** Current output prints `Action: project initialized`, `Status: completed`, `Project ID: ...`, `Shared root: .../.qexp` with **no `Next:` hint**.
 
 #### Step 3: Enroll the Project on this machine
 - **Intent:** Let `g3` run Tasks for `/shared/proj`.
 - **Command:** `qexp project register /shared/proj`
 - **Target Sees:**
   - One-line summary confirming `/shared/proj` is registered on `g3`.
-  - `Next: cd /shared/proj && qexp run -- <command>  |  qexp use /shared/proj`
+  - A `Next:` command to view the registered Project with `ps`.
 - **Decides:** `cd` into `/shared/proj` (or save default context with `qexp use /shared/proj`) and submit the first command.
 - **Failure branch:** Name conflict or uninitialized Project -> prints cause and suggests `project init` or choosing another machine name.
-- **Observed baseline gap:** Current output prints a 5-column table with `Project ID`, `Shared root`, `Reason: -` and **no `Next:` hint**. README also teaches `qexp use --project <dir>/.qexp` as a fourth step requiring `.qexp`.
 
 #### Step 4: Submit the first Task
 - **Intent:** Run a command in `/shared/proj` (after `cd /shared/proj`).
@@ -165,6 +163,19 @@ shared directory `/shared/proj` (not yet initialized).
 
 ---
 
+### 2.4.1 Story Line S2: Join an Existing Project
+
+A researcher on a second machine has the mounted Project at `/shared/proj`.
+
+| Intent | Command | Sees and decides | Failure branch |
+| --- | --- | --- | --- |
+| Identify this machine | `qexp init --machine g4` | The machine name and enrollment guidance. Select the existing Project. | An existing identity requires explicit replacement confirmation. |
+| Enroll this machine | `qexp project register /shared/proj` | Registration result and a command to inspect the Project. | A conflicting registration requires a registration decision. |
+| Observe shared work | `qexp ps -p /shared/proj` | Shared phase counts, active Tasks and recent failures. Select a Task by its displayed ID. | An unavailable index reports partial observation. |
+
+The dashboard acceptance stories exercise fresh setup (§2.4), failure and retry (§2.5),
+and operational triage (§2.6), respectively.
+
 ### 2.5 Story Line S3: Daily Loop (Submit, Watch, Logs, Failure, Retry)
 
 **Actor and situation:** A researcher inside an enrolled Project directory `/shared/proj` with an
@@ -175,7 +186,7 @@ active local agent on `g3`.
 - **Command:** `qexp run --gpus 2 -n "mix-c s233" -- python train.py -c mix_c.yaml`
 - **Target Sees:**
   - `Submitted <task_id>  (mix-c s233 · 2 GPU · g3)`
-  - `Next: qexp logs <task_id> -f  |  qexp show <task_id> --watch`
+  - `Next: qexp ps  |  qexp logs <task_id> -f`
 - **Decides:** Follow logs or check queue overview.
 - **Failure branch:** Invalid resource spec or syntax -> exit 2 with concise cause and example.
 
@@ -322,15 +333,15 @@ Maintain this table alongside the parser. The parity lint (§9) reads it.
 
 | Porcelain | Plumbing equivalent | Known parity gaps (allowlisted until resolved) |
 | --- | --- | --- |
-| `run` | `submit` | `--after` vs `--depends-on`; `--cpu` shortcut; `-n` alias |
-| `show` | `task show` | `--interval` vs `--interval-seconds` |
-| `logs` | `task logs` | `--interval` vs `--interval-seconds`; retry-follow default differs; `--attempt` missing on Plumbing |
+| `run` | `submit` | Both use `--depends-on`; run adds `--cpu`, `--no-input` and `-n` |
+| `show` | `task show` | Watch, refresh interval, observer attachment and prompt controls are Porcelain-only |
+| `logs` | `task log-read` | Both select an Attempt; Porcelain follows/tails bytes and Plumbing returns a finite byte range |
 | `cancel` | `task cancel`, `group cancel` | Multi-target and phase handles are Porcelain-only; `--all` meanings differ |
-| `retry` | `task retry`, `group retry` | `-q` alias missing on Plumbing; `--supersede-attempt` is Plumbing-only (acceptable: operator option) |
+| `retry` | `task retry`, `group retry` | Plumbing has `--quiet`; `--supersede-attempt` is Plumbing-only (acceptable: operator option) |
 | `wait` | `task wait` | Multi-target and Group snapshot are Porcelain-only |
 | `gpus [SPEC]` | `agent config gpus show/set/reset` | Value syntax differs; revision guard is Plumbing-only (acceptable) |
 | `cpus [N]` | `agent config cpu show/set` | Singular vs plural resource word |
-| `notify ...` | `notifications ...` | Verb sets differ (`enable/disable` vs `set --enabled/--disabled`, `reset`) |
+| `notify ...` | `notifications ...` | Porcelain adds `--no-input` and enable/disable verbs; Plumbing provides set/reset |
 | `ps`, `top` | `task list`, `machine list`, `agent status` | Composite view (acceptable) |
 | `why` | `task show --details`, `task log-read` | Composite view (acceptable) |
 | `use` | none (local context) | Local CLI preference, not domain semantics (acceptable) |
@@ -377,7 +388,7 @@ other meanings.
 
 - **Durations:** Unsuffixed option names (`--interval`, `--timeout`, `--offer-after`,
   `--idle-delay`, `--older-than`) accepting `90`, `90s`, `5m`, `2h`, `1d`; bare numbers mean
-  seconds. Existing `*-seconds` and `*-days` options become registered compatibility aliases.
+  seconds. Cleanup defaults to `30d`. The 1.4.0 CLI accepts only the unsuffixed names.
 - **Boolean settings:** `--X` / `--no-X` pairs (`--live-progress/--no-live-progress`,
   `--tmux/--no-tmux`, `--enabled/--no-enabled`). Existing `--enabled/--disabled` and
   `--enable/--disable` spellings are migrated via compatibility aliases.
@@ -400,8 +411,7 @@ One selector grammar governs every command that takes a Task target:
 
 Rules:
 - Phase handles (`@queued`, `@running`, `@failed`) are the canonical bulk phase selectors.
-  Duplicate phase flags (`cancel --queued`, `retry --failed`) become compatibility aliases to be
-  retired per [compatibility-registry.toml](compatibility-registry.toml).
+  Use `cancel @queued` and `retry @failed`.
 - Every ID rendered as copyable (in tables, diagnostics, or `Next:` hints) must be printed as the
   full Task ID so it resolves unambiguously under the *mutating* column without depending on an
   observation prefix proof.
@@ -509,42 +519,17 @@ may only shrink.
 
 ---
 
-## Appendix A: Known Deviations at Adoption
+## Appendix A: Retained exceptions
 
-Seed the conformance lint allowlist with these items. Each item is tracked to resolution (fix,
-compatibility alias, or documented exception).
-
-| Area | Deviation | Target disposition |
-| --- | --- | --- |
-| Parity | `run --after` vs `submit --depends-on` / `task dependencies --depends-on` | Unify option name; register the other as an alias |
-| Durations | `--interval-seconds`, `--timeout-seconds`, `--offer-after-seconds`, `--idle-delay-seconds`, `--stop-timeout-seconds`, `--older-than-days` alongside unsuffixed `--offer-after` | Unify to unsuffixed duration options with registered aliases |
-| Toggles | `enable/disable` subcommands, `--enabled/--disabled`, `--enable/--disable`, extra `idle-job disable` | Apply §5.3 |
-| `--all` | Four meanings across `ps`, `cancel`, `group cancel`, `group worker remove` | Apply §5.2 |
-| `--machine` | Expect-machine alias, setup naming, and takeover target | Keep for setup naming; retire the alias through the compatibility registry |
-| Duplicate phase handles | `cancel --queued` / `@queued`; `retry --failed` / `@failed` | Keep `@` handles; alias flags for retirement |
-| Plumbing targets | Plumbing Task commands accept exact IDs only, not proven-unique prefixes or `@last` | Extend Plumbing resolver per §5.4 |
-| Notifications | Three entry points: `notify`, `notifications`, `config ... notifications` | Keep `notifications` (Plumbing) and `notify` (Porcelain) with parity; retire `config` path |
-| Resource words | `agent config cpu` vs `cpus`; `task attempts` vs `task attempt show` | Apply §5.1 |
-| Help | Expert globals and `Activation:` boilerplate on every command; Porcelain headings leak into `notify --help` | Apply §7 |
-| Ignored options | `-p` accepted on machine-wide commands (`agent status`, etc.) | Reject or explicitly scope |
-| Spec drift | Product spec mentions `agent config show/set --name`; parser exposes `agent config gpus/cpu/idle-job` and `config show agent` | Reconcile product spec and parser |
-| Story coverage | S2, S4–S7, S11 not yet written in §2.1 format | Write before changing those surfaces |
-
----
+- Submission accepts `-f/--file` on both surfaces and `run -n/--name`.
+- Machine naming and takeover require visible `--machine` help on `init`, `project register` and `admin takeover`. Ordinary identity assertions use `--expect-machine`.
+- `agent config cpu` names the CPU lane; `cpus` controls its capacity. `task attempts` lists records and `task attempt show` addresses one record.
+- Participation uses enable/disable commands. Existing settings commands retain their documented enable/disable switches.
+- `ps --all` expands Project scope. Task and Group cancellation and worker removal retain their documented scope and confirmation rules.
+- `use -p PATH` selects the saved Project. Project-scoped notification commands also consume the locator.
 
 ## Appendix B: Adoption Order
 
-1. **Normative spec (this change):** Land `docs/spec/qexp_cli_design.md` with S1, S3, and S8, and
-   update `docs/spec/qexp_product_spec.md` to reference it.
-2. **Automated conformance:** Add parser lint and help lint seeded with Appendix A, plus S1 and
-   S3 story-line integration tests.
-3. **Human-output governance (presentation only):** Remove all `[:6]` slicing (full copyable IDs),
-   add shared `(view, state)` `Next:` and placeholder helpers, hide Tier-3 noise on everyday
-   commands, and resolve the protected Project-header channel contract for `ps`/`top`.
-4. **Task ID and Dashboard projection upgrades (separate pitches):** Separate compact generated
-   Task IDs from human `--name` (with manifest-local dependency refs), and upgrade the Task
-   observation projection with phase-transition recency and a single-revision bounded Dashboard
-   query API for `ps`/`top`.
-5. **Surface consolidation and story catalog:** Fold parity, duration, toggle, and phase-flag
-   migrations into the next cleanup window as registered compatibility aliases, write S2, S4–S7,
-   and S11, and shrink the Appendix A allowlist as each area is updated.
+The 1.4.0 CLI uses compact Task IDs, the Dashboard projection and the human output conventions.
+Parser/help conformance runs in the Unit lane. Integration exercises fresh setup, failure triage and
+operational diagnostics. Stories S4–S7 and S11 remain in the catalog for their respective surfaces.

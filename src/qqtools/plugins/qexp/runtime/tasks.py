@@ -7,7 +7,7 @@ from contextlib import nullcontext
 from typing import Callable
 
 from .paths import task_path
-from .records import TaskRecord
+from .records import TaskRecord, utc_now
 from .store import atomic_replace, fenced_mutations, read_json
 from .work_budget import diagnostic_increment, diagnostic_span
 
@@ -33,24 +33,32 @@ def save_task(
     assert_ready_writer_compatible(cfg)
     path = task_path(cfg.shared_root, task.task_id)
 
-    def write_truth() -> None:
+    def write_truth(previous: TaskRecord | None) -> None:
+        phase = task.state["projection"]
         reason = None
-        if task.state.get("projection") == "succeeded":
+        if phase == "succeeded":
             reason = "dependency_satisfied"
         elif task.ready_generation > 0 and task_should_have_ready_marker(task):
             reason = "task_ready"
-        value = task.to_dict()
         activation = (
             project_activation_transaction(cfg, reason, before_write=mutation_fence)
             if reason is not None
             else nullcontext()
         )
         with activation:
+            phase_changed_at = (
+                previous.state["phase_changed_at"]
+                if previous is not None and previous.state["projection"] == phase
+                else utc_now()
+            )
+            value = task.to_dict()
+            value["task"]["state"] = {**task.state, "phase_changed_at": phase_changed_at}
             atomic_replace(
                 path,
                 value,
                 before_replace=(lambda _stat: mutation_fence()) if mutation_fence is not None else None,
             )
+            task.state["phase_changed_at"] = phase_changed_at
 
     with fenced_mutations(cfg.shared_root, mutation_fence):
         publish_task(cfg, task, write_truth)

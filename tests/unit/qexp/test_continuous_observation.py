@@ -47,7 +47,7 @@ def _records(tmp_path: Path) -> tuple[TaskRecord, AttemptRecord]:
         attempt_id="attempt-1",
     )
     attempt.phase = "running"
-    task.state = {"projection": "running", "reason": None}
+    task.state.update({"projection": "running", "reason": None})
     task.attempt_control.update(current_attempt_id=attempt.attempt_id, current_attempt_number=1)
     task.claim_control["active_claim"] = {
         "attempt_id": attempt.attempt_id,
@@ -109,7 +109,7 @@ def test_current_observation_selects_exact_running_attempt(tmp_path: Path, monke
 
 def test_queued_retry_never_selects_retained_attempt_number(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     task, _attempt = _records(tmp_path)
-    task.state = {"projection": "queued", "reason": "retry_requested"}
+    task.state.update({"projection": "queued", "reason": "retry_requested"})
     task.attempt_control["current_attempt_id"] = None
     task.claim_control["active_claim"] = None
     monkeypatch.setattr(observer, "load_task", lambda *_args: task)
@@ -134,7 +134,7 @@ def test_terminal_selection_uses_preserved_number_with_cleared_id(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     task, attempt = _records(tmp_path)
-    task.state = {"projection": "succeeded", "reason": None}
+    task.state.update({"projection": "succeeded", "reason": None})
     task.attempt_control["current_attempt_id"] = None
     task.claim_control["active_claim"] = None
     attempt.phase = "succeeded"
@@ -153,7 +153,7 @@ def test_blocked_orphan_selection_requires_exact_orphan_evidence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, retain_id: bool
 ) -> None:
     task, attempt = _records(tmp_path)
-    task.state = {"projection": "blocked", "reason": "orphaned_attempt_requires_recovery"}
+    task.state.update({"projection": "blocked", "reason": "orphaned_attempt_requires_recovery"})
     task.claim_control["active_claim"] = None
     if not retain_id:
         task.attempt_control["current_attempt_id"] = None
@@ -178,7 +178,7 @@ def test_selection_discards_candidate_when_task_changes_during_read(
     first, attempt = _records(tmp_path)
     changed = deepcopy(first)
     changed.meta["revision"] += 1
-    changed.state = {"projection": "queued", "reason": "retry_requested"}
+    changed.state.update({"projection": "queued", "reason": "retry_requested"})
     changed.attempt_control["current_attempt_id"] = None
     changed.claim_control["active_claim"] = None
     tasks = iter((first, changed))

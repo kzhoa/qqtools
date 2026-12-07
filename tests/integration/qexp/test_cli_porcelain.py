@@ -111,19 +111,16 @@ def _submit_task(
     project_root: Path,
     capsys: pytest.CaptureFixture[str],
     *,
-    task_id: str | None = None,
     name: str | None = None,
     group: str | None = None,
     cmd: list[str] | None = None,
 ) -> dict[str, Any]:
     argv = ["submit", "-p", str(project_root), "--no-activate", "--json"]
-    if task_id:
-        argv.extend(["--task-id", task_id])
     if name:
         argv.extend(["--name", name])
     if group:
         argv.extend(["--group", group])
-    argv.extend(["--", *(cmd or ["echo", task_id or "job"])])
+    argv.extend(["--", *(cmd or ["echo", "job"])])
     code, out, err = _run_cli(argv, capsys)
     assert code == 0, err
     return json.loads(out)
@@ -227,15 +224,15 @@ def test_show_last_displays_requested_resources(tmp_path, monkeypatch, capsys, f
 def test_show_watch_renders_selected_task(tmp_path, monkeypatch, capsys):
     workspace = _setup_cli_workspace(tmp_path, monkeypatch)
     project = workspace["project_root"]
-    _submit_task(project, capsys, task_id="watched")
+    watched = _submit_task(project, capsys)["task_ids"][0]
 
     def interrupt_after_frame(_renderer, _payload, frame):
-        assert "watched" in frame
+        assert watched in frame
         raise KeyboardInterrupt
 
     monkeypatch.setattr("qqtools.plugins.qexp.commands.watch.WatchRenderer.render", interrupt_after_frame)
     monkeypatch.setattr(sys, "stdout", _FakeTty())
-    assert main(["show", "watched", "--watch", "-p", str(project)]) == 130
+    assert main(["show", watched, "--watch", "-p", str(project)]) == 130
 
 
 def test_cli_groups_help_and_validates_output_modes(
@@ -278,9 +275,9 @@ def test_cli_groups_help_and_validates_output_modes(
         assert bad_exit_code == 2, (argv, err_bad)
 
     # Redirected `logs` emits raw bytes verbatim including non-UTF-8 bytes.
-    _submit_task(project_root, capsys, task_id="raw_log_task")
-    _mark_task_phase(cfg, "raw_log_task", phase="succeeded")
-    raw_log = shared_attempt_log_path(cfg, "raw_log_task", "att-001")
+    raw_log_task = _submit_task(project_root, capsys)["task_ids"][0]
+    _mark_task_phase(cfg, raw_log_task, phase="succeeded")
+    raw_log = shared_attempt_log_path(cfg, raw_log_task, "att-001")
     raw_log.parent.mkdir(parents=True, exist_ok=True)
     raw_bytes = b"line1\nraw:\xff\xfe\xfd\nline2\n"
     raw_log.write_bytes(raw_bytes)
@@ -394,39 +391,36 @@ def test_last_task_pointer_tracks_local_commits_per_project(
         "--no-activate",
         "--idempotency-key",
         "k1",
-        "--task-id",
-        "t_a",
+        "--json",
         "--",
         "echo",
         "a",
     ]
     assert main(_submit_k1) == 0
-    capsys.readouterr()
-    assert read_last_task_id(workspace["runtime_root"], cfg, project_id=project_id(cfg.shared_root)) == "t_a"
+    t_a = json.loads(capsys.readouterr().out)["task_ids"][0]
+    assert read_last_task_id(workspace["runtime_root"], cfg, project_id=project_id(cfg.shared_root)) == t_a
 
-    assert main(["submit", "-p", str(project_root), "--no-activate", "--task-id", "t_b", "--", "echo", "b"]) == 0
-    capsys.readouterr()
-    assert read_last_task_id(workspace["runtime_root"], cfg, project_id=project_id(cfg.shared_root)) == "t_b"
+    t_b = _submit_task(project_root, capsys)["task_ids"][0]
 
     # Dry-run does not update `@last`.
-    assert main(["submit", "-p", str(project_root), "--dry-run", "--task-id", "t_dry", "--", "echo", "dry"]) == 0
+    assert main(["submit", "-p", str(project_root), "--dry-run", "--", "echo", "dry"]) == 0
     capsys.readouterr()
-    assert read_last_task_id(workspace["runtime_root"], cfg, project_id=project_id(cfg.shared_root)) == "t_b"
+    assert read_last_task_id(workspace["runtime_root"], cfg, project_id=project_id(cfg.shared_root)) == t_b
 
     # Same-key replay after newer submission leaves `@last` at `t_b`.
     assert main(_submit_k1) == 0
     capsys.readouterr()
-    assert read_last_task_id(workspace["runtime_root"], cfg, project_id=project_id(cfg.shared_root)) == "t_b"
+    assert read_last_task_id(workspace["runtime_root"], cfg, project_id=project_id(cfg.shared_root)) == t_b
 
     # Second Project has its own independent `@last` (or unset until submitted there).
-    _submit_task(second_project, capsys, task_id="p2_task")
+    p2_task = _submit_task(second_project, capsys)["task_ids"][0]
     assert (
         read_last_task_id(
             workspace["runtime_root"], second_project_config, project_id=project_id(second_project_config.shared_root)
         )
-        == "p2_task"
+        == p2_task
     )
-    assert read_last_task_id(workspace["runtime_root"], cfg, project_id=project_id(cfg.shared_root)) == "t_b"
+    assert read_last_task_id(workspace["runtime_root"], cfg, project_id=project_id(cfg.shared_root)) == t_b
 
     # Second MachineRuntime has independent `@last`.
     second_runtime_root = tmp_path / "machine-runtime-2"
@@ -461,11 +455,11 @@ def test_last_task_pointer_tracks_local_commits_per_project(
         lambda *_a, **_kw: (_ for _ in ()).throw(OSError("disk full")),
     )
     warn_exit_code, warn_out, warn_err = _run_cli(
-        ["run", "-p", str(project_root), "--no-activate", "--task-id", "t_commit_warn", "echo", "ok"],
+        ["run", "-p", str(project_root), "--no-activate", "echo", "ok"],
         capsys,
     )
     assert warn_exit_code == 0
-    assert "t_comm" in warn_out
+    assert "Submitted" in warn_out
     assert "warning:" in warn_err
 
     # Cleaned `@last` Task fails cleanly with `target_unavailable`.
@@ -573,18 +567,29 @@ def test_run_resolves_submission_options_before_forwarding_command_arguments(
     assert cpu_err_exit_code == 2
     assert "cpu-lane-v1" in cpu_err_payload["error"]["message"]
 
-    # `--after @last` and `--after <unique_prefix>` resolution.
+    # Dependency targets use the same Project-scoped grammar on both submission commands.
     parent_exit_code, parent_out, _ = _run_json(
-        ["run", "-p", str(project_a), "--no-activate", "--task-id", "parent_job_01", "echo", "p1"],
+        ["run", "-p", str(project_a), "--no-activate", "echo", "p1"],
         capsys,
     )
     assert parent_exit_code == 0
     child_exit_code, child_out, _ = _run_json(
-        ["run", "-p", str(project_a), "--no-activate", "--after", "@last", "--dry-run", "echo", "child"],
+        ["run", "-p", str(project_a), "--no-activate", "--depends-on", "@last", "--dry-run", "echo", "child"],
         capsys,
     )
     assert child_exit_code == 0
-    assert child_out["preview"]["tasks"][0]["depends_on_task_ids"] == ["parent_job_01"]
+    assert child_out["preview"]["tasks"][0]["depends_on_task_ids"] == parent_out["task_ids"]
+    for selector in ("@last", parent_out["task_ids"][0][:8]):
+        code, preview, _ = _run_json(
+            ["submit", "-p", str(project_a), "--depends-on", selector, "--dry-run", "--", "true"], capsys
+        )
+        assert code == 0 and preview["preview"]["tasks"][0]["depends_on_task_ids"] == parent_out["task_ids"]
+    for selector in ("*child*", "no-such-human-name"):
+        code, rejected, _ = _run_json(
+            ["submit", "-p", str(project_a), "--depends-on", selector, "--dry-run", "--", "true"], capsys
+        )
+        assert code == 2 and rejected["outcome"] == "rejected"
+
     assert load_task(cfg, parent_out["task_ids"][0]).name == "echo"
 
 
@@ -596,20 +601,22 @@ def test_target_picker_is_available_only_for_read_commands(
     workspace = _setup_cli_workspace(tmp_path, monkeypatch, with_project=True)
     project_root = workspace["project_root"]
 
+    generated = iter(["aaaaaaaaaaaa", "bbbbbbbbbbb1", "bbbbbbbbbbb2"])
+    monkeypatch.setattr("qqtools.plugins.qexp.runtime.submission_plan.new_task_id", lambda: next(generated))
     # Create full Task ID literally named `train`, plus 2 prefix-ambiguous tasks named `train` / `train_v2`.
-    _submit_task(project_root, capsys, task_id="train", name="custom_id_task")
-    _submit_task(project_root, capsys, task_id="pfx_dup_01", name="shared_train")
-    _submit_task(project_root, capsys, task_id="pfx_dup_02", name="shared_train")
+    train = _submit_task(project_root, capsys, name="custom_id_task")["task_ids"][0]
+    _submit_task(project_root, capsys, name="shared_train")
+    pfx_dup_02 = _submit_task(project_root, capsys, name="shared_train")["task_ids"][0]
 
     # Exact full `task_id` precedence allows `cancel train`!
-    cancel_exact_exit_code, exact_id_result, _ = _run_json(["cancel", "-p", str(project_root), "train"], capsys)
+    cancel_exact_exit_code, exact_id_result, _ = _run_json(["cancel", "-p", str(project_root), train], capsys)
     assert cancel_exact_exit_code == 0
-    assert exact_id_result["accepted"] == [{"task_id": "train", "reason": "cancelled"}]
+    assert exact_id_result["accepted"] == [{"task_id": train, "reason": "cancelled"}]
 
     # Ambiguous prefix on write fails exit 2 even on TTY.
     monkeypatch.setattr(sys, "stdin", _FakeTty("1\n"))
     monkeypatch.setattr(sys, "stdout", _FakeTty())
-    ambiguous_prefix_exit_code = main(["cancel", "-p", str(project_root), "--json", "pfx_dup_"])
+    ambiguous_prefix_exit_code = main(["cancel", "-p", str(project_root), "--json", "bbbbbbbb"])
     capsys.readouterr()
     assert ambiguous_prefix_exit_code == 2
 
@@ -627,7 +634,7 @@ def test_target_picker_is_available_only_for_read_commands(
     monkeypatch.setattr(sys, "stdout", tty_out)
     pick_exit_code = main(["show", "-p", str(project_root), "shared_train"])
     assert pick_exit_code == 0
-    assert "pfx_dup_02" in tty_out.getvalue() or "pfx_du" in tty_out.getvalue()
+    assert pfx_dup_02 in tty_out.getvalue()
 
 
 def test_batch_mutations_apply_only_to_eligible_frozen_targets(
@@ -640,14 +647,17 @@ def test_batch_mutations_apply_only_to_eligible_frozen_targets(
     project_root = workspace["project_root"]
 
     # Acceptance case: `cancel @last` previews Task A, submits Task B before confirmation -> cancels ONLY Task A!
-    _submit_task(project_root, capsys, task_id="task_a", name="alpha")
-    _mark_task_phase(cfg, "task_a", phase="running")
+    task_a = _submit_task(project_root, capsys, name="alpha")["task_ids"][0]
+    _mark_task_phase(cfg, task_a, phase="running")
+
+    task_b = None
 
     def prompt_and_submit_b(_prompt: str) -> str:
         # While confirmation is waiting, submit Task B (`@last` now points to `task_b`!).
-        assert main(["submit", "-p", str(project_root), "--no-activate", "--task-id", "task_b", "--", "echo", "b"]) == 0
-        capsys.readouterr()
-        assert read_last_task_id(workspace["runtime_root"], cfg, project_id=project_id(cfg.shared_root)) == "task_b"
+        nonlocal task_b
+        assert main(["submit", "-p", str(project_root), "--no-activate", "--", "echo", "b"]) == 0
+        task_b = read_last_task_id(workspace["runtime_root"], cfg, project_id=project_id(cfg.shared_root))
+        assert task_b and task_b != task_a
         return "y"
 
     orig_stdin = sys.stdin
@@ -663,58 +673,58 @@ def test_batch_mutations_apply_only_to_eligible_frozen_targets(
     monkeypatch.setattr(sys, "stdout", orig_stdout)
     capsys.readouterr()
     assert race_exit_code == 0
-    assert load_task(cfg, "task_a").control.get("cancellation_requested_at") is not None
-    assert load_task(cfg, "task_b").control.get("cancellation_requested_at") is None
-    assert load_task(cfg, "task_b").state["projection"] == "queued"
+    assert load_task(cfg, task_a).control.get("cancellation_requested_at") is not None
+    assert load_task(cfg, task_b).control.get("cancellation_requested_at") is None
+    assert load_task(cfg, task_b).state["projection"] == "queued"
 
     # Non-interactive bulk cancel without `--yes` exits 2.
     monkeypatch.setattr(sys, "stdin", io.StringIO(""))
     buf_no_yes = io.StringIO()
     monkeypatch.setattr(sys, "stdout", buf_no_yes)
-    no_yes_exit_code = main(["cancel", "--queued", "-p", str(project_root), "--json"])
+    no_yes_exit_code = main(["cancel", "@queued", "-p", str(project_root), "--json"])
     monkeypatch.setattr(sys, "stdin", orig_stdin)
     monkeypatch.setattr(sys, "stdout", orig_stdout)
     assert no_yes_exit_code == 2
 
     # Bulk cancel: Task `q_keep` starts running & Task `q_new` arrives between preview and confirmation.
-    _submit_task(project_root, capsys, task_id="q_stay_queued")
-    _submit_task(project_root, capsys, task_id="q_starts_running")
+    q_stay_queued = _submit_task(project_root, capsys)["task_ids"][0]
+    q_starts_running = _submit_task(project_root, capsys)["task_ids"][0]
 
     from qqtools.plugins.qexp.cli import porcelain_handlers
     from qqtools.plugins.qexp.commands.batch_mutations import collect_cancel_targets
 
-    frozen, _ = collect_cancel_targets(cfg, workspace["runtime_root"], [], queued_only=True)
+    frozen, _ = collect_cancel_targets(cfg, workspace["runtime_root"], ["@queued"])
     # Simulate q_starts_running transitioning to running AND new task q_arrived_late submitted after preview.
-    _mark_task_phase(cfg, "q_starts_running", phase="running")
-    _submit_task(project_root, capsys, task_id="q_arrived_late")
+    _mark_task_phase(cfg, q_starts_running, phase="running")
+    q_arrived_late = _submit_task(project_root, capsys)["task_ids"][0]
 
     from qqtools.plugins.qexp.commands.batch_mutations import execute_guarded_cancel
 
     exec_ctx = workspace["runtime"].verified_execution_context(cfg.shared_root)
     cancel_payload, cancel_exit = execute_guarded_cancel(cfg, exec_ctx, frozen)
     assert cancel_exit == 1
-    assert {item["task_id"] for item in cancel_payload["accepted"]} == {"task_b", "q_stay_queued"}
-    assert cancel_payload["skipped"] == [{"task_id": "q_starts_running", "reason": "state_changed_since_preview"}]
-    assert load_task(cfg, "q_arrived_late").state["projection"] == "queued"
+    assert {item["task_id"] for item in cancel_payload["accepted"]} == {task_b, q_stay_queued}
+    assert cancel_payload["skipped"] == [{"task_id": q_starts_running, "reason": "state_changed_since_preview"}]
+    assert load_task(cfg, q_arrived_late).state["projection"] == "queued"
     assert porcelain_handlers is not None
 
-    # `retry --failed` skips ineligible tasks when mixed, preserves refusal reasons, and retries eligible failed tasks.
-    _submit_task(project_root, capsys, task_id="t_failed_ok")
-    _mark_task_phase(cfg, "t_failed_ok", phase="failed")
-    _submit_task(project_root, capsys, task_id="t_cancelled_hist")
-    _mark_task_phase(cfg, "t_cancelled_hist", phase="cancelled")
-    _submit_task(project_root, capsys, task_id="t_active_run")
-    _mark_task_phase(cfg, "t_active_run", phase="running")
+    # Retry preserves refusal reasons when a selection mixes failed and ineligible Tasks.
+    t_failed_ok = _submit_task(project_root, capsys)["task_ids"][0]
+    _mark_task_phase(cfg, t_failed_ok, phase="failed")
+    t_cancelled_hist = _submit_task(project_root, capsys)["task_ids"][0]
+    _mark_task_phase(cfg, t_cancelled_hist, phase="cancelled")
+    t_active_run = _submit_task(project_root, capsys)["task_ids"][0]
+    _mark_task_phase(cfg, t_active_run, phase="running")
 
     mixed_retry_exit_code, retry_result, _ = _run_json(
-        ["retry", "-p", str(project_root), "-y", "t_failed_ok", "t_cancelled_hist", "t_active_run"],
+        ["retry", "-p", str(project_root), "-y", t_failed_ok, t_cancelled_hist, t_active_run],
         capsys,
     )
     assert mixed_retry_exit_code == 1
-    assert retry_result["accepted"] == [{"task_id": "t_failed_ok", "reason": "queued_next_attempt"}]
+    assert retry_result["accepted"] == [{"task_id": t_failed_ok, "reason": "queued_next_attempt"}]
     skipped_map = {item["task_id"]: item["reason"] for item in retry_result["skipped"]}
-    assert "t_cancelled_hist" in skipped_map
-    assert "t_active_run" in skipped_map
+    assert t_cancelled_hist in skipped_map
+    assert t_active_run in skipped_map
 
 
 def test_wait_recognizes_prelaunch_cancellation_without_attempt(tmp_path, monkeypatch, capsys):
@@ -722,8 +732,7 @@ def test_wait_recognizes_prelaunch_cancellation_without_attempt(tmp_path, monkey
 
     workspace = _setup_cli_workspace(tmp_path, monkeypatch)
     cfg = workspace["cfg"]
-    task_id = "prelaunch"
-    _submit_task(workspace["project_root"], capsys, task_id=task_id)
+    task_id = _submit_task(workspace["project_root"], capsys)["task_ids"][0]
 
     def cancel_before_attempt_record(_delay):
         task = load_task(cfg, task_id)
@@ -745,12 +754,13 @@ def test_wait_indexed_selection_limit(tmp_path, monkeypatch, capsys):
     workspace = _setup_cli_workspace(tmp_path, monkeypatch)
     cfg = workspace["cfg"]
     project = workspace["project_root"]
-    _submit_task(project, capsys, task_id="task-001", group="workers")
-    seed = load_task(cfg, "task-001")
+    monkeypatch.setattr("qqtools.plugins.qexp.runtime.submission_plan.new_task_id", lambda: "000000000001")
+    _submit_task(project, capsys, group="workers")
+    seed = load_task(cfg, "000000000001")
     task_ids = [seed.task_id]
     for size in (199, 200, 201):
         while len(task_ids) < size:
-            task_id = f"task-{len(task_ids) + 1:03}"
+            task_id = f"{len(task_ids) + 1:012d}"
             save_task(cfg, replace(seed, task_id=task_id))
             task_ids.append(task_id)
         for selector in (["--group", "workers"], ["@queued"]):
@@ -771,8 +781,8 @@ def test_wait_rejects_incomplete_index_snapshot(tmp_path, monkeypatch, capsys, s
     from qqtools.plugins.qexp.commands import wait
 
     project = _setup_cli_workspace(tmp_path, monkeypatch)["project_root"]
-    for task_id in ("task-001", "task-002"):
-        _submit_task(project, capsys, task_id=task_id, group="workers")
+    for _ in range(2):
+        _submit_task(project, capsys, group="workers")
     monkeypatch.setattr(observer, "list_tasks_page", partial(observer.list_tasks_page, candidate_limit=1))
 
     def unexpected_wait(*args, **kwargs):
@@ -793,17 +803,17 @@ def test_multi_target_wait_reports_outcomes_for_the_initial_selection(
     cfg = workspace["cfg"]
     project_root = workspace["project_root"]
 
-    _submit_task(project_root, capsys, task_id="w_ok", group="grp_w")
-    _submit_task(project_root, capsys, task_id="w_fail", group="grp_w")
-    _submit_task(project_root, capsys, task_id="w_blocked", group="grp_w")
-    _submit_task(project_root, capsys, task_id="w_late_member", group="grp_w")
-    _mark_task_phase(cfg, "w_ok", phase="succeeded")
-    _mark_task_phase(cfg, "w_fail", phase="failed")
-    _mark_task_phase(cfg, "w_blocked", phase="blocked", reason="dependency_failed")
+    w_ok = _submit_task(project_root, capsys, group="grp_w")["task_ids"][0]
+    w_fail = _submit_task(project_root, capsys, group="grp_w")["task_ids"][0]
+    w_blocked = _submit_task(project_root, capsys, group="grp_w")["task_ids"][0]
+    w_late_member = _submit_task(project_root, capsys, group="grp_w")["task_ids"][0]
+    _mark_task_phase(cfg, w_ok, phase="succeeded")
+    _mark_task_phase(cfg, w_fail, phase="failed")
+    _mark_task_phase(cfg, w_blocked, phase="blocked", reason="dependency_failed")
 
     # Precedence `3 > 1 > 0`: mixed succeeded (0) + failed (1) + blocked (3) -> aggregate 3.
     wait_exit_code, wait_result, _ = _run_json(
-        ["wait", "-p", str(project_root), "--timeout", "0s", "w_ok", "w_fail", "w_blocked"], capsys
+        ["wait", "-p", str(project_root), "--timeout", "0s", w_ok, w_fail, w_blocked], capsys
     )
     assert wait_exit_code == 3
     assert wait_result["aggregate_exit_code"] == 3
@@ -824,12 +834,12 @@ def test_multi_target_wait_reports_outcomes_for_the_initial_selection(
             mutated.append(True)
             # Transition the running task and also submit a new Group member mid-wait;
             # new Group arrivals stay excluded from the pinned snapshot.
-            _mark_task_phase(cfg, "w_late_member", phase="running")
-            _submit_task(project_root, capsys, task_id="w_new_arrived", group="grp_w")
+            _mark_task_phase(cfg, w_late_member, phase="running")
+            _submit_task(project_root, capsys, group="grp_w")
 
     wait_res, wait_code = wait_for_targets(
         cfg,
-        ["w_ok", "w_late_member"],
+        [w_ok, w_late_member],
         timeout_seconds=1.5,
         poll_interval_seconds=1.0,
         monotonic=fake_monotonic,
@@ -849,14 +859,14 @@ def test_multi_target_wait_reports_outcomes_for_the_initial_selection(
     assert empty_payload["results"] == []
 
     # KeyboardInterrupt yields 130.
-    _submit_task(project_root, capsys, task_id="w_queued_intr")
+    w_queued_intr = _submit_task(project_root, capsys)["task_ids"][0]
 
     def raise_interrupt(_dt: float) -> None:
         raise KeyboardInterrupt()
 
     intr_res, intr_code = wait_for_targets(
         cfg,
-        ["w_queued_intr"],
+        [w_queued_intr],
         timeout_seconds=10.0,
         poll_interval_seconds=1.0,
         sleep=raise_interrupt,
@@ -874,9 +884,9 @@ def test_observation_commands_render_details_and_report_unavailable_projects(
     cfg = workspace["cfg"]
     project_root = workspace["project_root"]
 
-    _submit_task(project_root, capsys, task_id="t_why_01", name="ablation_lr3", cmd=["echo", "color\x1b[31m"])
-    _mark_task_phase(cfg, "t_why_01", phase="failed")
-    log_path = shared_attempt_log_path(cfg, "t_why_01", "att-001")
+    t_why_01 = _submit_task(project_root, capsys, name="ablation_lr3", cmd=["echo", "color\x1b[31m"])["task_ids"][0]
+    _mark_task_phase(cfg, t_why_01, phase="failed")
+    log_path = shared_attempt_log_path(cfg, t_why_01, "att-001")
     log_path.parent.mkdir(parents=True, exist_ok=True)
     log_path.write_text("line 1\ntorch.cuda.OutOfMemoryError: CUDA out of memory.\n", encoding="utf-8")
 
@@ -894,31 +904,31 @@ def test_observation_commands_render_details_and_report_unavailable_projects(
         _assert_cli_command_parses(part.strip())
 
     # `why` vs `why --details`: identical JSON + parses Next actions.
-    why_exit_code, why_plain_json, _ = _run_json(["why", "t_why_01", "-p", str(project_root)], capsys)
+    why_exit_code, why_plain_json, _ = _run_json(["why", t_why_01, "-p", str(project_root)], capsys)
     detailed_why_exit_code, detailed_why_json, _ = _run_json(
-        ["why", "t_why_01", "-p", str(project_root), "--details"], capsys
+        ["why", t_why_01, "-p", str(project_root), "--details"], capsys
     )
     assert why_exit_code == 0 and detailed_why_exit_code == 0
     assert why_plain_json == detailed_why_json
-    assert ["qexp", "retry", "t_why_01", "--project", str(project_root)] in [
+    assert ["qexp", "retry", t_why_01, "--project", str(project_root)] in [
         shlex.split(command) for command in why_plain_json["next_actions"]
     ]
-    why_text_exit_code, why_human, _ = _run_cli(["why", "t_why_01", "-p", str(project_root), "--details"], capsys)
+    why_text_exit_code, why_human, _ = _run_cli(["why", t_why_01, "-p", str(project_root), "--details"], capsys)
     assert why_text_exit_code == 0
     assert "\x1b" not in why_human
     assert "CUDA out of memory" in why_human
     assert "Plumbing Diagnostics" in why_human
 
     # `show` vs `show --details` JSON parity + concise vs detailed human view.
-    show_exit_code, show_plain_json, _ = _run_json(["show", "t_why_01", "-p", str(project_root)], capsys)
+    show_exit_code, show_plain_json, _ = _run_json(["show", t_why_01, "-p", str(project_root)], capsys)
     detailed_show_exit_code, detailed_show_json, _ = _run_json(
-        ["show", "t_why_01", "-p", str(project_root), "--details"], capsys
+        ["show", t_why_01, "-p", str(project_root), "--details"], capsys
     )
     assert show_exit_code == 0 and detailed_show_exit_code == 0
     assert show_plain_json == detailed_show_json
-    show_text_exit_code, show_human, _ = _run_cli(["show", "t_why_01", "-p", str(project_root), "--details"], capsys)
+    show_text_exit_code, show_human, _ = _run_cli(["show", t_why_01, "-p", str(project_root), "--details"], capsys)
     assert show_text_exit_code == 0
-    assert "qexp task attempts t_why_01" in show_human
+    assert f"qexp task attempts {t_why_01}" in show_human
 
     # `ps -a` missing mount reports `unavailable` without failing healthy projects.
     missing_proj = tmp_path / "missing-mount"
@@ -1045,21 +1055,21 @@ def test_filtered_cancel_preserves_phase_between_scan_and_freeze(tmp_path, monke
 
     workspace = _setup_cli_workspace(tmp_path, monkeypatch)
     project = workspace["project_root"]
-    _submit_task(project, capsys, task_id="changing")
+    changing = _submit_task(project, capsys)["task_ids"][0]
     scan = batch_mutations._scan_phase_ids
 
     def start_after_scan(cfg, phase, *, budget):
         ids = scan(cfg, phase, budget=budget)
-        assert ids == ["changing"]
-        _mark_task_phase(cfg, "changing", phase="running")
+        assert ids == [changing]
+        _mark_task_phase(cfg, changing, phase="running")
         return ids
 
     monkeypatch.setattr(batch_mutations, "_scan_phase_ids", start_after_scan)
-    code, payload, _ = _run_json(["cancel", "--queued", "--yes", "-p", str(project)], capsys)
+    code, payload, _ = _run_json(["cancel", "@queued", "--yes", "-p", str(project)], capsys)
     assert code == 1
     assert payload["accepted"] == []
-    assert payload["skipped"] == [{"task_id": "changing", "reason": "state_changed_since_preview"}]
-    assert load_task(workspace["cfg"], "changing").control.get("cancellation_requested_at") is None
+    assert payload["skipped"] == [{"task_id": changing, "reason": "state_changed_since_preview"}]
+    assert load_task(workspace["cfg"], changing).control.get("cancellation_requested_at") is None
 
 
 def test_concurrent_submission_replay_preserves_newer_last_task(tmp_path, monkeypatch, capsys):
@@ -1074,28 +1084,29 @@ def test_concurrent_submission_replay_preserves_newer_last_task(tmp_path, monkey
         "--no-activate",
         "--idempotency-key",
         "same",
-        "--task-id",
-        "first",
         "--",
         "echo",
         "one",
     ]
     submit = task.submit_request
 
+    newer = None
+
     def interleave(cfg, request, **kwargs):
         monkeypatch.setattr(task, "submit_request", submit)
         assert main(argv) == 0
         capsys.readouterr()
-        _submit_task(project, capsys, task_id="newer")
+        nonlocal newer
+        newer = _submit_task(project, capsys)["task_ids"][0]
         return submit(cfg, request, **kwargs)
 
     monkeypatch.setattr(task, "submit_request", interleave)
     assert main(argv) == 0
     cfg = workspace["cfg"]
-    assert read_last_task_id(workspace["runtime_root"], cfg, project_id=project_id(cfg.shared_root)) == "newer"
+    assert read_last_task_id(workspace["runtime_root"], cfg, project_id=project_id(cfg.shared_root)) == newer
 
 
-@pytest.mark.parametrize("args", [["cancel", "--queued", "--yes"], ["retry", "--failed"]])
+@pytest.mark.parametrize("args", [["cancel", "@queued", "--yes"], ["retry", "@failed"]])
 def test_batch_index_failure_returns_observation_status(tmp_path, monkeypatch, capsys, args):
     from qqtools.plugins.qexp import observer
     from qqtools.plugins.qexp.runtime.observation.api import ObservationError
@@ -1113,20 +1124,10 @@ def test_batch_index_failure_returns_observation_status(tmp_path, monkeypatch, c
     assert result["accepted"] == result["skipped"] == result["failed"] == []
 
 
-@pytest.mark.parametrize("rebuilding", [False, True])
-def test_ps_reads_elapsed_and_exit_code_for_selected_attempt(tmp_path, monkeypatch, capsys, rebuilding):
-    from qqtools.plugins.qexp import observer
-    from qqtools.plugins.qexp.runtime.observation.api import ObservationError
-
+def test_ps_reads_elapsed_and_exit_code_for_selected_attempt(tmp_path, monkeypatch, capsys):
     ws = _setup_cli_workspace(tmp_path, monkeypatch)
-    _submit_task(ws["project_root"], capsys, task_id="failed_run")
-    attempt = _mark_task_phase(ws["cfg"], "failed_run", phase="failed", exit_code=17)
-    if rebuilding:
-
-        def unavailable(*args, **kwargs):
-            raise ObservationError("index_not_ready", "index is rebuilding")
-
-        monkeypatch.setattr(observer, "list_tasks_page", unavailable)
+    failed_run = _submit_task(ws["project_root"], capsys)["task_ids"][0]
+    attempt = _mark_task_phase(ws["cfg"], failed_run, phase="failed", exit_code=17)
     code, payload, _ = _run_json(["ps", "-p", str(ws["project_root"])], capsys)
     assert code == 0
     (row,) = payload["projects"][0]["tasks"]
@@ -1135,7 +1136,7 @@ def test_ps_reads_elapsed_and_exit_code_for_selected_attempt(tmp_path, monkeypat
     assert row["exit_code"] == 17
 
 
-def test_summary_reports_cpu_requests_and_limits_fallback_scans(tmp_path, monkeypatch, capsys):
+def test_summary_uses_indexed_cpu_requests_and_group_fallback_is_bounded(tmp_path, monkeypatch, capsys):
     from qqtools.plugins.qexp import observer
     from qqtools.plugins.qexp.cli.porcelain_handlers import _snapshot_group_task_ids
     from qqtools.plugins.qexp.commands.summary import _summarize_project_tasks
@@ -1144,25 +1145,25 @@ def test_summary_reports_cpu_requests_and_limits_fallback_scans(tmp_path, monkey
     workspace = _setup_cli_workspace(tmp_path, monkeypatch)
     project = workspace["project_root"]
     cfg = workspace["cfg"]
-    assert main(["run", "-p", str(project), "--task-id", "cpu", "--no-activate", "--cpu", "echo"]) == 0
+    assert main(["run", "-p", str(project), "--no-activate", "--cpu", "echo"]) == 0
     capsys.readouterr()
 
     def forbid_fallback(*args):
         pytest.fail("CPU summary must come from the observation index")
 
     with monkeypatch.context() as patch:
-        patch.setattr("qqtools.plugins.qexp.commands.summary.bounded_json_files", forbid_fallback)
+        patch.setattr(observer, "list_tasks_page", forbid_fallback)
         code, payload, _ = _run_json(["ps", "-p", str(project)], capsys)
         (row,) = payload["projects"][0]["tasks"]
         assert code == 0 and (row["lane"], row["requested_cpus"], row["requested_gpus"]) == ("cpu", 1, 0)
-    _submit_task(project, capsys, task_id="other")
+    _submit_task(project, capsys)
 
     def unavailable(*args, **kwargs):
         raise ObservationError("index_not_ready", "index is rebuilding")
 
     monkeypatch.setattr(observer, "list_tasks_page", unavailable)
     summary = _summarize_project_tasks(cfg, selected_project_id=project_id(cfg.shared_root), task_limit=1)
-    assert summary["status"] == "partial" and len(summary["tasks"]) == 1
+    assert summary["counts_exact"] and summary["counts"]["queued"] == 2 and len(summary["tasks"]) == 1
     with pytest.raises(ObservationError, match="budget exhausted"):
         _snapshot_group_task_ids(cfg, "absent", limit=1)
 
@@ -1170,10 +1171,10 @@ def test_summary_reports_cpu_requests_and_limits_fallback_scans(tmp_path, monkey
 def test_numbered_attempt_streams_tail_of_selected_log(tmp_path, monkeypatch, capsys):
     workspace = _setup_cli_workspace(tmp_path, monkeypatch)
     cfg, project = workspace["cfg"], workspace["project_root"]
-    _submit_task(project, capsys, task_id="logs_task")
+    logs_task = _submit_task(project, capsys)["task_ids"][0]
     for number in (1, 2):
-        attempt = _mark_task_phase(cfg, "logs_task", phase="failed", attempt_number=number)
-        path = shared_attempt_log_path(cfg, "logs_task", attempt.attempt_id)
+        attempt = _mark_task_phase(cfg, logs_task, phase="failed", attempt_number=number)
+        path = shared_attempt_log_path(cfg, logs_task, attempt.attempt_id)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b"first\n" * 100_000 + f"last-{number}\n".encode())
 
@@ -1181,7 +1182,7 @@ def test_numbered_attempt_streams_tail_of_selected_log(tmp_path, monkeypatch, ca
         pytest.fail("tail must stream the selected Attempt")
 
     monkeypatch.setattr(Path, "read_bytes", forbid_full_read)
-    code, out, _ = _run_cli(["logs", "-p", str(project), "logs_task", "--attempt", "1", "--tail", "1"], capsys)
+    code, out, _ = _run_cli(["logs", "-p", str(project), logs_task, "--attempt", "1", "--tail", "1"], capsys)
     assert code == 0 and out == "last-1\n"
 
 
@@ -1191,21 +1192,20 @@ def test_batch_observation_error_preserves_accepted_tasks(tmp_path, monkeypatch,
 
     workspace = _setup_cli_workspace(tmp_path, monkeypatch)
     project = workspace["project_root"]
-    for task_id in ("first", "second"):
-        _submit_task(project, capsys, task_id=task_id)
+    first, second = [_submit_task(project, capsys)["task_ids"][0] for _ in range(2)]
     cancel = batch_mutations.cancel_task
 
     def fail_second(cfg, task_id, **kwargs):
-        if task_id == "second":
+        if task_id == second:
             raise ObservationError("index_unavailable", "Task observation failed")
         return cancel(cfg, task_id, **kwargs)
 
     monkeypatch.setattr(batch_mutations, "cancel_task", fail_second)
-    code, result, _ = _run_json(["cancel", "--yes", "-p", str(project), "first", "second"], capsys)
+    code, result, _ = _run_json(["cancel", "--yes", "-p", str(project), first, second], capsys)
     assert code == 6
-    assert [row["task_id"] for row in result["accepted"]] == ["first"]
-    assert result["failed"] == [{"task_id": "second", "reason": "index_unavailable"}]
-    assert load_task(workspace["cfg"], "second").state["projection"] == "queued"
+    assert [row["task_id"] for row in result["accepted"]] == [first]
+    assert result["failed"] == [{"task_id": second, "reason": "index_unavailable"}]
+    assert load_task(workspace["cfg"], second).state["projection"] == "queued"
 
 
 @pytest.mark.parametrize("command", [["ps", "--watch"], ["top"]])
@@ -1248,9 +1248,11 @@ def test_dashboard_failure_before_first_frame(tmp_path, monkeypatch, capsys, com
 def test_failed_task_copyable_hints_and_json_note(tmp_path, monkeypatch, capsys, selection):
     workspace = _setup_cli_workspace(tmp_path, monkeypatch)
     project = workspace["project_root"]
-    task_id = "lf-stab-01-mix-c-s233"
-    for tid in (task_id, "lf-stab-01-mix-c-s234"):
-        _submit_task(project, capsys, task_id=tid, name=tid, cmd=["true"])
+    generated = iter(["abcdef123450", "abcdef123451"])
+    monkeypatch.setattr("qqtools.plugins.qexp.runtime.submission_plan.new_task_id", lambda: next(generated))
+    task_id, _ = [
+        _submit_task(project, capsys, name=name, cmd=["true"])["task_ids"][0] for name in ("seed233", "seed234")
+    ]
     _mark_task_phase(workspace["cfg"], task_id, phase="failed")
     locator = ["-p", str(project)] if selection == "explicit" else []
     if selection == "cwd":
@@ -1320,8 +1322,7 @@ def test_logs_preserve_raw_stdout_with_redirection_and_pipe(tmp_path, monkeypatc
 
     workspace = _setup_cli_workspace(tmp_path, monkeypatch)
     cfg, project = workspace["cfg"], workspace["project_root"]
-    task_id = "lf-stab-logs"
-    _submit_task(project, capsys, task_id=task_id)
+    task_id = _submit_task(project, capsys)["task_ids"][0]
     attempt = _mark_task_phase(cfg, task_id, phase="failed")
     path = shared_attempt_log_path(cfg, task_id, attempt.attempt_id)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -1349,19 +1350,21 @@ def test_manifest_confirmation_keeps_group_and_bounds_ids(tmp_path, monkeypatch,
     directory = tmp_path / "batch\rworkspace"
     directory.mkdir()
     project = _setup_cli_workspace(directory, monkeypatch)["project_root"]
-    task_ids = [f"lf-stab-01-mix-c-{i:03d}" for i in range(task_count)]
+    keys = [f"lf-stab-01-mix-c-{i:03d}" for i in range(task_count)]
     manifest = project / "batch.json"
-    manifest.write_text(json.dumps({"tasks": [{"task_id": tid, "command": ["true"]} for tid in task_ids]}))
+    manifest.write_text(json.dumps({"tasks": [{"key": key, "command": ["true"]} for key in keys]}))
     code, output, _ = _run_cli(
         ["run", "-p", str(project), "--no-activate", "--group", "sweep", "-f", str(manifest)], capsys
     )
     assert code == 0
     assert f"Submitted {task_count} Task" in output and "Group: sweep" in output
-    for tid in task_ids[:8]:
-        assert tid in output
+    (operation_path,) = (project / ".qexp" / "operations" / "submissions").glob("*.json")
+    task_ids = json.loads(operation_path.read_text())["submission"]["resolved_context"]["task_ids"]
+    for key, task_id in zip(keys[:8], task_ids[:8], strict=True):
+        assert f"{key}: {task_id}" in output
     if task_count > 8:
         assert "… (+2 more)" in output
-        assert task_ids[-1] not in output
+        assert task_ids[-1] not in output and keys[-1] not in output
     assert output.count("Next:") == 1
     hint = next(line for line in output.splitlines() if line.startswith("Next:"))
     assert "$(printf " in hint and "\r" not in output
@@ -1383,8 +1386,7 @@ def test_details_on_resource_mutation_expands_confirmation(tmp_path, monkeypatch
 def test_why_without_logs_recommends_available_actions(tmp_path, monkeypatch, capsys, phase):
     workspace = _setup_cli_workspace(tmp_path, monkeypatch)
     monkeypatch.chdir(workspace["project_root"])
-    task_id = "task-without-logs"
-    _submit_task(workspace["project_root"], capsys, task_id=task_id)
+    task_id = _submit_task(workspace["project_root"], capsys)["task_ids"][0]
     attempt = _mark_task_phase(workspace["cfg"], task_id, phase=phase, with_attempt=phase == "failed")
     if attempt is not None:
         shared_attempt_log_path(workspace["cfg"], task_id, attempt.attempt_id).unlink()
@@ -1409,3 +1411,111 @@ def test_next_shell_command_preserves_project_path_and_task_operand():
     )
     assert completed.stdout.decode() == path
     assert shell_args.endswith("-- -task")
+
+
+def test_ps_all_charges_retry_reads_and_resumes_at_next_project(tmp_path, monkeypatch, capsys):
+    from qqtools.plugins.qexp.commands.summary import build_ps_summary
+    from qqtools.plugins.qexp.runtime.observation import dashboard
+
+    ws = _setup_cli_workspace(tmp_path, monkeypatch)
+    projects = [ws["project_root"]]
+    for name in ("proj2", "proj3"):
+        root = tmp_path / name
+        root.mkdir()
+        assert main(["project", "init", str(root)]) == 0
+        register_projects(ws["runtime_root"], [root])
+        projects.append(root)
+    capsys.readouterr()
+    for root in projects:
+        _submit_task(root, capsys)
+    cfg2 = load_root_config(projects[1] / ".qexp", machine_name="g1", runtime_root=ws["runtime_root"])
+    failed = _submit_task(projects[1], capsys)["task_ids"][0]
+    _mark_task_phase(cfg2, failed, phase="failed")
+    reads = []
+
+    def race(cfg, task_id):
+        task = load_task(cfg, task_id)
+        if cfg.project_root not in reads:
+            task.state["projection"] = "running"
+            save_task(cfg, task)
+        reads.append(cfg.project_root)
+        return task
+
+    monkeypatch.setattr(dashboard, "load_task", race)
+    page = build_ps_summary(ws["runtime"], all_projects=True, max_total_candidates=3, task_limit=2)
+    assert reads == [projects[0], projects[0], projects[1]]
+    assert [(p["observed_total"], p["reads_consumed"]) for p in page["projects"]] == [(1, 2), (1, 1)]
+    following = build_ps_summary(ws["runtime"], all_projects=True, cursor=page["next_cursor"])
+    assert [p["project_root"] for p in following["projects"]] == [str(projects[2])]
+    assert following["next_cursor"] is None
+
+
+def test_ps_json_distinguishes_unreadable_and_empty_dependencies(tmp_path, monkeypatch, capsys):
+    from qqtools.plugins.qexp.runtime.paths import task_path
+
+    ws = _setup_cli_workspace(tmp_path, monkeypatch)
+    cfg = ws["cfg"]
+    healthy, damaged = [_submit_task(ws["project_root"], capsys)["task_ids"][0] for _ in range(2)]
+    document = load_task(cfg, damaged).to_dict()
+    document["task"]["depends_on_task_ids"] = "unreadable"
+    atomic_replace(task_path(cfg.shared_root, damaged), document)
+    code, payload, err = _run_json(["ps", "-p", str(ws["project_root"])], capsys)
+    assert code == 0, err
+    rows = {row["task_id"]: row for row in payload["projects"][0]["tasks"]}
+    assert rows[damaged]["depends_on_task_ids"] is None
+    assert rows[healthy]["depends_on_task_ids"] == []
+
+
+@pytest.mark.parametrize("state", ["building", "degraded", "dirty", "absent", "active"])
+def test_ps_unknown_counts_are_visible_even_with_active_state(tmp_path, monkeypatch, capsys, state):
+    from qqtools.plugins.qexp import observer
+    from qqtools.plugins.qexp.runtime.observation import projection
+
+    ws = _setup_cli_workspace(tmp_path, monkeypatch)
+    cfg = ws["cfg"]
+    current = projection.read_state(cfg)
+    current["dirty"] = True
+    if state in {"building", "degraded"}:
+        current["state"] = state
+    projection.write_state(cfg, current)
+    if state == "absent":
+        projection.observation_path(cfg).rename(tmp_path / "offline-index")
+    if state == "active":
+        dirty = observer.read_dashboard_summary(cfg)
+        monkeypatch.setattr(
+            observer, "read_dashboard_summary", lambda *a, **kw: {**dirty, "observation_state": "active"}
+        )
+    code, result, _ = _run_json(["ps", "-p", str(cfg.project_root)], capsys)
+    project = result["projects"][0]
+    assert code == 0 and not project["counts_exact"] and project["status"] == "partial"
+    assert project["tasks"] == [] and project["counts"] == {}
+    code, output, _ = _run_cli(["ps", "-p", str(cfg.project_root)], capsys)
+    assert code == 0 and "counts unavailable" in output and "running=0" not in output
+
+
+@pytest.mark.parametrize(("age", "included"), [(None, False), ("30", True), ("30d", False)])
+def test_clean_selects_by_duration(tmp_path, monkeypatch, capsys, age, included):
+    from datetime import datetime, timedelta, timezone
+
+    from qqtools.plugins.qexp.runtime.paths import task_path
+    from qqtools.plugins.qexp.runtime.store import read_json
+
+    ws = _setup_cli_workspace(tmp_path, monkeypatch)
+    project = ws["project_root"]
+    task_id = _submit_task(project, capsys)["task_ids"][0]
+    _mark_task_phase(ws["cfg"], task_id, phase="failed")
+    path = task_path(ws["cfg"].shared_root, task_id)
+    record = read_json(path)
+    record["meta"]["updated_at"] = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
+    atomic_replace(path, record)
+    options = ["--older-than", age] if age else []
+    code, result, _ = _run_json(["admin", "clean", "-p", str(project), "--dry-run", *options], capsys)
+    assert code == 0 and result["candidates"] == ([task_id] if included else [])
+
+
+def test_project_init_rejects_ignored_locator_before_writing(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    requested = tmp_path / "other"
+    code, result, _ = _run_json(["project", "init", "-p", str(requested)], capsys)
+    assert code == 2 and result["error"]["code"] == "invalid_argument"
+    assert not (tmp_path / ".qexp").exists() and not requested.exists()

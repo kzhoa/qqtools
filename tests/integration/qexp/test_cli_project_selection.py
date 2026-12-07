@@ -142,10 +142,10 @@ def test_equal_common_duplicates_normalize_and_conflicting_duplicates_fail(tmp_p
 @pytest.mark.parametrize(
     ("section", "options"),
     [
-        ("lease", ["--ttl-seconds", "90"]),
-        ("progress", ["--interval-seconds", "45"]),
+        ("lease", ["--ttl", "90"]),
+        ("progress", ["--interval", "45"]),
         ("tmux", ["--enabled"]),
-        ("launch-handoff", ["--timeout-seconds", "20"]),
+        ("launch-handoff", ["--timeout", "20"]),
     ],
 )
 @pytest.mark.parametrize("action", ["set", "reset"])

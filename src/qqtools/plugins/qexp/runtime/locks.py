@@ -115,7 +115,7 @@ def _assert_writer_capabilities(cfg: object, *, require_narrow: bool) -> None:
     try:
         # This reads and validates the full required-capability set, not only
         # the capability used to select shared versus exclusive locking.
-        is_group_ready_members_root(cfg)
+        is_group_ready_members_root(cfg, require_current_writer=True)
     except FileNotFoundError:
         if not require_narrow:
             # The broad primitive also fences initialization of an empty root.

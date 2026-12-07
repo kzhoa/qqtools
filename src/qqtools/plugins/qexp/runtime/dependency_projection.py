@@ -418,8 +418,6 @@ def synchronize_task_edges(
     changed_prerequisites = set(old[1] if old else ()) | set(new[1] if new else ())
     if new is not None:
         changed_prerequisites.add(new[0])
-    if old is not None and new is None:
-        changed_prerequisites.add(old[0])
     for prerequisite_id in sorted(changed_prerequisites):
         try:
             record = _read_record(cfg, generation, prerequisite_id, storage=storage)

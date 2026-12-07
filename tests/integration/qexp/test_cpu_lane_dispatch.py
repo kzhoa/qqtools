@@ -78,7 +78,7 @@ def test_cpu_claim_race_does_not_consume_the_next_task_slot(tmp_path: Path, monk
         ["echo", "first"],
         requested_gpus=0,
         requested_cpus=1,
-        task_id="first",
+        task_id="frsta7930000",
         working_dir=working_directory,
     )
     expected = submit(
@@ -86,7 +86,7 @@ def test_cpu_claim_race_does_not_consume_the_next_task_slot(tmp_path: Path, monk
         ["echo", "second"],
         requested_gpus=0,
         requested_cpus=1,
-        task_id="second",
+        task_id="secnd1636000",
         working_dir=working_directory,
     )
     original_claim_task = claim_task

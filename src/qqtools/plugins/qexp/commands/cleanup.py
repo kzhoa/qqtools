@@ -415,7 +415,7 @@ def clean(
     *,
     task_id: str | None = None,
     group: str | None = None,
-    older_than_days: int = 30,
+    older_than_days: float = 30,
     limit: int = 100,
     dry_run: bool = False,
     max_work_items: int = 64,

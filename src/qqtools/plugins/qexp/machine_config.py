@@ -22,9 +22,9 @@ from .runtime.store import read_json
 MACHINE_AGENT_RUNTIME = "machine"
 
 
-def require_current_machine_metadata(cfg: RootConfig) -> None:
+def require_current_machine_metadata(shared_root: Path) -> None:
     """Direct operators to the bridge for the specific machine that requires migration."""
-    machines_root = cfg.shared_root / "machines"
+    machines_root = shared_root / "machines"
     for record_path in machines_root.glob("*/machine.json"):
         record = read_json(record_path)
         if record.get("machine", {}).get("agent_runtime") != MACHINE_AGENT_RUNTIME:
@@ -35,7 +35,7 @@ def require_current_machine_metadata(cfg: RootConfig) -> None:
                     "migrate",
                     "agent",
                     "--project",
-                    str(cfg.shared_root),
+                    str(shared_root),
                     "--machine",
                     record_path.parent.name,
                 ]
@@ -81,7 +81,7 @@ def init_shared_root(
     runtime_root = runtime_root or (Path.home() / ".qqtools" / "qexp-runtime" / project_id(shared_root) / machine_name)
     cfg = RootConfig(shared_root, shared_root.parent, machine_name, runtime_root)
     if read_schema_version(cfg) == SCHEMA_VERSION:
-        require_current_machine_metadata(cfg)
+        require_current_machine_metadata(cfg.shared_root)
     initialize_shared_root(cfg)
     ensure_machine_layout(cfg)
     save_machine_config(cfg, agent_mode=agent_mode)

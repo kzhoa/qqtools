@@ -74,9 +74,9 @@ def rewrite_cursor(token, **changes):
 
 def test_pages_equal_legacy_views_for_all_filter_shapes(tmp_path, monkeypatch):
     cfg = isolated_group(tmp_path, tail=0)
-    seed(cfg, ["task-1", "task-10", "task-2", "task-3", "task-4"])
-    change(cfg, "task-2", "running")
-    change(cfg, "task-4", "failed")
+    seed(cfg, ["task00000001", "task00000010", "task20000000", "task30000000", "task40000000"])
+    change(cfg, "task20000000", "running")
+    change(cfg, "task40000000", "failed")
     filters = [
         {},
         {"phase": "running"},
@@ -98,30 +98,30 @@ def test_pages_equal_legacy_views_for_all_filter_shapes(tmp_path, monkeypatch):
 
 def test_legacy_zero_negative_limits_and_empty_filters_preserved(tmp_path):
     cfg = isolated_group(tmp_path, tail=0)
-    seed(cfg, ["task-1", "task-10", "task-2"])
+    seed(cfg, ["task00000001", "task00000010", "task20000000"])
     assert observer.list_tasks(cfg, limit=0) == []
-    assert [x["task_id"] for x in observer.list_tasks(cfg, limit=-1)] == ["task-1", "task-10"]
-    assert [x["task_id"] for x in observer.list_tasks(cfg, limit=-2)] == ["task-1"]
+    assert [x["task_id"] for x in observer.list_tasks(cfg, limit=-1)] == ["task00000001", "task00000010"]
+    assert [x["task_id"] for x in observer.list_tasks(cfg, limit=-2)] == ["task00000001"]
     assert observer.list_tasks(cfg, phase="", group="") == observer.list_tasks(cfg)
 
 
 def test_live_chain_can_change_size_and_observe_changes_ahead(tmp_path):
     cfg = isolated_group(tmp_path, tail=0)
-    seed(cfg, ["a", "b", "c", "d"])
+    seed(cfg, ["a00000000000", "b00000000000", "c00000000000", "d00000000000"])
     first = observer.list_tasks_page(cfg, page_size=1, phase="queued")
-    assert first["items"][0]["task_id"] == "a"
-    change(cfg, "b", "failed")
-    change(cfg, "a", "failed")
-    change(cfg, "a", "queued")
+    assert first["items"][0]["task_id"] == "a00000000000"
+    change(cfg, "b00000000000", "failed")
+    change(cfg, "a00000000000", "failed")
+    change(cfg, "a00000000000", "queued")
     next_page = observer.list_tasks_page(cfg, page_size=10, phase="queued", cursor=first["next_cursor"])
-    assert [item["task_id"] for item in next_page["items"]] == ["c", "d"]
+    assert [item["task_id"] for item in next_page["items"]] == ["c00000000000", "d00000000000"]
     assert first["index_generation"] == next_page["index_generation"]
     assert next_page["next_cursor"] is None
 
 
 def test_cursor_binds_identity_filters_order_and_generation(tmp_path):
     cfg = isolated_group(tmp_path, tail=0)
-    seed(cfg, ["a", "b"])
+    seed(cfg, ["a00000000000", "b00000000000"])
     token = observer.list_tasks_page(cfg, page_size=1)["next_cursor"]
     for mutated in [
         "!",
@@ -156,7 +156,7 @@ def test_page_size_validation(tmp_path, size):
 
 def test_empty_budget_page_advances_past_stale_candidates(tmp_path):
     cfg = isolated_group(tmp_path, tail=0)
-    seed(cfg, ["z-live"])
+    seed(cfg, ["z00000000001"])
     state = projection.read_state(cfg)
     tree = IndexTree(projection.observation_path(cfg) / "generations" / state["generation"])
     for n in range(260):
@@ -166,14 +166,14 @@ def test_empty_budget_page_advances_past_stale_candidates(tmp_path):
     assert first["stop_reason"] == "budget_exhausted"
     assert first["next_cursor"] is not None
     second = observer.list_tasks_page(cfg, page_size=1, cursor=first["next_cursor"])
-    assert [item["task_id"] for item in second["items"]] == ["z-live"]
+    assert [item["task_id"] for item in second["items"]] == ["z00000000001"]
 
 
 def test_exact_name_filter_uses_sparse_bounded_pages_and_binds_cursor(tmp_path):
     cfg = isolated_group(tmp_path, tail=0)
-    seed(cfg, [*[f"a-{index:04d}" for index in range(260)], "z-match"])
-    with task_writer_lock(cfg, "z-match", "experiment"):
-        task = load_task(cfg, "z-match")
+    seed(cfg, [*[f"a{index:011d}" for index in range(260)], "z00000000002"])
+    with task_writer_lock(cfg, "z00000000002", "experiment"):
+        task = load_task(cfg, "z00000000002")
         task.name = "target"
         task.meta["revision"] += 1
         save_task(cfg, task)
@@ -186,7 +186,7 @@ def test_exact_name_filter_uses_sparse_bounded_pages_and_binds_cursor(tmp_path):
         observer.list_tasks_page(cfg, name="different", page_size=1, cursor=first["next_cursor"])
     assert error.value.code == "invalid_cursor"
     second = observer.list_tasks_page(cfg, name="target", page_size=1, cursor=first["next_cursor"])
-    assert [item["task_id"] for item in second["items"]] == ["z-match"]
+    assert [item["task_id"] for item in second["items"]] == ["z00000000002"]
     assert second["next_cursor"] is not None
     final = observer.list_tasks_page(cfg, name="target", page_size=1, cursor=second["next_cursor"])
     assert final["items"] == []
@@ -196,30 +196,30 @@ def test_exact_name_filter_uses_sparse_bounded_pages_and_binds_cursor(tmp_path):
 
 def test_publication_failure_preserves_truth_and_rebuilds_missing_entry(tmp_path, monkeypatch):
     cfg = isolated_group(tmp_path, tail=0)
-    seed(cfg, ["a"])
+    seed(cfg, ["a00000000000"])
 
     def fail(*args, **kwargs):
         raise OSError("injected index failure")
 
     with monkeypatch.context() as patch:
         patch.setattr(IndexTree, "add", fail)
-        change(cfg, "a", "succeeded")
-    assert load_task(cfg, "a").state["projection"] == "succeeded"
+        change(cfg, "a00000000000", "succeeded")
+    assert load_task(cfg, "a00000000000").state["projection"] == "succeeded"
     with pytest.raises(ObservationError) as error:
         observer.list_tasks_page(cfg, phase="succeeded")
     assert error.value.code == "index_unavailable"
     finish_build(cfg)
-    assert [item["task_id"] for item in pages(cfg, phase="succeeded")] == ["a"]
+    assert [item["task_id"] for item in pages(cfg, phase="succeeded")] == ["a00000000000"]
     assert pages(cfg, phase="queued") == []
 
 
 def test_query_detects_overlapping_publication(tmp_path, monkeypatch):
     cfg = isolated_group(tmp_path, tail=0)
-    seed(cfg, ["a", "b"])
+    seed(cfg, ["a00000000000", "b00000000000"])
     original = projection.check_read
 
     def race(*args, **kwargs):
-        change(cfg, "b", "failed")
+        change(cfg, "b00000000000", "failed")
         return original(*args, **kwargs)
 
     monkeypatch.setattr(projection, "check_read", race)
@@ -230,22 +230,22 @@ def test_query_detects_overlapping_publication(tmp_path, monkeypatch):
 
 def test_delete_retires_membership_and_recreate_keeps_generation(tmp_path):
     cfg = isolated_group(tmp_path, tail=0)
-    seed(cfg, ["a", "b"])
+    seed(cfg, ["a00000000000", "b00000000000"])
     initial = projection.read_state(cfg)["generation"]
-    old = load_task(cfg, "a")
-    with task_writer_lock(cfg, "a", "experiment"):
-        delete_task(cfg, "a")
-    assert [item["task_id"] for item in pages(cfg)] == ["b"]
-    with task_writer_lock(cfg, "a", "experiment"):
+    old = load_task(cfg, "a00000000000")
+    with task_writer_lock(cfg, "a00000000000", "experiment"):
+        delete_task(cfg, "a00000000000")
+    assert [item["task_id"] for item in pages(cfg)] == ["b00000000000"]
+    with task_writer_lock(cfg, "a00000000000", "experiment"):
         save_task(cfg, old)
-    assert [item["task_id"] for item in pages(cfg)] == ["a", "b"]
+    assert [item["task_id"] for item in pages(cfg)] == ["a00000000000", "b00000000000"]
     assert projection.read_state(cfg)["generation"] == initial
 
 
 def test_corrupt_truth_is_explicit_failure(tmp_path):
     cfg = isolated_group(tmp_path, tail=0)
-    seed(cfg, ["a"])
-    task_path(cfg.shared_root, "a").write_text("broken")
+    seed(cfg, ["a00000000000"])
+    task_path(cfg.shared_root, "a00000000000").write_text("broken")
     with pytest.raises(ObservationError) as error:
         observer.list_tasks_page(cfg)
     assert error.value.code == "index_unavailable"
@@ -255,7 +255,7 @@ def test_legacy_root_build_resumes_after_every_slice(tmp_path):
     import shutil
 
     cfg = isolated_group(tmp_path, tail=0)
-    seed(cfg, [f"task-{n:02d}" for n in range(12)])
+    seed(cfg, [f"task{n:08d}" for n in range(12)])
     schema_path = cfg.shared_root / "schema/version.json"
     schema = read_json(schema_path)
     schema["schema"]["required_capabilities"].remove("task-observation-v1")
@@ -271,20 +271,20 @@ def test_legacy_root_build_resumes_after_every_slice(tmp_path):
         finally:
             worker.close()
         if step == 5:
-            change(cfg, "task-10", "failed")
+            change(cfg, "task00000010", "failed")
         state = projection.read_state(cfg)
         if state and state["state"] == "active":
             break
     else:
         raise AssertionError(f"restartable build stalled: {state}")
     assert pages(cfg) == observer.list_tasks(cfg, limit=1000)
-    assert [item["task_id"] for item in pages(cfg, phase="failed")] == ["task-10"]
+    assert [item["task_id"] for item in pages(cfg, phase="failed")] == ["task00000010"]
 
 
 @pytest.mark.parametrize("cut", ["intent", "truth", "index"])
 def test_real_writer_death_never_serves_stale_negative(tmp_path, cut):
     cfg = isolated_group(tmp_path, tail=0)
-    seed(cfg, ["a"])
+    seed(cfg, ["a00000000000"])
     pid = os.fork()
     if pid == 0:
         original_write = projection.write_state
@@ -307,7 +307,7 @@ def test_real_writer_death_never_serves_stale_negative(tmp_path, cut):
 
         projection.write_state = killed_write
         IndexTree.add = killed_add
-        change(cfg, "a", "failed")
+        change(cfg, "a00000000000", "failed")
         os._exit(80)
     _, status = os.waitpid(pid, 0)
     assert os.waitstatus_to_exitcode(status) == 79
@@ -320,16 +320,16 @@ def test_real_writer_death_never_serves_stale_negative(tmp_path, cut):
 
 def test_dependency_views_keep_complete_live_fields(tmp_path):
     cfg = isolated_group(tmp_path, tail=0)
-    submit(cfg, ["true"], task_id="prerequisite", group="experiment")
-    submit(cfg, ["true"], task_id="dependent", group="experiment", depends_on_task_ids=["prerequisite"])
+    submit(cfg, ["true"], task_id="prereqst999b", group="experiment")
+    submit(cfg, ["true"], task_id="dependen7584", group="experiment", depends_on_task_ids=["prereqst999b"])
     assert pages(cfg) == observer.list_tasks(cfg, limit=1000)
-    change(cfg, "prerequisite", "succeeded")
+    change(cfg, "prereqst999b", "succeeded")
     assert pages(cfg) == observer.list_tasks(cfg, limit=1000)
 
 
 def test_repeated_repairs_reclaim_obsolete_generations(tmp_path):
     cfg = isolated_group(tmp_path, tail=0)
-    seed(cfg, [f"task-{n:02d}" for n in range(10)])
+    seed(cfg, [f"task{n:08d}" for n in range(10)])
     generations = projection.observation_path(cfg) / "generations"
     for _ in range(3):
         request_rebuild(cfg)
@@ -350,7 +350,7 @@ def test_repeated_repairs_reclaim_obsolete_generations(tmp_path):
 
 def test_missing_mandatory_catalog_is_unavailable(tmp_path):
     cfg = isolated_group(tmp_path, tail=0)
-    seed(cfg, ["a"])
+    seed(cfg, ["a00000000000"])
     state = projection.read_state(cfg)
     catalog = IndexTree(projection.observation_path(cfg) / "generations" / state["generation"] / "catalog")
     catalog.root_path.unlink()
@@ -361,7 +361,7 @@ def test_missing_mandatory_catalog_is_unavailable(tmp_path):
 
 def test_missing_known_partition_is_unavailable(tmp_path):
     cfg = isolated_group(tmp_path, tail=0)
-    seed(cfg, ["a"])
+    seed(cfg, ["a00000000000"])
     state = projection.read_state(cfg)
     partition = IndexTree(projection.observation_path(cfg) / "generations" / state["generation"], phase="queued")
     partition.root_path.unlink()
@@ -372,9 +372,9 @@ def test_missing_known_partition_is_unavailable(tmp_path):
 
 def test_degraded_source_does_not_churn_generations_until_explicit_repair(tmp_path):
     cfg = isolated_group(tmp_path, tail=0)
-    seed(cfg, ["a"])
-    original = read_json(task_path(cfg.shared_root, "a"))
-    task_path(cfg.shared_root, "a").write_text("broken")
+    seed(cfg, ["a00000000000"])
+    original = read_json(task_path(cfg.shared_root, "a00000000000"))
+    task_path(cfg.shared_root, "a00000000000").write_text("broken")
     request_rebuild(cfg)
     owner = ObservationMaintenance(cfg)
     try:
@@ -388,10 +388,10 @@ def test_degraded_source_does_not_churn_generations_until_explicit_repair(tmp_pa
         assert projection.read_state(cfg)["generation"] == generation
     finally:
         owner.close()
-    atomic_replace(task_path(cfg.shared_root, "a"), original)
+    atomic_replace(task_path(cfg.shared_root, "a00000000000"), original)
     request_rebuild(cfg)
     finish_build(cfg)
-    assert [item["task_id"] for item in pages(cfg)] == ["a"]
+    assert [item["task_id"] for item in pages(cfg)] == ["a00000000000"]
 
 
 def test_real_lifecycle_retry_cancel_and_cleanup_publish_pages(tmp_path):
@@ -400,7 +400,7 @@ def test_real_lifecycle_retry_cancel_and_cleanup_publish_pages(tmp_path):
     from qqtools.plugins.qexp.scheduler import claim_task, fail_attempt
 
     cfg = isolated_group(tmp_path, tail=0)
-    task = submit(cfg, ["true"], task_id="lifecycle", group="experiment")
+    task = submit(cfg, ["true"], task_id="fecycef31100", group="experiment")
     attempt = claim_task(cfg, task.task_id, [0])
     assert attempt is not None
     assert fail_attempt(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token, "test_failure")
@@ -421,7 +421,7 @@ def test_real_lifecycle_retry_cancel_and_cleanup_publish_pages(tmp_path):
 
 def test_obsolete_generation_symlink_never_deletes_external_data(tmp_path):
     cfg = isolated_group(tmp_path, tail=0)
-    seed(cfg, ["a"])
+    seed(cfg, ["a00000000000"])
     external = tmp_path / "external"
     external.mkdir()
     sentinel = external / "keep.json"
@@ -438,12 +438,12 @@ def test_obsolete_generation_symlink_never_deletes_external_data(tmp_path):
     finally:
         owner.close()
     assert sentinel.read_text() == "preserve"
-    assert [item["task_id"] for item in pages(cfg)] == ["a"]
+    assert [item["task_id"] for item in pages(cfg)] == ["a00000000000"]
 
 
 def test_corrupt_state_is_diagnosed_and_explicitly_rebuildable(tmp_path):
     cfg = isolated_group(tmp_path, tail=0)
-    seed(cfg, ["a"])
+    seed(cfg, ["a00000000000"])
     (projection.observation_path(cfg) / "state.json").write_text("invalid")
     assert projection.inspect_observation(cfg)["state"] == "degraded"
     with pytest.raises(ObservationError) as error:
@@ -451,7 +451,7 @@ def test_corrupt_state_is_diagnosed_and_explicitly_rebuildable(tmp_path):
     assert error.value.code == "index_unavailable"
     request_rebuild(cfg)
     finish_build(cfg)
-    assert [item["task_id"] for item in pages(cfg)] == ["a"]
+    assert [item["task_id"] for item in pages(cfg)] == ["a00000000000"]
 
 
 def test_capture_io_failure_is_not_end_of_directory(tmp_path, monkeypatch):
@@ -534,6 +534,9 @@ def test_observation_waits_for_completed_group_isolation(tmp_path, monkeypatch, 
     from qqtools.plugins.qexp.runtime.locks import schema_lock
 
     cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "runtime")
+    from tests.helpers.qexp_discovery import restore_pre_isolation_layout
+
+    restore_pre_isolation_layout(cfg)
     schema_path = cfg.shared_root / "schema/version.json"
     schema = read_json(schema_path)
     schema["schema"]["required_capabilities"].remove("task-observation-v1")
@@ -574,7 +577,7 @@ def test_observation_waits_for_completed_group_isolation(tmp_path, monkeypatch, 
 
 def test_publisher_finishing_before_maintenance_lock_does_not_restart_history(tmp_path, monkeypatch):
     cfg = isolated_group(tmp_path, tail=0)
-    seed(cfg, ["settled"])
+    seed(cfg, ["sett00000000"])
     before = finish_build(cfg)
     read_state = projection.read_state
     reads = 0
@@ -603,8 +606,8 @@ def test_shared_prerequisite_read_once_per_query(tmp_path, monkeypatch, indexed)
     from qqtools.plugins.qexp.runtime import dependencies
 
     cfg = isolated_group(tmp_path, tail=0)
-    parent = submit(cfg, ["true"], task_id="parent", group="experiment")
-    for key in ("child-a", "child-b"):
+    parent = submit(cfg, ["true"], task_id="parente47100", group="experiment")
+    for key in ("c0000000000a", "c0000000000b"):
         submit(cfg, ["true"], task_id=key, group="experiment", depends_on_task_ids=[parent.task_id])
     reads = []
     original = dependencies._load_gate_task
@@ -617,10 +620,10 @@ def test_shared_prerequisite_read_once_per_query(tmp_path, monkeypatch, indexed)
 
     def query():
         rows = observer.list_tasks_page(cfg)["items"] if indexed else observer.list_tasks(cfg)
-        return [row["dependency_state"] for row in rows if row["task_id"].startswith("child-")]
+        return [row["dependency_state"] for row in rows if row["task_id"].startswith("c0000")]
 
     assert query() == ["waiting", "waiting"]
-    assert reads == ["parent"]
-    change(cfg, "parent", "succeeded")
+    assert reads == ["parente47100"]
+    change(cfg, "parente47100", "succeeded")
     assert query() == ["ready", "ready"]
-    assert reads == ["parent", "parent"]
+    assert reads == ["parente47100", "parente47100"]

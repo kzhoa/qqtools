@@ -201,9 +201,17 @@ def get_machine_agent_status(
                 f"registration generation {eligibility.get('generation')!r} superseded this environment; "
                 "explicit takeover is required before this binding can dispatch or publish authoritative state."
             )
-            project["recovery_command"] = (
-                f"qexp --machine {shlex.quote(replacement_name)} "
-                f"--machine-runtime-root {shlex.quote(str(machine_runtime.root))} project register {shlex.quote(str(binding.shared_root))}"
+            project["recovery_command"] = shlex.join(
+                [
+                    "qexp",
+                    "--machine-runtime-root",
+                    str(machine_runtime.root),
+                    "project",
+                    "register",
+                    str(binding.shared_root),
+                    "--machine",
+                    replacement_name,
+                ]
             )
             project["recovery_note"] = (
                 f"The example logical name {replacement_name!r} is illustrative; verify its availability before use."

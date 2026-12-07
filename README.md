@@ -259,7 +259,7 @@ qexp notify show
 ```
 
 `run` accepts either an inline command or `-f MANIFEST`, derives a Task name when one is not
-provided, and supports dependency shortcuts such as `--after @last`. `ps` is a bounded summary;
+provided, and supports dependency shortcuts such as `--depends-on @last`. `ps` is a bounded summary;
 `top` is its continuous terminal view. `logs` writes application bytes to stdout, while qexp
 diagnostics use stderr. Finite commands accept `--format json` or `--json`; raw logs, `top`, and
 watch modes reject structured output. `show`, `ps`, and `why` accept `--details` for human-readable
@@ -400,7 +400,7 @@ while no active claim exists:
 
 ```bash
 qexp config show lease
-qexp config set lease --ttl-seconds 180 --renew-interval-seconds 10
+qexp config set lease --ttl 180 --renew-interval 10
 qexp admin check --project /path/to/project
 ```
 
@@ -438,7 +438,7 @@ qexp task list --name demo1 --page-size 50
 qexp logs TASK_ID -n 100
 qexp status
 qexp admin clean --project /path/to/project --task-id TASK_ID --dry-run
-qexp admin clean --project /path/to/project --older-than-days 30 --limit 100
+qexp admin clean --project /path/to/project --older-than 30d --limit 100
 ```
 
 Terminal notifications are disabled by default. After `qexp init --machine NAME` has initialized
@@ -506,13 +506,19 @@ defaults:
       mode: spillover
       fallback_machines: group
 tasks:
-  - command: [python, train.py]
+  - key: train
+    command: [python, train.py]
     tmux: true
-  - placement:
+  - depends_on_keys: [train]
+    placement:
       sharing:
         mode: private
     command: [python, control.py]
 ```
+
+Each submitted Task receives a 12-character random ID. Use `key` for a reference within
+this manifest, `name` for an experiment label, and `depends_on_task_ids` for prerequisites
+already submitted to this Project.
 
 Group membership is explicit: `group create` defaults to the current machine only when
 `--workers` is omitted, while an explicit list is exact. Either submission mode can create a
@@ -639,7 +645,7 @@ Tasks can trade freshness for lower local and shared filesystem write pressure:
 
 ```bash
 qexp config show progress
-qexp config set progress --interval-seconds 60
+qexp config set progress --interval 60
 qexp config show tmux
 qexp config set tmux --enabled
 ```

@@ -57,7 +57,7 @@ _ORDINARY_PROJECT_LEAVES = [
 
 _CONDITIONAL_PROJECT_LEAVES = [
     ["config", "show", "progress", "--format=json"],
-    ["config", "set", "progress", "--interval-seconds", "30", "--format=json"],
+    ["config", "set", "progress", "--interval", "30", "--format=json"],
     ["config", "reset", "progress", "--format=json"],
     ["notifications", "setup", "--scope", "project", "--format=json"],
     ["notifications", "show", "--scope", "project", "--format=json"],

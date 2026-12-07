@@ -164,7 +164,7 @@ def _finish_build(cfg, *, max_tasks: int = 64) -> dict:
 
 def test_build_backfills_legacy_task_and_activates_atomically(tmp_path: Path) -> None:
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
-    legacy = _make_legacy_task(cfg, "legacy-task")
+    legacy = _make_legacy_task(cfg, "000000000001")
     _reset_ready_index_for_legacy_build(cfg)
 
     record = _finish_build(cfg, max_tasks=1)
@@ -208,7 +208,7 @@ def test_build_advance_never_waits_for_schema_while_holding_ready_state_lock(
 ) -> None:
     """Regression for the former state -> schema lock-order inversion."""
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
-    _make_legacy_task(cfg, "deadlock-task")
+    _make_legacy_task(cfg, "000000000002")
     _reset_ready_index_for_legacy_build(cfg)
     begin_ready_index_build(cfg)
     from qqtools.plugins.qexp.runtime.ready import rebuild as ready_runtime
@@ -239,7 +239,7 @@ def test_build_advance_never_waits_for_schema_while_holding_ready_state_lock(
 def test_build_cursor_is_persistent_and_batch_bounded(tmp_path: Path) -> None:
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
     for index in range(3):
-        _make_legacy_task(cfg, f"legacy-{index}")
+        _make_legacy_task(cfg, f"{index:012d}")
     _reset_ready_index_for_legacy_build(cfg)
 
     first = advance_ready_index_build(cfg, max_tasks=2)
@@ -249,17 +249,17 @@ def test_build_cursor_is_persistent_and_batch_bounded(tmp_path: Path) -> None:
     assert first["build"]["processed"] == 2
     assert persisted["build"]["cursor"] == first["build"]["cursor"]
     assert _finish_build(cfg, max_tasks=2)["state"] == "active"
-    assert all(load_task(cfg, f"legacy-{index}").ready_generation == 1 for index in range(3))
+    assert all(load_task(cfg, f"{index:012d}").ready_generation == 1 for index in range(3))
 
 
 def test_task_created_during_build_is_covered_by_writer_protocol(tmp_path: Path) -> None:
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
-    _make_legacy_task(cfg, "legacy-task")
+    _make_legacy_task(cfg, "000000000001")
     _reset_ready_index_for_legacy_build(cfg)
     first = advance_ready_index_build(cfg, max_tasks=1)
     assert first["state"] == "building"
 
-    concurrent = submit(cfg, ["echo", "concurrent"], task_id="concurrent-task")
+    concurrent = submit(cfg, ["echo", "concurrent"], task_id="cncrrentba5e")
     record = _finish_build(cfg, max_tasks=1)
 
     assert record["state"] == "active"
@@ -272,7 +272,7 @@ def test_task_created_during_build_is_covered_by_writer_protocol(tmp_path: Path)
 
 def test_mixed_writer_is_rejected_before_task_mutation(tmp_path: Path) -> None:
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
-    task = submit(cfg, ["echo", "safe"], task_id="safe-task")
+    task = submit(cfg, ["echo", "safe"], task_id="safetask09eb")
     _finish_build(cfg)
     path = shared_paths(cfg.shared_root)["tasks"] / f"{task.task_id}.json"
     before = path.read_bytes()
@@ -287,21 +287,21 @@ def test_reinitialization_preserves_active_writer_gate(tmp_path: Path) -> None:
     root = tmp_path / ".qexp"
     runtime_root = tmp_path / "rt"
     cfg = init_shared_root(root, "gpu-1", runtime_root=runtime_root)
-    submit(cfg, ["echo", "first"], task_id="first-task")
+    submit(cfg, ["echo", "first"], task_id="frsttask19c9")
     _finish_build(cfg)
     schema_path = shared_paths(root)["schema"] / "version.json"
     original_schema = read_json(schema_path)
 
     cfg = init_shared_root(root, "gpu-1", runtime_root=runtime_root)
-    second = submit(cfg, ["echo", "second"], task_id="second-task")
+    second = submit(cfg, ["echo", "second"], task_id="secndtasc694")
 
     assert read_json(schema_path) == original_schema
-    assert load_task(cfg, second.task_id).task_id == "second-task"
+    assert load_task(cfg, second.task_id).task_id == "secndtasc694"
 
 
 def test_final_audit_rejects_non_list_catalog_partitions(tmp_path: Path) -> None:
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
-    task = submit(cfg, ["echo", "corrupt"], task_id="corrupt-task")
+    task = submit(cfg, ["echo", "corrupt"], task_id="crrpttas6ea4")
     _reset_ready_index_for_legacy_build(cfg)
     first = advance_ready_index_build(cfg, max_tasks=1)
     assert first["build"]["phase"] == "audit"
@@ -340,7 +340,7 @@ def test_next_marker_fail_closes_on_catalog_identity_and_capacity_corruption(
     expected_mismatch: str,
 ) -> None:
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
-    task = submit(cfg, ["echo", "catalog-corrupt"], task_id="catalog-corrupt-task")
+    task = submit(cfg, ["echo", "catalog-corrupt"], task_id="catagcrrbd9a")
     _finish_build(cfg)
     reference = _ready_reference(cfg, load_task(cfg, task.task_id))
     catalog_path = (
@@ -364,7 +364,7 @@ def test_next_marker_fail_closes_on_catalog_identity_and_capacity_corruption(
 
 def test_next_marker_catalog_diagnostic_reports_missing_and_unexpected_fields(tmp_path: Path) -> None:
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
-    task = submit(cfg, ["echo", "catalog-fields"], task_id="catalog-fields-task")
+    task = submit(cfg, ["echo", "catalog-fields"], task_id="catagfed0108")
     _finish_build(cfg)
     reference = _ready_reference(cfg, load_task(cfg, task.task_id))
     catalog_path = (
@@ -394,7 +394,7 @@ def test_catalog_invalid_partition_is_safe_during_next_marker_degradation(
     partition: str,
 ) -> None:
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
-    task = submit(cfg, ["echo", "partition-corrupt"], task_id="partition-corrupt-task")
+    task = submit(cfg, ["echo", "partition-corrupt"], task_id="parttncr66f3")
     _finish_build(cfg)
     reference = _ready_reference(cfg, load_task(cfg, task.task_id))
     catalog_path = (
@@ -435,7 +435,7 @@ def test_next_marker_fail_closes_on_partition_identity_and_capacity_corruption(
     expected_mismatch: str,
 ) -> None:
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
-    task = submit(cfg, ["echo", "partition-record-corrupt"], task_id="partition-record-corrupt-task")
+    task = submit(cfg, ["echo", "partition-record-corrupt"], task_id="parttnre7f2e")
     _finish_build(cfg)
     reference = _ready_reference(cfg, load_task(cfg, task.task_id))
     partition_path = (
@@ -457,7 +457,7 @@ def test_next_marker_fail_closes_on_partition_identity_and_capacity_corruption(
 
 def test_marker_identity_diagnostic_reports_only_observed_mismatches(tmp_path: Path) -> None:
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
-    task = submit(cfg, ["echo", "identity-corrupt"], task_id="identity-corrupt-task")
+    task = submit(cfg, ["echo", "identity-corrupt"], task_id="denttycr2faa")
     reference = _ready_reference(cfg, load_task(cfg, task.task_id))
     marker_path = (
         shared_paths(cfg.shared_root)["ready_home"] / cfg.machine_name / reference.partition / reference.marker_name
@@ -480,7 +480,7 @@ def test_marker_identity_diagnostic_reports_only_observed_mismatches(tmp_path: P
 
 def test_marker_identity_diagnostic_omits_unsafe_observed_value(tmp_path: Path) -> None:
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
-    task = submit(cfg, ["echo", "identity-unsafe"], task_id="identity-unsafe-task")
+    task = submit(cfg, ["echo", "identity-unsafe"], task_id="denttyns5ab9")
     reference = _ready_reference(cfg, load_task(cfg, task.task_id))
     marker_path = (
         shared_paths(cfg.shared_root)["ready_home"] / cfg.machine_name / reference.partition / reference.marker_name
@@ -499,7 +499,7 @@ def test_marker_identity_diagnostic_omits_unsafe_observed_value(tmp_path: Path) 
 
 def test_final_audit_rechecks_schema_writer_gate(tmp_path: Path) -> None:
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
-    submit(cfg, ["echo", "gate"], task_id="gate-task")
+    submit(cfg, ["echo", "gate"], task_id="gatetask37ed")
     _reset_ready_index_for_legacy_build(cfg)
     first = advance_ready_index_build(cfg, max_tasks=1)
     assert first["build"]["phase"] == "audit"
@@ -521,7 +521,7 @@ def test_final_audit_rechecks_schema_writer_gate(tmp_path: Path) -> None:
 
 def test_missing_referenced_partition_degrades_active_index(tmp_path: Path) -> None:
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
-    task = submit(cfg, ["echo", "missing"], task_id="missing-task")
+    task = submit(cfg, ["echo", "missing"], task_id="mssngtasf3ea")
     _finish_build(cfg)
     reference = _ready_reference(cfg, load_task(cfg, task.task_id))
     partition_path = (
@@ -537,7 +537,7 @@ def test_missing_referenced_partition_degrades_active_index(tmp_path: Path) -> N
 
 def test_partition_removal_recheck_avoids_false_degradation(tmp_path: Path) -> None:
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
-    task = submit(cfg, ["echo", "removed"], task_id="removed-task")
+    task = submit(cfg, ["echo", "removed"], task_id="remvedta28bb")
     _finish_build(cfg)
     reference = _ready_reference(cfg, load_task(cfg, task.task_id))
     from qqtools.plugins.qexp.scheduler import claim_task
@@ -577,7 +577,7 @@ def test_peek_partition_removal_recheck_avoids_false_degradation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
-    task = submit(cfg, ["echo", "removed"], task_id="removed-task")
+    task = submit(cfg, ["echo", "removed"], task_id="remvedta28bb")
     _finish_build(cfg)
     reference = _ready_reference(cfg, load_task(cfg, task.task_id))
     route_key = f"home.{cfg.machine_name}"
@@ -634,7 +634,7 @@ def test_peek_partition_removal_recheck_avoids_false_degradation(
 
 def test_recent_incompatible_agent_blocks_cutover(tmp_path: Path) -> None:
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
-    submit(cfg, ["echo", "queued"], task_id="queued-task")
+    submit(cfg, ["echo", "queued"], task_id="qeedtask2b3d")
     publish_machine_snapshots(
         cfg,
         instance_id="legacy-agent",
@@ -665,7 +665,7 @@ def test_recent_incompatible_agent_blocks_cutover(tmp_path: Path) -> None:
 
 def test_nonqueued_task_needs_no_marker_at_cutover(tmp_path: Path) -> None:
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
-    task = submit(cfg, ["echo", "running"], task_id="running-task")
+    task = submit(cfg, ["echo", "running"], task_id="rnnngtas4c62")
     from qqtools.plugins.qexp.scheduler import claim_task
 
     claim_task(cfg, task.task_id, [0])

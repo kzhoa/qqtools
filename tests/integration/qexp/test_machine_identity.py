@@ -51,19 +51,14 @@ def test_init_human_guides_fresh_setup_without_enrolling(tmp_path, monkeypatch, 
     assert str(runtime.root) in output
     assert "no project was registered" in output.lower()
     assert "no agent was started" in output.lower()
-    registration = next(line[line.index("qexp ") :] for line in output.splitlines() if "project register" in line)
-    assert shlex.split(registration) == [
+    command = next(line[6:] for line in output.splitlines() if line.startswith("Next: "))
+    assert shlex.split(command) == [
         "qexp",
         "--machine-runtime-root",
         str(runtime.root),
         "project",
-        "register",
-        str(project) if known_project else "PROJECT_PATH",
+        *(["register", str(project)] if known_project else ["init", "."]),
     ]
-    assert ("qexp project init" in output) is not known_project
-    if not known_project:
-        assert "Replace PROJECT_PATH" in output
-        assert "qexp project init PROJECT_PATH" in output
     assert _snapshot(project) == before
     assert runtime.load_registry()[1] == []
     assert not runtime.paths["pid"].exists()

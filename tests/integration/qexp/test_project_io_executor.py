@@ -1106,7 +1106,7 @@ def test_scheduler_quiescence_restarts_an_unfinished_census_after_revision_chang
             ["echo", "work"],
             requested_gpus=2,
             group="limited-group",
-            task_id=f"work-{index:03d}",
+            task_id=f"{index:012d}",
             working_dir=tmp_path,
         )
     repair_ready_index(cfg)
@@ -3630,11 +3630,11 @@ def test_dependency_scan_advances_dispatch_and_keeps_incomplete_probes_open(tmp_
     runtime = MachineRuntime(tmp_path / "machine")
     initialize_machine(runtime, "gpu-1")
     cfg, binding, revision = _registered(tmp_path, "dependency-scan", runtime)
-    parents = [submit(cfg, ["true"], task_id=f"z-parent-{idx}", working_dir=tmp_path) for idx in range(2)]
+    parents = [submit(cfg, ["true"], task_id=f"z{idx:011d}", working_dir=tmp_path) for idx in range(2)]
     child = submit(
-        cfg, ["true"], task_id="a-child", depends_on_task_ids=[p.task_id for p in parents], working_dir=tmp_path
+        cfg, ["true"], task_id="achd96f20000", depends_on_task_ids=[p.task_id for p in parents], working_dir=tmp_path
     )
-    other = submit(cfg, ["true"], task_id="b-independent", working_dir=tmp_path)
+    other = submit(cfg, ["true"], task_id="bndepend1399", working_dir=tmp_path)
     for parent in parents:
         parent.state.update(projection="succeeded", reason="completed")
         parent.meta["revision"] += 1

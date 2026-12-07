@@ -185,14 +185,14 @@ def test_group_retry_uses_complete_coverage_or_falls_back_without_duplicate_sele
     from tests.helpers.qexp_discovery import discover_group, isolated_group
 
     cfg = isolated_group(tmp_path, tail=0)
-    failed = submit(cfg, ["false"], task_id="failed", group="experiment")
-    running = submit(cfg, ["true"], task_id="running", group="experiment")
+    failed = submit(cfg, ["false"], task_id="faed5d280000", group="experiment")
+    running = submit(cfg, ["true"], task_id="rnnngc071000", group="experiment")
     for t, gpu in ((failed, 0), (running, 1)):
         att = claim_task(cfg, t.task_id, [gpu])
         assert att is not None
         if t is failed:
             assert fail_attempt(cfg, t.task_id, att.attempt_id, att.current_fencing_token, "failure")
-    unrelated = submit(cfg, ["true"], task_id="unrelated")
+    unrelated = submit(cfg, ["true"], task_id="nreatedc2700")
     # Populate unrelated Task files so the sparse Group takes the indexed path.
     for num in range(160):
         unrelated.task_id = f"unrelated-{num}"
@@ -204,7 +204,7 @@ def test_group_retry_uses_complete_coverage_or_falls_back_without_duplicate_sele
     if damage == "locator":
         (coverage.directory / "members" / "2.json").unlink()
     elif damage in ("symlink", "fifo"):
-        path = shared_paths(cfg.shared_root)["tasks"] / "failed.json"
+        path = shared_paths(cfg.shared_root)["tasks"] / "faed5d280000.json"
         target = path.rename(tmp_path / "parked-task.json")
         if damage == "symlink":
             path.symlink_to(target)
@@ -228,8 +228,8 @@ def test_group_retry_uses_complete_coverage_or_falls_back_without_duplicate_sele
     monkeypatch.setattr(group_commands, "iter_json", counted)
     monkeypatch.setattr(group_commands, "read_json", read)
     result = group_retry_failed(cfg, "experiment")
-    assert result["retried_task_ids"] == ([] if damage in ("symlink", "fifo") else ["failed"])
-    assert result["skipped"] == {"blocked": [], "orphaned": [], "other": ["running"]}
+    assert result["retried_task_ids"] == ([] if damage in ("symlink", "fifo") else ["faed5d280000"])
+    assert result["skipped"] == {"blocked": [], "orphaned": [], "other": ["rnnngc071000"]}
     assert len(scans) == int(damage == "locator")
 
 

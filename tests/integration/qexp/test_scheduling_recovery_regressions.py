@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+from unittest.mock import ANY
 
 import pytest
 
@@ -629,7 +630,7 @@ def test_blocked_orphan_with_missing_process_finalizes_and_releases_gpu(tmp_path
     )
     reconcile_running_tasks(cfg)
     stored = load_task(cfg, task.task_id)
-    assert stored.state == {"projection": "failed", "reason": "process_exited_without_status"}
+    assert stored.state == {"phase_changed_at": ANY, "projection": "failed", "reason": "process_exited_without_status"}
     assert reserved_gpu_ids(cfg.runtime_root) == set()
 
 

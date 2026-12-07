@@ -13,19 +13,20 @@ from typing import Any
 
 from ..activation import AgentActivationError, ensure_local_agent_active
 from ..agent.bindings import MachineRegistryError
-from ..agent.context import MACHINE_RUNTIME_ENV, ExecutionContext, default_machine_runtime_root
+from ..agent.context import MACHINE_RUNTIME_ENV, ExecutionContext, MachineRuntime, default_machine_runtime_root
 from ..agent.diagnostic_recovery import diagnostics_repair_command, read_scheduler_recovery
 from ..agent.helpers import _active_machine_identity
 from ..agent.identity import MachineRuntimeIdentityError
 from ..commands import task as task_commands
 from ..config_types import RootConfig
-from ..layout import load_context
-from ..manifest import UNSET, normalize_command_submission, parse_submission_manifest
+from ..layout import load_context, load_root_config
+from ..manifest import UNSET, normalize_command_submission, parse_submission_manifest, read_submission_manifest
 from ..project_resolution import resolve_submission_project
 from ..runtime.attempt_logs import AttemptLogAdmissionError
 from ..runtime.group_namespace import GroupNotPublished
 from ..runtime.paths import idempotency_path, submission_path
 from ..runtime.ready import ReadyMemberPublicationError, validate_failure_diagnostic
+from ..runtime.records import COMPACT_TASK_ID_PATTERN
 from ..runtime.store import read_json
 from ..runtime.submission import (
     IdempotencyConflict,
@@ -53,6 +54,25 @@ class SubmissionCommandError(Exception):
 
 class SubmissionInputError(ValueError):
     """A recognized submission invocation or manifest error."""
+
+
+def resolve_submission_dependencies(
+    selection: ProjectSelection, machine_runtime_root: str | Path | None, targets: list[str] | None
+) -> list[str]:
+    """Resolve CLI dependency shorthand before computing the submission digest."""
+    from ..agent.config import load_agent_config
+    from .errors import CliOperationalError, CliUsageError
+    from .target_resolver import resolve_target
+
+    if not targets or all(COMPACT_TASK_ID_PATTERN.fullmatch(target) for target in targets):
+        return list(targets or ())
+    runtime = MachineRuntime(machine_runtime_root)
+    try:
+        machine_name = load_agent_config(runtime, require_initialized=True).name
+        cfg = load_root_config(selection.control_root, machine_name=machine_name, runtime_root=runtime.root)
+        return [resolve_target(cfg, runtime.root, target, mode="write") for target in targets]
+    except (CliUsageError, CliOperationalError) as exc:
+        raise SubmissionInputError(str(exc)) from exc
 
 
 def _submission_group_file(request: SubmissionRequest) -> Path | None:
@@ -354,11 +374,10 @@ def _prepare_submission_request(
     mode, command = _submission_mode_from_args(args)
     args._submission_mode = mode
     command_only = {
-        "--task-id": "--task-id is only valid in command mode.",
         "--name": "--name is only valid in command mode.",
         "--depends-on": "--depends-on is only valid in command mode.",
         "--sharing": "--sharing is only valid in command mode.",
-        "--offer-after-seconds": "--offer-after-seconds is only valid in command mode.",
+        "--offer-after": "--offer-after is only valid in command mode.",
     }
     if mode == "file":
         for option, message in command_only.items():
@@ -377,6 +396,10 @@ def _prepare_submission_request(
         if not manifest_path.is_absolute():
             manifest_path = invocation_cwd / manifest_path
         manifest_path = manifest_path.resolve()
+    try:
+        document = read_submission_manifest(manifest_path) if manifest_path is not None else None
+    except (OSError, ValueError) as exc:
+        raise SubmissionInputError(str(exc)) from exc
     explicit_project = args.project if args.project is not None else getattr(args, "shared_root", None)
     environment_value = os.environ.get("QEXP_SHARED_ROOT")
     args._submission_resolution_started = True
@@ -404,14 +427,15 @@ def _prepare_submission_request(
                 command,
                 requested_gpus=1 if args.gpus is None else args.gpus,
                 requested_cpus=args.cpus,
-                task_id=args.task_id,
                 name=args.name,
                 group=args.group,
                 working_directory=args.cwd,
                 home_machine="current" if args.home_machine is None else args.home_machine,
                 sharing_mode="private" if args.sharing is None else args.sharing,
                 offer_after_seconds=args.offer_after_seconds,
-                depends_on_task_ids=[] if args.depends_on is None else args.depends_on,
+                depends_on_task_ids=resolve_submission_dependencies(
+                    selection, args.machine_runtime_root, args.depends_on
+                ),
                 tmux_override=args.tmux_override,
                 live_progress_override=args.live_progress_override,
                 invocation_cwd=invocation_cwd,
@@ -436,6 +460,7 @@ def _prepare_submission_request(
         try:
             result = parse_submission_manifest(
                 manifest_path,
+                document=document,
                 group_name=args.group if args.group is not None else UNSET,
                 tmux_override=(
                     args.tmux_override if _submission_option_supplied(raw_argv, "--tmux", "--no-tmux") else UNSET
@@ -627,5 +652,6 @@ def dispatch_submission(
                 "next_action": recovery.get("next_action") or diagnostics_repair_command(runtime),
             }
 
+    presentation["manifest_keys"] = [item.get("key") for item in request.normalized_specs]
     output = None if request.quiet else CliOutput(OutputKind.SUBMISSION, payload, presentation)
     return CommandOutcome(exit_code, output)

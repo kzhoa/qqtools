@@ -3,6 +3,7 @@ from __future__ import annotations
 import subprocess
 import time
 from pathlib import Path
+from unittest.mock import ANY
 
 import pytest
 
@@ -150,7 +151,11 @@ def test_termination_coordinator_commits_before_signaling_and_converges_capacity
                 lambda value: value[1:] == ("cancelled", child.returncode, "exited", 0),
             )
             terminal = load_task(cfg, task.task_id)
-            assert terminal.state == {"projection": "cancelled", "reason": "terminated_by_agent"}
+            assert terminal.state == {
+                "phase_changed_at": ANY,
+                "projection": "cancelled",
+                "reason": "terminated_by_agent",
+            }
             assert terminal.control["termination_result"] == "terminated"
             decisions = iter_json(paths["termination_decisions"] / attempt.attempt_id)
             assert len(decisions) == 1
@@ -406,7 +411,11 @@ def test_cancelled_null_result_with_runner_exit_restores_dispatch(
         assert dispatched_marker.exists()
         assert load_task(cfg, queued.task_id).attempt_control["current_attempt_number"] == 1
         assert not reservation_snapshot(runtime.root).active
-        assert load_task(cfg, task.task_id).state == {"projection": "cancelled", "reason": "terminated_by_agent"}
+        assert load_task(cfg, task.task_id).state == {
+            "phase_changed_at": ANY,
+            "projection": "cancelled",
+            "reason": "terminated_by_agent",
+        }
         assert read_json(attempt_path(cfg.shared_root, task.task_id, attempt.attempt_number)) == historical_attempt
         assert read_json(decision_file) == historical_decision
         released_image = released_path.read_bytes()
@@ -633,7 +642,11 @@ def test_converged_historical_termination_does_not_repeat_shared_work_or_block_s
         # Delegating the runner result must still publish shared terminal truth
         # after a crash between local completion and shared publication.
         _until(settle_exit, bool)
-        assert load_task(cfg, task.task_id).state == {"projection": "failed", "reason": "nonzero_exit"}
+        assert load_task(cfg, task.task_id).state == {
+            "phase_changed_at": ANY,
+            "projection": "failed",
+            "reason": "nonzero_exit",
+        }
     finally:
         coordinator.close()
         executor.shutdown()
@@ -795,6 +808,7 @@ def test_termination_coordinator_reconciles_exit_before_signal_record(
         )
         terminal = load_task(cfg, task.task_id)
         assert terminal.state == {
+            "phase_changed_at": ANY,
             "projection": "cancelled",
             "reason": "termination_process_already_exited",
         }

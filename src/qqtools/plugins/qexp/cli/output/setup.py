@@ -23,6 +23,7 @@ from .primitives import (
     _sequence,
     _table,
     _value,
+    format_action,
 )
 
 _RECOVERY_SUMMARIES = {
@@ -60,19 +61,12 @@ def _render_machine_init(result: Mapping[str, Any], presentation: Mapping[str, o
     lines.append("No Project was registered and no agent was started.")
     project = presentation.get("project_path")
     if isinstance(project, str):
-        lines.extend((f"Project: {encode_display_text(project)}", "Next, register this Project on the new runtime."))
+        lines.append(f"Project: {encode_display_text(project)}")
+        command = format_action(("--machine-runtime-root", root, "project", "register", project), presentation)
     else:
-        project = "PROJECT_PATH"
-        lines.extend(
-            (
-                "Replace PROJECT_PATH with the intended Project directory.",
-                "For a new Project, initialize it first:",
-                "  qexp project init PROJECT_PATH",
-                "Register the initialized Project on this runtime:",
-            )
-        )
-    command = shlex.join(("qexp", "--machine-runtime-root", root, "project", "register", project))
-    return "\n".join((*lines, f"  {command}"))
+        command = format_action(("--machine-runtime-root", root, "project", "init", "."), presentation)
+        lines.append("To initialize a new Project in the current directory:")
+    return "\n".join((*lines, f"Next: {command}"))
 
 
 def _render_project_operation(result: Mapping[str, Any], _presentation: Mapping[str, object]) -> str:
@@ -104,7 +98,12 @@ def _render_project_operation(result: Mapping[str, Any], _presentation: Mapping[
             ),
         )
     ]
-    if status == "partially_committed":
+    if action in {"project_initialized", "project_already_initialized"}:
+        scope = _presentation.get("machine_runtime_root")
+        prefix = ("--machine-runtime-root", str(scope)) if scope else ()
+        command = format_action((*prefix, "project", "register", str(result["shared_root"])), _presentation)
+        lines.append(f"Next: {command}")
+    elif status == "partially_committed":
         lines.append(
             "Next: retry the same project enable/disable command; the registry choice is already effective "
             "and retry repairs the inventory mirror."
@@ -206,6 +205,11 @@ def _render_project_register(result: Mapping[str, Any], _presentation: Mapping[s
     lines = [summary, table]
     if failed:
         lines.append("Next: qexp project register PATH")
+    elif len(projects) == 1 and projects[0].get("status") == "registered":
+        scope = _presentation.get("machine_runtime_root")
+        prefix = ("--machine-runtime-root", str(scope)) if scope else ()
+        command = format_action((*prefix, "ps", "--project", str(projects[0]["shared_root"])), _presentation)
+        lines.append(f"Next: {command}")
     return "\n".join(lines)
 
 

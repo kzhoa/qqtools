@@ -204,8 +204,8 @@ def test_normalized_leaf_help_matches_the_characterization_baseline() -> None:
     # argparse produces distinct stable normalized forms on Python 3.12 and the
     # standard Python 3.13 toolchain even though the parser definitions match.
     assert hashlib.sha256(text.encode()).hexdigest() in {
-        "6edcbfd59b58c8acf1f43422c8f933e9a9120ca5639c09bd4d2b3306f3187128",
-        "d9f272c0cd5ef0087e8852a3608fe4f965d77ad878dcaff19b2293c02a3b0af7",
+        "2e8b64201857b105696df55d4586b4f427e5e838dd72dcfbacad046f066dfce1",
+        "e18327c44a4823102487e74386db9ad15cf6dd5ec09045e1521b338a783067c0",
     }
 
 
@@ -348,7 +348,7 @@ def test_every_leaf_help_discloses_its_operational_contract() -> None:
     root = build_parser()
     for parser in _leaf_parsers(root):
         help_text = parser.format_help()
-        for heading in ("Scope:", "Prerequisite:", "Activation:", "Output:", "Example:"):
+        for heading in ("Scope:", "Prerequisite:", "Output:", "Example:"):
             assert heading in help_text, (parser.prog, heading)
         example = next(
             line.removeprefix("Example: ") for line in parser.epilog.splitlines() if line.startswith("Example: ")

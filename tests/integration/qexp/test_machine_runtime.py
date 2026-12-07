@@ -1119,7 +1119,7 @@ def test_machine_dispatch_continues_after_a_project_dispatch_error(
 def test_machine_cleanup_keeps_other_project_reservation_with_same_task_id(tmp_path: Path) -> None:
     first = init_shared_root(tmp_path / "first" / ".qexp", "gpu-1", runtime_root=tmp_path / "first-runtime")
     second = init_shared_root(tmp_path / "second" / ".qexp", "gpu-1", runtime_root=tmp_path / "second-runtime")
-    task_id = "shared-task-id"
+    task_id = "000000000001"
     first_task = submit(first, ["echo", "first"], task_id=task_id)
     second_task = submit(second, ["echo", "second"], task_id=task_id)
     runtime = MachineRuntime(tmp_path / "machine-runtime")
@@ -1127,7 +1127,7 @@ def test_machine_cleanup_keeps_other_project_reservation_with_same_task_id(tmp_p
     second_binding = runtime.add_binding(second.shared_root, second.machine_name)
     for cfg, task in ((first, first_task), (second, second_task)):
         task_data = read_json(cfg.shared_root / "tasks" / f"{task.task_id}.json")
-        task_data["task"]["state"] = {"projection": "failed", "reason": "test_failure"}
+        task_data["task"]["state"].update({"projection": "failed", "reason": "test_failure"})
         atomic_replace(cfg.shared_root / "tasks" / f"{task.task_id}.json", task_data)
     first_reservation = reserve(runtime.root, task_id, [0], project_id=first_binding.project_id)
     second_reservation = reserve(runtime.root, task_id, [1], project_id=second_binding.project_id)
@@ -1191,7 +1191,7 @@ def test_managed_clean_checks_project_local_process_blockers(tmp_path: Path) -> 
     task = submit(cfg, ["echo", "ok"])
     task_path = cfg.shared_root / "tasks" / f"{task.task_id}.json"
     task_data = read_json(task_path)
-    task_data["task"]["state"] = {"projection": "failed", "reason": "test_failure"}
+    task_data["task"]["state"].update({"projection": "failed", "reason": "test_failure"})
     atomic_replace(task_path, task_data)
     runtime = MachineRuntime(tmp_path / "machine-runtime")
     binding = runtime.add_binding(cfg.shared_root, cfg.machine_name)

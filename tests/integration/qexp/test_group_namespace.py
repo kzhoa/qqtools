@@ -45,28 +45,9 @@ def project(tmp_path):
 @pytest.fixture
 def before_move(project):
     """A retained namespace before the permanent recovery operation moves its directory."""
-    from shutil import rmtree
+    from tests.helpers.qexp_discovery import restore_pre_isolation_layout
 
-    from qqtools.plugins.qexp.runtime.group_discovery import activation, locator
-
-    root = project.shared_root
-    group_namespace.journal_path(root).unlink()
-    activation.activation_path(root).unlink()
-    rmtree(locator.group_service_root(root))
-    (root / "groups-v2/.authority-identity").unlink()
-    if (root / "groups").exists():
-        (root / "groups").rmdir()
-    (root / "groups-v2").rename(root / "groups")
-    path = root / "schema/version.json"
-    value = read_json(path)
-    caps = value["schema"]["required_capabilities"]
-    caps.remove("group-service-v1")
-    caps.remove("group-authority-v2")
-    value["schema"]["writer_capabilities"].remove("ready-v2")
-    atomic_replace(path, value)
-    projected, ready = state.read_state_record(project)
-    ready["writer_capability"] = "ready-v1"
-    state.commit_state_under_lock(root / "indexes/ready/state.json", projected, ready)
+    restore_pre_isolation_layout(project)
     return project
 
 

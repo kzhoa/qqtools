@@ -22,6 +22,7 @@ from qqtools.plugins.qexp.runtime.store import read_json
 from qqtools.plugins.qexp.runtime.submission import normalize_submission_request, semantic_digest
 from qqtools.plugins.qexp.runtime.submission_control import publish_submission
 from qqtools.plugins.qexp.scheduler import cancel_task
+from qqtools.plugins.qexp.task_live_progress import disabled_live_progress_selection
 from qqtools.plugins.qexp.task_observation import build_task_observation
 from tests.helpers.qexp import observation_scale
 from tests.helpers.qexp.observation_scale import build_observation
@@ -108,12 +109,12 @@ def retained_workload_history(request, monkeypatch, tmp_path):
 def seed_settled_history(cfg, count, mode):
     """Build quiescent Task, Submission ownership and observation truth together."""
     assert count > 0 and mode in {"bulk", "single"}
-    task = submit(cfg, ["true"], task_id="settled-history-000000")
+    task = submit(cfg, ["true"], task_id="000000000000")
     cancel_task(cfg, task.task_id)
     template = read_json(task_path(cfg.shared_root, task.task_id))
     old_source = submission_path(cfg.shared_root, task.submission_operation_id)
     source = read_json(old_source)
-    identifiers = [f"settled-history-{number:06d}" for number in range(count)]
+    identifiers = [f"{number:012d}" for number in range(count)]
     first_key = source["submission"]["idempotency_key"]
     for index, identifier in enumerate(identifiers):
         operation_id = "settled-history-bulk" if mode == "bulk" else identifier
@@ -145,6 +146,7 @@ def _write_operation(cfg, operation, operation_id, key, identifiers):
     context = submission["resolved_context"]
     template = context["task_specs"][0]
     context["task_ids"] = identifiers
+    operation["live_progress_selection"] = disabled_live_progress_selection(identifiers)
     context["task_specs"] = [dict(template, task_id=identifier) for identifier in identifiers]
     submission["operation_id"] = operation_id
     submission["idempotency_key"] = key

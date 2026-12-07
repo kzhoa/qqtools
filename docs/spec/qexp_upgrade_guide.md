@@ -19,6 +19,47 @@ Projects created with 1.3.35 start with a verified empty Attempt log inventory.
 Existing Projects acquire the writer fence and verify their historical Attempts
 through the upgrade coordinator.
 
+## Offline Task ID migration in 1.4.0
+
+After the 1.3.35 bridge completes, disable or unregister the target Project on
+each bound machine and drain its Tasks, claims, reservations and active operations.
+At the storage layer give the migration process exclusive write access to that
+Project. Keep that restriction in place across crashes and restarts. Other
+Projects can continue serving work.
+
+Run the following with the 1.4.0 installation. The first command inspects the
+Project. The second confirms the drain and storage restriction and applies the
+cutover. After interruption, repeat the second command with the same Project.
+
+```sh
+python -m qqtools.plugins.qexp.task_id_migration --project PATH --dry-run
+python -m qqtools.plugins.qexp.task_id_migration --project PATH --exclusive-storage --machines-drained
+```
+
+Before installing the Task ID migration fence, dry-run and apply validate stored Submission
+Task observation settings against the ordered Task IDs. Errors identify the source record.
+
+Dry-run and apply check the progress snapshots of Tasks that need renaming before
+installing the migration fence. If either reports an invalid snapshot, correct the
+reported file and repeat the dry-run. A historical orphaned Attempt can migrate
+after retry has fenced its ownership. An unresolved orphan still blocks cutover.
+
+After completion, restore storage access and register or enable the Project on
+upgraded machines. Look up renamed Tasks in
+`.qexp/upgrades/task-id-v140/rename_map.json`. Existing compact IDs retain
+their values. Each renamed Task with an empty name acquires its old ID as its
+name. Update external scripts holding IDs. Submitting again with an old
+idempotency key creates new work. A machine's stale `@last` refreshes on its
+next submission.
+
+The cutover also backfills missing Task phase-change times from the last update
+(or creation time) and rebuilds the dashboard projection. A Project that already
+completed the compact-ID cutover uses the same command and offline prerequisites.
+This observation-only upgrade retains its Task IDs, rename map, Submission
+Operations and idempotency keys. The migrator reports `current` once both
+`compact_task_id_v1` and `task_observation_dashboard_v1` are present and the
+migration fence has cleared.
+
 ## Machine-local diagnostic history upgrade in 1.3.35
 
 Before installing 1.4.0 on a machine with an existing scheduler history index,
@@ -832,6 +873,11 @@ machine runtime is not at qexp's default location.
 
 | Previous command | Replacement |
 | --- | --- |
+| `run --after TARGET` | `run --depends-on TARGET` |
+| `cancel --queued` / `retry --failed` | `cancel @queued` / `retry @failed` |
+| Duration options ending in `-seconds` | Drop the suffix. Bare numbers still mean seconds. |
+| `admin clean --older-than-days N` | `admin clean --older-than Nd`. The default remains 30 days. |
+| Machine-wide commands with `-p PATH` | Remove the Project selector from the invocation, including global options before the command. |
 | `task logs ID` | `logs ID` |
 | `task attach ID` | `attach ID` |
 | `task share ID [--after D] [--with M]` | `task availability set ID --sharing spillover [--offer-after D] [--fallback-machines M]` |

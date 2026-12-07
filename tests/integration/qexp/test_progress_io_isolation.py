@@ -437,7 +437,7 @@ def test_progress_scan_reaches_directory_tail_across_65_binding_evictions(tmp_pa
     # Select the task from a real directory census instead of assuming that a
     # fixed random task name moves toward the tail as more names are inserted.
     for index in range(17):
-        replace_advisory_snapshot(context_root / f"tail-{index}-attempt-1.json", {})
+        replace_advisory_snapshot(context_root / f"{index:012d}-attempt-1.json", {})
 
     def directory_names():
         names = []

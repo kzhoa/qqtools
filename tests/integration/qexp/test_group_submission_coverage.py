@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from qqtools.plugins.qexp import batch_submit, init_shared_root
+from qqtools.plugins.qexp import batch_submit, init_shared_root, observer
 from qqtools.plugins.qexp.commands.group import create_group
 from qqtools.plugins.qexp.runtime import submission as submission_runtime
 from qqtools.plugins.qexp.runtime.paths import group_path, submission_path, task_path
@@ -20,7 +20,7 @@ def test_group_submission_stage_failure_retains_aborted_membership_plan(
     create_group(cfg, "exp")
     first_manifest = tmp_path / "first.yaml"
     first_manifest.write_text(
-        "tasks:\n  - task_id: a\n    command: [echo, a]\n  - task_id: b\n    command: [echo, b]\n",
+        "tasks:\n  - key: a\n    command: [echo, a]\n  - key: b\n    command: [echo, b]\n",
         encoding="utf-8",
     )
     prepared: list[str] = []
@@ -47,8 +47,10 @@ def test_group_submission_stage_failure_retains_aborted_membership_plan(
     operation = read_json(submission_path(cfg.shared_root, operation_id))["submission"]
     assert operation["state"] == "aborted"
     assert operation["commit_plan"]["group_membership_sequences"] == [1, 2]
-    assert not task_path(cfg.shared_root, "a").exists()
-    assert not task_path(cfg.shared_root, "b").exists()
+    for task_id in operation["resolved_context"]["task_ids"]:
+        assert not task_path(cfg.shared_root, task_id).exists()
+    summary = observer.read_dashboard_summary(cfg)
+    assert summary["counts_exact"] and sum(summary["phase_counts"].values()) == 0
     group = read_json(group_path(cfg.shared_root, "exp"))["group"]
     assert group["next_membership_sequence"] == 1
     assert group["pending_submission_commit"] is None
@@ -56,13 +58,13 @@ def test_group_submission_stage_failure_retains_aborted_membership_plan(
     monkeypatch.setattr(submission_runtime, "save_task", original_save_task)
     second_manifest = tmp_path / "second.yaml"
     second_manifest.write_text(
-        "tasks:\n  - task_id: c\n    command: [echo, c]\n  - task_id: d\n    command: [echo, d]\n",
+        "tasks:\n  - key: c\n    command: [echo, c]\n  - key: d\n    command: [echo, d]\n",
         encoding="utf-8",
     )
     second = batch_submit(cfg, second_manifest, group="exp")
 
     assert second.state == "committed"
-    assert [task.task_id for task in second] == ["c", "d"]
+    assert [task.spec.command[-1] for task in second] == ["c", "d"]
     assert [task.group_membership_sequence for task in second] == [1, 2]
     assert second.operation_id != operation_id
     second_operation = read_json(submission_path(cfg.shared_root, second.operation_id))["submission"]
@@ -82,7 +84,7 @@ def test_group_submission_finalizer_failure_reuses_committed_tasks_and_plan(
     create_group(cfg, "exp")
     manifest = tmp_path / "manifest.yaml"
     manifest.write_text(
-        "tasks:\n  - task_id: a\n    command: [echo, a]\n  - task_id: b\n    command: [echo, b]\n",
+        "tasks:\n  - key: a\n    command: [echo, a]\n  - key: b\n    command: [echo, b]\n",
         encoding="utf-8",
     )
     prepared: list[str] = []
@@ -111,9 +113,10 @@ def test_group_submission_finalizer_failure_reuses_committed_tasks_and_plan(
     operation_id = prepared[0]
     operation = read_json(submission_path(cfg.shared_root, operation_id))["submission"]
     assert operation["state"] == "committed"
-    assert operation["resolved_context"]["task_ids"] == ["a", "b"]
+    task_ids = operation["resolved_context"]["task_ids"]
+    assert len(task_ids) == 2
     assert operation["commit_plan"]["group_membership_sequences"] == [1, 2]
-    for task_id, sequence in zip(("a", "b"), (1, 2)):
+    for task_id, sequence in zip(task_ids, (1, 2), strict=True):
         task = load_task(cfg, task_id)
         assert task.submission_operation_id == operation_id
         assert task.group_membership_sequence == sequence
@@ -129,7 +132,7 @@ def test_group_submission_finalizer_failure_reuses_committed_tasks_and_plan(
         idempotency_key="retained-committed-batch",
     )
     assert reissued.operation_id == operation_id
-    assert [task.task_id for task in reissued] == ["a", "b"]
+    assert [task.task_id for task in reissued] == task_ids
     assert [task.group_membership_sequence for task in reissued] == [1, 2]
     operation = read_json(submission_path(cfg.shared_root, operation_id))["submission"]
     assert operation["resolved_context"]["task_ids"] == [task.task_id for task in reissued]
@@ -148,7 +151,7 @@ def test_group_submission_finalizer_failure_reuses_committed_tasks_and_plan(
         idempotency_key="retained-committed-batch",
     )
     assert repeated.operation_id == operation_id
-    assert [task.task_id for task in repeated] == ["a", "b"]
+    assert [task.task_id for task in repeated] == task_ids
     assert [task.group_membership_sequence for task in repeated] == [1, 2]
     assert sorted((cfg.shared_root / "tasks").glob("*.json")) == task_paths
     group = read_json(group_path(cfg.shared_root, "exp"))["group"]

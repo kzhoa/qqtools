@@ -31,7 +31,7 @@ from ..commands.summary import build_ps_summary, build_task_why
 from ..config_types import RootConfig
 from ..gpu_policy import parse_gpu_id_list, reset_gpu_policy, set_gpu_policy, show_gpu_policy
 from ..layout import is_cpu_lane_root, load_context, project_id
-from ..manifest import UNSET, normalize_command_submission, parse_submission_manifest
+from ..manifest import UNSET, normalize_command_submission, parse_submission_manifest, read_submission_manifest
 from ..project_resolution import resolve_submission_project
 from ..runtime.observation.api import ObservationError
 from ..runtime.paths import shared_paths
@@ -48,7 +48,7 @@ from .output import CliOutput, OutputKind, render
 from .output.primitives import _sanitize, format_action, task_action
 from .output.style import should_use_color
 from .project_presentation import implicit_project_directory
-from .submission import SubmissionInputError, dispatch_submission
+from .submission import SubmissionInputError, dispatch_submission, resolve_submission_dependencies
 from .target_resolver import PHASE_HANDLES, resolve_target
 
 PORCELAIN_LOCAL_HANDLERS = frozenset({"porcelain_gpus", "porcelain_cpus"})
@@ -165,11 +165,10 @@ def prepare_porcelain_run_request(
 
     if mode == "file":
         for value, option in (
-            (args.task_id, "--task-id"),
             (args.name, "-n/--name"),
-            (args.after, "--after"),
+            (args.depends_on, "--depends-on"),
             (args.sharing, "--sharing"),
-            (args.offer_after_seconds, "--offer-after-seconds"),
+            (args.offer_after_seconds, "--offer-after"),
         ):
             if value is not None:
                 raise SubmissionInputError(f"{option} is only valid in command mode.")
@@ -197,6 +196,10 @@ def prepare_porcelain_run_request(
             manifest_path = invocation_cwd / manifest_path
         manifest_path = manifest_path.resolve()
 
+    try:
+        document = read_submission_manifest(manifest_path) if manifest_path is not None else None
+    except (OSError, ValueError) as exc:
+        raise SubmissionInputError(str(exc)) from exc
     explicit_project = getattr(args, "project", None)
     environment_value = os.environ.get("QEXP_SHARED_ROOT")
     try:
@@ -226,21 +229,6 @@ def prepare_porcelain_run_request(
 
     if mode == "command":
         effective_name = args.name if args.name is not None else derive_task_name(command)
-        after_tokens = list(getattr(args, "after", None) or ())
-        resolved_deps: list[str] = []
-        if after_tokens:
-            from ..agent.config import load_agent_config
-            from ..layout import load_root_config
-
-            machine_name = load_agent_config(MachineRuntime(runtime_root), require_initialized=True).name
-            project_config = load_root_config(
-                selection.control_root, machine_name=machine_name, runtime_root=runtime_root
-            )
-            for token in after_tokens:
-                try:
-                    resolved_deps.append(resolve_target(project_config, runtime_root, token, mode="write"))
-                except (CliUsageError, CliOperationalError) as exc:
-                    raise SubmissionInputError(str(exc)) from exc
         if use_cpu_flag:
             from ..agent.config import load_agent_config
             from ..layout import load_root_config
@@ -268,14 +256,13 @@ def prepare_porcelain_run_request(
                 command,
                 requested_gpus=1 if requested_gpus is None else requested_gpus,
                 requested_cpus=requested_cpus,
-                task_id=args.task_id,
                 name=effective_name,
                 group=args.group,
                 working_directory=args.cwd,
                 home_machine="current" if args.home_machine is None else args.home_machine,
                 sharing_mode="private" if args.sharing is None else args.sharing,
                 offer_after_seconds=args.offer_after_seconds,
-                depends_on_task_ids=resolved_deps,
+                depends_on_task_ids=resolve_submission_dependencies(selection, runtime_root, args.depends_on),
                 tmux_override=args.tmux_override,
                 live_progress_override=args.live_progress_override,
                 invocation_cwd=invocation_cwd,
@@ -302,6 +289,7 @@ def prepare_porcelain_run_request(
         try:
             result = parse_submission_manifest(
                 manifest_path,
+                document=document,
                 group_name=args.group if args.group is not None else UNSET,
                 tmux_override=args.tmux_override if args.tmux_override is not None else UNSET,
                 live_progress_override=args.live_progress_override
@@ -644,7 +632,6 @@ def dispatch_porcelain_project(
             cfg,
             runtime.root,
             args.targets,
-            queued_only=bool(args.queued),
             all_active=bool(args.all),
         )
         if not frozen_targets:
@@ -680,7 +667,6 @@ def dispatch_porcelain_project(
             cfg,
             runtime.root,
             args.targets,
-            failed_only=bool(args.failed),
         )
         if not frozen_targets:
             payload = {

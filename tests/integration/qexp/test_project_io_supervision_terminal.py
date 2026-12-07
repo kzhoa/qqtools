@@ -3,6 +3,7 @@ from __future__ import annotations
 import time
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import ANY
 
 import pytest
 
@@ -700,7 +701,7 @@ def test_terminal_coordinator_completes_real_detached_orphan(
             ),
         )
         terminal = load_task(cfg, task.task_id)
-        assert terminal.state == {"projection": expected_phase, "reason": expected_reason}
+        assert terminal.state == {"phase_changed_at": ANY, "projection": expected_phase, "reason": expected_reason}
         assert terminal.control["termination_result"] == ("already_exited" if cancel_requested else None)
     finally:
         coordinator.close()

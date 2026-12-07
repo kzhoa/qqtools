@@ -518,6 +518,8 @@ def _mark_progress_unavailable(row: dict[str, Any], reason: str) -> None:
     row["progress_extended"] = dict(unavailable)
     row["progress_scoped"] = dict(unavailable)
     row["selected_progress_protocol_version"] = None
+    if "selected_progress" in row:
+        row["selected_progress"] = dict(unavailable)
 
 
 def _mark_changed(row: dict[str, Any], fields: set[str]) -> None:
@@ -615,6 +617,42 @@ def _enrich_one(
     return row
 
 
+def _enrich_rows(
+    cfg: Any,
+    tasks: Sequence[TaskRecord],
+    rows: Sequence[Mapping[str, Any]],
+    fields: set[str],
+    scheduling_observer: TaskSchedulingObserver | None,
+    *,
+    best_effort: bool = False,
+) -> list[dict[str, Any]]:
+    policies = observe_reporting_policies(cfg, tasks) if fields & (_PROGRESS_FIELDS | _SUMMARY_FIELDS) else {}
+    registrations = _ProgressRegistrations(cfg)
+    enriched = []
+    for task, row in zip(tasks, rows, strict=True):
+        try:
+            view = _enrich_one(
+                cfg, task, dict(row), fields, policies.get(task.task_id), scheduling_observer, registrations
+            )
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
+            if not best_effort:
+                raise
+            view = dict(row, created_at=None, started_at=None, finished_at=None, exit_code=None, selected_progress=None)
+            _mark_progress_unavailable(view, "read_failed")
+        enriched.append(view)
+    registrations.validate()
+    return enriched
+
+
+def enrich_dashboard_rows(
+    cfg: Any,
+    tasks: Sequence[TaskRecord],
+    rows: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Add summary evidence while the dashboard owns the Task revision recheck."""
+    return _enrich_rows(cfg, tasks, rows, {"summary"}, None, best_effort=True)
+
+
 def enrich_task_rows(
     cfg: Any,
     tasks: Sequence[TaskRecord],
@@ -625,18 +663,12 @@ def enrich_task_rows(
     selected = {field for field in fields if isinstance(field, str)}
     has_enrichment = bool(selected & _ENRICHED_FIELDS)
     needs_progress = bool(selected & (_PROGRESS_FIELDS | _SUMMARY_FIELDS))
-    policies = observe_reporting_policies(cfg, tasks) if needs_progress else {}
     scheduling_observer = TaskSchedulingObserver(cfg) if needs_progress else None
-    registrations = _ProgressRegistrations(cfg)
     signatures = [_task_signature(task) for task in tasks] if has_enrichment else []
-    enriched = [
-        _enrich_one(cfg, task, dict(row), selected, policies.get(task.task_id), scheduling_observer, registrations)
-        for task, row in zip(tasks, rows, strict=True)
-    ]
+    enriched = _enrich_rows(cfg, tasks, rows, selected, scheduling_observer)
     if not has_enrichment:
         return enriched
 
-    registrations.validate()
     # The final Task truth read fences each row after all advisory read checks.
     for task, row, signature in zip(tasks, enriched, signatures, strict=True):
         if _task_signature(load_task(cfg, task.task_id)) != signature:
@@ -647,4 +679,4 @@ def enrich_task_rows(
     return enriched
 
 
-__all__ = ["MAX_POLICY_BYTES", "enrich_task_rows", "observe_reporting_policies"]
+__all__ = ["MAX_POLICY_BYTES", "enrich_dashboard_rows", "enrich_task_rows", "observe_reporting_policies"]

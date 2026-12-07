@@ -15,8 +15,11 @@ from .runtime.locks import schema_lock
 from .runtime.paths import local_paths, machine_path, machine_registration_path, shared_log_path, shared_paths
 from .runtime.project_activation import _read_regular_json
 from .runtime.protocol_compatibility import (
+    COMPACT_TASK_ID_CAPABILITY,
     CPU_LANE_CAPABILITY,
     CURRENT_READY_WRITER_CAPABILITY,
+    DASHBOARD_CAPABILITY,
+    DASHBOARD_MIGRATION_FENCE,
     GROUP_AUTHORITY_CAPABILITY,
     GROUP_READY_MEMBERS_CAPABILITY,
     GROUP_SERVICE_CAPABILITY,
@@ -30,6 +33,7 @@ from .runtime.protocol_compatibility import (
     SUPPORTED_REQUIRED_CAPABILITIES,
     TASK_DEPENDENCIES_CAPABILITY,
     TASK_DEPENDENCIES_V2_CAPABILITY,
+    TASK_ID_MIGRATION_FENCE,
 )
 from .runtime.protocol_compatibility import LOCAL_RECOVERY_CAPABILITY as LOCAL_RECOVERY_CAPABILITY
 from .runtime.records import SCHEMA_VERSION, utc_now
@@ -121,14 +125,18 @@ def is_task_dependencies_root(cfg: RootConfig) -> bool:
     return TASK_DEPENDENCIES_CAPABILITY in capabilities
 
 
-def is_group_ready_members_root(cfg: RootConfig) -> bool:
+def is_group_ready_members_root(cfg: RootConfig, *, require_current_writer: bool = False) -> bool:
     """Return whether the root requires the Group ready-member projection."""
     capabilities = read_json(_schema_path(cfg)).get("schema", {}).get("required_capabilities")
+    if require_current_writer:
+        _require_offline_cutover(capabilities or [])
     if capabilities is None:
         return False
     if not isinstance(capabilities, list) or not all(isinstance(item, str) for item in capabilities):
         raise RuntimeError("qexp schema/version.json has malformed required capabilities.")
     unknown = sorted(set(capabilities) - SUPPORTED_REQUIRED_CAPABILITIES)
+    if isinstance(cfg, _OfflineTaskIdConfig) and unknown == [TASK_ID_MIGRATION_FENCE]:
+        unknown = []
     if unknown:
         raise RuntimeError(f"qexp root requires unsupported capabilities: {', '.join(unknown)}.")
     return GROUP_READY_MEMBERS_CAPABILITY in capabilities
@@ -260,6 +268,28 @@ def _require_bridge_completion(cfg: RootConfig, *, should_verify_attempt_logs: b
         raise RuntimeError(f"Project upgrade journal could not verify bridge completion ({exc}). {guidance}") from exc
 
 
+class _OfflineTaskIdConfig(RootConfig):
+    """Migration-only context for rebuilding Project truth under the persistent fence."""
+
+
+def require_offline_cutover(cfg: RootConfig) -> None:
+    _require_offline_cutover(read_json(_schema_path(cfg))["schema"].get("required_capabilities", []))
+
+
+def _require_offline_cutover(caps: list[str]) -> None:
+    if not isinstance(caps, list) or not all(isinstance(item, str) for item in caps):
+        raise RuntimeError("qexp schema/version.json has malformed required capabilities.")
+    for capability, fence in (
+        (COMPACT_TASK_ID_CAPABILITY, TASK_ID_MIGRATION_FENCE),
+        (DASHBOARD_CAPABILITY, DASHBOARD_MIGRATION_FENCE),
+    ):
+        if capability not in caps or fence in caps:
+            raise RuntimeError(
+                f"Project requires offline Task ID migration ({fence if fence in caps else capability}). "
+                "Run python -m qqtools.plugins.qexp.task_id_migration --project PATH --dry-run."
+            )
+
+
 def validate_root_contract(
     cfg: RootConfig, *, require_bridge_completion: bool = True, should_verify_attempt_logs: bool = True
 ) -> None:
@@ -338,6 +368,8 @@ def validate_root_contract(
         raise RuntimeError(f"qexp schema-6 root is incomplete; missing {missing_subdirs}.")
     if require_bridge_completion:
         _require_bridge_completion(cfg, should_verify_attempt_logs=should_verify_attempt_logs)
+    if not isinstance(cfg, _OfflineTaskIdConfig):
+        require_offline_cutover(cfg)
 
 
 def ensure_shared_layout(cfg: RootConfig) -> None:
@@ -432,6 +464,8 @@ def initialize_shared_root(cfg: RootConfig) -> None:
                     "minimum_reader_version": SCHEMA_VERSION,
                     "created_at": intent["created_at"],
                     "required_capabilities": [
+                        COMPACT_TASK_ID_CAPABILITY,
+                        DASHBOARD_CAPABILITY,
                         CPU_LANE_CAPABILITY,
                         TASK_DEPENDENCIES_CAPABILITY,
                         TASK_DEPENDENCIES_V2_CAPABILITY,
@@ -546,6 +580,8 @@ def load_root_config(
     )
     if require_initialized:
         validate_root_contract(cfg, require_bridge_completion=require_bridge_completion)
+    elif read_schema_version(cfg) == SCHEMA_VERSION and pending_initialization(cfg) is None:
+        require_offline_cutover(cfg)
     return cfg
 
 

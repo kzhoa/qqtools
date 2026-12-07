@@ -40,7 +40,7 @@ def _task(task_id: str, *, projection: str = "queued") -> TaskRecord:
                     "fallback_machines": [],
                 },
                 "placement_runtime": {"queue_scope": "home", "offer_clock_evidence": None},
-                "state": {"projection": projection, "reason": None},
+                "state": {"phase_changed_at": "2026-09-15T00:00:00Z", "projection": projection, "reason": None},
                 "control": {"cleanup_operation_id": None, "cleanup_state": None},
                 "attempt_control": {
                     "next_attempt_number": 1,

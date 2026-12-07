@@ -27,13 +27,13 @@ def _metadata(cfg, task):
 
 def test_single_override_is_durable_idempotent_and_outside_task_spec(tmp_path: Path):
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
-    first = submit(cfg, ["echo", "ok"], task_id="visible", tmux_override=True, idempotency_key="same")
-    second = submit(cfg, ["echo", "ok"], task_id="visible", tmux_override=True, idempotency_key="same")
+    first = submit(cfg, ["echo", "ok"], task_id="vsbed42e0000", tmux_override=True, idempotency_key="same")
+    second = submit(cfg, ["echo", "ok"], task_id="vsbed42e0000", tmux_override=True, idempotency_key="same")
 
     assert second.task_id == first.task_id
     assert _metadata(cfg, first) == {
         "version": 1,
-        "tasks": [{"task_id": "visible", "tmux_override": True}],
+        "tasks": [{"task_id": "vsbed42e0000", "tmux_override": True}],
     }
     stored = read_json(task_path(cfg.shared_root, first.task_id))
     assert "tmux_override" not in stored["task"]["spec"]
@@ -41,17 +41,17 @@ def test_single_override_is_durable_idempotent_and_outside_task_spec(tmp_path: P
 
     before = stored
     with pytest.raises(IdempotencyConflict):
-        submit(cfg, ["echo", "ok"], task_id="visible", tmux_override=False, idempotency_key="same")
+        submit(cfg, ["echo", "ok"], task_id="vsbed42e0000", tmux_override=False, idempotency_key="same")
     assert read_json(task_path(cfg.shared_root, first.task_id)) == before
 
 
 def test_omitted_and_null_override_have_the_same_identity(tmp_path: Path):
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
-    first = submit(cfg, ["echo", "ok"], task_id="inherited", idempotency_key="same")
+    first = submit(cfg, ["echo", "ok"], task_id="nherted46b20", idempotency_key="same")
     second = submit(
         cfg,
         ["echo", "ok"],
-        task_id="inherited",
+        task_id="nherted46b20",
         tmux_override=None,
         idempotency_key="same",
     )
@@ -69,13 +69,13 @@ def test_batch_cli_override_wins_every_task_and_does_not_change_group(tmp_path: 
 defaults:
   tmux: false
 tasks:
-  - task_id: task-explicit-false
+  - key: task-explicit-false
     tmux: false
     command: [echo, one]
-  - task_id: task-cli-default
+  - key: task-cli-default
     tmux: null
     command: [echo, two]
-  - task_id: task-explicit-true
+  - key: task-explicit-true
     tmux: true
     command: [echo, three]
 """,
@@ -84,9 +84,9 @@ tasks:
 
     tasks = batch_submit(cfg, manifest, group="study", tmux_override=True)
     assert _metadata(cfg, tasks[0])["tasks"] == [
-        {"task_id": "task-explicit-false", "tmux_override": True},
-        {"task_id": "task-cli-default", "tmux_override": True},
-        {"task_id": "task-explicit-true", "tmux_override": True},
+        {"task_id": tasks[0].task_id, "tmux_override": True},
+        {"task_id": tasks[1].task_id, "tmux_override": True},
+        {"task_id": tasks[2].task_id, "tmux_override": True},
     ]
     group = read_json(group_path(cfg.shared_root, "study"))["group"]
     assert "tmux" not in group
@@ -106,8 +106,8 @@ def test_manifest_rejects_non_boolean_tmux_before_mutation(tmp_path: Path, value
 
 def test_explicit_override_bypasses_policy_and_inheritance_resamples_it(tmp_path: Path):
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
-    explicit = submit(cfg, ["echo", "explicit"], task_id="explicit", tmux_override=False)
-    inherited = submit(cfg, ["echo", "inherited"], task_id="inherited")
+    explicit = submit(cfg, ["echo", "explicit"], task_id="expct3b28000", tmux_override=False)
+    inherited = submit(cfg, ["echo", "inherited"], task_id="nherted46b20")
     set_tmux_policy(cfg, True)
 
     assert resolve_task_tmux_observation(cfg, explicit.task_id)["enabled"] is False
@@ -120,8 +120,8 @@ def test_explicit_override_bypasses_policy_and_inheritance_resamples_it(tmp_path
 
 def test_retry_retains_explicit_override_and_inherited_task_uses_current_policy(tmp_path: Path):
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
-    explicit = submit(cfg, ["echo", "explicit"], task_id="explicit-retry", tmux_override=True)
-    inherited = submit(cfg, ["echo", "inherited"], task_id="inherited-retry")
+    explicit = submit(cfg, ["echo", "explicit"], task_id="expctret7f8b", tmux_override=True)
+    inherited = submit(cfg, ["echo", "inherited"], task_id="nhertedrc7fd")
 
     for task in (explicit, inherited):
         attempt = claim_task(cfg, task.task_id, [0])
@@ -136,7 +136,7 @@ def test_retry_retains_explicit_override_and_inherited_task_uses_current_policy(
 
 def test_malformed_override_disables_without_falling_through_to_enabled_policy(tmp_path: Path):
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
-    task = submit(cfg, ["echo", "ok"], task_id="damaged", tmux_override=True)
+    task = submit(cfg, ["echo", "ok"], task_id="damaged41f00", tmux_override=True)
     set_tmux_policy(cfg, True)
     path = submission_path(cfg.shared_root, task.submission_operation_id)
     operation = read_json(path)
@@ -150,7 +150,7 @@ def test_malformed_override_disables_without_falling_through_to_enabled_policy(t
 
 def test_historical_operation_without_metadata_inherits(tmp_path: Path):
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
-    task = submit(cfg, ["echo", "ok"], task_id="historical")
+    task = submit(cfg, ["echo", "ok"], task_id="hstrcaf5db00")
     path = submission_path(cfg.shared_root, task.submission_operation_id)
     operation = read_json(path)
     del operation["task_observation"]
@@ -163,7 +163,7 @@ def test_historical_operation_without_metadata_inherits(tmp_path: Path):
 
 def test_historical_idempotency_digest_replays_only_as_inherit(tmp_path: Path):
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
-    task = submit(cfg, ["echo", "ok"], task_id="legacy-replay", idempotency_key="same")
+    task = submit(cfg, ["echo", "ok"], task_id="egacyrep6411", idempotency_key="same")
     path = submission_path(cfg.shared_root, task.submission_operation_id)
     operation = read_json(path)
     del operation["task_observation"]
@@ -171,7 +171,7 @@ def test_historical_idempotency_digest_replays_only_as_inherit(tmp_path: Path):
         "group": None,
         "tasks": [
             {
-                "task_id": "legacy-replay",
+                "task_id": "egacyrep6411",
                 "name": None,
                 "command": ["echo", "ok"],
                 "requested_gpus": 1,
@@ -191,7 +191,7 @@ def test_historical_idempotency_digest_replays_only_as_inherit(tmp_path: Path):
     ).hexdigest()
     atomic_replace(path, operation)
 
-    replayed = submit(cfg, ["echo", "ok"], task_id="legacy-replay", idempotency_key="same")
+    replayed = submit(cfg, ["echo", "ok"], task_id="egacyrep6411", idempotency_key="same")
     assert replayed.task_id == task.task_id
     with pytest.raises(IdempotencyConflict):
-        submit(cfg, ["echo", "ok"], task_id="legacy-replay", tmux_override=True, idempotency_key="same")
+        submit(cfg, ["echo", "ok"], task_id="egacyrep6411", tmux_override=True, idempotency_key="same")

@@ -1,11 +1,17 @@
 ---
 doc_type: spec
 status: active
-updated_at: 2026-11-19
+updated_at: 2026-12-07
 archived_at:
 ---
 
 # Compatibility Governance
+
+> **Operational level summary ([Operational compatibility gate](#operational-compatibility-gate)):**
+> Every persisted-format, runtime-protocol, or upgrade-path change must declare an operational level:
+> **L0** (hot compatible), **L1** (machine rolling — default ceiling for new `qexp` changes),
+> **L2** (coordinated agent stop, workloads keep running — requires evidence + owner approval), or
+> **L3** (workload drain — forbidden by default unless explicitly owner-authorized).
 
 ## Authority and scope
 
@@ -203,6 +209,12 @@ accept only this exact source/target exception, not general L3 migrations.
 Persisted recovery evidence is retained. Post-start migration slice latency is
 measured separately from operator-controlled downtime. Other migration items
 retain the existing L0/L1/L2 and workload-continuity requirements.
+
+The owner authorized L3 for QQTOOLS-COMPAT-0029, the 1.3.35 to 1.4.0 offline
+Task ID conversion. The administrator drains every binding of the target
+Project and enforces exclusive write access at the storage layer until the
+cutover finishes. Other Projects continue independently. The online migration
+coordinator retains its existing operational limits.
 
 Operator coordination level and service continuity are separate contracts. Verification must cover
 admission/scheduling interruption scope, terminal reconciliation behavior, and the recorded

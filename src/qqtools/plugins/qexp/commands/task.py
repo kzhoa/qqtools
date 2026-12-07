@@ -145,13 +145,13 @@ def batch_submit(
     on_prepared: Callable[[str, str], None] | None = None,
 ) -> RuntimeSubmissionResult:
     validate_tmux_override(tmux_override)
-    validate_root_contract(cfg)
     group_name = validate_group_name(group)
     manifest = parse_submission_manifest(
         Path(manifest_path),
         group_name=group_name if group_name is not None else UNSET,
         tmux_override=tmux_override if tmux_override is not None else UNSET,
     )
+    validate_root_contract(cfg)
     return submit_specs(
         cfg,
         list(manifest.specs),

@@ -70,7 +70,7 @@ def register_project(
             f"qexp registration preflight failed for installed qqtools {__version__}: {exc} "
             "Install a supported qqtools version before registering this project."
         ) from exc
-    require_current_machine_metadata(cfg)
+    require_current_machine_metadata(cfg.shared_root)
     previous = machine_runtime.matching_binding(cfg)
     binding, is_added = machine_runtime.ensure_binding(
         shared_root,

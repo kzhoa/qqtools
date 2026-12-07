@@ -104,3 +104,31 @@ def finish_group_cancel(cfg, group, operation_id):
             return control
         reconcile_group_cancel_operations(cfg, group)
     raise AssertionError(f"Group cancellation did not complete: {control}")
+
+
+def restore_pre_isolation_layout(project):
+    """Recreate the retained Group layout before namespace activation."""
+    from shutil import rmtree
+
+    from qqtools.plugins.qexp.runtime import group_namespace
+    from qqtools.plugins.qexp.runtime.group_discovery import activation, locator
+    from qqtools.plugins.qexp.runtime.ready import state
+
+    root = project.shared_root
+    group_namespace.journal_path(root).unlink()
+    activation.activation_path(root).unlink()
+    rmtree(locator.group_service_root(root))
+    (root / "groups-v2/.authority-identity").unlink()
+    if (root / "groups").exists():
+        (root / "groups").rmdir()
+    (root / "groups-v2").rename(root / "groups")
+    path = root / "schema/version.json"
+    value = read_json(path)
+    caps = value["schema"]["required_capabilities"]
+    caps.remove("group-service-v1")
+    caps.remove("group-authority-v2")
+    value["schema"]["writer_capabilities"].remove("ready-v2")
+    atomic_replace(path, value)
+    projected, ready = state.read_state_record(project)
+    ready["writer_capability"] = "ready-v1"
+    state.commit_state_under_lock(root / "indexes/ready/state.json", projected, ready)

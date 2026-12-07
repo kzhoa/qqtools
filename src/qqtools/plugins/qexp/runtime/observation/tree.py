@@ -20,6 +20,7 @@ _MAX_NODE_BYTES = 64 * 1024
 _MAX_LEAF_KEYS = 128
 _MAX_CHILDREN = 65
 _MAX_TASK_ID_LENGTH = 250
+_RECENCY_PREFIX_LENGTH = 13
 
 _LEAF_FIELDS = frozenset({"version", "prefix", "keys"})
 _INTERNAL_FIELDS = frozenset({"version", "prefix", "children", "terminal"})
@@ -86,20 +87,16 @@ def partition_key(phase: str | None, group: str | None) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
-def _validate_task_id(value: str, label: str = "task_id") -> str:
-    if (
-        not isinstance(value, str)
-        or not 1 <= len(value) <= _MAX_TASK_ID_LENGTH
-        or TASK_ID_PATTERN.fullmatch(value) is None
-    ):
+def _validate_key(value: str, max_length: int, label: str = "task_id") -> str:
+    if not isinstance(value, str) or not 1 <= len(value) <= max_length or TASK_ID_PATTERN.fullmatch(value) is None:
         raise ValueError(
-            f"{label} must contain only letters, digits, '.', '_' and '-', and be 1..{_MAX_TASK_ID_LENGTH} characters."
+            f"{label} must contain only letters, digits, '.', '_' and '-', and be 1..{max_length} characters."
         )
     return value
 
 
-def _validate_prefix(value: str, label: str = "prefix", *, allow_empty: bool = True) -> str:
-    if not isinstance(value, str) or len(value) > _MAX_TASK_ID_LENGTH:
+def _validate_prefix(value: str, max_length: int, label: str = "prefix", *, allow_empty: bool = True) -> str:
+    if not isinstance(value, str) or len(value) > max_length:
         raise ValueError(f"{label} is not a valid Task-ID prefix.")
     if not value:
         if allow_empty:
@@ -137,11 +134,14 @@ def _no_duplicate_object_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 class IndexTree:
     """Persist an ordered radix tree for one observation filter partition."""
 
-    def __init__(self, base: Path, phase: str | None = None, group: str | None = None) -> None:
+    def __init__(
+        self, base: Path, phase: str | None = None, group: str | None = None, *, is_recency: bool = False
+    ) -> None:
         self._base = Path(base)
         self._phase = _partition_value(phase, "phase")
         self._group = _partition_value(group, "group")
         self._partition = self._base / "partitions" / partition_key(self._phase, self._group)
+        self._max_key_length = _MAX_TASK_ID_LENGTH + (_RECENCY_PREFIX_LENGTH if is_recency else 0)
 
     @staticmethod
     def partition_key(phase: str | None, group: str | None) -> str:
@@ -160,40 +160,42 @@ class IndexTree:
         if root is None:
             self._persist_node(_Node(prefix="", keys=()))
 
-    def add(self, task_id: str) -> None:
-        """Insert one Task ID, preserving unique lexical ordering."""
-        task_id = _validate_task_id(task_id)
+    def add(self, task_id: str) -> bool:
+        """Insert one key and report whether membership changed."""
+        task_id = _validate_key(task_id, self._max_key_length)
         self._ensure_partition_directory()
         root = self._load_root()
         if root is None:
             self._persist_node(_Node(prefix="", keys=(task_id,)))
-            return
-        self._add_at(root, task_id, depth=0)
+            return True
+        return self._add_at(root, task_id, depth=0)
 
-    def discard(self, task_id: str) -> None:
-        """Remove one Task ID when present and prune empty nodes."""
-        task_id = _validate_task_id(task_id)
+    def discard(self, task_id: str) -> bool:
+        """Remove one key when present and report whether membership changed."""
+        task_id = _validate_key(task_id, self._max_key_length)
         root = self._load_root()
         if root is None:
-            return
+            return False
         detached: list[str] = []
-        if self._discard_at(root, task_id, detached, depth=0):
+        was_removed, is_empty = self._discard_at(root, task_id, detached, depth=0)
+        if is_empty:
             self._persist_node(_Node(prefix="", keys=()))
         # The reachable tree no longer references these nodes. An interrupted
         # cleanup may leave orphans, but replay can still traverse the tree.
         for prefix in detached:
             if prefix:
                 self._unlink_node(prefix)
+        return was_removed
 
     def contains(self, task_id: str) -> bool:
         """Return whether a Task ID is present using direct bounded descent."""
-        task_id = _validate_task_id(task_id)
+        task_id = _validate_key(task_id, self._max_key_length)
         node = self._load_root()
         if node is None:
             return False
         depth = 0
         while True:
-            if depth > _MAX_TASK_ID_LENGTH + 1:
+            if depth > self._max_key_length + 1:
                 raise ValueError("observation index depth exceeds its bounded limit.")
             if node.is_leaf:
                 keys = node.keys or ()
@@ -219,7 +221,7 @@ class IndexTree:
     ) -> TreeBatch:
         """Return the next ordered IDs after ``after`` under explicit budgets."""
         if after is not None:
-            after = _validate_task_id(after, "after")
+            after = _validate_key(after, self._max_key_length, "after")
         _validate_limit(max_candidates, "max_candidates")
         _validate_limit(max_pages, "max_pages")
         _validate_limit(max_bytes, "max_bytes")
@@ -259,7 +261,7 @@ class IndexTree:
         max_bytes: int = 8 * 1024 * 1024,
     ) -> TreeBatch:
         """Return ordered Task IDs matching ``prefix`` under explicit read budgets."""
-        prefix = _validate_prefix(prefix, "prefix", allow_empty=False)
+        prefix = _validate_prefix(prefix, self._max_key_length, allow_empty=False)
         _validate_limit(max_candidates, "max_candidates")
         _validate_limit(max_pages, "max_pages")
         _validate_limit(max_bytes, "max_bytes")
@@ -302,7 +304,7 @@ class IndexTree:
         max_bytes: int,
         depth: int,
     ) -> bool:
-        if depth > _MAX_TASK_ID_LENGTH + 1:
+        if depth > self._max_key_length + 1:
             raise ValueError("observation index depth exceeds its bounded limit.")
         if not (node.prefix.startswith(prefix) or prefix.startswith(node.prefix)):
             return True
@@ -356,7 +358,7 @@ class IndexTree:
         max_bytes: int,
         depth: int,
     ) -> bool:
-        if depth > _MAX_TASK_ID_LENGTH + 1:
+        if depth > self._max_key_length + 1:
             raise ValueError("observation index depth exceeds its bounded limit.")
         if after is not None and not _prefix_may_have_keys(node.prefix, after):
             return True
@@ -397,7 +399,7 @@ class IndexTree:
         return True
 
     def _add_at(self, node: _Node, task_id: str, *, depth: int) -> bool:
-        if depth > _MAX_TASK_ID_LENGTH + 1:
+        if depth > self._max_key_length + 1:
             raise ValueError("observation index depth exceeds its bounded limit.")
         if node.is_leaf:
             keys = node.keys or ()
@@ -450,46 +452,47 @@ class IndexTree:
         self._persist_node(_Node(prefix=node.prefix, children=tuple(sorted(children)), terminal=bool(node.terminal)))
         return True
 
-    def _discard_at(self, node: _Node, task_id: str, detached: list[str], *, depth: int) -> bool:
-        """Return whether the parent must detach this node."""
-        if depth > _MAX_TASK_ID_LENGTH + 1:
+    def _discard_at(self, node: _Node, task_id: str, detached: list[str], *, depth: int) -> tuple[bool, bool]:
+        """Return whether the key was removed and whether the parent must detach this node."""
+        if depth > self._max_key_length + 1:
             raise ValueError("observation index depth exceeds its bounded limit.")
         if node.is_leaf:
             keys = node.keys or ()
             position = bisect_right(keys, task_id)
             if position == 0 or keys[position - 1] != task_id:
-                return False
+                return False, False
             remaining = keys[: position - 1] + keys[position:]
             if remaining:
                 self._persist_node(_Node(prefix=node.prefix, keys=remaining))
-                return False
+                return True, False
             detached.append(node.prefix)
-            return True
+            return True, True
 
         if task_id == node.prefix:
             if not node.terminal:
-                return False
+                return False, False
             children = node.children or ()
             if children:
                 self._persist_node(_Node(prefix=node.prefix, children=children, terminal=False))
-                return False
+                return True, False
             detached.append(node.prefix)
-            return True
+            return True, True
         if not task_id.startswith(node.prefix):
             raise ValueError("observation index prefix invariant is violated.")
 
         child_prefix = self._matching_child(node, task_id)
         if child_prefix is None or not task_id.startswith(child_prefix):
-            return False
+            return False, False
         child = self._load_required(child_prefix)
-        if not self._discard_at(child, task_id, detached, depth=depth + 1):
-            return False
+        was_removed, is_empty = self._discard_at(child, task_id, detached, depth=depth + 1)
+        if not is_empty:
+            return was_removed, False
         children = tuple(item for item in node.children or () if item != child_prefix)
         if children or node.terminal:
             self._persist_node(_Node(prefix=node.prefix, children=children, terminal=bool(node.terminal)))
-            return False
+            return True, False
         detached.append(node.prefix)
-        return True
+        return True, True
 
     def _matching_child(self, node: _Node, task_id: str) -> str | None:
         children = node.children or ()
@@ -637,7 +640,7 @@ class IndexTree:
         if type(value.get("version")) is not int or value["version"] != _VERSION:
             raise ValueError(f"invalid observation index node version at {path}.")
         prefix = value.get("prefix")
-        _validate_prefix(prefix)
+        _validate_prefix(prefix, self._max_key_length)
         if prefix != expected_prefix:
             raise ValueError(f"observation index node prefix does not match its path at {path}.")
 
@@ -647,7 +650,7 @@ class IndexTree:
                 raise ValueError(f"invalid observation index leaf keys at {path}.")
             normalized = tuple(keys)
             for key in normalized:
-                _validate_task_id(key, "index key")
+                _validate_key(key, self._max_key_length, "index key")
                 if not key.startswith(prefix):
                     raise ValueError(f"observation index key does not match its prefix at {path}.")
             if tuple(sorted(normalized)) != normalized or len(set(normalized)) != len(normalized):
@@ -664,7 +667,7 @@ class IndexTree:
             raise ValueError(f"the root observation index node cannot be terminal at {path}.")
         normalized_children = tuple(children)
         for child in normalized_children:
-            _validate_prefix(child, "child prefix", allow_empty=False)
+            _validate_prefix(child, self._max_key_length, "child prefix", allow_empty=False)
             if not child.startswith(prefix) or len(child) <= len(prefix):
                 raise ValueError(f"observation index child does not extend its parent at {path}.")
         if tuple(sorted(normalized_children)) != normalized_children or len(set(normalized_children)) != len(

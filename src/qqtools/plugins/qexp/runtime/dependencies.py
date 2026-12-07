@@ -50,15 +50,36 @@ def _load_dependency_task(
     return task_cache[task_id]
 
 
-def is_committed_submission_task(cfg: object, task: TaskRecord) -> bool:
+def is_committed_submission_task(cfg: object, task: TaskRecord, *, should_request_repair: bool = True) -> bool:
     """Return whether Task truth belongs to a durably committed submission."""
     operation_id = task.submission_operation_id
     if not operation_id:
         return False
     try:
-        return read_submission_state(cfg, operation_id) == "committed"
+        return read_submission_state(cfg, operation_id, should_request_repair=should_request_repair) == "committed"
     except (FileNotFoundError, KeyError, TypeError, ValueError):
         return False
+
+
+def _cleanup_pending(cfg: object, task: TaskRecord) -> bool:
+    return bool(
+        task.control.get("cleanup_operation_id")
+        or task.control.get("cleanup_state")
+        or operation_exists(cfg, "cleanup", task.task_id)
+    )
+
+
+def validate_external_dependencies(cfg: object, task_ids: set[str]) -> None:
+    """Check manifest external references against exact committed truth before freezing IDs."""
+    cache: dict[str, TaskRecord | None] = {}
+    for task_id in sorted(task_ids):
+        task = _load_dependency_task(cfg, task_id, cache)
+        if task is None:
+            raise ValueError(f"dependency Task {task_id!r} does not exist in this Project.")
+        if not is_committed_submission_task(cfg, task, should_request_repair=False):
+            raise ValueError(f"dependency Task {task_id!r} has not been committed by its submission.")
+        if _cleanup_pending(cfg, task):
+            raise ValueError(f"dependency Task {task_id!r} is being cleaned.")
 
 
 def _dependency_context(task: TaskRecord | None) -> str:
@@ -142,11 +163,7 @@ def validate_group_dependencies(
                 raise _edge_error(task, dependency_id, "has not been committed by its submission", dependency)
             if dependency_id == task.task_id:
                 raise _edge_error(task, dependency_id, "cannot be the downstream Task itself", dependency)
-            if (
-                dependency.control.get("cleanup_operation_id")
-                or dependency.control.get("cleanup_state")
-                or operation_exists(cfg, "cleanup", dependency_id)
-            ):
+            if _cleanup_pending(cfg, dependency):
                 raise _edge_error(task, dependency_id, "is being cleaned", dependency)
     _check_no_cycle(cfg, (task.task_id for task in candidates), task_cache)
 

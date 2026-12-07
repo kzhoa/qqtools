@@ -7,6 +7,7 @@ import json
 import math
 from contextlib import nullcontext
 from dataclasses import dataclass
+from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Mapping
@@ -22,13 +23,22 @@ from ..task_live_progress import (
     warn_live_progress_policy_unavailable,
 )
 from ..task_observation import build_task_observation, decode_task_observation, validate_tmux_override
-from .dependencies import normalize_dependency_ids
+from .dependencies import normalize_dependency_ids, validate_external_dependencies
 from .group_namespace import read_group, read_group_raw
 from .group_observation_policy import group_identity
 from .locks import group_lock
-from .paths import group_path, machine_path
+from .operation_store import operation_exists
+from .paths import group_path, machine_path, task_path
 from .ready.group_members import assert_group_ready_members_writable
-from .records import TaskSpec, new_id, normalize_group_record, validate_group_name, validate_identifier
+from .records import (
+    COMPACT_TASK_ID_PATTERN,
+    TaskSpec,
+    new_id,
+    new_task_id,
+    normalize_group_record,
+    validate_group_name,
+    validate_identifier,
+)
 from .store import read_json
 
 _SUBMISSION_STATES = frozenset({"preparing", "committing", "committed", "aborted", "blocked"})
@@ -118,6 +128,10 @@ def _canonical_specs(specs: list[Mapping[str, Any]]) -> tuple[Mapping[str, Any],
         else:
             item["live_progress"] = live_progress
         canonical.append(_freeze(item))
+    if any("key" in item or "depends_on_keys" in item for item in specs):
+        from ..manifest import validate_manifest_keys
+
+        validate_manifest_keys(specs)
     return tuple(canonical)
 
 
@@ -214,11 +228,24 @@ def _resolved_home(value: str | None, submitting_machine: str) -> str:
     return home
 
 
+def _allocate_task_id(cfg: Any, seen: set[str]) -> str:
+    for _ in range(9):
+        candidate = new_task_id()
+        if (
+            candidate not in seen
+            and not task_path(cfg.shared_root, candidate).exists()
+            and not operation_exists(cfg, "cleanup", candidate)
+        ):
+            return candidate
+    raise RuntimeError("Unable to allocate a unique Task ID after eight collision retries.")
+
+
 def _resolved_specs(
     specs: tuple[Mapping[str, Any], ...],
     submitting_machine: str,
     working_directory: str | None = None,
     *,
+    cfg: Any = None,
     allocate_task_ids: bool = True,
 ) -> list[dict[str, Any]]:
     if working_directory is None:
@@ -231,14 +258,14 @@ def _resolved_specs(
         if not isinstance(command, list) or not command or any(not isinstance(item, str) for item in command):
             raise ValueError("command must be a non-empty list of strings.")
         task_id = raw.get("task_id")
-        if task_id is None and allocate_task_ids:
-            task_id = new_id()
-        if task_id is not None:
-            validate_identifier(task_id, "task_id")
-        if task_id is not None and task_id in seen:
+        if task_id is None:
+            task_id = _allocate_task_id(cfg, seen) if allocate_task_ids else f"preview-{len(result)}"
+        validate_identifier(task_id, "task_id")
+        if raw.get("task_id") is not None and not COMPACT_TASK_ID_PATTERN.fullmatch(task_id):
+            raise ValueError("task_id must be a 12-character lowercase Crockford Base32 ID.")
+        if task_id in seen:
             raise ValueError(f"duplicate task_id {task_id!r} in submission.")
-        if task_id is not None:
-            seen.add(task_id)
+        seen.add(task_id)
         home_machine = _resolved_home(raw.get("home_machine"), submitting_machine)
         result.append(
             {
@@ -255,6 +282,25 @@ def _resolved_specs(
                 "depends_on_task_ids": normalize_dependency_ids(raw.get("depends_on_task_ids")),
                 "tmux_override": validate_tmux_override(raw.get("tmux_override")),
             }
+        )
+    key_ids = {raw["key"]: item["task_id"] for raw, item in zip(specs, result, strict=True) if "key" in raw}
+    explicit = {raw["task_id"]: i for i, raw in enumerate(specs) if raw.get("task_id") is not None}
+    external = {dep for item in result for dep in item["depends_on_task_ids"] if dep not in explicit}
+    validate_external_dependencies(cfg, external)
+    if not allocate_task_ids:
+        # Manifest-local edges have their own namespace. Preview labels are
+        # presentation metadata and cannot participate in Task identity lookups.
+        keys = {raw["key"]: i for i, raw in enumerate(specs) if "key" in raw}
+        graph = {
+            i: [keys[key] for key in raw.get("depends_on_keys", ())]
+            + [explicit[ref] for ref in item["depends_on_task_ids"] if ref in explicit]
+            for i, (raw, item) in enumerate(zip(specs, result, strict=True))
+        }
+        _topological_order(graph)
+        return result
+    for raw, item in zip(specs, result, strict=True):
+        item["depends_on_task_ids"] = sorted(
+            set(item["depends_on_task_ids"]).union(key_ids[key] for key in raw.get("depends_on_keys", ()))
         )
     return result
 
@@ -396,26 +442,18 @@ def _task_spec(item: Mapping[str, Any], *, is_canonical: bool) -> TaskSpec:
     )
 
 
-def _validate_planned_dependencies(specs: list[Mapping[str, Any]]) -> None:
-    """Reject deterministic dependency contradictions before any journal mutation."""
-    planned = {item["task_id"]: item for item in specs if item.get("task_id") is not None}
-    visiting: set[str] = set()
-    visited: set[str] = set()
+def task_staging_order(specs: list[Mapping[str, Any]]) -> tuple[int, ...]:
+    """Stage prerequisites first, keeping input indices for receipts and Group sequence numbers."""
+    indices = {item["task_id"]: i for i, item in enumerate(specs)}
+    graph = {i: [indices[ref] for ref in item["depends_on_task_ids"] if ref in indices] for i, item in enumerate(specs)}
+    return _topological_order(graph)
 
-    def visit(task_id: str) -> None:
-        if task_id in visiting:
-            raise ValueError("depends_on_task_ids creates a dependency cycle.")
-        if task_id in visited:
-            return
-        visiting.add(task_id)
-        for dependency_id in planned[task_id]["depends_on_task_ids"]:
-            if dependency_id in planned:
-                visit(dependency_id)
-        visiting.remove(task_id)
-        visited.add(task_id)
 
-    for task_id in planned:
-        visit(task_id)
+def _topological_order(graph: dict[int, list[int]]) -> tuple[int, ...]:
+    try:
+        return tuple(TopologicalSorter(graph).static_order())
+    except CycleError as exc:
+        raise ValueError("depends_on_task_ids creates a dependency cycle.") from exc
 
 
 @dataclass(frozen=True, slots=True)
@@ -431,6 +469,7 @@ class SubmissionPlan:
     target_group: str | None
     task_ids: tuple[str, ...]
     task_specs: tuple[Mapping[str, Any], ...]
+    staging_order: tuple[int, ...]
     tmux_overrides: tuple[bool | None, ...]
     create_group: bool
     group_precondition: Mapping[str, Any]
@@ -519,12 +558,13 @@ def _resolve_submission_plan(
         request.specs,
         submitting_machine,
         working_directory,
+        cfg=cfg,
         allocate_task_ids=allocate_task_ids,
     )
     for item in resolved:
         _task_spec(item, is_canonical=is_canonical)
     tmux_overrides = tuple(validate_tmux_override(item.pop("tmux_override", None)) for item in resolved)
-    _validate_planned_dependencies(resolved)
+    staging_order = task_staging_order(resolved) if allocate_task_ids else ()
     for machine in sorted({item["home_machine"] for item in resolved if item["home_machine"] != submitting_machine}):
         _validate_target_machine_record(cfg, machine)
 
@@ -665,6 +705,7 @@ def _resolve_submission_plan(
         target_group=request.group_name,
         task_ids=tuple(item["task_id"] for item in resolved),
         task_specs=tuple(resolved),
+        staging_order=staging_order,
         tmux_overrides=tmux_overrides,
         create_group=bool(request.group_name and not group_precondition["exists"]),
         group_precondition=group_precondition,
@@ -684,6 +725,7 @@ def _resolve_submission_plan(
         target_group=plan.target_group,
         task_ids=plan.task_ids,
         task_specs=plan.task_specs,
+        staging_order=plan.staging_order,
         tmux_overrides=plan.tmux_overrides,
         create_group=plan.create_group,
         group_precondition=plan.group_precondition,
@@ -948,7 +990,7 @@ def decode_submission_plan(operation: Mapping[str, Any]) -> SubmissionPlan:
         if item["task_id"] != task_ids[index]:
             raise RuntimeError("submission task_specs and task_ids disagree.")
         canonical_specs.append(item)
-    _validate_planned_dependencies(canonical_specs)
+    staging_order = task_staging_order(canonical_specs)
     if "task_observation" not in operation:
         tmux_overrides = tuple(None for _ in task_ids)
     else:
@@ -1042,6 +1084,7 @@ def decode_submission_plan(operation: Mapping[str, Any]) -> SubmissionPlan:
         target_group=target_group,
         task_ids=tuple(task_ids),
         task_specs=tuple(canonical_specs),
+        staging_order=staging_order,
         tmux_overrides=tmux_overrides,
         create_group=create_group,
         group_precondition=dict(precondition),

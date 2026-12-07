@@ -45,7 +45,7 @@ def _candidate(task: TaskRecord, task_id: str, dependencies: list[str]) -> TaskR
 
 def test_dependency_validation_reads_only_reachable_task_truth(tmp_path: Path) -> None:
     cfg = _group_config(tmp_path)
-    parent = submit(cfg, ["echo", "parent"], task_id="parent", group="experiment", working_dir=tmp_path)
+    parent = submit(cfg, ["echo", "parent"], task_id="parente47100", group="experiment", working_dir=tmp_path)
     unrelated = task_path(cfg.shared_root, "unrelated")
     unrelated.write_text("not json", encoding="utf-8")
 
@@ -68,11 +68,11 @@ def test_dependency_validation_reads_only_reachable_task_truth(tmp_path: Path) -
 
 def test_dependency_validation_detects_reachable_multi_hop_cycle(tmp_path: Path) -> None:
     cfg = _group_config(tmp_path)
-    tail = submit(cfg, ["echo", "tail"], task_id="tail", group="experiment", working_dir=tmp_path)
+    tail = submit(cfg, ["echo", "tail"], task_id="ta0c62000000", group="experiment", working_dir=tmp_path)
     middle = submit(
         cfg,
         ["echo", "middle"],
-        task_id="middle",
+        task_id="mddea4880000",
         group="experiment",
         working_dir=tmp_path,
         depends_on_task_ids=[tail.task_id],
@@ -87,7 +87,7 @@ def test_dependency_validation_detects_reachable_multi_hop_cycle(tmp_path: Path)
 
 def test_dependency_validation_rejects_mismatched_task_identity(tmp_path: Path) -> None:
     cfg = _group_config(tmp_path)
-    parent = submit(cfg, ["echo", "parent"], task_id="parent", group="experiment", working_dir=tmp_path)
+    parent = submit(cfg, ["echo", "parent"], task_id="parente47100", group="experiment", working_dir=tmp_path)
     atomic_replace(task_path(cfg.shared_root, "alias"), parent.to_dict())
     candidate = _candidate(parent, "candidate", ["alias"])
 
@@ -100,7 +100,7 @@ def test_dependency_validation_handles_large_relevant_closure_iteratively(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     cfg = _group_config(tmp_path)
-    seed = submit(cfg, ["echo", "seed"], task_id="seed", group="experiment", working_dir=tmp_path)
+    seed = submit(cfg, ["echo", "seed"], task_id="seed19b20000", group="experiment", working_dir=tmp_path)
     records = {
         f"node-{index:04d}": _candidate(
             seed,
@@ -128,11 +128,11 @@ def test_dependency_validation_handles_large_relevant_closure_iteratively(
 
 def test_dependency_gate_blocks_claim_and_reports_cancelled_parent(tmp_path: Path) -> None:
     cfg = _group_config(tmp_path)
-    parent = submit(cfg, ["echo", "parent"], task_id="parent", group="experiment", working_dir=tmp_path)
+    parent = submit(cfg, ["echo", "parent"], task_id="parente47100", group="experiment", working_dir=tmp_path)
     child = submit(
         cfg,
         ["echo", "child"],
-        task_id="child",
+        task_id="chdddc900000",
         group="experiment",
         working_dir=tmp_path,
         depends_on_task_ids=[parent.task_id],
@@ -150,8 +150,8 @@ def test_dependency_gate_blocks_claim_and_reports_cancelled_parent(tmp_path: Pat
 
 def test_batch_dependencies_are_checked_as_one_graph_and_edits_are_guarded(tmp_path: Path) -> None:
     cfg = _group_config(tmp_path)
-    parent = submit(cfg, ["echo", "parent"], task_id="parent", group="experiment", working_dir=tmp_path)
-    child = submit(cfg, ["echo", "child"], task_id="child", group="experiment", working_dir=tmp_path)
+    parent = submit(cfg, ["echo", "parent"], task_id="parente47100", group="experiment", working_dir=tmp_path)
+    child = submit(cfg, ["echo", "child"], task_id="chdddc900000", group="experiment", working_dir=tmp_path)
 
     updated = edit_dependencies(cfg, child.task_id, [parent.task_id], action="add")
     assert updated.depends_on_task_ids == [parent.task_id]
@@ -163,18 +163,18 @@ def test_batch_dependencies_are_checked_as_one_graph_and_edits_are_guarded(tmp_p
 
 def test_cleanup_refuses_task_retained_by_a_downstream_dependency(tmp_path: Path) -> None:
     cfg = _group_config(tmp_path)
-    parent = submit(cfg, ["echo", "parent"], task_id="parent", group="experiment", working_dir=tmp_path)
+    parent = submit(cfg, ["echo", "parent"], task_id="parente47100", group="experiment", working_dir=tmp_path)
     submit(
         cfg,
         ["echo", "child"],
-        task_id="child",
+        task_id="chdddc900000",
         group="experiment",
         working_dir=tmp_path,
         depends_on_task_ids=[parent.task_id],
     )
     cancel(cfg, parent.task_id)
 
-    with pytest.raises(ValueError, match="referenced by: child"):
+    with pytest.raises(ValueError, match="referenced by: chdddc900000"):
         clean(cfg, task_id=parent.task_id)
 
 
@@ -183,12 +183,12 @@ def test_dependency_submission_holds_group_lock_through_task_publication(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     cfg = _group_config(tmp_path)
-    parent = submit(cfg, ["echo", "parent"], task_id="parent", group="experiment", working_dir=tmp_path)
+    parent = submit(cfg, ["echo", "parent"], task_id="parente47100", group="experiment", working_dir=tmp_path)
     original_save = submission_runtime.save_task
     observed_locks: list[bool] = []
 
     def observe_save(cfg_value, task):
-        if task.task_id == "child":
+        if task.task_id == "chdddc900000":
             context = get_context("fork")
             receiving, sending = context.Pipe(duplex=False)
             process = context.Process(
@@ -207,7 +207,7 @@ def test_dependency_submission_holds_group_lock_through_task_publication(
     submit(
         cfg,
         ["echo", "child"],
-        task_id="child",
+        task_id="chdddc900000",
         group="experiment",
         working_dir=tmp_path,
         depends_on_task_ids=[parent.task_id],
@@ -233,7 +233,7 @@ def test_submission_callback_runs_outside_group_lock(tmp_path: Path) -> None:
 
     submission_runtime.submit_specs(
         cfg,
-        [{"task_id": "child", "command": ["echo", "child"], "depends_on_task_ids": []}],
+        [{"task_id": "chdddc900000", "command": ["echo", "child"], "depends_on_task_ids": []}],
         group_name="experiment",
         on_prepared=observe_callback,
     )
@@ -254,7 +254,7 @@ def test_dependency_rejection_precedes_callback(tmp_path: Path) -> None:
             cfg,
             [
                 {
-                    "task_id": "child",
+                    "task_id": "chdddc900000",
                     "command": ["echo", "child"],
                     "depends_on_task_ids": ["missing-parent"],
                 }
@@ -268,7 +268,7 @@ def test_dependency_rejection_precedes_callback(tmp_path: Path) -> None:
 
 def test_dependencies_are_rechecked_after_callback_mutation(tmp_path: Path) -> None:
     cfg = _group_config(tmp_path)
-    parent = submit(cfg, ["echo", "parent"], task_id="parent", group="experiment", working_dir=tmp_path)
+    parent = submit(cfg, ["echo", "parent"], task_id="parente47100", group="experiment", working_dir=tmp_path)
     callback_calls = 0
 
     def remove_parent(_operation_id: str, _key: str) -> None:
@@ -282,7 +282,7 @@ def test_dependencies_are_rechecked_after_callback_mutation(tmp_path: Path) -> N
             cfg,
             [
                 {
-                    "task_id": "child",
+                    "task_id": "chdddc900000",
                     "command": ["echo", "child"],
                     "depends_on_task_ids": [parent.task_id],
                 }
@@ -293,13 +293,13 @@ def test_dependencies_are_rechecked_after_callback_mutation(tmp_path: Path) -> N
 
     assert callback_calls == 1
     with pytest.raises(FileNotFoundError):
-        load_task(cfg, "child")
+        load_task(cfg, "chdddc900000")
 
 
 def test_dependency_edits_require_activated_dependency_capability(tmp_path: Path) -> None:
     cfg = _group_config(tmp_path)
-    parent = submit(cfg, ["echo", "parent"], task_id="parent", group="experiment", working_dir=tmp_path)
-    child = submit(cfg, ["echo", "child"], task_id="child", group="experiment", working_dir=tmp_path)
+    parent = submit(cfg, ["echo", "parent"], task_id="parente47100", group="experiment", working_dir=tmp_path)
+    child = submit(cfg, ["echo", "child"], task_id="chdddc900000", group="experiment", working_dir=tmp_path)
     schema_path = cfg.shared_root / "schema" / "version.json"
     schema = read_json(schema_path)
     schema["schema"]["required_capabilities"].remove("task-dependencies-v1")
@@ -311,7 +311,7 @@ def test_dependency_edits_require_activated_dependency_capability(tmp_path: Path
 
 def test_uncommitted_task_cannot_be_referenced_or_edited(tmp_path: Path) -> None:
     cfg = _group_config(tmp_path)
-    parent = submit(cfg, ["echo", "parent"], task_id="parent", group="experiment", working_dir=tmp_path)
+    parent = submit(cfg, ["echo", "parent"], task_id="parente47100", group="experiment", working_dir=tmp_path)
     operation_path = cfg.shared_root / "operations" / "submissions" / (f"{parent.submission_operation_id}.json")
     operation = read_json(operation_path)
     operation["submission"]["state"] = "committing"
@@ -321,7 +321,7 @@ def test_uncommitted_task_cannot_be_referenced_or_edited(tmp_path: Path) -> None
         submit(
             cfg,
             ["echo", "child"],
-            task_id="child",
+            task_id="chdddc900000",
             group="experiment",
             working_dir=tmp_path,
             depends_on_task_ids=[parent.task_id],
@@ -333,7 +333,7 @@ def test_uncommitted_task_cannot_be_referenced_or_edited(tmp_path: Path) -> None
 @pytest.fixture
 def dependency_replay(tmp_path: Path):
     cfg = _group_config(tmp_path)
-    specs = [{"task_id": "dependency-task", "command": ["echo", "dependency-task"], "depends_on_task_ids": []}]
+    specs = [{"task_id": "dependen969e", "command": ["echo", "dependency-task"], "depends_on_task_ids": []}]
     first = submission_runtime.submit_specs(cfg, specs, group_name="experiment", idempotency_key="replay-key")
     operation_path = cfg.shared_root / "operations" / "submissions" / f"{first.operation_id}.json"
     operation = read_json(operation_path)
@@ -358,9 +358,7 @@ def test_replay_rejects_conflicting_request_digest(dependency_replay):
     operation["submission"]["raw_request_digest"] = submission_runtime.semantic_digest(
         {
             "group": "experiment",
-            "tasks": [
-                {"task_id": "dependency-task", "command": ["echo", "dependency-task"], "home_machine": "current"}
-            ],
+            "tasks": [{"task_id": "dependen969e", "command": ["echo", "dependency-task"], "home_machine": "current"}],
             "worker_set": {},
         }
     )

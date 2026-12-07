@@ -1592,7 +1592,7 @@ old process, which is why ambiguous automatic retry remains forbidden.
 ### 12.1 `submit`
 
 ```bash
-qexp submit --task-id qm9-seed-1 --group qm9-study -- python train.py --seed 1
+qexp submit --name qm9-seed-1 --group qm9-study -- python train.py --seed 1
 qexp submit --home-machine gpu-b -- python train.py --seed 1
 qexp submit --file runs.yaml
 qexp submit --file runs.yaml --group qm9-study
@@ -1629,7 +1629,10 @@ Rules:
   valid current-generation Project machine record and does not require a Group
 - selecting a remote home never starts or controls that machine's agent
 - either mode may create a missing named Group inside its Submission Operation
-- duplicate `task_id` fails by default
+- Existing Projects must complete the [offline Task ID migration](qexp_upgrade_guide.md#offline-task-id-migration-in-140)
+  before registration or admission on 1.4.0. Python submissions with an explicit
+  ID must use the same compact alphabet and length as generated IDs.
+- `run` and `submit` allocate Project-scoped 12-character lowercase Crockford Base32 Task IDs
 - submission never creates a public Batch
 - `--no-activate` persists the Task without requesting local agent activation from that command
   invocation; an already-running eligible agent may still claim the Task
@@ -1644,9 +1647,9 @@ The submission-owned option matrix is:
 | `-- COMMAND...` | Required, nonempty literal argv | Rejected |
 | `-f, --file MANIFEST` | Rejected | Required exactly once |
 | `--project PATH`, `--group NAME`, `--idempotency-key KEY` | Supported | Supported |
-| `--task-id ID`, `--name NAME`, `--depends-on TASK_ID` | Supported | Rejected; use Task fields |
+| `--name NAME`, `--depends-on TASK_ID` | Supported | Rejected; use Task fields |
 | `--gpus N`, `--cpus N`, `--home-machine NAME`, `--cwd PATH` | Task values | Override every Task |
-| `--sharing`, `--offer-after-seconds` | Supported | Rejected; use manifest placement |
+| `--sharing`, `--offer-after` | Supported | Rejected; use manifest placement |
 | `--tmux`, `--no-tmux`, `--no-activate`, `--dry-run` | Supported | Supported |
 | `--format human|json`, `--quiet` | Supported | Supported |
 
@@ -1663,6 +1666,15 @@ manifest Group selector and explicit `--group` takes precedence. Supported file-
 `--gpus`, `--cpus`, `--home-machine`, `--cwd`, and `--tmux|--no-tmux`; each applies to every Task.
 The field precedence is explicit CLI, Task, manifest defaults, applicable Project policy, then the
 built-in default. An omitted CLI value never overwrites a manifest value.
+
+A manifest entry may declare a unique `key` of 1–64 ASCII letters, digits, dots, underscores,
+or hyphens. Use `depends_on_keys` for prerequisites in the same file, including later entries.
+Unknown keys, self-references and cycles are input errors. Use `depends_on_task_ids` for existing
+Tasks in the Project. The submission plan merges both lists into sorted, unique Task IDs.
+Dry-run displays the keys and references. The bounded human receipt pairs each displayed ID
+with its key in input order. The JSON receipt returns the complete ordered ID list. Reusing the idempotency key replays those IDs, while a fresh
+submission allocates new ones. Both CLI commands reject `--task-id` and manifests reject
+`tasks[].task_id`. Use `name` to label an experiment.
 
 Rules:
 
@@ -1747,7 +1759,7 @@ and avoid a duplicate submission, then supplies the scoped follow-up. With
 
 Manifest omission is distinct from explicit null. Null optional mappings (`group`, `defaults`,
 `placement`, `placement.sharing`, and `placement.sharing.offer`) behave as omitted mappings.
-`group.name`, `group.workers`, `task_id`, and `name` use their documented unspecified behavior;
+`group.name`, `group.workers`, and `name` use their documented unspecified behavior;
 `tmux` inherits; `requested_cpus` clears an inherited CPU request; and
 `placement.sharing.offer.after_seconds` clears an inherited delay. Null command, GPU count,
 working directory, home, sharing mode, fallback list, dependency list, or `tasks` is invalid.
@@ -1818,7 +1830,7 @@ Schema-5 commands are:
 
 ```bash
 qexp admin clean --project PATH --task-id <task-id> [--dry-run]
-qexp admin clean --project PATH --older-than-days <days> --limit <count> [--dry-run]
+qexp admin clean --project PATH --older-than DURATION --limit <count> [--dry-run]
 ```
 
 Bulk cleanup defaults to a 30-day retention window and a hard limit of 100 Tasks.
@@ -2447,8 +2459,8 @@ not make them general execution objects.
 - `qexp status`
 - `qexp machine list | show NAME`
 - `qexp config show [SECTION]`
-- `qexp config set SECTION [--provider NAME] ...`
-- `qexp config reset SECTION [--provider NAME]`
+- `qexp config set SECTION [OPTIONS]`
+- `qexp config reset SECTION`
 
 Submission results keep their version-1 envelope and existing `error.code`. A failure with portable
 publication evidence adds optional `error.diagnostic`, whose fields match the persisted Submission
@@ -2617,7 +2629,8 @@ shell-safe continuation command.
 - `qexp agent diagnostics repair (--dry-run | --apply)`
 - `qexp agent name [--set-to NAME]`
 - `qexp agent config show`
-- `qexp agent config set [--name NAME] [--agent-mode daemon|on_demand] [--log-max-size SIZE]`
+- `qexp agent config set [--agent-mode daemon|on_demand] [--log-max-size SIZE]`
+- `qexp agent config idle-job show | set`
 - `qexp agent config cpu show | set`
 - `qexp agent config gpus show`
 - `qexp agent config gpus set --visible <ids> | --none [--expected-revision <revision>]`
@@ -2882,6 +2895,33 @@ listing is bounded; `task attempt show` reads one numbered record directly, whil
 `task log-read` bounds each byte range. Complete Task/dependency records can be large;
 index budgets do not promise a fixed latency independent of dependency fan-out or blocking
 storage I/O.
+
+## Dashboard observation
+
+`observer.read_dashboard_summary(cfg, *, total_limit=50, active_limit=50,
+recent_failed_limit=10, recent_terminal_limit=5)` returns exact counts for all
+six Task phases as of the reported generation and revision. Active samples
+prioritize running, queued, then blocked Tasks. Failed samples are ordered by
+latest transition. Terminal samples merge failed, succeeded and cancelled in
+the same order. Equal timestamps sort by ascending Task ID.
+
+Sample membership and phase belong to the count revision. Resource requests,
+names, progress and exit details reflect the available live evidence. In `ps --json`,
+`depends_on_task_ids` is null when Task truth is unreadable and an empty list when a
+readable Task has no dependencies.
+`reads_consumed` includes candidate hydration on both the original read and a
+revision-change retry. It never exceeds `total_limit`. The `completeness`
+object reports truncation for each section and a stop reason of `complete`,
+`limit_reached`, `budget_exhausted` or `index_unavailable`. An unavailable
+projection reports its observation state and `counts_exact=false`; an empty
+active Project reports six exact zero counts.
+
+`ps` and `top` show active Tasks followed by at most five recent failures. An idle
+Project shows its five newest terminal Tasks across phases. Exact counts include Tasks
+outside the display budget. Inexact counts display the observation state. JSON reports
+`observation_generation`, `observation_revision`, `observation_state`, `counts_exact`,
+`completeness` and `reads_consumed` for each Project. Cross-Project pagination charges
+all candidate reads, including retries. This CLI adoption is L0.
 
 ## Task list presentations and scoped progress
 

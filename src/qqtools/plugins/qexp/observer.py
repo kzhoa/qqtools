@@ -18,6 +18,7 @@ from .runtime import group_working_set, group_working_set_migration
 from .runtime.dependencies import DependencyObservation, dependency_gate
 from .runtime.group_namespace import GroupNotPublished, iter_published_groups, read_group
 from .runtime.locks import schema_reader_lock
+from .runtime.observation.api import read_dashboard_summary as read_dashboard_summary
 from .runtime.paths import attempt_path, shared_log_path, shared_paths, submission_path
 from .runtime.progress_types import ProgressObservation
 from .runtime.records import AttemptRecord, TaskRecord, normalize_group_record, validate_group_name

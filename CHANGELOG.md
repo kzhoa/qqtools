@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- `qexp ps` and `top` show active work and recent failures with exact Project-wide
+  counts when the Dashboard index is ready. Idle Projects show their latest terminal Tasks.
+- Use `run --depends-on`, `cancel @queued`, `retry @failed`, and unsuffixed durations.
+  For cleanup, `--older-than 30d` means thirty days and `--older-than 30` means thirty seconds.
+  Plumbing Task commands accept unique ID prefixes and `@last`. Machine-wide commands
+  reject ignored Project selectors. See [CLI migration](docs/spec/qexp_upgrade_guide.md#updating-cli-scripts-for-140).
+
+- `qexp run` and `qexp submit` now allocate random 12-character Task IDs. Replace
+  `--task-id` with `--name` for labels. In manifests use `key` and `depends_on_keys`
+  for local dependencies, and keep `depends_on_task_ids` for existing Tasks.
+  Existing Projects require an offline Task ID conversion after the 1.3.35
+  bridge. It retires old idempotency keys. See the
+  [offline procedure](docs/spec/qexp_upgrade_guide.md#offline-task-id-migration-in-140).
+
 - Ignore retired timeout evidence during recovery and startup without replaying signals
   or validating historical retirement proofs. Upgrade status now reports missing
   current Project capabilities and activation evidence. Task and ready-marker

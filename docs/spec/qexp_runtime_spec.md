@@ -1119,6 +1119,15 @@ retained cause/intent authority before introducing a writer.
 
 ### 8.5 Submission Operation Truth
 
+New submission Task IDs encode 60 independent random bits with the lowercase Crockford
+alphabet `0123456789abcdefghjkmnpqrstvwxyz`. Before freezing a plan, the allocator checks
+each candidate against that Project’s Task truth, cleanup tombstones and earlier batch
+allocations. It may retry eight collisions. Manifest keys and local dependency references
+participate in the raw request digest. The resolved context contains allocated IDs and
+concrete edges. Publication stages prerequisites before dependents, and returns committed
+IDs and Group membership sequences in input order. A conflict with a frozen ID fails the
+submission. Replay uses the persisted plan.
+
 Submission Operation truth lives at:
 
 ```text
@@ -2802,6 +2811,10 @@ do not change submission-content identity.
 
 An ungrouped Task has no membership sequence and must use private placement because no
 Group Worker Set exists to authorize remote execution.
+
+Bounded Submission abort cleanup checkpoints the dependent-first Task ID order before deleting
+its first Task. Recovery resumes by offset. This additive cursor field supports L0 operation
+within the compact-ID protocol. Existing cursors derive the order from their frozen plan.
 
 ### 10.2 Prepare
 
@@ -5083,6 +5096,31 @@ doctor requests a new build without completing a history scan inside a page quer
 Performance qualification, including dependency reads and shared-storage costs,
 is separate from these structural protocol bounds.
 
+### Dashboard counts and phase recency
+
+Each Task stores `state.phase_changed_at` as a UTC timestamp at second resolution.
+The Task writer publishes it atomically with the phase on creation or a phase
+change, including retry. A same-phase save preserves the durable timestamp.
+Recency is best-effort wall-clock order across machines. Task ID ascending
+breaks ties within a second.
+
+Projection version 2 maintains six phase counts and six recency trees alongside
+the Task ID partitions. Each key consists of twelve digits encoding seconds until
+9999-12-31T23:59:59Z, a hyphen, and the Task ID. The same publication fence covers
+Task creation, phase changes, deletion and index updates. A rebuild derives
+both counts and ordering from Task truth. The `task_observation_dashboard_v1`
+required capability fences older writers. Existing Projects receive this
+capability during the offline 1.4.0 cutover.
+
+`observer.read_dashboard_summary` copies counts and sample identities (Task ID,
+phase and phase-change timestamp) under one generation and revision. Only a
+clean active generation supplies exact counts. An unavailable index returns
+empty count evidence and `counts_exact=false`. Enrichment outside the lock
+reads current Task and Attempt information. A revision change permits one retry
+using the remaining candidate-read budget. When the budget is spent the caller
+gets the snapshot phase, even if the Task has since moved. Overlapping failed
+and terminal samples share enrichment within a snapshot.
+
 ## Scoped progress v3 and bounded list observations
 
 Progress v3 is an independent advisory channel enabled by frozen live-progress
@@ -5434,3 +5472,17 @@ the previous retained-retirement interpretation contract intentionally.
 Task persistence and ready markers use explicit `gpu` or `cpu` lanes. The Python
 `TaskSpec` constructor defaults to GPU and serializes that explicit lane; stored
 Task records require the lane field.
+
+## Offline compact Task identity cutover
+
+A new Project requires `compact_task_id_v1`. Existing Projects cut over under
+the exclusive schema lock after the bridge and the administrator's Project-wide
+drain and storage isolation. The migration writes `task_id_v140_migrating`
+before moving any records. It persists its ID map and stages the source Task
+and operation directories before rebuilding their replacements. Retries reuse
+the same map. Only the offline process can complete a fenced cutover.
+
+Committed admission baselines preserve Submission ownership, immutable Group
+membership sequences and frozen observation choices. Old replay keys expire.
+The final schema publication follows reconstruction of Ready, dependency and
+Task observation indexes. See the [offline procedure](qexp_upgrade_guide.md#offline-task-id-migration-in-140).

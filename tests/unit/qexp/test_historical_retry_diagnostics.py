@@ -11,7 +11,7 @@ def _terminal_pair():
     attempt = AttemptRecord.claimed(
         task, "gpu-1", [0], "reservation-1", 1, authority_mode="holder_bound", clock_evidence=None
     )
-    task.state = {"projection": "cancelled", "reason": "terminated_by_agent"}
+    task.state.update({"projection": "cancelled", "reason": "terminated_by_agent"})
     task.attempt_control.update(current_attempt_id=attempt.attempt_id, current_attempt_number=1)
     attempt.phase = "cancelled"
     attempt.result.update(reason="terminated_by_agent", exit_code=None)

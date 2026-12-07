@@ -226,7 +226,7 @@ def test_active_protocol_cleanup_tombstone_blocks_concurrent_task_id_reuse(
 ) -> None:
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
     _activate_narrow_submission_protocol(cfg, monkeypatch)
-    task = submit(cfg, ["echo", "old"], task_id="tombstoned-task")
+    task = submit(cfg, ["echo", "old"], task_id="tmbstnedc70d")
     attempt = claim_task(cfg, task.task_id, [0])
     assert attempt is not None
     assert fail_attempt(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token, "test_failure")
@@ -277,7 +277,7 @@ def test_active_protocol_serializes_group_worker_addition_and_retry(
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
     _activate_narrow_submission_protocol(cfg, monkeypatch)
     create_group(cfg, "exp")
-    task = submit(cfg, ["echo", "retry"], task_id="retry-task", group="exp")
+    task = submit(cfg, ["echo", "retry"], task_id="retrytas7c70", group="exp")
     attempt = claim_task(cfg, task.task_id, [0])
     assert attempt is not None
     assert fail_attempt(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token, "test_failure")

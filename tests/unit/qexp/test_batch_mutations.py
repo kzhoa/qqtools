@@ -19,7 +19,7 @@ def _cfg(tmp_path: Path) -> RootConfig:
 
 def _failed_pair() -> tuple[TaskRecord, AttemptRecord]:
     task = TaskRecord.new(task_id="task-1", machine="gpu-1", spec=TaskSpec(["true"], "/tmp", 1))
-    task.state = {"projection": "failed", "reason": None}
+    task.state.update({"projection": "failed", "reason": None})
     task.attempt_control.update(
         current_attempt_number=1,
         current_attempt_id="attempt-1",
@@ -103,7 +103,7 @@ def test_guarded_cancel_rechecks_frozen_attempt_identity(
 ) -> None:
     cfg = _cfg(tmp_path)
     task, _attempt = _failed_pair()
-    task.state = {"projection": "queued", "reason": None}
+    task.state.update({"projection": "queued", "reason": None})
     target = _frozen_target(cfg, task)
     current_task = TaskRecord.from_dict(task.to_dict())
     if field == "task_id":

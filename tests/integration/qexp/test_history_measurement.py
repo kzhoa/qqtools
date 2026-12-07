@@ -50,7 +50,7 @@ def test_retained_fixture_preserves_idempotency_and_complete_observation(tmp_pat
 
     cfg = init_shared_root(tmp_path / "project/.qexp", "worker", runtime_root=tmp_path / "runtime")
     seed_settled_history(cfg, 3, shape)
-    expected = {f"settled-history-{index:06d}" for index in range(3)}
+    expected = {f"{index:012d}" for index in range(3)}
     page = observer.list_tasks_page(cfg, page_size=10)
     assert {item["task_id"] for item in page["items"]} == expected
     assert page["next_cursor"] is None
@@ -120,7 +120,7 @@ def test_retained_fixture_accepts_new_task_transitions_without_rebuild(tmp_path,
             raise
 
     monkeypatch.setattr(projection, "sync_task", checked)
-    task = submit(cfg, ["true"], task_id="new-arrival")
+    task = submit(cfg, ["true"], task_id="newarrvada5b")
     assert not failures
     attempt = scheduler.claim_task(cfg, task.task_id, [0])
     assert attempt is not None

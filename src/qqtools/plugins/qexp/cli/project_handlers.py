@@ -140,14 +140,14 @@ def _parse_progress_interval_argument(value: str) -> int | float:
     """Parse the policy value while retaining integer JSON/text output."""
     text = value.strip()
     if not text:
-        raise ValueError("--interval-seconds requires a finite number of at least 1 second.")
+        raise ValueError("--interval requires a finite number of at least 1 second.")
     try:
         parsed: int | float = int(text, 10)
     except ValueError:
         try:
             parsed = float(text)
         except ValueError as exc:
-            raise ValueError("--interval-seconds must be a finite number of at least 1 second.") from exc
+            raise ValueError("--interval must be a finite number of at least 1 second.") from exc
     return validate_interval_seconds(parsed)
 
 
@@ -274,6 +274,10 @@ def dispatch_project(
         return CommandOutcome(0, CliOutput(OutputKind.CONFIG, result))
 
     if handler.startswith("task_"):
+        if hasattr(args, "task_id") and handler != "task_recover_prelaunch":
+            from .target_resolver import resolve_target
+
+            args.task_id = resolve_target(cfg, execution_context.machine_runtime.root, args.task_id, mode="plumbing")
         if handler.startswith("task_dependencies_"):
             dependency_action = handler.removeprefix("task_dependencies_")
             if handler == "task_dependencies_show":
@@ -283,9 +287,11 @@ def dispatch_project(
                     {"task_id": task_value.task_id, "depends_on_task_ids": task_value.depends_on_task_ids},
                 )
             else:
-                task_value = task_commands.edit_dependencies(
-                    cfg, args.task_id, args.depends_on, action=dependency_action
-                )
+                dependencies = [
+                    resolve_target(cfg, execution_context.machine_runtime.root, token, mode="plumbing")
+                    for token in args.depends_on or ()
+                ]
+                task_value = task_commands.edit_dependencies(cfg, args.task_id, dependencies, action=dependency_action)
                 output = CliOutput(
                     OutputKind.DEPENDENCIES,
                     {"task_id": task_value.task_id, "depends_on_task_ids": task_value.depends_on_task_ids},
@@ -797,7 +803,7 @@ def dispatch_project(
             context.local_cfg,
             task_id=args.task_id,
             group=args.group,
-            older_than_days=args.older_than_days,
+            older_than_days=args.older_than / 86400,
             limit=args.limit,
             dry_run=args.dry_run,
             max_work_items=args.max_work_items,

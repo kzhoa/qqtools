@@ -11,7 +11,6 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, Iterable
 
-from ..config_types import RootConfig
 from ..infrastructure.host import host_instance_id
 from ..layout import (
     initialize_shared_root,
@@ -738,7 +737,7 @@ def _result_for_binding(
     return result
 
 
-def _load_project_identity(root: Path) -> tuple[str, RootConfig]:
+def _load_project_identity(root: Path) -> str:
     if not root.is_dir():
         raise SetupUsageError(f"Project path is missing or not mounted: {root}")
     identity_path = shared_paths(root)["project"] / "identity.json"
@@ -750,9 +749,13 @@ def _load_project_identity(root: Path) -> tuple[str, RootConfig]:
     stable_id = identity.get("project_id")
     if not isinstance(stable_id, str) or not stable_id:
         raise SetupUsageError(f"Project identity has no stable ID: {identity_path}")
-    # Root validation is independent of local machine records.
-    cfg = load_root_config(root, "project-enrollment", require_initialized=True)
-    return stable_id, cfg
+    return stable_id
+
+
+def _validate_project_enrollment(root: Path) -> None:
+    # Legacy machines must migrate on the bridge before later Project cutovers.
+    require_current_machine_metadata(root)
+    load_root_config(root, "project-enrollment", require_initialized=True)
 
 
 def _name_intent(
@@ -858,7 +861,7 @@ def register_projects(
                     root = canonical_shared_root(value)
                     known_entry = next((item for item in entries if item.shared_root == root), None)
                     try:
-                        stable_id, cfg = _load_project_identity(root)
+                        stable_id = _load_project_identity(root)
                     except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
                         selection_failures.append(
                             {
@@ -884,7 +887,7 @@ def register_projects(
                     if binding_conflict:
                         raise SetupOperationalError("Project registry identity and shared path conflict.")
                     try:
-                        require_current_machine_metadata(cfg)
+                        _validate_project_enrollment(root)
                         with machine_runtime.registry_guard():
                             assert_binding_mutation_allowed(machine_runtime.root, stable_id, binding)
                     except (OSError, RuntimeError, ValueError) as exc:
@@ -928,8 +931,8 @@ def register_projects(
                 try:
                     with machine_runtime.registry_guard():
                         assert_binding_mutation_allowed(machine_runtime.root, entry.project_id, binding)
-                    stable_id, cfg = _load_project_identity(entry.shared_root)
-                    require_current_machine_metadata(cfg)
+                    _load_project_identity(entry.shared_root)
+                    _validate_project_enrollment(entry.shared_root)
                     effective, source, override = _name_intent(
                         machine_runtime,
                         config,

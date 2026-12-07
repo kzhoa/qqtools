@@ -20,7 +20,7 @@ exist on the machine; qqtools does not provide the example workload.
 qexp agent config idle-job set --enable \
   --command '/opt/jobs/.venv/bin/python /opt/jobs/occupy.py' \
   --working-directory /opt/jobs \
-  --gpu-ids=-1 --idle-delay-seconds 60 --stop-timeout-seconds 10
+  --gpu-ids=-1 --idle-delay 60 --stop-timeout 10
 qexp agent config idle-job show --format=json
 qexp agent start
 qexp agent status --format=json

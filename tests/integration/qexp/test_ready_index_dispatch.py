@@ -269,7 +269,7 @@ def test_temporary_primary_dependency_gate_is_rechecked_before_borrowing(
     work = tmp_path / "work"
     work.mkdir()
     cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
-    task = submit(cfg, ["echo", "primary"], task_id="primary", working_dir=work)
+    task = submit(cfg, ["echo", "primary"], task_id="prmary986a00", working_dir=work)
     _activate_ready(cfg)
     runtime = MachineRuntime(tmp_path / "machine-runtime")
     binding = runtime.add_binding(cfg.shared_root, cfg.machine_name)
@@ -312,8 +312,8 @@ def test_primary_probe_retains_dependency_recheck_across_budgeted_batches(
     work = tmp_path / "work"
     work.mkdir()
     cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
-    first_task = submit(cfg, ["echo", "first"], task_id="first", working_dir=work)
-    submit(cfg, ["echo", "second"], task_id="second", working_dir=work)
+    first_task = submit(cfg, ["echo", "first"], task_id="frsta7930000", working_dir=work)
+    submit(cfg, ["echo", "second"], task_id="secnd1636000", working_dir=work)
     _activate_ready(cfg)
     runtime = MachineRuntime(tmp_path / "machine-runtime")
     binding = runtime.add_binding(cfg.shared_root, cfg.machine_name)
@@ -371,14 +371,14 @@ def test_dependency_rechecks_do_not_starve_later_project_baseline_scans(
         parent = submit(
             dependency_cfg,
             ["echo", "parent"],
-            task_id=f"parent-{index}",
+            task_id=f"p{index:011d}",
             group="dependencies",
             working_dir=work,
         )
         submit(
             dependency_cfg,
             ["echo", "child"],
-            task_id=f"child-{index}",
+            task_id=f"c{index:011d}",
             group="dependencies",
             working_dir=work,
             depends_on_task_ids=[parent.task_id],
@@ -388,14 +388,14 @@ def test_dependency_rechecks_do_not_starve_later_project_baseline_scans(
     borrow_parent = submit(
         borrow_cfg,
         ["echo", "borrow-parent"],
-        task_id="borrow-parent",
+        task_id="brrwpare75da",
         group="borrow-group",
         working_dir=work,
     )
     submit(
         borrow_cfg,
         ["echo", "borrow-child"],
-        task_id="borrow-child",
+        task_id="brrwchd08ec0",
         group="borrow-group",
         working_dir=work,
         depends_on_task_ids=[borrow_parent.task_id],
@@ -449,7 +449,7 @@ def test_dependency_recheck_advances_past_a_still_blocked_first_candidate(
         parent = submit(
             cfg,
             ["echo", "parent"],
-            task_id=f"parent-{index}",
+            task_id=f"p{index:011d}",
             group="dependencies",
             working_dir=work,
         )
@@ -457,7 +457,7 @@ def test_dependency_recheck_advances_past_a_still_blocked_first_candidate(
             submit(
                 cfg,
                 ["echo", "child"],
-                task_id=f"child-{index}",
+                task_id=f"c{index:011d}",
                 group="dependencies",
                 working_dir=work,
                 depends_on_task_ids=[parent.task_id],
@@ -506,12 +506,12 @@ def test_dependency_recheck_retains_aggregation_demand(
 ) -> None:
     cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
     create_group(cfg, "dependencies")
-    parent = submit(cfg, ["echo", "parent"], task_id="parent", group="dependencies", working_dir=tmp_path)
+    parent = submit(cfg, ["echo", "parent"], task_id="parente47100", group="dependencies", working_dir=tmp_path)
     for index in range(3):
         submit(
             cfg,
             ["echo", "child"],
-            task_id=f"child-{index}",
+            task_id=f"c{index:011d}",
             group="dependencies",
             working_dir=tmp_path,
             depends_on_task_ids=[parent.task_id],
@@ -536,7 +536,7 @@ def test_dependency_recheck_retains_aggregation_demand(
         )
 
     assert probe([0]).state == "no_primary_demand"
-    edit_dependencies(cfg, f"child-{ready_index}", [])
+    edit_dependencies(cfg, f"c{ready_index:011d}", [])
     for _ in range(8):
         result = probe([0])
         if result.state == "waiting_for_aggregation":
@@ -556,7 +556,7 @@ def test_dependency_recheck_retains_aggregation_demand(
             is None
         )
     assert probe([0, 1]).state == "runnable_now"
-    cancel(cfg, f"child-{ready_index}")
+    cancel(cfg, f"c{ready_index:011d}")
     for _ in range(8):
         result = probe([0])
         if result.state == "no_primary_demand":
@@ -581,7 +581,7 @@ def test_dependency_recheck_rounds_are_independent_between_lanes(tmp_path: Path)
         parent = submit(
             cfg,
             ["echo", "parent"],
-            task_id="parent",
+            task_id="parente47100",
             group="dependencies",
             working_dir=tmp_path,
         )
@@ -589,7 +589,7 @@ def test_dependency_recheck_rounds_are_independent_between_lanes(tmp_path: Path)
             submit(
                 cfg,
                 ["echo", lane],
-                task_id=lane,
+                task_id="000000000001" if lane == "gpu" else "000000000002",
                 group="dependencies",
                 working_dir=tmp_path,
                 depends_on_task_ids=[parent.task_id],
@@ -616,7 +616,7 @@ def test_dependency_recheck_rounds_are_independent_between_lanes(tmp_path: Path)
         assert probe(lane).state == "no_primary_demand"
     last_cfg = readable[sorted(readable)[-1]]
     for lane in ("gpu", "cpu"):
-        edit_dependencies(last_cfg, lane, [])
+        edit_dependencies(last_cfg, "000000000001" if lane == "gpu" else "000000000002", [])
     observed = set()
     for _ in range(8):
         for lane in ("gpu", "cpu"):
@@ -657,16 +657,16 @@ def test_primary_projection_cursor_uses_lexicographic_catalog_order(tmp_path: Pa
     cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
     # Insert in the reverse lexical order to ensure directory enumeration
     # cannot define cursor progression.
-    submit(cfg, ["echo", "z"], task_id="z-task")
-    submit(cfg, ["echo", "a"], task_id="a-task")
+    submit(cfg, ["echo", "z"], task_id="ztask199f000")
+    submit(cfg, ["echo", "a"], task_id="atask3126000")
     _activate_ready(cfg)
     budget = SliceBudget(WorkBudgetPolicy(soft_deadline_ms=60_000))
 
     first = peek_primary_ready_marker(cfg, "probe", "home", None, budget)
     second = peek_primary_ready_marker(cfg, "probe", "home", first.cursor, budget)
 
-    assert first.reference is not None and first.reference.task_id == "a-task"
-    assert second.reference is not None and second.reference.task_id == "z-task"
+    assert first.reference is not None and first.reference.task_id == "atask3126000"
+    assert second.reference is not None and second.reference.task_id == "ztask199f000"
 
 
 def test_group_role_sync_closes_every_affected_primary_route(
@@ -675,7 +675,7 @@ def test_group_role_sync_closes_every_affected_primary_route(
 ) -> None:
     cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-a", runtime_root=tmp_path / "runtime")
     create_group(cfg, "workers", workers=["gpu-a", "gpu-b"])
-    submit(cfg, ["echo", "primary"], group="workers", task_id="primary-task")
+    submit(cfg, ["echo", "primary"], group="workers", task_id="prmaryta8238")
     _activate_ready(cfg)
 
     original_sync = group_commands.sync_primary_ready_group
@@ -695,7 +695,7 @@ def test_group_role_sync_closes_every_affected_primary_route(
 def test_role_change_reads_group_once_for_all_ready_members(tmp_path, monkeypatch, member_count):
     cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-a", runtime_root=tmp_path / "runtime")
     create_group(cfg, "workers", workers=["gpu-a", "gpu-b"])
-    tasks = [submit(cfg, ["echo", "primary"], group="workers", task_id=f"task-{i}") for i in range(member_count)]
+    tasks = [submit(cfg, ["echo", "primary"], group="workers", task_id=f"{i:012d}") for i in range(member_count)]
     _activate_ready(cfg)
     candidates = [
         primary_candidates.candidate_path(cfg, "home.gpu-a", f"{task.task_id}.{task.ready_generation}")
@@ -891,7 +891,7 @@ def test_primary_probe_skips_demand_that_exceeds_remaining_group_gpu_limit(tmp_p
         cfg,
         ["echo", "primary"],
         group="workers",
-        task_id="primary-task",
+        task_id="prmaryta8238",
         sharing_mode="spillover",
         working_dir=work,
     )
@@ -924,7 +924,7 @@ def test_primary_probe_skips_demand_that_exceeds_remaining_group_gpu_limit(tmp_p
 @pytest.mark.parametrize("damage", ["catalog", "partition"])
 def test_established_primary_route_damage_fails_closed(tmp_path: Path, damage: str) -> None:
     cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
-    submit(cfg, ["echo", "primary"], task_id="primary-task")
+    submit(cfg, ["echo", "primary"], task_id="prmaryta8238")
     _activate_ready(cfg)
     runtime = MachineRuntime(tmp_path / "machine-runtime")
     binding = runtime.add_binding(cfg.shared_root, cfg.machine_name)
@@ -1267,7 +1267,7 @@ def test_primary_rebuild_keeps_concurrently_published_candidate(
     work = tmp_path / "work"
     work.mkdir()
     cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
-    task = submit(cfg, ["echo", "ready"], task_id="task-ready", working_dir=work)
+    task = submit(cfg, ["echo", "ready"], task_id="taskread8db3", working_dir=work)
     _activate_ready(cfg)
 
     scan_finished = threading.Event()
@@ -1331,7 +1331,7 @@ def test_active_ready_dispatch_does_not_enumerate_task_truth(
     work = tmp_path / "work"
     work.mkdir()
     cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
-    task = submit(cfg, ["echo", "ready"], task_id="task-ready", working_dir=work)
+    task = submit(cfg, ["echo", "ready"], task_id="taskread8db3", working_dir=work)
     _activate_ready(cfg)
     executor = _RecordingExecutor()
     original_iter_json = __import__("qqtools.plugins.qexp.scheduler", fromlist=["iter_json"]).iter_json
@@ -1357,8 +1357,8 @@ def test_ready_cursor_advances_past_temporarily_unavailable_candidate(tmp_path: 
     work.mkdir()
     cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
     create_group(cfg, "paused")
-    paused = submit(cfg, ["echo", "paused"], task_id="task-a", group="paused", working_dir=work)
-    ready = submit(cfg, ["echo", "ready"], task_id="task-b", working_dir=work)
+    paused = submit(cfg, ["echo", "paused"], task_id="taska37bb000", group="paused", working_dir=work)
+    ready = submit(cfg, ["echo", "ready"], task_id="taskbb977000", working_dir=work)
     group_path = group_namespace.group_directory(cfg.shared_root) / "paused.json"
     group = read_json(group_path)
     group["group"]["dispatch_state"] = "paused"
@@ -1386,7 +1386,7 @@ def test_direct_dispatch_batches_only_examined_slots(tmp_path: Path, monkeypatch
 
     cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
     for letter in "abc":
-        submit(cfg, ["echo", letter], task_id=f"task-{letter}")
+        submit(cfg, ["echo", letter], task_id=f"00000000000{letter}")
     _activate_ready(cfg)
     reads = Counter()
     writes = []
@@ -1411,9 +1411,9 @@ def test_direct_dispatch_batches_only_examined_slots(tmp_path: Path, monkeypatch
         max_new_claims=2,
         work_budget=SliceBudget(WorkBudgetPolicy(soft_deadline_ms=60_000)),
     )
-    assert launched == ["task-a", "task-b"]
+    assert launched == ["00000000000a", "00000000000b"]
     home = load_ready_cursor(cfg, "standalone", "home")
-    assert home.after_name == "task-b.1.json"
+    assert home.after_name == "00000000000b.1.json"
     assert [cursor for cursor in writes if cursor.queue_scope == "home"] == [home]
     assert list(reads.values()) == [1]
 
@@ -1423,7 +1423,7 @@ def test_direct_batch_caches_absent_catalog_only_for_one_invocation(tmp_path, mo
 
     cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
     for letter in "abc":
-        submit(cfg, ["echo", letter], task_id=f"task-{letter}")
+        submit(cfg, ["echo", letter], task_id=f"00000000000{letter}")
     _activate_ready(cfg)
     page = routes.catalog_path(cfg.shared_root, routes.route_key("shared", cfg.machine_name), 0)
     assert not page.exists()
@@ -1444,13 +1444,13 @@ def test_direct_batch_caches_absent_catalog_only_for_one_invocation(tmp_path, mo
             should_recover_starting=False,
             max_new_claims=3,
             work_budget=SliceBudget(WorkBudgetPolicy(soft_deadline_ms=60_000)),
-        ) == ["task-a", "task-b", "task-c"]
+        ) == ["00000000000a", "00000000000b", "00000000000c"]
     assert len(reads) == 1
 
     batch = traversal.ReadyTraversalBatch(cfg, "standalone", "shared")
     assert batch.next().reference is None
     create_group(cfg, "shared-workers")
-    task = submit(cfg, ["echo", "shared"], task_id="task-shared", group="shared-workers", sharing_mode="spillover")
+    task = submit(cfg, ["echo", "shared"], task_id="taskshar2d57", group="shared-workers", sharing_mode="spillover")
     share(cfg, task.task_id)
     assert page.exists()
     assert batch.next().reference is None
@@ -1466,7 +1466,7 @@ def test_direct_dispatch_reports_launch_after_cursor_write_failure(
     from qqtools.plugins.qexp.runtime.ready import traversal
 
     cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
-    task = submit(cfg, ["echo", "ready"], task_id="task-ready")
+    task = submit(cfg, ["echo", "ready"], task_id="taskread8db3")
     _activate_ready(cfg)
 
     def fail_write(*args, **kwargs):
@@ -1489,7 +1489,7 @@ def test_direct_dispatch_reports_launch_after_cursor_write_failure(
 
 def test_direct_dispatch_with_unavailable_projection_witness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
-    task = submit(cfg, ["echo", "ready"], task_id="task-a")
+    task = submit(cfg, ["echo", "ready"], task_id="taska37bb000")
     _activate_ready(cfg)
     catalogs = shared_paths(cfg.shared_root)["ready_catalogs"]
     original_stat = Path.stat
@@ -1514,7 +1514,7 @@ def test_direct_dispatch_with_unavailable_projection_witness(tmp_path: Path, mon
 def test_direct_batch_counts_previously_inspected_slot(tmp_path: Path) -> None:
     cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
     for letter in "ab":
-        submit(cfg, ["echo", letter], task_id=f"task-{letter}")
+        submit(cfg, ["echo", letter], task_id=f"00000000000{letter}")
     _activate_ready(cfg)
     budget = SliceBudget(WorkBudgetPolicy(record_hard_limit=1, initial_batch_size=1, soft_deadline_ms=60_000))
     assert (
@@ -1523,24 +1523,24 @@ def test_direct_batch_counts_previously_inspected_slot(tmp_path: Path) -> None:
             available_gpus=[0],
             executor=_RecordingExecutor(),
             should_recover_starting=False,
-            inspected_ready={("standalone", "home", "task-a.1")},
+            inspected_ready={("standalone", "home", "00000000000a.1")},
             work_budget=budget,
         )
         == []
     )
     assert budget.records_used == 1
-    assert load_ready_cursor(cfg, "standalone", "home").after_name == "task-a.1.json"
+    assert load_ready_cursor(cfg, "standalone", "home").after_name == "00000000000a.1.json"
 
 
 def test_direct_batch_continues_after_cached_slot_is_retired(tmp_path: Path) -> None:
     cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
     for letter in "abc":
-        submit(cfg, ["echo", letter], task_id=f"task-{letter}")
+        submit(cfg, ["echo", letter], task_id=f"00000000000{letter}")
     _activate_ready(cfg)
 
     def retire_second(task_id):
-        if task_id == "task-a":
-            cancel(cfg, "task-b")
+        if task_id == "00000000000a":
+            cancel(cfg, "00000000000b")
 
     assert run_dispatch_cycle(
         cfg,
@@ -1550,7 +1550,7 @@ def test_direct_batch_continues_after_cached_slot_is_retired(tmp_path: Path) -> 
         on_claim=retire_second,
         max_new_claims=2,
         work_budget=SliceBudget(WorkBudgetPolicy(soft_deadline_ms=60_000)),
-    ) == ["task-a", "task-c"]
+    ) == ["00000000000a", "00000000000c"]
 
 
 def test_direct_batch_discards_position_after_projection_replacement(tmp_path: Path) -> None:
@@ -1558,7 +1558,7 @@ def test_direct_batch_discards_position_after_projection_replacement(tmp_path: P
     from qqtools.plugins.qexp.runtime.ready.rebuild import _reset_ready_projection_for_repair
 
     cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
-    submit(cfg, ["echo", "ready"], task_id="task-a")
+    submit(cfg, ["echo", "ready"], task_id="taska37bb000")
     batch = ReadyTraversalBatch(cfg, "project-one", "home")
     assert batch.next().reference is not None
     _reset_ready_projection_for_repair(cfg, "replacement")
@@ -1571,14 +1571,14 @@ def test_direct_batch_preserves_concurrent_cursor_advance(tmp_path: Path) -> Non
 
     cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
     for letter in "abc":
-        submit(cfg, ["echo", letter], task_id=f"task-{letter}")
+        submit(cfg, ["echo", letter], task_id=f"00000000000{letter}")
     batch = ReadyTraversalBatch(cfg, "project-one", "home")
     first = batch.next().reference
-    assert first is not None and first.task_id == "task-a"
+    assert first is not None and first.task_id == "00000000000a"
     for _ in range(2):
         next_ready_marker(cfg, "project-one", "home")
     concurrent = load_ready_cursor(cfg, "project-one", "home")
-    assert concurrent.after_name == "task-b.1.json"
+    assert concurrent.after_name == "00000000000b.1.json"
     batch.commit()
     assert load_ready_cursor(cfg, "project-one", "home") == concurrent
 
@@ -1610,7 +1610,7 @@ def test_damaged_ready_cursor_retains_legacy_conservative_fallback(tmp_path: Pat
 
 def test_candidate_cursor_wraps_without_repeating_a_marker_in_one_slice(tmp_path: Path) -> None:
     cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
-    task = submit(cfg, ["echo", "ready"], task_id="task-ready")
+    task = submit(cfg, ["echo", "ready"], task_id="taskread8db3")
     _activate_ready(cfg)
 
     first, first_wrapped = next_ready_marker(cfg, "project-one", "home")
@@ -1647,7 +1647,7 @@ def test_machine_cycle_fills_available_gpus_when_budget_permits(
     work = tmp_path / "work"
     work.mkdir()
     cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
-    tasks = [submit(cfg, ["echo", str(index)], task_id=f"task-{index}", working_dir=work) for index in range(3)]
+    tasks = [submit(cfg, ["echo", str(index)], task_id=f"{index:012d}", working_dir=work) for index in range(3)]
     _activate_ready(cfg)
     runtime = MachineRuntime(tmp_path / "machine-runtime")
     binding = runtime.add_binding(cfg.shared_root, cfg.machine_name)
@@ -1677,7 +1677,7 @@ def test_machine_cycle_fills_available_gpus_when_budget_permits(
 
 def test_degraded_ready_index_fails_closed_for_new_claims(tmp_path: Path) -> None:
     cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
-    submit(cfg, ["echo", "ready"], task_id="task-ready")
+    submit(cfg, ["echo", "ready"], task_id="taskread8db3")
     state = read_json(ready_state_path(cfg.shared_root))
     state["ready_index"]["state"] = "degraded"
     atomic_replace(ready_state_path(cfg.shared_root), state)
@@ -1690,8 +1690,8 @@ def test_claim_race_does_not_degrade_ready_index_or_block_other_tasks(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
-    raced = submit(cfg, ["echo", "raced"], task_id="task-a-raced")
-    unrelated = submit(cfg, ["echo", "unrelated"], task_id="task-b-unrelated")
+    raced = submit(cfg, ["echo", "raced"], task_id="taskaracc722")
+    unrelated = submit(cfg, ["echo", "unrelated"], task_id="taskbnre5a98")
     _activate_ready(cfg)
     from qqtools.plugins.qexp import scheduler
 
@@ -1728,7 +1728,7 @@ def test_slow_ready_reads_shrink_the_process_local_batch(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
-    submit(cfg, ["echo", "ready"], task_id="task-ready")
+    submit(cfg, ["echo", "ready"], task_id="taskread8db3")
     _activate_ready(cfg)
     policy = WorkBudgetPolicy(soft_deadline_ms=50, initial_batch_size=4)
     budget = SliceBudget(policy)
@@ -1758,7 +1758,7 @@ def test_ready_dispatch_stops_when_record_operation_cost_exceeds_budget(
     tmp_path: Path,
 ) -> None:
     cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
-    task = submit(cfg, ["echo", "ready"], task_id="task-ready")
+    task = submit(cfg, ["echo", "ready"], task_id="taskread8db3")
     _activate_ready(cfg)
     budget = SliceBudget(
         WorkBudgetPolicy(
@@ -1816,7 +1816,7 @@ def test_full_capacity_machine_cycle_reads_no_ready_candidates(
 
 def test_stale_generation_cleanup_cannot_delete_current_marker(tmp_path: Path) -> None:
     cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
-    task = submit(cfg, ["echo", "ready"], task_id="task-ready")
+    task = submit(cfg, ["echo", "ready"], task_id="taskread8db3")
     stale_reference, _ = next_ready_marker(cfg, "project-one", "home")
     assert stale_reference is not None
     task_path = shared_paths(cfg.shared_root)["tasks"] / f"{task.task_id}.json"
@@ -1842,7 +1842,7 @@ def test_project_round_robin_fairness_survives_dynamic_binding(tmp_path: Path) -
             "gpu-1",
             runtime_root=tmp_path / f"{name}-runtime",
         )
-        task = submit(cfg, ["echo", name], task_id=f"task-{name}", working_dir=work)
+        task = submit(cfg, ["echo", name], working_dir=work)
         _activate_ready(cfg)
         binding = runtime.add_binding(cfg.shared_root, cfg.machine_name)
         projects.append((cfg, task, binding))
@@ -1870,7 +1870,7 @@ def test_machine_dispatch_keeps_unconfirmed_handoff_pending(tmp_path: Path) -> N
     work.mkdir()
     runtime = MachineRuntime(tmp_path / "machine-runtime")
     cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
-    task = submit(cfg, ["echo", "ready"], task_id="task-ready", working_dir=work)
+    task = submit(cfg, ["echo", "ready"], task_id="taskread8db3", working_dir=work)
     _activate_ready(cfg)
     binding = runtime.add_binding(cfg.shared_root, cfg.machine_name)
 

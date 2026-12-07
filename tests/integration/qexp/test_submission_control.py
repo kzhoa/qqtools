@@ -20,7 +20,7 @@ pytestmark = pytest.mark.integration
 @pytest.fixture
 def submitted(tmp_path):
     cfg = init_shared_root(tmp_path / "project/.qexp", "worker", runtime_root=tmp_path / "runtime")
-    task = submit(cfg, ["true"], task_id="survivor")
+    task = submit(cfg, ["true"], task_id="srvvr7a01000")
     path = submission_path(cfg.shared_root, task.submission_operation_id)
     return cfg, task, read_json(path)
 

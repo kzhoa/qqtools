@@ -95,21 +95,18 @@ def collect_cancel_targets(
     runtime_root: Path,
     selectors: Sequence[str],
     *,
-    queued_only: bool = False,
     all_active: bool = False,
     max_selected: int = DEFAULT_BULK_BUDGET,
 ) -> tuple[list[FrozenTaskTarget], bool]:
     """Resolve and freeze targets for `qexp cancel`. Returns `(targets, is_bulk)`."""
-    if queued_only and all_active:
-        raise CliUsageError("--queued and --all are mutually exclusive.")
-    if (queued_only or all_active) and selectors:
-        raise CliUsageError("--queued and --all cannot be combined with positional Task targets.")
-    if not queued_only and not all_active and not selectors:
-        raise CliUsageError("cancel requires TARGET, @last, @running, @queued, --queued, or --all.")
+    if all_active and selectors:
+        raise CliUsageError("--all cannot be combined with positional Task targets.")
+    if not all_active and not selectors:
+        raise CliUsageError("cancel requires TARGET, @last, @running, @queued, or --all.")
 
     selected_project_id = project_id(cfg.shared_root)
     candidate_ids: list[str] = []
-    is_bulk = bool(queued_only or all_active)
+    is_bulk = all_active
 
     phase_filters: dict[str, set[str]] = {}
     explicit_ids: set[str] = set()
@@ -119,9 +116,7 @@ def collect_cancel_targets(
             phase_filters.setdefault(task_id, set()).add(phase)
             candidate_ids.append(task_id)
 
-    if queued_only:
-        collect_phase("queued")
-    elif all_active:
+    if all_active:
         for phase in _ACTIVE_CANCEL_PHASES:
             collect_phase(phase)
     else:
@@ -158,34 +153,27 @@ def collect_retry_targets(
     runtime_root: Path,
     selectors: Sequence[str],
     *,
-    failed_only: bool = False,
     max_selected: int = DEFAULT_BULK_BUDGET,
 ) -> tuple[list[FrozenTaskTarget], bool]:
     """Resolve and freeze targets for `qexp retry`. Returns `(targets, is_bulk)`."""
-    if failed_only and selectors:
-        raise CliUsageError("--failed cannot be combined with positional Task targets.")
-    if not failed_only and not selectors:
-        raise CliUsageError("retry requires TARGET, @last, @failed, or --failed.")
+    if not selectors:
+        raise CliUsageError("retry requires TARGET, @last, or @failed.")
 
     selected_project_id = project_id(cfg.shared_root)
     candidate_ids: list[str] = []
-    is_bulk = bool(failed_only)
-
-    if failed_only:
-        candidate_ids = _scan_phase_ids(cfg, "failed", budget=max_selected)
-    else:
-        for selector in selectors:
-            token = selector.strip()
-            if token == "@failed":
-                is_bulk = True
-                candidate_ids.extend(_scan_phase_ids(cfg, "failed", budget=max_selected))
-            elif token in PHASE_HANDLES:
-                raise CliUsageError(f"{token!r} is not valid for retry; use @failed or explicit failed Tasks.")
-            else:
-                candidate_ids.append(resolve_target(cfg, runtime_root, token, mode="write"))
-        if len(_unique_preserve(candidate_ids)) > max_selected:
-            raise CliUsageError(f"Selection exceeds the {max_selected}-Task safety budget; narrow the selection.")
-        is_bulk = is_bulk or len(_unique_preserve(candidate_ids)) > 1
+    is_bulk = False
+    for selector in selectors:
+        token = selector.strip()
+        if token == "@failed":
+            is_bulk = True
+            candidate_ids.extend(_scan_phase_ids(cfg, "failed", budget=max_selected))
+        elif token in PHASE_HANDLES:
+            raise CliUsageError(f"{token!r} is not valid for retry; use @failed or explicit failed Tasks.")
+        else:
+            candidate_ids.append(resolve_target(cfg, runtime_root, token, mode="write"))
+    if len(_unique_preserve(candidate_ids)) > max_selected:
+        raise CliUsageError(f"Selection exceeds the {max_selected}-Task safety budget; narrow the selection.")
+    is_bulk = is_bulk or len(_unique_preserve(candidate_ids)) > 1
 
     frozen: list[FrozenTaskTarget] = []
     for task_id in _unique_preserve(candidate_ids):
@@ -317,7 +305,7 @@ def execute_guarded_retry(
             if current is not None and (
                 current.task_id != _target.task_id
                 or current.attempt_number != _target.expected_attempt_number
-                or current.attempt_id != _target.expected_attempt_id
+                or (_target.expected_attempt_id is not None and current.attempt_id != _target.expected_attempt_id)
             ):
                 return "state_changed_since_preview"
             return None

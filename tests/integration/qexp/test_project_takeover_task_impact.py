@@ -72,18 +72,18 @@ def test_task_preview_preserves_queued_interrupted_and_cancelled_work(project, c
     cfg = config(previous, root)
     current = config(runtime, root)
     create_group(cfg, "training", ["g2", "g3"])
-    submit(cfg, ["echo", "queued"], task_id="queued", group="training", working_dir=root)
-    submit(cfg, ["echo", "interrupted"], task_id="interrupted", working_dir=root)
-    attempt = claim_task(cfg, "interrupted", [0], reservation_runtime_root=previous.root)
+    submit(cfg, ["echo", "queued"], task_id="qeedd36b0000", group="training", working_dir=root)
+    submit(cfg, ["echo", "interrupted"], task_id="nterrpted512", working_dir=root)
+    attempt = claim_task(cfg, "nterrpted512", [0], reservation_runtime_root=previous.root)
     assert attempt is not None
-    path = attempt_path(cfg.shared_root, "interrupted", attempt.attempt_number)
+    path = attempt_path(cfg.shared_root, "nterrpted512", attempt.attempt_number)
     document = read_json(path)
     document["attempt"]["termination"]["requested_at"] = "2026-01-01T00:00:00Z"
     atomic_replace(path, document)
-    submit(cfg, ["echo", "cancelled"], task_id="cancelled", working_dir=root)
-    assert cancel(cfg, "cancelled", reservation_runtime_root=previous.root).state["projection"] == "cancelled"
-    submit(current, ["echo", "unrelated"], task_id="unrelated", working_dir=root)
-    uncommitted = submit(cfg, ["echo", "unpublished"], task_id="unpublished", working_dir=root)
+    submit(cfg, ["echo", "cancelled"], task_id="canceed8b470", working_dir=root)
+    assert cancel(cfg, "canceed8b470", reservation_runtime_root=previous.root).state["projection"] == "cancelled"
+    submit(current, ["echo", "unrelated"], task_id="nreatedc2700", working_dir=root)
+    uncommitted = submit(cfg, ["echo", "unpublished"], task_id="npbshed81c60", working_dir=root)
     operation_path = submission_path(cfg.shared_root, uncommitted.submission_operation_id)
     operation = read_json(operation_path)
     operation["submission"]["state"] = "preparing"
@@ -102,9 +102,9 @@ def test_task_preview_preserves_queued_interrupted_and_cancelled_work(project, c
     assert impact["status"] == "observed" and impact["count"] == 3
     assert impact["next_task"] is None
     tasks = {task["task_id"]: task for task in impact["tasks"]}
-    assert set(tasks) == {"queued", "interrupted", "cancelled"}
-    assert tasks["queued"]["disposition"] == "queued"
-    assert tasks["queued"]["placement"] == {
+    assert set(tasks) == {"qeedd36b0000", "nterrpted512", "canceed8b470"}
+    assert tasks["qeedd36b0000"]["disposition"] == "queued"
+    assert tasks["qeedd36b0000"]["placement"] == {
         "state": "blocked",
         "reason": "worker_missing",
         "group_change": {
@@ -115,14 +115,14 @@ def test_task_preview_preserves_queued_interrupted_and_cancelled_work(project, c
             "worker_set_epoch": group["group"]["worker_set_epoch"],
         },
     }
-    assert tasks["interrupted"]["disposition"] == "review_interrupted_attempt"
-    evidence = tasks["interrupted"]["attempt"]
+    assert tasks["nterrpted512"]["disposition"] == "review_interrupted_attempt"
+    evidence = tasks["nterrpted512"]["attempt"]
     assert evidence["attempt_id"] == attempt.attempt_id
     assert evidence["reservation_id"] == attempt.reservation_id
     assert evidence["process_state"] == "unknown"
     assert evidence["stop_pending"] is True
-    assert tasks["cancelled"]["phase"] == "cancelled"
-    assert tasks["cancelled"]["disposition"] == "recorded_result"
+    assert tasks["canceed8b470"]["phase"] == "cancelled"
+    assert tasks["canceed8b470"]["disposition"] == "recorded_result"
     assert snapshot(root) == before
 
 
@@ -130,7 +130,7 @@ def test_task_preview_paginates_and_supplies_shell_safe_continuation(project, ca
     root, _, previous = project
     cfg = config(previous, root)
     for index in range(27):
-        submit(cfg, ["echo", "queued"], task_id=f"task-{index:02}", working_dir=root)
+        submit(cfg, ["echo", "queued"], task_id=f"{index:012d}", working_dir=root)
     expire_registration(cfg)
     before = snapshot(root)
 
@@ -143,13 +143,13 @@ def test_task_preview_paginates_and_supplies_shell_safe_continuation(project, ca
     args = shlex.split(continuation)
     assert args[0] == "qexp"
     assert Path(args[args.index("takeover") + 1]) == root / ".qexp"
-    assert "--tasks-after=task-24" in args
+    assert "--tasks-after=000000000024" in args
 
     assert main([*args[1:], "--format=json"]) == 0
 
     result = json.loads(capsys.readouterr().out)["task_impact"]
     assert result["count"] == 27
-    assert [task["task_id"] for task in result["tasks"]] == ["task-25", "task-26"]
+    assert [task["task_id"] for task in result["tasks"]] == ["000000000025", "000000000026"]
     assert result["next_task"] is None
     assert snapshot(root) == before
 
@@ -157,7 +157,7 @@ def test_task_preview_paginates_and_supplies_shell_safe_continuation(project, ca
 def test_unreadable_exact_attempt_does_not_authorize_retry(project, capsys):
     root, _, previous = project
     cfg = config(previous, root)
-    task = submit(cfg, ["echo", "interrupted"], task_id="interrupted", working_dir=root)
+    task = submit(cfg, ["echo", "interrupted"], task_id="nterrpted512", working_dir=root)
     attempt = claim_task(cfg, task.task_id, [0], reservation_runtime_root=previous.root)
     assert attempt is not None
     path = attempt_path(cfg.shared_root, task.task_id, attempt.attempt_number)
@@ -174,7 +174,7 @@ def test_unreadable_exact_attempt_does_not_authorize_retry(project, capsys):
 def test_task_cancellation_is_visible_before_attempt_stop_publication(project, capsys):
     root, _, previous = project
     cfg = config(previous, root)
-    pending = submit(cfg, ["echo", "interrupted"], task_id="interrupted", working_dir=root)
+    pending = submit(cfg, ["echo", "interrupted"], task_id="nterrpted512", working_dir=root)
     attempt = claim_task(cfg, pending.task_id, [0], reservation_runtime_root=previous.root)
     assert attempt is not None
     path = task_path(cfg.shared_root, pending.task_id)
@@ -204,7 +204,7 @@ def test_preview_distinguishes_the_remote_claim_from_a_running_process(project, 
     other = config(successor, root)
     create_group(cfg, "training", ["g2", "g3"])
     task = submit(
-        cfg, ["echo", "shared"], task_id="shared", group="training", sharing_mode="spillover", working_dir=root
+        cfg, ["echo", "shared"], task_id="shareda4d200", group="training", sharing_mode="spillover", working_dir=root
     )
     offer(cfg, task.task_id)
     attempt = claim_task(other, task.task_id, [0], reservation_runtime_root=successor.root)
@@ -224,7 +224,7 @@ def test_preview_distinguishes_the_remote_claim_from_a_running_process(project, 
 def test_task_preview_fails_closed_on_malformed_control(project, capsys):
     root, _, previous = project
     cfg = config(previous, root)
-    task = submit(cfg, ["echo", "queued"], task_id="queued", working_dir=root)
+    task = submit(cfg, ["echo", "queued"], task_id="qeedd36b0000", working_dir=root)
     path = task_path(cfg.shared_root, task.task_id)
     value = read_json(path)
     value["task"]["control"] = None
@@ -241,7 +241,7 @@ def test_task_preview_fails_closed_on_malformed_control(project, capsys):
 def test_confirmed_group_selection_covers_tasks_beyond_current_page(project, capsys):
     root, runtime, previous = project
     cfg = config(previous, root)
-    for group, task in (("blue", "zz-blue"), ("green", "zz-green")):
+    for group, task in (("blue", "zz0000000001"), ("green", "zz0000000002")):
         create_group(cfg, group, ["g2", "g3"])
         submit(cfg, ["echo", task], task_id=task, group=group, working_dir=root)
         path = group_path(cfg.shared_root, group)
@@ -249,7 +249,7 @@ def test_confirmed_group_selection_covers_tasks_beyond_current_page(project, cap
         document["group"]["worker_set"].pop("g2")
         atomic_replace(path, document)
     for index in range(25):
-        submit(cfg, ["echo", "queued"], task_id=f"task-{index:02}", working_dir=root)
+        submit(cfg, ["echo", "queued"], task_id=f"{index:012d}", working_dir=root)
     expire_registration(cfg)
     before = snapshot(root)
 
@@ -262,12 +262,12 @@ def test_confirmed_group_selection_covers_tasks_beyond_current_page(project, cap
     assert "--add-primary-worker=blue" in shlex.split(continuation)
     assert main([*shlex.split(continuation)[1:], "--format=json"]) == 0
     continued = json.loads(capsys.readouterr().out)
-    assert [task["task_id"] for task in continued["task_impact"]["tasks"]] == ["zz-blue", "zz-green"]
+    assert [task["task_id"] for task in continued["task_impact"]["tasks"]] == ["zz0000000001", "zz0000000002"]
     assert [change["group_name"] for change in continued["selected_group_changes"]] == ["blue", "green"]
 
     preview = preview_project_takeover(runtime, root, "g2", selected_groups=("green", "blue"))
     plan_id = preview["plan_id"]
-    assert preview["task_impact"]["next_task"] == "task-24"
+    assert preview["task_impact"]["next_task"] == "000000000024"
     assert [item["group_name"] for item in preview["selected_group_changes"]] == ["blue", "green"]
     assert [item["affected_task_count"] for item in preview["selected_group_changes"]] == [1, 1]
     confirmed = confirm_project_takeover(runtime, root, "g2", plan_id, selected_groups=("blue", "green"))
@@ -283,11 +283,11 @@ def test_confirmed_group_selection_covers_tasks_beyond_current_page(project, cap
     with pytest.raises(TakeoverUsageError, match="--plan"):
         confirm_project_takeover(runtime, root, "g2", plan_id, selected_groups=("green", "blue"))
 
-    off_page = task_path(cfg.shared_root, "zz-green")
+    off_page = task_path(cfg.shared_root, "zz0000000002")
     malformed = read_json(off_page)
     malformed["task"]["control"] = None
     atomic_replace(off_page, malformed)
-    with pytest.raises(RuntimeError, match="zz-green.*malformed control"):
+    with pytest.raises(RuntimeError, match="zz0000000002.*malformed control"):
         preview_project_takeover(runtime, root, "g2", selected_groups=("green",))
 
 
@@ -296,8 +296,8 @@ def test_group_confirmation_includes_offered_tasks_from_another_home(project):
     target = config(previous, root)
     other = config(runtime, root)
     create_group(target, "training", ["g2", "g3"])
-    submit(target, ["true"], task_id="private", group="training", working_dir=root)
-    submit(other, ["true"], task_id="away", group="training", sharing_mode="spillover", working_dir=root)
+    submit(target, ["true"], task_id="prvate715d00", group="training", working_dir=root)
+    submit(other, ["true"], task_id="away378c0000", group="training", sharing_mode="spillover", working_dir=root)
     path = group_path(target.shared_root, "training")
     document = read_json(path)
     document["group"]["worker_set"].pop("g2")
@@ -309,9 +309,9 @@ def test_group_confirmation_includes_offered_tasks_from_another_home(project):
 
     initial = preview()
     assert initial["selected_group_changes"][0]["affected_task_count"] == 1
-    offer(other, "away")
+    offer(other, "away378c0000")
     current = preview()
     assert current["selected_group_changes"][0]["affected_task_count"] == 2
-    assert [task["task_id"] for task in current["task_impact"]["tasks"]] == ["away", "private"]
+    assert [task["task_id"] for task in current["task_impact"]["tasks"]] == ["away378c0000", "prvate715d00"]
     with pytest.raises(TakeoverUsageError, match="fresh --plan"):
         confirm_project_takeover(runtime, root, "g2", initial["plan_id"], selected_groups=("training",))

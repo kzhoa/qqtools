@@ -18,7 +18,7 @@ from ..group_namespace import is_group_authority_isolated
 from ..locks import exclusive, schema_lock, schema_writer_lock
 from ..paths import shared_paths, task_path
 from ..project_activation import project_activation_transaction
-from ..protocol_compatibility import OBSERVATION_CAPABILITY
+from ..protocol_compatibility import DASHBOARD_CAPABILITY, OBSERVATION_CAPABILITY
 from ..records import TaskRecord, validate_identifier
 from ..store import atomic_replace, check_mutation_fence, read_json
 from ..tasks import load_task
@@ -256,6 +256,8 @@ def _install_observation_capability(cfg: RootConfig) -> bool:
 def _observation_activation_allowed(cfg: RootConfig, capabilities: list[str]) -> bool:
     """Allow new roots or a fenced canonical old root to activate."""
 
+    if DASHBOARD_CAPABILITY not in capabilities:
+        return False
     if OBSERVATION_CAPABILITY in capabilities:
         return True
     try:
@@ -379,6 +381,8 @@ class ObservationMaintenance:
             _value, capabilities = _read_schema_capabilities(self._cfg)
         except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
             return {"state": "degraded", "reason": f"observation_schema_unreadable:{exc}"}
+        if DASHBOARD_CAPABILITY not in capabilities:
+            return {"state": "waiting", "reason": "observation_activation_deferred"}
         if OBSERVATION_CAPABILITY in capabilities:
             return None
         if state.get("state") not in {"building", "degraded", "active"}:

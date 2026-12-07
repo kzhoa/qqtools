@@ -427,7 +427,7 @@ def test_projection_accepts_current_batch_submit_writer_record(tmp_path: Path) -
     create_group(cfg, "exp")
     manifest = tmp_path / "explicit.yaml"
     manifest.write_text(
-        "tasks:\n  - task_id: explicit-a\n    command: [echo, a]\n  - task_id: explicit-b\n    command: [echo, b]\n",
+        "tasks:\n  - key: explicit-a\n    command: [echo, a]\n  - key: explicit-b\n    command: [echo, b]\n",
         encoding="utf-8",
     )
     tasks = batch_submit(cfg, manifest, group="exp")

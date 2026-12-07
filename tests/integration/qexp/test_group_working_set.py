@@ -275,7 +275,7 @@ def test_terminal_members_settle_across_slices_and_retry_restores_group(tmp_path
     from qqtools.plugins.qexp.runtime.submission import submit_specs
 
     monkeypatch.setattr(maintenance, "_LANE_IDLE_SECONDS", 0)
-    specs = [{"task_id": f"t{i:02}", "command": ["true"]} for i in range(17)]
+    specs = [{"task_id": f"{i:012d}", "command": ["true"]} for i in range(17)]
     submitted = submit_specs(cfg, specs, group_name=name, kind="bulk", idempotency_key="terminal-batch")
     failed = submitted[0]
     attempt = claim_task(cfg, failed.task_id, [0])
@@ -374,7 +374,7 @@ def test_cross_machine_cancel_watermark_orders_contending_appends(cfg, tmp_path,
     monkeypatch.setattr(owner, method, pause_once)
 
     def append():
-        return submit(other, ["true"], group="race", task_id="contender")
+        return submit(other, ["true"], group="race", task_id="cntender1139")
 
     def cancel():
         return group_control(cfg, "race", "cancel", terminate_running=terminate)["cancellation_operation"]

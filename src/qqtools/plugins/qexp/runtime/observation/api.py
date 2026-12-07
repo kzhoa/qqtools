@@ -1,4 +1,4 @@
-"""Public paginated Task observation API."""
+"""Public Task observation APIs."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from typing import Any
 from ...config_types import RootConfig
 from ...layout import project_id
 from ..records import TASK_ID_PATTERN
+from .dashboard import read_dashboard_summary
 
 _CURSOR_V1_FIELDS = frozenset({"v", "project", "phase", "group", "order", "generation", "last"})
 _CURSOR_V2_FIELDS = _CURSOR_V1_FIELDS | {"name"}
@@ -29,7 +30,7 @@ _OBSERVATION_EXIT_CODES = {
 
 
 class ObservationError(RuntimeError):
-    """A stable error raised while producing a paginated observation."""
+    """A stable error raised while producing a Task observation."""
 
     code: str
     message: str
@@ -384,4 +385,4 @@ def list_tasks_page(
     }
 
 
-__all__ = ["ObservationError", "list_tasks_page"]
+__all__ = ["ObservationError", "list_tasks_page", "read_dashboard_summary"]

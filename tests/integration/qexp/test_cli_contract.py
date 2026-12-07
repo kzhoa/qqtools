@@ -3,6 +3,7 @@ import os
 import shlex
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import ANY
 
 import pytest
 
@@ -382,7 +383,7 @@ def test_agent_run_reports_foreground_start(tmp_path: Path, monkeypatch, capsys)
 
     monkeypatch.setattr("qqtools.plugins.qexp.agent.lifecycle.run_machine_agent_loop", run_foreground)
 
-    assert main([*_base_args(cfg), "--machine-runtime-root", str(runtime.root), "agent", "run"]) == 0
+    assert main(["--machine-runtime-root", str(runtime.root), "agent", "run"]) == 0
     assert received == ["manual_run"]
     assert capsys.readouterr().out == ""
 
@@ -397,7 +398,7 @@ def test_agent_run_already_running_is_operational(tmp_path: Path, monkeypatch, c
         lambda _runtime: (_ for _ in ()).throw(MachineAgentStartError("already running")),
     )
 
-    assert main([*_base_args(cfg), "--machine-runtime-root", str(runtime.root), "agent", "run"]) == 1
+    assert main(["--machine-runtime-root", str(runtime.root), "agent", "run"]) == 1
     assert "already running" in capsys.readouterr().err
 
 
@@ -589,7 +590,11 @@ def test_retry_can_explicitly_supersede_exact_live_durable_attempt(tmp_path: Pat
 
     superseded = load_task(cfg, task.task_id)
     receipt = superseded.attempt_control["last_supersession"]
-    assert superseded.state == {"projection": "queued", "reason": "attempt_superseded_by_retry"}
+    assert superseded.state == {
+        "phase_changed_at": ANY,
+        "projection": "queued",
+        "reason": "attempt_superseded_by_retry",
+    }
     assert superseded.claim_control["active_claim"] is None
     assert superseded.claim_control["fencing_epoch"] == original_epoch + 1
     assert superseded.attempt_control["current_attempt_id"] is None
@@ -839,7 +844,7 @@ def test_legacy_project_requires_explicit_migration(tmp_path: Path, monkeypatch,
     record = json.loads(record_path.read_text(encoding="utf-8"))
     record["machine"].pop("agent_runtime")
     record_path.write_text(json.dumps(record), encoding="utf-8")
-    base = [*_base_args(cfg), "--machine-runtime-root", str(runtime_root), "agent"]
+    base = ["--machine-runtime-root", str(runtime_root), "agent"]
     monkeypatch.setattr(
         "qqtools.plugins.qexp.cli.local_handlers.ensure_machine_agent_started",
         lambda _runtime: (None, {}),
@@ -987,8 +992,6 @@ def test_submit_cli_replays_committed_operation_during_current_log_incident(tmp_
         "submit",
         "--no-activate",
         "--format=json",
-        "--task-id",
-        "stable",
         "--idempotency-key",
         "accepted",
         "--",
@@ -1011,8 +1014,6 @@ def test_submit_cli_replays_committed_operation_during_current_log_incident(tmp_
         "submit",
         "--no-activate",
         "--format=json",
-        "--task-id",
-        "new",
         "--idempotency-key",
         "new",
         "--",

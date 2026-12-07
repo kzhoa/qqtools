@@ -127,6 +127,8 @@ def _advance_operation_work(
         from ..runtime.submission import advance_submission_cleanup_step
 
         outcome = advance_submission_cleanup_step(cfg, operation_id)
+        if outcome.get("state") == "waiting":
+            return {"state": "waiting", "reason": outcome["stage"]}
         if outcome.get("state") == "completed":
             return {"state": "completed", "proof": {"operation_id": operation_id, "source": "submission_finalizer"}}
         if outcome.get("state") == "intervention":

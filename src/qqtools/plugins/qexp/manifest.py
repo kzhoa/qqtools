@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import re
 import warnings
-from collections.abc import Hashable
+from collections.abc import Hashable, Mapping, Sequence
 from dataclasses import dataclass
+from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 from typing import Any
 
@@ -26,7 +28,8 @@ _DEFAULTS_KEYS = {
     "live_progress",
 }
 _TASK_KEYS = {
-    "task_id",
+    "key",
+    "depends_on_keys",
     "name",
     "command",
     "requested_gpus",
@@ -168,6 +171,57 @@ def _live_progress(value: Any, path: str) -> bool | None:
     if value is None or type(value) is bool:
         return value
     raise ValueError(f"{path} must be a boolean or null.")
+
+
+def _manifest_key(value: object, path: str) -> None:
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", value):
+        raise ValueError(f"{path} must be an identifier of at most 64 characters.")
+
+
+def read_submission_manifest(path: Path) -> dict[str, Any]:
+    """Read one input snapshot and validate manifest-local references before Project discovery."""
+    try:
+        value = yaml.load(path.read_text(encoding="utf-8"), Loader=_UniqueKeySafeLoader)
+    except yaml.YAMLError as exc:
+        raise ValueError(f"Invalid submission manifest: {exc}") from exc
+    root = _mapping(value, "root")
+    entries = root.get("tasks")
+    if not isinstance(entries, list) or not entries:
+        raise ValueError("tasks must be a non-empty list.")
+    for i, raw in enumerate(entries):
+        label = f"tasks[{i}]"
+        _reject_unknown(_mapping(raw, label), _TASK_KEYS, label)
+    validate_manifest_keys(entries)
+    return root
+
+
+def validate_manifest_keys(entries: Sequence[Mapping[str, Any]]) -> None:
+    """Validate local Task references before any Project reads or Task allocation."""
+    keys = set()
+    references = set()
+    graph = TopologicalSorter()
+    for i, entry in enumerate(entries):
+        label = f"tasks[{i}]"
+        refs = entry.get("depends_on_keys", [])
+        if not isinstance(refs, (list, tuple)):
+            raise ValueError(f"{label}.depends_on_keys must be a list of keys.")
+        for ref in refs:
+            _manifest_key(ref, f"{label}.depends_on_keys")
+            references.add(ref)
+        if "key" in entry:
+            key = entry["key"]
+            _manifest_key(key, f"{label}.key")
+            if key in keys:
+                raise ValueError(f"duplicate manifest key {key!r}.")
+            keys.add(key)
+            graph.add(key, *refs)
+    missing = references - keys
+    if missing:
+        raise ValueError(f"unknown manifest dependency key {min(missing)!r}.")
+    try:
+        graph.prepare()
+    except CycleError as exc:
+        raise ValueError(f"manifest dependency cycle: {exc.args[1]}") from exc
 
 
 def _depends_on(value: Any, path: str) -> list[str]:
@@ -317,7 +371,7 @@ def _apply_flat_fields(entry: dict[str, Any], placement: dict[str, Any], task_pa
         else:
             result[canonical] = _offer_after(entry[flat_name], f"{task_path}.{flat_name}")
     if used:
-        label = entry.get("name") or entry.get("task_id") or task_path
+        label = entry.get("name") or entry.get("key") or task_path
         warnings.warn(
             f"{task_path} ({label}) uses deprecated flat placement fields: {', '.join(used)}.",
             FutureWarning,
@@ -360,6 +414,7 @@ def _validate_effective_placement(placement: dict[str, Any], path: str) -> None:
 def parse_submission_manifest(
     path: Path,
     *,
+    document: dict[str, Any] | None = None,
     group_name: str | None | object = UNSET,
     tmux_override: bool | None | object = UNSET,
     live_progress_override: bool | None | object = UNSET,
@@ -408,8 +463,7 @@ def parse_submission_manifest(
     ):
         raise ValueError("working_directory override must be a path or null.")
 
-    raw = yaml.load(manifest_path.read_text(encoding="utf-8"), Loader=_UniqueKeySafeLoader) or {}
-    root = _mapping(raw, "root")
+    root = read_submission_manifest(manifest_path) if document is None else document
     _reject_unknown(root, _ROOT_KEYS, "root")
     group = _optional_mapping(root.get("group"), "group")
     _reject_unknown(group, _GROUP_KEYS, "group")
@@ -541,9 +595,8 @@ def parse_submission_manifest(
         else:
             effective_cwd, cwd_source = str(project_base), "project_policy"
 
-        task_id = entry.get("task_id")
-        if task_id is not None:
-            validate_identifier(task_id, f"{task_path}.task_id")
+        key = entry.get("key")
+        refs = entry.get("depends_on_keys", [])
         name = entry.get("name")
         if name is not None and not isinstance(name, str):
             raise ValueError(f"{task_path}.name must be a string or null.")
@@ -554,7 +607,8 @@ def parse_submission_manifest(
         # Placement fields use task > defaults > built-in.  A task CPU/GPU lane
         # is checked after every supported bulk override has been applied.
         item = {
-            "task_id": task_id,
+            **({"key": key} if key is not None else {}),
+            **({"depends_on_keys": sorted(set(refs))} if refs else {}),
             "name": name,
             "command": _command(entry["command"], f"{task_path}.command"),
             "requested_gpus": effective_gpus,
@@ -567,6 +621,9 @@ def parse_submission_manifest(
             "fallback_machines": placement.get("fallback_machines", "group"),
             "offer_after_seconds": placement.get("offer_after_seconds"),
         }
+        # Released keyless manifests included an unset ID in their idempotency digest.
+        if key is None and not refs:
+            item["task_id"] = None
         if effective_live_progress is not None:
             item["live_progress"] = effective_live_progress
         if "sharing_mode" not in item or item["sharing_mode"] is None:
@@ -590,7 +647,8 @@ def parse_submission_manifest(
         normalized.append(item)
         sources.append(
             {
-                "task_id": "task" if task_id is not None else "builtin",
+                **({"key": "task"} if key is not None else {}),
+                **({"depends_on_keys": "task"} if refs else {}),
                 "name": "task" if name is not None else "builtin",
                 "command": "task",
                 "requested_gpus": gpu_source,
@@ -638,7 +696,6 @@ def normalize_command_submission(
     *,
     requested_gpus: int = 1,
     requested_cpus: int | None = None,
-    task_id: str | None = None,
     name: str | None = None,
     group: str | None = None,
     working_directory: str | Path | None = None,
@@ -660,8 +717,6 @@ def normalize_command_submission(
     if not directory.is_absolute():
         directory = cwd / directory
     directory = directory.resolve()
-    if task_id is not None:
-        validate_identifier(task_id, "task_id")
     if name is not None and not isinstance(name, str):
         raise ValueError("name must be a string or null.")
     validate_group_name(group)
@@ -669,7 +724,7 @@ def normalize_command_submission(
     _requested_cpus(requested_cpus, "requested_cpus")
     live_progress_value = _live_progress(live_progress_override, "live_progress_override")
     item = {
-        "task_id": task_id,
+        "task_id": None,
         "name": name,
         "command": list(command),
         "requested_gpus": requested_gpus,
@@ -687,7 +742,7 @@ def normalize_command_submission(
     _validate_effective_placement(item, "command placement")
     _validate_lane(item, 0)
     return item, {
-        "task_id": "task" if task_id is not None else "builtin",
+        "task_id": "builtin",
         "name": "task" if name is not None else "builtin",
         "command": "task",
         "requested_gpus": "cli",

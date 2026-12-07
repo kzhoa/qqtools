@@ -7,27 +7,36 @@ import re
 import stat
 import uuid
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
 from ...infrastructure.filesystem import fsync_directory
 from ..locks import exclusive
 from ..paths import shared_paths, task_path
-from ..protocol_compatibility import OBSERVATION_CAPABILITY
-from ..records import TASK_ID_PATTERN
+from ..protocol_compatibility import (
+    DASHBOARD_CAPABILITY,
+    DASHBOARD_MIGRATION_FENCE,
+    OBSERVATION_CAPABILITY,
+    TASK_ID_MIGRATION_FENCE,
+)
+from ..records import TASK_ID_PATTERN, TASK_PHASES
 from ..store import atomic_replace, check_mutation_fence, read_json, read_json_limited, require_json_size
 
 if TYPE_CHECKING:
     from ..records import TaskRecord
+    from .tree import IndexTree
 
 
-OBSERVATION_VERSION = 1
+OBSERVATION_VERSION = 2
 MAX_STATE_BYTES = 64 * 1024
 MAX_CANDIDATE_PAGES = 1024
 MAX_CANDIDATE_BYTES = 8 * 1024 * 1024
 _GENERATION_PATTERN = re.compile(r"^[0-9a-f]{32}$")
-_STATE_FIELDS = frozenset({"version", "project_id", "generation", "state", "revision", "dirty", "build"})
+_STATE_FIELDS = frozenset({"version", "project_id", "generation", "state", "revision", "dirty", "build", "counts"})
 _STATES = frozenset({"building", "active", "degraded"})
+_MAX_RECENCY_SECOND = 253_402_300_799  # 9999-12-31T23:59:59Z
+_RECENCY_KEY_PATTERN = re.compile(r"([0-9]{12})-(.+)")
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,7 +66,7 @@ def _project_id(cfg: object) -> str:
     return project_id(cfg.shared_root)
 
 
-def _schema_has_capability(cfg: object) -> bool:
+def _schema_has_capability(cfg: object, capability: str = OBSERVATION_CAPABILITY) -> bool:
     """Read the authoritative capability marker without silently accepting corruption."""
     path = shared_paths(cfg.shared_root)["schema"] / "version.json"
     value = read_json(path)
@@ -69,7 +78,11 @@ def _schema_has_capability(cfg: object) -> bool:
         return False
     if not isinstance(capabilities, list) or not all(type(item) is str for item in capabilities):
         raise ValueError("qexp schema/version.json has malformed required capabilities.")
-    return OBSERVATION_CAPABILITY in capabilities
+    return (
+        capability in capabilities
+        and DASHBOARD_MIGRATION_FENCE not in capabilities
+        and TASK_ID_MIGRATION_FENCE not in capabilities
+    )
 
 
 def _validate_state(cfg: object, value: object) -> dict[str, Any]:
@@ -90,6 +103,13 @@ def _validate_state(cfg: object, value: object) -> dict[str, Any]:
         raise ValueError("Task observation dirty marker is invalid.")
     if value["build"] is not None and not isinstance(value["build"], dict):
         raise ValueError("Task observation build state must be an object or null.")
+    counts = value["counts"]
+    if (
+        not isinstance(counts, dict)
+        or set(counts) != set(TASK_PHASES)
+        or any(type(count) is not int or count < 0 for count in counts.values())
+    ):
+        raise ValueError("Task observation phase counts are invalid.")
     # Validate the exact encoded budget here as well as on write. This catches
     # a state that was replaced between the bounded read and its use.
     require_json_size(value, max_bytes=MAX_STATE_BYTES, record_type="task_observation_state")
@@ -144,6 +164,7 @@ def new_state(cfg: object, *, state: str = "building") -> dict[str, Any]:
         "revision": 0,
         "dirty": False,
         "build": None,
+        "counts": dict.fromkeys(TASK_PHASES, 0),
     }
 
 
@@ -178,8 +199,17 @@ def _catalog_tree(base: Path) -> Any:
     return _new_tree(base / "catalog")
 
 
+def recency_tree(base: Path, phase: str) -> IndexTree:
+    """Return the recency partition for one Task phase in a generation."""
+    from .tree import IndexTree
+
+    if phase not in TASK_PHASES:
+        raise ValueError("Task phase is invalid for observation indexing.")
+    return IndexTree(base / "recency", phase=phase, is_recency=True)
+
+
 def initialize_generation(cfg: object, state: dict[str, Any]) -> Path:
-    """Create a generation directory and its mandatory empty catalog root."""
+    """Create a generation with an empty catalog and per-phase recency roots."""
     value = _validate_state(cfg, state)
     root = observation_path(cfg)
     generations = root / "generations"
@@ -190,6 +220,9 @@ def initialize_generation(cfg: object, state: dict[str, Any]) -> Path:
     generation.mkdir(parents=True, exist_ok=True)
     catalog = _catalog_tree(generation)
     _ensure_tree_root(catalog)
+    for phase in TASK_PHASES:
+        recency_tree(generation, phase).ensure_root()
+    _fsync_directory_chain(generation / "recency", generation)
     _fsync_directory_chain(generation, cfg.shared_root)
     return generation
 
@@ -228,6 +261,25 @@ def _validate_task_id(task_id: str) -> str:
     return task_id
 
 
+def _recency_key(task_id: str, timestamp: str) -> str:
+    value = datetime.fromisoformat(timestamp)
+    if value.tzinfo is None or value.utcoffset() != timezone.utc.utcoffset(None) or value.microsecond:
+        raise ValueError("Task phase change timestamp must be in UTC at second resolution.")
+    seconds = int(value.timestamp())
+    return f"{_MAX_RECENCY_SECOND - seconds:012d}-{task_id}"
+
+
+def decode_recency_key(key: str) -> tuple[str, str]:
+    """Return the UTC ISO-8601 timestamp and original Task ID from a recency key."""
+    match = _RECENCY_KEY_PATTERN.fullmatch(key)
+    if match is None:
+        raise ValueError("Task observation recency key is malformed.")
+    inverted, task_id = match.groups()
+    _validate_task_id(task_id)
+    timestamp = datetime.fromtimestamp(_MAX_RECENCY_SECOND - int(inverted), timezone.utc)
+    return timestamp.isoformat().replace("+00:00", "Z"), task_id
+
+
 def _load_previous_task(cfg: object, task_id: str) -> TaskRecord | None:
     from ..records import TaskRecord
 
@@ -250,7 +302,7 @@ def _task_routes(task: TaskRecord | None) -> tuple[tuple[str | None, str | None]
         raise ValueError("Task truth ID is invalid.")
     phase = task.state.get("projection")
     group = task.group_name
-    if not isinstance(phase, str) or not phase:
+    if phase not in TASK_PHASES:
         raise ValueError("Task phase is invalid for observation indexing.")
     if group is not None:
         _validate_task_id(group)
@@ -286,8 +338,37 @@ def _retire_empty_partition(base: Path, tree: Any, catalog: Any, catalog_key: st
     catalog.ensure_root()
 
 
+def _recency_membership(task: TaskRecord | None) -> tuple[str, str] | None:
+    if task is None:
+        return None
+    return task.state["projection"], _recency_key(task.task_id, task.state["phase_changed_at"])
+
+
+def _sync_recency(
+    base: Path,
+    counts: dict[str, int],
+    old_entry: tuple[str, str] | None,
+    new_entry: tuple[str, str] | None,
+) -> None:
+    # A building scan may encounter a Task already published by a writer or
+    # revisited after a cursor reset. Count only actual membership changes.
+    for entry, is_addition in ((old_entry, False), (new_entry, True)):
+        if entry is None:
+            continue
+        phase, key = entry
+        tree = recency_tree(base, phase)
+        if not tree.root_path.exists():
+            raise OSError(f"Task observation recency root is missing for phase {phase!r}.")
+        if is_addition:
+            counts[phase] += tree.add(key)
+        else:
+            counts[phase] -= tree.discard(key)
+            if counts[phase] < 0:
+                raise ValueError(f"Task observation count is inconsistent for phase {phase!r}.")
+
+
 def sync_task(cfg: object, state: dict[str, Any], previous: TaskRecord | None, current: TaskRecord | None) -> None:
-    """Synchronize one Task while the caller holds the observation lock."""
+    """Sync Task indexes and update in-memory counts under the observation lock."""
     state = _validate_state(cfg, state)
     if previous is None and current is None:
         return
@@ -299,7 +380,9 @@ def sync_task(cfg: object, state: dict[str, Any], previous: TaskRecord | None, c
         raise ValueError("Current Task ID does not match the publication path.")
     old_routes = set(_task_routes(previous))
     new_routes = set(_task_routes(current))
-    if old_routes == new_routes:
+    old_recency = _recency_membership(previous)
+    new_recency = _recency_membership(current)
+    if old_routes == new_routes and old_recency == new_recency:
         return
 
     base = observation_path(cfg) / "generations" / state["generation"]
@@ -329,7 +412,11 @@ def sync_task(cfg: object, state: dict[str, Any], previous: TaskRecord | None, c
             catalog.add(key)
         tree.add(task_id)
 
+    counts = dict(state["counts"])
+    if old_recency != new_recency:
+        _sync_recency(base, counts, old_recency, new_recency)
     _fsync_directory_chain(base, cfg.shared_root)
+    state["counts"] = counts
 
 
 def _degrade_after_publication(cfg: object, state: dict[str, Any]) -> None:
@@ -344,7 +431,9 @@ def _degrade_after_publication(cfg: object, state: dict[str, Any]) -> None:
         pass
 
 
-def _prepare_mutation(cfg: object, task_id: str) -> tuple[dict[str, Any], bool, TaskRecord | None, dict[str, Any]]:
+def _prepare_mutation(
+    cfg: object, task_id: str, *, is_save: bool
+) -> tuple[dict[str, Any], bool, TaskRecord | None, dict[str, Any]]:
     initialize_state = False
     try:
         state = read_state(cfg)
@@ -357,7 +446,7 @@ def _prepare_mutation(cfg: object, task_id: str) -> tuple[dict[str, Any], bool, 
         initialize_state = True
 
     is_clean = state["state"] in {"active", "building"} and not state["dirty"]
-    previous = _load_previous_task(cfg, task_id) if is_clean else None
+    previous = _load_previous_task(cfg, task_id) if is_save or is_clean else None
     from ..maintenance_outbox import prepare_target_work
 
     descriptor = prepare_target_work(
@@ -380,19 +469,18 @@ def _publish(
     cfg: object,
     task_id: str,
     current: TaskRecord | None,
-    write_truth: Callable[[], None],
+    write_truth: Callable[[TaskRecord | None], None],
 ) -> None:
     _validate_task_id(task_id)
     if current is not None and current.task_id != task_id:
         raise ValueError("Current Task ID does not match the publication path.")
-    if not _schema_has_capability(cfg):
-        write_truth()
-        return
+    if not _schema_has_capability(cfg, DASHBOARD_CAPABILITY):
+        raise RuntimeError("Task mutation requires completed offline Project migration.")
 
     with exclusive(_observation_lock_path(cfg)):
-        state, is_clean, previous, descriptor = _prepare_mutation(cfg, task_id)
+        state, is_clean, previous, descriptor = _prepare_mutation(cfg, task_id, is_save=current is not None)
         # A callback failure leaves the durable dirty intent in place.
-        write_truth()
+        write_truth(previous)
         if not is_clean:
             from ..maintenance_outbox import activate_work
 
@@ -421,14 +509,14 @@ def _publish(
             activate_work(cfg, descriptor)
 
 
-def publish_task(cfg: object, task: TaskRecord, write_truth: Callable[[], None]) -> None:
+def publish_task(cfg: object, task: TaskRecord, write_truth: Callable[[TaskRecord | None], None]) -> None:
     """Publish Task truth and synchronize its live observation memberships."""
     _publish(cfg, task.task_id, task, write_truth)
 
 
 def delete_task_truth(cfg: object, task_id: str, write_truth: Callable[[], None]) -> None:
     """Publish durable Task deletion and retire its observation memberships."""
-    _publish(cfg, task_id, None, write_truth)
+    _publish(cfg, task_id, None, lambda _previous: write_truth())
 
 
 def read_candidates(

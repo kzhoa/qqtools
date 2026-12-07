@@ -110,7 +110,7 @@ def test_progress_policy_cli_reports_default_and_configured_value(tmp_path: Path
         "effective_values": {"interval_seconds": 30, "source": "default", "applies_to": "new_launches"},
     }
 
-    assert main([*base, "config", "set", "progress", "--interval-seconds", "60", "--format=json"]) == 0
+    assert main([*base, "config", "set", "progress", "--interval", "60", "--format=json"]) == 0
     configured = json.loads(capsys.readouterr().out)
     assert configured["values"] == {
         "interval_seconds": 60,
@@ -170,7 +170,7 @@ def test_progress_policy_cli_accepts_large_finite_interval(tmp_path: Path, capsy
                 "config",
                 "set",
                 "progress",
-                "--interval-seconds=1e308",
+                "--interval=1e308",
                 "--format=json",
             ]
         )
@@ -198,7 +198,7 @@ def test_launch_handoff_policy_cli_reports_default_and_configured_value(tmp_path
                 "config",
                 "set",
                 "launch-handoff",
-                "--timeout-seconds",
+                "--timeout",
                 "12.5",
                 "--format=json",
             ]
@@ -230,7 +230,7 @@ def test_launch_handoff_policy_cli_rejects_invalid_timeout(tmp_path: Path, capsy
                 "config",
                 "set",
                 "launch-handoff",
-                f"--timeout-seconds={value}",
+                f"--timeout={value}",
                 "--format=json",
             ]
         )
@@ -254,7 +254,7 @@ def test_progress_policy_cli_rejects_invalid_interval(tmp_path: Path, capsys, va
                 "config",
                 "set",
                 "progress",
-                f"--interval-seconds={value}",
+                f"--interval={value}",
             ]
         )
         == 2
@@ -265,11 +265,11 @@ def test_progress_policy_cli_rejects_invalid_interval(tmp_path: Path, capsys, va
 def test_task_list_json_reports_dependency_gate(tmp_path: Path, capsys):
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
     create_group(cfg, "demo", ["gpu-1"])
-    parent = submit(cfg, ["echo", "parent"], task_id="parent", group="demo")
+    parent = submit(cfg, ["echo", "parent"], task_id="parente47100", group="demo")
     child = submit(
         cfg,
         ["echo", "child"],
-        task_id="child",
+        task_id="chdddc900000",
         group="demo",
         depends_on_task_ids=[parent.task_id],
     )

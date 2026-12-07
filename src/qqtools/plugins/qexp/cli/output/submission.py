@@ -157,6 +157,8 @@ def _render_submission(result: Mapping[str, Any], presentation: Mapping[str, obj
                 f"GPUs={_value(task.get('requested_gpus'))} CPUs={_value(task.get('requested_cpus'))} "
                 f"home={_value(task.get('home_machine'))} cwd={_value(task.get('working_directory'))}"
             )
+            if task.get("key") or task.get("depends_on_keys"):
+                lines.append(f"  key={_value(task.get('key'))} depends_on_keys={_value(task.get('depends_on_keys'))}")
             sources = task.get("sources")
             if sources:
                 lines.append(f"  Sources: {_value(sources)}")
@@ -188,7 +190,7 @@ def _render_submission(result: Mapping[str, Any], presentation: Mapping[str, obj
                 lines.append(str(presentation["pointer_warning"]))
             lines.append(
                 format_next(
-                    [task_action("logs", tid, "-f"), task_action("show", tid, "--watch")],
+                    [("ps",), task_action("logs", tid, "-f")],
                     current=("run",),
                     presentation=presentation,
                     project=project_path,
@@ -235,7 +237,10 @@ def _render_submission(result: Mapping[str, Any], presentation: Mapping[str, obj
             lines.extend((f"Task ID: {task_id}", f"Name: {_value(name)}", f"Group: {_value(group_name)}"))
         else:
             lines.append("Task IDs:" if task_ids else "Task IDs: none")
-            lines.extend(f"  {task_id}" for task_id in task_ids[:8])
+            keys = presentation.get("manifest_keys") or ()
+            for index, allocated_id in enumerate(task_ids[:8]):
+                key = keys[index] if index < len(keys) else None
+                lines.append(f"  {key}: {allocated_id}" if key else f"  {allocated_id}")
             if len(task_ids) > 8:
                 lines.append(f"  … (+{len(task_ids) - 8} more)")
             if group_name:

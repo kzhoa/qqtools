@@ -113,7 +113,6 @@ def _submit_task(
     project_root: Path,
     capsys: pytest.CaptureFixture[str],
     *,
-    task_id: str,
     name: str | None = None,
     group: str | None = None,
 ) -> dict[str, Any]:
@@ -122,8 +121,6 @@ def _submit_task(
         "--project",
         str(project_root),
         "--no-activate",
-        "--task-id",
-        task_id,
         "--gpus",
         "1",
     ]
@@ -131,7 +128,7 @@ def _submit_task(
         argv.extend(["--group", group])
     if name is not None:
         argv.extend(["--name", name])
-    argv.extend(["--", "echo", task_id])
+    argv.extend(["--", "echo", "job"])
     code, payload, err = _run_json(argv, capsys)
     assert code == 0, err
     return payload
@@ -208,10 +205,12 @@ def test_resolve_distinguishes_unique_and_ambiguous_task_selectors(
     cfg = workspace["cfg"]
     project_root = workspace["project_root"]
 
-    _submit_task(project_root, capsys, task_id="alpha_unique_01", name="train_alpha")
-    _submit_task(project_root, capsys, task_id="ambig_01", name="shared_name")
-    _submit_task(project_root, capsys, task_id="ambig_02", name="shared_name")
-    _submit_task(project_root, capsys, task_id="solo_01", name="eval_solo")
+    ids = iter(["aaaaaaaaaaa1", "bbbbbbbbbbb1", "bbbbbbbbbbb2", "ccccccccccc1", *(f"dddd{n:08d}" for n in range(22))])
+    monkeypatch.setattr("qqtools.plugins.qexp.runtime.submission_plan.new_task_id", lambda: next(ids))
+    _submit_task(project_root, capsys, name="train_alpha")
+    _submit_task(project_root, capsys, name="shared_name")
+    _submit_task(project_root, capsys, name="shared_name")
+    _submit_task(project_root, capsys, name="eval_solo")
 
     # Direct subtree pagination proof past max_candidates boundary on IndexTree.
     tree = IndexTree(tmp_path / "pfx-tree")
@@ -223,36 +222,36 @@ def test_resolve_distinguishes_unique_and_ambiguous_task_selectors(
     assert bounded.exhausted is False
 
     # Populate sibling subtree leaves via CLI resolve truncation (>20 prefix matches).
-    for idx in range(22):
-        _submit_task(project_root, capsys, task_id=f"bulk_{idx // 11}_{idx:02d}")
+    for _ in range(22):
+        _submit_task(project_root, capsys)
 
-    code, payload, _ = _run_json(["resolve", "alpha_unique_01", "--project", str(project_root)], capsys)
+    code, payload, _ = _run_json(["resolve", "aaaaaaaaaaa1", "--project", str(project_root)], capsys)
     assert code == 0
     assert payload["machine_runtime"]["initialized"] is True
     assert payload["machine_runtime"]["machine_name"] == "g1"
     assert payload["project"]["project_id"] == project_id(cfg.shared_root)
     assert payload["target"] == {
-        "query": "alpha_unique_01",
+        "query": "aaaaaaaaaaa1",
         "status": "resolved",
         "match_kind": "exact_id",
-        "task_id": "alpha_unique_01",
-        "candidates": ["alpha_unique_01"],
+        "task_id": "aaaaaaaaaaa1",
+        "candidates": ["aaaaaaaaaaa1"],
         "complete": True,
     }
 
-    prefix_exit_code, prefix_result, _ = _run_json(["resolve", "alpha_uni", "--project", str(project_root)], capsys)
+    prefix_exit_code, prefix_result, _ = _run_json(["resolve", "aaaa", "--project", str(project_root)], capsys)
     assert prefix_exit_code == 0
     assert prefix_result["target"]["status"] == "resolved"
     assert prefix_result["target"]["match_kind"] == "unique_prefix"
-    assert prefix_result["target"]["task_id"] == "alpha_unique_01"
+    assert prefix_result["target"]["task_id"] == "aaaaaaaaaaa1"
 
-    ambiguous_exit_code, ambiguous_result, _ = _run_json(["resolve", "ambig_", "--project", str(project_root)], capsys)
+    ambiguous_exit_code, ambiguous_result, _ = _run_json(["resolve", "bbbb", "--project", str(project_root)], capsys)
     assert ambiguous_exit_code == 2
     assert ambiguous_result["target"]["status"] == "ambiguous"
-    assert ambiguous_result["target"]["candidates"] == ["ambig_01", "ambig_02"]
+    assert ambiguous_result["target"]["candidates"] == ["bbbbbbbbbbb1", "bbbbbbbbbbb2"]
     assert ambiguous_result["target"]["complete"] is True
 
-    bulk_exit_code, bulk_payload, _ = _run_json(["resolve", "bulk_", "--project", str(project_root)], capsys)
+    bulk_exit_code, bulk_payload, _ = _run_json(["resolve", "dddd", "--project", str(project_root)], capsys)
     assert bulk_exit_code == 2
     assert bulk_payload["target"]["status"] == "ambiguous"
     assert len(bulk_payload["target"]["candidates"]) == 20
@@ -261,12 +260,12 @@ def test_resolve_distinguishes_unique_and_ambiguous_task_selectors(
     name_exit_code, name_payload, _ = _run_json(["resolve", "eval_solo", "--project", str(project_root)], capsys)
     assert name_exit_code == 0
     assert name_payload["target"]["match_kind"] == "exact_name"
-    assert name_payload["target"]["task_id"] == "solo_01"
+    assert name_payload["target"]["task_id"] == "ccccccccccc1"
 
     human_exit_code, human_out, _ = _run_cli(["resolve", "eval_solo", "--project", str(project_root)], capsys)
     assert human_exit_code == 0
     assert "Target" in human_out
-    assert "solo_01" in human_out
+    assert "ccccccccccc1" in human_out
 
     missing_exit_code, missing_payload, _ = _run_json(
         ["resolve", "no_such_task", "--project", str(project_root)], capsys
@@ -292,8 +291,7 @@ def test_attempts_page_in_numeric_order_and_show_reads_only_selected_attempt(
     workspace = _setup_cli_workspace(tmp_path, monkeypatch, with_project=True)
     cfg = workspace["cfg"]
     project_root = workspace["project_root"]
-    task_id = "task_ten_attempts"
-    _submit_task(project_root, capsys, task_id=task_id)
+    task_id = _submit_task(project_root, capsys)["task_ids"][0]
 
     for num in range(1, 11):
         _write_attempt(cfg, task_id, num)
@@ -407,8 +405,7 @@ def test_attempts_page_uses_task_high_water_mark_without_enumerating_history(
     workspace = _setup_cli_workspace(tmp_path, monkeypatch, with_project=True)
     cfg = workspace["cfg"]
     project_root = workspace["project_root"]
-    task_id = "task_bounded_attempts"
-    _submit_task(project_root, capsys, task_id=task_id)
+    task_id = _submit_task(project_root, capsys)["task_ids"][0]
     for number in range(1, 5):
         _write_attempt(cfg, task_id, number)
 
@@ -726,8 +723,7 @@ def test_new_log_commands_require_project_logs(tmp_path, monkeypatch, capsys):
     ws = _setup_cli_workspace(tmp_path, monkeypatch, with_project=True)
     cfg = ws["cfg"]
     project = ws["project_root"]
-    task_id = "log_scope"
-    _submit_task(project, capsys, task_id=task_id)
+    task_id = _submit_task(project, capsys)["task_ids"][0]
     custom_log = tmp_path / "custom.log"
     custom_log.write_text("custom content", encoding="utf-8")
     attempt = _write_attempt(cfg, task_id, 1)
@@ -767,8 +763,7 @@ def test_log_read_pages_selected_attempt_bytes_and_reports_missing_logs(
     workspace = _setup_cli_workspace(tmp_path, monkeypatch, with_project=True)
     cfg = workspace["cfg"]
     project_root = workspace["project_root"]
-    task_id = "task_logs_test"
-    _submit_task(project_root, capsys, task_id=task_id)
+    task_id = _submit_task(project_root, capsys)["task_ids"][0]
 
     earlier_attempt_log = shared_attempt_log_path(cfg, task_id, "att-001")
     earlier_attempt_log.parent.mkdir(parents=True, exist_ok=True)
@@ -852,8 +847,7 @@ def test_availability_set_applies_requested_transition_and_activation_policy(
     cfg = workspace["cfg"]
     project_root = workspace["project_root"]
     create_group(cfg, "grp1", workers=["g1", "g2", "g3"])
-    task_id = "task_avail_01"
-    _submit_task(project_root, capsys, task_id=task_id, group="grp1")
+    task_id = _submit_task(project_root, capsys, group="grp1")["task_ids"][0]
 
     now = datetime.now(timezone.utc)
     mono = time.monotonic()

@@ -47,7 +47,7 @@ def _finish_repair(cfg) -> dict:
 
 def test_doctor_reports_and_repairs_missing_active_marker(tmp_path: Path) -> None:
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
-    task = submit(cfg, ["echo", "repair"], task_id="repair-task")
+    task = submit(cfg, ["echo", "repair"], task_id="repartas7abb")
     _finish_build(cfg)
     reference = _ready_reference(cfg, load_task(cfg, task.task_id))
     marker = (
@@ -71,7 +71,7 @@ def test_doctor_reports_and_repairs_missing_active_marker(tmp_path: Path) -> Non
 
 def test_doctor_rebuilds_corrupt_catalog_from_task_truth(tmp_path: Path) -> None:
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
-    task = submit(cfg, ["echo", "repair"], task_id="catalog-task")
+    task = submit(cfg, ["echo", "repair"], task_id="catagtas4c43")
     _finish_build(cfg)
     reference = _ready_reference(cfg, load_task(cfg, task.task_id))
     catalog = (

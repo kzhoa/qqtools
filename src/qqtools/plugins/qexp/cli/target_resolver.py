@@ -145,7 +145,7 @@ def resolve_target(
     runtime_root: Path,
     selector: str,
     *,
-    mode: Literal["read", "write"],
+    mode: Literal["read", "write", "plumbing"],
     allow_interactive: bool = False,
     stdin: TextIO | None = None,
     stderr: TextIO | None = None,
@@ -198,7 +198,12 @@ def resolve_target(
             )
 
     # 3. Exact name, then glob/substring match — strictly read-only.
-    if mode == "write":
+    if mode == "plumbing" and not valid_id_chars:
+        raise CliUsageError("task_id must be an identifier, a proven-unique prefix, or @last.")
+    if mode == "plumbing":
+        # Preserve the command-specific missing Task result for literal IDs.
+        return target
+    if mode != "read":
         raise CliUsageError(
             f"Target {target!r} did not match an exact full Task ID or proven-unique prefix; "
             "mutations accept only exact Task IDs, unique prefixes, or @last (not names or globs)."

@@ -179,7 +179,9 @@ class GroupDiscoveryService:
         *,
         locator_generation: int,
         continuation: dict[str, Any] | None = None,
+        cleanup_publisher: Callable | None = None,
     ) -> None:
+        self._cleanup_publisher = cleanup_publisher
         self._root = _absolute_path(root, "root")
         validated_group = validate_group_name(group)
         if validated_group is None:
@@ -641,7 +643,8 @@ class GroupDiscoveryService:
 
             # Transfer temporary audit cleanup before retiring the recovery
             # locator. Cleanup has its own fair budget and cannot delay coverage.
-            enqueue_source_cleanup(self._root, self._group, self._active["operation_id"], self._active["revision"])
+            publish = self._cleanup_publisher or enqueue_source_cleanup
+            publish(self._root, self._group, self._active["operation_id"], self._active["revision"])
         debt = self._source_debt
         debt_path = self._active.get("debt_path") if self._active is not None else None
         self._source = None

@@ -25,18 +25,21 @@ def args(cfg):
 
 def test_cli_legacy_json_and_live_page_continuation(tmp_path, capsys):
     cfg = isolated_group(tmp_path, tail=0)
-    for key in ["a", "b", "c"]:
+    for key in ["00000000000a", "00000000000b", "00000000000c"]:
         submit(cfg, ["true"], task_id=key, group="experiment")
     assert main([*args(cfg), "--limit", "-1", "--format", "json"]) == 0
-    assert [item["task_id"] for item in json.loads(capsys.readouterr().out)] == ["a", "b"]
+    assert [item["task_id"] for item in json.loads(capsys.readouterr().out)] == ["00000000000a", "00000000000b"]
     assert main([*args(cfg), "--page-size", "1", "--format=json"]) == 0
     output = capsys.readouterr()
     assert not output.err
     first = json.loads(output.out)
     assert first["consistency"] == "live"
-    assert [item["task_id"] for item in first["items"]] == ["a"]
+    assert [item["task_id"] for item in first["items"]] == ["00000000000a"]
     assert main([*args(cfg), "--cursor", first["next_cursor"], "--format=json"]) == 0
-    assert [item["task_id"] for item in json.loads(capsys.readouterr().out)["items"]] == ["b", "c"]
+    assert [item["task_id"] for item in json.loads(capsys.readouterr().out)["items"]] == [
+        "00000000000b",
+        "00000000000c",
+    ]
     assert main([*args(cfg), "--page-size", "1"]) == 0
     human = capsys.readouterr().out
     assert "page_full" in human and "--cursor" in human and "task list" in human
@@ -44,14 +47,14 @@ def test_cli_legacy_json_and_live_page_continuation(tmp_path, capsys):
 
 def test_exact_name_without_page_options_uses_indexed_page_contract(tmp_path, capsys):
     cfg = isolated_group(tmp_path, tail=0)
-    submit(cfg, ["true"], task_id="first", group="experiment", name="same-name")
-    submit(cfg, ["true"], task_id="second", group="experiment", name="same-name")
-    submit(cfg, ["true"], task_id="other", group="experiment", name="other-name")
+    submit(cfg, ["true"], task_id="frsta7930000", group="experiment", name="same-name")
+    submit(cfg, ["true"], task_id="secnd1636000", group="experiment", name="same-name")
+    submit(cfg, ["true"], task_id="therd9290000", group="experiment", name="other-name")
 
     assert main([*args(cfg), "--name", "same-name", "--format=json"]) == 0
 
     output = json.loads(capsys.readouterr().out)
-    assert [item["task_id"] for item in output["items"]] == ["first", "second"]
+    assert [item["task_id"] for item in output["items"]] == ["frsta7930000", "secnd1636000"]
     assert output["consistency"] == "live"
 
 

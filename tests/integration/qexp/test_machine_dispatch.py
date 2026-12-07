@@ -115,7 +115,7 @@ def test_stale_reservation_is_released_before_capacity_gate(tmp_path: Path) -> N
     ready = submit(cfg, ["echo", "ready"], working_dir=work_dir)
     stale_path = cfg.shared_root / "tasks" / f"{stale.task_id}.json"
     stale_value = read_json(stale_path)
-    stale_value["task"]["state"] = {"projection": "failed", "reason": "test_failure"}
+    stale_value["task"]["state"].update({"projection": "failed", "reason": "test_failure"})
     atomic_replace(stale_path, stale_value)
     runtime = MachineRuntime(tmp_path / "machine-runtime")
     initialize_machine(runtime, "gpu-1", agent_mode="on_demand")

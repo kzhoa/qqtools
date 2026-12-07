@@ -6,6 +6,7 @@ import sys
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import ANY
 
 import pytest
 
@@ -290,7 +291,7 @@ def test_observed_success_after_cancel_remains_succeeded(tmp_path: Path, monkeyp
 
     stored_task = read_json(cfg.shared_root / "tasks" / f"{task.task_id}.json")["task"]
     stored_attempt = read_json(attempt_path(cfg.shared_root, task.task_id, attempt.attempt_number))["attempt"]
-    assert stored_task["state"] == {"projection": "succeeded", "reason": "completed"}
+    assert stored_task["state"] == {"phase_changed_at": ANY, "projection": "succeeded", "reason": "completed"}
     assert stored_attempt["result"]["exit_code"] == 0
     assert stored_attempt["result"]["reason"] == "completed"
     assert stored_task["control"]["termination_result"] == "already_exited"

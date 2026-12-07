@@ -134,8 +134,16 @@ def wait_for(predicate, *, timeout: float, label: str) -> None:
     raise TimeoutError(f"timed out waiting for {label}")
 
 
+def machine_prefix(common: list[str]) -> list[str]:
+    prefix = [common[0]]
+    for option in ("--machine-runtime-root", "--expect-machine"):
+        if value := _single_argument_value(common, option):
+            prefix.extend((option, value))
+    return prefix
+
+
 def is_machine_agent_running(common: list[str], *, env: dict[str, str]) -> bool:
-    status = jrun([*common, "agent", "status"], env=env)
+    status = jrun([*machine_prefix(common), "agent", "status"], env=env)
     return bool(status["is_running"])
 
 
@@ -179,7 +187,7 @@ def _require_test_owned_cleanup(common: list[str], env: dict[str, str]) -> None:
 
 def stop_agent(common: list[str], *, env: dict[str, str]) -> None:
     _require_test_owned_cleanup(common, env)
-    run([*common, "agent", "stop"], env=env, check=False)
+    run([*machine_prefix(common), "agent", "stop"], env=env, check=False)
     wait_for(
         lambda: not is_machine_agent_running(common, env=env),
         timeout=10,

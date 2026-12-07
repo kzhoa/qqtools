@@ -32,7 +32,7 @@ def test_cli_show_set_disable_preserves_configuration(tmp_path, capsys):
                 "--gpu-ids=1,3",
                 "--working-directory",
                 str(tmp_path),
-                "--idle-delay-seconds",
+                "--idle-delay",
                 "0.5",
                 "--format=json",
             ]

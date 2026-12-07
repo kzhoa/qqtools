@@ -19,7 +19,7 @@ def source_path(cfg, operation):
 
 def setup_source(tmp_path):
     cfg = init_shared_root(tmp_path / "project/.qexp", "worker", runtime_root=tmp_path / "runtime")
-    task = submit(cfg, ["true"], task_id="survivor")
+    task = submit(cfg, ["true"], task_id="srvvr7a01000")
     operation = read_json(source_path(cfg, {"submission": {"operation_id": task.submission_operation_id}}))
     operation["submission"]["resolved_context"]["retained_payload"] = "x" * 180_000
     atomic_replace(source_path(cfg, operation), operation)
@@ -148,8 +148,8 @@ def test_bootstrap_and_pending_lanes_converge_with_fresh_typed_continuations(tmp
 
 def test_pending_cookie_advances_past_busy_head_across_fresh_owners(tmp_path, monkeypatch):
     cfg = init_shared_root(tmp_path / "project/.qexp", "worker", runtime_root=tmp_path / "runtime")
-    busy = submit(cfg, ["true"], task_id="busy").submission_operation_id
-    healthy = submit(cfg, ["true"], task_id="healthy").submission_operation_id
+    busy = submit(cfg, ["true"], task_id="bsyc9bc00000").submission_operation_id
+    healthy = submit(cfg, ["true"], task_id="heathy876900").submission_operation_id
     for operation_id in (busy, healthy):
         control.request_repair(cfg, operation_id)
     from qqtools.plugins.qexp.runtime import submission_control_maintenance as maintenance

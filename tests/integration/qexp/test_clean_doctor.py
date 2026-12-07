@@ -194,7 +194,7 @@ def test_cleanup_rejects_untrusted_progress_attempt_path_on_resume(tmp_path: Pat
 def test_submission_finalizer_failure_preserves_task_and_deadline_index(tmp_path: Path, monkeypatch):
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
     create_group(cfg, "exp")
-    task_id = "rollback-index-task"
+    task_id = "000000000001"
     original_atomic_replace = submission_runtime.atomic_replace
     has_failed = False
 
@@ -226,7 +226,7 @@ def test_doctor_finalizes_committed_submission_group(tmp_path: Path, monkeypatch
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
     create_group(cfg, "exp", workers=["gpu-1"])
     manifest = tmp_path / "runs.yaml"
-    manifest.write_text("tasks:\n  - task_id: repair-task\n    command: [echo, ok]\n", encoding="utf-8")
+    manifest.write_text("tasks:\n  - key: repair-task\n    command: [echo, ok]\n", encoding="utf-8")
     original_atomic_replace = submission_runtime.atomic_replace
 
     def fail_group_finalizer(path, value):
@@ -403,7 +403,7 @@ def test_cleanup_waiting_ack_blocks_cancel_offer_and_claim_even_if_task_is_queue
     assert fail_attempt(cfg1, task.task_id, attempt.attempt_id, attempt.current_fencing_token, "test_failure")
     clean(cfg2, task_id=task.task_id)
     task_data = read_json(task_path(shared_root, task.task_id))
-    task_data["task"]["state"] = {"projection": "queued", "reason": None}
+    task_data["task"]["state"].update({"projection": "queued", "reason": None})
     task_data["task"]["placement_runtime"]["queue_scope"] = "home"
     atomic_replace(task_path(shared_root, task.task_id), task_data)
 
@@ -425,7 +425,7 @@ def test_cleaned_task_id_cannot_be_submitted_again(tmp_path: Path):
 
 def test_submission_rechecks_cleanup_tombstone_before_task_creation(tmp_path: Path, monkeypatch):
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
-    task_id = "race-task"
+    task_id = "000000000002"
     original = submission_runtime._reject_cleanup_tombstones
     calls = 0
 

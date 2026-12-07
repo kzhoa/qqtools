@@ -1,5 +1,6 @@
 import signal
 from pathlib import Path
+from unittest.mock import ANY
 
 import pytest
 
@@ -73,7 +74,7 @@ def test_prelaunch_cancel_with_missing_attempt_still_clears_claim_and_reservatio
 
     cancelled = cancel(cfg, task.task_id)
 
-    assert cancelled.state == {"projection": "cancelled", "reason": "cancelled_before_launch"}
+    assert cancelled.state == {"phase_changed_at": ANY, "projection": "cancelled", "reason": "cancelled_before_launch"}
     assert cancelled.claim_control["active_claim"] is None
     assert cancelled.attempt_control["current_attempt_id"] is None
     assert reserved_gpu_ids(cfg.runtime_root) == set()
@@ -122,7 +123,7 @@ def test_blocked_orphan_retry_supersedes_orphan_and_records_audit_event(tmp_path
     current = AttemptRecord.from_dict(read_json(attempt_path(cfg.shared_root, task.task_id, attempt.attempt_number)))
     events = [read_json(path) for path in shared_paths(cfg.shared_root)["events"].glob("*/*.json")]
     audit_event = next(event for event in events if event["event_type"] == "orphan_superseded_by_retry")
-    assert queued.state == {"projection": "queued", "reason": "orphan_superseded_by_retry"}
+    assert queued.state == {"phase_changed_at": ANY, "projection": "queued", "reason": "orphan_superseded_by_retry"}
     assert queued.claim_control["active_claim"] is None
     assert queued.claim_control["fencing_epoch"] == attempt.current_fencing_token + 1
     assert queued.attempt_control["current_attempt_id"] is None
@@ -228,7 +229,7 @@ def test_agent_finalizes_missing_recovered_process_and_releases_gpu(tmp_path: Pa
     )
     reconcile_running_tasks(cfg)
     stored = load_task(cfg, task.task_id)
-    assert stored.state == {"projection": "failed", "reason": "process_exited_without_status"}
+    assert stored.state == {"phase_changed_at": ANY, "projection": "failed", "reason": "process_exited_without_status"}
     assert reserved_gpu_ids(cfg.runtime_root) == set()
 
 

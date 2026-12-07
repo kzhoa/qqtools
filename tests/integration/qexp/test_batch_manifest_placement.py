@@ -681,3 +681,328 @@ tasks:
     task = batch_submit(cfg, remote_home)[0]
     assert task.placement_policy["home_machine"] == "g2"
     assert task.placement_policy["sharing_mode"] == "private"
+
+
+def test_compact_ids_resolve_manifest_keys_before_freezing_plan(tmp_path, monkeypatch):
+    from qqtools.plugins.qexp.runtime.operation_store import archived_operation_path
+    from qqtools.plugins.qexp.runtime.records import COMPACT_TASK_ID_PATTERN
+
+    cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
+    external = submission_runtime.submit_specs(cfg, [{"command": ["true"]}])[0]
+    manifest = _manifest(
+        tmp_path,
+        f"""
+tasks:
+  - key: train
+    depends_on_keys: [prep]
+    depends_on_task_ids: [{external.task_id!r}]
+    command: [train]
+  - key: prep
+    command: [prep]
+""",
+    )
+    tombstone = "aaaaaaaaaaaa"
+    archived_operation_path(cfg, "cleanup", tombstone).touch()
+    with monkeypatch.context() as patch:
+        ids = iter([external.task_id, tombstone, "bbbbbbbbbbbb", "bbbbbbbbbbbb", "cccccccccccc"])
+        patch.setattr(submission_plan, "new_task_id", lambda: next(ids))
+        train, prep = batch_submit(cfg, manifest, idempotency_key="fixed")
+        replay = batch_submit(cfg, manifest, idempotency_key="fixed")
+    assert [task.task_id for task in replay] == [train.task_id, prep.task_id] == ["bbbbbbbbbbbb", "cccccccccccc"]
+    assert sorted(load_task(cfg, train.task_id).depends_on_task_ids) == sorted([external.task_id, prep.task_id])
+    fresh = batch_submit(cfg, manifest)
+    assert set(task.task_id for task in fresh).isdisjoint(task.task_id for task in replay)
+    assert all(COMPACT_TASK_ID_PATTERN.fullmatch(task.task_id) for task in [*fresh, external])
+    assert fresh[1].task_id in fresh[0].depends_on_task_ids
+
+
+def test_manifest_replay_finishes_interrupted_dependent_publication(tmp_path, monkeypatch):
+    from qqtools.plugins.qexp.runtime.dependency_projection import projected_dependents
+    from qqtools.plugins.qexp.runtime.ready.routes import publication_state
+
+    cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
+    manifest = _manifest(
+        tmp_path,
+        """
+tasks:
+  - key: downstream
+    depends_on_keys: [upstream]
+    command: [train]
+  - key: upstream
+    command: [prep]
+""",
+    )
+    save = submission_runtime.save_task
+
+    def interrupt_after_task_truth(cfg, task):
+        save(cfg, task)
+        if task.depends_on_task_ids:
+            raise KeyboardInterrupt()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(submission_runtime, "save_task", interrupt_after_task_truth)
+        with pytest.raises(KeyboardInterrupt):
+            batch_submit(cfg, manifest, idempotency_key="recover")
+    downstream, upstream = batch_submit(cfg, manifest, idempotency_key="recover")
+    assert projected_dependents(cfg, upstream.task_id) == [downstream.task_id]
+    assert downstream.depends_on_task_ids == [upstream.task_id]
+    reference = reference_for_generation(cfg, downstream.task_id, downstream.ready_generation)
+    assert publication_state(cfg, reference) == "committed"
+
+
+@pytest.mark.parametrize("invalid_state", ["cleaning", "uncommitted"])
+def test_external_dependency_is_validated_before_preview_and_plan(tmp_path, invalid_state):
+    cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
+    parent = submission_runtime.submit_specs(cfg, [{"command": ["true"]}])[0]
+    if invalid_state == "cleaning":
+        parent.control["cleanup_operation_id"] = "cleanup"
+        submission_runtime.save_task(cfg, parent)
+        reason = "being cleaned"
+    else:
+        path = submission_path(cfg.shared_root, parent.submission_operation_id)
+        op = read_json(path)
+        op["submission"]["state"] = "preparing"
+        submission_runtime.publish_submission(cfg, op)
+        reason = "not been committed"
+    before = set((cfg.shared_root / "operations").rglob("*.json"))
+    specs = [{"command": ["true"], "depends_on_task_ids": [parent.task_id]}]
+    for submit in (submission_runtime.preview_specs, submission_runtime.submit_specs):
+        with pytest.raises(ValueError, match=reason):
+            submit(cfg, specs, idempotency_key="blocked")
+        assert set((cfg.shared_root / "operations").rglob("*.json")) == before
+
+
+def test_manifest_abort_cleanup_resumes_after_dependent_unlink(tmp_path, monkeypatch):
+    from qqtools.plugins.qexp.runtime.dependency_projection import projected_dependents
+
+    cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
+    parent = submission_runtime.submit_specs(cfg, [{"command": ["true"]}])[0]
+    manifest = _manifest(
+        tmp_path,
+        f"""
+tasks:
+  - key: child
+    depends_on_keys: [prep]
+    depends_on_task_ids: ["{parent.task_id}"]
+    command: [child]
+  - key: prep
+    command: [prep]
+""",
+    )
+    publish = submission_runtime.publish_submission
+
+    def interrupt_commit(cfg, operation):
+        if operation["submission"]["state"] == "committed":
+            raise KeyboardInterrupt
+        publish(cfg, operation)
+
+    prepared = []
+    with monkeypatch.context() as patch:
+        patch.setattr(submission_runtime, "publish_submission", interrupt_commit)
+        with pytest.raises(KeyboardInterrupt):
+            batch_submit(cfg, manifest, on_prepared=lambda operation_id, key: prepared.append(operation_id))
+    (operation_id,) = prepared
+    op_path = submission_path(cfg.shared_root, operation_id)
+    op = read_json(op_path)
+    child, prep = op["submission"]["resolved_context"]["task_ids"]
+    # An interrupted legacy cursor counted input-order children. Restart from owned truth.
+    op["submission"].update(
+        state="aborted",
+        maintenance_cleanup={
+            "state": "pending",
+            "stage": "tasks",
+            "task_offset": 1,
+            "worker_offset": 0,
+        },
+    )
+    publish(cfg, op)
+    unlink = Path.unlink
+
+    def interrupt_unlink(path, **kwargs):
+        unlink(path, **kwargs)
+        if path == task_path(cfg.shared_root, child):
+            raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", interrupt_unlink)
+        with pytest.raises(KeyboardInterrupt):
+            advance_submission_cleanup_step(cfg, operation_id)
+    stored = read_json(op_path)["submission"]["maintenance_cleanup"]
+    assert stored["task_ids"] == [child, prep]
+    monkeypatch.setattr(submission_plan, "task_staging_order", lambda *_: pytest.fail("sorted again on resume"))
+    for _ in range(3):
+        result = advance_submission_cleanup_step(cfg, operation_id)
+    assert result["state"] == "completed"
+    assert not any(task_path(cfg.shared_root, task_id).exists() for task_id in [child, prep])
+    assert projected_dependents(cfg, parent.task_id) == []
+
+
+def test_exhausted_task_id_allocator_leaves_no_frozen_plan(tmp_path, monkeypatch):
+    cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
+    occupied = submission_runtime.submit_specs(cfg, [{"command": ["true"]}])[0]
+    before = set((cfg.shared_root / "operations").rglob("*.json"))
+    draws = []
+
+    def collide():
+        draws.append(occupied.task_id)
+        return occupied.task_id
+
+    monkeypatch.setattr(submission_plan, "new_task_id", collide)
+    specs = [{"key": "job", "command": ["true"]}]
+    preview = submission_runtime.preview_specs(cfg, specs)
+    assert preview.tasks[0]["key"] == "job" and preview.tasks[0]["task_id"] is None
+    assert not draws
+    with pytest.raises(RuntimeError, match="collision retries"):
+        submission_runtime.submit_specs(cfg, specs, idempotency_key="exhausted")
+    assert len(draws) == 9
+    assert set((cfg.shared_root / "operations").rglob("*.json")) == before
+
+
+@pytest.mark.parametrize(
+    ("second_key", "dependency", "message"),
+    [("parent", "parent", "duplicate manifest key"), ("other", "missing", "unknown manifest dependency")],
+)
+def test_python_batch_validates_local_references_before_allocation(
+    tmp_path, monkeypatch, second_key, dependency, message
+):
+    cfg = init_shared_root(tmp_path / ".qexp", "host", runtime_root=tmp_path / "rt")
+    specs = [
+        {"command": ["true"], "key": "parent"},
+        {"command": ["true"], "key": second_key},
+        {"command": ["true"], "depends_on_keys": [dependency]},
+    ]
+    monkeypatch.setattr(submission_plan, "new_task_id", lambda: pytest.fail("allocated for invalid batch"))
+    for submit in (submission_runtime.preview_specs, submission_runtime.submit_specs):
+        with pytest.raises(ValueError, match=message):
+            submit(cfg, specs, kind="bulk")
+    assert not list((cfg.shared_root / "operations/submissions").glob("*.json"))
+
+
+def test_bounded_cleanup_sorts_chain_once_and_checks_saved_order(tmp_path, monkeypatch):
+    cfg = init_shared_root(tmp_path / ".qexp", "host", runtime_root=tmp_path / "rt")
+    specs = [
+        {"command": ["true"], "key": str(index), "depends_on_keys": [str(index - 1)] if index else []}
+        for index in range(24)
+    ]
+    tasks = submission_runtime.submit_specs(cfg, specs, kind="bulk")
+    operation_id = tasks.operation_id
+    path = submission_path(cfg.shared_root, operation_id)
+    operation = read_json(path)
+    operation["submission"]["state"] = "aborted"
+    submission_runtime.publish_submission(cfg, operation)
+    sort = submission_plan.task_staging_order
+    calls = []
+
+    def count_sorts(specs):
+        calls.append(len(specs))
+        return sort(specs)
+
+    assert advance_submission_cleanup_step(cfg, operation_id)["stage"] == "group"
+    assert advance_submission_cleanup_step(cfg, operation_id)["stage"] == "tasks"
+    monkeypatch.setattr(submission_plan, "task_staging_order", count_sorts)
+    for offset, task in enumerate(reversed(list(tasks))):
+        assert task_path(cfg.shared_root, task.task_id).exists()
+        if offset == 1:
+            operation = read_json(path)
+            cursor = operation["submission"]["maintenance_cleanup"]
+            cursor["task_ids"].reverse()
+            submission_runtime.publish_submission(cfg, operation)
+            with pytest.raises(RuntimeError, match="persisted submission cleanup Task order"):
+                advance_submission_cleanup_step(cfg, operation_id)
+            cursor["task_ids"].reverse()
+            submission_runtime.publish_submission(cfg, operation)
+        assert advance_submission_cleanup_step(cfg, operation_id)["state"] == "in_progress"
+        assert not task_path(cfg.shared_root, task.task_id).exists()
+    assert advance_submission_cleanup_step(cfg, operation_id)["state"] == "completed"
+    assert calls == [len(specs)]
+
+
+def test_bounded_cleanup_waits_for_other_submissions_projection(tmp_path):
+    from qqtools.plugins.qexp.runtime.dependency_projection import projected_dependents
+
+    cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
+    parent = submission_runtime.submit_specs(cfg, [{"command": ["true"]}])[0]
+    children = [
+        submission_runtime.submit_specs(cfg, [{"command": ["true"], "depends_on_task_ids": [parent.task_id]}])[0]
+        for _ in range(2)
+    ]
+    for child in children:
+        op = read_json(submission_path(cfg.shared_root, child.submission_operation_id))
+        op["submission"].update(
+            state="aborted",
+            maintenance_cleanup={
+                "state": "pending",
+                "stage": "tasks",
+                "task_offset": 0,
+                "worker_offset": 0,
+                "task_order": "dependents_first",
+            },
+        )
+        submission_runtime.publish_submission(cfg, op)
+    first, second = [child.submission_operation_id for child in children]
+    assert advance_submission_cleanup_step(cfg, first)["state"] == "in_progress"
+    assert advance_submission_cleanup_step(cfg, second)["state"] == "waiting"
+    assert task_path(cfg.shared_root, children[1].task_id).is_file()
+    assert advance_submission_cleanup_step(cfg, first)["state"] == "completed"
+    assert projected_dependents(cfg, parent.task_id) == [children[1].task_id]
+    assert advance_submission_cleanup_step(cfg, second)["state"] == "in_progress"
+    assert advance_submission_cleanup_step(cfg, second)["state"] == "completed"
+    assert projected_dependents(cfg, parent.task_id) == []
+
+
+def test_keyless_manifest_replays_persisted_pre_compact_request(tmp_path, monkeypatch):
+    cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
+    manifest = _manifest(tmp_path, "tasks:\n  - command: [echo, hello]\n")
+    # Exact normalized request emitted by the released manifest reader.
+    old = dict(
+        task_id=None,
+        name=None,
+        command=["echo", "hello"],
+        requested_gpus=1,
+        requested_cpus=None,
+        working_directory=str(tmp_path),
+        depends_on_task_ids=[],
+        tmux_override=None,
+        home_machine="current",
+        sharing_mode="private",
+        fallback_machines="group",
+        offer_after_seconds=None,
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(submission_plan, "new_task_id", lambda: "0123456789abcdef")
+        first = submission_runtime.submit_specs(cfg, [old], kind="bulk", idempotency_key="repeat")
+    replay = batch_submit(cfg, manifest, idempotency_key="repeat")
+    assert replay.is_replay and replay.operation_id == first.operation_id
+    assert [item.task_id for item in replay] == ["0123456789abcdef"]
+
+
+def test_preview_with_external_task_named_like_preview_label(tmp_path, monkeypatch):
+    cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
+    with monkeypatch.context() as patch:
+        patch.setattr(submission_plan, "new_task_id", lambda: "preview-0")
+        external = submission_runtime.submit_specs(cfg, [{"command": ["true"]}])[0]
+    specs = [
+        {"key": "first", "command": ["true"], "depends_on_task_ids": [external.task_id]},
+        {"key": "second", "command": ["true"], "depends_on_keys": ["first"]},
+    ]
+    preview = submission_runtime.preview_specs(cfg, specs)
+    assert preview.tasks[0]["depends_on_task_ids"] == ["preview-0"]
+    assert preview.tasks[1]["depends_on_keys"] == ["first"]
+    first, second = submission_runtime.submit_specs(cfg, specs)
+    assert first.depends_on_task_ids == ["preview-0"]
+    assert second.depends_on_task_ids == [first.task_id]
+
+
+def test_generated_child_can_reference_explicit_parent_in_same_batch(tmp_path):
+    cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
+    parent_id = "000000000001"
+    specs = [
+        {"command": ["child"], "depends_on_task_ids": [parent_id]},
+        {"command": ["parent"], "task_id": parent_id},
+    ]
+    preview = submission_runtime.preview_specs(cfg, specs, kind="bulk")
+    assert preview.tasks[0]["task_id"] is None
+    assert preview.tasks[0]["depends_on_task_ids"] == [parent_id]
+    child, parent = submission_runtime.submit_specs(cfg, specs, kind="bulk")
+    assert child.task_id != parent.task_id == parent_id
+    assert child.depends_on_task_ids == [parent_id]

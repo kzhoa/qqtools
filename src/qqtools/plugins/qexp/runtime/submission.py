@@ -67,7 +67,7 @@ from .submission_plan import (
     prepare_submission_plan,
     semantic_digest,
 )
-from .tasks import save_task
+from .tasks import delete_task, save_task
 
 
 def _write_group_record(cfg: object, path: Path, data: dict[str, Any]) -> None:
@@ -315,7 +315,7 @@ def preview_specs(
             operation_id="preview",
             # Validate progress policy against ephemeral IDs; unset IDs are removed
             # from the preview below, and this path never reserves or persists them.
-            allocate_task_ids=True,
+            allocate_task_ids=False,
             persist_clock_evidence=False,
             acquire_group_lock=False,
             policy_snapshot=policy_snapshot,
@@ -328,6 +328,12 @@ def preview_specs(
         item = _thaw(frozen)
         if frozen_plan is None and request.specs[index].get("task_id") is None:
             item["task_id"] = None
+        raw = request.specs[index]
+        if "key" in raw:
+            item["key"] = raw["key"]
+        if "depends_on_keys" in raw:
+            item["depends_on_keys"] = list(raw["depends_on_keys"])
+            item["depends_on_task_ids"] = list(raw.get("depends_on_task_ids", ()))
         item["input_index"] = index
         item["tmux_override"] = plan.tmux_overrides[index]
         tasks.append(item)
@@ -550,11 +556,22 @@ def _submission_cleanup_task_locks(cfg: Any, task_id: str) -> Iterator[None]:
             yield
 
 
-def _begin_submission_projection_cleanup(cfg: Any) -> bool:
+class _CleanupProjectionBusy(RuntimeError):
+    """Another submission owns unfinished reverse-edge publication."""
+
+
+def _begin_submission_projection_cleanup(cfg: Any, operation_id: str) -> bool:
     """Fence rollback projection writes without concealing prior degradation."""
-    if read_projection_state(cfg)["state"] != "active":
+    state = read_projection_state(cfg)
+    reason = f"submission cleanup {operation_id}"
+    if state["state"] != "active":
+        owner = state.get("failure_reason") or ""
+        if state["state"] == "degraded" and owner.startswith(("submission commit ", "submission cleanup ")):
+            if owner in {reason, f"submission commit {operation_id}"}:
+                return True
+            raise _CleanupProjectionBusy(owner)
         return False
-    begin_mutation(cfg)
+    begin_mutation(cfg, reason=reason)
     return True
 
 
@@ -567,7 +584,7 @@ def _cleanup_aborted_submission(
     resume_projection_mutation: bool = False,
 ) -> None:
     """Remove provisional Group and Task truth after a durable abort."""
-    projection_started = resume_projection_mutation or _begin_submission_projection_cleanup(cfg)
+    projection_started = resume_projection_mutation or _begin_submission_projection_cleanup(cfg, operation_id)
     group_name = plan.target_group
     if group_name:
         with group_lock(cfg.shared_root, group_name):
@@ -597,7 +614,8 @@ def _cleanup_aborted_submission(
                             previous_workers,
                             workers_changed=removed_worker,
                         )
-    for item in resolved:
+    for index in reversed(plan.staging_order):
+        item = resolved[index]
         task_id = item["task_id"]
         path = task_path(cfg.shared_root, task_id)
         with _submission_cleanup_task_locks(cfg, task_id):
@@ -613,11 +631,20 @@ def _cleanup_aborted_submission(
                 except (OSError, KeyError, TypeError, ValueError):
                     pass
                 assert_ready_writer_compatible(cfg)
-                path.unlink(missing_ok=True)
                 if projection_started:
                     synchronize_task_edges(cfg, current, None)
+                delete_task(cfg, current.task_id)
     if projection_started:
         complete_mutation(cfg)
+
+
+def _is_admission_baseline(submission: dict, operation_id: str) -> bool:
+    return (
+        submission.get("kind") == "offline_admission_baseline"
+        and submission["operation_id"] == operation_id
+        and submission["state"] == "committed"
+        and "idempotency_key" not in submission
+    )
 
 
 def advance_submission_cleanup_step(cfg: Any, operation_id: str) -> dict[str, Any]:
@@ -628,6 +655,8 @@ def advance_submission_cleanup_step(cfg: Any, operation_id: str) -> dict[str, An
     submission = operation.get("submission")
     if not isinstance(submission, dict) or submission.get("operation_id") != operation_id:
         raise RuntimeError("Submission cleanup operation identity is malformed.")
+    if _is_admission_baseline(submission, operation_id):
+        return {"state": "completed", "operation_id": operation_id}
     key = submission.get("idempotency_key")
     if not isinstance(key, str) or not key:
         raise RuntimeError("Submission cleanup operation has no idempotency key.")
@@ -662,6 +691,7 @@ def advance_submission_cleanup_step(cfg: Any, operation_id: str) -> dict[str, An
                 "state": "pending",
                 "stage": "group",
                 "task_offset": 0,
+                "task_order": "dependents_first",
                 "worker_offset": 0,
             }
             publish_submission(cfg, operation)
@@ -684,10 +714,10 @@ def advance_submission_cleanup_step(cfg: Any, operation_id: str) -> dict[str, An
         if progress.get("state") == "completed" or progress.get("stage") == "complete":
             return {"state": "completed", "operation_id": operation_id}
 
-        plan = decode_submission_plan(operation)
-        group_name = plan.target_group
         stage = progress["stage"]
         if stage in {"group", "group_workers", "group_finalize"}:
+            plan = decode_submission_plan(operation)
+            group_name = plan.target_group
             if not group_name:
                 progress["stage"] = "tasks"
                 publish_submission(cfg, operation)
@@ -748,17 +778,40 @@ def advance_submission_cleanup_step(cfg: Any, operation_id: str) -> dict[str, An
             publish_submission(cfg, operation)
             return {"state": "in_progress", "operation_id": operation_id, "stage": progress["stage"]}
 
-        plan_items = _plan_specs(plan)
+        if "task_order" not in progress:
+            # An interrupted input-order cursor cannot index the dependency-ordered plan.
+            progress.update(task_offset=0, task_order="dependents_first")
+        if progress["task_order"] != "dependents_first":
+            raise RuntimeError("Unknown submission cleanup task order.")
         index = progress["task_offset"]
-        if index >= len(plan_items):
+        if "task_ids" not in progress:
+            plan = decode_submission_plan(operation)
+            progress["task_ids"] = [plan.task_ids[i] for i in reversed(plan.staging_order)]
+            progress["task_ids_digest"] = semantic_digest(
+                {"context": plan.resolved_context_digest, "task_ids": progress["task_ids"]}
+            )
+            publish_submission(cfg, operation)
+        task_ids = progress["task_ids"]
+        if not isinstance(task_ids, list) or progress.get("task_ids_digest") != semantic_digest(
+            {"context": submission["resolved_context_digest"], "task_ids": task_ids}
+        ):
+            raise RuntimeError("Invalid persisted submission cleanup Task order.")
+        if index > len(task_ids):
+            raise RuntimeError("Invalid submission cleanup Task offset.")
+        if index == len(task_ids):
+            projection = read_projection_state(cfg)
+            if projection["state"] == "degraded" and projection["failure_reason"] in {
+                f"submission commit {operation_id}",
+                f"submission cleanup {operation_id}",
+            }:
+                complete_mutation(cfg)
+            del progress["task_ids"], progress["task_ids_digest"]
             progress.update({"state": "completed", "stage": "complete"})
             publish_submission(cfg, operation)
             return {"state": "completed", "operation_id": operation_id}
 
-        item = plan_items[index]
-        task_id = validate_identifier(item.get("task_id"), "submission cleanup task_id")
+        task_id = validate_identifier(task_ids[index], "submission cleanup task_id")
         path = task_path(cfg.shared_root, task_id)
-        projection_started = _begin_submission_projection_cleanup(cfg)
         with _submission_cleanup_task_locks(cfg, task_id):
             try:
                 current = TaskRecord.from_dict(read_json(path))
@@ -766,25 +819,25 @@ def advance_submission_cleanup_step(cfg: Any, operation_id: str) -> dict[str, An
                 current = None
             if current is not None:
                 if current.submission_operation_id != operation_id:
-                    if projection_started:
-                        complete_mutation(cfg)
                     return {
                         "state": "intervention",
                         "operation_id": operation_id,
                         "task_id": task_id,
                         "reason": "submission_cleanup_task_owner_mismatch",
                     }
+                try:
+                    projection_started = _begin_submission_projection_cleanup(cfg, operation_id)
+                except _CleanupProjectionBusy:
+                    return {"state": "waiting", "operation_id": operation_id, "stage": "dependency_projection"}
                 remove_deadline_index(cfg, task_id)
                 try:
                     delete_ready_marker(cfg, task_id, current.ready_generation)
                 except (OSError, KeyError, TypeError, ValueError):
                     pass
                 assert_ready_writer_compatible(cfg)
-                path.unlink(missing_ok=True)
                 if projection_started:
                     synchronize_task_edges(cfg, current, None)
-        if projection_started:
-            complete_mutation(cfg)
+                delete_task(cfg, current.task_id)
         progress["task_offset"] = index + 1
         publish_submission(cfg, operation)
         return {
@@ -955,7 +1008,7 @@ def _execute_submission_locked(
     else:
         sequences = [None] * len(resolved)
 
-    staged: list[TaskRecord] = []
+    staged: dict[str, TaskRecord] = {}
     commit_durable = False
     projection_started = False
     projection_mutation_reason = f"submission commit {operation_id}"
@@ -988,7 +1041,9 @@ def _execute_submission_locked(
             reason=projection_mutation_reason,
         )
         projection_started = True
-        for sequence, item in zip(sequences, resolved):
+        for index in plan.staging_order:
+            item = resolved[index]
+            sequence = sequences[index]
             path = task_path(cfg.shared_root, item["task_id"])
             _reject_cleanup_tombstones(cfg, [item])
             if path.exists():
@@ -996,16 +1051,15 @@ def _execute_submission_locked(
                 if not _task_matches_resolved(current, item, operation_id, group_name):
                     raise SubmissionRejected(f"Task {item['task_id']!r} already exists with different truth.")
                 if current.ready_generation == 0:
-                    old_generation, _ = prepare_ready_transition(cfg, current, "submission_resume")
+                    prepare_ready_transition(cfg, current, "submission_resume")
                     current.meta["revision"] += 1
                     current.meta["updated_at"] = utc_now()
                     save_task(cfg, current)
-                    commit_ready_publication(cfg, current)
-                    retire_previous_ready_generation(cfg, old_generation, current)
-                    if projection_started:
-                        synchronize_task_edges(cfg, current, current)
+                commit_ready_publication(cfg, current)
+                if projection_started:
+                    synchronize_task_edges(cfg, current, current)
                 sync_deadline_index(cfg, current)
-                staged.append(current)
+                staged[current.task_id] = current
                 continue
             task = _new_task_from_resolved(
                 item,
@@ -1031,7 +1085,7 @@ def _execute_submission_locked(
             commit_ready_publication(cfg, task)
             retire_previous_ready_generation(cfg, old_generation, task)
             sync_deadline_index(cfg, task)
-            staged.append(task)
+            staged[task.task_id] = task
         operation["submission"]["state"] = "committed"
         operation["submission"]["committed_at"] = utc_now()
         if group_name:
@@ -1071,7 +1125,7 @@ def _execute_submission_locked(
                 with provisional_group_reader():
                     stage_and_commit()
         _finalize_committed_submission(cfg, operation["submission"])
-        return _submission_result(staged, operation["submission"])
+        return _submission_result([staged[task_id] for task_id in plan.task_ids], operation["submission"])
     except ReadyMemberPublicationError as exc:
         if commit_durable or operation["submission"].get("state") == "blocked":
             raise
@@ -1210,30 +1264,28 @@ def _abort_submission_owned(cfg: Any, operation: dict[str, Any], plan: Submissio
                             previous_workers,
                             workers_changed=removed,
                         )
-    for item in _plan_specs(plan):
+    items = _plan_specs(plan)
+    projection_started = _begin_submission_projection_cleanup(cfg, plan.operation_id)
+    for index in reversed(plan.staging_order):
+        item = items[index]
         path = task_path(cfg.shared_root, item["task_id"])
-        projection_started = _begin_submission_projection_cleanup(cfg)
         with _submission_cleanup_task_locks(cfg, item["task_id"]):
             try:
                 current = TaskRecord.from_dict(read_json(path))
             except FileNotFoundError:
-                if projection_started:
-                    complete_mutation(cfg)
                 continue
             if current.submission_operation_id != plan.operation_id:
-                if projection_started:
-                    complete_mutation(cfg)
                 continue
             remove_deadline_index(cfg, item["task_id"])
             try:
                 delete_ready_marker(cfg, item["task_id"], current.ready_generation)
             except (OSError, KeyError, TypeError, ValueError):
                 pass
-            path.unlink(missing_ok=True)
             if projection_started:
                 synchronize_task_edges(cfg, current, None)
-        if projection_started:
-            complete_mutation(cfg)
+            delete_task(cfg, current.task_id)
+    if projection_started:
+        complete_mutation(cfg)
 
 
 def reconcile_submission(
@@ -1256,6 +1308,8 @@ def reconcile_submission(
     initial_submission = initial.get("submission") if isinstance(initial, dict) else None
     if not isinstance(initial_submission, dict):
         raise RuntimeError(f"Submission operation {operation_id!r} is malformed.")
+    if _is_admission_baseline(initial_submission, operation_id):
+        return "committed"
     key = initial_submission.get("idempotency_key")
     if not isinstance(key, str) or not key:
         raise RuntimeError(f"Submission operation {operation_id!r} has no idempotency key.")

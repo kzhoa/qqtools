@@ -36,7 +36,7 @@ Read the applicable guide; do not load every reference for every task.
 | Environment setup, dependencies, tool maintenance | [Developer tooling](docs/development/developer-tooling.md) |
 | Writing or moving documentation | [Documentation guide](docs/development/documentation-guide.md) |
 | Test selection, isolation, execution, evidence | [Test governance](docs/development/test-governance.md) |
-| Temporary compatibility, persisted formats, upgrades | [Compatibility governance](docs/development/compatibility-governance.md) |
+| Temporary compatibility, persisted formats, upgrades (L0–L3) | [Compatibility governance](docs/development/compatibility-governance.md) |
 | Protected files, workflow changes, owner credentials | [Repository governance](docs/development/repository-governance.md) |
 
 ## Branch model
@@ -132,6 +132,11 @@ protections and update the allowlist as described in the governance guide.
 Owner credentials alone are not workflow-change approval.
 
 ## Compatibility governance
+
+Any change to persisted formats, runtime protocols, or upgrade paths must
+declare an operational level (**L0–L3**, default ceiling **L1** machine-rolling
+upgrade; **L2** and **L3** require explicit owner approval) per
+[Compatibility governance](docs/development/compatibility-governance.md#operational-compatibility-gate).
 
 Register intentionally temporary compatibility behavior before integration in
 `docs/spec/compatibility-registry.toml`; keep stable compatibility IDs, code

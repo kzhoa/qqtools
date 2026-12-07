@@ -63,11 +63,11 @@ def test_fresh_root_enables_project_dependencies_and_empty_projection(tmp_path: 
 
 def test_cross_group_dependency_waits_then_becomes_claimable(tmp_path: Path) -> None:
     cfg = _config(tmp_path)
-    parent = submit(cfg, ["echo", "train"], task_id="train-a", group="train", working_dir=tmp_path)
+    parent = submit(cfg, ["echo", "train"], task_id="trana88bb000", group="train", working_dir=tmp_path)
     child = submit(
         cfg,
         ["echo", "eval"],
-        task_id="eval-c",
+        task_id="evac6d4d0000",
         group="eval",
         working_dir=tmp_path,
         depends_on_task_ids=[parent.task_id],
@@ -95,14 +95,14 @@ def test_grouped_and_ungrouped_tasks_may_depend_in_either_direction(
     parent = submit(
         cfg,
         ["echo", "parent"],
-        task_id="parent",
+        task_id="parente47100",
         group=parent_group,
         working_dir=tmp_path,
     )
     child = submit(
         cfg,
         ["echo", "child"],
-        task_id="child",
+        task_id="chdddc900000",
         group=child_group,
         working_dir=tmp_path,
         depends_on_task_ids=[parent.task_id],
@@ -116,12 +116,12 @@ def test_grouped_and_ungrouped_tasks_may_depend_in_either_direction(
 
 def test_explicit_fan_in_and_transitive_ancestor_semantics(tmp_path: Path) -> None:
     cfg = _config(tmp_path)
-    first = submit(cfg, ["echo", "a"], task_id="a", group="train", working_dir=tmp_path)
-    second = submit(cfg, ["echo", "b"], task_id="b", group="eval", working_dir=tmp_path)
+    first = submit(cfg, ["echo", "a"], task_id="aca970000000", group="train", working_dir=tmp_path)
+    second = submit(cfg, ["echo", "b"], task_id="b3e230000000", group="eval", working_dir=tmp_path)
     fan_in = submit(
         cfg,
         ["echo", "fan-in"],
-        task_id="fan-in",
+        task_id="fann692b0000",
         working_dir=tmp_path,
         depends_on_task_ids=[second.task_id, first.task_id],
     )
@@ -134,7 +134,7 @@ def test_explicit_fan_in_and_transitive_ancestor_semantics(tmp_path: Path) -> No
     middle = submit(
         cfg,
         ["echo", "middle"],
-        task_id="middle",
+        task_id="mddea4880000",
         group="train",
         working_dir=tmp_path,
         depends_on_task_ids=[first.task_id],
@@ -142,7 +142,7 @@ def test_explicit_fan_in_and_transitive_ancestor_semantics(tmp_path: Path) -> No
     tail = submit(
         cfg,
         ["echo", "tail"],
-        task_id="tail",
+        task_id="ta0c62000000",
         group="eval",
         working_dir=tmp_path,
         depends_on_task_ids=[middle.task_id],
@@ -155,11 +155,11 @@ def test_explicit_fan_in_and_transitive_ancestor_semantics(tmp_path: Path) -> No
 
 def test_cross_group_cycle_edit_is_atomic(tmp_path: Path) -> None:
     cfg = _config(tmp_path)
-    first = submit(cfg, ["echo", "a"], task_id="a", group="train", working_dir=tmp_path)
+    first = submit(cfg, ["echo", "a"], task_id="aca970000000", group="train", working_dir=tmp_path)
     second = submit(
         cfg,
         ["echo", "b"],
-        task_id="b",
+        task_id="b3e230000000",
         group="eval",
         working_dir=tmp_path,
         depends_on_task_ids=[first.task_id],
@@ -174,14 +174,14 @@ def test_cross_group_cycle_edit_is_atomic(tmp_path: Path) -> None:
 
 def test_concurrent_opposite_edits_commit_at_most_one_edge(tmp_path: Path) -> None:
     cfg = _config(tmp_path)
-    submit(cfg, ["echo", "a"], task_id="a", group="train", working_dir=tmp_path)
-    submit(cfg, ["echo", "b"], task_id="b", group="eval", working_dir=tmp_path)
+    submit(cfg, ["echo", "a"], task_id="aca970000000", group="train", working_dir=tmp_path)
+    submit(cfg, ["echo", "b"], task_id="b3e230000000", group="eval", working_dir=tmp_path)
     context = get_context("fork")
     ready = context.Event()
     output = context.Queue()
     processes = [
-        context.Process(target=_edit_in_process, args=(cfg, "a", "b", ready, output)),
-        context.Process(target=_edit_in_process, args=(cfg, "b", "a", ready, output)),
+        context.Process(target=_edit_in_process, args=(cfg, "aca970000000", "b3e230000000", ready, output)),
+        context.Process(target=_edit_in_process, args=(cfg, "b3e230000000", "aca970000000", ready, output)),
     ]
     for process in processes:
         process.start()
@@ -193,34 +193,37 @@ def test_concurrent_opposite_edits_commit_at_most_one_edge(tmp_path: Path) -> No
 
     assert sum(result[0] == "committed" for result in results) == 1
     assert sum(result[0] == "error" and "cycle" in result[2] for result in results) == 1
-    assert not (load_task(cfg, "a").depends_on_task_ids == ["b"] and load_task(cfg, "b").depends_on_task_ids == ["a"])
+    assert not (
+        load_task(cfg, "aca970000000").depends_on_task_ids == ["b3e230000000"]
+        and load_task(cfg, "b3e230000000").depends_on_task_ids == ["aca970000000"]
+    )
 
 
 @pytest.mark.parametrize("child_group", ["eval", None])
 def test_cleanup_rejects_project_wide_direct_dependents(tmp_path: Path, child_group: str | None) -> None:
     cfg = _config(tmp_path)
-    parent = submit(cfg, ["echo", "parent"], task_id="parent", group="train", working_dir=tmp_path)
+    parent = submit(cfg, ["echo", "parent"], task_id="parente47100", group="train", working_dir=tmp_path)
     submit(
         cfg,
         ["echo", "child"],
-        task_id="child",
+        task_id="chdddc900000",
         group=child_group,
         working_dir=tmp_path,
         depends_on_task_ids=[parent.task_id],
     )
     cancel(cfg, parent.task_id)
 
-    with pytest.raises(ValueError, match="referenced by: child"):
+    with pytest.raises(ValueError, match="referenced by: chdddc900000"):
         clean(cfg, task_id=parent.task_id)
 
 
 def test_group_lifecycle_actions_do_not_propagate_across_dependency(tmp_path: Path) -> None:
     cfg = _config(tmp_path)
-    parent = submit(cfg, ["echo", "parent"], task_id="parent", group="train", working_dir=tmp_path)
+    parent = submit(cfg, ["echo", "parent"], task_id="parente47100", group="train", working_dir=tmp_path)
     child = submit(
         cfg,
         ["echo", "child"],
-        task_id="child",
+        task_id="chdddc900000",
         group="eval",
         working_dir=tmp_path,
         depends_on_task_ids=[parent.task_id],
@@ -236,13 +239,13 @@ def test_group_lifecycle_actions_do_not_propagate_across_dependency(tmp_path: Pa
 def test_project_local_missing_dependency_does_not_search_another_root(tmp_path: Path) -> None:
     cfg = _config(tmp_path / "one")
     other = _config(tmp_path / "two")
-    foreign = submit(other, ["echo", "foreign"], task_id="foreign", group="train", working_dir=tmp_path)
+    foreign = submit(other, ["echo", "foreign"], task_id="fregn6567000", group="train", working_dir=tmp_path)
 
-    with pytest.raises(ValueError, match="foreign.*does not exist"):
+    with pytest.raises(ValueError, match=rf"{foreign.task_id}.*does not exist"):
         submit(
             cfg,
             ["echo", "child"],
-            task_id="child",
+            task_id="chdddc900000",
             group="eval",
             working_dir=tmp_path,
             depends_on_task_ids=[foreign.task_id],
@@ -262,9 +265,9 @@ def test_process_without_v2_capability_rejects_root_before_mutation(
     )
 
     with pytest.raises(RuntimeError, match="unsupported capabilities: task-dependencies-v2"):
-        submit(cfg, ["echo", "old-writer"], task_id="old-writer", working_dir=tmp_path)
+        submit(cfg, ["echo", "old-writer"], task_id="dwrter04cf00", working_dir=tmp_path)
 
-    assert not (cfg.shared_root / "tasks" / "old-writer.json").exists()
+    assert not (cfg.shared_root / "tasks" / "dwrter04cf00.json").exists()
 
 
 def test_ungrouped_same_submission_candidate_dependency_commits_atomically(tmp_path: Path) -> None:
@@ -274,19 +277,19 @@ def test_ungrouped_same_submission_candidate_dependency_commits_atomically(tmp_p
     result = submit_specs(
         cfg,
         [
-            {"task_id": "parent", "command": ["echo", "parent"]},
+            {"task_id": "parente47100", "command": ["echo", "parent"]},
             {
-                "task_id": "child",
+                "task_id": "chdddc900000",
                 "command": ["echo", "child"],
-                "depends_on_task_ids": ["parent"],
+                "depends_on_task_ids": ["parente47100"],
             },
         ],
         group_name=None,
         idempotency_key="ungrouped-graph",
     )
 
-    assert [task.task_id for task in result] == ["parent", "child"]
-    assert load_task(cfg, "child").depends_on_task_ids == ["parent"]
+    assert [task.task_id for task in result] == ["parente47100", "chdddc900000"]
+    assert load_task(cfg, "chdddc900000").depends_on_task_ids == ["parente47100"]
 
 
 def test_interrupted_submission_rollback_restores_active_projection(
@@ -296,7 +299,7 @@ def test_interrupted_submission_rollback_restores_active_projection(
     original_save = submission_runtime.save_task
 
     def fail_second_task(cfg_value, task):
-        if task.task_id == "child":
+        if task.task_id == "chdddc900000":
             raise OSError("test interrupted submission")
         return original_save(cfg_value, task)
 
@@ -305,19 +308,19 @@ def test_interrupted_submission_rollback_restores_active_projection(
         submission_runtime.submit_specs(
             cfg,
             [
-                {"task_id": "parent", "command": ["echo", "parent"]},
+                {"task_id": "parente47100", "command": ["echo", "parent"]},
                 {
-                    "task_id": "child",
+                    "task_id": "chdddc900000",
                     "command": ["echo", "child"],
-                    "depends_on_task_ids": ["parent"],
+                    "depends_on_task_ids": ["parente47100"],
                 },
             ],
             group_name=None,
             idempotency_key="interrupted-project-graph",
         )
 
-    assert not (cfg.shared_root / "tasks" / "parent.json").exists()
-    assert not (cfg.shared_root / "tasks" / "child.json").exists()
+    assert not (cfg.shared_root / "tasks" / "parente47100.json").exists()
+    assert not (cfg.shared_root / "tasks" / "chdddc900000.json").exists()
     state = read_projection_state(cfg)
     assert state["state"] == "active"
     assert state["phase"] == "complete"
@@ -338,11 +341,11 @@ def test_committed_submission_replay_restores_its_interrupted_projection(
         submission_runtime.submit_specs(
             cfg,
             [
-                {"task_id": "parent", "command": ["echo", "parent"]},
+                {"task_id": "parente47100", "command": ["echo", "parent"]},
                 {
-                    "task_id": "child",
+                    "task_id": "chdddc900000",
                     "command": ["echo", "child"],
-                    "depends_on_task_ids": ["parent"],
+                    "depends_on_task_ids": ["parente47100"],
                 },
             ],
             group_name=None,
@@ -351,7 +354,7 @@ def test_committed_submission_replay_restores_its_interrupted_projection(
 
     interrupted = read_projection_state(cfg)
     assert interrupted["state"] == "degraded"
-    operation_id = load_task(cfg, "parent").submission_operation_id
+    operation_id = load_task(cfg, "parente47100").submission_operation_id
     assert interrupted["failure_reason"] == f"submission commit {operation_id}"
     operation = read_json(submission_path(cfg.shared_root, operation_id))
     assert operation["submission"]["state"] == "committed"
@@ -360,25 +363,25 @@ def test_committed_submission_replay_restores_its_interrupted_projection(
     replayed = submission_runtime.submit_specs(
         cfg,
         [
-            {"task_id": "parent", "command": ["echo", "parent"]},
+            {"task_id": "parente47100", "command": ["echo", "parent"]},
             {
-                "task_id": "child",
+                "task_id": "chdddc900000",
                 "command": ["echo", "child"],
-                "depends_on_task_ids": ["parent"],
+                "depends_on_task_ids": ["parente47100"],
             },
         ],
         group_name=None,
         idempotency_key="committed-project-graph",
     )
 
-    assert [task.task_id for task in replayed] == ["parent", "child"]
+    assert [task.task_id for task in replayed] == ["parente47100", "chdddc900000"]
     recovered = read_projection_state(cfg)
     assert recovered["state"] == "active"
     assert recovered["phase"] == "complete"
     assert recovered["failure_reason"] is None
-    assert projected_dependents(cfg, "parent") == ["child"]
-    later = submit(cfg, ["echo", "later"], task_id="later", working_dir=tmp_path)
-    assert later.task_id == "later"
+    assert projected_dependents(cfg, "parente47100") == ["chdddc900000"]
+    later = submit(cfg, ["echo", "later"], task_id="ater1d920000", working_dir=tmp_path)
+    assert later.task_id == "ater1d920000"
 
 
 def test_committed_submission_replay_does_not_clear_foreign_projection_failure(tmp_path: Path) -> None:
@@ -386,7 +389,7 @@ def test_committed_submission_replay_does_not_clear_foreign_projection_failure(t
     first = submit(
         cfg,
         ["echo", "first"],
-        task_id="first",
+        task_id="frsta7930000",
         working_dir=tmp_path,
         idempotency_key="foreign-projection-failure",
     )
@@ -395,7 +398,7 @@ def test_committed_submission_replay_does_not_clear_foreign_projection_failure(t
     replayed = submit(
         cfg,
         ["echo", "first"],
-        task_id="first",
+        task_id="frsta7930000",
         working_dir=tmp_path,
         idempotency_key="foreign-projection-failure",
     )
@@ -408,11 +411,11 @@ def test_committed_submission_replay_does_not_clear_foreign_projection_failure(t
 
 def test_degraded_projection_blocks_cleanup_but_not_dependency_gate(tmp_path: Path) -> None:
     cfg = _config(tmp_path)
-    parent = submit(cfg, ["echo", "parent"], task_id="parent", group="train", working_dir=tmp_path)
+    parent = submit(cfg, ["echo", "parent"], task_id="parente47100", group="train", working_dir=tmp_path)
     child = submit(
         cfg,
         ["echo", "child"],
-        task_id="child",
+        task_id="chdddc900000",
         group="eval",
         working_dir=tmp_path,
         depends_on_task_ids=[parent.task_id],
@@ -430,11 +433,11 @@ def test_degraded_projection_blocks_cleanup_but_not_dependency_gate(tmp_path: Pa
 
 def test_cleanup_projection_mismatch_durably_degrades_coverage(tmp_path: Path) -> None:
     cfg = _config(tmp_path)
-    parent = submit(cfg, ["echo", "parent"], task_id="parent", group="train", working_dir=tmp_path)
+    parent = submit(cfg, ["echo", "parent"], task_id="parente47100", group="train", working_dir=tmp_path)
     child = submit(
         cfg,
         ["echo", "child"],
-        task_id="child",
+        task_id="chdddc900000",
         group="eval",
         working_dir=tmp_path,
         depends_on_task_ids=[parent.task_id],
@@ -465,11 +468,11 @@ def test_cleanup_projection_mismatch_durably_degrades_coverage(tmp_path: Path) -
 
 def test_projection_rebuild_uses_bounded_cursors_and_restores_reverse_coverage(tmp_path: Path) -> None:
     cfg = _config(tmp_path)
-    parent = submit(cfg, ["echo", "parent"], task_id="parent", group="train", working_dir=tmp_path)
+    parent = submit(cfg, ["echo", "parent"], task_id="parente47100", group="train", working_dir=tmp_path)
     submit(
         cfg,
         ["echo", "child"],
-        task_id="child",
+        task_id="chdddc900000",
         group="eval",
         working_dir=tmp_path,
         depends_on_task_ids=[parent.task_id],
@@ -491,7 +494,7 @@ def test_projection_rebuild_uses_bounded_cursors_and_restores_reverse_coverage(t
         pytest.fail(f"projection rebuild did not converge: {results[-1]}")
 
     assert read_projection_state(cfg)["state"] == "active"
-    assert projected_dependents(cfg, parent.task_id) == ["child"]
+    assert projected_dependents(cfg, parent.task_id) == ["chdddc900000"]
     assert all("task_ids" not in (item.get("cursor") or {}) for item in results)
 
 
@@ -499,8 +502,8 @@ def test_interrupted_edge_projection_stays_degraded_until_bounded_repair(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     cfg = _config(tmp_path)
-    parent = submit(cfg, ["echo", "parent"], task_id="parent", group="train", working_dir=tmp_path)
-    child = submit(cfg, ["echo", "child"], task_id="child", group="eval", working_dir=tmp_path)
+    parent = submit(cfg, ["echo", "parent"], task_id="parente47100", group="train", working_dir=tmp_path)
+    child = submit(cfg, ["echo", "child"], task_id="chdddc900000", group="eval", working_dir=tmp_path)
 
     def interrupt_projection(*_args, **_kwargs):
         raise OSError("projection write interrupted")
@@ -531,14 +534,14 @@ def test_dependency_rebuild_audits_edges_after_the_first_checkpoint(tmp_path: Pa
     from qqtools.plugins.qexp.runtime.dependency_projection import ProjectionUnavailable
 
     cfg = _config(tmp_path)
-    hub = submit(cfg, ["true"], task_id="hub", group=None, working_dir=tmp_path)
+    hub = submit(cfg, ["true"], task_id="hb08d3000000", group=None, working_dir=tmp_path)
     leaves = [f"leaf-{index:04d}" for index in range(20)]
     for task_id in leaves:
-        task = replace(hub, task_id=task_id, depends_on_task_ids=["hub"] if phase == "reverse_audit" else [])
+        task = replace(hub, task_id=task_id, depends_on_task_ids=["hb08d3000000"] if phase == "reverse_audit" else [])
         atomic_replace(cfg.shared_root / "tasks" / f"{task_id}.json", task.to_dict())
     if phase == "forward_audit":
         hub = replace(hub, depends_on_task_ids=leaves)
-        atomic_replace(cfg.shared_root / "tasks" / "hub.json", hub.to_dict())
+        atomic_replace(cfg.shared_root / "tasks" / "hb08d3000000.json", hub.to_dict())
     with dependency_lock(cfg.shared_root):
         mark_degraded(cfg, "test audit continuation")
         for _ in range(150):

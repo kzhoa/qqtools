@@ -249,8 +249,8 @@ def test_new_membership_generation_rechecks_prior_pending_submission(tmp_path):
 def test_dependency_edit_publishes_control_locator_before_task_effect(tmp_path):
     cfg = isolated_group(tmp_path, tail=0)
     activate(cfg)
-    parent = submit(cfg, ["true"], task_id="parent", group="experiment", working_dir=tmp_path)
-    child = submit(cfg, ["true"], task_id="child", group="experiment", working_dir=tmp_path)
+    parent = submit(cfg, ["true"], task_id="parente47100", group="experiment", working_dir=tmp_path)
+    child = submit(cfg, ["true"], task_id="chdddc900000", group="experiment", working_dir=tmp_path)
 
     edit_dependencies(cfg, child.task_id, [parent.task_id], action="add")
 

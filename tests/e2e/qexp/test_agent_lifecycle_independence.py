@@ -13,6 +13,7 @@ from qexp_e2e import (
     initialize_machine_project,
     is_machine_agent_running,
     jrun,
+    machine_prefix,
     make_env,
     run,
     stop_agent,
@@ -55,14 +56,14 @@ def test_installed_cli_stop_offline_completion_start(tmp_path: Path) -> None:
                 "config",
                 "set",
                 "lease",
-                "--ttl-seconds",
+                "--ttl",
                 "13",
-                "--renew-interval-seconds",
+                "--renew-interval",
                 "1.5",
             ],
             env=env,
         )
-        run([*common, "agent", "start"], env=env)
+        run([*machine_prefix(common), "agent", "start"], env=env)
         wait_for(lambda: is_machine_agent_running(common, env=env), timeout=10, label="agent startup")
         command = [
             sys.executable,
@@ -91,14 +92,14 @@ def test_installed_cli_stop_offline_completion_start(tmp_path: Path) -> None:
         original = jrun([*common, "task", "show", task_id], env=env)["task"]
         attempt_id = original["attempt_control"]["current_attempt_id"]
         original_pid = int(training_pid.read_text(encoding="utf-8"))
-        run([*common, "agent", "stop"], env=env)
+        run([*machine_prefix(common), "agent", "stop"], env=env)
         assert not is_machine_agent_running(common, env=env)
         time.sleep(15)
         os.kill(original_pid, 0)
         assert not release.exists()
 
         started_at = time.monotonic()
-        run([*common, "agent", "start"], env=env)
+        run([*machine_prefix(common), "agent", "start"], env=env)
         wait_for(
             lambda: jrun([*common, "task", "show", task_id], env=env)["task"]["state"]["projection"] == "running",
             timeout=30,

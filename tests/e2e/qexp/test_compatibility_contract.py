@@ -11,6 +11,7 @@ from qexp_e2e import (
     initialize_machine_project,
     is_machine_agent_running,
     jrun,
+    machine_prefix,
     make_env,
     run,
     stop_agent,
@@ -46,7 +47,7 @@ def _wait_for_terminal_task(common: list[str], task_id: str, env: dict[str, str]
 
 
 def _assert_current_project_is_registered(common: list[str], shared_root: Path, env: dict[str, str]) -> None:
-    projects = jrun([*common, "project", "list"], env=env)["projects"]
+    projects = jrun([*machine_prefix(common), "project", "list"], env=env)["projects"]
     assert any(project["shared_root"] == str(shared_root) for project in projects)
 
 
@@ -62,7 +63,7 @@ def test_new_project_activation_uses_registered_binding_without_add_project(tmp_
     try:
         initialize_machine_project(common, env=env)
         _assert_current_project_is_registered(common, shared_root, env)
-        started = run([*common, "agent", "start", "--format=json"], env=env)
+        started = run([*machine_prefix(common), "agent", "start", "--format=json"], env=env)
         status = json.loads(started.stdout)
         assert status["ready"] is True
         assert status["machine_runtime_root"] == str(machine_runtime_root)
@@ -116,6 +117,9 @@ def test_legacy_metadata_requires_migration_without_touching_unrelated_resources
     bootstrap_runtime_root = base / "bootstrap-machine-runtime"
     machine_runtime_root = base / "machine-runtime"
     env = make_env(base)
+    bridge_site = Path(os.environ["QQTOOLS_BRIDGE_SITE"])
+    bridge_env = {**env, "PYTHONPATH": str(bridge_site)}
+    bridge_cli = str(bridge_site / "bin/qexp")
     bootstrap_common = _common(shared_root, runtime_root, bootstrap_runtime_root)
     common = _common(shared_root, runtime_root, machine_runtime_root)
     record_path = shared_root / "machines" / "gpu-1" / "machine.json"
@@ -124,7 +128,7 @@ def test_legacy_metadata_requires_migration_without_touching_unrelated_resources
     unrelated_reservation_path = machine_runtime_root / "reservations" / "active" / "unrelated.json"
 
     try:
-        initialize_machine_project(bootstrap_common, env=env)
+        initialize_machine_project([bridge_cli, *bootstrap_common[1:]], env=bridge_env)
         record = json.loads(record_path.read_text(encoding="utf-8"))
         record["machine"].pop("agent_runtime")
         record["machine"]["runtime_root"] = str(runtime_root)
@@ -150,7 +154,7 @@ def test_legacy_metadata_requires_migration_without_touching_unrelated_resources
         other_root = base / "other-project" / ".qexp"
         other_runtime_root = base / "other-runtime"
         other_common = _common(other_root, other_runtime_root, machine_runtime_root)
-        initialize_machine_project(other_common, env=env)
+        initialize_machine_project([bridge_cli, *other_common[1:]], env=bridge_env)
         unrelated_reservation_path.parent.mkdir(parents=True, exist_ok=True)
         unrelated_reservation_path.write_text(
             json.dumps(
@@ -188,17 +192,17 @@ def test_legacy_metadata_requires_migration_without_touching_unrelated_resources
         assert rejected.returncode == 2
         assert inventory.read_bytes() == prior_inventory
         rejected_payload = json.loads(rejected.stdout)
-        reason = rejected_payload["projects"][0]["reason"]
+        [rejected_project] = rejected_payload["projects"]
+        assert rejected_project["project_id"] == record["machine"]["project_id"]
+        reason = rejected_project["reason"]
         assert "1.3.35" in reason
         assert "qexp admin migrate agent --project" in reason
         assert "--machine gpu-1" in reason
         assert record_path.read_bytes() == original_legacy_record
         assert not (shared_root / "machines" / "gpu-2" / "machine.json").exists()
 
-        bridge_site = Path(os.environ["QQTOOLS_BRIDGE_SITE"])
-        bridge_env = {**env, "PYTHONPATH": str(bridge_site)}
         migrate_args = [
-            str(bridge_site / "bin" / "qexp"),
+            bridge_cli,
             "admin",
             "migrate",
             "agent",
@@ -242,7 +246,7 @@ def test_legacy_metadata_requires_migration_without_touching_unrelated_resources
         )
         assert migrated_reservation.exists()
         assert migrated_evidence.exists()
-        projects = jrun([*common, "project", "list"], env=env)["projects"]
+        projects = jrun([*machine_prefix(common), "project", "list"], env=env)["projects"]
         assert any(project["shared_root"] == str(shared_root) for project in projects)
         assert "site-packages" in ensure_site_packages_import()
     finally:
@@ -288,10 +292,22 @@ retire_consumer(binding.shared_root, **identity)
     current = ["qexp", *machine_args, "admin", "recover", str(base)]
     status = jrun([*current, *selection], env=env)
     assert status["operation_id"] == operation
-    [binding] = jrun([*common, "project", "list"], env=env)["projects"]
+    [binding] = jrun([*machine_prefix(common), "project", "list"], env=env)["projects"]
     assert not binding["enabled"]
     generation = binding["registration_generation"]
-    confirmed = jrun([*current, *selection, "--confirm-generation", generation], env=env)
+    confirm = [*current, *selection, "--confirm-generation", generation]
+    blocked = run([*confirm, "--format=json"], env=env, check=False)
+    assert blocked.returncode != 0
+    result = json.loads(blocked.stdout)
+    assert result["reason"] == "recovery_preconditions_changed"
+    assert "offline Task ID migration" in result["detail"]
+    assert result["enabled"] is False
+    migrate = [sys.executable, "-m", "qqtools.plugins.qexp.task_id_migration", "--project", str(base), *machine_args]
+    assert json.loads(run([*migrate, "--dry-run"], env=env).stdout)["state"] == "ready"
+    assert (
+        json.loads(run([*migrate, "--exclusive-storage", "--machines-drained"], env=env).stdout)["state"] == "completed"
+    )
+    confirmed = jrun(confirm, env=env)
     assert confirmed["operation_id"] == operation
-    [enabled] = jrun([*common, "project", "list"], env=env)["projects"]
+    [enabled] = jrun([*machine_prefix(common), "project", "list"], env=env)["projects"]
     assert enabled["enabled"] and enabled["registration_generation"] == generation

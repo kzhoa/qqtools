@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import secrets
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -30,8 +31,29 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
+def _validate_task_phase_changed_at(value: object) -> None:
+    message = "task state phase_changed_at must be a UTC timestamp in YYYY-MM-DDTHH:MM:SSZ format."
+    if not isinstance(value, str) or not value.endswith("Z"):
+        raise ValueError(message)
+    try:
+        timestamp = datetime.fromisoformat(value)
+    except ValueError as exc:
+        raise ValueError(message) from exc
+    if timestamp.isoformat(timespec="seconds") != f"{value[:-1]}+00:00":
+        raise ValueError(message)
+
+
 def new_id() -> str:
     return uuid.uuid4().hex[:16]
+
+
+TASK_ID_ALPHABET = "0123456789abcdefghjkmnpqrstvwxyz"
+COMPACT_TASK_ID_PATTERN = re.compile(f"[{TASK_ID_ALPHABET}]{{12}}")
+
+
+def new_task_id() -> str:
+    """Generate a random 60-bit Project Task identifier."""
+    return "".join(secrets.choice(TASK_ID_ALPHABET) for _ in range(12))
 
 
 def validate_identifier(value: str, label: str) -> str:
@@ -145,6 +167,7 @@ class TaskRecord:
             raise ValueError("task ready_generation must be a non-negative integer.")
         if self.state.get("projection") not in TASK_PHASES:
             raise ValueError("task state projection is invalid.")
+        _validate_task_phase_changed_at(self.state.get("phase_changed_at"))
         if self.placement_policy.get("sharing_mode") not in SHARING_MODES:
             raise ValueError("task sharing_mode is invalid.")
         if self.placement_policy["sharing_mode"] == "private" and self.placement_runtime["queue_scope"] == "shared":
@@ -244,7 +267,7 @@ class TaskRecord:
                 "offer_reason": None,
                 "offered_by": None,
             },
-            state={"projection": "queued", "reason": None},
+            state={"projection": "queued", "reason": None, "phase_changed_at": now},
             control={
                 "cancellation_requested_at": None,
                 "cancellation_operation_id": None,

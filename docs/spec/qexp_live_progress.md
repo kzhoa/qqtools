@@ -401,7 +401,7 @@ The project-level commands are:
 
 ```bash
 qexp config show progress
-qexp config set progress --interval-seconds 30
+qexp config set progress --interval 30
 ```
 
 The dedicated `<shared-root>/progress-policy.json` record has version 1 and one

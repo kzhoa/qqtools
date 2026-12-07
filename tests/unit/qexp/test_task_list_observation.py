@@ -286,10 +286,11 @@ def test_registration_change_invalidates_only_progress(cfg, monkeypatch):
         observation, "read_advisory_snapshot", lambda *args, **kwargs: (_ for _ in ()).throw(FileNotFoundError())
     )
     result = observation.enrich_task_rows(
-        cfg, [current], [observer._task_view(current)], ("task", "location", "activity")
+        cfg, [current], [observer._task_view(current)], ("task", "location", "activity", "summary")
     )[0]
     assert result["location"]["status"] == "available"
     assert result["progress"]["reason"] == "identity_mismatch"
+    assert result["selected_progress"] == result["progress"]
 
 
 def test_basic_enrichment_copies_rows_without_task_or_attempt_reads(cfg, monkeypatch):

@@ -548,7 +548,7 @@ def test_takeover_drains_or_cancels_without_interrupting_running_work(
         "    time.sleep(.02)\n",
     ]
     monkeypatch.setenv("QEXP_VISIBLE_GPUS", "0")
-    training = submit(departing, command, task_id="training", working_dir=root)
+    training = submit(departing, command, task_id="tranngc2fb00", working_dir=root)
     start_machine_agent(runtime, available_gpus=[0], loop_interval=0.05)
     try:
 
@@ -631,7 +631,7 @@ def test_takeover_cli_runs_private_canary_and_preserves_concurrent_group_edit(tr
     monkeypatch.setenv("QEXP_VISIBLE_GPUS", "0")
     set_cpu_lane_capacity(runtime.root, capacity=1)
     assert old_owner.reactivate_binding(prior)
-    for group, task in (("approved", "canary"), ("edited", "blocked")):
+    for group, task in (("approved", "000000000001"), ("edited", "000000000002")):
         create_group(target, group, ["g2", "g3"])
         submit(target, ["echo", task], requested_gpus=0, requested_cpus=1, task_id=task, group=group, working_dir=root)
         path = group_path(request.shared_root, group)
@@ -691,17 +691,17 @@ def test_takeover_cli_runs_private_canary_and_preserves_concurrent_group_edit(tr
         current_edited = read_json(group_path(request.shared_root, "edited"))
         assert current_edited["meta"]["revision"] >= edited["meta"]["revision"]
         assert current_edited["group"]["worker_set"] == edited["group"]["worker_set"]
-        assert load_task(target, "blocked").state["projection"] == "queued"
+        assert load_task(target, "000000000002").state["projection"] == "queued"
         workers = read_json(group_path(request.shared_root, "approved"))["group"]["worker_set"]
         assert set(workers) == {"g2", "g3"}
         assert workers["g2"]["scheduling_role"] == "primary"
         assert workers["g2"]["takeover_plan_id"] == plan_id
         wait_until(
             "private-canary-succeeded",
-            lambda: load_task(target, "canary").state["projection"] == "succeeded",
+            lambda: load_task(target, "000000000001").state["projection"] == "succeeded",
             timeout=30,
         )
-        assert load_task(target, "canary").attempt_control["current_attempt_number"] == 1
+        assert load_task(target, "000000000001").attempt_control["current_attempt_number"] == 1
     finally:
         stop_machine_agent(runtime)
 

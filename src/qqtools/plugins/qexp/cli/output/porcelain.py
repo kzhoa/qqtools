@@ -122,13 +122,16 @@ def _render_project_summary(
         return "\n".join(lines)
 
     counts = proj.get("counts") if isinstance(proj.get("counts"), Mapping) else {}
-    suffix = "+" if status == "partial" else ""
-    count_parts = [
-        f"{key}={counts.get(key, 0)}{suffix}"
-        for key in ("running", "queued", "blocked", "failed", "succeeded")
-        if counts.get(key, 0) or key in {"running", "queued", "failed"}
-    ]
-    lines.append(style_key_value_line(f"Summary: {'  '.join(count_parts)}", color=color))
+    if proj.get("counts_exact", status == "complete"):
+        count_parts = [
+            f"{key}={counts[key]}"
+            for key in ("running", "queued", "blocked", "failed", "succeeded", "cancelled")
+            if key in counts
+        ]
+        lines.append(style_key_value_line(f"Summary: {'  '.join(count_parts)}", color=color))
+    else:
+        state = _sanitize(proj.get("observation_state"), empty="unknown")
+        lines.append(style_key_value_line(f"Status: partial (observation {state}, counts unavailable)", color=color))
 
     obs_now = datetime.now(timezone.utc)
     rows: list[tuple[Any, ...]] = []
@@ -160,7 +163,7 @@ def _render_project_summary(
     table = _table(
         ("ID", "NAME", "STATE", "RES", "ELAPSED", "PROGRESS / NOTE"),
         rows,
-        empty_message="No Tasks.",
+        empty_message="No Tasks." if proj.get("counts_exact", status == "complete") else "No sample available.",
         value_formatter=str,
         card_width=presentation.get("terminal_width"),
         column_limits=(None, 28, None, None, None, None),
@@ -168,13 +171,6 @@ def _render_project_summary(
         divider_styler=divider_styler,
     )
     parts = ["\n".join(lines), table]
-    if status == "partial":
-        parts.append(
-            style_key_value_line(
-                f"Note: showing first {proj.get('observed_total')}+ Tasks (budget limit reached).",
-                color=color,
-            )
-        )
     if proj.get("continuation_command"):
         parts.append(style_key_value_line(format_continuation(proj["continuation_command"]), color=color))
     if details:

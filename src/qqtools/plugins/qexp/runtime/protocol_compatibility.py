@@ -11,6 +11,10 @@ import hashlib
 import json
 from typing import Any
 
+COMPACT_TASK_ID_CAPABILITY = "compact_task_id_v1"
+TASK_ID_MIGRATION_FENCE = "task_id_v140_migrating"
+DASHBOARD_CAPABILITY = "task_observation_dashboard_v1"
+DASHBOARD_MIGRATION_FENCE = "task_observation_dashboard_migrating"
 STANDARD_ATTEMPT_LOGS_CAPABILITY = "standard-attempt-logs-v1"
 CPU_LANE_CAPABILITY = "cpu-lane-v1"
 TASK_DEPENDENCIES_CAPABILITY = "task-dependencies-v1"
@@ -29,6 +33,8 @@ REGISTRATION_REPLACEMENT_CAPABILITY = "registration-replacement-v1"
 SUPPORTED_READY_WRITERS = frozenset({READY_WRITER_CAPABILITY, CURRENT_READY_WRITER_CAPABILITY})
 SUPPORTED_REQUIRED_CAPABILITIES = frozenset(
     {
+        COMPACT_TASK_ID_CAPABILITY,
+        DASHBOARD_CAPABILITY,
         CPU_LANE_CAPABILITY,
         STANDARD_ATTEMPT_LOGS_CAPABILITY,
         TASK_DEPENDENCIES_CAPABILITY,
@@ -79,6 +85,8 @@ def manifest_schema_digest(schema: dict[str, Any]) -> str:
             for item in capabilities
             if item
             not in {
+                COMPACT_TASK_ID_CAPABILITY,
+                DASHBOARD_CAPABILITY,
                 STANDARD_ATTEMPT_LOGS_CAPABILITY,
                 LOCAL_RECOVERY_CAPABILITY,
                 GROUP_AUTHORITY_CAPABILITY,

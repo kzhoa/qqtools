@@ -101,7 +101,7 @@ class _QexpArgumentParser(argparse.ArgumentParser):
 
     def _get_option_tuples(self, option_string: str) -> list:
         # A retired identity assertion must never select a MachineRuntime path.
-        if option_string.split("=", 1)[0] == "--machine":
+        if option_string.split("=", 1)[0] in {"--machine", "--project"}:
             return []
         return super()._get_option_tuples(option_string)
 
@@ -115,12 +115,16 @@ class _QexpArgumentParser(argparse.ArgumentParser):
         self, args: list[str] | None = None, namespace: argparse.Namespace | None = None
     ) -> argparse.Namespace:
         raw = list(sys.argv[1:] if args is None else args)
+        if raw == ["help", "options"]:
+            raw = ["--help-all"]
         conflict = _common_option_conflict(raw)
         if conflict is not None:
             self.error(conflict)
         prefix, payload = _split_run_argv(raw)
         parse_argv = [*prefix, "--", *payload] if payload and payload[0] != "--" else raw
         parsed = super().parse_args(parse_argv, namespace)
+        if parsed.project is not None and _ignores_project(parsed.command_spec.handler):
+            self.error(f"{parsed.command} does not accept --project.")
         parsed.explicit_format = hasattr(parsed, "format") or parsed.json_flag
         if parsed.json_flag:
             parsed.format = "json"
@@ -179,7 +183,6 @@ _RUN_VALUE_OPTIONS = _COMMON_VALUE_OPTIONS | frozenset(
     {
         "-f",
         "--file",
-        "--task-id",
         "-n",
         "--name",
         "--group",
@@ -188,9 +191,9 @@ _RUN_VALUE_OPTIONS = _COMMON_VALUE_OPTIONS | frozenset(
         "--cwd",
         "--home-machine",
         "--sharing",
-        "--offer-after-seconds",
+        "--offer-after",
         "--idempotency-key",
-        "--after",
+        "--depends-on",
     }
 )
 _RUN_BOOL_FLAGS = frozenset(
@@ -413,29 +416,44 @@ def _add_output_format(parser: argparse.ArgumentParser) -> None:
         )
 
 
+def _ignores_project(handler: str) -> bool:
+    return handler.startswith("agent_") or handler in {
+        "porcelain_gpus",
+        "porcelain_cpus",
+        "init",
+        "project_init",
+        "project_list",
+        "project_register",
+        "project_enable",
+        "project_disable",
+        "project_remove",
+        "project_takeover",
+    }
+
+
 def _add_common_options(parser: argparse.ArgumentParser, *, include_format: bool = True) -> None:
     """Allow common context options at every ordinary command level."""
-    if "--project" not in parser._option_string_actions and "-p" not in parser._option_string_actions:
+    handler = getattr(parser.get_default("command_spec"), "handler", "")
+    if (
+        not (_ignores_project(handler) or parser.prog.startswith("qexp agent"))
+        and "--project" not in parser._option_string_actions
+        and "-p" not in parser._option_string_actions
+    ):
         parser.add_argument(
             "-p",
             "--project",
             default=argparse.SUPPRESS,
             help="Project directory or its .qexp control directory.",
         )
-    for option, kwargs in (
-        ("--runtime-root", {"help": "Override the project-local runtime root."}),
-        ("--machine-runtime-root", {"help": "Override the machine-global runtime root."}),
-    ):
+    for option in ("--runtime-root", "--machine-runtime-root"):
         if option not in parser._option_string_actions:
-            parser.add_argument(option, default=argparse.SUPPRESS, **kwargs)
-    command_spec = parser.get_default("command_spec")
-    handler = getattr(command_spec, "handler", None)
+            parser.add_argument(option, default=argparse.SUPPRESS, help=argparse.SUPPRESS)
     if handler not in _SETUP_HANDLERS and "--expect-machine" not in parser._option_string_actions:
         parser.add_argument(
             "--expect-machine",
             metavar="NAME",
             default=argparse.SUPPRESS,
-            help="Assert the selected local machine identity.",
+            help=argparse.SUPPRESS,
         )
     # Foreground debugging intentionally has no finite structured result.
     # Keep the option absent even when this recursive helper visits the leaf.
@@ -445,8 +463,27 @@ def _add_common_options(parser: argparse.ArgumentParser, *, include_format: bool
         _add_output_format(parser)
     for action in parser._actions:
         if isinstance(action, argparse._SubParsersAction):
-            for child in action.choices.values():
+            descriptions = {choice.dest: choice.help for choice in action._choices_actions}
+            for name, child in action.choices.items():
+                if not child.description:
+                    child.description = descriptions.get(name)
                 _add_common_options(child, include_format=include_format)
+
+
+def _duration_seconds(value: str) -> int:
+    from ..commands.plumbing import parse_duration_seconds
+
+    return parse_duration_seconds(value)
+
+
+def _interval_token(value: str) -> str:
+    return str(_duration_seconds(value)) if value.endswith(("s", "m", "h", "d")) else value
+
+
+def _fractional_duration(value: str) -> float:
+    if value.endswith(("s", "m", "h", "d")):
+        return _duration_seconds(value)
+    return float(value)
 
 
 def _idle_job_gpu_ids(value: str) -> tuple[int, ...]:
@@ -495,6 +532,7 @@ def build_parser() -> argparse.ArgumentParser:
             "qexp use only saves local CLI fallback context."
         ),
     )
+    parser.add_argument("--help-all", action="help", help="Show all global options (also qexp help options).")
     parser.add_argument("-p", "--project", help="Project directory or its .qexp control directory.")
     parser.add_argument(
         "--expect-machine",
@@ -513,7 +551,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=False,
         help="Emit finite JSON output (equivalent to --format json).",
     )
-    commands = parser.add_subparsers(dest="command", required=True)
+    commands = parser.add_subparsers(dest="command", required=True, parser_class=_QexpArgumentParser)
 
     init = commands.add_parser(
         "init",
@@ -691,7 +729,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--limit", type=_positive_int, default=None, help="Projects per page when --all is set (1-16)."
     )
     ps_parser.add_argument("--cursor", default=None, help="Opaque continuation cursor for --all Project paging.")
-    ps_parser.add_argument("--interval", default=None, help="Refresh interval in seconds when --watch is set.")
+    ps_parser.add_argument(
+        "--interval", type=_interval_token, default=None, help="Refresh interval in seconds when --watch is set."
+    )
     ps_parser.add_argument("--no-input", action="store_true", help="Disable interactive TTY bootstrap prompts.")
     _add_output_format(ps_parser)
     bind_command(
@@ -704,7 +744,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     top_parser = commands.add_parser("top", help="Live-refresh the machine and Project overview.")
     top_parser.add_argument("-a", "--all", action="store_true", help="Watch all registered Projects on this machine.")
-    top_parser.add_argument("--interval", default=None, help="Refresh interval in seconds.")
+    top_parser.add_argument("--interval", type=_interval_token, default=None, help="Refresh interval in seconds.")
     top_parser.add_argument("--no-input", action="store_true", help="Disable interactive TTY bootstrap prompts.")
     bind_command(
         top_parser,
@@ -719,14 +759,13 @@ def build_parser() -> argparse.ArgumentParser:
         "-p", "--project", dest="project", default=argparse.SUPPRESS, help="Project directory or .qexp root."
     )
     run_parser.add_argument("-f", "--file", dest="manifest_file", help="YAML/JSON batch submission manifest path.")
-    run_parser.add_argument("--task-id", help="Explicit Task identifier (single command mode only).")
     run_parser.add_argument("-n", "--name", help="Human-readable Task name (derived from CMD if omitted).")
     run_parser.add_argument("--group", help="Group name to attach the submitted Task(s) to.")
     run_parser.add_argument("--gpus", type=int, default=None, help="Number of GPUs requested per Task.")
     run_parser.add_argument("--cpus", type=int, default=None, help="Number of CPU slots requested.")
     run_parser.add_argument("--cpu", action="store_true", help="Run on the CPU lane with 1 CPU slot and 0 GPUs.")
     run_parser.add_argument(
-        "--after",
+        "--depends-on",
         action="append",
         default=None,
         metavar="TARGET",
@@ -741,7 +780,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Placement sharing mode (private or spillover).",
     )
     run_parser.add_argument(
-        "--offer-after-seconds", type=int, default=None, help="Delay before offering spillover work."
+        "--offer-after",
+        dest="offer_after_seconds",
+        type=_duration_seconds,
+        default=None,
+        help="Delay before offering spillover work.",
     )
     run_parser.add_argument("--idempotency-key", help="Client key to deduplicate retried submissions.")
     run_parser.add_argument("--no-activate", action="store_true", help="Submit without activating the local agent.")
@@ -779,7 +822,9 @@ def build_parser() -> argparse.ArgumentParser:
     logs_parser.add_argument("-f", "--follow", action="store_true", help="Stream logs across retry Attempts.")
     logs_parser.add_argument("-n", "--tail", default=None, help="Number of trailing lines to display.")
     logs_parser.add_argument("--attempt", type=_positive_int, default=None, help="Specific Attempt number (1-based).")
-    logs_parser.add_argument("--interval", default=None, help="Polling interval in seconds when --follow is set.")
+    logs_parser.add_argument(
+        "--interval", type=_interval_token, default=None, help="Polling interval in seconds when --follow is set."
+    )
     logs_parser.add_argument("--no-input", action="store_true", help="Fail deterministically instead of prompting.")
     bind_command(
         logs_parser,
@@ -809,7 +854,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--details", action="store_true", help="Show full Plumbing/control-plane evidence and commands."
     )
     show_parser.add_argument("-w", "--watch", action="store_true", help="Watch this Task across retry Attempts.")
-    show_parser.add_argument("--interval", default=None, help="Polling interval in seconds when --watch is set.")
+    show_parser.add_argument(
+        "--interval", type=_interval_token, default=None, help="Polling interval in seconds when --watch is set."
+    )
     show_parser.add_argument("--observer-attempt-id", default=None, help=argparse.SUPPRESS)
     show_parser.add_argument("--no-input", action="store_true", help="Fail deterministically instead of prompting.")
     _add_output_format(show_parser)
@@ -825,7 +872,7 @@ def build_parser() -> argparse.ArgumentParser:
     why_parser.add_argument(
         "target", nargs="?", default=None, help="Task selector (@last, ID, prefix, or name; defaults to @last)."
     )
-    why_parser.add_argument("--details", action="store_true", help="Include fencing and readiness diagnostics.")
+    why_parser.add_argument("--details", action="store_true", help="Include Attempt and scheduling diagnostics.")
     why_parser.add_argument("--no-input", action="store_true", help="Fail deterministically instead of prompting.")
     _add_output_format(why_parser)
     bind_command(
@@ -838,7 +885,6 @@ def build_parser() -> argparse.ArgumentParser:
 
     cancel_parser = commands.add_parser("cancel", help="Cancel one or more Tasks safely with snapshot guards.")
     cancel_parser.add_argument("targets", nargs="*", help="Task IDs, unique prefixes, @last, @running, or @queued.")
-    cancel_parser.add_argument("--queued", action="store_true", help="Select all queued Tasks in this Project.")
     cancel_parser.add_argument("--all", action="store_true", help="Select all queued, running, and blocked Tasks.")
     cancel_parser.add_argument("-y", "--yes", action="store_true", help="Confirm cancellation non-interactively.")
     cancel_parser.add_argument("--no-input", action="store_true", help="Disable interactive confirmation prompts.")
@@ -853,7 +899,6 @@ def build_parser() -> argparse.ArgumentParser:
 
     retry_parser = commands.add_parser("retry", help="Retry failed Tasks with or without a Group.")
     retry_parser.add_argument("targets", nargs="*", help="Task IDs, unique prefixes, @last, or @failed.")
-    retry_parser.add_argument("--failed", action="store_true", help="Retry all failed Tasks in this Project.")
     retry_parser.add_argument("-y", "--yes", action="store_true", help="Confirm retry non-interactively.")
     retry_parser.add_argument("--no-input", action="store_true", help="Disable interactive confirmation prompts.")
     _add_output_format(retry_parser)
@@ -871,7 +916,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     wait_parser.add_argument("--group", default=None, help="Wait for a Group snapshot captured at start.")
     wait_parser.add_argument("--timeout", default=None, help="Maximum wait duration (e.g. 30s, 5m, 1h).")
-    wait_parser.add_argument("--interval", default=None, help="Polling interval in seconds.")
+    wait_parser.add_argument("--interval", type=_interval_token, default=None, help="Polling interval in seconds.")
     wait_parser.add_argument("--no-input", action="store_true", help="Disable interactive disambiguation prompts.")
     _add_output_format(wait_parser)
     bind_command(
@@ -961,7 +1006,11 @@ def build_parser() -> argparse.ArgumentParser:
         "use_path", nargs="?", metavar="PATH", help="Project directory or .qexp control directory to save."
     )
     use.add_argument(
-        "-p", "--project", dest="use_project", help="Project directory or .qexp control directory to save."
+        "-p",
+        "--project",
+        dest="project",
+        default=argparse.SUPPRESS,
+        help="Project directory or .qexp control directory to save.",
     )
     use.add_argument("--show", action="store_true", help="Show the saved fallback Project.")
     use.add_argument("--clear", action="store_true", help="Clear the saved fallback Project.")
@@ -991,7 +1040,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="Project directory or its .qexp control directory.",
     )
     submit.add_argument("-f", "--file", dest="manifest_file", help="YAML/JSON batch submission manifest path.")
-    submit.add_argument("--task-id", help="Explicit Task identifier (single command submission only).")
     submit.add_argument("--name", help="Human-readable Task name.")
     submit.add_argument("--group", help="Group name to attach the submitted Task(s) to.")
     submit.add_argument("--gpus", type=int, default=None, help="Number of GPUs requested per Task.")
@@ -1005,8 +1053,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="Placement sharing mode (private or spillover).",
     )
     submit.add_argument(
-        "--offer-after-seconds",
-        type=int,
+        "--offer-after",
+        dest="offer_after_seconds",
+        type=_duration_seconds,
         default=None,
         help="Delay in seconds before offering queued spillover work.",
     )
@@ -1015,7 +1064,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--depends-on",
         action="append",
         default=None,
-        help="Upstream Task ID dependency (repeatable).",
+        help="Upstream Task ID, unique prefix, or @last (repeatable).",
     )
     submit.add_argument("--no-activate", action="store_true", help="Submit without activating the local agent.")
     submit.add_argument("--dry-run", action="store_true", help="Validate and preview submission without writing.")
@@ -1311,7 +1360,7 @@ def build_parser() -> argparse.ArgumentParser:
                 "--depends-on",
                 action="append",
                 default=[],
-                help="Upstream Task ID dependency (repeatable).",
+                help="Upstream Task ID, unique prefix, or @last (repeatable).",
             )
         _add_output_format(action)
         bind_command(
@@ -1512,7 +1561,7 @@ def build_parser() -> argparse.ArgumentParser:
             )
     agent_sub.choices["start"].add_argument(
         "--timeout",
-        type=float,
+        type=_fractional_duration,
         default=30.0,
         help="Seconds to wait for the local agent to become ready.",
     )
@@ -1693,13 +1742,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     idle_job_set.add_argument("--working-directory", help="Working directory for the Idle Job.")
     idle_job_set.add_argument(
-        "--idle-delay-seconds",
-        type=float,
+        "--idle-delay",
+        dest="idle_delay_seconds",
+        type=_fractional_duration,
         help="Seconds a GPU must stay idle before launching the Idle Job.",
     )
     idle_job_set.add_argument(
-        "--stop-timeout-seconds",
-        type=float,
+        "--stop-timeout",
+        dest="stop_timeout_seconds",
+        type=_fractional_duration,
         help="Seconds to wait before force-stopping an Idle Job on preemption.",
     )
     _add_output_format(idle_job_set)
@@ -1824,7 +1875,9 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Clear signing secret requirement on the destination.",
     )
-    notification_set.add_argument("--timeout-seconds", type=float, help="HTTP request timeout in seconds.")
+    notification_set.add_argument(
+        "--timeout", dest="timeout_seconds", type=_fractional_duration, help="HTTP request timeout in seconds."
+    )
     _add_output_format(notification_set)
     bind_command(
         notification_set,
@@ -1895,25 +1948,47 @@ def build_parser() -> argparse.ArgumentParser:
     config_boolean = config_set.add_mutually_exclusive_group()
     config_boolean.add_argument("--enabled", action="store_true", default=None, help="Enable this feature/policy.")
     config_boolean.add_argument("--disabled", action="store_true", default=None, help="Disable this feature/policy.")
-    config_set.add_argument("--interval-seconds", type=float, help="Polling or heartbeat interval in seconds.")
-    config_set.add_argument("--timeout-seconds", type=float, help="Operation or request timeout in seconds.")
-    config_set.add_argument("--ttl-seconds", type=int, help="Claim lease time-to-live in seconds.")
-    config_set.add_argument("--renew-interval-seconds", type=float, help="Lease renewal interval in seconds.")
-    config_set.add_argument("--max-clock-skew-seconds", type=float, help="Maximum tolerated clock skew in seconds.")
     config_set.add_argument(
-        "--clock-observation-max-age-seconds",
-        type=float,
+        "--interval",
+        dest="interval_seconds",
+        type=_fractional_duration,
+        help="Polling or heartbeat interval in seconds.",
+    )
+    config_set.add_argument(
+        "--timeout", dest="timeout_seconds", type=_fractional_duration, help="Operation or request timeout in seconds."
+    )
+    config_set.add_argument(
+        "--ttl", dest="ttl_seconds", type=_duration_seconds, help="Claim lease time-to-live in seconds."
+    )
+    config_set.add_argument(
+        "--renew-interval",
+        dest="renew_interval_seconds",
+        type=_fractional_duration,
+        help="Lease renewal interval in seconds.",
+    )
+    config_set.add_argument(
+        "--max-clock-skew",
+        dest="max_clock_skew_seconds",
+        type=_fractional_duration,
+        help="Maximum tolerated clock skew in seconds.",
+    )
+    config_set.add_argument(
+        "--clock-observation-max-age",
+        dest="clock_observation_max_age_seconds",
+        type=_fractional_duration,
         help="Maximum acceptable age of clock observations in seconds.",
     )
     config_set.add_argument(
-        "--clock-provider-margin-seconds",
-        type=float,
+        "--clock-provider-margin",
+        dest="clock_provider_margin_seconds",
+        type=_fractional_duration,
         help="Safety margin added to clock provider bounds in seconds.",
     )
     config_set.add_argument("--clock-provider-priority", help="Ordered priority list of clock providers.")
     config_set.add_argument(
-        "--renewal-commit-margin-seconds",
-        type=float,
+        "--renewal-commit-margin",
+        dest="renewal_commit_margin_seconds",
+        type=_fractional_duration,
         help="Safety margin before lease expiry to commit renewals in seconds.",
     )
     _add_output_format(config_set)
@@ -1983,7 +2058,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--expect-machine",
         metavar="NAME",
         default=argparse.SUPPRESS,
-        help="Assert the local MachineRuntime name independently of the takeover target.",
+        help=argparse.SUPPRESS,
     )
     takeover_actions = project_takeover.add_mutually_exclusive_group(required=True)
     takeover_actions.add_argument("--plan", action="store_true", help="Show a read-only preview.")
@@ -2017,7 +2092,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     project_recover.add_argument("selector", help="Registered Project ID or path.")
     project_recover.add_argument(
-        "--machine-runtime-root", metavar="ROOT", default=argparse.SUPPRESS, help="Select the original MachineRuntime."
+        "--machine-runtime-root", metavar="ROOT", default=argparse.SUPPRESS, help=argparse.SUPPRESS
     )
     project_recover.add_argument("--operation-id", metavar="ID", help="Resume or act on this recovery operation.")
     project_recover.add_argument("--expected", metavar="TOKEN", help="Expected binding token from the preview.")
@@ -2082,7 +2157,12 @@ def build_parser() -> argparse.ArgumentParser:
     clean_scope = clean.add_mutually_exclusive_group()
     clean_scope.add_argument("--task-id", help="Clean metadata for one specific terminal Task ID.")
     clean_scope.add_argument("--group", help="Clean terminal Task metadata within one Group.")
-    clean.add_argument("--older-than-days", type=int, default=30, help="Retention age threshold in days.")
+    clean.add_argument(
+        "--older-than",
+        type=_duration_seconds,
+        default="30d",
+        help="Retention age (default 30d, bare numbers are seconds).",
+    )
     clean.add_argument("--limit", type=int, default=100, help="Maximum terminal Tasks to process in this run.")
     clean.add_argument(
         "--max-work-items",
@@ -2202,14 +2282,14 @@ def _parse_launch_handoff_timeout_argument(value: str) -> int | float:
     """Parse a launch timeout so malformed values become a specific ValueError."""
     text = value.strip()
     if not text:
-        raise ValueError("--timeout-seconds requires a finite number from 1 through 300 seconds.")
+        raise ValueError("--timeout requires a finite number from 1 through 300 seconds.")
     try:
         parsed: int | float = int(text, 10)
     except ValueError:
         try:
             parsed = float(text)
         except ValueError as exc:
-            raise ValueError("--timeout-seconds must be a finite number from 1 through 300 seconds.") from exc
+            raise ValueError("--timeout must be a finite number from 1 through 300 seconds.") from exc
     return validate_launch_handoff_timeout_seconds(parsed)
 
 

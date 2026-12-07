@@ -64,7 +64,7 @@ def _detailed_help(parser: argparse.ArgumentParser, spec: CommandSpec) -> str:
         scope = "The selected Project."
         prerequisite = "Project configuration uses --project, QEXP_SHARED_ROOT, saved context, or cwd discovery."
     elif spec.handler == "init":
-        scope = "The MachineRuntime selected by --machine-runtime-root."
+        scope = "The selected MachineRuntime."
         prerequisite = (
             "Pass an explicit --machine NAME to create or replace the local identity; no Project selection is used."
         )
@@ -88,13 +88,13 @@ def _detailed_help(parser: argparse.ArgumentParser, spec: CommandSpec) -> str:
         )
     elif spec.handler in {"porcelain_gpus", "porcelain_cpus"}:
         scope = "Machine-wide GPU or CPU capacity on this MachineRuntime."
-        prerequisite = "Initialize the MachineRuntime with `qexp init --machine NAME` first."
+        prerequisite = "Initialize the MachineRuntime first."
     elif spec.handler.startswith(("notifications_", "porcelain_notify_")):
         scope = "One MachineRuntime or one Project within that MachineRuntime, selected by --scope."
         prerequisite = "Initialize the MachineRuntime and register the selected Project for Project scope."
     elif machine_wide:
-        scope = "Machine-wide; --project does not narrow this operation."
-        prerequisite = "Initialize the MachineRuntime with `qexp init --machine NAME` first."
+        scope = "Machine-wide."
+        prerequisite = "Initialize the MachineRuntime first."
     elif explicit_project:
         scope = "One explicitly selected Project."
         prerequisite = "Pass --project PATH; cwd, environment, and saved-context fallback are not accepted."
@@ -106,7 +106,7 @@ def _detailed_help(parser: argparse.ArgumentParser, spec: CommandSpec) -> str:
         prerequisite = "No Project or MachineRuntime initialization is required unless resolving a Task target."
     elif spec.handler == "project_binding":
         scope = "Local MachineRuntime registry, local inventory, and the target Project's shared registration."
-        prerequisite = "Initialize the MachineRuntime with `qexp init --machine NAME` first."
+        prerequisite = "Initialize the MachineRuntime first."
     elif spec.context in {ContextKind.PROJECT_READ, ContextKind.PROJECT_WRITE, ContextKind.SECTION}:
         scope = "The selected Project."
         prerequisite = "Select a Project with --project, QEXP_SHARED_ROOT, saved context, or cwd discovery."
@@ -116,22 +116,6 @@ def _detailed_help(parser: argparse.ArgumentParser, spec: CommandSpec) -> str:
     else:
         scope = "Local command context."
         prerequisite = "No implicit Project mutation is performed."
-
-    if spec.handler in {"init", "project_register"}:
-        identity = "Setup naming: --machine NAME identifies the local machine for this setup operation."
-    elif spec.handler in {"project_init", "use"}:
-        identity = "Setup/context operation; machine identity assertions do not apply."
-    elif spec.handler == "project_takeover":
-        identity = "--machine NAME selects the takeover target. Use --expect-machine NAME to assert local identity."
-    elif spec.handler == "admin_check":
-        identity = "Use --expect-machine NAME for Project metadata checks. --identity diagnoses the selected runtime."
-    elif spec.handler == "submit":
-        identity = (
-            "Identity assertion: optionally pass --expect-machine NAME. "
-            "--home-machine NAME selects Task placement and does not start a remote agent."
-        )
-    else:
-        identity = "Identity assertion: optionally pass --expect-machine NAME."
 
     activates = spec.handler in {
         "task_retry",
@@ -157,7 +141,7 @@ def _detailed_help(parser: argparse.ArgumentParser, spec: CommandSpec) -> str:
     elif activates:
         activation = "May activate the local machine agent to converge accepted work."
     else:
-        activation = "Does not implicitly activate an agent unless the command result requires lifecycle convergence."
+        activation = None
     if spec.handler == "porcelain_show":
         output = (
             "Finite human/JSON result by default; --watch is a terminal-only continuous stream that rejects --format."
@@ -226,7 +210,7 @@ def _detailed_help(parser: argparse.ArgumentParser, spec: CommandSpec) -> str:
         "init": "qexp init --machine NAME",
         "resolve": "qexp resolve",
         "project_register": "qexp project register PATH",
-        "project_recover": "qexp admin recover SELECTOR --machine-runtime-root ROOT",
+        "project_recover": "qexp admin recover SELECTOR",
         "project_binding": "qexp project binding",
         "use": "qexp use --project PATH",
         "submit": "qexp submit --project PATH -- COMMAND [ARG...]",
@@ -250,7 +234,7 @@ def _detailed_help(parser: argparse.ArgumentParser, spec: CommandSpec) -> str:
         "task_availability_set": "qexp task availability set TASK_ID --sharing spillover",
         "agent_config_set": "qexp agent config set --agent-mode daemon",
         "group_worker_set": "qexp group worker set GROUP_NAME WORKER_MACHINE --role primary",
-        "config_set": "qexp config set progress --interval-seconds 30 --project PATH",
+        "config_set": "qexp config set progress --interval 30 --project PATH",
         "admin_check": "qexp admin check --identity",
         "admin_ready_inspect": "qexp admin ready inspect --project PATH",
     }
@@ -261,8 +245,7 @@ def _detailed_help(parser: argparse.ArgumentParser, spec: CommandSpec) -> str:
         (
             f"Scope: {scope}",
             f"Prerequisite: {prerequisite}",
-            f"Identity: {identity}",
-            f"Activation: {activation}",
+            *((f"Activation: {activation}",) if activation else ()),
             f"Output: {output}",
             f"Example: {example}",
         )

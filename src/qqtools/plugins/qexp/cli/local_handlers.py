@@ -618,7 +618,9 @@ def dispatch_local(
                 raise CliUsageError(str(exc)) from exc
             except SetupOperationalError as exc:
                 raise CliOperationalError(str(exc)) from exc
-            return CommandOutcome(0, CliOutput(OutputKind.PROJECT_OPERATION, result))
+            return CommandOutcome(
+                0, CliOutput(OutputKind.PROJECT_OPERATION, result, {"machine_runtime_root": args.machine_runtime_root})
+            )
         if handler == "project_register":
             try:
                 result = register_projects(
@@ -650,7 +652,10 @@ def dispatch_local(
             else:
                 statuses = [item.get("status") for item in result.get("projects", ())]
                 exit_code = 0 if not statuses or all(item in {"registered", "disabled"} for item in statuses) else 2
-            return CommandOutcome(exit_code, CliOutput(OutputKind.PROJECT_REGISTER, result))
+            return CommandOutcome(
+                exit_code,
+                CliOutput(OutputKind.PROJECT_REGISTER, result, {"machine_runtime_root": args.machine_runtime_root}),
+            )
         try:
             if handler == "project_binding":
                 try:
@@ -744,7 +749,7 @@ def dispatch_local(
         return CommandOutcome(0, CliOutput(OutputKind.AGENT_OPERATION, operation))
     if handler == "use":
         use_path = getattr(args, "use_path", None)
-        use_flag_project = args.use_project if args.use_project is not None else getattr(args, "project", None)
+        use_flag_project = args.project
         if use_path is not None and (use_flag_project is not None or args.show or args.clear):
             raise CliUsageError("positional PATH cannot be combined with --project, --show, or --clear.")
         use_project = use_path if use_path is not None else use_flag_project
