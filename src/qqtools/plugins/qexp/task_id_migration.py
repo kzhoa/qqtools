@@ -32,7 +32,7 @@ from .runtime.project_activation import project_activation_transaction
 from .runtime.project_format import PROJECT_FORMAT_VERSION, UnsupportedFormatError, validate_project_schema
 from .runtime.ready.state import assert_ready_writer_compatible
 from .runtime.records import COMPACT_TASK_ID_PATTERN, TASK_PHASES, TaskRecord, validate_identifier
-from .runtime.registration_protocol import _read_protocol_record, validate_registration
+from .runtime.registration_protocol import _read_protocol_record, reservation_path, validate_registration
 from .runtime.store import atomic_replace, read_json
 from .runtime.submission_control import publish_submission
 from .task_observation import decode_task_observation
@@ -621,6 +621,42 @@ def _rebuild_observation(cfg: RootConfig) -> None:
         raise ValueError("Rebuilt observation projection could not be verified")
 
 
+def _verify_retained_dashboard(cfg: RootConfig) -> None:
+    from .runtime.observation import projection
+
+    state = projection.read_state(cfg)
+    if state is None or state["state"] != "active" or state["dirty"]:
+        raise ValueError("Dashboard projection is missing or not clean and active")
+    expected = {}
+    for path, document in _documents(shared_paths(cfg.shared_root)["tasks"]):
+        task = TaskRecord.from_dict(document)
+        if task.task_id != path.stem:
+            raise ValueError(f"Task identity mismatch at {path}")
+        expected[task.task_id] = (task.state["projection"], task.state["phase_changed_at"])
+
+    generation = projection.observation_path(cfg) / "generations" / state["generation"]
+    for phase in TASK_PHASES:
+        tree = projection.recency_tree(generation, phase)
+        if not tree.root_path.is_file():
+            raise ValueError(f"Missing dashboard partition for {phase}")
+        cursor = None
+        count = 0
+        while True:
+            page = tree.candidates(cursor)
+            for key in page.keys:
+                timestamp, task_id = projection.decode_recency_key(key)
+                if expected.pop(task_id, None) != (phase, timestamp):
+                    raise ValueError(f"Dashboard entry disagrees with Task truth for {task_id}")
+            count += len(page.keys)
+            if page.exhausted:
+                break
+            cursor = page.keys[-1]
+        if count != state["counts"][phase]:
+            raise ValueError(f"Dashboard count disagrees with the {phase} partition")
+    if expected:
+        raise ValueError(f"Dashboard is missing Task {next(iter(expected))}")
+
+
 def _verify_groups(root):
     from .runtime.group_discovery.discovery import GroupDiscoveryService
     from .runtime.group_discovery.maintenance import enqueue_source_cleanup_locked
@@ -645,10 +681,7 @@ def _verify_groups(root):
 def _terminal_maintenance(cfg, *, allow_observation_rebuild: bool = False):
     from .runtime.maintenance_outbox import maintenance_root
     from .runtime.maintenance_service import _operation_section, _work_operation_path
-    from .runtime.registration_protocol import reservation_path
 
-    if reservation_path(cfg).exists():
-        raise ValueError("Project has a pending registration replacement")
     for path, descriptor in _documents(maintenance_root(cfg) / "active"):
         identity = descriptor["identity"]
         kind = identity["kind"]
@@ -671,6 +704,16 @@ def _terminal_maintenance(cfg, *, allow_observation_rebuild: bool = False):
         }:
             raise ValueError(f"Unfinished maintenance operation at {path}")
         yield identity
+
+
+def _require_no_registration_reservations(cfg: RootConfig) -> None:
+    reservations = reservation_path(cfg).parent
+    try:
+        pending = next((path for path in reservations.iterdir() if path.name.endswith(".json")), None)
+    except FileNotFoundError:
+        pending = None
+    if pending is not None:
+        raise ValueError(f"Finish the pending registration replacement for {pending.stem!r} before migration")
 
 
 def _local_drain(cfg, runtime):
@@ -913,10 +956,19 @@ def migrate(
         observation_only = COMPACT_TASK_ID_CAPABILITY in caps and TASK_ID_MIGRATION_FENCE not in fences
         _check_storage_tree(root, untouched=work if observation_only else None)
         _local_drain(cfg, MachineRuntime(machine_runtime_root))
+        _require_no_registration_reservations(cfg)
+        retains_dashboard = observation_only and DASHBOARD_CAPABILITY in caps and not fences
+        if retains_dashboard:
+            try:
+                _verify_retained_dashboard(cfg)
+            except (OSError, KeyError, ValueError, TypeError, RuntimeError) as exc:
+                raise ValueError(
+                    f"Restore a consistent Project backup before retrying dashboard migration: {exc}"
+                ) from exc
         if phase == "verified_for_cutover":
             return _finish_cutover(cfg, schema, journal, dry_run=dry_run)
         _registration_checkpoint(cfg)
-        if observation_only and DASHBOARD_CAPABILITY in caps and not fences:
+        if retains_dashboard:
             _validate_bridge(cfg)
             require_log_admission(root)
             list(_terminal_maintenance(cfg))

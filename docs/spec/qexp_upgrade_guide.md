@@ -23,6 +23,8 @@ through the upgrade coordinator.
 
 After the 1.3.35 bridge completes, disable or unregister the target Project on
 each online bound machine and drain its Tasks, claims, reservations and active operations.
+Complete or cancel pending machine registration replacements on the bridge.
+A reservation for any requested machine name blocks cutover.
 Fence offline machines from the storage before applying the cutover. An offline
 eligible registration must already carry recovery preparation. A retired peer
 with complete retirement credentials can remain offline throughout.
@@ -64,7 +66,9 @@ The cutover also backfills missing Task phase-change times from the last update
 completed the compact-ID cutover uses the same command and offline prerequisites.
 This observation-only upgrade retains its Task IDs, rename map, Submission
 Operations and idempotency keys. A Project with both projections already active
-under schema 6 still needs the format cutover.
+under schema 6 still needs the format cutover. Dry-run and apply verify the
+retained dashboard counts and per-phase entries against Task records. If
+verification fails, restore a consistent Project backup before retrying.
 
 The cutover requires recovery preparation for every eligible registration,
 including offline peers. Retired peers keep their retirement credentials.

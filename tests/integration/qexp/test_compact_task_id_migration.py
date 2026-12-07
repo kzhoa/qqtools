@@ -733,3 +733,83 @@ def test_empty_bridge_without_first_group_service_enrollment(tmp_path):
     assert _apply(cfg)["state"] == "completed"
     validate_root_contract(cfg)
     assert activation.is_group_service_active(root)
+
+
+def test_registration_reservation_for_another_name_blocks_cutover(tmp_path):
+    from qqtools.plugins.qexp.agent.registration_replacement import _reservation_document
+
+    cfg = _registered_bridge(tmp_path)
+    root = cfg.shared_root
+    reservation = root / "project/registration-reservations/requested-peer.json"
+    host = read_json(root / "machines/host/registration.json")["registration"]
+    atomic_replace(
+        reservation,
+        _reservation_document(
+            {
+                "transaction_id": "pending-replacement",
+                "project_id": host["project_id"],
+                "shared_root": str(root),
+                "runtime_id": host["runtime_instance_id"],
+                "runtime_root": host["runtime_root"],
+                "old_machine_name": "host",
+                "old_generation": host["generation"],
+                "requested_machine_name": "requested-peer",
+                "target_generation": "new-generation",
+            }
+        ),
+    )
+    before = (root / "schema/version.json").read_bytes()
+    for dry_run in (True, False):
+        with pytest.raises(ValueError, match="registration replacement for 'requested-peer'"):
+            migration.migrate(
+                root,
+                dry_run=dry_run,
+                exclusive_storage=True,
+                machines_drained=True,
+                machine_runtime_root=tmp_path / "local-machine",
+            )
+        assert (root / "schema/version.json").read_bytes() == before
+        assert not (root / "upgrades/task-id-v140/journal.json").exists()
+        assert reservation.is_file()
+    reservation.unlink()
+    assert _apply(cfg)["state"] == "completed"
+
+
+@pytest.mark.parametrize(
+    "damage", ["missing_state", "dirty", "missing_partition", "missing_task", "stale_timestamp", "wrong_count"]
+)
+def test_cutover_verifies_retained_dashboard_before_writing(tmp_path, damage):
+    from qqtools.plugins.qexp.runtime.observation import projection
+
+    cfg = init_shared_root(tmp_path / ".qexp", "host", runtime_root=tmp_path / "rt")
+    task = submit(cfg, ["true"])
+    _bridge_schema(cfg)
+    state = projection.read_state(cfg)
+    base = projection.observation_path(cfg)
+    tree = projection.recency_tree(base / "generations" / state["generation"], "queued")
+    if damage == "missing_state":
+        (base / "state.json").unlink()
+    elif damage == "dirty":
+        projection.write_state(cfg, dict(state, dirty=True))
+    elif damage == "missing_partition":
+        tree.root_path.unlink()
+    elif damage in {"missing_task", "stale_timestamp"}:
+        (key,) = tree.candidates(None).keys
+        assert tree.discard(key)
+        if damage == "stale_timestamp":
+            assert tree.add(projection._recency_key(task.task_id, "2000-01-01T00:00:00Z"))
+    else:
+        state["counts"]["queued"] += 1
+        projection.write_state(cfg, state)
+    for dry_run in (True, False):
+        with pytest.raises(ValueError, match="Restore a consistent Project backup"):
+            migration.migrate(
+                cfg.project_root,
+                dry_run=dry_run,
+                exclusive_storage=True,
+                machines_drained=True,
+                machine_runtime_root=tmp_path / "local-machine",
+            )
+        assert read_json(cfg.shared_root / "schema/version.json")["schema"]["version"] == 6
+        assert not (cfg.shared_root / "upgrades/task-id-v140/journal.json").exists()
+        assert task_path(cfg.shared_root, task.task_id).is_file()
