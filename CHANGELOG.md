@@ -2,44 +2,47 @@
 
 ## Unreleased
 
+## v1.4.0
+
+- Upgrade every existing installation through the released 1.3.35 bridge before
+  installing 1.4.0. Verify every registered Project has completed migration and
+  has current Attempt log readiness. The historical schema, schema6, agent, and
+  private-log migration commands belong to the bridge. Verify each machine's
+  scheduler history index has layout version 2 before upgrading an existing
+  store. See the [upgrade guide](docs/spec/qexp_upgrade_guide.md).
+- `qexp run` and `qexp submit` now allocate random 12-character Task IDs. Replace
+  `--task-id` with `--name` for labels. In manifests use `key` and `depends_on_keys`
+  for local dependencies, and keep `depends_on_task_ids` for existing Tasks.
+  Existing Projects require an offline Task ID conversion after the 1.3.35
+  bridge via `qexp admin migrate PATH` (or `python -m qqtools.plugins.qexp.task_id_migration`).
+  It retires old idempotency keys. See the
+  [offline procedure](docs/spec/qexp_upgrade_guide.md#offline-task-id-migration-in-140).
 - qexp accepts the released 1.3.35 bridge for offline conversion. Current Projects
   pin their Group directory and indexes directly. Ready index repair requires a
   current writer floor. The online upgrade coordinator stays available for new
   plugins. Isolated binding checks report idle without an upgrade worker when
   the registry and upgrade state are empty.
-
 - `qexp ps` and `top` show active work and recent failures with exact Project-wide
   counts when the Dashboard index is ready. Idle Projects show their latest terminal Tasks.
+- Improved qexp CLI startup latency, human-readable output formatting, and `history`
+  viewing and pagination.
 - Use `run --depends-on`, `cancel @queued`, `retry @failed`, and unsuffixed durations.
   For cleanup, `--older-than 30d` means thirty days and `--older-than 30` means thirty seconds.
   Plumbing Task commands accept unique ID prefixes and `@last`. Machine-wide commands
-  reject ignored Project selectors. See [CLI migration](docs/spec/qexp_upgrade_guide.md#updating-cli-scripts-for-140).
-
-- `qexp run` and `qexp submit` now allocate random 12-character Task IDs. Replace
-  `--task-id` with `--name` for labels. In manifests use `key` and `depends_on_keys`
-  for local dependencies, and keep `depends_on_task_ids` for existing Tasks.
-  Existing Projects require an offline Task ID conversion after the 1.3.35
-  bridge. It retires old idempotency keys. See the
-  [offline procedure](docs/spec/qexp_upgrade_guide.md#offline-task-id-migration-in-140).
-
+  reject ignored Project selectors. Use `qexp attach TASK_ID` for the read-only tmux viewer.
+  Replace `task share`, `task unshare`, and `task offer` with `task availability set TASK_ID`
+  and `--sharing spillover`, `--sharing private`, or `--offer-now` respectively.
+  Replace ordinary `--machine NAME` identity assertions with `--expect-machine NAME`.
+  Move notification settings to `qexp notifications show`, `set`, and `reset`, adding
+  `--scope project` for Project policies. See the
+  [CLI migration table](docs/spec/qexp_upgrade_guide.md#updating-cli-scripts-for-140).
 - Ignore retired timeout evidence during recovery and startup without replaying signals
   or validating historical retirement proofs. Upgrade status now reports missing
   current Project capabilities and activation evidence. Task and ready-marker
   writes use explicit CPU/GPU lanes.
-
-- Upgrade every existing installation through the released 1.3.35 bridge before
-  installing 1.4.0. Verify every registered Project has completed migration and
-  has current Attempt log readiness. The historical schema, schema6 and
-  agent and private-log migration commands belong to the bridge. Verify each machine's
-  scheduler history index has layout version 2 before upgrading an existing
-  store. See the [upgrade guide](docs/spec/qexp_upgrade_guide.md).
-
-- Use `qexp attach TASK_ID` for the read-only tmux viewer. Replace `task share`,
-  `task unshare`, and `task offer` with `task availability set TASK_ID` and
-  `--sharing spillover`, `--sharing private`, or `--offer-now` respectively.
-- Replace ordinary `--machine NAME` identity assertions with `--expect-machine NAME`.
-  Move notification settings to `qexp notifications show`, `set`, and `reset`, adding
-  `--scope project` for Project policies. See the [CLI migration table](docs/spec/qexp_upgrade_guide.md#updating-cli-scripts-for-140).
+- Bounded scheduler dependency scans and deferred settled terminal rechecks.
+  Recover interrupted qexp registrations after machine retirement and clarify
+  machine retirement CLI help.
 
 ## v1.3.35
 
