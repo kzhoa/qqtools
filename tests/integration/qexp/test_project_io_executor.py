@@ -3112,18 +3112,11 @@ def test_blocked_project_worker_does_not_block_healthy_peer_and_capacity_stays_b
     assert stopped["active_worker_count"] + stopped["exit_unverified_worker_count"] <= 1
 
 
-def test_project_drain_reclaims_unindexed_terminal_evidence_and_preserves_live_writer(tmp_path, capsys):
-    from qqtools.plugins.qexp.cli.entrypoint import main
-    from qqtools.plugins.qexp.runtime.responsibility import responsibility_root
-    from qqtools.plugins.qexp.runtime.responsibility_store import Ledger
+def _unindexed_drain_evidence(cfg, runtime, binding, count, *, keep_live=False):
     from qqtools.plugins.qexp.scheduler import cancel_task
 
-    runtime = MachineRuntime(tmp_path / "machine")
-    initialize_machine(runtime, "gpu-1")
-    cfg, binding, _ = _registered(tmp_path, "project", runtime)
-    cfg = replace(cfg, runtime_root=runtime.project_paths(binding.project_id)["root"])
     manifests = []
-    for index in range(52):
+    for index in range(count):
         task = submit(cfg, ["true"])
         attempt = claim_task(
             cfg, task.task_id, [0], reservation_runtime_root=runtime.root, project_id=binding.project_id
@@ -3131,7 +3124,7 @@ def test_project_drain_reclaims_unindexed_terminal_evidence_and_preserves_live_w
         assert attempt is not None
         cancel_task(cfg, task.task_id, reservation_runtime_root=runtime.root)
         evidence = local_paths(cfg.runtime_root)["processes"] / f"{attempt.attempt_id}.json"
-        live = index == 51
+        live = keep_live and index == count - 1
         atomic_replace(
             evidence,
             {
@@ -3147,7 +3140,19 @@ def test_project_drain_reclaims_unindexed_terminal_evidence_and_preserves_live_w
             },
         )
         manifests.append(evidence)
+    return manifests
 
+
+def test_project_drain_reclaims_unindexed_terminal_evidence_and_preserves_live_writer(tmp_path, capsys):
+    from qqtools.plugins.qexp.cli.entrypoint import main
+    from qqtools.plugins.qexp.runtime.responsibility import responsibility_root
+    from qqtools.plugins.qexp.runtime.responsibility_store import Ledger
+
+    runtime = MachineRuntime(tmp_path / "machine")
+    initialize_machine(runtime, "gpu-1")
+    cfg, binding, _ = _registered(tmp_path, "project", runtime)
+    cfg = replace(cfg, runtime_root=runtime.project_paths(binding.project_id)["root"])
+    manifests = _unindexed_drain_evidence(cfg, runtime, binding, 52, keep_live=True)
     runtime.set_enabled(binding.project_id, False)
     ledger_root = responsibility_root(cfg.runtime_root)
     assert not ledger_root.exists() or not Ledger(ledger_root, is_observation=True).has_members(read_only=True)
@@ -3179,6 +3184,47 @@ def test_project_drain_reclaims_unindexed_terminal_evidence_and_preserves_live_w
     atomic_replace(manifests[-1], document)
     assert main([*args, "--wait", "--timeout", "5"]) == 0
     assert not manifests[-1].exists()
+
+
+@pytest.mark.parametrize("wait", [False, True])
+def test_project_drain_reclaims_settled_evidence_despite_corrupt_record(tmp_path, capsys, wait):
+    from qqtools.plugins.qexp.cli.entrypoint import main
+    from qqtools.plugins.qexp.runtime.directory_capture import directory_stream
+
+    runtime = MachineRuntime(tmp_path / "machine")
+    initialize_machine(runtime, "gpu-1")
+    cfg, binding, _ = _registered(tmp_path, "project", runtime)
+    cfg = replace(cfg, runtime_root=runtime.project_paths(binding.project_id)["root"])
+    manifests = _unindexed_drain_evidence(cfg, runtime, binding, 10)
+    processes = local_paths(cfg.runtime_root)["processes"]
+    with directory_stream(processes) as advance:
+        corrupt = processes / advance()[0]
+    assert corrupt in manifests
+    malformed = '{"process":'
+    corrupt.write_text(malformed)
+    runtime.set_enabled(binding.project_id, False)
+    args = [
+        "--machine-runtime-root",
+        str(runtime.root),
+        "project",
+        "drain",
+        str(cfg.project_root),
+        "--format",
+        "json",
+        "--timeout",
+        "10",
+    ]
+    if wait:
+        args.append("--wait")
+    assert main(args) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["state"] == "unavailable"
+    assert result["inspection_complete"] is False
+    assert result["cleanup"]["retired"] == len(manifests) - 1
+    assert result["reason"].count(str(corrupt)) == 1
+    assert "Expecting value" in result["reason"]
+    assert corrupt.read_text() == malformed
+    assert not any(path.exists() for path in manifests if path != corrupt)
 
 
 @pytest.mark.parametrize("stalled", ["inspection", "cleanup"])

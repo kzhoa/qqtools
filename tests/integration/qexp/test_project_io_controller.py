@@ -248,6 +248,93 @@ def test_validation_observes_idle_and_renewal_detects_peer_migration(tmp_path):
         executor.shutdown()
 
 
+def test_terminal_cleanup_probe_backs_off_and_resets_after_retirement_or_cleared_debt(tmp_path):
+    from qqtools.plugins.qexp.scheduler import cancel_task
+
+    runtime = MachineRuntime(tmp_path / "machine")
+    initialize_machine(runtime, "gpu-1")
+    cfg, binding, revision, bindings = _registered(tmp_path, "project", runtime)
+    cfg = replace(cfg, runtime_root=runtime.project_paths(binding.project_id)["root"])
+    executor = ProjectIOExecutor(runtime)
+    executor.begin_epoch()
+    now = 100.0
+    controller = ProjectIOController(runtime, executor, monotonic=lambda: now)
+    processes = local_paths(cfg.runtime_root)["processes"]
+    processes.mkdir(parents=True, exist_ok=True)
+    retained = processes / "retained"
+    retained.touch()
+
+    def requests():
+        return [request for request in executor.unresolved_requests() if request.operation_kind == "upgrade_service"]
+
+    def advance():
+        controller.advance_upgrade_work(bindings, revision)
+
+    def probe_after(delay):
+        nonlocal now
+        now += delay - 1
+        advance()
+        assert not requests()
+        now += 1
+        probe_now()
+
+    def probe_now():
+        advance()
+        assert len(requests()) == 1
+
+        def consumed():
+            advance()
+            return not requests()
+
+        wait_until(
+            "terminal cleanup result consumed", consumed, on_timeout=lambda: describe_project_io_workers(executor)
+        )
+
+    try:
+        _advance_until_validated(controller, bindings, revision, binding.project_id)
+        advance()
+        assert not requests()
+        for delay in (30, 60, 120, 240, 300):
+            probe_after(delay)
+
+        task = submit(cfg, ["true"])
+        attempt = claim_task(
+            cfg, task.task_id, [0], reservation_runtime_root=runtime.root, project_id=binding.project_id
+        )
+        assert attempt is not None
+        cancel_task(cfg, task.task_id, reservation_runtime_root=runtime.root)
+        settled = processes / f"{attempt.attempt_id}.json"
+        atomic_replace(
+            settled,
+            {
+                "process": {
+                    "task_id": task.task_id,
+                    "attempt_id": attempt.attempt_id,
+                    "fencing_token": attempt.current_fencing_token,
+                    "wrapper_pid": 99999991,
+                    "wrapper_start_time_ticks": 1,
+                }
+            },
+        )
+        probe_after(300)
+        assert not settled.exists() and retained.exists()
+        probe_after(30)
+
+        retained.unlink()
+        now += 60
+        advance()
+        assert not requests()
+        retained.touch()
+        probe_after(30)
+
+        identity = controller._binding_identity(binding, revision, executor.status_view()["executor_epoch"])
+        controller._observe_upgrade_idle(identity, False)
+        probe_now()
+        probe_after(30)
+    finally:
+        executor.shutdown()
+
+
 def test_upgrade_discovery_lock_does_not_withhold_healthy_peer(tmp_path: Path) -> None:
     runtime = MachineRuntime(tmp_path / "machine")
     initialize_machine(runtime, "gpu-1")

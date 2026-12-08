@@ -2683,13 +2683,19 @@ def _upgrade_service(
         except (_ExecutorEpochFenced, _BindingAuthorityChanged):
             raise
         except RECORD_ERRORS as exc:
-            cleanup = {"error": str(exc)}
-        if warning := cleanup.get("error") or cleanup.get("warning"):
+            cleanup = {"errors": [str(exc)]}
+        errors = cleanup["errors"]
+        warning = errors[0] if errors else cleanup.get("warning")
+        retired = cleanup.get("retired", 0)
+        if warning or retired:
             diagnostic = runtime.project_paths(binding.project_id)["root"] / DRAIN_DIAGNOSTIC
             check_epoch()
             # A diagnostic write failure must leave upgrade servicing available.
             with suppress(OSError):
-                atomic_replace(diagnostic, {"request_id": request.request_id, "warning": warning[:1024]})
+                observation = {"request_id": request.request_id, "retired": retired}
+                if warning:
+                    observation["warning"] = warning[:1024]
+                atomic_replace(diagnostic, observation)
     with fenced_mutations(cfg.shared_root, before_shared_mutation):
         coordinator = UpgradeCoordinator(cfg)
         started_at = time.monotonic()

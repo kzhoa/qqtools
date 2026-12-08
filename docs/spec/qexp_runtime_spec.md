@@ -5131,7 +5131,7 @@ and terminal samples share enrichment within a snapshot.
 
 Progress v3 is the canonical advisory writer for new Attempts. Frozen
 live-progress selection controls detailed authorization and rendering. Basic
-overall progress uses v3 even when detail is disabled. Existing v1 and v2
+activity uses v3 even when detail is disabled. Existing v1 and v2
 channels remain readable during the machine-rolling transition
 (QQTOOLS-COMPAT-0031). An outgoing viewer may omit basic progress from a new
 v3-only Attempt. The writer uses QEXP_PROGRESS_V3_PATH, local progress/<attempt>/latest-v3.json,
@@ -5156,7 +5156,10 @@ policy_reference_missing, policy_operation_missing, policy_selection_missing,
 policy_identity_mismatch, policy_invalid, policy_oversized, policy_read_failed.
 Read at most 8 MiB plus one byte before decode; cache success/failure once per
 Operation per command, retaining only returned Task selections. No Group reads.
-Disabled skips v2/v3; unknown keeps authorized channels eligible.
+Disabled skips v2 and exposes only basic activity and snapshot metadata from a
+valid v3 observation. The reader returns null overall, empty metrics, and
+completeness with `complete: true`, zero omitted metrics, and no reasons.
+Unknown keeps all channels eligible.
 
 Dependency fields in a list or page share prerequisite Task reads and the dependency schema
 capability within that query. Cleanup operation checks and the indexed page revision check remain live.
@@ -5180,7 +5183,7 @@ invalid_snapshot, read_failed. Pure renderers do no domain I/O.
 V1/v2 remain permanently supported. L1 rollout installs the package and restarts
 the global agent machine by machine without interrupting running training,
 Project migration or a fleet barrier. Existing producers retain original
-channels; only newly launched enabled Attempts receive v3. Released-source
+channels. New Attempts receive v3 with detail controlled by frozen selection. Released-source
 coexistence must cover old cleanup/writers, supervision, scheduling and final
 outcome recovery separately from new-Attempt activation.
 
@@ -5548,6 +5551,14 @@ for unindexed local evidence. A retained Attempt yields its turn to later
 entries across bounded calls. Isolated agent servicing and explicit
 `project drain` use the same cleanup proof. Cleanup uses current binding and
 registration ownership, quiescence, matching archived claims and terminal proof.
+After a cleanup evidence error, explicit drain sweeps remaining local entries
+within its deadline, reports bounded distinct errors, and exits 1 for a
+completed sweep with unreadable evidence. Settled background cleanup probes
+begin at 30 seconds and double up to 300 seconds while debt persists without
+retirements. Retirement, cleared debt, a new binding identity, or a requested
+upgrade probe resets the interval. The worker can report retirements in the
+existing machine-local diagnostic, keyed by request ID. This optional field is
+L0 compatible with existing readers.
 Interrupted cleanup retains its durable evidence. An abandoned membership-blocked
 removal records the matching operation, keeps the worker draining, and replays
 terminal supersession and retirement of the active index under Group locking.

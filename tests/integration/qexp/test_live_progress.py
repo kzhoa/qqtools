@@ -18,7 +18,9 @@ from qqtools.plugins.qexp.progress_policy import set_progress_policy
 from qqtools.plugins.qexp.runner import run_attempt
 from qqtools.plugins.qexp.runtime.paths import attempt_path
 from qqtools.plugins.qexp.runtime.progress import ProgressProjector, local_progress_path, shared_progress_path
+from qqtools.plugins.qexp.runtime.progress_v3 import ProgressV3Projector
 from qqtools.plugins.qexp.runtime.store import read_json
+from qqtools.plugins.qexp.runtime.submission import submit_specs
 from qqtools.plugins.qexp.scheduler import authorize_launch, claim_task
 from qqtools.qexp._progress_protocol import replace_advisory_snapshot
 
@@ -36,7 +38,7 @@ def projector(cfg):
     return ProgressProjector(cfg, registration_generation=_TEST_GENERATION)
 
 
-def launch(cfg, task, monkeypatch, *, code=0, payload=None, expected_interval="30"):
+def launch(cfg, task, monkeypatch, *, code=0, payload=None, payload_v3=None, expected_interval="30"):
     attempt = claim_task(cfg, task.task_id, [0])
     assert attempt is not None
     assert authorize_launch(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token)
@@ -72,6 +74,8 @@ def launch(cfg, task, monkeypatch, *, code=0, payload=None, expected_interval="3
         assert "QEXP_PROGRESS_V2_PATH" not in kwargs["env"]
         if payload is not None:
             replace_advisory_snapshot(Path(channel.path), payload)
+        if payload_v3 is not None:
+            replace_advisory_snapshot(Path(kwargs["env"]["QEXP_PROGRESS_V3_PATH"]), payload_v3)
         kwargs["stdout"].write(b"application event\n")
         return Child()
 
@@ -278,6 +282,50 @@ def test_query_normalizes_optional_payload_fields_and_formatter_keeps_json_canon
 
     monkeypatch.setattr("qqtools.plugins.qexp.cli.output.task.format_progress_details", fail_if_formatted)
     assert json.loads(render(CliOutput(OutputKind.TASK_SHOW, view), "json")) == view
+
+
+def test_disabled_policy_strips_custom_v3_details_but_preserves_activity(cfg, monkeypatch):
+    task = submit_specs(
+        cfg, [{"command": ["true"], "working_directory": str(cfg.project_root), "live_progress": False}]
+    )[0]
+    activity = {"stage": "custom-stage", "current": 3, "total": 10, "unit": "batch", "message": "ready"}
+    attempt, _ = launch(
+        cfg,
+        task,
+        monkeypatch,
+        payload_v3={
+            "protocol_version": 3,
+            "update_id": "custom-update",
+            "activity": activity,
+            "overall": {"current": 8, "total": 10, "unit": "step", "label": "Training"},
+            "metrics": {"loss": 0.25},
+            "completeness": {"complete": False, "omitted_metrics": 1, "reasons": ["metric_limit"]},
+        },
+    )
+    projector_v3 = ProgressV3Projector(cfg, registration_generation=_TEST_GENERATION)
+    projector_v3.tick()
+    projector_v3.close()
+    snapshot = read_json(cfg.shared_root / "progress-v3" / task.task_id / f"{attempt.attempt_id}.json")
+    assert snapshot["progress"]["metrics"] == {"loss": 0.25}
+
+    view = inspect_task(cfg, task.task_id)
+    assert view["reporting_policy"]["state"] == "disabled"
+    assert view["selected_progress_protocol_version"] == 3
+    output = CliOutput(OutputKind.TASK_SHOW, view, {"details": True})
+    scoped = json.loads(render(output, "json"))["progress_scoped"]
+    assert {key: scoped[key] for key in snapshot if key != "progress"} == {
+        key: value for key, value in snapshot.items() if key != "progress"
+    }
+    assert scoped["progress"] == {
+        "activity": activity,
+        "overall": None,
+        "metrics": {},
+        "completeness": {"complete": True, "omitted_metrics": 0, "reasons": []},
+    }
+    human = render(output, "human")
+    assert "custom-stage" in human
+    assert "Training" not in human
+    assert "loss" not in human
 
 
 def test_running_query_rejects_registration_replacement_and_keeps_nullable_identity(cfg, monkeypatch):

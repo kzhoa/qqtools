@@ -499,7 +499,11 @@ def _progress_observations(
 
     progress = candidates.get(1, _observation("no_report", "no_snapshot"))
     progress_extended = candidates.get(2, _observation("no_report", "no_snapshot"))
-    progress_scoped = candidates.get(3, _observation("no_report", "no_snapshot"))
+    progress_scoped = candidates[3]
+    if disabled and progress_scoped["status"] == "available":
+        progress_scoped["progress"].update(
+            overall=None, metrics={}, completeness={"complete": True, "omitted_metrics": 0, "reasons": []}
+        )
 
     selected_version = select_progress_protocol(
         progress,

@@ -39,6 +39,13 @@ _CURSOR_BYTES = 8192
 _EVIDENCE_SLICE_SIZE = 4
 _EVIDENCE_LANES = (*FLAT_EVIDENCE, "termination_decisions")
 _BUCKET_KEYS = frozenset(str(bucket) for bucket in range(BUCKETS))
+_MAX_CLEANUP_ERRORS = 5
+
+
+def _record_cleanup_error(errors: list[str], message: str) -> None:
+    message = message[:1024]
+    if len(errors) < _MAX_CLEANUP_ERRORS and message not in errors:
+        errors.append(message)
 
 
 def local_state(runtime: MachineRuntime, binding: ProjectBinding) -> dict[str, Any]:
@@ -149,14 +156,18 @@ class _CleanupIO(DurableIO):
         super().delete(path, should_sync_directory=should_sync_directory)
 
 
-def _unindexed_entries(local_root: Path, ledger: Ledger, cursors: dict, progress: dict):
+def _unindexed_entries(
+    local_root: Path, ledger: Ledger, cursors: dict, errors: list[str], sweep: dict[str, Any] | None
+):
     paths = local_paths(local_root)
     for lane in _EVIDENCE_LANES:
+        if sweep is not None and lane not in sweep:
+            continue
         directory = paths[lane]
         try:
             metadata = directory.lstat()
             identity = [metadata.st_dev, metadata.st_ino]
-            saved = cursors.get(lane, [])
+            saved = (cursors.get(lane) if sweep is None else sweep[lane]) or []
             offset = saved[2] if saved[:2] == identity else 0
             with directory_stream(directory, offset) as advance:
                 for _ in range(_EVIDENCE_SLICE_SIZE):
@@ -183,14 +194,20 @@ def _unindexed_entries(local_root: Path, ledger: Ledger, cursors: dict, progress
                         if lane == "termination_decisions" and ledger.find(attempt_id) is not None:
                             continue
                         yield {"stage": "active", "identity": attempt_id, "payload": record}
-                    except (FileNotFoundError, KeyError):
+                    except FileNotFoundError:
                         continue
                     except RECORD_ERRORS as exc:
-                        progress.setdefault("error", f"Evidence {path}: {exc}")
+                        _record_cleanup_error(errors, f"Evidence {path}: {exc}")
         except FileNotFoundError:
             cursors.pop(lane, None)
         except RECORD_ERRORS as exc:
-            progress.setdefault("error", f"Evidence directory {directory}: {exc}")
+            _record_cleanup_error(errors, f"Evidence directory {directory}: {exc}")
+            cursors.pop(lane, None)
+        if sweep is not None:
+            if lane in cursors:
+                sweep[lane] = cursors[lane]
+            else:
+                sweep.pop(lane)
 
 
 def cleanup_pass(
@@ -200,12 +217,14 @@ def cleanup_pass(
     before_mutation: Callable[[], None] | None = None,
     allow_enabled: bool = False,
     registry_revision: int | None = None,
+    sweep: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Service one reverse ledger slice per bucket under the exact binding fence."""
     from .authority import AuthoritySupervisor
 
     local_root = runtime.project_paths(binding.project_id)["root"]
-    progress = {"examined": 0, "retired": 0, "remaining": "unexamined"}
+    errors: list[str] = []
+    progress = {"examined": 0, "retired": 0, "remaining": "unexamined", "errors": errors}
     if not has_cleanup_debt(local_root):
         return progress
     ledger_root = responsibility_root(local_root)
@@ -265,18 +284,33 @@ def cleanup_pass(
             supervisor = AuthoritySupervisor(cfg, reservation_runtime_root=runtime.root)
             try:
                 for bucket in range(BUCKETS):
+                    key = str(bucket)
+                    if sweep is not None and key not in sweep:
+                        continue
                     check_current()
                     try:
-                        entries, following = ledger.service_page(bucket, positions.get(str(bucket)), limit=1)
-                        positions[str(bucket)] = following
+                        cursor = positions.get(key) if sweep is None else sweep[key]
+                        entries, following = ledger.service_page(bucket, cursor, limit=1)
+                    except RECORD_ERRORS as exc:
+                        _record_cleanup_error(errors, f"Ledger bucket {bucket}: {exc}")
+                        if sweep is not None:
+                            sweep.pop(key)
+                        continue
+                    positions[key] = following
+                    if sweep is not None:
+                        if following is None:
+                            sweep.pop(key)
+                        else:
+                            sweep[key] = following
+                    try:
                         for entry in entries:
                             progress["examined"] += 1
                             request = supervisor.drain_cleanup_request(entry)
                             if request is not None and complete_cleanup(ledger, local_root, request):
                                 progress["retired"] += 1
                     except RECORD_ERRORS as exc:
-                        progress.setdefault("error", f"Ledger bucket {bucket}: {exc}")
-                for entry in _unindexed_entries(local_root, ledger, evidence, progress):
+                        _record_cleanup_error(errors, f"Ledger bucket {bucket}: {exc}")
+                for entry in _unindexed_entries(local_root, ledger, evidence, errors, sweep):
                     check_current()
                     progress["examined"] += 1
                     try:
@@ -284,10 +318,11 @@ def cleanup_pass(
                         if request is not None and complete_cleanup(ledger, local_root, request):
                             progress["retired"] += 1
                     except RECORD_ERRORS as exc:
-                        progress.setdefault("error", f"Attempt {entry['identity']}: {exc}")
+                        _record_cleanup_error(errors, f"Attempt {entry['identity']}: {exc}")
             finally:
                 supervisor.close()
             atomic_replace(cursor_path, {"instance": ledger.instance, "positions": positions, "evidence": evidence})
+            progress["remaining"] = "known"
     return progress
 
 
@@ -340,6 +375,8 @@ def drain(runtime: MachineRuntime, path: str | Path, wait: bool, timeout: float)
 def _drain_local(runtime: MachineRuntime, root: Path, wait: bool, deadline: float) -> tuple[dict[str, Any], int]:
     result = _initial_result(runtime, root)
     progress = result["cleanup"]
+    errors: list[str] = []
+    sweep: dict[str, Any] | None = None
     try:
         revision, binding = _select_binding(runtime, root)
 
@@ -352,31 +389,43 @@ def _drain_local(runtime: MachineRuntime, root: Path, wait: bool, deadline: floa
 
         should_service = True
         while True:
-            state = observe()
-            if binding.enabled:
-                result["reason"] = "Close admission first with " + shlex.join(
-                    ["qexp", "--machine-runtime-root", str(runtime.root), "project", "disable", str(root)]
-                )
-                return result, 1
-            if state == "drained":
-                progress["remaining"] = "none"
-                return result, 0
+            if sweep is None:
+                state = observe()
+                if binding.enabled:
+                    result["reason"] = "Close admission first with " + shlex.join(
+                        ["qexp", "--machine-runtime-root", str(runtime.root), "project", "disable", str(root)]
+                    )
+                    return result, 1
+                if state == "drained":
+                    progress["remaining"] = "none"
+                    return result, 0
+                if state == "unavailable" and not has_cleanup_debt(runtime.project_paths(binding.project_id)["root"]):
+                    return result, 1
             if not should_service or time.monotonic() >= deadline:
                 break
-            if state == "unavailable" and not has_cleanup_debt(runtime.project_paths(binding.project_id)["root"]):
-                return result, 1
-            counts = cleanup_pass(runtime, binding, registry_revision=revision)
+            counts = cleanup_pass(runtime, binding, registry_revision=revision, sweep=sweep)
             for key in ("examined", "retired"):
                 progress[key] += counts[key]
             if warning := counts.get("warning"):
                 progress["warning"] = warning
-            if error := counts.get("error"):
-                raise ValueError(error)
+            for error in counts["errors"]:
+                _record_cleanup_error(errors, error)
+            if errors:
+                if sweep is None:
+                    # Start one full sweep so an earlier cursor or a slice of
+                    # retained entries cannot hide later reclaimable work.
+                    sweep = dict.fromkeys((*_BUCKET_KEYS, *_EVIDENCE_LANES))
+                elif not sweep or counts["remaining"] == "unexamined":
+                    observe()
+                    break
+                continue
             should_service = wait
             if wait and not counts["retired"]:
                 time.sleep(min(0.25, max(0, deadline - time.monotonic())))
     except RECORD_ERRORS as exc:
-        result.update(state="unavailable", inspection_complete=False, reason=str(exc))
+        _record_cleanup_error(errors, str(exc))
+    if errors:
+        result.update(state="unavailable", inspection_complete=False, reason="\n".join(errors))
         progress["remaining"] = "blocked"
         return result, 1
     if result["state"] == "unavailable":
