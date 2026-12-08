@@ -351,18 +351,19 @@ def ready_index_route_revision(
     *,
     primary_only: bool = False,
     lane: str = "gpu",
+    check_deadline: bool = True,
 ) -> int:
     """Read the constant-size route watermark used by bounded probes."""
     route = route_key(queue_scope, cfg.machine_name)
     path = allocator_path(cfg.shared_root, route)
     if budget is not None:
-        if not budget.can_start_operation():
+        if not budget.can_start_operation(check_deadline=check_deadline):
             raise ReadyProbeBudgetExhausted
         budget.consume_operation()
     if not path.exists():
         return 0
     if budget is not None:
-        if not budget.can_start_operation():
+        if not budget.can_start_operation(check_deadline=check_deadline):
             raise ReadyProbeBudgetExhausted
         budget.consume_operation()
     try:

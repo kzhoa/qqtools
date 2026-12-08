@@ -51,6 +51,7 @@ from .protocol import (
     authority_terminal_transition_digest,
 )
 from .protocol.scheduler import OPERATIONS as SCHEDULER_WORK_OPERATIONS
+from .scheduling.stalls import SCAN_YIELD_REQUEST_ENV, ScanStalls
 from .transport import (
     _PROCESS_ABSENT,
     _PROCESS_LIVE,
@@ -176,6 +177,7 @@ class ProjectIOExecutor:
         self.root = Path(root_value).expanduser().resolve()
         self.paths = machine_runtime_paths(self.root)
         self.runtime_id = runtime_id or _resolve_runtime_id(self.root)
+        self.scan_stalls = ScanStalls()
         self.start_diagnostics = RuntimeDiagnostics()
         self._children: dict[str, subprocess.Popen[bytes]] = {}
         self._reconciliation_unknown = False
@@ -2156,6 +2158,7 @@ class ProjectIOExecutor:
                     stderr=subprocess.DEVNULL,
                     start_new_session=True,
                     pass_fds=pass_fds,
+                    env={**os.environ, SCAN_YIELD_REQUEST_ENV: request_id},
                 )
                 # Retain the child before any later identity or record operation can
                 # fail. A retry may then observe this exact process instead of
@@ -2687,6 +2690,7 @@ class ProjectIOExecutor:
             if result is None or result.status == "outcome_unknown":
                 return None
             self._commit_resolution(request_id, "consumed", stored, result)
+            self.scan_stalls.observe(stored, result.scan_yield)
             for lane in ("processes", "results", "requests"):
                 _durable_unlink(self._record_path(lane, request_id))
             self._children.pop(request_id, None)

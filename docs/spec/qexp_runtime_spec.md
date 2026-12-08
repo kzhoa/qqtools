@@ -1617,6 +1617,36 @@ Migration progress and the operator-controlled binding state are independent: re
 `active` migration never re-enables a disabled binding. The operation never automatically
 discovers, stops, or registers sibling projects.
 
+### Ready-scan scheduling slices
+
+Project I/O dispatch, primary demand and idle/quiescence probes check the soft
+deadline at resumable boundaries. A bounded lookup can finish after 50 ms.
+Classification and the first dependency edge can use the rest of that step.
+Further edges, slots and partitions yield at checked positions under the same
+record and operation caps. Cursor loading and final watermark reads contribute
+to elapsed time. Dispatch conditionally commits progress. A primary lookup
+resumes after the last examined slot, and borrow admission and quiescence
+require final verification of both route revisions. Recovery's one-shot
+emptiness check retains its independent deadline.
+
+**Compatibility level L1 (machine rolling).** A worker can attach an optional
+typed `scan_yield` to the machine-local Project I/O result envelope. Its
+scheduling evidence retains the existing closed schema. The executor requests
+this field by passing its request ID in the worker environment. Workers started
+by earlier executors emit the original envelope. The consuming executor
+accepts results with the field absent, including archived results. Each machine
+restarts its agent on upgrade. Running Attempts, shared records, claim fences
+and reservation ownership keep their existing lifecycle.
+
+The agent counts consecutive budget yields for each Project, operation, lane
+and role. The location includes the route, source revision, scan stage, last
+examined slot, route completion and dependency progress. On the third yield at
+one location it logs `ready_scan_stalled` with elapsed milliseconds and charged
+operations. Warnings repeat at most once per minute per service. Progress or
+completion clears the active observation. Agent status publishes the active
+locations, and `qexp ps` shows the matching scheduling stage for a Project with
+queued Tasks and free capacity in the affected lane.
+
 ### 9.6 MachineRuntime scheduler diagnostic store
 
 Scheduler diagnostics use the existing MachineRuntime lock and same-filesystem

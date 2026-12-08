@@ -392,10 +392,10 @@ def test_budget_exhaustion_after_route_wrap_resumes_final_verification(retired, 
     read_revision = worker.ready_routes.ready_index_route_revision
     seen = []
 
-    def bounded_revision(cfg, scope, budget):
+    def bounded_revision(cfg, scope, budget, **kwargs):
         if seen:
             raise worker.ready_routes.ReadyProbeBudgetExhausted
-        return read_revision(cfg, scope, budget)
+        return read_revision(cfg, scope, budget, **kwargs)
 
     original_peek = worker.peek_ready_marker
 

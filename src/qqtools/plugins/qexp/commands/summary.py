@@ -90,6 +90,7 @@ def _machine_header(runtime: MachineRuntime) -> dict[str, Any]:
             "cpu_lane": {"capacity": 0, "reserved_slots": 0, "free_slots": 0},
         }
 
+    agent_diag = {}
     try:
         agent_diag = get_machine_agent_status(runtime)
         agent_running = bool(agent_diag.get("is_running") or agent_diag.get("running"))
@@ -117,6 +118,7 @@ def _machine_header(runtime: MachineRuntime) -> dict[str, Any]:
         "agent_running": agent_running,
         "agent_state": agent_state,
         "gpu_slots": gpu_slots,
+        "ready_scan_stalls": agent_diag.get("ready_scan_stalls", []) if agent_running else [],
         "cpu_lane": reservations["cpu_lane"],
     }
 

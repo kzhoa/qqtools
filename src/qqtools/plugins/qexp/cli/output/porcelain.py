@@ -178,6 +178,16 @@ def _render_project_summary(
         return "\n".join(lines)
 
     counts = proj.get("counts") if isinstance(proj.get("counts"), Mapping) else {}
+    if counts.get("queued", 0):
+        free_gpu = any(slot.get("task_id") is None for slot in machine.get("gpu_slots", ()))
+        free_cpu = (machine.get("cpu_lane") or {}).get("free_slots", 0) > 0
+        for stall in machine.get("ready_scan_stalls", ()):
+            if stall["project_id"] == proj["project_id"] and (
+                stall["lane"] == "gpu" and free_gpu or stall["lane"] == "cpu" and free_cpu
+            ):
+                lines.append(
+                    f"Ready scan stalled ({_sanitize(stall['lane'])}, {_sanitize(stall['scope'])}, {_sanitize(stall['stage'])})."
+                )
     counts_exact = bool(proj.get("counts_exact", status == "complete"))
     if not counts_exact:
         state = _sanitize(proj.get("observation_state"), empty="unknown")

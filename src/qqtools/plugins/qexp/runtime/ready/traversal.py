@@ -42,6 +42,8 @@ class ReadyPeek:
     unresolved: bool = False
     diagnostic: ReadyDiagnostic | None = None
     examined_slot: bool = False
+    # Last safe position before classification or end-of-route verification.
+    resume_before: ReadyCursor | None = None
 
 
 _CATALOG_FIELDS = frozenset({"schema_version", "route", "page", "partitions", "successor", "revision"})
@@ -730,6 +732,7 @@ def peek_ready_marker(
     budget: SliceBudget,
     *,
     read_only: bool = False,
+    resumable: bool = False,
 ) -> ReadyPeek:
     """Read at most one candidate through a caller-owned, bounded cursor.
 
@@ -745,7 +748,7 @@ def peek_ready_marker(
     progress_cursor = current
     while True:
         page_path = routes.catalog_path(cfg.shared_root, route_key, page_number)
-        if not budget.can_start_operation():
+        if not budget.can_start_operation(check_deadline=not resumable):
             return ReadyPeek(None, progress_cursor, exhausted=True)
         budget.consume_operation()
         try:
@@ -770,7 +773,7 @@ def peek_ready_marker(
                     ),
                 )
             return ReadyPeek(None, current, unresolved=True)
-        if not budget.can_start_operation():
+        if not budget.can_start_operation(check_deadline=not resumable):
             return ReadyPeek(None, progress_cursor, exhausted=True)
         budget.consume_operation()
         try:
@@ -807,7 +810,7 @@ def peek_ready_marker(
             partition_path = routes.partition_record_path(
                 cfg.shared_root, queue_scope, cfg.machine_name, partition_name
             )
-            if not budget.can_start_operation():
+            if not budget.can_start_operation(check_deadline=not resumable):
                 return ReadyPeek(None, progress_cursor, exhausted=True)
             budget.consume_operation()
             try:
@@ -815,7 +818,7 @@ def peek_ready_marker(
             except FileNotFoundError as exc:
                 if read_only:
                     return ReadyPeek(None, current, unresolved=True)
-                if not budget.can_start_operation():
+                if not budget.can_start_operation(check_deadline=not resumable):
                     return ReadyPeek(None, progress_cursor, exhausted=True)
                 budget.consume_operation()
                 if _is_partition_referenced_under_route_lock(cfg, route_key, page_path, page_number, partition_name):
@@ -838,7 +841,7 @@ def peek_ready_marker(
             for marker_name in names:
                 if after_name is not None and marker_name <= after_name:
                     continue
-                if not budget.can_start_operation():
+                if not budget.can_start_operation(check_deadline=not resumable):
                     return ReadyPeek(None, progress_cursor, exhausted=True)
                 budget.consume_operation()
                 reference, marker_diagnostic = _reference_from_slot(
@@ -869,18 +872,19 @@ def peek_ready_marker(
                     marker_name,
                     current.revision + 1,
                 )
-                return ReadyPeek(reference, next_cursor)
-            progress_cursor = ReadyCursor(
-                project_id,
-                cfg.machine_name,
-                queue_scope,
-                page_number,
-                partition_name,
-                names[-1] if names else None,
-                current.revision + 1,
-            )
+                return ReadyPeek(reference, next_cursor, resume_before=progress_cursor)
             partition_index += 1
             after_name = None
+            if partition_index < len(partitions):
+                progress_cursor = replace(
+                    current,
+                    catalog_page=page_number,
+                    partition=partitions[partition_index],
+                    after_name=None,
+                    revision=current.revision + 1,
+                )
+                if not budget.can_start_operation():
+                    return ReadyPeek(None, progress_cursor, exhausted=True)
 
         if successor is not None:
             progress_cursor = ReadyCursor(
@@ -892,6 +896,8 @@ def peek_ready_marker(
                 None,
                 current.revision + 1,
             )
+            if not budget.can_start_operation():
+                return ReadyPeek(None, progress_cursor, exhausted=True)
             page_number = successor
             partition_name = None
             after_name = None
@@ -900,6 +906,7 @@ def peek_ready_marker(
             None,
             ReadyCursor(project_id, cfg.machine_name, queue_scope, 0, None, None, current.revision + 1),
             wrapped=True,
+            resume_before=progress_cursor,
         )
 
 
@@ -922,7 +929,7 @@ def peek_primary_ready_marker(
     progress_cursor = current
     while True:
         page_path = routes.catalog_path(cfg.shared_root, route_key, page_number)
-        if not budget.can_start_operation():
+        if not budget.can_start_operation(check_deadline=False):
             return ReadyPeek(None, progress_cursor, exhausted=True)
         budget.consume_operation()
         try:
@@ -942,7 +949,7 @@ def peek_primary_ready_marker(
             after_name = None
         while partition_index < len(partitions):
             partition_name = partitions[partition_index]
-            if not budget.can_start_operation():
+            if not budget.can_start_operation(check_deadline=False):
                 return ReadyPeek(None, progress_cursor, exhausted=True)
             budget.consume_operation()
             try:
@@ -956,7 +963,9 @@ def peek_primary_ready_marker(
             for marker_name in sorted(slots):
                 if after_name is not None and marker_name <= after_name:
                     continue
-                progress_cursor = ReadyCursor(
+                if not budget.can_start_operation(check_deadline=False):
+                    return ReadyPeek(None, progress_cursor, exhausted=True)
+                slot_cursor = ReadyCursor(
                     project_id,
                     cfg.machine_name,
                     queue_scope,
@@ -965,14 +974,10 @@ def peek_primary_ready_marker(
                     marker_name,
                     current.revision + 1,
                 )
-                if not budget.can_start_operation():
-                    return ReadyPeek(None, progress_cursor, exhausted=True)
                 budget.consume_operation()
                 candidate_path = primary_candidates.candidate_path(
                     cfg, primary_route, marker_name.removesuffix(".json")
                 )
-                if not candidate_path.exists():
-                    continue
                 try:
                     candidate = read_json(candidate_path)["primary_ready_candidate"]
                     required = {
@@ -1009,11 +1014,28 @@ def peek_primary_ready_marker(
                         candidate["catalog_page"],
                         candidate["marker_name"],
                     )
+                except FileNotFoundError:
+                    progress_cursor = slot_cursor
+                    if not budget.can_start_operation():
+                        return ReadyPeek(None, progress_cursor, exhausted=True)
+                    continue
                 except (KeyError, TypeError, ValueError, OSError):
                     return ReadyPeek(None, current, unresolved=True)
-                return ReadyPeek(reference, progress_cursor)
+                return ReadyPeek(
+                    reference, slot_cursor, resume_before=cursor if progress_cursor == current else progress_cursor
+                )
             partition_index += 1
             after_name = None
+            if partition_index < len(partitions):
+                progress_cursor = replace(
+                    current,
+                    catalog_page=page_number,
+                    partition=partitions[partition_index],
+                    after_name=None,
+                    revision=current.revision + 1,
+                )
+                if not budget.can_start_operation():
+                    return ReadyPeek(None, progress_cursor, exhausted=True)
         if successor is None:
             return ReadyPeek(
                 None,
@@ -1027,8 +1049,14 @@ def peek_primary_ready_marker(
                     current.revision + 1,
                 ),
                 wrapped=True,
+                resume_before=progress_cursor,
             )
         page_number, partition_name, after_name = successor, None, None
+        progress_cursor = replace(
+            current, catalog_page=successor, partition=None, after_name=None, revision=current.revision + 1
+        )
+        if not budget.can_start_operation():
+            return ReadyPeek(None, progress_cursor, exhausted=True)
 
 
 def ready_index_revision(cfg: object, queue_scope: ReadyScope) -> str:

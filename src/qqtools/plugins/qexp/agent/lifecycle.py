@@ -310,6 +310,7 @@ def get_machine_agent_status(
         ),
         "reconciled_project_ids": process_status.get("reconciled_project_ids", []),
         "agent_state": "active" if running else "stopped",
+        "ready_scan_stalls": process_status.get("ready_scan_stalls", []) if running else [],
         "stop_reason": process_status.get("stop_reason"),
         "pid": pid,
         "is_running": running,
@@ -865,8 +866,13 @@ def run_machine_agent_loop(
                             )
                         )
                     )
+                    for warning in project_io_executor.scan_stalls.take_warnings():
+                        write_managed_log(
+                            json.dumps({"event": "ready_scan_stalled", "level": "warning", **warning}) + "\n"
+                        )
                     _publish_process_status(
                         machine_runtime,
+                        ready_scan_stalls=project_io_executor.scan_stalls.active(),
                         instance_id=instance_id,
                         pid=os.getpid(),
                         start_ticks=start_ticks,

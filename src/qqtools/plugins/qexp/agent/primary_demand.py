@@ -48,6 +48,13 @@ def probe_primary_demand(
 ) -> PrimaryDemandProbe:
     """Scan primary candidates through an independent bounded ready cursor."""
     diagnostics: list[dict[str, str]] = []
+
+    def exhausted(project_id: str, scope: str, stage: str) -> PrimaryDemandProbe:
+        diagnostics.append(
+            {"project_id": project_id, "route_scope": scope, "reason": "probe_budget_exhausted", "stage": stage}
+        )
+        return PrimaryDemandProbe("unresolved", tuple(diagnostics[-32:]))
+
     enabled_ids = set(enabled_ids) - set(excluded_project_ids)
     unavailable = sorted(
         project_id for project_id in enabled_ids if project_id not in readable or project_id not in dispatchable
@@ -71,6 +78,7 @@ def probe_primary_demand(
     if selected_recheck_route is not None:
         pending_route_keys.add(selected_recheck_route)
     has_completed_selected_recheck = False
+    has_scanned_route = False
     for project_id in probe_project_ids:
         cfg = readable[project_id]
         try:
@@ -97,6 +105,8 @@ def probe_primary_demand(
             has_recheck_candidate = False
             is_rechecking_pending_candidate = cursor_key == selected_recheck_route
             route = session.route(cursor_key)
+            if has_scanned_route and not route.is_complete and not budget.can_start_operation():
+                return exhausted(project_id, scope, "traversal")
             cursor = route.cursor
             recheck_start_cursor = None
             if is_rechecking_pending_candidate:
@@ -106,12 +116,13 @@ def probe_primary_demand(
                 # for this round.
                 recheck_start_cursor = route.recheck.cursor
                 cursor = route.recheck.cursor
-            elif route.is_complete:
+            else:
                 try:
-                    current_revision = ready_index_route_revision(cfg, scope, budget, primary_only=True, lane=lane)
+                    current_revision = ready_index_route_revision(
+                        cfg, scope, budget, primary_only=True, lane=lane, check_deadline=False
+                    )
                 except ReadyProbeBudgetExhausted:
-                    diagnostics.append({"project_id": project_id, "reason": "probe_budget_exhausted"})
-                    return PrimaryDemandProbe("unresolved", tuple(diagnostics[-32:]))
+                    return exhausted(project_id, scope, "verification")
                 except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
                     diagnostics.append(
                         {
@@ -122,6 +133,9 @@ def probe_primary_demand(
                         }
                     )
                     return PrimaryDemandProbe("unresolved", tuple(diagnostics[-32:]))
+                # A changed unfinished route must restart before consuming its suffix.
+                if not route.is_complete and route.revision != current_revision:
+                    session.invalidate_routes([cursor_key])
                 decision = session.begin_route(cursor_key, current_revision)
                 if decision.has_index_changed:
                     diagnostics.append({"project_id": project_id, "reason": "ready_index_changed"})
@@ -130,26 +144,12 @@ def probe_primary_demand(
                     continue
                 route = session.route(cursor_key)
                 cursor = route.cursor
-            elif (route.cursor is None or route.revision is None) and not is_rechecking_pending_candidate:
-                try:
-                    observed_revision = ready_index_route_revision(cfg, scope, budget, primary_only=True, lane=lane)
-                except ReadyProbeBudgetExhausted:
-                    diagnostics.append({"project_id": project_id, "reason": "probe_budget_exhausted"})
-                    return PrimaryDemandProbe("unresolved", tuple(diagnostics[-32:]))
-                except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
-                    diagnostics.append(
-                        {
-                            "project_id": project_id,
-                            "route_scope": scope,
-                            "reason": "index_unreadable",
-                            "exception_type": type(exc).__name__,
-                        }
-                    )
-                    return PrimaryDemandProbe("unresolved", tuple(diagnostics[-32:]))
-                session.begin_route(cursor_key, observed_revision)
-                route = session.route(cursor_key)
-                cursor = route.cursor
+            has_scanned_route = True
+            first_step = True
             while True:
+                if not budget.can_start_operation(check_deadline=not first_step):
+                    return exhausted(project_id, scope, "traversal")
+                first_step = False
                 cursor_before = cursor
                 try:
                     peek = peek_primary_ready_marker(cfg, project_id, scope, cursor, budget)
@@ -165,16 +165,16 @@ def probe_primary_demand(
                     )
                     return PrimaryDemandProbe("unresolved", tuple(diagnostics[-32:]))
                 if peek.exhausted or peek.unresolved:
-                    session.record_progress(cursor_key, cursor_before)
+                    session.record_progress(cursor_key, peek.cursor if peek.exhausted else cursor_before)
                     diagnostics.append(
                         {
                             "project_id": project_id,
+                            "route_scope": scope,
                             "reason": ("probe_budget_exhausted" if peek.exhausted else "ready_index_unresolved"),
                         }
                     )
                     return PrimaryDemandProbe("unresolved", tuple(diagnostics[-32:]))
                 cursor = peek.cursor
-                session.record_progress(cursor_key, cursor)
                 if peek.reference is None:
                     if is_rechecking_pending_candidate:
                         # Recheck cursors move through every dependency candidate
@@ -190,11 +190,11 @@ def probe_primary_demand(
                         has_completed_selected_recheck = True
                         break
                     break
+                cursor_before = peek.resume_before or cursor_before
                 reference = peek.reference
-                if not budget.can_start_record(operations=3):
+                if not budget.can_start_record(operations=3, check_deadline=False):
                     session.record_progress(cursor_key, cursor_before)
-                    diagnostics.append({"project_id": project_id, "reason": "probe_budget_exhausted"})
-                    return PrimaryDemandProbe("unresolved", tuple(diagnostics[-32:]))
+                    return exhausted(project_id, scope, "classification")
                 budget.consume_record(operations=3)
                 try:
                     result = (
@@ -217,8 +217,9 @@ def probe_primary_demand(
                     return PrimaryDemandProbe("unresolved", tuple(diagnostics[-32:]))
                 if result.classification == "temporarily_unavailable" and result.reason == "dependency_pending":
                     session.record_progress(cursor_key, cursor_before)
-                    return PrimaryDemandProbe("unresolved", tuple(diagnostics[-32:]))
+                    return exhausted(project_id, scope, "dependency")
                 if result.classification == "corrupt":
+                    session.record_progress(cursor_key, cursor_before)
                     corrupt_diagnostic: dict[str, Any] = {
                         "project_id": project_id,
                         "task_id": reference.task_id,
@@ -232,6 +233,7 @@ def probe_primary_demand(
                             corrupt_diagnostic["exception_type"] = exception_type
                     diagnostics.append(corrupt_diagnostic)
                     return PrimaryDemandProbe("unresolved", tuple(diagnostics[-32:]))
+                session.record_progress(cursor_key, cursor)
                 if result.classification == "temporarily_unavailable":
                     if result.diagnostic is not None:
                         diagnostics.append(
@@ -362,10 +364,12 @@ def probe_primary_demand(
             if is_rechecking_pending_candidate and has_completed_selected_recheck:
                 continue
             try:
-                end_revision = ready_index_route_revision(cfg, scope, budget, primary_only=True, lane=lane)
+                end_revision = ready_index_route_revision(
+                    cfg, scope, budget, primary_only=True, lane=lane, check_deadline=False
+                )
             except ReadyProbeBudgetExhausted:
-                diagnostics.append({"project_id": project_id, "reason": "probe_budget_exhausted"})
-                return PrimaryDemandProbe("unresolved", tuple(diagnostics[-32:]))
+                session.record_progress(cursor_key, peek.resume_before or cursor_before)
+                return exhausted(project_id, scope, "verification")
             except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
                 diagnostics.append(
                     {

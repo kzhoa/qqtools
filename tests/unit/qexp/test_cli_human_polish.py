@@ -63,6 +63,10 @@ def test_ps_active_and_failed_uses_history_hint_and_implicit_project_line() -> N
             }
         ],
     }
+    payload["machine"]["ready_scan_stalls"] = [
+        {"project_id": "proj-1", "lane": "gpu", "scope": "shared", "stage": "traversal"},
+        {"project_id": "other", "lane": "gpu", "scope": "home", "stage": "dependency"},
+    ]
     text = render(
         CliOutput(
             OutputKind.SUMMARY,
@@ -72,6 +76,8 @@ def test_ps_active_and_failed_uses_history_hint_and_implicit_project_line() -> N
         "human",
     )
     assert text.startswith("Project: /shared/proj (from parent directory)\n")
+    assert "Ready scan stalled (gpu, shared, traversal)" in text
+    assert "Ready scan stalled (gpu, home, dependency)" not in text
     assert "Running (1)" in text
     assert "Queued (1)" in text
     assert "Failed (1)" in text

@@ -492,6 +492,12 @@ def _render_agent_status(result: Mapping[str, Any], _presentation: Mapping[str, 
     if isinstance(name, str):
         lines.append(f"Machine name: {encode_display_text(name)}")
     lines.extend(_agent_scope_lines(result))
+    for item in result.get("ready_scan_stalls", ()):
+        lines.append(
+            encode_display_text(
+                f"Ready scan stalled for {item['project_id']} ({item['operation']}, {item['scope']}, {item['stage']})."
+            )
+        )
     if reason := result.get("stop_reason"):
         lines.append(f"Stop reason: {_reason_text(reason)}")
     if _presentation.get("details"):

@@ -70,14 +70,19 @@ class DependencyScan:
         self.cursors = _CursorStore(directory)
         self.binding = binding
         self.budget = budget
+        self._has_started_dependency = False
+        self.pending_position: tuple[str, int, int] | None = None
 
     def __call__(self, task: TaskRecord) -> DependencyGate:
+        self.pending_position = None
         ids = task.depends_on_task_ids
         if not ids:
             return DependencyGate("ready")
         # Charge both the Task read and its potential cleanup lookup.
-        if not self.budget.can_start_record(operations=2):
+        if not self.budget.can_start_record(operations=2, check_deadline=self._has_started_dependency):
+            self.pending_position = (task.task_id, task.meta["revision"], 0)
             return DependencyGate("pending")
+        self._has_started_dependency = True
         self.budget.consume_record(operations=2)
         if len(ids) == 1:
             return _dependency_edge(self.cfg, ids[0])
@@ -104,6 +109,7 @@ class DependencyScan:
                 break
             if visited == _MAX_EDGES_PER_VISIT or not self.budget.can_start_record(operations=2):
                 self.cursors.save(signature, offset, witness)
+                self.pending_position = (task.task_id, task.meta["revision"], offset)
                 return DependencyGate("pending")
             self.budget.consume_record(operations=2)
 

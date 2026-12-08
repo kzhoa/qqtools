@@ -209,6 +209,7 @@ def _publish_process_status(
     pid: int,
     start_ticks: int,
     waiting_for_first_registration: bool,
+    ready_scan_stalls: list[dict[str, Any]] | None = None,
     state: str = "active",
     runtime_id: str | None = None,
     configured_agent_mode: str | None = None,
@@ -234,6 +235,7 @@ def _publish_process_status(
         "waiting_for_first_registration": waiting_for_first_registration if state == "active" else False,
     }
     optional = {
+        "ready_scan_stalls": ready_scan_stalls or None,
         "runtime_id": runtime_id,
         "configured_agent_mode": configured_agent_mode,
         "observed_agent_mode": observed_agent_mode,

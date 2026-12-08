@@ -143,6 +143,11 @@ class SliceBudget:
     def __post_init__(self) -> None:
         self._deadline_ns = self.clock_ns() + self.policy.soft_deadline_ms * 1_000_000
 
+    @property
+    def elapsed_ms(self) -> int:
+        started_ns = self._deadline_ns - self.policy.soft_deadline_ms * 1_000_000
+        return max(0, (self.clock_ns() - started_ns) // 1_000_000)
+
     def can_start_record(self, *, operations: int = 1, check_deadline: bool = True) -> bool:
         if type(operations) is not int or operations <= 0:
             raise ValueError("record operations must be a positive integer.")

@@ -8,7 +8,7 @@ import math
 import os
 import re
 import uuid
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from types import MappingProxyType
@@ -39,6 +39,7 @@ from ...recovery_transport import (
     source_hold_parameters,
 )
 from ...takeover_transport import takeover_registration_evidence, takeover_registration_parameters
+from ..scheduling.stalls import SCAN_OPERATIONS, ScanYield
 from . import quiescence, scheduler
 from .fields import _require_exact_keys, _require_identifier, _require_nonnegative_int, _require_text
 
@@ -1679,6 +1680,7 @@ class ProjectIOResult:
     reason_code: str | None
     completed_at: str
     evidence: Mapping[str, Any]
+    scan_yield: ScanYield | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.request, ProjectIORequest):
@@ -1737,6 +1739,12 @@ class ProjectIOResult:
             raise ValueError("retryable or unknown results require a stable reason_code.")
         _require_timestamp(self.completed_at, "completed_at")
         evidence = _require_mapping(self.evidence, "result evidence")
+        if self.scan_yield is not None and (
+            not isinstance(self.scan_yield, ScanYield)
+            or self.status != "completed"
+            or self.request.operation_kind not in SCAN_OPERATIONS
+        ):
+            raise ValueError("scan yield requires a completed ready scan")
         normalized_evidence = _validate_evidence(self.request, self.status, evidence)
         object.__setattr__(self, "evidence", _freeze_json(normalized_evidence))
         _require_record_size({"project_io_result": self._payload()}, "project_io_result")
@@ -1748,6 +1756,7 @@ class ProjectIOResult:
             "reason_code": self.reason_code,
             "completed_at": self.completed_at,
             "evidence": _json_copy(self.evidence),
+            **({"scan_yield": asdict(self.scan_yield)} if self.scan_yield is not None else {}),
         }
 
     def to_dict(self) -> dict[str, Any]:
@@ -1759,6 +1768,12 @@ class ProjectIOResult:
     def from_dict(cls, value: object) -> ProjectIOResult:
         envelope = _require_envelope(value, "project_io_result", "project_io_result")
         result_keys = frozenset({*_REQUEST_FIELDS, "status", "reason_code", "completed_at", "evidence"})
+        sample = None
+        if "scan_yield" in envelope:
+            result_keys |= {"scan_yield"}
+            fields = _require_mapping(envelope["scan_yield"], "scan_yield")
+            _require_exact_keys(fields, frozenset(ScanYield.__dataclass_fields__), "scan_yield")
+            sample = ScanYield(**fields)
         _require_exact_keys(envelope, result_keys, "project_io_result")
         _require_record_size({"project_io_result": dict(envelope)}, "project_io_result")
         request = ProjectIORequest(**{key: envelope[key] for key in _REQUEST_FIELDS})
@@ -1768,6 +1783,7 @@ class ProjectIOResult:
             reason_code=envelope["reason_code"],
             completed_at=envelope["completed_at"],
             evidence=envelope["evidence"],
+            scan_yield=sample,
         )
 
 

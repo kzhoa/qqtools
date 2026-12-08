@@ -1415,9 +1415,11 @@ def test_registration_renew_exception_after_write_boundary_is_outcome_unknown(
     assert result.evidence == {}
 
 
-def _authority_renewal_parameters(cfg):
-    task = submit(cfg, ["true"])
-    attempt = claim_task(cfg, task.task_id, [0])
+def _authority_renewal_parameters(cfg, *, gpu_ids=(0,), reservation_root=None, project_id=None):
+    task = submit(cfg, ["true"], requested_gpus=len(gpu_ids))
+    attempt = claim_task(
+        cfg, task.task_id, list(gpu_ids), reservation_runtime_root=reservation_root, project_id=project_id
+    )
     assert attempt is not None
     assert authorize_launch(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token)
     log = shared_attempt_log_path(cfg, task.task_id, attempt.attempt_id)
@@ -3660,9 +3662,24 @@ def test_dependency_scan_advances_dispatch_and_keeps_incomplete_probes_open(tmp_
     first = worker._scheduler_observe(request, runtime.root)
     assert first["reason"] == "slice_exhausted"
     positions = first["cursor"]["routes"]["home"]
-    assert positions["next"]["after_name"] == f"{child.task_id}.{child.ready_generation}.json"
+    assert positions["next"] == positions["observed"]
+    sample = first.pop("_scan_yield")
+    assert sample.dependency_offset == 1
+    encoded = ProjectIOResult(request, "completed", None, utc_now(), first, scan_yield=sample).to_dict()
+    decoded = ProjectIOResult.from_dict(encoded)
+    assert decoded.scan_yield == sample
+    assert decoded.scan_yield.elapsed_ms == sample.elapsed_ms
+    encoded["project_io_result"]["scan_yield"]["unknown"] = "field"
+    with pytest.raises(ValueError, match="unknown fields"):
+        ProjectIOResult.from_dict(encoded)
     observed = worker._cursor_from_position(namespace, cfg.machine_name, "home", positions["observed"])
     advanced = worker._cursor_from_position(namespace, cfg.machine_name, "home", positions["next"])
+    compare_and_commit_ready_cursor(cfg, namespace, "home", observed, advanced, mutation_guard=lambda: None)
+    resumed = worker._scheduler_observe(request, runtime.root)
+    assert resumed["candidate"]["task_id"] == child.task_id
+    advanced = worker._cursor_from_position(
+        namespace, cfg.machine_name, "home", resumed["cursor"]["routes"]["home"]["next"]
+    )
     compare_and_commit_ready_cursor(cfg, namespace, "home", observed, advanced, mutation_guard=lambda: None)
     assert worker._scheduler_observe(request, runtime.root)["candidate"]["task_id"] == other.task_id
 
@@ -3706,4 +3723,426 @@ def test_dependency_scan_advances_dispatch_and_keeps_incomplete_probes_open(tmp_
         claim_task(cfg, child.task_id, [0], reservation_runtime_root=runtime.root, project_id=binding.project_id)
         is None
     )
+    executor.shutdown()
+
+
+def test_slow_shared_scan_claims_free_pair_without_disturbing_running_attempt(tmp_path, monkeypatch):
+    from qqtools.plugins.qexp.agent.project_io.scheduling import dependency_scan
+    from qqtools.plugins.qexp.commands.task import share
+    from qqtools.plugins.qexp.runtime.resources.reservations import active_reservations
+    from qqtools.plugins.qexp.runtime.work_budget import SliceBudget
+
+    runtime = MachineRuntime(tmp_path / "machine")
+    initialize_machine(runtime, "gpu-1")
+    cfg, binding, revision = _registered(tmp_path, "slow-project", runtime)
+    running = _authority_renewal_parameters(
+        cfg, gpu_ids=(0, 1), reservation_root=runtime.root, project_id=binding.project_id
+    )
+    running_file = attempt_path(cfg.shared_root, running["task_id"], running["attempt_number"])
+    original_attempt = read_json(running_file)
+    assert original_attempt["attempt"]["phase"] == "running"
+    parents = [submit(cfg, ["true"]) for _ in range(2)]
+    for task in parents:
+        task.state.update(projection="succeeded", reason="completed")
+        task.meta["revision"] += 1
+        save_task(cfg, task)
+    from qqtools.plugins.qexp.commands.group import create_group
+
+    create_group(cfg, "training")
+    queued = []
+    for i in range(3):
+        task = submit(
+            cfg,
+            ["true"],
+            task_id=f"j{i:011d}",
+            group="training",
+            requested_gpus=2,
+            sharing_mode="spillover",
+            depends_on_task_ids=[t.task_id for t in parents],
+            working_dir=tmp_path,
+        )
+        share(cfg, task.task_id)
+        queued.append(task.task_id)
+    from qqtools.plugins.qexp.runtime.ready import delete_stale_ready_marker, iter_ready_marker_refs
+
+    for marker in iter_ready_marker_refs(cfg, "home"):
+        assert delete_stale_ready_marker(cfg, marker), marker
+    assert all(load_task(cfg, item).placement_runtime["queue_scope"] == "shared" for item in queued)
+    repair_ready_index(cfg)
+    worker = project_io_worker_module
+    executor = ProjectIOExecutor(runtime)
+    from qqtools.plugins.qexp.agent.project_io.controller import ProjectIOController
+    from tests.integration.qexp.test_project_io_controller import (
+        _advance_until_validated,
+        _observe_working_set_activation,
+    )
+
+    executor.begin_epoch()
+    controller = ProjectIOController(runtime, executor)
+    _, bindings = runtime.load_registry()
+    _advance_until_validated(controller, bindings, revision, binding.project_id)
+    _observe_working_set_activation(runtime, controller, bindings, revision)
+    namespace = f"scheduler-{binding.project_id}-primary-gpu"
+    request = executor.prepare_scheduler_observe(
+        binding, revision, lane="gpu", admission_role="primary", cursor_namespace=namespace
+    )
+    now = 0
+    slices = []
+
+    def budget():
+        result = SliceBudget(clock_ns=lambda: now)
+        slices.append(result)
+        return result
+
+    def delay_read(module, name):
+        original = getattr(module, name)
+
+        def delayed(*args, **kwargs):
+            nonlocal now
+            now += 125_000_000
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(module, name, delayed)
+
+    monkeypatch.setattr(worker, "SliceBudget", budget)
+    delay_read(worker, "load_ready_cursor")
+    delay_read(ready_traversal, "read_json")
+    delay_read(dependency_scan, "_dependency_edge")
+    for _ in range(len(parents) + 1):
+        observation = worker._scheduler_observe(request, runtime.root)
+        assert slices[-1].operations_used <= 256 and slices[-1].records_used <= 64
+        assert slices[-1].elapsed_ms >= 250
+        if observation["candidate"]:
+            break
+        assert observation["reason"] == "slice_exhausted"
+        assert observation["_scan_yield"].scope == "shared"
+        for scope, route in observation["cursor"]["routes"].items():
+            before, after = [
+                worker._cursor_from_position(namespace, cfg.machine_name, scope, route[key])
+                for key in ("observed", "next")
+            ]
+            assert (
+                compare_and_commit_ready_cursor(cfg, namespace, scope, before, after, mutation_guard=lambda: None)
+                != "stale"
+            )
+
+    assert len(slices) == 2
+    task_id = observation["candidate"]["task_id"]
+    assert task_id in queued
+    # Deliver the measured worker's exact envelope to normal controller consumption.
+    published = ProjectIOResult(request, "completed", None, utc_now(), observation)
+    atomic_replace(executor._record_path("results", request.request_id), published.to_dict())
+    observations = controller.advance_scheduler_observations(bindings, revision, lane="gpu", admission_role="primary")
+    assert observations[binding.project_id]["candidate"]["task_id"] == task_id
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        completed = controller.advance_scheduler_claims(
+            bindings,
+            revision,
+            lane="gpu",
+            admission_role="primary",
+            observations=observations,
+            available_gpu_ids=[0, 1, 2, 3],
+            available_cpu_slots=0,
+        )
+        if binding.project_id in completed:
+            break
+        observations = {}
+        time.sleep(0.02)
+    assert completed[binding.project_id]["outcome"] == "claimed"
+    occupied = {item["task_id"]: item["gpu_ids"] for item in active_reservations(runtime.root)}
+    assert occupied == {running["task_id"]: [0, 1], task_id: [2, 3]}
+    assert read_json(running_file) == original_attempt
+    executor.shutdown()
+
+
+def test_primary_scan_resumes_past_a_full_operation_budget(tmp_path, monkeypatch):
+    from qqtools.plugins.qexp.runtime.ready import routes
+    from qqtools.plugins.qexp.runtime.work_budget import SliceBudget
+
+    runtime = MachineRuntime(tmp_path / "machine")
+    initialize_machine(runtime, "gpu-1")
+    cfg, binding, revision = _registered(tmp_path, "prefix", runtime)
+    # These ordinary slots have no primary projection, just like borrow-only work.
+    for number in range(260):
+        routes.reserve_ready_generation(cfg, f"b{number:011d}", 1, "home", cfg.machine_name)
+    primary = submit(cfg, ["true"], task_id="z00000000001", working_dir=tmp_path)
+    worker = project_io_worker_module
+    slices = []
+
+    def fresh_budget():
+        result = SliceBudget(clock_ns=lambda: 0)
+        slices.append(result)
+        return result
+
+    monkeypatch.setattr(worker, "SliceBudget", fresh_budget)
+    executor = ProjectIOExecutor(runtime)
+    executor.begin_epoch()
+    state = encode_probe_session(PrimaryProbeSession(), binding.project_id, "gpu")
+    request = executor.prepare_scheduler_primary_probe(
+        binding,
+        revision,
+        lane="gpu",
+        phase="scan",
+        round_id="a" * 32,
+        capacity_digest="b" * 64,
+        probe_state=state,
+        visible_capacity=4,
+        free_capacity=2,
+        group_gpu_usage={},
+    )
+    for tick in range(2):
+        request = replace(request, parameters={**request.parameters, "probe_state": state})
+        result = worker._scheduler_primary_probe(request, runtime.root)
+        assert result["route_revisions"] is None
+        assert slices[-1].operations_used <= 256 and slices[-1].records_used <= 64
+        state = result["probe_state"]
+        if tick == 0:
+            assert result["demand"] == "unresolved"
+            assert state["routes"]["home"]["cursor"]["after_name"].startswith("b")
+            assert slices[-1].operations_used == 256
+        else:
+            assert result["demand"] == "runnable_now"
+            assert state["routes"]["home"]["cursor"]["after_name"] < primary.task_id
+    executor.shutdown()
+
+
+def test_primary_lookup_at_hard_limit_retains_the_unexamined_slot(tmp_path):
+    from qqtools.plugins.qexp.runtime.ready import peek_primary_ready_marker
+    from qqtools.plugins.qexp.runtime.work_budget import SliceBudget
+
+    cfg = init_shared_root(tmp_path / ".qexp", "gpu-1")
+    task = submit(cfg, ["true"], working_dir=tmp_path)
+    budget = SliceBudget(clock_ns=lambda: 0, operations_used=254)
+    peek = peek_primary_ready_marker(cfg, "probe", "home", None, budget)
+    assert peek.exhausted and peek.cursor.after_name is None
+    assert budget.operations_used == 256
+    resumed = peek_primary_ready_marker(cfg, "probe", "home", peek.cursor, SliceBudget(clock_ns=lambda: 0))
+    assert resumed.reference.task_id == task.task_id
+
+
+@pytest.mark.parametrize("kind", ["scheduler_primary_probe", "scheduler_quiescence_probe", "idle_job_probe"])
+def test_slow_empty_probe_finishes_only_after_both_watermarks_verify(tmp_path, monkeypatch, kind):
+    from types import SimpleNamespace
+
+    from qqtools.plugins.qexp.agent import primary_demand
+    from qqtools.plugins.qexp.runtime.work_budget import SliceBudget
+
+    runtime = MachineRuntime(tmp_path / "machine")
+    initialize_machine(runtime, "gpu-1")
+    cfg, binding, revision = _registered(tmp_path, "empty", runtime)
+    worker = project_io_worker_module
+    now = 0
+    slices = []
+
+    def budget():
+        result = SliceBudget(clock_ns=lambda: now)
+        slices.append(result)
+        return result
+
+    monkeypatch.setattr(worker, "SliceBudget", budget)
+    read_revision = worker.ready_routes.ready_index_route_revision
+    final_reads = []
+    changed = False
+
+    def slow_revision(*args, **kwargs):
+        nonlocal now, changed
+        now += 125_000_000
+        value = read_revision(*args, **kwargs)
+        # The worker's final verification reads both completed routes. Invalidate
+        # one before it can grant absence, then leave the new revision stable.
+        if is_final[0]:
+            final_reads.append(args[1])
+            if args[1] == "home":
+                changed = True
+        return value + int(changed and args[1] == "home")
+
+    is_final = [False]
+    completed_revisions = PrimaryProbeSession.completed_revisions
+
+    def completed(session, *args):
+        completed = completed_revisions(session, *args)
+        is_final[0] = completed is not None
+        return completed
+
+    monkeypatch.setattr(PrimaryProbeSession, "completed_revisions", completed)
+    monkeypatch.setattr(worker.ready_routes, "ready_index_route_revision", slow_revision)
+    monkeypatch.setattr(primary_demand, "ready_index_route_revision", slow_revision)
+    state = encode_probe_session(PrimaryProbeSession(), binding.project_id, "gpu")
+    request = SimpleNamespace(
+        operation_kind=kind,
+        canonical_shared_root=str(cfg.shared_root),
+        project_id=binding.project_id,
+        registration_generation=binding.registration_generation,
+        registry_revision=revision,
+        executor_epoch="epoch",
+        parameters={
+            "probe_state": state,
+            "machine_name": cfg.machine_name,
+            "lane": "gpu",
+            "phase": "scan",
+            "visible_capacity": 4,
+            "free_capacity": 2,
+            "group_gpu_usage": {},
+            "gpu_capacity": 4,
+            "cpu_capacity": 1,
+        },
+    )
+    for _ in range(5):  # two routes plus one invalidation and rescan
+        is_final[0] = False
+        final_reads.clear()
+        if kind == "scheduler_primary_probe":
+            result = worker._scheduler_primary_probe(request, runtime.root)
+            finished = result["demand"] == "no_primary_demand"
+            if not finished:
+                assert result["route_revisions"] is None
+        else:
+            result = worker._scheduler_quiescence_probe(request, runtime.root)
+            finished = result["state"] == "quiescent"
+        assert slices[-1].operations_used <= 256 and slices[-1].records_used <= 64
+        if finished:
+            assert set(final_reads) == {"home", "shared"}
+            break
+        request.parameters["probe_state"] = result["probe_state"]
+        if changed:
+            assert not result["probe_state"]["routes"]["home"]["is_complete"]
+    assert finished and changed and len(slices) >= 3
+
+
+def test_recovery_one_shot_empty_proof_yields_at_its_own_deadline(tmp_path, monkeypatch):
+    from qqtools.plugins.qexp.agent import dispatch_loop
+    from qqtools.plugins.qexp.runtime.work_budget import SliceBudget
+
+    cfg = init_shared_root(tmp_path / ".qexp", "gpu-1")
+    now = 0
+    read_state = dispatch_loop.read_ready_index_state
+
+    def delayed(cfg):
+        nonlocal now
+        now += 1_100_000_000
+        return read_state(cfg)
+
+    slices = []
+
+    def budget(policy):
+        result = SliceBudget(policy, clock_ns=lambda: now)
+        slices.append(result)
+        return result
+
+    monkeypatch.setattr(dispatch_loop, "read_ready_index_state", delayed)
+    monkeypatch.setattr(dispatch_loop, "SliceBudget", budget)
+    assert dispatch_loop._authority_recovery_has_possible_demand({"test": cfg}, {"test"})
+    assert slices[0].policy.soft_deadline_ms == 1000
+    assert slices[0].operations_used == slices[0].records_used == 0
+
+
+def test_paused_dispatch_marker_does_not_hide_next_eligible_task(tmp_path):
+    from qqtools.plugins.qexp.commands.group import create_group, group_control
+
+    runtime = MachineRuntime(tmp_path / "machine")
+    initialize_machine(runtime, "gpu-1")
+    cfg, binding, revision = _registered(tmp_path, "paused-prefix", runtime)
+    create_group(cfg, "paused")
+    first = submit(cfg, ["true"], group="paused", task_id="a00000000000", working_dir=tmp_path)
+    second = submit(cfg, ["true"], task_id="b00000000000", working_dir=tmp_path)
+    group_control(cfg, "paused", "pause")
+    executor = ProjectIOExecutor(runtime)
+    executor.begin_epoch()
+    worker = project_io_worker_module
+    namespace = f"scheduler-{binding.project_id}-primary-gpu"
+    observe = executor.prepare_scheduler_observe(
+        binding, revision, lane="gpu", admission_role="primary", cursor_namespace=namespace
+    )
+    initial = worker._scheduler_observe(observe, runtime.root)
+    assert initial["reason"] == "candidate_unresolved"
+    assert "_scan_yield" not in initial
+    positions = initial["cursor"]["routes"]["home"]
+    assert positions["next"]["after_name"].startswith(first.task_id)
+    before, after = [
+        worker._cursor_from_position(namespace, cfg.machine_name, "home", positions[key])
+        for key in ("observed", "next")
+    ]
+    assert (
+        compare_and_commit_ready_cursor(cfg, namespace, "home", before, after, mutation_guard=lambda: None)
+        == "committed"
+    )
+    assert worker._scheduler_observe(observe, runtime.root)["candidate"]["task_id"] == second.task_id
+    executor.shutdown()
+
+
+@pytest.mark.parametrize("supports_yields", [False, True])
+def test_worker_publishes_scan_telemetry_only_to_capable_executor(tmp_path, monkeypatch, supports_yields):
+    from qqtools.plugins.qexp.agent.project_io.scheduling.stalls import SCAN_YIELD_REQUEST_ENV, ScanYield
+
+    runtime = MachineRuntime(tmp_path / "machine")
+    initialize_machine(runtime, "gpu-1")
+    cfg, binding, revision = _registered(tmp_path, "yield-wire", runtime)
+    executor = ProjectIOExecutor(runtime)
+    executor.begin_epoch()
+    namespace = f"scheduler-{binding.project_id}-primary-gpu"
+    request = executor.prepare_scheduler_observe(
+        binding, revision, lane="gpu", admission_role="primary", cursor_namespace=namespace
+    )
+    process = ProjectIOProcess(
+        request=request, pid=os.getpid(), start_time_ticks=1, started_at=utc_now(), state="running"
+    )
+    executor._write_record(
+        executor._record_path("processes", request.request_id), process.to_dict(), "project_io_process"
+    )
+    worker = project_io_worker_module
+    sample = ScanYield("home", "traversal", 0, None, None, 0, 0, None, None, 0, 63, 3)
+    evidence = worker._scheduler_observe(request, runtime.root)
+    evidence.update(reason="slice_exhausted", _scan_yield=sample)
+    if supports_yields:
+        monkeypatch.setenv(SCAN_YIELD_REQUEST_ENV, request.request_id)
+    else:
+        monkeypatch.delenv(SCAN_YIELD_REQUEST_ENV, raising=False)
+    assert worker._publish_result(runtime.root, executor.paths, request, process, "completed", None, evidence)
+    wire = read_json(executor._record_path("results", request.request_id))["project_io_result"]
+    assert ("scan_yield" in wire) == supports_yields
+    assert set(wire["evidence"]) == {"outcome", "candidate", "cursor", "source_revisions", "reason"}
+    assert executor.load_result(request.request_id).scan_yield == (sample if supports_yields else None)
+
+
+def test_home_wrap_at_hard_limit_does_not_replay_empty_catalogs(tmp_path, monkeypatch):
+    from qqtools.plugins.qexp.commands.group import create_group
+    from qqtools.plugins.qexp.commands.task import share
+    from qqtools.plugins.qexp.runtime.ready import routes
+    from qqtools.plugins.qexp.runtime.work_budget import SliceBudget, WorkBudgetPolicy
+
+    runtime = MachineRuntime(tmp_path / "machine")
+    initialize_machine(runtime, "gpu-1")
+    cfg, binding, revision = _registered(tmp_path, "catalog-tail", runtime)
+    create_group(cfg, "work")
+    task = submit(cfg, ["true"], group="work", working_dir=tmp_path)
+    share(cfg, task.task_id)
+    home = routes.route_key("home", cfg.machine_name)
+    page = read_json(routes.catalog_path(cfg.shared_root, home, 0))["ready_catalog"]
+    for n in range(7):
+        atomic_replace(
+            routes.catalog_path(cfg.shared_root, home, n),
+            {"ready_catalog": {**page, "page": n, "partitions": [], "successor": n + 1 if n < 6 else None}},
+        )
+    worker = project_io_worker_module
+    monkeypatch.setattr(
+        worker, "SliceBudget", lambda: SliceBudget(WorkBudgetPolicy(operation_hard_limit=16), clock_ns=lambda: 0)
+    )
+    executor = ProjectIOExecutor(runtime)
+    executor.begin_epoch()
+    namespace = f"scheduler-{binding.project_id}-primary-gpu"
+    request = executor.prepare_scheduler_observe(
+        binding, revision, lane="gpu", admission_role="primary", cursor_namespace=namespace
+    )
+    first = worker._scheduler_observe(request, runtime.root)
+    assert first["reason"] == "slice_exhausted" and first["_scan_yield"].operations == 16
+    route = first["cursor"]["routes"]["home"]
+    before, after = [
+        worker._cursor_from_position(namespace, cfg.machine_name, "home", route[key]) for key in ("observed", "next")
+    ]
+    assert after.catalog_page == 6
+    assert (
+        compare_and_commit_ready_cursor(cfg, namespace, "home", before, after, mutation_guard=lambda: None)
+        == "committed"
+    )
+    assert worker._scheduler_observe(request, runtime.root)["candidate"]["task_id"] == task.task_id
     executor.shutdown()

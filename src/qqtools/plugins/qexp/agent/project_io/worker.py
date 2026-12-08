@@ -88,6 +88,7 @@ from .protocol import (
 from .protocol.scheduler import OPERATIONS as SCHEDULER_WORK_OPERATIONS
 from .scheduling import execution as scheduler_execution
 from .scheduling.dependency_scan import DependencyScan
+from .scheduling.stalls import SCAN_YIELD_REQUEST_ENV, ScanYield
 from .transport import ProjectIOProtocolError, _process_start_time_ticks, _resolve_runtime_id
 
 _REQUEST_ID = re.compile(r"^[0-9a-f]{32}$")
@@ -1898,6 +1899,8 @@ def _scheduler_candidate(
                 group = read_group(cfg.shared_root, classification.task.group_name)["group"]
                 if group.get("dispatch_state") == "paused":
                     return None, {}, "locally_ineligible"
+        if classification.reason == "dependency_pending":
+            return None, {}, "dependency_pending"
         if classification.reason.startswith("dependency_"):
             return None, {}, "dependency_not_ready"
         return None, {}, "candidate_unresolved"
@@ -2016,10 +2019,40 @@ def _scheduler_candidate(
     return candidate, revisions, None
 
 
+def _scan_yield(scope, stage, cursor, revision, completed_routes, dependencies, budget) -> ScanYield:
+    pending = dependencies.pending_position if stage == "dependency" else None
+    task, task_revision, offset = pending or (None, None, 0)
+    return ScanYield(
+        scope=scope,
+        stage=stage,
+        catalog_page=(cursor.catalog_page or 0) if cursor else 0,
+        partition=cursor.partition if cursor else None,
+        after_name=cursor.after_name if cursor else None,
+        source_revision=revision,
+        completed_routes=completed_routes,
+        dependency_task=task,
+        dependency_revision=task_revision,
+        dependency_offset=offset,
+        elapsed_ms=budget.elapsed_ms,
+        operations=budget.operations_used,
+    )
+
+
+def _probe_yield(session, key, stage, dependencies, budget):
+    project, scope, lane = key
+    route = session.route(key)
+    cursor = route.recheck.cursor if route.recheck and route.recheck.is_active else route.cursor
+    completed = sum(
+        bit for name, bit in (("home", 1), ("shared", 2)) if session.route((project, name, lane)).is_complete
+    )
+    return _scan_yield(scope, stage, cursor, route.revision, completed, dependencies, budget)
+
+
 def _scheduler_quiescence_probe(
     request: ProjectIORequest, runtime_root: Path, *, probe_state: dict[str, Any] | None = None
 ) -> dict[str, Any]:
     """Prove complete ready-route absence independently of dispatch positions."""
+    budget = SliceBudget()
     cfg = load_root_config(Path(request.canonical_shared_root), request.parameters["machine_name"])
     # The codec's lane label only namespaces local continuation keys here. Both
     # resource lanes and roles are classified from exact Task/Group truth.
@@ -2031,21 +2064,26 @@ def _scheduler_quiescence_probe(
     is_idle_job_probe = request.operation_kind == "idle_job_probe"
     gpu_capacity = request.parameters.get("gpu_capacity") if is_idle_job_probe else None
     cpu_capacity = request.parameters.get("cpu_capacity") if is_idle_job_probe else None
-    budget = SliceBudget()
 
     scan_dependencies = _dependency_scan(request, cfg, runtime_root, budget)
 
     def result(state: str) -> dict[str, Any]:
         return {"state": state, "probe_state": encode_probe_session(session, request.project_id, "gpu")}
 
+    def exhausted(key, stage):
+        return {**result("pending"), "_scan_yield": _probe_yield(session, key, stage, scan_dependencies, budget)}
+
     if ready_state.read_ready_index_status(cfg).get("state") != "active" or not is_group_ready_member_projection_usable(
         cfg
     ):
         return result("pending")
+    has_scanned_route = False
     try:
         for key in keys:
             scope = key[1]
-            revision = ready_routes.ready_index_route_revision(cfg, scope, budget)
+            if has_scanned_route and not session.route(key).is_complete and not budget.can_start_operation():
+                return exhausted(key, "traversal")
+            revision = ready_routes.ready_index_route_revision(cfg, scope, budget, check_deadline=False)
             previous = session.route(key)
             if previous.revision is not None and previous.revision != revision:
                 # Primary probes recheck completed baselines. Retirement must
@@ -2055,12 +2093,17 @@ def _scheduler_quiescence_probe(
             if not decision.should_scan:
                 continue
             cursor = session.route(key).cursor
+            has_scanned_route = True
+            first_step = True
             while True:
+                if not budget.can_start_operation(check_deadline=not first_step):
+                    return exhausted(key, "traversal")
+                first_step = False
                 before = cursor
-                peek = peek_ready_marker(cfg, request.project_id, scope, cursor, budget, read_only=True)
+                peek = peek_ready_marker(cfg, request.project_id, scope, cursor, budget, read_only=True, resumable=True)
                 if peek.exhausted or peek.unresolved:
                     session.record_progress(key, peek.cursor if peek.exhausted else before)
-                    return result("pending")
+                    return exhausted(key, "traversal") if peek.exhausted else result("pending")
                 cursor = peek.cursor
                 if peek.reference is None:
                     session.record_progress(key, cursor)
@@ -2068,9 +2111,10 @@ def _scheduler_quiescence_probe(
                     # Persist completion even if that final read needs a fresh slice.
                     session.finish_route(key, revision)
                     break
-                if not budget.can_start_record():
+                before = peek.resume_before or before
+                if not budget.can_start_record(check_deadline=False):
                     session.record_progress(key, before)
-                    return result("pending")
+                    return exhausted(key, "classification")
                 budget.consume_record()
                 candidate, _revisions, reason = _scheduler_candidate(
                     request, cfg, peek.reference, cursor, scan_dependencies=scan_dependencies, is_quiescence_probe=True
@@ -2086,6 +2130,9 @@ def _scheduler_quiescence_probe(
                         continue
                     session.record_progress(key, before)
                     return result("active")
+                if reason == "dependency_pending":
+                    session.record_progress(key, before)
+                    return exhausted(key, "dependency")
                 if request.operation_kind == "scheduling_readiness_publish" and reason not in {
                     "candidate_unresolved",
                     "dependency_not_ready",
@@ -2101,12 +2148,12 @@ def _scheduler_quiescence_probe(
         if completed is None:
             return result("pending")
         for key, revision in completed.items():
-            current = ready_routes.ready_index_route_revision(cfg, key[1], budget)
+            current = ready_routes.ready_index_route_revision(cfg, key[1], budget, check_deadline=False)
             if current != revision:
                 session.invalidate_routes([key])
                 return result("pending")
     except ready_routes.ReadyProbeBudgetExhausted:
-        return result("pending")
+        return exhausted(key, "verification")
     return result("quiescent")
 
 
@@ -2134,15 +2181,17 @@ def _scheduler_primary_probe(request: ProjectIORequest, runtime_root: Path) -> d
     from ..primary_demand import probe_primary_demand
 
     parameters = request.parameters
+    budget = SliceBudget()
     cfg = load_root_config(Path(request.canonical_shared_root), parameters["machine_name"])
     project_id, lane = request.project_id, parameters["lane"]
     session = decode_probe_session(parameters["probe_state"], project_id, parameters["machine_name"], lane)
     keys = [(project_id, scope, lane) for scope in ("shared", "home")]
-    budget = SliceBudget()
     demand = "unresolved"
     revisions = None
+    sample = None
+    dependencies = _dependency_scan(request, cfg, runtime_root, budget)
     if parameters["phase"] != "verify" or session.completed_revisions(lane, keys) is not None:
-        demand = probe_primary_demand(
+        probe = probe_primary_demand(
             session,
             {project_id},
             {project_id: cfg},
@@ -2152,8 +2201,18 @@ def _scheduler_primary_probe(request: ProjectIORequest, runtime_root: Path) -> d
             budget,
             lane=lane,
             group_gpu_usage=parameters["group_gpu_usage"],
-            scan_dependencies=_dependency_scan(request, cfg, runtime_root, budget),
-        ).state
+            scan_dependencies=dependencies,
+        )
+        demand = probe.state
+        if probe.diagnostics and probe.diagnostics[-1].get("reason") == "probe_budget_exhausted":
+            detail = probe.diagnostics[-1]
+            sample = _probe_yield(
+                session,
+                (project_id, detail["route_scope"], lane),
+                detail.get("stage", "traversal"),
+                dependencies,
+                budget,
+            )
     if demand == "no_primary_demand":
         completed = session.completed_revisions(lane, keys)
         if completed is None:
@@ -2163,16 +2222,18 @@ def _scheduler_primary_probe(request: ProjectIORequest, runtime_root: Path) -> d
             try:
                 for key, revision in completed.items():
                     observed = ready_routes.ready_index_route_revision(
-                        cfg, key[1], budget, primary_only=True, lane=lane
+                        cfg, key[1], budget, primary_only=True, lane=lane, check_deadline=False
                     )
                     if observed != revision:
                         session.invalidate_routes([key])
                         demand = "unresolved"
             except ready_routes.ReadyProbeBudgetExhausted:
+                sample = _probe_yield(session, key, "verification", dependencies, budget)
                 demand = "unresolved"
             if demand != "no_primary_demand":
                 revisions = None
     return {
+        **({"_scan_yield": sample} if sample is not None else {}),
         "demand": demand,
         "probe_state": encode_probe_session(session, project_id, lane),
         "route_revisions": revisions,
@@ -2182,12 +2243,12 @@ def _scheduler_primary_probe(request: ProjectIORequest, runtime_root: Path) -> d
 def _scheduler_observe(request: ProjectIORequest, runtime_root: Path) -> dict[str, Any]:
     """Observe one bounded candidate slice without changing Project data."""
     machine_name = request.parameters["machine_name"]
+    budget = SliceBudget()
     cfg = load_root_config(Path(request.canonical_shared_root), machine_name)
     status = ready_state.read_ready_index_status(cfg)
     state_revision = status.get("revision")
     if type(state_revision) is not int or state_revision < 0:
         raise ValueError("ready index revision is invalid.")
-    budget = SliceBudget()
     observed: dict[str, ReadyCursor] = {}
     next_positions: dict[str, ReadyCursor] = {}
     cursor_namespace = request.parameters["cursor_namespace"]
@@ -2220,29 +2281,58 @@ def _scheduler_observe(request: ProjectIORequest, runtime_root: Path) -> dict[st
         return evidence("none", "ready_index_inactive", None, {})
 
     scan_dependencies = _dependency_scan(request, cfg, runtime_root, budget)
+    home_end = None
+
+    def exhausted(scope, stage):
+        # If home wrapped using the last hard allowance, resume at its tail
+        # until shared receives a step. Replaying the full home route can starve shared.
+        if scope == "shared" and home_end is not None and next_positions[scope] == observed[scope]:
+            next_positions["home"] = home_end
+        result = evidence("none", "slice_exhausted", None, {})
+        result["_scan_yield"] = _scan_yield(
+            scope, stage, next_positions[scope], route_revision, int(scope == "shared"), scan_dependencies, budget
+        )
+        return result
+
     encountered: set[str] = set()
     for scope in ("home", "shared"):
+        try:
+            route_revision = ready_routes.ready_index_route_revision(cfg, scope, budget, check_deadline=False)
+        except ready_routes.ReadyProbeBudgetExhausted:
+            route_revision = None
+            return exhausted(scope, "verification")
+        except (OSError, KeyError, TypeError, ValueError):
+            # The watermark identifies repeated stalls. Dispatch still validates
+            # the candidate and its source revisions at claim time.
+            route_revision = None
         cursor = next_positions[scope]
+        first_step = True
         while True:
-            if not budget.can_start_operation():
-                return evidence("none", "slice_exhausted", None, {})
-            peek = peek_ready_marker(cfg, cursor_namespace, scope, cursor, budget, read_only=True)
-            before = cursor
+            if not budget.can_start_operation(check_deadline=not first_step):
+                return exhausted(scope, "traversal")
+            first_step = False
+            peek = peek_ready_marker(cfg, cursor_namespace, scope, cursor, budget, read_only=True, resumable=True)
+            before = peek.resume_before or cursor
             cursor = peek.cursor
             next_positions[scope] = cursor
             if peek.exhausted:
-                return evidence("none", "slice_exhausted", None, {})
+                return exhausted(scope, "traversal")
             if peek.unresolved:
                 return evidence("none", "candidate_unresolved", None, {})
             if peek.reference is None:
+                if scope == "home":
+                    home_end = before
                 break
-            if not budget.can_start_record():
+            if not budget.can_start_record(check_deadline=False):
                 next_positions[scope] = before
-                return evidence("none", "slice_exhausted", None, {})
+                return exhausted(scope, "classification")
             budget.consume_record()
             candidate, revisions, skip_reason = _scheduler_candidate(
                 request, cfg, peek.reference, cursor, scan_dependencies=scan_dependencies
             )
+            if skip_reason == "dependency_pending":
+                next_positions[scope] = before
+                return exhausted(scope, "dependency")
             if skip_reason == "candidate_unresolved":
                 return evidence("none", "candidate_unresolved", None, {})
             if skip_reason is not None:
@@ -2779,11 +2869,13 @@ def _publish_result(
                 and parsed.status in {"outcome_unknown", "retryable_error"}
             ):
                 return True
+        scan_yield = evidence.pop("_scan_yield", None)
         result = ProjectIOResult(
             request=request,
             status=status,
             reason_code=reason_code,
             completed_at=utc_now(),
+            scan_yield=scan_yield if os.environ.get(SCAN_YIELD_REQUEST_ENV) == request.request_id else None,
             evidence=evidence,
         )
         record = result.to_dict()
