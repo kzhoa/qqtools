@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import shlex
 import textwrap
 from collections.abc import Mapping, Sequence
@@ -685,22 +686,28 @@ def _render_offline_migration(result: Mapping[str, Any], presentation: Mapping[s
     migrate_cmd = f"qexp {runtime_prefix}admin migrate {quoted_project}"
     stripped = project.rstrip("/")
     control_root = stripped if stripped == ".qexp" or stripped.endswith("/.qexp") else f"{stripped}/.qexp"
+    next_action = result.get("next_action")
     if state == "blocked":
         mode = "Migration dry run" if dry_run else "Migration"
         lines = [
             f"{mode} for {project} (schema 6 -> 1.4.0 schema 7)",
             f"  [blocked]     {blocker}",
-            "  [not checked] downstream checks after the blocker were not run",
+            *(
+                f"  [{check['status'].replace('_', ' ')}] {check['category']}: {check['reason']} "
+                f"{json.dumps(check['details'], ensure_ascii=False)}"
+                for check in result.get("checks", ())
+            ),
+            *(["  [not checked] downstream checks after the blocker were not run"] if not result.get("checks") else []),
             "  [manual]      confirm all remote machines are drained and storage write access is exclusive",
             "",
             "Cannot apply yet (blocked).",
-            f"Next: resolve the blocker above, then rerun {migrate_cmd} --dry-run",
+            "Next: "
+            + str(result.get("next_action") or f"resolve the blocker above, then rerun {migrate_cmd} --dry-run"),
         ]
         return "\n".join(lines)
     if state == "current":
-        return (
-            f"Project at {project} is already on 1.4.0 format (schema 7).\n"
-            f"Next: qexp {runtime_prefix}ps -p {quoted_project}"
+        return f"Project at {project} is already on 1.4.0 format (schema 7).\nNext: " + str(
+            next_action or f"qexp {runtime_prefix}ps -p {quoted_project}"
         )
     if state == "interrupted":
         phase_label = phase or "fenced"
@@ -711,7 +718,7 @@ def _render_offline_migration(result: Mapping[str, Any], presentation: Mapping[s
                 "  [manual]      keep exclusive storage access and drained machines until cutover finishes",
                 "",
                 "Interrupted migration can be resumed safely.",
-                f"Next: {migrate_cmd} --exclusive-storage --machines-drained",
+                "Next: " + str(next_action or f"{migrate_cmd} --exclusive-storage --machines-drained"),
             )
         )
     if state == "ready":
@@ -727,7 +734,7 @@ def _render_offline_migration(result: Mapping[str, Any], presentation: Mapping[s
                 "  [manual]      confirm all remote machines are drained and storage write access is exclusive",
                 "",
                 "Ready to apply once remote drain and exclusive storage are enforced.",
-                f"Next: {migrate_cmd} --exclusive-storage --machines-drained",
+                "Next: " + str(next_action or f"{migrate_cmd} --exclusive-storage --machines-drained"),
             )
         )
     count_text = f": {renames} tasks renamed" if renames is not None else ""
@@ -735,8 +742,12 @@ def _render_offline_migration(result: Mapping[str, Any], presentation: Mapping[s
         (
             f"Migrated {project} to 1.4.0 format (schema 7){count_text}.",
             f"Rename map: {control_root}/upgrades/task-id-v140/rename_map.json",
-            f"Next: restore storage access, then run qexp {runtime_prefix}project register {quoted_project} "
-            f"(or qexp {runtime_prefix}project enable {quoted_project})",
+            "Next: "
+            + str(
+                next_action
+                or f"restore storage access, then run qexp {runtime_prefix}project register {quoted_project} "
+                f"(or qexp {runtime_prefix}project enable {quoted_project})"
+            ),
         )
     )
 

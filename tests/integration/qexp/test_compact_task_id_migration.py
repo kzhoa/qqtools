@@ -812,3 +812,316 @@ def test_registration_reservation_for_another_name_blocks_cutover(tmp_path):
         assert reservation.is_file()
     reservation.unlink()
     assert _apply(cfg)["state"] == "completed"
+
+
+def test_resume_released_group_verification_failure(tmp_path, monkeypatch, capsys):
+    from qqtools.plugins.qexp.cli.entrypoint import main
+    from qqtools.plugins.qexp.commands.group import create_group
+    from qqtools.plugins.qexp.runtime.group_discovery.coverage import GroupCoverage
+    from qqtools.plugins.qexp.runtime.group_discovery.discovery import GroupDiscoveryService
+    from qqtools.plugins.qexp.runtime.paths import attempt_path, shared_log_path
+    from qqtools.plugins.qexp.scheduler import claim_task, fail_attempt
+
+    cfg = init_shared_root(tmp_path / ".qexp", "host", runtime_root=tmp_path / "rt")
+    root = cfg.shared_root
+    create_group(cfg, "batch")
+    ids = ["legacy-group-member", *[f"{i:012d}" for i in range(1, 130)]]
+    with monkeypatch.context() as patch:
+        patch.setattr(submission_plan, "new_task_id", iter(ids).__next__)
+        tasks = submit_specs(cfg, [{"command": ["true"]} for _ in ids], kind="bulk", group_name="batch")
+    first = tasks[0].task_id
+    attempt = claim_task(cfg, first, [0])
+    assert attempt is not None
+    log = shared_log_path(root, first, attempt.attempt_id)
+    log.parent.mkdir(exist_ok=True)
+    log.write_bytes(b"original output\n")
+    assert fail_attempt(cfg, first, attempt.attempt_id, attempt.current_fencing_token, "test")
+    _bridge_schema(cfg)
+    argv = [
+        "--machine-runtime-root",
+        str(tmp_path / "machine"),
+        "admin",
+        "migrate",
+        str(root),
+        "--exclusive-storage",
+        "--machines-drained",
+        "--json",
+    ]
+
+    def released_coverage_step(service):
+        status = service._coverage.advance(max_members=64)
+        if status.is_complete:
+            return service._remember_status("complete", None, status)
+        return service._remember_status("error", "membership_coverage_incomplete_without_source_debt", status)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(GroupDiscoveryService, "_advance_locator_coverage", released_coverage_step)
+        assert main(argv) == 1
+        blocker = json.loads(capsys.readouterr().out)["blocker"]
+        assert "verification failed for batch" in blocker and "'prefix': 64" in blocker and "'tail': 130" in blocker
+    work = root / "upgrades/task-id-v140"
+    assert (
+        migration.TASK_ID_MIGRATION_FENCE in read_json(root / "schema/version.json")["schema"]["required_capabilities"]
+    )
+    assert read_json(work / "journal.json")["phase"] == "rebuild"
+    assert (work / "source/tasks" / f"{first}.json").is_file()
+    (state_path,) = (root / "indexes/group-discovery").glob("*/state.json")
+    assert read_json(state_path)["prefix"] == 64
+    map_path = work / "rename_map.json"
+    map_bytes = map_path.read_bytes()
+    renamed = read_json(map_path)[first]
+    assert attempt_path(root, renamed, attempt.attempt_number).is_file()
+    moved_log = shared_log_path(root, renamed, attempt.attempt_id)
+    assert moved_log.read_bytes() == b"original output\n"
+    assert main(argv) == 0
+    assert json.loads(capsys.readouterr().out)["state"] == "completed"
+    assert read_json(root / "schema/version.json")["schema"]["version"] == 7
+    coverage = GroupCoverage(root, "batch")
+    assert [coverage.read_member(i).task_id for i in range(1, 131)] == [renamed, *ids[1:]]
+    assert map_path.read_bytes() == map_bytes and moved_log.read_bytes() == b"original output\n"
+    assert main(argv) == 0
+    assert json.loads(capsys.readouterr().out)["state"] == "current"
+
+
+def _superseded_history(tmp_path, monkeypatch, *, count=1):
+    from qqtools.plugins.qexp.commands.task import retry
+    from qqtools.plugins.qexp.lifecycle import TerminalTransition, commit_terminal_transition_locked
+    from qqtools.plugins.qexp.runtime.paths import shared_log_path
+    from qqtools.plugins.qexp.runtime.resources.reservations import release
+    from qqtools.plugins.qexp.scheduler import authority_locks, authorize_launch, claim_task
+
+    cfg = init_shared_root(tmp_path / ".qexp", "host", runtime_root=tmp_path / "local-machine")
+    with monkeypatch.context() as patch:
+        patch.setattr(submission_plan, "new_task_id", lambda: "old-training")
+        task = submit(cfg, ["true"])
+    history = []
+    for i in range(count):
+        attempt = claim_task(cfg, task.task_id, [i])
+        assert authorize_launch(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token)
+        log = shared_log_path(cfg.shared_root, task.task_id, attempt.attempt_id)
+        log.parent.mkdir(exist_ok=True)
+        log.write_bytes(b"historical output\n")
+        retry(cfg, task.task_id, supersede_attempt=attempt.attempt_id)
+        history.append(attempt)
+
+    successor = claim_task(cfg, task.task_id, [count])
+    log = shared_log_path(cfg.shared_root, task.task_id, successor.attempt_id)
+    log.write_bytes(b"success\n")
+    transition = TerminalTransition(
+        task.task_id,
+        successor.attempt_id,
+        successor.attempt_number,
+        successor.current_fencing_token,
+        "succeeded",
+        "process_exited",
+        0,
+        frozenset({"running"}),
+        frozenset({"claimed"}),
+        "active",
+    )
+    with authority_locks(cfg, task):
+        assert commit_terminal_transition_locked(cfg, load_task(cfg, task.task_id), transition).outcome == "committed"
+    release(cfg.runtime_root, successor.reservation_id)
+    return cfg, history, successor
+
+
+@pytest.mark.parametrize("historical_phase", ["starting", "failed"])
+def test_replay_renamed_supersession_from_task_and_older_attempt(tmp_path, monkeypatch, capsys, historical_phase):
+    from qqtools.plugins.qexp.agent.context import MachineRuntime
+    from qqtools.plugins.qexp.cli.entrypoint import main
+    from qqtools.plugins.qexp.runtime.paths import attempt_path, shared_log_path, shared_paths
+    from qqtools.plugins.qexp.runtime.resources.reservations import release
+
+    cfg, history, successor = _superseded_history(tmp_path, monkeypatch, count=2)
+    root = cfg.shared_root
+    old = successor.task_id
+    historical_evidence = {}
+    for attempt in history:
+        release(cfg.runtime_root, attempt.reservation_id)
+        path = attempt_path(root, old, attempt.attempt_number)
+        record = read_json(path)
+        historical_evidence[attempt.attempt_id] = record["attempt"]["authorization"]
+        # A historical exit can settle independently of the successor.
+        record["attempt"].update(phase=historical_phase)
+        atomic_replace(path, record)
+    _bridge_schema(cfg)
+    events = shared_paths(root)["events"]
+    audit = {
+        p: p.read_bytes()
+        for p in events.glob("*/*.json")
+        if read_json(p).get("event_type") == "attempt_superseded_by_retry"
+    }
+    assert len(audit) == len(history)
+    original = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    assert migration.migrate(root, dry_run=True, machine_runtime_root=cfg.runtime_root)["state"] == "ready"
+    assert {p: p.read_bytes() for p in root.rglob("*") if p.is_file()} == original
+    assert _apply(cfg)["state"] == "completed"
+    new = read_json(root / "upgrades/task-id-v140/rename_map.json")[old]
+    task = load_task(cfg, new)
+    assert task.state["projection"] == "succeeded" and task.attempt_control["current_attempt_id"] is None
+    current = attempt_path(root, new, successor.attempt_number)
+    assert read_json(current)["attempt"]["phase"] == "succeeded"
+    before = current.read_bytes()
+    machine_root = tmp_path / "replay-machine"
+    MachineRuntime(machine_root).ensure_binding(root, cfg.machine_name)
+    monkeypatch.setattr("qqtools.plugins.qexp.cli.project_handlers.ensure_local_agent_active", lambda *a, **kw: True)
+    for attempt in reversed(history):
+        path = attempt_path(root, new, attempt.attempt_number)
+        assert read_json(path)["attempt"]["phase"] == historical_phase
+        assert read_json(path)["attempt"]["authorization"] == historical_evidence[attempt.attempt_id]
+        assert shared_log_path(root, new, attempt.attempt_id).read_bytes() == b"historical output\n"
+        if historical_phase == "starting":
+            from qqtools.plugins.qexp.agent.project_io_terminal import observe_project_io_terminal_state
+
+            observation = observe_project_io_terminal_state(
+                cfg,
+                machine_name=attempt.machine_name,
+                task_id=new,
+                attempt_id=attempt.attempt_id,
+                attempt_number=attempt.attempt_number,
+                fencing_token=attempt.current_fencing_token,
+                reservation_id=attempt.reservation_id,
+                process_identity={},
+                mode="active",
+            )
+            assert observation["outcome"] == "historical_current"
+        argv = [
+            "--project",
+            str(root),
+            "--runtime-root",
+            str(cfg.runtime_root),
+            "--machine-runtime-root",
+            str(machine_root),
+            "task",
+            "retry",
+            new,
+            "--supersede-attempt",
+            attempt.attempt_id,
+            "--format=json",
+        ]
+        assert main(argv) == 0
+        assert json.loads(capsys.readouterr().out)["superseded_attempt_id"] == attempt.attempt_id
+        assert load_task(cfg, new).to_dict() == task.to_dict()
+        assert current.read_bytes() == before
+    assert {
+        p: p.read_bytes()
+        for p in events.glob("*/*.json")
+        if read_json(p).get("event_type") == "attempt_superseded_by_retry"
+    } == audit
+
+    from qqtools.plugins.qexp.commands.task import retry
+
+    atomic_replace(root / "upgrades/task-id-v140/rename_map.json", {old: "another-task"})
+    with pytest.raises(ValueError, match="belongs to another Task"):
+        retry(cfg, new, supersede_attempt=history[0].attempt_id)
+    assert load_task(cfg, new).to_dict() == task.to_dict()
+
+
+@pytest.mark.parametrize(
+    ("damage", "reason"),
+    [
+        ("reservation", "local reservation"),
+        ("missing_annotation", "missing supersession"),
+        ("missing_receipt", "missing supersession"),
+        ("annotation", "conflicting ownership annotation"),
+        ("receipt", "conflicting supersession receipt"),
+        ("operation", "supersession operation ID"),
+        ("audit", "audit event conflicts"),
+        ("epoch", "conflicting Task ownership"),
+        ("active_claim", "active work"),
+        ("stale_pointer", "conflicting successor"),
+        ("missing_successor", "2.json"),
+        ("successor_id", "conflicting successor"),
+        ("successor_task", "conflicting successor"),
+        ("successor_number", "conflicting successor"),
+    ],
+)
+def test_supersession_proof_and_drain_before_fence(tmp_path, monkeypatch, damage, reason):
+    from qqtools.plugins.qexp.agent.project_io_terminal import observe_project_io_terminal_state
+    from qqtools.plugins.qexp.runtime.paths import attempt_path
+    from qqtools.plugins.qexp.runtime.resources.reservations import release
+
+    cfg, (old,), successor = _superseded_history(tmp_path, monkeypatch)
+    root = cfg.shared_root
+    task_file = task_path(root, old.task_id)
+    historical_file = attempt_path(root, old.task_id, old.attempt_number)
+    successor_file = attempt_path(root, old.task_id, successor.attempt_number)
+    task_record = read_json(task_file)
+    old_record = read_json(historical_file)
+    new_record = read_json(successor_file)
+    task = task_record["task"]
+    auth = old_record["attempt"]["authorization"]
+
+    def observed():
+        return observe_project_io_terminal_state(
+            cfg,
+            machine_name=old.machine_name,
+            task_id=old.task_id,
+            attempt_id=old.attempt_id,
+            attempt_number=old.attempt_number,
+            fencing_token=old.current_fencing_token,
+            reservation_id=old.reservation_id,
+            process_identity={},
+            mode="active",
+        )["outcome"]
+
+    assert observed() == "historical_current"
+    if damage != "reservation":
+        release(cfg.runtime_root, old.reservation_id)
+    if damage.startswith("missing_") and damage != "missing_successor":
+        del auth["ownership_superseded" if damage == "missing_annotation" else "supersession_receipt"]
+    elif damage == "annotation":
+        auth["ownership_superseded"]["reservation_id"] = "other"
+    elif damage == "receipt":
+        auth["supersession_receipt"]["old_machine"] = "other"
+    elif damage == "audit":
+        from qqtools.plugins.qexp.runtime.paths import shared_paths
+
+        receipt = auth["supersession_receipt"]
+        event_path = shared_paths(root)["events"] / receipt["timestamp"][:10] / f"{receipt['operation_id']}.json"
+        event = read_json(event_path)
+        event["task_id"] = "different-task"
+        atomic_replace(event_path, event)
+    elif damage == "operation":
+        task["attempt_control"]["last_supersession"]["operation_id"] = "wrong"
+    elif damage == "epoch":
+        task["claim_control"]["fencing_epoch"] = old.current_fencing_token
+    elif damage == "active_claim":
+        from qqtools.plugins.qexp.runtime.paths import shared_paths
+
+        archive = shared_paths(root)["claim_archive"] / old.task_id / f"{old.current_fencing_token}.json"
+        task["claim_control"]["active_claim"] = read_json(archive)["claim_archive"]["claim"]
+    elif damage == "stale_pointer":
+        task["attempt_control"]["current_attempt_id"] = old.attempt_id
+    elif damage == "successor_id":
+        new_record["attempt"]["attempt_id"] = old.attempt_id
+    elif damage == "successor_task":
+        new_record["attempt"]["task_id"] = "other"
+    elif damage == "successor_number":
+        new_record["attempt"]["attempt_number"] = 1
+    atomic_replace(task_file, task_record)
+    atomic_replace(historical_file, old_record)
+    # Write damaged bridge bytes directly to bypass current writer validation.
+    if damage == "missing_successor":
+        successor_file.unlink()
+    else:
+        successor_file.write_text(json.dumps(new_record))
+    if damage in {"receipt", "operation", "annotation"}:
+        assert observed() != "historical_current"
+    if damage == "missing_annotation":
+        assert observed() == "historical_current"
+    _bridge_schema(cfg)
+    schema = (root / "schema/version.json").read_bytes()
+    for dry_run in (True, False):
+        with pytest.raises(ValueError, match=reason) as failure:
+            migration.migrate(
+                root,
+                dry_run=dry_run,
+                exclusive_storage=True,
+                machines_drained=True,
+                machine_runtime_root=cfg.runtime_root,
+            )
+        if damage != "reservation":
+            assert str(root) in str(failure.value)
+        assert (root / "schema/version.json").read_bytes() == schema
+        assert not (root / "upgrades/task-id-v140").exists()

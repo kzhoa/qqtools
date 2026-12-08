@@ -1,7 +1,7 @@
 ---
 doc_type: spec
 status: active
-updated_at: 2026-12-07
+updated_at: 2026-12-08
 archived_at:
 ---
 
@@ -32,9 +32,24 @@ At the storage layer give the migration process exclusive write access to that
 Project. Keep that restriction in place across crashes and restarts. Other
 Projects can continue serving work.
 
+On released 1.3.35, keep the agent supervising owned work after
+`qexp project disable PATH`. Inspect `qexp agent status` and the Project upgrade
+status before stopping the agent. For an unfinished Group member activation,
+use `qexp --project PATH admin migrate schema6 status --group-ready-members`
+and follow the same activation session in the bridge guide.
+
+The separately built 1.3.36 maintenance candidate adds per-machine
+`qexp project drain PATH --wait --json` and read-only
+`qexp admin migrate-preflight PATH --json`. Its distribution is pending the
+release owner's decision. A prepared 1.3.35 Project can go directly to the
+target converter. See the [maintenance bridge procedure](qexp_1_3_35_bridge.md#schema-6-maintenance-candidate).
+
 Run the following with the 1.4.0 installation. The first command inspects the
 Project. The second confirms the drain and storage restriction and applies the
 cutover. After interruption, repeat the second command with the same Project.
+If 1.4.0 stopped in Group verification with prefix 64 and a larger tail, keep
+storage exclusive and use the corrected converter for that retry. It rebuilds
+from the staged source using the existing rename map.
 
 ```sh
 qexp admin migrate PATH --dry-run
@@ -61,6 +76,12 @@ Dry-run and apply check the progress snapshots of Tasks that need renaming befor
 installing the migration fence. If either reports an invalid snapshot, correct the
 reported file and repeat the dry-run. A historical orphaned Attempt can migrate
 after retry has fenced its ownership. An unresolved orphan still blocks cutover.
+A historical starting Attempt can also migrate after explicit supersession when
+its receipt, ownership annotation and later Attempt match. Drain the old machine
+even when the successor succeeded. A local reservation for the Project still
+blocks migration. After a Task rename, use the new Task ID and the original
+Attempt ID to replay the same supersession request. Retain the rename map
+with the Project so replay can verify the original receipt identity.
 
 After completion, restore storage access and register or enable the Project on
 upgraded machines. Look up renamed Tasks in

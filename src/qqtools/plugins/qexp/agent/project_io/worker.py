@@ -697,7 +697,7 @@ def _authority_terminal_publish_partial_target_matches(
     active_claim = task.claim_control.get("active_claim") or {}
     from ..project_io_terminal import _has_superseded_ownership
 
-    if parameters["mode"] == "active" and _has_superseded_ownership(task, attempt):
+    if parameters["mode"] == "active" and _has_superseded_ownership(cfg, task, attempt):
         return True
     if (
         task_phase == parameters["phase"]
@@ -2936,7 +2936,9 @@ def _run_takeover_registration(
             raise _ExecutorEpochFenced
 
     try:
-        with _bounded_project_reads(Path(request.canonical_shared_root)):
+        from ...runtime.worker_lock_wait import observe_worker_locks
+
+        with observe_worker_locks(paths, request, process), _bounded_project_reads(Path(request.canonical_shared_root)):
             evidence = run_takeover_step(root, request.parameters, before_mutation=require_current_epoch)
     except _ExecutorEpochFenced:
         status, reason_code, evidence = "fenced", "project_io_executor_epoch_fenced", {}
@@ -3005,7 +3007,12 @@ def _run(
         if not epoch.active or epoch.runtime_id != request.runtime_id or request.operation_kind != "scheduler_claim":
             return 1
         try:
-            with _bounded_project_reads(Path(request.canonical_shared_root)):
+            from ...runtime.worker_lock_wait import observe_worker_locks
+
+            with (
+                observe_worker_locks(paths, request, process),
+                _bounded_project_reads(Path(request.canonical_shared_root)),
+            ):
                 cfg = load_root_config(Path(request.canonical_shared_root), request.parameters["machine_name"])
                 if epoch.executor_epoch == request.executor_epoch and _claim_binding_is_current(request, root, cfg):
                     return 1
@@ -3099,7 +3106,9 @@ def _run(
     authority_terminal_write_possible = [False]
     authority_running_write_possible = [False]
     try:
-        with _bounded_project_reads(Path(request.canonical_shared_root)):
+        from ...runtime.worker_lock_wait import observe_worker_locks
+
+        with observe_worker_locks(paths, request, process), _bounded_project_reads(Path(request.canonical_shared_root)):
             activation_mutation = request.operation_kind in {
                 "activation_consumer_register",
                 "activation_consumer_ack",

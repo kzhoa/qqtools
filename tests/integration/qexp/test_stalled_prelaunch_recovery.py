@@ -350,12 +350,18 @@ def test_snapshot_warning_explains_age_and_scope_without_recovery_action(machine
     }
     health["project_snapshot_publications"] = {"items": [publication]}
     atomic_replace(health_path, health)
-    finding = store.observe_finding(
-        identity=identity,
-        severity="fault",
-        source_revision={"registry_revision": 1},
-        details={"consecutive_failures": failures},
-    )
+    # Seed the warning before exercising the operator view; the setup clock
+    # must not consume the diagnostic writer's admission window.
+    from qqtools.plugins.qexp.agent import scheduler_diagnostics
+
+    with monkeypatch.context() as setup:
+        setup.setattr(scheduler_diagnostics, "time", SimpleNamespace(monotonic_ns=lambda: 0))
+        finding = store.observe_finding(
+            identity=identity,
+            severity="fault",
+            source_revision={"registry_revision": 1},
+            details={"consecutive_failures": failures},
+        )
     args = ["--machine-runtime-root", str(runtime.root), "--project", str(cfg.project_root), "status"]
     assert main(args) == 0
     human = capsys.readouterr().out

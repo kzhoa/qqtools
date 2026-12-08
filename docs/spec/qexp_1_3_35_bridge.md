@@ -863,3 +863,49 @@ successfully with one launch. A local 1.4.0 candidate with the Group converter
 and bootstrap list fallback removed listed the converted Project in both views.
 After a forced exit during Submission finalization, it recovered the committed
 operation, replayed its idempotency key and appended the next membership sequence.
+
+## Schema 6 maintenance candidate
+
+The repository owner can build the separate 1.3.36 wheel with
+`scripts/bridge/build.sh /path/to/dist`. It uses the pinned released 1.3.35
+source. With a prepared test interpreter, `PYTHON=/path/to/python scripts/bridge/build.sh /path/to/dist --test`
+also runs the crash-replay regression against that source. To qualify installed
+wheels together, run `python scripts/qualification/qexp_bridge_drain.py --bridge /path/to/bridge/bin/qexp --target /path/to/target/bin/qexp`.
+This creates two disposable machine runtimes and verifies terminal publication,
+bounded cleanup, read-only inspections and the offline conversion.
+Distribution and rollout of this candidate require a release decision.
+For an L1 rollout, update and restart one machine at a time, verifying agent
+readiness and continued supervision of its original Attempts before proceeding.
+
+On each participating machine with this wheel installed, select its actual
+MachineRuntime (global `--machine-runtime-root` when needed) and run:
+
+```sh
+qexp project disable PATH --json
+qexp project drain PATH --wait --timeout 120 --json
+qexp admin migrate-preflight PATH --json
+```
+
+Disable commits admission closure before reporting remaining evidence. Keep the
+agent running until the original exit and terminal publication are observed.
+A non-waiting drain services one bounded pass. Exit 0 means the named machine
+is drained, exit 2 means pending or timed out, and exit 1 reports a blocker.
+Resolve unreadable evidence on the owning machine. If an otherwise matching
+registration has expired, run the displayed `project register PATH --machine NAME`
+on its original runtime and repeat drain. Verify that the generation still
+matches and admission remains disabled. A replacement owner requires separate
+investigation. A clean local inspection covers only this Project on this machine.
+
+For an active `worker_remove_v2` blocked on uncertified membership, inspect
+the reported Group, worker, operation ID and proof failure. To end that removal
+while keeping the worker draining, run:
+
+```sh
+qexp admin abandon-worker-removal PATH GROUP OPERATION_ID --json
+```
+
+Reissue the same command after interruption. A changed binding or conflicting
+census requires investigation. Existing termination intents retain effect. A
+later explicit worker resume can reopen admission after conversion. Finish
+the [exclusive offline cutover](qexp_upgrade_guide.md#offline-task-id-migration-in-140)
+only after the other machines and shared operations have also drained.

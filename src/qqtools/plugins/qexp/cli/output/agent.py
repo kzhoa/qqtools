@@ -552,6 +552,10 @@ def _render_agent_status(result: Mapping[str, Any], _presentation: Mapping[str, 
     warnings_step = None
     isolation = result.get("project_io_isolation")
     if isinstance(isolation, Mapping):
+        for wait in isolation.get("lock_waits", ()):
+            lines.append(
+                f"{wait['operation']} waiting for {wait['path']} ({wait['elapsed_seconds']:.1f}s, holder unknown)"
+            )
         envelope = isolation.get("envelope")
         if envelope in {"degraded", "exceeded"} or (active and envelope == "unknown"):
             lines.append(f"Project I/O isolation is {envelope}.")

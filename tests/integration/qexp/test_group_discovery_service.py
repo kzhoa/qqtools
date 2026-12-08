@@ -252,3 +252,39 @@ def test_empty_debt_directory_finishes_bootstrap(tmp_path):
         assert result["state"] == "complete", result
     finally:
         close(service)
+
+
+@pytest.mark.qexp_fast_io
+@pytest.mark.parametrize(("tail", "damage"), [(64, None), (65, None), (130, None), (130, "missing"), (130, "conflict")])
+def test_coverage_after_source_debt_is_exhausted(tmp_path, tail, damage):
+    from tests.helpers.qexp_discovery import confirmed_source
+
+    cfg = isolated_group(tmp_path, tail=tail)
+    coverage = GroupCoverage(cfg.shared_root, "experiment")
+    sequences = list(range(1, tail + 1))
+    source = confirmed_source(cfg, coverage, "batch", [f"task-{i}" for i in sequences], sequences)
+    while coverage.publish(source, max_members=64).state == "progressed":
+        pass
+    if damage:
+        slot = coverage.directory / "members/65.json"
+        if damage == "missing":
+            slot.unlink()
+        else:
+            slot.write_bytes(slot.with_name("64.json").read_bytes())
+    service = GroupDiscoveryService(cfg.shared_root, "experiment", locator_generation=1)
+    try:
+        service.advance()
+        for prefix in range(64, tail, 64):
+            assert service.advance() == {"state": "progressed", "reason": None, "prefix": prefix, "tail": tail}
+            if damage:
+                break
+        result = service.advance()
+        if damage:
+            reason = (
+                "invalid_member_slot" if damage == "conflict" else "membership_coverage_incomplete_without_source_debt"
+            )
+            assert result == {"state": "error", "reason": reason, "prefix": 64, "tail": tail}
+        else:
+            assert result == {"state": "complete", "reason": None, "prefix": tail, "tail": tail}
+    finally:
+        close(service)

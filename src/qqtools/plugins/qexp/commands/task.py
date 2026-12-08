@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
@@ -38,6 +36,13 @@ from ..runtime.ready import (
 from ..runtime.records import AttemptRecord, TaskRecord, utc_now, validate_group_name, validate_identifier
 from ..runtime.store import atomic_replace, read_json
 from ..runtime.submission import RuntimeSubmissionResult, submit_specs
+from ..runtime.supersession import (
+    has_supersession_annotation,
+    inspect_supersession_event,
+    resolve_supersession_receipt,
+    supersession_annotation,
+    supersession_operation_id,
+)
 from ..runtime.tasks import load_task, save_task
 from ..submission_contracts import SubmissionRequest
 from ..task_observation import validate_tmux_override
@@ -265,18 +270,6 @@ SUPERSESSION_WARNING = (
 )
 
 
-def _supersession_operation_id(task_id: str, attempt_id: str, fencing_token: int, source_revision: int) -> str:
-    """Build the stable operation identity for one exact supersession request."""
-    identity = {
-        "task_id": task_id,
-        "attempt_id": attempt_id,
-        "fencing_token": fencing_token,
-        "source_task_revision": source_revision,
-    }
-    encoded = json.dumps(identity, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
-
-
 def _supersession_observation(attempt: AttemptRecord) -> dict[str, Any]:
     """Keep a bounded summary of the Attempt evidence visible at supersession."""
     process = attempt.process
@@ -306,83 +299,6 @@ def _supersession_observation(attempt: AttemptRecord) -> dict[str, Any]:
             )
         },
     }
-
-
-def _supersession_annotation(receipt: dict[str, Any]) -> dict[str, Any]:
-    """Build the bounded historical Attempt annotation from its Task receipt."""
-    return {
-        "operation_id": receipt["operation_id"],
-        "task_id": receipt["task_id"],
-        "attempt_id": receipt["attempt_id"],
-        "attempt_number": receipt["attempt_number"],
-        "fencing_token": receipt["fencing_token"],
-        "reservation_id": receipt["reservation_id"],
-        "old_machine": receipt["old_machine"],
-        "timestamp": receipt["timestamp"],
-    }
-
-
-def _validate_supersession_receipt(
-    task: TaskRecord, requested_attempt_id: str, receipt: dict[str, Any] | None = None
-) -> dict[str, Any] | None:
-    """Return a valid replay receipt for the requested old Attempt, if present."""
-    receipt = receipt if receipt is not None else task.attempt_control.get("last_supersession")
-    if receipt is None:
-        return None
-    if not isinstance(receipt, dict):
-        raise ValueError("Task has a malformed attempt supersession receipt.")
-    if receipt.get("attempt_id") != requested_attempt_id:
-        return None
-    required = {
-        "operation_id",
-        "task_id",
-        "operator_machine",
-        "timestamp",
-        "source_task_revision",
-        "old_machine",
-        "attempt_id",
-        "attempt_number",
-        "fencing_token",
-        "reservation_id",
-        "last_observation",
-        "observation_uncertain",
-        "duplicate_risk_acknowledged",
-        "terminate_old_process",
-    }
-    if not required.issubset(receipt):
-        raise ValueError("Task has a malformed attempt supersession receipt.")
-    if (
-        receipt.get("task_id") != task.task_id
-        or receipt.get("attempt_id") != requested_attempt_id
-        or type(receipt.get("source_task_revision")) is not int
-        or receipt["source_task_revision"] < 0
-        or type(receipt.get("attempt_number")) is not int
-        or receipt["attempt_number"] < 1
-        or type(receipt.get("fencing_token")) is not int
-        or receipt["fencing_token"] < 1
-        or type(receipt.get("observation_uncertain")) is not bool
-        or receipt.get("duplicate_risk_acknowledged") is not True
-        or receipt.get("terminate_old_process") is not False
-        or not isinstance(receipt.get("last_observation"), dict)
-        or not isinstance(receipt.get("timestamp"), str)
-        or not receipt["timestamp"]
-    ):
-        raise ValueError("Task has a malformed attempt supersession receipt.")
-    try:
-        validate_identifier(receipt["operation_id"], "supersession operation_id")
-        validate_identifier(receipt["operator_machine"], "supersession operator machine")
-        validate_identifier(receipt["old_machine"], "supersession old machine")
-        validate_identifier(receipt["reservation_id"], "supersession reservation_id")
-    except (TypeError, ValueError) as exc:
-        raise ValueError("Task has a malformed attempt supersession receipt.") from exc
-    if receipt["operation_id"] != _supersession_operation_id(
-        task.task_id,
-        requested_attempt_id,
-        receipt["fencing_token"],
-        receipt["source_task_revision"],
-    ):
-        raise ValueError("Task has a conflicting attempt supersession operation ID.")
-    return receipt
 
 
 def _validate_active_supersession(
@@ -521,9 +437,9 @@ def _validate_active_supersession(
     return claim, current_number, token
 
 
-def _project_supersession_annotation(cfg: RootConfig, receipt: dict[str, Any]) -> None:
+def _project_supersession_annotation(cfg: RootConfig, task_id: str, receipt: dict[str, Any]) -> None:
     """Atomically add only the matching ownership annotation to historical truth."""
-    path = attempt_path(cfg.shared_root, receipt["task_id"], receipt["attempt_number"])
+    path = attempt_path(cfg.shared_root, task_id, receipt["attempt_number"])
     try:
         stored = read_json(path)
     except FileNotFoundError as exc:
@@ -532,26 +448,10 @@ def _project_supersession_annotation(cfg: RootConfig, receipt: dict[str, Any]) -
         attempt = AttemptRecord.from_dict(stored)
     except (KeyError, TypeError, ValueError, AttributeError) as exc:
         raise ValueError("historical Attempt is malformed; cannot repair supersession evidence.") from exc
-    if (
-        attempt.task_id != receipt["task_id"]
-        or attempt.attempt_id != receipt["attempt_id"]
-        or attempt.attempt_number != receipt["attempt_number"]
-        or attempt.current_fencing_token != receipt["fencing_token"]
-        or attempt.machine_name != receipt["old_machine"]
-        or attempt.reservation_id != receipt["reservation_id"]
-    ):
-        raise ValueError("historical Attempt identity conflicts with the supersession receipt.")
-    if not isinstance(attempt.authorization, dict):
-        raise ValueError("historical Attempt authorization evidence is malformed.")
-    annotation = _supersession_annotation(receipt)
-    existing = attempt.authorization.get("ownership_superseded")
-    if existing is not None:
-        if existing != annotation:
-            raise ValueError("historical Attempt has conflicting supersession evidence.")
-        if attempt.authorization.get("supersession_receipt") == receipt:
-            return
+    if has_supersession_annotation(attempt, task_id, receipt):
+        return
     attempt.authorization["supersession_receipt"] = dict(receipt)
-    attempt.authorization["ownership_superseded"] = annotation
+    attempt.authorization["ownership_superseded"] = supersession_annotation(receipt)
     if not isinstance(attempt.meta, dict) or type(attempt.meta.get("revision")) is not int:
         raise ValueError("historical Attempt metadata is malformed.")
     attempt.meta["revision"] += 1
@@ -562,53 +462,9 @@ def _project_supersession_annotation(cfg: RootConfig, receipt: dict[str, Any]) -
 
 def _emit_supersession_event(cfg: RootConfig, receipt: dict[str, Any]) -> None:
     """Publish one deterministic audit event and repair it idempotently on replay."""
-    timestamp = receipt["timestamp"]
-    if (
-        len(timestamp) < 10
-        or timestamp[4] != "-"
-        or timestamp[7] != "-"
-        or not timestamp[:4].isdigit()
-        or not timestamp[5:7].isdigit()
-        or not timestamp[8:10].isdigit()
-    ):
-        raise ValueError("supersession receipt timestamp is malformed.")
-    operation_id = receipt["operation_id"]
-    path = shared_paths(cfg.shared_root)["events"] / timestamp[:10] / f"{operation_id}.json"
-    details = {
-        "operation_id": operation_id,
-        "attempt_id": receipt["attempt_id"],
-        "attempt_number": receipt["attempt_number"],
-        "fencing_token": receipt["fencing_token"],
-        "reservation_id": receipt["reservation_id"],
-        "old_machine": receipt["old_machine"],
-        "operator_machine": receipt["operator_machine"],
-        "operator": receipt["operator_machine"],
-        "source_task_revision": receipt["source_task_revision"],
-        "timestamp": timestamp,
-        "duplicate_execution_risk": True,
-        "duplicate_risk_acknowledged": True,
-        "terminate_old_process": False,
-    }
-    try:
-        existing = read_json(path)
-    except FileNotFoundError:
-        existing = None
-    if existing is not None:
-        if (
-            existing.get("event_type") != "attempt_superseded_by_retry"
-            or existing.get("task_id") != receipt["task_id"]
-            or existing.get("details") != details
-        ):
-            raise ValueError("supersession audit event conflicts with the committed receipt.")
+    path, event, exists = inspect_supersession_event(cfg.shared_root, receipt)
+    if exists:
         return
-    event = {
-        "event_id": operation_id,
-        "event_type": "attempt_superseded_by_retry",
-        "task_id": receipt["task_id"],
-        "machine_name": receipt["operator_machine"],
-        "timestamp": timestamp,
-        "details": details,
-    }
     if atomic_replace(path, event) is None:
         raise OSError("supersession audit event durability is unknown.")
 
@@ -624,11 +480,15 @@ def _retry_superseded_attempt(cfg: RootConfig, task_id: str, requested_attempt_i
 
         with authority_locks(cfg, initial):
             task = load_task(cfg, task_id)
-            receipt = _validate_supersession_receipt(task, requested_attempt_id)
+            saved = task.attempt_control.get("last_supersession")
+            receipt = resolve_supersession_receipt(cfg.shared_root, task_id, requested_attempt_id, saved)
             if receipt is None:
                 from ..runtime.terminal_evidence import canonical_attempt_number
 
-                number = canonical_attempt_number(task_id, requested_attempt_id)
+                # A renamed Task retains the original Attempt IDs. The numbered
+                # file is only a locator until its receipt is bound to this Task.
+                owner, _, _ = requested_attempt_id.rpartition("-attempt-")
+                number = canonical_attempt_number(owner, requested_attempt_id)
                 if number is not None:
                     try:
                         historical = AttemptRecord.from_dict(read_json(attempt_path(cfg.shared_root, task_id, number)))
@@ -637,12 +497,14 @@ def _retry_superseded_attempt(cfg: RootConfig, task_id: str, requested_attempt_i
                     if historical is not None and historical.attempt_id == requested_attempt_id:
                         saved = historical.authorization.get("supersession_receipt")
                         if isinstance(saved, dict):
-                            receipt = _validate_supersession_receipt(task, requested_attempt_id, saved)
+                            receipt = resolve_supersession_receipt(
+                                cfg.shared_root, task_id, requested_attempt_id, saved
+                            )
             active_claim = task.claim_control.get("active_claim")
             if receipt is not None:
                 if isinstance(active_claim, dict) and active_claim.get("attempt_id") == requested_attempt_id:
                     raise ValueError("Task supersession receipt conflicts with an active claim for the same Attempt.")
-                _project_supersession_annotation(cfg, receipt)
+                _project_supersession_annotation(cfg, task_id, receipt)
                 _emit_supersession_event(cfg, receipt)
                 task.attempt_control["last_supersession"] = receipt
                 return task
@@ -652,7 +514,8 @@ def _retry_superseded_attempt(cfg: RootConfig, task_id: str, requested_attempt_i
             if isinstance(previous, dict):
                 # Preserve the previous operation at its immutable Attempt
                 # locator before replacing the bounded current Task receipt.
-                _project_supersession_annotation(cfg, previous)
+                resolve_supersession_receipt(cfg.shared_root, task_id, previous["attempt_id"], previous)
+                _project_supersession_annotation(cfg, task_id, previous)
                 _emit_supersession_event(cfg, previous)
             current_number = task.attempt_control.get("current_attempt_number")
             if type(current_number) is not int or current_number < 1:
@@ -701,7 +564,7 @@ def _retry_superseded_attempt(cfg: RootConfig, task_id: str, requested_attempt_i
             current = rechecked
             claim = task.claim_control["active_claim"]
             timestamp = utc_now()
-            operation_id = _supersession_operation_id(task_id, requested_attempt_id, fencing_token, source_revision)
+            operation_id = supersession_operation_id(task_id, requested_attempt_id, fencing_token, source_revision)
             receipt = {
                 "operation_id": operation_id,
                 "task_id": task_id,
@@ -763,7 +626,7 @@ def _retry_superseded_attempt(cfg: RootConfig, task_id: str, requested_attempt_i
                 is_committed = True
             commit_ready_publication(cfg, task)
             retire_previous_ready_generation(cfg, old_generation, task)
-            _project_supersession_annotation(cfg, receipt)
+            _project_supersession_annotation(cfg, task_id, receipt)
             _emit_supersession_event(cfg, receipt)
             return task
     finally:

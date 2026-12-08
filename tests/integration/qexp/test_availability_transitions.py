@@ -271,6 +271,10 @@ def test_reconcile_continues_when_enumerated_operation_is_archived_before_read(
 
     monkeypatch.setattr(availability_runtime, "read_json", archive_before_read)
 
+    # Enumerate this bounded page before the injected concurrent archive.
+    paths = list(availability_runtime.iter_active_operation_paths(cfg, "availability", cursor={}))
+    assert completed_active in paths
+    monkeypatch.setattr(availability_runtime, "iter_active_operation_paths", lambda *args, **kwargs: sorted(paths))
     reconciled = availability_runtime.reconcile_availability_operations(cfg)
 
     assert has_archived is True

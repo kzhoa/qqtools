@@ -3187,3 +3187,20 @@ the affected Task in `failed`.
 When the Task index is rebuilding, `ps` reports partial counts if the directory
 scan reaches its budget. Group wait requires a complete selection and returns
 exit 6 if its fallback scan cannot establish membership within budget.
+
+### Offline migration inspection
+
+The 1.3.36 schema 6 maintenance candidate exposes `project drain PATH` and
+`admin migrate-preflight PATH`. The target exposes `admin migrate PATH --dry-run`.
+The target retains its migration state, phase, renames, blocker and exit codes.
+Both inspections return ordered checks with category, machine or Project scope,
+status, reason and details. Blocked checks count failures and retain bounded
+examples. Dependent checks report `not_checked` and the failed prerequisite.
+Local drain reports separate GPU and CPU reservation lanes and recovery evidence,
+including representative identities and inspection completeness.
+
+An initial ready inventory precedes rebuild and verification. Apply repeats
+the checks under the schema lock. A blocked fenced migration reports its
+verified phase and the target resume command. Keep machines drained and storage
+exclusive until completion. Converter scan progress goes to stderr, leaving one
+final JSON result on stdout. See the [upgrade procedure](qexp_upgrade_guide.md#offline-task-id-migration-in-140).

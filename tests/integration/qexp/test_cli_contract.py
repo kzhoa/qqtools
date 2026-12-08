@@ -1051,3 +1051,36 @@ def test_unregistered_machine_submits_without_activation_then_enrolls(tmp_path, 
     assert not registration.exists()
     assert main([*args, "project", "register", str(root), "--format=json"]) == 0
     assert read_json(registration)["registration"]["version"] == 1
+
+
+@pytest.mark.parametrize(
+    "damage", ["missing", "conflicting_annotation", "conflicting_receipt", "numeric_acknowledgement"]
+)
+def test_supersession_replay_repairs_only_missing_evidence(tmp_path, damage):
+    from qqtools.plugins.qexp.commands.task import retry
+
+    cfg = init_shared_root(tmp_path / ".qexp", "host", runtime_root=tmp_path / "rt")
+    task = submit(cfg, ["true"])
+    attempt = claim_task(cfg, task.task_id, [0])
+    assert authorize_launch(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token)
+    retry(cfg, task.task_id, supersede_attempt=attempt.attempt_id)
+    path = attempt_path(cfg.shared_root, task.task_id, attempt.attempt_number)
+    original = read_json(path)["attempt"]["authorization"]
+    record = read_json(path)
+    evidence = record["attempt"]["authorization"]
+    if damage == "missing":
+        del evidence["ownership_superseded"]
+        del evidence["supersession_receipt"]
+    elif damage == "numeric_acknowledgement":
+        evidence["supersession_receipt"]["duplicate_risk_acknowledged"] = 1
+    else:
+        field = "ownership_superseded" if damage == "conflicting_annotation" else "supersession_receipt"
+        evidence[field]["operation_id"] = "conflict"
+    atomic_replace(path, record)
+    if damage == "missing":
+        retry(cfg, task.task_id, supersede_attempt=attempt.attempt_id)
+        assert read_json(path)["attempt"]["authorization"] == original
+    else:
+        with pytest.raises(ValueError, match="conflicting"):
+            retry(cfg, task.task_id, supersede_attempt=attempt.attempt_id)
+        assert read_json(path) == record

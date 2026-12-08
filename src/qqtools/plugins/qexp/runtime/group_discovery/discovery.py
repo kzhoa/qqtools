@@ -408,16 +408,17 @@ class GroupDiscoveryService:
         if self._coverage is None:
             raise RuntimeError("coverage is unavailable")
         try:
-            self._coverage.advance(max_members=_COVERAGE_ADVANCE_MEMBERS)
+            status = self._coverage.advance(max_members=_COVERAGE_ADVANCE_MEMBERS)
         except Exception as exc:
             return self._record_error(f"coverage advance failed: {type(exc).__name__}: {exc}")
-        status = self._coverage_status()
-        complete = bool(_status_field(status, "is_complete", False))
-        if complete and self._diagnostic_state not in {"error", "ambiguous"}:
+        self._last_prefix, self._last_tail = status.prefix, status.tail
+        if status.is_complete and self._diagnostic_state not in {"error", "ambiguous"}:
             self._phase = "ready"
             return self._remember_status("complete", None, status)
-        self._phase = "blocked"
-        reason = _status_field(status, "reason") or "membership_coverage_incomplete_without_source_debt"
+        if status.advanced and status.prefix < status.tail and status.reason is None:
+            self._phase = "coverage"
+            return self._remember_status("progressed", None, status)
+        reason = status.reason or "membership_coverage_incomplete_without_source_debt"
         return self._record_error(str(reason))
 
     def _load_active(self) -> None:

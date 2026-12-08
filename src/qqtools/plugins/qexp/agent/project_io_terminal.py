@@ -13,26 +13,31 @@ from ..runtime.authority_lock import authority_locks
 from ..runtime.paths import attempt_path
 from ..runtime.records import AttemptRecord, TaskRecord, utc_now
 from ..runtime.store import atomic_replace
+from ..runtime.supersession import has_supersession_annotation, resolve_supersession_receipt
 from ..runtime.tasks import load_task
 from ..runtime.terminal_evidence import load_settled_terminal_attempt
 
 
-def _has_superseded_ownership(task: TaskRecord, attempt: AttemptRecord) -> bool:
+def _has_superseded_ownership(cfg: RootConfig, task: TaskRecord, attempt: AttemptRecord) -> bool:
     """Prove historical ownership from the committed operation, never age."""
     receipt = task.attempt_control.get("last_supersession")
-    if not isinstance(receipt, dict) or receipt.get("attempt_id") != attempt.attempt_id:
+    has_task_receipt = isinstance(receipt, dict) and receipt.get("attempt_id") == attempt.attempt_id
+    if not has_task_receipt:
+        if not isinstance(attempt.authorization, dict):
+            return False
         receipt = attempt.authorization.get("supersession_receipt")
+    try:
+        receipt = resolve_supersession_receipt(cfg.shared_root, task.task_id, attempt.attempt_id, receipt)
+        if receipt is None:
+            return False
+        # Task-first commit can precede the annotation. Conflicting evidence
+        # cannot establish detached ownership even in that crash window.
+        if not has_supersession_annotation(attempt, task.task_id, receipt) and not has_task_receipt:
+            return False
+    except ValueError:
+        return False
     return (
-        isinstance(receipt, dict)
-        and receipt.get("task_id") == task.task_id == attempt.task_id
-        and receipt.get("attempt_id") == attempt.attempt_id
-        and receipt.get("attempt_number") == attempt.attempt_number
-        and receipt.get("fencing_token") == attempt.current_fencing_token
-        and receipt.get("old_machine") == attempt.machine_name
-        and receipt.get("reservation_id") == attempt.reservation_id
-        and receipt.get("terminate_old_process") is False
-        and receipt.get("duplicate_risk_acknowledged") is True
-        and task.attempt_control.get("current_attempt_id") != attempt.attempt_id
+        task.attempt_control.get("current_attempt_id") != attempt.attempt_id
         and (task.claim_control.get("active_claim") or {}).get("attempt_id") != attempt.attempt_id
         and task.claim_control.get("fencing_epoch", 0) > attempt.current_fencing_token
     )
@@ -124,7 +129,7 @@ def observe_project_io_terminal_state(
 
         task_phase = task.state.get("projection")
         attempt_phase = attempt.phase
-        if _has_superseded_ownership(task, attempt) and attempt_phase in {"starting", "running"}:
+        if _has_superseded_ownership(cfg, task, attempt) and attempt_phase in {"starting", "running"}:
             observed = evidence("historical_current", None, task, attempt, attempt_digest)
             observed["cancel_requested"] = False
             return observed
@@ -316,7 +321,7 @@ def publish_project_io_terminal_transition(
             and task.control.get("termination_result") == termination_result
             and task.control.get("project_io_publication_id") == request_id
         )
-        if _has_superseded_ownership(task, attempt):
+        if _has_superseded_ownership(cfg, task, attempt):
             if target_attempt_matches:
                 return evidence("historical_already_committed", None, task, attempt, attempt_digest)
             if (

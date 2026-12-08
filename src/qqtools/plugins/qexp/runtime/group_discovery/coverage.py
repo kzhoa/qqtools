@@ -61,6 +61,7 @@ class CoverageStatus:
     tail: int
     is_complete: bool
     reason: str | None
+    advanced: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -283,11 +284,10 @@ class GroupCoverage:
             candidate += 1
             checked += 1
 
-        original_prefix = self._read_state(identity)[0]
-        if prefix != original_prefix:
+        if checked:
             self._write_state(identity, prefix, None)
         reason = "pending_submission" if pending else None
-        return CoverageStatus(prefix, tail, prefix >= tail and reason is None, reason)
+        return CoverageStatus(prefix, tail, prefix >= tail and reason is None, reason, advanced=checked)
 
     def _publish_locked(self, source: Any, max_members: int) -> PublicationStep:
         identity = self._require_bound_identity()

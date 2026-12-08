@@ -974,6 +974,7 @@ def dispatch_local(
         )
 
     if handler == "admin_migrate":
+        from ..migration_inspection import RECORD_ERRORS, MigrationInspection
         from ..task_id_migration import migrate as run_offline_migration
 
         project_path = Path(args.path)
@@ -989,24 +990,51 @@ def dispatch_local(
         presentation: dict[str, object] = {}
         if runtime_root_arg is not None:
             presentation["machine_runtime_root"] = str(runtime_root_arg)
+        report = MigrationInspection(progress=lambda line: print(line, file=sys.stderr, flush=True))
+        command = ["qexp"]
+        if runtime_root_arg is not None:
+            command.extend(["--machine-runtime-root", str(runtime_root_arg)])
+        cli = list(command)
+        command.extend(["admin", "migrate", str(project_path)])
         try:
-            result = run_offline_migration(
-                project=project_path,
-                machine_runtime_root=machine_runtime_root,
-                dry_run=dry_run,
-                exclusive_storage=exclusive_storage,
-                machines_drained=machines_drained,
+            with report.observing():
+                result = run_offline_migration(
+                    project=project_path,
+                    machine_runtime_root=machine_runtime_root,
+                    dry_run=dry_run,
+                    exclusive_storage=exclusive_storage,
+                    machines_drained=machines_drained,
+                    report=report,
+                )
+        except RECORD_ERRORS as exc:
+            if report.failure is None:
+                category = "admission" if "admission" not in report.checks else "cutover"
+                report.blocked(category, exc)
+            next_action = (
+                f"Keep storage exclusive and machines drained. Resolve the blocker and resume with the target converter: "
+                f"{shlex.join(command)} --exclusive-storage --machines-drained"
+                if report.phase
+                else f"Resolve the reported blockers and rerun {shlex.join(command)} --dry-run"
             )
-        except (OSError, KeyError, RuntimeError, ValueError) as exc:
             payload = {
                 "project": str(project_path),
                 "dry_run": dry_run,
                 "state": "blocked",
                 "blocker": str(exc),
                 "renames": None,
-                "phase": None,
+                "phase": report.phase,
+                "checks": report.results(str(exc)),
+                "next_action": next_action,
             }
             return CommandOutcome(1, CliOutput(OutputKind.OFFLINE_MIGRATION, payload, presentation))
+        apply_command = shlex.join([*command, "--exclusive-storage", "--machines-drained"])
+        next_actions = {
+            "ready": apply_command,
+            "interrupted": apply_command,
+            "current": shlex.join([*cli, "ps", "-p", str(project_path)]),
+            "completed": f"restore storage access, then run {shlex.join([*cli, 'project', 'register', str(project_path)])} "
+            f"(or {shlex.join([*cli, 'project', 'enable', str(project_path)])})",
+        }
         payload = {
             "project": str(project_path),
             "dry_run": dry_run,
@@ -1014,6 +1042,12 @@ def dispatch_local(
             "blocker": None,
             "renames": result.get("renames"),
             "phase": result.get("phase"),
+            "next_action": next_actions[result["state"]],
+            "checks": report.results(
+                "Requires rebuild after the exclusive migration fence"
+                if result["state"] == "ready"
+                else f"Outside the {result['state']} migration phase"
+            ),
         }
         return CommandOutcome(0, CliOutput(OutputKind.OFFLINE_MIGRATION, payload, presentation))
 

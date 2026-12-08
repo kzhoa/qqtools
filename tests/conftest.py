@@ -15,7 +15,7 @@ import pytest
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 SRC_ROOT = PROJECT_ROOT / "src"
-SYSTEM_TEST_TMP_ROOT = Path("/tmp")
+SYSTEM_TEST_TMP_ROOT = Path(os.environ.get("TMPDIR") or "/tmp").resolve()
 FALLBACK_TEST_TMP_ROOT = PROJECT_ROOT / "tmp"
 PRESERVE_TEST_ARTIFACTS_ENV = "QQTOOLS_PRESERVE_TEST_ARTIFACTS"
 TEST_TMUX_BASE_ENV = "QQTOOLS_TEST_TMUX_BASE"
@@ -417,7 +417,7 @@ def _configure_temp_root_for_session(request):
     original_temporary_directory = tempfile.TemporaryDirectory
     tmp_root_str = str(TMP_ROOT)
 
-    # Keep tempfile-based APIs under /tmp when usable, with project-local ./tmp as fallback.
+    # Keep tempfile-based APIs under the selected session root.
     tempfile.tempdir = tmp_root_str
     os.environ["TMPDIR"] = tmp_root_str
     os.environ["TMP"] = tmp_root_str

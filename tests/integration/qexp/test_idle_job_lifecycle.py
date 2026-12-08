@@ -424,6 +424,8 @@ def test_terminal_instances_from_previous_boot_are_pruned(tmp_path, monkeypatch)
             for filename, envelope in (("intent.json", "idle_job_intent"), ("exit.json", "idle_job_exit")):
                 value = read_json(instance / filename)
                 value[envelope]["boot_id"] = previous_boot
+                if filename == "exit.json":
+                    value[envelope]["exited_at"] = "2000-01-01T00:00:00Z"
                 atomic_replace(instance / filename, value)
         for _ in range(5):
             assert supervisor.tick(demand="idle", gpu_policy=POLICY)["state"] == "backoff"

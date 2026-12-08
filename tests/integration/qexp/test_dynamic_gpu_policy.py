@@ -128,11 +128,16 @@ def test_running_agent_applies_policy_without_pid_change(tmp_path, monkeypatch) 
 
 
 def test_startup_retains_actionable_missing_gpu_warning(tmp_path, monkeypatch) -> None:
+    from qqtools.plugins.qexp import gpu_policy
     from qqtools.plugins.qexp.agent.context import MachineRuntime
     from qqtools.plugins.qexp.agent.lifecycle import get_machine_agent_status, start_machine_agent, stop_machine_agent
     from qqtools.plugins.qexp.agent.setup import initialize_machine
     from qqtools.plugins.qexp.gpu_policy import set_gpu_policy, show_gpu_policy
 
+    # The parent's pre-start discovery can already produce the same warning reason.
+    monkeypatch.setattr(
+        gpu_policy, "discover_gpu_inventory", lambda: gpu_policy.GpuDiscovery((0, 1, 2, 3), "available", None)
+    )
     monkeypatch.delenv("QEXP_VISIBLE_GPUS", raising=False)
     runtime = MachineRuntime(tmp_path / "machine")
     initialize_machine(runtime, "gpu-1")
@@ -142,13 +147,14 @@ def test_startup_retains_actionable_missing_gpu_warning(tmp_path, monkeypatch) -
         deadline = time.monotonic() + 5
         status = get_machine_agent_status(runtime)
         while (
-            not any(item.get("reason") == "configured_gpu_ids_not_discovered" for item in status.get("warnings", ()))
+            not (status["gpu_policy"]["agent_running"] and status["gpu_policy"]["discovered_gpu_ids"] == [0, 1])
             and time.monotonic() < deadline
         ):
             time.sleep(0.05)
             status = get_machine_agent_status(runtime)
 
         warning = next(item for item in status["warnings"] if item["reason"] == "configured_gpu_ids_not_discovered")
+        assert warning["discovered_gpu_ids"] == [0, 1]
         assert warning["undiscovered_configured_gpu_ids"] == [12]
         assert "--visible 1" in "\n".join(warning["repair_commands"])
         shown = show_gpu_policy(runtime)

@@ -451,10 +451,17 @@ def test_progress_scan_reaches_directory_tail_across_65_binding_evictions(tmp_pa
     names = directory_names()
     selected = context_root / names[-1]
     task_id = selected.name.removesuffix("-attempt-1.json")
-    selected.unlink()
+    # Keep the selected directory entry in place, including on insertion-ordered
+    # filesystems where replacing its inode would move it to the front.
+    reserved = context_root.with_name(context_root.name + "-reserved")
+    context_root.rename(reserved)
     cfg, binding, _task, attempt, _context, context_path, _mailbox, shared = _case(
         tmp_path, runtime, "project", version, task_id=task_id
     )
+    (reserved / selected.name).write_bytes(context_path.read_bytes())
+    context_path.unlink()
+    context_root.rmdir()
+    reserved.rename(context_root)
     names = directory_names()
     assert context_path == selected
     assert names.index(context_path.name) >= 16, names

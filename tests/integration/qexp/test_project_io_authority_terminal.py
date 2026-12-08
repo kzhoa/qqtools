@@ -815,14 +815,16 @@ def test_cross_epoch_terminal_intent_without_committed_marker_cannot_publish(tmp
     try:
         assert not restarted.resolve_stale_authority_terminal_publish(request.request_id, request)
         deadline = time.monotonic() + 5
-        result = None
+        # poll can archive a completed stale result in the same pass that reaps its worker.
         while time.monotonic() < deadline:
             restarted.poll()
-            result = restarted.load_result(request.request_id)
-            if result is not None:
+            receipt = restarted._find_resolution(request.request_id, request)
+            if receipt is not None:
                 break
             time.sleep(0.02)
-        assert result is not None
+        assert receipt is not None
+        resolution, result = receipt
+        assert resolution == "stale" and result is not None
         assert result.status == "completed"
         assert result.evidence["outcome"] == "stale"
         assert task_file.read_bytes() == original_task

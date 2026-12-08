@@ -1,0 +1,831 @@
+diff --git a/src/qqtools/plugins/qexp/agent/context.py b/src/qqtools/plugins/qexp/agent/context.py
+index f07993c9..c07119e6 100644
+--- a/src/qqtools/plugins/qexp/agent/context.py
++++ b/src/qqtools/plugins/qexp/agent/context.py
+@@ -1097,7 +1097,12 @@ class MachineRuntime:
+         return blockers
+
+     def iter_recovery_blockers(
+-        self, binding: ProjectBinding, *, should_use_capture: bool = False, read_only: bool = False
++        self,
++        binding: ProjectBinding,
++        *,
++        should_use_capture: bool = False,
++        read_only: bool = False,
++        inspect_ledger: bool = True,
+     ) -> Iterator[str]:
+         """Retain local, imported and incomplete-migration recovery obligations."""
+         from ..runtime.responsibility import responsibility_root
+@@ -1170,6 +1175,8 @@ class MachineRuntime:
+                             yield f"{prefix}{directory}:{path.stem}"
+                 except OSError:
+                     yield f"{prefix}{directory}:unavailable"
++        if not inspect_ledger:
++            return
+         membership = responsibility_root(paths["root"])
+         if is_path_present(membership):
+             try:
+@@ -1189,7 +1196,9 @@ class MachineRuntime:
+             return "superseded"
+         if binding.enabled:
+             return "enabled"
+-        return "draining" if self.binding_blockers(binding, read_only=runtime_id is not None) else "disabled"
++        from ..bridge_maintenance import binding_label, local_state
++
++        return binding_label(local_state(self, binding))
+
+     def load_cursor(self) -> str | None:
+         if not self.paths["cursor"].exists():
+diff --git a/src/qqtools/plugins/qexp/agent/helpers.py b/src/qqtools/plugins/qexp/agent/helpers.py
+index d7372c29..8b359437 100644
+--- a/src/qqtools/plugins/qexp/agent/helpers.py
++++ b/src/qqtools/plugins/qexp/agent/helpers.py
+@@ -132,41 +132,41 @@ def _unregistered_partitions_settled(runtime: MachineRuntime, bindings) -> bool:
+     return _observe_unregistered_partitions(runtime, bindings) == "clear"
+
+
+-def _machine_only_recovery_complete(
++def _machine_only_recovery_blocker(
+     runtime: MachineRuntime,
+     bindings: list[ProjectBinding] | tuple[ProjectBinding, ...],
+     *,
+-    partition_observation: str | None = None,
+-) -> bool:
+-    """Prove local ownership settlement without requiring daemon service lanes to retire."""
++    partition_observation: str,
++) -> str | None:
++    """Name the outstanding prerequisite observed during the machine-only cycle."""
+     if any(binding.enabled for binding in bindings):
+-        return False
+-    if (
+-        runtime.pending_launch_handoffs
+-        or runtime.upgrade_discovery_unknown
+-        or runtime.upgrade_idle_blocked_projects
+-        or runtime.recovery_enrollment_pending_projects
+-        or runtime.maintenance_retry_idle_blocked_projects
++        return "enabled_project"
++    for reason, pending in (
++        ("pending_launch_handoffs", runtime.pending_launch_handoffs),
++        ("upgrade_discovery_unknown", runtime.upgrade_discovery_unknown),
++        ("upgrade_pending", runtime.upgrade_idle_blocked_projects),
++        ("recovery_enrollment_pending", runtime.recovery_enrollment_pending_projects),
++        ("maintenance_retry_pending", runtime.maintenance_retry_idle_blocked_projects),
+     ):
+-        return False
++        if pending:
++            return reason
+     try:
+         executor = getattr(runtime, "project_io_executor", None)
+         if executor is not None and executor.status_view().get("envelope") != "healthy":
+-            return False
++            return "project_io_reconciliation_pending"
+         snapshot = reservation_snapshot(runtime.root)
+         if snapshot.active or snapshot.provisional:
+-            return False
+-        if partition_observation is None:
+-            partition_observation = _observe_unregistered_partitions(runtime, bindings)
++            return "reservations_pending"
+         if partition_observation != "clear":
+-            return False
++            return "partition_inspection_" + partition_observation
+         for binding in bindings:
+             with closing(runtime.iter_recovery_blockers(binding, should_use_capture=True)) as blockers:
+-                if next(blockers, None) is not None:
+-                    return False
+-    except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+-        return False
+-    return True
++                blocker = next(blockers, None)
++                if blocker is not None:
++                    return f"{binding.project_id}:{blocker}"
++    except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
++        return f"local_recovery_unavailable: {exc}"
++    return None
+
+
+ def _active_machine_identity(runtime: MachineRuntime) -> tuple[int, str, int] | None:
+@@ -214,6 +214,7 @@ def _publish_process_status(
+     inventory_revision: int | None = None,
+     reconciled_project_ids: list[str] | None = None,
+     ready: bool | None = None,
++    readiness_reason: str | None = None,
+     stop_reason: str | None = None,
+     diagnostic_startup_sequence: int | None = None,
+     diagnostic_log_path: str | None = None,
+@@ -238,6 +239,7 @@ def _publish_process_status(
+         "inventory_revision": inventory_revision,
+         "reconciled_project_ids": reconciled_project_ids,
+         "ready": ready,
++        "readiness_reason": readiness_reason,
+         "stop_reason": stop_reason,
+         "diagnostic_startup_sequence": diagnostic_startup_sequence,
+         "diagnostic_log_path": diagnostic_log_path,
+diff --git a/src/qqtools/plugins/qexp/agent/inventory.py b/src/qqtools/plugins/qexp/agent/inventory.py
+index d1b07e9c..5b7febd5 100644
+--- a/src/qqtools/plugins/qexp/agent/inventory.py
++++ b/src/qqtools/plugins/qexp/agent/inventory.py
+@@ -379,7 +379,9 @@ def inventory_status(runtime: Any) -> dict[str, Any]:
+         elif binding.enabled:
+             state = "registered"
+         else:
+-            state = "disabled"
++            from ..bridge_maintenance import binding_label, local_state
++
++            state = binding_label(local_state(machine_runtime, binding))
+         item: dict[str, Any] = {
+             **entry.to_dict(),
+             "status": state,
+diff --git a/src/qqtools/plugins/qexp/agent/lifecycle.py b/src/qqtools/plugins/qexp/agent/lifecycle.py
+index b744e8c..0c30cb5 100644
+--- a/src/qqtools/plugins/qexp/agent/lifecycle.py
++++ b/src/qqtools/plugins/qexp/agent/lifecycle.py
+@@ -102,7 +102,7 @@ from .dispatch_loop import dispatch_machine_cycle
+ from .helpers import (
+     _active_machine_identity,
+     _consume_first_registered_binding,
+-    _machine_only_recovery_complete,
++    _machine_only_recovery_blocker,
+     _observe_unregistered_partitions,
+     _pid_start_time_ticks,
+     _publish_process_status,
+@@ -184,12 +184,19 @@ def get_machine_agent_status(
+         project_io_isolation = ProjectIOExecutor(machine_runtime).status_view()
+     except Exception:
+         project_io_isolation = ProjectIOExecutor._unknown_status()
++    from ..runtime.worker_lock_wait import current_lock_waits
++
++    lock_waits = current_lock_waits(machine_runtime.paths)
++    if lock_waits:
++        project_io_isolation["lock_waits"] = lock_waits
++    waiting_projects = {item["project_id"] for item in lock_waits}
++    inspectable = [binding for binding in bindings if binding.project_id not in waiting_projects]
+     try:
+-        upgrade = inspect_registered_upgrades(machine_runtime, bindings=bindings, runtime_id=runtime_id)
++        upgrade = inspect_registered_upgrades(machine_runtime, bindings=inspectable, runtime_id=runtime_id)
+     except observation_errors:
+         upgrade = inspect_registered_upgrades(machine_runtime, bindings=())
+         upgrade.update(aggregate_state="inaccessible", all_roots_complete=False)
+-    if reconciliation is None:
++    if reconciliation is None or waiting_projects:
+         upgrade.update(aggregate_state="inaccessible", all_roots_complete=False)
+     try:
+         diagnostics = diagnostics_status(
+@@ -218,18 +225,26 @@ def get_machine_agent_status(
+             and inventory_entry is not None
+             and inventory_entry.enabled == binding.enabled
+         )
+-        try:
+-            eligibility = machine_runtime.registration_status(binding, runtime_id=runtime_id)
+-        except observation_errors as exc:
+-            eligibility = {"state": "invalid", "write_eligible": False, "error": str(exc)}
+-        try:
+-            state = machine_runtime.binding_state(binding, runtime_id=runtime_id)
+-        except observation_errors:
++        waiting = binding.project_id in waiting_projects
++        if waiting:
+             state = "unavailable"
+-        try:
+-            group_authority = inspect_group_authority(binding.root_config())
+-        except observation_errors as exc:
+-            group_authority = {"state": "unavailable", "detail": str(exc), "diagnostic_only": True}
++            eligibility = {"state": "unknown", "write_eligible": False}
++            group_authority = {"state": "unavailable", "diagnostic_only": True}
++            enrollment = {"state": "unavailable", "blockers": ["project_io_lock_wait"], "diagnostic_only": True}
++        else:
++            try:
++                eligibility = machine_runtime.registration_status(binding, runtime_id=runtime_id)
++            except observation_errors as exc:
++                eligibility = {"state": "invalid", "write_eligible": False, "error": str(exc)}
++            try:
++                state = machine_runtime.binding_state(binding, runtime_id=runtime_id)
++            except observation_errors:
++                state = "unavailable"
++            try:
++                group_authority = inspect_group_authority(binding.root_config())
++            except observation_errors as exc:
++                group_authority = {"state": "unavailable", "detail": str(exc), "diagnostic_only": True}
++            enrollment = inspect_recovery_admission(machine_runtime, binding, runtime_id=runtime_id)
+         project = {
+             **binding.to_dict(),
+             "effective_enabled": binding.enabled,
+@@ -239,12 +254,14 @@ def get_machine_agent_status(
+             "inventory_revision": inventory_revision,
+             "state": state,
+             "eligibility": eligibility,
+-            "recovery_enrollment": inspect_recovery_admission(machine_runtime, binding, runtime_id=runtime_id),
++            "recovery_enrollment": enrollment,
+             "recovery_capture": inspect_recovery_capture(machine_runtime, binding),
+             "group_authority": group_authority,
+             "write_eligible": eligibility.get("write_eligible", False),
+             "upgrade": upgrades_by_project.get(binding.project_id, {}),
+         }
++        if waiting:
++            project["reason"] = "project_io_lock_wait"
+         if isinstance(pending_replacement, dict) and pending_replacement.get("project_id") == binding.project_id:
+             project["replacement"] = {
+                 "action": "project_registration_replacement",
+@@ -878,17 +895,20 @@ def run_machine_agent_loop(
+                             partition_observation=partition_observation,
+                             use_dispatch_gpu_observation=True,
+                         )
+-                    machine_only_ready = bool(
++                    recovery_blocker = None
++                    machine_only_candidate = bool(
+                         not enabled_project_ids
+                         and agent_config.agent_mode == "daemon"
+                         and cycle_completed
+                         and enablement_view_converged
+                         and policy_revision_acknowledged == policy_revision_requested
+                         and idle_job_supervisor is not None
+-                        and _machine_only_recovery_complete(
++                    )
++                    if machine_only_candidate:
++                        recovery_blocker = _machine_only_recovery_blocker(
+                             machine_runtime, observed_bindings, partition_observation=partition_observation
+                         )
+-                    )
++                    machine_only_ready = machine_only_candidate and recovery_blocker is None
+                     ready = machine_only_ready or bool(
+                         cycle_completed
+                         and enablement_view_converged
+@@ -916,6 +936,7 @@ def run_machine_agent_loop(
+                         inventory_revision=observed_inventory_revision,
+                         reconciled_project_ids=reconciled_project_ids,
+                         ready=ready,
++                        readiness_reason=recovery_blocker,
+                         diagnostic_startup_sequence=startup_sequence,
+                         diagnostic_log_path=str(log_path) if log_path is not None else None,
+                         effective_log_max_bytes=effective_log_max_bytes,
+diff --git a/src/qqtools/plugins/qexp/agent/project_io/controller.py b/src/qqtools/plugins/qexp/agent/project_io/controller.py
+index 8acee82e..9fe02de2 100644
+--- a/src/qqtools/plugins/qexp/agent/project_io/controller.py
++++ b/src/qqtools/plugins/qexp/agent/project_io/controller.py
+@@ -606,7 +606,7 @@ class ProjectIOController:
+             if consumed.status == "completed":
+                 self._upgrade_status[identity] = consumed.evidence
+                 self._service_backoff.pop(key, None)
+-                delay = 1.0
++                delay = 1.0 if current[identity].enabled else 5.0
+                 next_probe = consumed.evidence["next_probe_at"]
+                 if next_probe is not None:
+                     due_at = datetime.fromisoformat(next_probe.replace("Z", "+00:00"))
+@@ -640,7 +640,7 @@ class ProjectIOController:
+         self.runtime.upgrade_registry_revision = registry_revision
+         for identity, binding in current.items():
+             evidence = self._upgrade_status.get(identity)
+-            if (evidence is not None and not evidence["pending"]) or self._upgrade_due.get(
++            if (binding.enabled and evidence is not None and not evidence["pending"]) or self._upgrade_due.get(
+                 identity, 0.0
+             ) > self._monotonic():
+                 continue
+diff --git a/src/qqtools/plugins/qexp/agent/project_io/executor.py b/src/qqtools/plugins/qexp/agent/project_io/executor.py
+index f193683f..c9632a56 100644
+--- a/src/qqtools/plugins/qexp/agent/project_io/executor.py
++++ b/src/qqtools/plugins/qexp/agent/project_io/executor.py
+@@ -203,6 +203,12 @@ class ProjectIOExecutor:
+             raise ValueError("request_id must be a lowercase 32-character hexadecimal ID.")
+         return self.paths[f"project_io_{lane}"] / f"{request_id}.json"
+
++    def _retire_worker_process(self, request_id: str, pid: int) -> None:
++        from ...runtime.worker_lock_wait import clear_worker_wait
++
++        clear_worker_wait(self.paths, request_id, pid)
++        _durable_unlink(self._record_path("processes", request_id))
++
+     def _read_record(self, path: Path, record_type: str) -> dict[str, Any]:
+         self._validate_local_path(path, must_exist=True)
+         return read_json_limited(path, max_bytes=PROJECT_IO_MAX_RECORD_BYTES, record_type=record_type)
+@@ -2354,7 +2360,7 @@ class ProjectIOExecutor:
+                     raise ProjectIOProtocolError("worker-exit recovery policy is missing.")
+                 self._write_record(self._record_path("results", request_id), result.to_dict(), "project_io_result")
+                 results[request_id] = result
+-            _durable_unlink(self._record_path("processes", request_id))
++            self._retire_worker_process(request_id, process.pid)
+             del processes[request_id]
+             self._children.pop(request_id, None)
+         if replay_archives:
+@@ -2467,7 +2473,7 @@ class ProjectIOExecutor:
+                 state = inspect_process_identity(process.pid, process.start_time_ticks)
+                 if state != _PROCESS_ABSENT:
+                     return False
+-                _durable_unlink(self._record_path("processes", request_id))
++                self._retire_worker_process(request_id, process.pid)
+                 self._children.pop(request_id, None)
+             try:
+                 result = self._load_result(request_id)
+@@ -2596,7 +2602,7 @@ class ProjectIOExecutor:
+                 state = inspect_process_identity(process.pid, process.start_time_ticks)
+                 if state != _PROCESS_ABSENT:
+                     return False
+-                _durable_unlink(self._record_path("processes", request_id))
++                self._retire_worker_process(request_id, process.pid)
+                 self._children.pop(request_id, None)
+             try:
+                 result = self._load_result(request_id)
+@@ -2649,7 +2655,7 @@ class ProjectIOExecutor:
+             if process is not None:
+                 if inspect_process_identity(process.pid, process.start_time_ticks) != _PROCESS_ABSENT:
+                     return False
+-                _durable_unlink(self._record_path("processes", request_id))
++                self._retire_worker_process(request_id, process.pid)
+             try:
+                 result = self._load_result(request_id)
+             except FileNotFoundError:
+diff --git a/src/qqtools/plugins/qexp/agent/project_io/worker.py b/src/qqtools/plugins/qexp/agent/project_io/worker.py
+index 340b95fa..9586a5f9 100644
+--- a/src/qqtools/plugins/qexp/agent/project_io/worker.py
++++ b/src/qqtools/plugins/qexp/agent/project_io/worker.py
+@@ -2634,6 +2634,12 @@ def _upgrade_service(
+                 raise _BindingAuthorityChanged
+         write_possible[0] = True
+
++    binding = _current_registry_binding(request, runtime_root)
++    if binding is not None and not binding.enabled:
++        from ...bridge_maintenance import cleanup_pass
++        from ..context import MachineRuntime
++
++        cleanup_pass(MachineRuntime(runtime_root), binding, before_mutation=before_shared_mutation)
+     with fenced_mutations(cfg.shared_root, before_shared_mutation):
+         coordinator = UpgradeCoordinator(cfg)
+         started_at = time.monotonic()
+@@ -2914,7 +2920,9 @@ def _run_takeover_registration(
+             raise _ExecutorEpochFenced
+
+     try:
+-        with _bounded_project_reads(Path(request.canonical_shared_root)):
++        from ...runtime.worker_lock_wait import observe_worker_locks
++
++        with observe_worker_locks(paths, request, process), _bounded_project_reads(Path(request.canonical_shared_root)):
+             evidence = run_takeover_step(root, request.parameters, before_mutation=require_current_epoch)
+     except _ExecutorEpochFenced:
+         status, reason_code, evidence = "fenced", "project_io_executor_epoch_fenced", {}
+@@ -2988,7 +2996,12 @@ def _run(
+         if not epoch.active or epoch.runtime_id != request.runtime_id or request.operation_kind != "scheduler_claim":
+             return 1
+         try:
+-            with _bounded_project_reads(Path(request.canonical_shared_root)):
++            from ...runtime.worker_lock_wait import observe_worker_locks
++
++            with (
++                observe_worker_locks(paths, request, process),
++                _bounded_project_reads(Path(request.canonical_shared_root)),
++            ):
+                 cfg = load_root_config(Path(request.canonical_shared_root), request.parameters["machine_name"])
+                 if epoch.executor_epoch == request.executor_epoch and _claim_binding_is_current(request, root, cfg):
+                     return 1
+@@ -3084,7 +3097,9 @@ def _run(
+     authority_terminal_write_possible = [False]
+     authority_running_write_possible = [False]
+     try:
+-        with _bounded_project_reads(Path(request.canonical_shared_root)):
++        from ...runtime.worker_lock_wait import observe_worker_locks
++
++        with observe_worker_locks(paths, request, process), _bounded_project_reads(Path(request.canonical_shared_root)):
+             activation_mutation = request.operation_kind in {
+                 "activation_consumer_register",
+                 "activation_consumer_ack",
+diff --git a/src/qqtools/plugins/qexp/agent/readiness.py b/src/qqtools/plugins/qexp/agent/readiness.py
+index 3b7a943c..3a3c54e0 100644
+--- a/src/qqtools/plugins/qexp/agent/readiness.py
++++ b/src/qqtools/plugins/qexp/agent/readiness.py
+@@ -369,7 +369,7 @@ def evaluate_readiness(runtime: MachineRuntime | str | Path | None, snapshot: di
+         if project["reason"] is not None:
+             reasons.append(f"{project_id}:{project['reason']}")
+     if not status.get("ready"):
+-        reasons.append("agent_not_ready")
++        reasons.append(status.get("readiness_reason") or "agent_not_ready")
+     # Preserve first-seen order while avoiding repeated generic diagnostics.
+     unique_reasons = list(dict.fromkeys(reasons))
+     return {
+diff --git a/src/qqtools/plugins/qexp/authority.py b/src/qqtools/plugins/qexp/authority.py
+index 7f1110ef..1667da6a 100644
+--- a/src/qqtools/plugins/qexp/authority.py
++++ b/src/qqtools/plugins/qexp/authority.py
+@@ -994,6 +994,59 @@ class AuthoritySupervisor:
+             self._record_diagnostic({"attempt_id": attempt_id}, "terminal_cleanup_unavailable", exc)
+             return request is not None
+
++    def drain_cleanup_request(self, entry: dict) -> CleanupRequest | None:
++        """Replay stored proof, or verify archived ownership before releasing local resources."""
++        saved = CleanupRequest.from_entry(entry)
++        if saved is not None:
++            return saved
++        if entry["stage"] != "active":
++            return None
++        attempt_id = validate_identifier(entry["identity"], "attempt_id")
++        locator = recovery_locator(attempt_id, entry["payload"])
++        task_id = locator["task_id"]
++        if task_id is None:
++            task_id, separator, _ = attempt_id.rpartition("-attempt-")
++            if not separator:
++                return None
++        validate_identifier(task_id, "task_id")
++        number = locator["attempt_number"]
++        if not (self.cfg.shared_root / "tasks" / f"{task_id}.json").exists():
++            return self._cleanup_request(task_id, attempt_id, attempt_number=number)
++        attempt = self._terminal_attempt_for_cleanup(task_id, attempt_id, attempt_number=number)
++        if attempt is None or not writers_are_quiescent(self.cfg.runtime_root, task_id, attempt_id):
++            return None
++        token = attempt.current_fencing_token
++        archive = self.cfg.shared_root / "claims/archive" / task_id / f"{token}.json"
++        try:
++            claim = read_json(archive)["claim_archive"]
++        except FileNotFoundError:
++            return None
++        expected = {"task_id": task_id, "attempt_id": attempt_id, "fencing_token": token}
++        if any(claim.get(key) != value for key, value in expected.items()):
++            raise ValueError(f"Archived claim conflicts with terminal Attempt: {archive}")
++        owner = {
++            "attempt_id": attempt_id,
++            "fencing_token": token,
++            "machine_name": self.cfg.machine_name,
++            "reservation_id": attempt.reservation_id,
++        }
++        if any(claim["claim"].get(key) != value for key, value in owner.items()):
++            raise ValueError(f"Archived claim does not prove local ownership: {archive}")
++        if has_reservation(self.reservation_runtime_root, attempt.reservation_id):
++            for value in reservation_snapshot(self.reservation_runtime_root).reservations:
++                if value.get("reservation_id") != attempt.reservation_id:
++                    continue
++                identity = ReservationIdentity.from_record(value)
++                if (
++                    identity.project_id != self.cfg.runtime_root.name
++                    or identity.task_id != task_id
++                    or identity.attempt_id != attempt_id
++                    or identity.fencing_token != token
++                ):
++                    raise ValueError("Terminal Attempt conflicts with reservation ownership")
++                release_if_matches(self.reservation_runtime_root, identity, "terminal_accounting_reconciliation")
++        return self._cleanup_request(task_id, attempt_id, attempt_number=number)
++
+     def reconcile_terminal_cleanup(self) -> None:
+         """Service one stored responsibility per bucket for an explicit drain retry.
+
+diff --git a/src/qqtools/plugins/qexp/cli/local_handlers.py b/src/qqtools/plugins/qexp/cli/local_handlers.py
+index 14ce97c2..5e6deb45 100644
+--- a/src/qqtools/plugins/qexp/cli/local_handlers.py
++++ b/src/qqtools/plugins/qexp/cli/local_handlers.py
+@@ -94,6 +94,9 @@ LOCAL_HANDLERS = frozenset(
+         "project_binding",
+         "project_enable",
+         "project_disable",
++        "project_drain",
++        "migrate_preflight",
++        "abandon_worker_removal",
+         "project_remove",
+         "resolve",
+         "use",
+@@ -549,6 +552,24 @@ def dispatch_local(
+     """Dispatch a command that does not use ordinary Project selection."""
+     if handler not in LOCAL_HANDLERS:
+         raise ValueError(f"unsupported local handler {handler!r}.")
++    if handler in {"project_drain", "migrate_preflight", "abandon_worker_removal"}:
++        from .. import bridge_maintenance as bridge
++
++        runtime = MachineRuntime(args.machine_runtime_root)
++        try:
++            if handler == "project_drain":
++                result, code = bridge.drain(runtime, args.path, args.wait, args.timeout)
++            elif handler == "migrate_preflight":
++                result, code = bridge.preflight(runtime, args.path)
++            else:
++                from ..commands.worker_removal import abandon_worker_removal
++
++                cfg = bridge._binding(runtime, args.path).root_config()
++                result = {"action": handler, **abandon_worker_removal(cfg, args.group, args.operation_id)}
++                code = 0
++        except bridge.RECORD_ERRORS as exc:
++            raise CliOperationalError(str(exc)) from exc
++        return CommandOutcome(code, CliOutput(OutputKind.PROJECT_OPERATION, result))
+     if handler == "resolve":
+         try:
+             result, exit_code = plumbing_commands.resolve_context(
+@@ -824,6 +845,20 @@ def dispatch_local(
+             raise CliUsageError(str(exc)) from exc
+         except (SetupOperationalError, MachineRuntimeUninitializedError) as exc:
+             raise CliOperationalError(str(exc)) from exc
++        if handler == "project_disable" and result.get("effective_enabled") is False:
++            from ..bridge_maintenance import RECORD_ERRORS, local_state
++
++            try:
++                binding = next(
++                    item for item in runtime.load_registry_uncached()[1] if item.project_id == result["project_id"]
++                )
++                result["drain"] = local_state(runtime, binding)
++                if result["drain"]["state"] != "drained":
++                    result["next_action"] = "Keep the bridge agent running. " + shlex.join(
++                        ["qexp", "project", "drain", str(binding.shared_root), "--wait"]
++                    )
++            except (StopIteration, *RECORD_ERRORS) as exc:
++                result["drain"] = {"state": "unavailable", "reason": str(exc)}
+         exit_code = 0
+         if handler in {"project_enable", "project_disable"} and result.get("status") != "committed":
+             exit_code = 1
+@@ -1028,12 +1063,30 @@ def dispatch_local(
+             output = CliOutput(OutputKind.AGENT_STATUS, {"action": "status", **status})
+         elif handler == "agent_stop":
+             try:
++                from ..bridge_maintenance import RECORD_ERRORS, local_state
++
++                try:
++                    pending = [
++                        obs
++                        for item in runtime.load_registry_uncached()[1]
++                        if any((obs := local_state(runtime, item))["counts"].values()) or not obs["inspection_complete"]
++                    ]
++                except RECORD_ERRORS as exc:
++                    pending = [{"state": "unavailable", "reason": str(exc)}]
++                if pending:
++                    print(
++                        "Stopping pauses exit publication and reservation release: " + json.dumps(pending),
++                        file=sys.stderr,
++                        flush=True,
++                    )
+                 stopped = stop_machine_agent(runtime)
+             except (MachineAgentStopError, MachineRuntimeUninitializedError) as exc:
+                 raise CliOperationalError(str(exc)) from exc
+             status = get_machine_agent_status(runtime)
+             action = "stopped" if stopped else "already_stopped"
+-            output = CliOutput(OutputKind.AGENT_OPERATION, {"action": action, "outcome": action, **status})
++            output = CliOutput(
++                OutputKind.AGENT_OPERATION, {"action": action, "outcome": action, "pending_drain": pending, **status}
++            )
+         else:
+             try:
+                 process = restart_machine_agent(runtime)
+diff --git a/src/qqtools/plugins/qexp/cli/output/agent.py b/src/qqtools/plugins/qexp/cli/output/agent.py
+index e51df63b..755fcc4a 100644
+--- a/src/qqtools/plugins/qexp/cli/output/agent.py
++++ b/src/qqtools/plugins/qexp/cli/output/agent.py
+@@ -497,6 +497,10 @@ def _render_agent_status(result: Mapping[str, Any], _presentation: Mapping[str,
+     warnings_step = None
+     isolation = result.get("project_io_isolation")
+     if isinstance(isolation, Mapping):
++        for wait in isolation.get("lock_waits", ()):
++            lines.append(
++                f"{wait['operation']} waiting for {wait['path']} ({wait['elapsed_seconds']:.1f}s, holder unknown)"
++            )
+         envelope = isolation.get("envelope")
+         if envelope in {"degraded", "exceeded"} or (active and envelope == "unknown"):
+             lines.append(f"Project I/O isolation is {envelope}.")
+diff --git a/src/qqtools/plugins/qexp/cli/output/setup.py b/src/qqtools/plugins/qexp/cli/output/setup.py
+index 16bd2853..528b9d0a 100644
+--- a/src/qqtools/plugins/qexp/cli/output/setup.py
++++ b/src/qqtools/plugins/qexp/cli/output/setup.py
+@@ -77,6 +77,13 @@ def _render_machine_init(result: Mapping[str, Any], presentation: Mapping[str, o
+
+ def _render_project_operation(result: Mapping[str, Any], _presentation: Mapping[str, object]) -> str:
+     action = str(result.get("action") or "project operation")
++    if action in {"project_drain", "migrate_preflight", "abandon_worker_removal"}:
++        import json
++
++        return "\n".join(
++            f"{key}: {json.dumps(value, ensure_ascii=False) if isinstance(value, (list, dict)) else value}"
++            for key, value in result.items()
++        )
+     if action == "project_recovery":
+         return _render_project_recovery(result)
+     status = result.get("status", result.get("state"))
+@@ -104,6 +111,10 @@ def _render_project_operation(result: Mapping[str, Any], _presentation: Mapping[
+             ),
+         )
+     ]
++    if result.get("drain"):
++        lines.append(f"Local drain: {result['drain']}")
++    if result.get("next_action"):
++        lines.append(result["next_action"])
+     if status == "partially_committed":
+         lines.append(
+             "Next: retry the same project enable/disable command; the registry choice is already effective "
+diff --git a/src/qqtools/plugins/qexp/cli/parser.py b/src/qqtools/plugins/qexp/cli/parser.py
+index c512cb87..b0443577 100644
+--- a/src/qqtools/plugins/qexp/cli/parser.py
++++ b/src/qqtools/plugins/qexp/cli/parser.py
+@@ -746,6 +746,18 @@ def build_parser() -> argparse.ArgumentParser:
+         modes=OutputMode.FINITE,
+         output_kinds=OutputKind.PROJECT_OPERATION,
+     )
++    drain = project_sub.add_parser("drain", help="Service terminal cleanup on a disabled local binding.")
++    drain.add_argument("path")
++    drain.add_argument("--wait", action="store_true")
++    drain.add_argument("--timeout", type=float, default=30.0)
++    _add_output_format(drain)
++    bind_command(
++        drain,
++        handler="project_drain",
++        context=ContextKind.MACHINE,
++        modes=OutputMode.FINITE,
++        output_kinds=OutputKind.PROJECT_OPERATION,
++    )
+     project_list = project_sub.add_parser("list", help="List local Project registrations.")
+     _add_output_format(project_list)
+     bind_command(
+@@ -2311,6 +2323,23 @@ def build_parser() -> argparse.ArgumentParser:
+         modes=OutputMode.FINITE,
+         output_kinds=OutputKind.UPGRADE_PROJECT,
+     )
++    for name, help_text in (
++        ("migrate-preflight", "Inspect the schema 6 Project before package replacement."),
++        ("abandon-worker-removal", "Supersede an exact blocked removal, keeping its worker draining."),
++    ):
++        action = admin_sub.add_parser(name, help=help_text)
++        action.add_argument("path")
++        if name == "abandon-worker-removal":
++            action.add_argument("group")
++            action.add_argument("operation_id")
++        _add_output_format(action)
++        bind_command(
++            action,
++            handler=name.replace("-", "_"),
++            context=ContextKind.MACHINE,
++            modes=OutputMode.FINITE,
++            output_kinds=OutputKind.PROJECT_OPERATION,
++        )
+     migrate = admin_sub.add_parser("migrate", help="Run explicit schema and legacy-agent migrations.")
+     migrate_sub = migrate.add_subparsers(dest="migrate_action", required=True)
+     schema = migrate_sub.add_parser("schema", help="Convert an explicit Project to schema 6.")
+diff --git a/src/qqtools/plugins/qexp/commands/plumbing.py b/src/qqtools/plugins/qexp/commands/plumbing.py
+index cae02716..1b61910e 100644
+--- a/src/qqtools/plugins/qexp/commands/plumbing.py
++++ b/src/qqtools/plugins/qexp/commands/plumbing.py
+@@ -982,7 +982,9 @@ def inspect_project_binding(
+         status = "runtime_mismatch"
+         reasons.append("runtime_identity_mismatch")
+     elif binding is not None and (not binding.enabled or (entry is not None and not entry.enabled)):
+-        status = "disabled"
++        from ..bridge_maintenance import binding_label, local_state
++
++        status = binding_label(local_state(runtime, binding))
+         reasons.append("binding_disabled")
+     elif shared_registration["write_eligibility"] == "expired":
+         status = "expired"
+diff --git a/src/qqtools/plugins/qexp/commands/worker_removal.py b/src/qqtools/plugins/qexp/commands/worker_removal.py
+index 5a94d304..92688398 100644
+--- a/src/qqtools/plugins/qexp/commands/worker_removal.py
++++ b/src/qqtools/plugins/qexp/commands/worker_removal.py
+@@ -186,9 +186,9 @@ def reconcile_worker_removal(
+             return None
+         if not can_bind_worker_removal(cfg):
+             raise RuntimeError("bound Worker removal lost local-recovery-v1 admission")
+-        step = GroupControlStep.admit(cfg, operation)
+         path = group_path(cfg.shared_root, name)
+         if not path.exists():
++            step = GroupControlStep.admit(cfg, operation)
+             if control.get("state") != "blocked":
+                 record_effect(operation)
+             control.update(state="blocked", blocked_reason="group_missing", completed_at=None)
+@@ -197,6 +197,10 @@ def reconcile_worker_removal(
+             return control
+         data = read_json(path)
+         normalize_group_record(data)
++        if control.get("abandon_requested_reason") is not None:
++            _finish_abandon_locked(cfg, name, control["operation_id"], operation, data)
++            return control
++        step = GroupControlStep.admit(cfg, operation)
+         post_commit_results = _reconcile_locked(cfg, data, operation, step)
+         step.settle(cfg, operation, retire_blocked=retire_blocked)
+         result = control
+@@ -207,6 +211,83 @@ def reconcile_worker_removal(
+     return result
+
+
++def abandon_worker_removal(cfg: RootConfig, group: str, operation_id: str) -> dict[str, Any]:
++    validate_identifier(group, "group_name")
++    validate_identifier(operation_id, "operation_id")
++    with group_record_writer_lock(cfg, group):
++        path = locate_operation_path(cfg, "group_control", operation_id)
++        operation = read_json(path)
++        control = operation["group_control"]
++        if (
++            control.get("group_name") != group
++            or control.get("operation_id") != operation_id
++            or control.get("operation_type") != WORKER_REMOVE_TYPE
++            or not _has_valid_proof(control)
++            or control.get("authority") != group_authority_identity(cfg.shared_root)
++        ):
++            raise ValueError("Worker removal identity conflict")
++        if control["state"] == "superseded" and control.get("abandoned_reason"):
++            archive_operation(cfg, "group_control", operation_id, operation)
++            return _control_snapshot(control)
++        return _finish_abandon_locked(
++            cfg, group, operation_id, operation, read_json(group_path(cfg.shared_root, group))
++        )
++
++
++def _finish_abandon_locked(cfg, group, operation_id, operation, data):
++    control = operation["group_control"]
++    reason = control.get("blocked_reason", "")
++    if (
++        control["state"] != "blocked"
++        or not isinstance(reason, str)
++        or not reason.startswith(("membership_provenance_invalid:", "membership_coverage_invalid"))
++    ):
++        raise ValueError(f"Expected blocked membership proof for {operation_id}: {reason}")
++    if control.get("abandon_requested_reason", reason) != reason:
++        raise ValueError("Worker removal abandonment reason changed")
++    if control.get("authority") != group_authority_identity(cfg.shared_root) or not _has_valid_proof(control):
++        raise ValueError("Worker removal identity conflict")
++    if data["group"]["name"] != group:
++        raise ValueError("Group identity conflict")
++    from ..runtime.group_discovery.rechecks import GroupRechecks
++    from .worker_removal_discovery import _high_watermark, _validate_discovery
++
++    discovery = control["discovery"]
++    _validate_discovery(discovery, control["authority"], group, _high_watermark(data["group"]))
++    position = GroupRechecks(cfg.shared_root, group).snapshot()
++    if (
++        position is None
++        or position.generation != discovery["generation"]
++        or discovery["journal_cursor"] > position.tail
++    ):
++        raise ValueError("Worker removal census changed")
++    machine = control["machine_name"]
++    workers = data["group"]["worker_set"]
++    worker = workers.get(machine)
++    if not worker or worker["state"] != "draining" or worker["state_epoch"] != control["draining_state_epoch"]:
++        raise ValueError("Worker incarnation changed")
++    snapshot = data.get("worker_control") or {}
++    if worker.get("removal_operation_id") is None:
++        if snapshot.get("operation_id") != operation_id or snapshot.get("abandoned_reason") != reason:
++            raise ValueError("Missing matching abandonment receipt")
++    elif worker["removal_operation_id"] == operation_id:
++        if snapshot.get("operation_id") != operation_id:
++            raise ValueError("Group now records another Worker operation")
++        if "abandon_requested_reason" not in control:
++            control["abandon_requested_reason"] = reason
++            _persist_operation(cfg, operation)
++        before = {key: dict(value) for key, value in workers.items()}
++        worker.pop("removal_operation_id")
++        data["group"]["worker_set_epoch"] += 1
++        data["worker_control"] = {**_control_snapshot(control), "state": "superseded", "abandoned_reason": reason}
++        _publish_group(cfg, data, before)
++    else:
++        raise ValueError("Worker now belongs to another removal")
++    control.update(state="superseded", abandoned_reason=reason, completed_at=utc_now())
++    _persist_operation(cfg, operation)
++    return _control_snapshot(control)
++
++
+ def _has_valid_proof(control: dict[str, Any]) -> bool:
+     before = control.get("worker_before")
+     epoch = control.get("draining_state_epoch")
+@@ -301,6 +382,7 @@ def _reconcile_locked(
+         _persist_operation(cfg, operation)
+     from .worker_removal_discovery import advance_removal_discovery_locked
+
++    previous_reason = control.get("blocked_reason")
+     previous_state = control["state"]
+     discovery = advance_removal_discovery_locked(
+         cfg,
+@@ -310,6 +392,14 @@ def _reconcile_locked(
+     )
+     previous = {name: dict(value) for name, value in workers.items()}
+     step.runnable = discovery.runnable
++    if (
++        previous_state == control["state"] == "blocked"
++        and previous_reason == control.get("blocked_reason")
++        and not discovery.progressed
++        and not discovery.terminal_results
++        and not discovery.runnable
++    ):
++        return []
+     if discovery.progressed or previous_state != control["state"]:
+         record_effect(operation)
+     if discovery.ready:
+diff --git a/src/qqtools/plugins/qexp/runtime/locks.py b/src/qqtools/plugins/qexp/runtime/locks.py
+index 5363d3e2..7d7b8877 100644
+--- a/src/qqtools/plugins/qexp/runtime/locks.py
++++ b/src/qqtools/plugins/qexp/runtime/locks.py
+@@ -12,6 +12,7 @@ from typing import Iterable, Iterator
+ from .paths import lock_path, shared_paths
+ from .store import read_json
+ from .work_budget import diagnostic_span
++from .worker_lock_wait import acquire_observed_lock
+
+ GROUP_READY_MEMBERS_CAPABILITY = "group-ready-members-v1"
+ _schema_writer_roots: ContextVar[frozenset[Path]] = ContextVar("qexp_schema_writer_roots", default=frozenset())
+@@ -48,7 +49,7 @@ def exclusive(path: Path, *, blocking: bool = True) -> Iterator[bool]:
+     try:
+         flags = fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB
+         try:
+             with diagnostic_span("locks.acquire"):
+-                fcntl.flock(handle.fileno(), flags)
++                acquire_observed_lock(path, handle.fileno(), flags)
+         except OSError as exc:
+             if not blocking and exc.errno in {errno.EACCES, errno.EAGAIN}:
+@@ -79,7 +80,7 @@ def shared(path: Path, *, blocking: bool = True, create: bool = True) -> Iterato
+     try:
+         flags = fcntl.LOCK_SH if blocking else fcntl.LOCK_SH | fcntl.LOCK_NB
+         try:
+             with diagnostic_span("locks.acquire"):
+-                fcntl.flock(handle.fileno(), flags)
++                acquire_observed_lock(path, handle.fileno(), flags)
+         except OSError as exc:
+             if not blocking and exc.errno in {errno.EACCES, errno.EAGAIN}:
+diff --git a/src/qqtools/version.py b/src/qqtools/version.py
+index ea3f6c7e..4c7fd2f7 100644
+--- a/src/qqtools/version.py
++++ b/src/qqtools/version.py
+@@ -1 +1 @@
+-__version__ = "1.3.35"
++__version__ = "1.3.36"

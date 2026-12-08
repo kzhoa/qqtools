@@ -204,6 +204,12 @@ class ProjectIOExecutor:
             raise ValueError("request_id must be a lowercase 32-character hexadecimal ID.")
         return self.paths[f"project_io_{lane}"] / f"{request_id}.json"
 
+    def _retire_worker_process(self, request_id: str, pid: int) -> None:
+        from ...runtime.worker_lock_wait import clear_worker_wait
+
+        clear_worker_wait(self.paths, request_id, pid)
+        _durable_unlink(self._record_path("processes", request_id))
+
     def _read_record(self, path: Path, record_type: str) -> dict[str, Any]:
         self._validate_local_path(path, must_exist=True)
         return read_json_limited(path, max_bytes=PROJECT_IO_MAX_RECORD_BYTES, record_type=record_type)
@@ -2325,7 +2331,7 @@ class ProjectIOExecutor:
                     raise ProjectIOProtocolError("worker-exit recovery policy is missing.")
                 self._write_record(self._record_path("results", request_id), result.to_dict(), "project_io_result")
                 results[request_id] = result
-            _durable_unlink(self._record_path("processes", request_id))
+            self._retire_worker_process(request_id, process.pid)
             del processes[request_id]
             self._children.pop(request_id, None)
         if replay_archives:
@@ -2437,7 +2443,7 @@ class ProjectIOExecutor:
                 state = inspect_process_identity(process.pid, process.start_time_ticks)
                 if state != _PROCESS_ABSENT:
                     return False
-                _durable_unlink(self._record_path("processes", request_id))
+                self._retire_worker_process(request_id, process.pid)
                 self._children.pop(request_id, None)
             try:
                 result = self._load_result(request_id)
@@ -2566,7 +2572,7 @@ class ProjectIOExecutor:
                 state = inspect_process_identity(process.pid, process.start_time_ticks)
                 if state != _PROCESS_ABSENT:
                     return False
-                _durable_unlink(self._record_path("processes", request_id))
+                self._retire_worker_process(request_id, process.pid)
                 self._children.pop(request_id, None)
             try:
                 result = self._load_result(request_id)
@@ -2619,7 +2625,7 @@ class ProjectIOExecutor:
             if process is not None:
                 if inspect_process_identity(process.pid, process.start_time_ticks) != _PROCESS_ABSENT:
                     return False
-                _durable_unlink(self._record_path("processes", request_id))
+                self._retire_worker_process(request_id, process.pid)
             try:
                 result = self._load_result(request_id)
             except FileNotFoundError:

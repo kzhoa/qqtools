@@ -872,7 +872,9 @@ def peek_ready_marker(
                     marker_name,
                     current.revision + 1,
                 )
-                return ReadyPeek(reference, next_cursor, resume_before=progress_cursor)
+                return ReadyPeek(
+                    reference, next_cursor, resume_before=cursor if progress_cursor == current else progress_cursor
+                )
             partition_index += 1
             after_name = None
             if partition_index < len(partitions):

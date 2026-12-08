@@ -1,7 +1,7 @@
 ---
 doc_type: spec
 status: active
-updated_at: 2026-12-07
+updated_at: 2026-12-08
 archived_at:
 ---
 
@@ -149,8 +149,9 @@ must prepare its own recovery registration.
 A takeover confirms the exact target registration witness. It shares the
 machine-local registration mutation slot and the shared target-name reservation
 with existing enrollment and replacement. The journal preallocates one
-successor generation. The agent uses the Project I/O arbiter to reserve, observe,
-commit, and release that exact transition. A failed or ambiguous transport
+successor generation. The agent uses the Project I/O arbiter’s authority class for the accepted
+registration transition and its confirmed Group changes. Reserve, observe, commit,
+and release operate on that exact transition. A failed or ambiguous transport
 result grants no authority. After verified worker exit, a fresh observation
 determines whether the target grant already exists.
 
@@ -5484,6 +5485,26 @@ before moving any records. It persists its ID map and stages the source Task
 and operation directories before rebuilding their replacements. Retries reuse
 the same map. Only the offline process can complete a fenced cutover.
 
+After rebuilding a Group, discovery verifies up to 64 membership slots per call.
+With source debt exhausted, an advancing contiguous prefix permits another slice.
+A gap, conflicting slot or pending finalization blocks verification and leaves
+the Project fenced. Cutover requires complete coverage through the Group tail.
+
+A historical `starting` Attempt may pass inventory when an explicit supersession
+receipt and its matching ownership annotation establish detached ownership. Verify
+the original operation ID, numbered Attempt, machine, reservation and token,
+an advanced Task fencing epoch, and an empty claim. Read the later Attempt by
+its current number and check the recorded successor identity and outcome. A
+terminal Task can retain the number with a cleared current ID. Initial dry-run
+and apply perform these checks before fencing. Local reservations and log
+readiness remain independent gates.
+
+The rename map binds the original receipt identity to the converted Task.
+Exact-ID replay looks up the historical Attempt under the new Task directory,
+validates the operation using the original Task ID, and addresses the original
+audit event. Retry can repair a missing historical annotation after a Task-first
+commit. Offline admission requires the complete evidence on disk.
+
 Committed admission baselines preserve Submission ownership, immutable Group
 membership sequences and frozen observation choices. Old replay keys expire.
 The final schema publication follows reconstruction of Ready, dependency and
@@ -5507,3 +5528,26 @@ Each declaration requires the sole pending migration, no local slice in flight, 
 flags and no error. The established standard Attempt log wait retains its existing permissions.
 Census permission still requires the full Idle Job proof. Recovery still verifies its manifest
 and every participating machine. The on-demand agent stays resident for other pending probes.
+
+### Schema 6 maintenance drain and local lock diagnostics
+
+A disabled binding with owned work is `draining`. Local evidence inspection
+counts reservations in all four lanes, recovery evidence and ledger membership.
+Unreadable evidence prevents a complete drain result. Project and machine views
+use the same blocker rules. Stopping the agent remains possible and reports
+remaining local work. Daemon machine-only readiness requires verified empty
+inventory. On-demand startup retains its enabled-binding prerequisite.
+
+The isolated maintenance worker and explicit drain service retain a per-Project
+reverse traversal position for each ledger bucket. A retained Attempt yields
+its turn to later members across bounded calls. Cleanup uses current binding and
+registration ownership, quiescence, matching archived claims and terminal proof.
+Interrupted cleanup retains its durable evidence. An abandoned membership-blocked
+removal records the matching operation, keeps the worker draining, and replays
+terminal supersession and retirement of the active index under Group locking.
+
+Isolated workers announce blocking schema, upgrade and registration lock
+acquisitions in machine-local records. Agent status attributes a wait to the
+current worker request, PID, start identity and executor epoch, and reports the
+lock path and elapsed time. Holder identity is unknown. Release, process exit
+or replacement ends the live diagnosis.

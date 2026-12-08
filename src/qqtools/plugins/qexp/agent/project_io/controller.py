@@ -208,7 +208,7 @@ _SERVICE_CLASS_BY_OPERATION_KIND = {
     "recovery_capture_transition": "background",
     "validate_binding": "authority",
     "registration_renew": "authority",
-    "takeover_registration": "background",
+    "takeover_registration": "authority",
     "authority_service": "authority",
     "authority_renewal": "authority",
     "authority_orphan_recovery": "authority",

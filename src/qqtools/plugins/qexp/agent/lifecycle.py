@@ -125,12 +125,19 @@ def get_machine_agent_status(
         project_io_isolation = ProjectIOExecutor(machine_runtime).status_view()
     except Exception:
         project_io_isolation = ProjectIOExecutor._unknown_status()
+    from ..runtime.worker_lock_wait import current_lock_waits
+
+    lock_waits = current_lock_waits(machine_runtime.paths)
+    if lock_waits:
+        project_io_isolation["lock_waits"] = lock_waits
+    waiting_projects = {item["project_id"] for item in lock_waits}
+    inspectable = [binding for binding in bindings if binding.project_id not in waiting_projects]
     try:
-        upgrade = inspect_registered_upgrades(machine_runtime, bindings=bindings, runtime_id=runtime_id)
+        upgrade = inspect_registered_upgrades(machine_runtime, bindings=inspectable, runtime_id=runtime_id)
     except observation_errors:
         upgrade = inspect_registered_upgrades(machine_runtime, bindings=())
         upgrade.update(aggregate_state="inaccessible", all_roots_complete=False)
-    if reconciliation is None:
+    if reconciliation is None or waiting_projects:
         upgrade.update(aggregate_state="inaccessible", all_roots_complete=False)
     try:
         diagnostics = diagnostics_status(
@@ -159,18 +166,26 @@ def get_machine_agent_status(
             and inventory_entry is not None
             and inventory_entry.enabled == binding.enabled
         )
-        try:
-            eligibility = machine_runtime.registration_status(binding, runtime_id=runtime_id)
-        except observation_errors as exc:
-            eligibility = {"state": "invalid", "write_eligible": False, "error": str(exc)}
-        try:
-            state = machine_runtime.binding_state(binding, runtime_id=runtime_id)
-        except observation_errors:
+        waiting = binding.project_id in waiting_projects
+        if waiting:
             state = "unavailable"
-        try:
-            group_authority = inspect_group_authority(binding.root_config())
-        except observation_errors as exc:
-            group_authority = {"state": "unavailable", "detail": str(exc), "diagnostic_only": True}
+            eligibility = {"state": "unknown", "write_eligible": False}
+            group_authority = {"state": "unavailable", "diagnostic_only": True}
+            enrollment = {"state": "unavailable", "blockers": ["project_io_lock_wait"], "diagnostic_only": True}
+        else:
+            try:
+                eligibility = machine_runtime.registration_status(binding, runtime_id=runtime_id)
+            except observation_errors as exc:
+                eligibility = {"state": "invalid", "write_eligible": False, "error": str(exc)}
+            try:
+                state = machine_runtime.binding_state(binding, runtime_id=runtime_id)
+            except observation_errors:
+                state = "unavailable"
+            try:
+                group_authority = inspect_group_authority(binding.root_config())
+            except observation_errors as exc:
+                group_authority = {"state": "unavailable", "detail": str(exc), "diagnostic_only": True}
+            enrollment = inspect_recovery_admission(machine_runtime, binding, runtime_id=runtime_id)
         project = {
             **binding.to_dict(),
             "effective_enabled": binding.enabled,
@@ -180,12 +195,14 @@ def get_machine_agent_status(
             "inventory_revision": inventory_revision,
             "state": state,
             "eligibility": eligibility,
-            "recovery_enrollment": inspect_recovery_admission(machine_runtime, binding, runtime_id=runtime_id),
+            "recovery_enrollment": enrollment,
             "recovery_capture": inspect_recovery_capture(machine_runtime, binding),
             "group_authority": group_authority,
             "write_eligible": eligibility.get("write_eligible", False),
             "upgrade": upgrades_by_project.get(binding.project_id, {}),
         }
+        if waiting:
+            project["reason"] = "project_io_lock_wait"
         if isinstance(pending_replacement, dict) and pending_replacement.get("project_id") == binding.project_id:
             project["replacement"] = {
                 "action": "project_registration_replacement",

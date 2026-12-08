@@ -35,7 +35,7 @@ from qqtools.plugins.qexp.agent.setup import initialize_machine
 from qqtools.plugins.qexp.cli.output import CliOutput, OutputKind, render
 from qqtools.plugins.qexp.layout import shared_attempt_log_path
 from qqtools.plugins.qexp.runtime import project_activation as project_activation_module
-from qqtools.plugins.qexp.runtime.locks import exclusive
+from qqtools.plugins.qexp.runtime.locks import exclusive, shared
 from qqtools.plugins.qexp.runtime.paths import attempt_path, local_paths, shared_paths
 from qqtools.plugins.qexp.runtime.project_activation import compact_project_activation, publish_project_activation
 from qqtools.plugins.qexp.runtime.project_activation_consumers import read_consumer_progress
@@ -3724,6 +3724,52 @@ def test_dependency_scan_advances_dispatch_and_keeps_incomplete_probes_open(tmp_
         is None
     )
     executor.shutdown()
+
+
+@pytest.mark.parametrize("acquire", [shared, exclusive])
+def test_uncontended_worker_lock_creates_no_wait_record(tmp_path, acquire):
+    from types import SimpleNamespace
+
+    from qqtools.plugins.qexp.runtime.worker_lock_wait import observe_worker_locks
+
+    lock = tmp_path / "project" / "locks" / "registrations.lock"
+    paths = {"project_io_epoch": tmp_path / "machine" / "epoch"}
+    request = SimpleNamespace(
+        canonical_shared_root=str(lock.parent.parent), request_id="a" * 32, executor_epoch="epoch"
+    )
+    with observe_worker_locks(paths, request, SimpleNamespace(pid=1, start_time_ticks=1)):
+        with acquire(lock) as acquired:
+            assert acquired
+    assert not (paths["project_io_epoch"].parent / "lock-waits").exists()
+
+
+def test_worker_status_explains_live_registration_lock_wait(tmp_path):
+    from qqtools.plugins.qexp.agent.recovery_capture import inspect_recovery_capture
+    from qqtools.plugins.qexp.runtime.worker_lock_wait import current_lock_waits
+
+    runtime = MachineRuntime(tmp_path / "machine")
+    initialize_machine(runtime, "gpu-1")
+    cfg, binding, revision = _registered(tmp_path, "project", runtime)
+    executor = ProjectIOExecutor(runtime)
+    executor.begin_epoch()
+    request = executor.prepare_registration_renew(binding, revision, renewal_horizon_seconds=0)
+    lock = cfg.shared_root / "locks/registrations.lock"
+    with exclusive(lock):
+        executor.start(request.request_id)
+        deadline = time.monotonic() + 10
+        while not (waits := current_lock_waits(runtime.paths)):
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+        assert waits[0]["operation"] == "registration_renew" and waits[0]["path"] == str(lock)
+        status = get_machine_agent_status(runtime)
+        assert status["project_io_isolation"]["lock_waits"][0]["holder"] == "unknown"
+        project = next(row for row in status["projects"] if row["project_id"] == binding.project_id)
+        assert project["reason"] == "project_io_lock_wait"
+        assert project["recovery_capture"] == inspect_recovery_capture(runtime, binding)
+        assert project["group_authority"]["state"] == "unavailable"
+        assert project["recovery_enrollment"]["blockers"] == ["project_io_lock_wait"]
+    _wait_for_result(executor, request.request_id)
+    assert current_lock_waits(runtime.paths) == []
 
 
 def test_slow_shared_scan_claims_free_pair_without_disturbing_running_attempt(tmp_path, monkeypatch):

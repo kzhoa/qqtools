@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from ..offline_records import backfill_phase_changed_at
 from ..task_live_progress import (
     build_live_progress_selection,
     disabled_live_progress_selection,
@@ -28,16 +29,6 @@ def allocate_rename_map(task_ids: set[str], cleanup_ids: set[str], retained_clea
         occupied.add(candidate)
         mapping[old] = candidate
     return mapping
-
-
-def backfill_phase_changed_at(document: dict) -> bool:
-    """Add offline migration evidence before strict TaskRecord decoding."""
-    state = document["task"]["state"]
-    if "phase_changed_at" in state:
-        return False
-    meta = document["meta"]
-    state["phase_changed_at"] = meta.get("updated_at") or meta["created_at"]
-    return True
 
 
 def rewrite_task(document: dict, mapping: dict[str, str]) -> None:

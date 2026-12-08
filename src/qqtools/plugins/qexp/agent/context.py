@@ -1006,7 +1006,12 @@ class MachineRuntime:
         return blockers
 
     def iter_recovery_blockers(
-        self, binding: ProjectBinding, *, should_use_capture: bool = False, read_only: bool = False
+        self,
+        binding: ProjectBinding,
+        *,
+        should_use_capture: bool = False,
+        read_only: bool = False,
+        inspect_ledger: bool = True,
     ) -> Iterator[str]:
         """Retain local, imported and incomplete-migration recovery obligations."""
         from ..runtime.responsibility import responsibility_root
@@ -1079,6 +1084,8 @@ class MachineRuntime:
                             yield f"{prefix}{directory}:{path.stem}"
                 except OSError:
                     yield f"{prefix}{directory}:unavailable"
+        if not inspect_ledger:
+            return
         membership = responsibility_root(paths["root"])
         if is_path_present(membership):
             try:

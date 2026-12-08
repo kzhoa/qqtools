@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from multiprocessing import get_context
 from pathlib import Path
 
@@ -550,7 +551,8 @@ def test_dependency_rebuild_audits_edges_after_the_first_checkpoint(tmp_path: Pa
             task.submission_operation_id = None
         else:
             task.depends_on_task_ids = []
-        atomic_replace(path, task.to_dict())
+        # Corrupt only the body so the directory cursor still identifies the hub.
+        path.write_text(json.dumps(task.to_dict()), encoding="utf-8")
         with pytest.raises(ProjectionUnavailable, match="uncommitted|disagrees"):
             advance_rebuild(cfg)
     assert read_projection_state(cfg) == checkpoint

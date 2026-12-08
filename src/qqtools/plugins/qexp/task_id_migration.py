@@ -4,20 +4,34 @@ from __future__ import annotations
 
 # QQTOOLS-COMPAT-0029
 import argparse
-import hashlib
 import json
 import os
 import shutil
-import stat
 from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
 
 from .agent.context import MachineRuntime
+from .agent.drain_inspection import inspect_local_drain
 from .config_types import RootConfig
 from .infrastructure.filesystem import fsync_directory
 from .layout import _schema_path, validate_project_layout, validate_root_contract
-from .runtime.attempt_logs import attempt_may_have_output, require_log_admission, shared_log_blocker
+from .migration_inspection import CURRENT, MigrationInspection
+from .offline_inventory import (
+    GROUP_SERVICE_CAPABILITY,
+    OBSERVATION_CAPABILITY,
+    SUPPORTED_REQUIRED_CAPABILITIES,
+    TASK_ID_MIGRATION_FENCE,
+    _cleanup_witness,
+    _inventory,
+    _require_drained_group_mutations,
+    _require_no_registration_reservations,
+    _terminal_maintenance,
+    inspect_bridge_journals,
+    inspect_claims_and_progress,
+)
+from .offline_records import _check_attempt_log, _check_storage_tree, _documents
+from .runtime.attempt_logs import require_log_admission
 from .runtime.compact_task_records import (
     admission_baseline,
     allocate_rename_map,
@@ -27,167 +41,25 @@ from .runtime.compact_task_records import (
 )
 from .runtime.group_namespace import authority_path, group_authority_identity, group_directory, pinned_group_authority
 from .runtime.locks import schema_lock
-from .runtime.operation_store import _operation_is_terminal
 from .runtime.paths import shared_paths
 from .runtime.project_activation import _read_regular_json, project_activation_transaction
 from .runtime.project_format import PROJECT_FORMAT_VERSION, UnsupportedFormatError, validate_project_schema
 from .runtime.ready.state import assert_ready_writer_compatible
 from .runtime.records import COMPACT_TASK_ID_PATTERN, TASK_PHASES, TaskRecord, validate_identifier
-from .runtime.registration_protocol import _read_protocol_record, reservation_path, validate_registration
+from .runtime.registration_protocol import _read_protocol_record, validate_registration
 from .runtime.store import atomic_replace, read_json
 from .runtime.submission_control import publish_submission
-from .task_observation import decode_task_observation
-
-TASK_ID_MIGRATION_FENCE = "task_id_v140_migrating"
-STANDARD_ATTEMPT_LOGS_CAPABILITY = "standard-attempt-logs-v1"
-CPU_LANE_CAPABILITY = "cpu-lane-v1"
-TASK_DEPENDENCIES_CAPABILITY = "task-dependencies-v1"
-TASK_DEPENDENCIES_V2_CAPABILITY = "task-dependencies-v2"
-GROUP_READY_MEMBERS_CAPABILITY = "group-ready-members-v1"
-LOCAL_RECOVERY_CAPABILITY = "local-recovery-v1"
-GROUP_AUTHORITY_CAPABILITY = "group-authority-v2"
-GROUP_SERVICE_CAPABILITY = "group-service-v1"
-GROUP_WORKING_SET_CAPABILITY = "group-working-set-v1"
-IDLE_JOB_ACTIVATION_WRITERS_CAPABILITY = "idle-job-activation-writers-v1"
-OBSERVATION_CAPABILITY = "task-observation-v1"
-SUBMISSION_GROUP_PUBLICATION_CAPABILITY = "submission-group-publication-v1"
-REGISTRATION_REPLACEMENT_CAPABILITY = "registration-replacement-v1"
-
-SUPPORTED_REQUIRED_CAPABILITIES = frozenset(
-    {
-        CPU_LANE_CAPABILITY,
-        STANDARD_ATTEMPT_LOGS_CAPABILITY,
-        TASK_DEPENDENCIES_CAPABILITY,
-        TASK_DEPENDENCIES_V2_CAPABILITY,
-        GROUP_READY_MEMBERS_CAPABILITY,
-        LOCAL_RECOVERY_CAPABILITY,
-        GROUP_AUTHORITY_CAPABILITY,
-        GROUP_SERVICE_CAPABILITY,
-        GROUP_WORKING_SET_CAPABILITY,
-        IDLE_JOB_ACTIVATION_WRITERS_CAPABILITY,
-        OBSERVATION_CAPABILITY,
-        SUBMISSION_GROUP_PUBLICATION_CAPABILITY,
-        REGISTRATION_REPLACEMENT_CAPABILITY,
-    }
-)
-
 
 _SOURCE_DIRECTORIES = ("tasks", "submissions", "cleanup", "availability", "group_control", "idempotency")
 _PROGRESS_DIRECTORIES = ("progress", "progress-v2", "progress-v3")
 
 
-def _require_completed_bridge_journal(path: Path, record_key: str, *, status_command: str) -> None:
-    error = (
-        f"Cannot verify completed activation in {path.name}. With clients drained, use the released "
-        f"qqtools 1.3.35 bridge to run '{status_command}'. Complete the activation before upgrading to 1.4.0."
-    )
-    try:
-        mode = path.lstat().st_mode
-    except FileNotFoundError:
-        return
-    except OSError as exc:
-        raise RuntimeError(error) from exc
-    if not stat.S_ISREG(mode):
-        raise RuntimeError(error)
-    try:
-        record = read_json(path)
-        journal = record.get(record_key) if isinstance(record, dict) else None
-    except (OSError, ValueError) as exc:
-        raise RuntimeError(error) from exc
-    if not isinstance(journal, dict) or journal.get("phase") != "completed":
-        raise RuntimeError(error)
-
-
-def _bridge_upgrade_journal(cfg):
-    path = shared_paths(cfg.shared_root)["upgrade_journal"]
-    if not path.exists():
-        return None
-    document = read_json(path)
-    upgrade = document["upgrade"]
-    stable_id = read_json(cfg.shared_root / "project/identity.json")["project"]["project_id"]
-    if (
-        upgrade.get("version") != 1
-        or upgrade.get("project_id") != stable_id
-        or not isinstance(upgrade.get("pause"), dict)
-    ):
-        raise ValueError("Invalid Project upgrade journal")
-    entries = upgrade["migrations"]
-    legacy = upgrade.pop("standard_attempt_log_migration", None)
-    if legacy is not None:
-        if (
-            not isinstance(legacy, dict)
-            or legacy.get("name") != STANDARD_ATTEMPT_LOGS_CAPABILITY
-            or STANDARD_ATTEMPT_LOGS_CAPABILITY in entries
-        ):
-            raise ValueError("Invalid Attempt log checkpoint")
-        entries[STANDARD_ATTEMPT_LOGS_CAPABILITY] = legacy
-    for name, item in entries.items():
-        if item.get("name") != name or item.get("state") != "completed" or item.get("in_flight"):
-            raise ValueError(f"Unfinished bridge upgrade: {name}")
-
-
-def _bridge_manifest_ready(cfg):
-    path = shared_paths(cfg.shared_root)["upgrade"] / "protocol-manifest.json"
-    try:
-        manifest = read_json(path)["upgrade_protocol_manifest"]
-    except FileNotFoundError:
-        return False
-    protocol = "metadata:upgrade-journal-v1"
-    required = {
-        "version": 1,
-        "capability": "upgrade-journal-v1",
-        "source_protocol": "schema-6",
-        "target_protocol": protocol,
-        "protocol": protocol,
-    }
-    if not isinstance(manifest, dict) or any(manifest.get(k) != v for k, v in required.items()):
-        return False
-    # The released bridge fingerprint predates incremental capability activation.
-    base = read_json(_schema_path(cfg))["schema"].copy()
-    base["required_capabilities"] = [
-        cap
-        for cap in base["required_capabilities"]
-        if cap in {"cpu-lane-v1", "task-dependencies-v1", "group-ready-members-v1"}
-    ]
-    if "writer_capabilities" in base:
-        base["writer_capabilities"] = [v for v in base["writer_capabilities"] if v != "ready-v2"]
-
-    def digest(schema):
-        return hashlib.sha256(
-            json.dumps({"schema": schema}, sort_keys=True, separators=(",", ":")).encode()
-        ).hexdigest()
-
-    if digest(base) == manifest.get("schema_digest"):
-        return True
-    return base.pop("writer_capabilities", None) == ["ready-v1"] and digest(base) == manifest.get("schema_digest")
-
-
-def _require_bridge_completion(cfg: RootConfig, *, should_verify_attempt_logs: bool) -> None:
-    from .runtime.attempt_logs import log_readiness
-
-    guidance = (
-        "Finish the Project migration with the released qqtools 1.3.35 bridge and verify "
-        "'qexp admin upgrade status --project PATH' before upgrading to 1.4.0."
-    )
-    caps = read_json(_schema_path(cfg))["schema"].get("required_capabilities", [])
-    if not isinstance(caps, list) or not all(isinstance(item, str) for item in caps):
-        raise RuntimeError(f"qexp schema/version.json has malformed required capabilities. {guidance}")
-    missing = sorted({TASK_DEPENDENCIES_V2_CAPABILITY, REGISTRATION_REPLACEMENT_CAPABILITY}.difference(caps))
-    if missing:
-        raise RuntimeError(f"Project is missing required capabilities ({', '.join(missing)}). {guidance}")
-    if should_verify_attempt_logs:
-        try:
-            readiness = log_readiness(cfg.shared_root)
-        except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
-            raise RuntimeError(f"Project Attempt log readiness is unverified ({exc}). {guidance}") from exc
-        if readiness["state"] != "ready" and readiness.get("reason") != "current_attempt_log_unavailable":
-            raise RuntimeError(f"Project Attempt log readiness is unverified ({readiness['reason']}). {guidance}")
-    if not _bridge_manifest_ready(cfg):
-        raise RuntimeError(f"Project upgrade protocol manifest is missing, invalid, or incomplete. {guidance}")
-    try:
-        _bridge_upgrade_journal(cfg)
-    except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError) as exc:
-        raise RuntimeError(f"Project upgrade journal could not verify bridge completion ({exc}). {guidance}") from exc
+def milestone(journal: Path, document):
+    atomic_replace(journal, document)
+    report = CURRENT.get()
+    if report is not None:
+        report.phase = document["phase"]
+        report.start(report.phase)
 
 
 def _validate_bridge(cfg):
@@ -223,222 +95,6 @@ def _validate_bridge(cfg):
             pass
         else:
             locator.read_group_service_layout(root)
-    schema_dir = cfg.shared_root / "schema"
-    for filename, key in (
-        ("schema6-upgrade.json", "schema6_upgrade"),
-        ("group-ready-members-upgrade.json", "group_ready_members_upgrade"),
-    ):
-        _require_completed_bridge_journal(schema_dir / filename, key, status_command="qexp admin upgrade status")
-    _require_bridge_completion(cfg, should_verify_attempt_logs=True)
-
-
-def _check_storage_tree(root: Path) -> None:
-    # Internal file aliases occur in the online operation indexes. Directory
-    # links and external aliases cannot be safely rewritten by an offline pass.
-    def fail(error: OSError):
-        raise error
-
-    for parent, subdirs, files in os.walk(root, onerror=fail):
-        directory = Path(parent)
-        for name in subdirs:
-            if (directory / name).is_symlink():
-                raise ValueError(f"Unsafe Project directory link {directory / name}")
-        for name in files:
-            path = directory / name
-            if path.is_symlink() and not path.resolve().is_relative_to(root):
-                raise ValueError(f"External Project file link {path}")
-
-
-def _documents(directory: Path):
-    if directory.resolve() != directory:
-        raise ValueError(f"Unsafe Project record directory {directory}")
-    for path in sorted(directory.glob("*.json")):
-        if not stat.S_ISREG(path.lstat().st_mode):
-            raise ValueError(f"Expected a regular record at {path}")
-        try:
-            document = read_json(path)
-        except ValueError as exc:
-            raise ValueError(f"Invalid JSON record at {path}: {exc}") from exc
-        yield path, document
-
-
-def _is_retired_orphan(task_path: Path, attempt: dict) -> bool:
-    try:
-        task = read_json(task_path)["task"]
-    except FileNotFoundError:
-        return False
-    control = task["attempt_control"]
-    claim = task["claim_control"]
-    number = attempt["attempt_number"]
-    current = control["current_attempt_number"]
-    token = attempt["current_fencing_token"]
-    epoch = claim["fencing_epoch"]
-    if (
-        task["task_id"] != attempt["task_id"]
-        or claim["active_claim"] is not None
-        or control["current_attempt_id"] == attempt["attempt_id"]
-        or type(token) is not int
-        or type(epoch) is not int
-        or not 0 < token < epoch
-        or type(number) is not int
-        or type(current) is not int
-        or not 0 < number <= current
-    ):
-        return False
-    # A later Attempt owns the slot, or retry detached the last occupant.
-    return number < current or (
-        control["current_attempt_id"] is None and task["state"]["projection"] in {"queued", "cancelled"}
-    )
-
-
-def _check_attempt_log(root, directory, attempt):
-    process = attempt["process"]
-    blocker = shared_log_blocker(
-        root,
-        directory.name,
-        attempt["attempt_id"],
-        process.get("log_references"),
-        was_executed=attempt_may_have_output(attempt["phase"], attempt["timestamps"], process),
-    )
-    if blocker:
-        raise ValueError(f"Attempt {attempt['attempt_id']}: {blocker}")
-
-
-def _normalize_terminal_authority(attempt: dict) -> bool:
-    if attempt.get("authority_mode") != "legacy_migrated":
-        return False
-    if attempt["phase"] not in {"succeeded", "failed", "cancelled"}:
-        raise ValueError("Bridge Attempt with historical authority is not terminal")
-    attempt["authority_mode"] = None
-    return True
-
-
-def _cleanup_witness(path: Path, document: dict, *, apply: bool = False) -> TaskRecord | None:
-    cleanup = document["cleanup"]
-    outcome = cleanup.get("group_discovery_outcome")
-    if outcome is None:
-        if cleanup.get("group_name"):
-            raise ValueError(f"Missing cleaned Group member witness at {path}")
-        return None
-    record = outcome["task"]
-    changed = backfill_phase_changed_at(record)
-    if outcome.get("attempt"):
-        changed = _normalize_terminal_authority(outcome["attempt"]["attempt"]) or changed
-    witness = TaskRecord.from_dict(record)
-    if witness.task_id != path.stem or witness.group_name != cleanup.get("group_name"):
-        raise ValueError(f"Invalid cleaned Group member witness at {path}")
-    if apply and changed:
-        atomic_replace(path, document)
-    return witness
-
-
-def _inventory(cfg, *, validate_submission_observation: bool = False, convert_attempts: bool = False):
-    root = cfg.shared_root
-    paths = shared_paths(root)
-    members = {}
-    group_owners = set()
-    for path, document in _documents(paths["tasks"]):
-        backfill_phase_changed_at(document)
-        task = TaskRecord.from_dict(document)
-        if path.stem != task.task_id or task.state["projection"] == "running" or task.claim_control["active_claim"]:
-            raise ValueError(f"Invalid identity or active work at {path}")
-        members[task.task_id] = (task.submission_operation_id, task.group_name, task.group_membership_sequence)
-    task_ids = set(members)
-    cleanup_ids = set()
-    retained_cleanup = set()
-    for kind in ("availability", "group_control", "cleanup"):
-        if any(paths[f"{kind}_active"].glob("*.json")):
-            raise ValueError(f"Project has active {kind} operations")
-        for path, document in _documents(paths[kind]):
-            if not _operation_is_terminal(kind, document):
-                raise ValueError(f"Unfinished operation at {path}")
-            if kind == "cleanup":
-                cleanup_ids.add(path.stem)
-                witness = _cleanup_witness(path, document)
-                if witness is not None and witness.group_name is not None:
-                    members[path.stem] = (
-                        witness.submission_operation_id,
-                        witness.group_name,
-                        witness.group_membership_sequence,
-                    )
-                    retained_cleanup.add(path.stem)
-    if cleanup_ids & task_ids:
-        raise ValueError("Cleanup has not retired Task truth")
-    committed = set()
-    witnessed = set()
-    for path, document in _documents(paths["submissions"]):
-        source = document["submission"]
-        validate_identifier(source["operation_id"], "submission operation ID")
-        if path.stem != source["operation_id"]:
-            raise ValueError(f"Submission identity mismatch at {path}")
-        if source["state"] == "committed":
-            committed.add(path.stem)
-            ids = source["resolved_context"]["task_ids"]
-            if validate_submission_observation and "task_observation" in document:
-                try:
-                    decode_task_observation(document["task_observation"], ids)
-                except (ValueError, TypeError) as exc:
-                    raise ValueError(f"Invalid task_observation at {path}: {exc}") from exc
-            sequences = source["commit_plan"]["group_membership_sequences"]
-            if source["target_group"] is not None and len(ids) != len(sequences):
-                raise ValueError(f"Incomplete Group sequence plan at {path}")
-            for index, key in enumerate(ids):
-                expected = (path.stem, source["target_group"], None if sequences is None else sequences[index])
-                if key in members:
-                    if members[key] != expected or key in witnessed:
-                        raise ValueError(f"Submission membership mismatch for {key!r}")
-                    witnessed.add(key)
-                elif key not in cleanup_ids:
-                    raise ValueError(f"Submission references missing Task {key!r}")
-
-        if (
-            source["state"] not in {"committed", "aborted"}
-            or (source.get("maintenance_cleanup") or {}).get("state") == "pending"
-        ):
-            raise ValueError(f"Unfinished Submission at {path}")
-    for path, document in _documents(group_directory(root)):
-        group = document["group"]
-        group_owners.update(worker.get("added_by_operation") for worker in group["worker_set"].values())
-        group_owners.add(group.get("creation_operation_id"))
-        for barrier in group["cancellation_barriers"]:
-            operation_id = validate_identifier(barrier["operation_id"], "cancellation operation")
-            control = read_json(paths["group_control"] / f"{operation_id}.json")["group_control"]
-            if (
-                control["state"] != "completed"
-                or not control.get("completed_at")
-                or control["operation_type"] != "cancel"
-                or control["group_name"] != group["name"]
-                or any(
-                    control[key] != barrier[key]
-                    for key in ("operation_id", "membership_high_watermark", "terminate_running")
-                )
-            ):
-                raise ValueError(f"Unresolved cancellation barrier at {path}")
-        if group.get("pending_submission_commit"):
-            raise ValueError(f"Group has pending finalization at {path}")
-    if witnessed != set(members) or group_owners - committed - {None}:
-        raise ValueError("Task or Group references an uncommitted Submission")
-    for directory in paths["attempts"].iterdir():
-        if directory.is_symlink() or not directory.is_dir():
-            raise ValueError(f"Invalid Attempt directory {directory}")
-        for path, document in _documents(directory):
-            attempt = document["attempt"]
-            if (
-                attempt["task_id"] != directory.name
-                or attempt["phase"] in {"starting", "running", "claimed"}
-                or (
-                    attempt["phase"] == "orphaned"
-                    and (
-                        path.name != f"{attempt['attempt_number']}.json"
-                        or not _is_retired_orphan(paths["tasks"] / f"{directory.name}.json", attempt)
-                    )
-                )
-            ):
-                raise ValueError(f"Unresolved Attempt at {path}")
-            _check_attempt_log(root, directory, attempt)
-            if _normalize_terminal_authority(attempt) and convert_attempts:
-                atomic_replace(path, document)
-    return task_ids, cleanup_ids, retained_cleanup
 
 
 def _move(source, target):
@@ -654,52 +310,28 @@ def _verify_groups(root):
                 service.advance()
 
 
-def _terminal_maintenance(cfg):
-    from .runtime.maintenance_outbox import maintenance_root
-    from .runtime.maintenance_service import _operation_section, _work_operation_path
-
-    for path, descriptor in _documents(maintenance_root(cfg) / "active"):
-        identity = descriptor["identity"]
-        kind = identity["kind"]
-        if kind == "deadline_index":
-            yield identity
-            continue
-        if kind not in {"submission", "cleanup", "availability", "group_cancel"}:
-            raise ValueError(f"Finish Project maintenance before migration: {path}")
-        operation = _work_operation_path(cfg, descriptor)
-        if operation is None or operation.resolve() != operation:
-            raise ValueError(f"Invalid maintenance operation at {path}")
-        section = read_json(operation)[_operation_section(kind)]
-        if section.get("operation_id") != identity["target_id"] or section["state"] not in {
-            "completed",
-            "superseded",
-            "committed",
-            "aborted",
-        }:
-            raise ValueError(f"Unfinished maintenance operation at {path}")
-        yield identity
-
-
-def _require_no_registration_reservations(cfg: RootConfig) -> None:
-    reservations = reservation_path(cfg).parent
-    try:
-        pending = next((path for path in reservations.iterdir() if path.name.endswith(".json")), None)
-    except FileNotFoundError:
-        pending = None
-    if pending is not None:
-        raise ValueError(f"Finish the pending registration replacement for {pending.stem!r} before migration")
-
-
-def _local_drain(cfg, runtime):
+def _local_drain(cfg, runtime, report):
     project_id = read_json(cfg.shared_root / "project/identity.json")["project"]["project_id"]
+    validate_identifier(project_id, "project_id")
     _, bindings = runtime.load_registry_uncached()
-    for binding in bindings:
-        if binding.project_id == project_id and (binding.enabled or runtime.binding_blockers(binding, read_only=True)):
-            raise ValueError(f"Disable and drain Project binding {binding.machine_name!r}")
-    for kind in ("active", "provisional", "cpu_active", "cpu_provisional"):
-        for _, doc in _documents(runtime.paths[kind]):
-            if doc["reservation"]["project_id"] == project_id:
-                raise ValueError("Project has a local reservation")
+    matches = [item for item in bindings if item.project_id == project_id or item.shared_root == cfg.shared_root]
+    if len(matches) > 1 or any(
+        item.project_id != project_id or item.shared_root != cfg.shared_root for item in matches
+    ):
+        raise ValueError("Project binding identity mismatch")
+    observation = inspect_local_drain(runtime, project_id, cfg.shared_root, next(iter(matches), None))
+    report.check("local_drain")["details"].update(observation=observation)
+    if observation["state"] != "drained":
+        guidance = (
+            "Keep storage exclusive and resolve local evidence before resuming with the target converter."
+            if report.phase
+            else "On the original bridge machine keep the agent supervising owned work after project disable. "
+            "On 1.3.36 use project drain to inspect remaining evidence."
+        )
+        raise ValueError(
+            f"Disable and drain Project binding {observation['machine']!r}: local reservations and recovery "
+            f"counts={observation['counts']}, errors={observation['errors']}. {guidance}"
+        )
 
 
 def _registration_checkpoint(cfg, *, verified=None, committed=False):
@@ -763,7 +395,7 @@ def _finish_cutover(cfg, schema, journal, *, dry_run=False):
     if dry_run:
         return {"state": "interrupted" if verified is not None else "ready", "renames": 0}
     if verified is None:
-        atomic_replace(journal, {"phase": "verified_for_cutover", "registrations": records})
+        milestone(journal, {"phase": "verified_for_cutover", "registrations": records})
         fsync_directory(journal.parent.parent)
         fsync_directory(root)
     if not committed:
@@ -789,7 +421,7 @@ def _finish_cutover(cfg, schema, journal, *, dry_run=False):
                 }
             },
         )
-    atomic_replace(journal, {"phase": "cleanup_legacy_artifacts", "registrations": records})
+    milestone(journal, {"phase": "cleanup_legacy_artifacts", "registrations": records})
     for path in (
         root / "schema/attempt-log-enrollment.json",
         shared_paths(root)["upgrade_journal"],
@@ -803,27 +435,8 @@ def _finish_cutover(cfg, schema, journal, *, dry_run=False):
     ):
         path.unlink(missing_ok=True)
         fsync_directory(path.parent)
-    atomic_replace(journal, {"phase": "completed"})
+    milestone(journal, {"phase": "completed"})
     return {"state": "completed", "renames": 0}
-
-
-def _require_drained_group_mutations(root: Path) -> None:
-    from .runtime.group_activity import has_pending_activity
-    from .runtime.group_discovery.rechecks import GroupRechecks
-
-    # Pending Group mutations may compare a fingerprint of the old Task bytes.
-    for path in sorted(group_directory(root).glob("*.json")):
-        group = path.stem
-        if has_pending_activity(root, group):
-            raise ValueError(f"Finish pending Group activity before migration: {group!r}")
-        journal = GroupRechecks(root, group)
-        position = journal.snapshot()
-        if position is None:
-            continue
-        floor = journal.retention(position).floor
-        for sequence in range(floor + 1, position.tail + 1):
-            if journal.read(position, sequence)["state"] == "in_flight":
-                raise ValueError(f"Finish pending Group recheck before migration: {group!r} sequence {sequence}")
 
 
 def migrate(
@@ -833,12 +446,14 @@ def migrate(
     exclusive_storage: bool = False,
     machines_drained: bool = False,
     machine_runtime_root: Path | None = None,
+    report=None,
 ):
+    report = report or MigrationInspection()
     if not dry_run and not (exclusive_storage and machines_drained):
         raise ValueError("Confirm exclusive Project storage and drained bindings on every machine")
     project = project.expanduser().absolute()
     root = project if project.name == ".qexp" else project / ".qexp"
-    if root.is_symlink() or not root.is_dir():
+    if root.resolve() != root or not root.is_dir():
         raise ValueError("Expected an existing Project control directory")
     root = root.resolve()
     cfg = RootConfig(root, root.parent, "offline-migration", root.parent)
@@ -855,7 +470,7 @@ def migrate(
         raise ValueError("Missing Project schema lock")
     with schema_lock(root, blocking=False) as acquired, ExitStack() as context:
         if not acquired:
-            raise RuntimeError("Project schema lock is busy")
+            raise RuntimeError(f"Project schema lock is busy during offline migration: {root / 'locks/schema.lock'}")
         schema = read_json(schema_path)
         if journal.resolve() != journal:
             raise ValueError("Unsafe migration journal")
@@ -870,6 +485,8 @@ def migrate(
                 return {"state": "current"}
             if phase not in {"verified_for_cutover", "cleanup_legacy_artifacts"}:
                 raise ValueError("Unexpected unfinished migration journal on committed Project")
+            report.phase = phase
+            report.start(phase)
             return _finish_cutover(cfg, schema, journal, dry_run=dry_run)
         if type(version) is not int or version != 6:
             raise UnsupportedFormatError(version)
@@ -912,7 +529,19 @@ def migrate(
             raise ValueError("Unexpected offline migration journal phase")
         if "local-recovery-v1" not in caps:
             raise ValueError("Project requires prepared local recovery admission")
-        _check_storage_tree(root)
+        report.phase = phase or ("fenced" if TASK_ID_MIGRATION_FENCE in caps else None)
+        report.start(report.phase or "storage inspection")
+        identity_file = root / "project/identity.json"
+        if identity_file.resolve() != identity_file:
+            raise ValueError(f"Unsafe Project identity path {identity_file}")
+        identity_record = _read_regular_json(identity_file)["project"]
+        validate_identifier(identity_record["project_id"], "project_id")
+        if identity_record.get("shared_root") != str(root):
+            raise ValueError(f"Project identity does not match {root}")
+        report.check("admission")
+        with report.inspect("storage"):
+            _check_storage_tree(root)
+        report.require_passed()
         bridge_authority = _read_regular_json(root / "schema/group-authority.json").get("group_authority")
         if not isinstance(bridge_authority, dict):
             raise ValueError("Malformed bridge Group authority")
@@ -931,31 +560,46 @@ def migrate(
         group_authority_identity(root)
         if phase != "rebuild":
             assert_ready_writer_compatible(cfg, require_schema_gate=False)
-        _local_drain(cfg, MachineRuntime(machine_runtime_root))
-        _require_no_registration_reservations(cfg)
+        with report.inspect("local_drain"):
+            _local_drain(cfg, MachineRuntime(machine_runtime_root), report)
+        with report.inspect("registrations"):
+            _require_no_registration_reservations(cfg)
+        if report.phase:
+            report.require_passed()
         if phase == "verified_for_cutover":
             return _finish_cutover(cfg, schema, journal, dry_run=dry_run)
-        _registration_checkpoint(cfg)
+        with report.inspect("registrations"):
+            _registration_checkpoint(cfg)
+        if report.phase:
+            report.require_passed()
         for path in (work, source, journal, map_path):
             if path.resolve() != path:
                 raise ValueError(f"Unsafe Project migration path {path}")
         mapping = None
         if TASK_ID_MIGRATION_FENCE not in caps:
-            _validate_bridge(cfg)
-            require_log_admission(root)
-            _require_drained_group_mutations(root)
-            list(_terminal_maintenance(cfg))
-            task_ids, cleanup_ids, retained = _inventory(cfg, validate_submission_observation=True)
+            report.start("initial inventory")
+            with report.inspect("migration_directory", work):
+                if work.exists():
+                    raise ValueError(f"Unexpected prior migration directory: {work}")
+            with report.inspect("bridge_layout"):
+                _validate_bridge(cfg)
+            inspect_bridge_journals(cfg, report)
+            with report.inspect("attempt_logs"):
+                require_log_admission(root)
+            with report.inspect("group_mutations"):
+                _require_drained_group_mutations(root)
+            with report.inspect("maintenance"):
+                list(_terminal_maintenance(cfg))
+            task_ids, cleanup_ids, retained = _inventory(cfg, validate_submission_observation=True, report=report)
+            inspect_claims_and_progress(root, report)
+            report.require_passed()
             mapping = allocate_rename_map(task_ids, cleanup_ids, retained)
-            for old in mapping:
-                for kind in _PROGRESS_DIRECTORIES:
-                    _check_progress_snapshots(root / kind / old, old)
             if dry_run:
                 return {"state": "ready", "renames": len(mapping)}
-            if work.exists():
-                raise ValueError("Unexpected prior migration directory")
             caps.append(TASK_ID_MIGRATION_FENCE)
             atomic_replace(schema_path, schema)
+            report.phase = "fenced"
+            report.start(report.phase)
         elif dry_run:
             return {"state": "interrupted", "phase": read_json(journal)["phase"] if journal.exists() else "fenced"}
         index_marker = root / "indexes/group-working-set/initialized-v1.json"
@@ -985,7 +629,7 @@ def migrate(
         if len(set(mapping.values())) != len(mapping):
             raise ValueError("Rename map contains duplicate destinations")
         if not journal.exists():
-            atomic_replace(journal, {"phase": "retire_maintenance"})
+            milestone(journal, {"phase": "retire_maintenance"})
         phase = read_json(journal)["phase"]
         if phase == "retire_maintenance":
             from .runtime.maintenance_outbox import retire_work
@@ -998,7 +642,7 @@ def migrate(
                     work_generation=identity["work_generation"],
                     proof={"source": "task-id-v140"},
                 )
-            atomic_replace(journal, {"phase": "capture"})
+            milestone(journal, {"phase": "capture"})
             phase = "capture"
         if phase == "capture":
             source.mkdir(exist_ok=True)
@@ -1008,7 +652,7 @@ def migrate(
                     _move(paths[key], source / key)
                 if not (source / key).is_dir():
                     raise ValueError(f"Missing source directory {key}")
-            atomic_replace(journal, {"phase": "rebuild"})
+            milestone(journal, {"phase": "rebuild"})
             phase = "rebuild"
         if phase == "rebuild":
             for key in _SOURCE_DIRECTORIES:
@@ -1026,16 +670,19 @@ def migrate(
                 paths[key].mkdir()
             _rebuild(cfg, source, mapping)
             require_log_admission(root)
-            actual_tasks, _, _ = _inventory(cfg, convert_attempts=True)
+            actual_tasks, _, _ = _inventory(
+                cfg, convert_attempts=True, original_ids={new: old for old, new in mapping.items()}
+            )
             if actual_tasks != expected_tasks:
                 raise ValueError("Rebuilt Task inventory differs from staged Project truth")
             _verify_groups(root)
+            report.check("rebuild_verification")
             # Some index builders create multiple new ancestors for one record.
             # Persist their directory entries before publishing the commit.
             for tree in (root / "indexes", root / "operations", root / "idempotency"):
                 for directory, _, _ in os.walk(tree, topdown=False):
                     fsync_directory(Path(directory))
-            atomic_replace(journal, {"phase": "verified"})
+            milestone(journal, {"phase": "verified"})
             phase = "verified"
         if phase == "verified":
             # Milestone 2B can have finished replacing Task IDs and deleted its
@@ -1044,7 +691,7 @@ def migrate(
             if source.exists():
                 shutil.rmtree(source)
                 fsync_directory(work)
-            atomic_replace(journal, {"phase": "dashboard_verified"})
+            milestone(journal, {"phase": "dashboard_verified"})
             phase = "dashboard_verified"
         if phase != "dashboard_verified":
             raise ValueError("Invalid offline migration phase")

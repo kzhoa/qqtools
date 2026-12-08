@@ -77,7 +77,7 @@ def _ownership(cfg: RootConfig):
                 )
             ):
                 continue
-            if not _has_superseded_ownership(task, attempt):
+            if not _has_superseded_ownership(cfg, task, attempt):
                 blockers.append(attempt.attempt_id)
         _validate_task_ownership(task, attempts)
     for directory in directories.values():
