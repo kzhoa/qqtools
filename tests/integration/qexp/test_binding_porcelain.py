@@ -30,7 +30,11 @@ def test_cwd_symlink_and_unique_basename_select_same_binding(tmp_path, monkeypat
     for command in ("ps", "status"):
         observed = cli(command, "-p", str(alias))
         assert observed.code == 0, observed
-        assert any(line.startswith("Machine: g2") and "g3" in line for line in observed.out.splitlines()), observed
+        if command == "ps":
+            assert any(line.startswith("Machine: g2") and "g3" in line for line in observed.out.splitlines()), observed
+        else:
+            assert f"Project: {project} (bound as g2" in observed.out, observed
+            assert any(line.startswith("Agent:") and "g3" in line for line in observed.out.splitlines()), observed
     missing = cli("project", "disable", "mistyped")
     assert missing.code != 0 and str(project) in missing.err
 

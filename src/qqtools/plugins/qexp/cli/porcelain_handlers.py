@@ -351,7 +351,11 @@ def dispatch_porcelain_local(handler: str, args: argparse.Namespace) -> CommandO
             action = "updated"
         result["machine_runtime_root"] = str(runtime.root)
         result["action"] = action
-        return CommandOutcome(0, CliOutput(OutputKind.GPU_POLICY, result, {"machine_name": machine_config.name}))
+        presentation = {
+            "machine_name": machine_config.name,
+            "can_start_agent": machine_config.agent_mode == "daemon",
+        }
+        return CommandOutcome(0, CliOutput(OutputKind.GPU_POLICY, result, presentation))
 
     if handler == "porcelain_cpus":
         capacity_argument = getattr(args, "capacity", None)

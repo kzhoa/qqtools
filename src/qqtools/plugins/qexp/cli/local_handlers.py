@@ -68,7 +68,8 @@ from .errors import CliOperationalError, CliUsageError, RemediationStep
 from .interaction import ask_yes_no, is_interactive_session
 from .outcome import CommandOutcome
 from .output import CliOutput, OutputKind
-from .project_presentation import encode_display_text
+from .output.primitives import format_runtime_action
+from .project_presentation import encode_display_text, replayable_default_runtime_root
 
 LOCAL_HANDLERS = frozenset(
     {
@@ -378,37 +379,64 @@ def _machine_scope(runtime: MachineRuntime) -> str:
 
 
 def _machine_operation_error(
-    runtime: MachineRuntime, exc: BaseException, *, output_format: str, status_is_safe: bool = False
+    runtime: MachineRuntime,
+    exc: BaseException,
+    *,
+    output_format: str,
+    status_is_safe: bool = False,
+    initializing: bool = False,
 ) -> CliOperationalError:
     message = str(exc)
+    init_human = initializing and output_format != "json"
+    default_root = replayable_default_runtime_root() if init_human else None
+    scope = [] if str(runtime.root) == default_root else [_machine_scope(runtime)]
+
+    def command(*args: str) -> str:
+        if init_human:
+            return format_runtime_action(
+                args, {"machine_runtime_root": str(runtime.root), "default_runtime_root": default_root}
+            )
+        return _scoped_machine_command(runtime, *args)
+
     if isinstance(exc, MachineRuntimeUninitializedError):
-        init = _scoped_machine_command(runtime, "init", "--machine", "NAME")
+        init = command("init", "--machine", "NAME")
         if output_format == "json":
             return CliOperationalError(message, next_action=init)
         return CliOperationalError(
-            f"qexp machine runtime is uninitialized.\n{_machine_scope(runtime)}\n"
-            "Choose the intended machine name, then initialize this runtime.\n"
-            f"  {init}"
+            "\n".join(
+                (
+                    "qexp machine runtime is uninitialized.",
+                    *scope,
+                    "Choose the intended machine name, then initialize this runtime.",
+                    f"  {init}",
+                )
+            )
         )
     if isinstance(exc, MachineRuntimeIdentityError):
-        diagnosis = _scoped_machine_command(runtime, "admin", "check", "--identity")
+        diagnosis = command("admin", "check", "--identity")
         if output_format == "json":
             return CliOperationalError(message, next_action=diagnosis)
         message = message.removesuffix(" Run 'qexp admin check --identity' for a read-only diagnosis.")
         return CliOperationalError(
-            f"{message}\n{_machine_scope(runtime)}\n"
-            f"Inspect the identity and remaining local evidence without changes.\n  {diagnosis}"
+            "\n".join(
+                (
+                    message,
+                    *scope,
+                    "Inspect the identity and remaining local evidence without changes.",
+                    f"  {diagnosis}",
+                )
+            )
         )
 
     config_missing = message == "qexp machine global config is missing; run 'qexp init --machine NAME'."
     if config_missing:
         message = "qexp machine global config is missing."
-    lines = [message, _machine_scope(runtime)]
+    lines = [message, *scope]
     if status_is_safe and not config_missing:
         lines.extend(
             (
                 "Inspect the current agent and Project evidence.",
-                f"  {_scoped_machine_command(runtime, 'agent', 'status')}",
+                f"  {command('agent', 'status')}",
             )
         )
     elif config_missing or isinstance(exc, OSError):
@@ -485,15 +513,18 @@ def dispatch_local(
         if not target_name:
             raise CliUsageError("init requires explicit --machine NAME.")
         runtime = MachineRuntime(args.machine_runtime_root)
-        scope = _machine_scope(runtime)
+        default_root = replayable_default_runtime_root() if args.format != "json" else None
+        scope = "" if str(runtime.root) == default_root else _machine_scope(runtime) + "\n"
         try:
             facts = machine_init_facts(runtime)
         except SetupOperationalError as exc:
-            raise _machine_operation_error(runtime, exc, output_format=args.format, status_is_safe=True) from exc
+            raise _machine_operation_error(
+                runtime, exc, output_format=args.format, status_is_safe=True, initializing=True
+            ) from exc
         except (OSError, RuntimeError, ValueError) as exc:
             if not _expected_machine_metadata_error(exc):
                 raise
-            raise _machine_operation_error(runtime, exc, output_format=args.format) from exc
+            raise _machine_operation_error(runtime, exc, output_format=args.format, initializing=True) from exc
         confirmed = bool(args.yes)
         expected_old_runtime_id = None
         if args.detach_old_runtime and facts.get("old_runtime_id"):
@@ -505,8 +536,7 @@ def dispatch_local(
             )
         if facts.get("old_runtime_id") and not confirmed:
             consequence = (
-                f"{scope}\n"
-                "Confirmation is required before replacing local authority. Shared Tasks,\n"
+                scope + "Confirmation is required before replacing local authority. Shared Tasks,\n"
                 "claims, and registrations are preserved."
             )
             if args.format == "json":
@@ -523,7 +553,8 @@ def dispatch_local(
             if args.detach_old_runtime:
                 confirmation_args.append("--detach-old-runtime")
             print("Machine identity replacement will create a new runtime ID.", file=sys.stderr)
-            print(scope, file=sys.stderr)
+            if scope:
+                print(scope.rstrip("\n"), file=sys.stderr)
             print(f"  old runtime ID: {facts.get('old_runtime_id')}", file=sys.stderr)
             print(f"  current name: {facts.get('current_name') or '-'}", file=sys.stderr)
             print(f"  requested name: {target_name}", file=sys.stderr)
@@ -531,10 +562,14 @@ def dispatch_local(
             for obligation in facts.get("obligations") or ():
                 print(f"  obligation: {encode_display_text(obligation)}", file=sys.stderr)
             print("  This replaces local authority and preserves shared Project records.", file=sys.stderr)
-            print(f"  {_scoped_machine_command(runtime, *confirmation_args)}", file=sys.stderr)
+            command = format_runtime_action(
+                confirmation_args, {"machine_runtime_root": str(runtime.root), "default_runtime_root": default_root}
+            )
+            print(f"  {command}", file=sys.stderr)
             answer = input("Continue? [y/N] ")
             if answer.strip().lower() not in {"y", "yes"}:
-                raise CliUsageError(f"machine identity replacement cancelled; no state was changed.\n{scope}")
+                message = "machine identity replacement cancelled; no state was changed."
+                raise CliUsageError("\n".join(filter(None, (message, scope.rstrip("\n")))))
             confirmed = True
             expected_old_runtime_id = facts["old_runtime_id"]
         try:
@@ -547,13 +582,15 @@ def dispatch_local(
                 expected_old_runtime_id=expected_old_runtime_id,
             )
         except SetupUsageError as exc:
-            raise CliUsageError(f"{exc}\n{scope}") from exc
+            raise CliUsageError("\n".join(filter(None, (str(exc), scope.rstrip("\n"))))) from exc
         except SetupOperationalError as exc:
-            raise _machine_operation_error(runtime, exc, output_format=args.format, status_is_safe=True) from exc
+            raise _machine_operation_error(
+                runtime, exc, output_format=args.format, status_is_safe=True, initializing=True
+            ) from exc
         except (OSError, RuntimeError, ValueError) as exc:
             if not _expected_machine_metadata_error(exc):
                 raise
-            raise _machine_operation_error(runtime, exc, output_format=args.format) from exc
+            raise _machine_operation_error(runtime, exc, output_format=args.format, initializing=True) from exc
         presentation: dict[str, object] = {}
         if result["action"] == "initialized" and args.format != "json":
             if args.machine_runtime_root is not None or os.environ.get(MACHINE_RUNTIME_ENV):

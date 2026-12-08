@@ -26,6 +26,7 @@ from .primitives import (
     _required_sequence,
     _sequence,
     _table,
+    format_runtime_action,
 )
 
 CpuLanePayload = Mapping[str, Any]
@@ -418,11 +419,14 @@ def _readiness_card(result: Mapping[str, Any], *, restarting: bool = False) -> t
             shlex.join(("ls", "-ld", "--", str(root / "inventory.json"), str(root / "registry.json"))),
         )
     if reason == "project_sample_limited" and (path := readiness.get("first_unchecked_project")):
-        lines.extend(
-            _next_step(
-                "Inspect the first Project outside this sample.", _machine_command(result, "--project", path, "status")
-            )
+        step = (
+            "Inspect the first Project outside this sample.",
+            _machine_command(result, "--project", path, "status"),
         )
+        if not restarting and not affected:
+            return lines, step
+        if restarting:
+            lines.extend(_next_step(*step))
         if not affected:
             return lines, None
     if restarting or not affected:
@@ -476,31 +480,68 @@ def _render_agent_restart(result: Mapping[str, Any]) -> str:
 
 
 def _render_agent_status(result: Mapping[str, Any], _presentation: Mapping[str, object]) -> str:
+    details = bool(_presentation.get("details"))
+    projects = result.get("projects") or ()
     names = {
         p["project_id"]: encode_display_text(str(p["shared_root"]).removesuffix("/.qexp") or "/")
-        for p in result.get("projects") or ()
+        for p in projects
         if p.get("shared_root")
     }
     active = result.get("agent_state") == "active"
     name = result.get("agent_name")
+    host = f" on {encode_display_text(name)}" if isinstance(name, str) else ""
+    pid = result.get("pid")
+    readiness_state = result.get("project_readiness") or {}
+    enabled = readiness_state.get("enabled_count")
+    summary = [f"PID {pid}"] if pid is not None else []
+    if type(enabled) is int:
+        summary.append(f"{enabled} {'project' if enabled == 1 else 'projects'} enabled")
     if active:
-        lines = ["Agent active."]
-    elif result.get("pid") is not None:
-        lines = ["Agent process state is unverified."]
+        title = f"Agent running{host}"
+    elif pid is not None:
+        title = f"Agent process state is unverified{host}"
     else:
-        lines = ["Agent stopped."]
-    if isinstance(name, str):
-        lines.append(f"Machine name: {encode_display_text(name)}")
-    lines.extend(_agent_scope_lines(result))
-    for item in result.get("ready_scan_stalls", ()):
-        lines.append(
-            encode_display_text(
-                f"Ready scan stalled for {item['project_id']} ({item['operation']}, {item['scope']}, {item['stage']})."
+        title = f"Agent stopped{host}"
+    lines = [f"{title} ({' · '.join(summary)})" if summary else f"{title}."]
+    scope_lines = _agent_scope_lines(result)
+    lines.extend(
+        scope_lines if details else [line for line in scope_lines if line.startswith("Mode:") and " observed" in line]
+    )
+    for project in projects:
+        project_id = project["project_id"]
+        path = names.get(project_id, encode_display_text(str(project_id)))
+        state = project.get("state")
+        eligibility = (project.get("eligibility") or {}).get("state")
+        binding_name = project.get("machine_name")
+        fields = []
+        if binding_name and state != "inventory_only" and project.get("registration_generation"):
+            fields.append(f"bound as {encode_display_text(binding_name)}")
+        if state in {"disabled", "draining"} or project.get("effective_enabled") is False:
+            fields.append("disabled for new work" + (" (draining)" if state == "draining" else ""))
+        if eligibility in {"expired", "invalid", "revoked"}:
+            fields.append(f"registration {eligibility}")
+        elif state in {"unavailable", "conflicting", "superseded", "retired", "inventory_only"}:
+            fields.append(f"binding {state.replace('_', ' ')}")
+        elif state == "enabled":
+            fields.append(
+                "ready"
+                if active and readiness_state.get("state") == "observed" and project.get("write_eligible") is True
+                else "enabled"
             )
-        )
+        lines.append(f"  {path}" + (f" · {' · '.join(fields)}" if fields else ""))
+    gpu = result.get("gpu_policy")
+    if isinstance(gpu, Mapping):
+        reserved, unreserved = gpu.get("reserved_gpu_ids"), gpu.get("unreserved_gpu_ids")
+        reserved_count = len(reserved) if reserved is not None else "—"
+        unreserved_count = len(unreserved) if unreserved is not None else "—"
+        lines.append(f"GPUs: {reserved_count} reserved, {unreserved_count} unreserved")
+    for item in result.get("ready_scan_stalls") or ():
+        project_id = item["project_id"]
+        path = names.get(project_id, encode_display_text(str(project_id)))
+        lines.append(f"Ready scan stalled for {path} ({item['operation']}, {item['scope']}, {item['stage']}).")
     if reason := result.get("stop_reason"):
         lines.append(f"Stop reason: {_reason_text(reason)}")
-    if _presentation.get("details"):
+    if details:
         metadata = _details(
             (
                 ("Runtime ID", result.get("runtime_id")),
@@ -511,7 +552,8 @@ def _render_agent_status(result: Mapping[str, Any], _presentation: Mapping[str, 
         if metadata:
             lines.append(metadata)
     readiness, readiness_step = _readiness_card(result)
-    lines.extend(readiness)
+    if details or readiness_state.get("state") != "observed":
+        lines.extend(readiness)
 
     diagnostics_step = (
         "Inspect machine scheduler diagnostics for the reported blocker.",
@@ -549,13 +591,26 @@ def _render_agent_status(result: Mapping[str, Any], _presentation: Mapping[str, 
 
     recovery, recovery_step = _diagnostic_recovery_card(result)
     lines.extend(recovery)
-    warnings_step = None
+    lock_step = None
+    warnings_step = diagnostics_step if result.get("ready_scan_stalls") else None
     isolation = result.get("project_io_isolation")
     if isinstance(isolation, Mapping):
         for wait in isolation.get("lock_waits", ()):
-            lines.append(
-                f"{wait['operation']} waiting for {wait['path']} ({wait['elapsed_seconds']:.1f}s, holder unknown)"
+            project_id = wait.get("project_id")
+            path = encode_display_text(wait["path"])
+            target = f"project lock for {names[project_id]}" if project_id in names else path
+            lines.extend(
+                textwrap.wrap(
+                    f"Lock wait: {wait['operation']} waiting {wait['elapsed_seconds']:.1f}s on {target} (holder unknown)",
+                    width=_presentation.get("terminal_width", 80),
+                    subsequent_indent="  ",
+                    break_long_words=False,
+                    break_on_hyphens=False,
+                )
             )
+            if details and target != path:
+                lines.append(f"  Lock path: {path}")
+            lock_step = diagnostics_step
         envelope = isolation.get("envelope")
         if envelope in {"degraded", "exceeded"} or (active and envelope == "unknown"):
             lines.append(f"Project I/O isolation is {envelope}.")
@@ -599,6 +654,13 @@ def _render_agent_status(result: Mapping[str, Any], _presentation: Mapping[str, 
         last_exit = diagnostics.get("last_exit")
         if not active and isinstance(last_exit, Mapping) and last_exit.get("reason"):
             lines.append(f"Previous agent exit: {_reason_text(last_exit['reason'])}")
+        if details:
+            log_path = diagnostics.get("log_path")
+            log_details = _details(
+                (("Process log", encode_display_text(log_path) if log_path else None), ("Capture health", capture))
+            )
+            if log_details:
+                lines.append(log_details)
 
     project_warnings = []
     for project in result.get("projects") or ():
@@ -664,15 +726,20 @@ def _render_agent_status(result: Mapping[str, Any], _presentation: Mapping[str, 
         message = warning.get("message") if isinstance(warning, Mapping) else warning
         if message:
             lines.extend(textwrap.wrap(str(message), width=80, break_long_words=False, break_on_hyphens=False))
-    if step := control_step or recovery_step or readiness_step or publication_step or idle_step or warnings_step:
-        if step[1] != _machine_command(result, "agent", "status"):
-            lines.extend(_next_step(*step))
-        elif not _presentation.get("details"):
-            lines.extend(
-                _next_step(
-                    "Inspect detailed readiness evidence.", _machine_command(result, "agent", "status", "--details")
-                )
-            )
+    step = (
+        control_step or lock_step or recovery_step or readiness_step or publication_step or idle_step or warnings_step
+    )
+    action_shown = step is not None and step[1] != _machine_command(result, "agent", "status")
+    if action_shown:
+        argv = shlex.split(step[1])
+        command = format_runtime_action(argv[1:], _presentation) if argv[0] == "qexp" else step[1]
+        lines.append(f"Next: {command}")
+    if not details and step:
+        command = format_runtime_action(
+            ("agent", "status", "--details"), {**_presentation, "machine_runtime_root": result["machine_runtime_root"]}
+        )
+        label = "Details" if action_shown else "Next"
+        lines.append(f"{label}: {command}")
     return "\n".join(lines)
 
 
@@ -845,18 +912,39 @@ def _render_gpu_policy(result: Mapping[str, Any], _presentation: Mapping[str, ob
             if free is not None and status in {"available", "empty"}
             else f"free — ({status or 'unknown'})"
         )
+        running = result.get("agent_running")
+        automatic = result.get("mode") == "auto"
+        pending = not running and automatic
+        mode = "automatic" if automatic else result.get("mode")
         lines = [
-            f"Machine: {_presentation.get('machine_name') or '—'}  (agent {'running' if result.get('agent_running') else 'stopped'})",
-            f"Visible: {ids('visible_gpu_ids')}  (mode: {result.get('mode')} · discovered: {ids('discovered_gpu_ids')})",
-            f"In use: {ids('reserved_gpu_ids')}  ({free_text})",
+            f"Machine: {_presentation.get('machine_name') or '—'} (agent {'running' if running else 'stopped'})",
         ]
-        if result.get("configured_gpu_ids") is not None and result.get("configured_gpu_ids") != result.get(
-            "visible_gpu_ids"
-        ):
-            lines[1] += f" · configured: {ids('configured_gpu_ids')}"
+        if pending:
+            lines.extend(
+                (
+                    f"Discovered: {ids('discovered_gpu_ids')} (mode: {mode})",
+                    "Visible for scheduling: — (pending agent startup)",
+                )
+            )
+            if result.get("reserved_gpu_ids"):
+                lines.append(f"In use: {ids('reserved_gpu_ids')}")
+        else:
+            lines.extend(
+                (
+                    f"Visible: {ids('visible_gpu_ids')} (mode: {mode} · discovered: {ids('discovered_gpu_ids')})",
+                    f"In use: {ids('reserved_gpu_ids')} ({free_text})",
+                )
+            )
+            if result.get("configured_gpu_ids") is not None and result.get("configured_gpu_ids") != result.get(
+                "visible_gpu_ids"
+            ):
+                lines.append(f"Configured: {ids('configured_gpu_ids')}")
         if result.get("draining_gpu_ids"):
             lines.append(f"Draining: {ids('draining_gpu_ids')}")
         lines.extend(f"Warning: {message}" for message in warning_values)
+        if pending and _presentation.get("can_start_agent"):
+            scope = {**_presentation, "machine_runtime_root": result["machine_runtime_root"]}
+            lines.append(f"Next: {format_runtime_action(('agent', 'start'), scope)}")
         return "\n".join(lines)
     return _details(
         (
@@ -1234,8 +1322,20 @@ def _validate_project_io_isolation(value: Any) -> None:
         "oldest_overdue_at",
         "blocking_project_ids",
     }
-    if set(isolation) != expected_keys:
+    if set(isolation) - {"lock_waits"} != expected_keys:
         raise ValueError(f"{label} has missing or unknown fields")
+    # The lifecycle observer includes this evidence only when a worker is waiting.
+    if "lock_waits" in isolation:
+        waits = _required_sequence(isolation, "lock_waits", label)
+        for index, item in enumerate(waits):
+            wait_label = f"{label}.lock_waits[{index}]"
+            wait = _mapping(item, wait_label)
+            for key in ("operation", "project_id", "request_id", "path", "holder"):
+                if not isinstance(_required(wait, key, wait_label), str) or not wait[key]:
+                    raise TypeError(f"{wait_label}.{key} must be a non-empty string")
+            elapsed = _required(wait, "elapsed_seconds", wait_label)
+            if type(elapsed) not in {float, int} or not math.isfinite(elapsed) or elapsed < 0:
+                raise ValueError(f"{wait_label}.elapsed_seconds must be finite and non-negative")
     if type(isolation["protocol_version"]) is not int or isolation["protocol_version"] != 1:
         raise ValueError(f"{label}.protocol_version is unsupported")
     epoch = isolation["executor_epoch"]

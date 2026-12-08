@@ -313,8 +313,9 @@ Rules:
 
 ### 4.1 Porcelain
 
-- **Purpose:** Daily stories (S1, S3, S4, S6, S7). Flat verbs: `run`, `ps`, `history`, `top`, `show`,
-  `logs`, `why`, `cancel`, `retry`, `wait`, `gpus`, `cpus`, `notify`, `use`.
+- **Purpose:** Daily stories (S1, S3, S4, S6, S7, S8, S8b, S8c). Flat verbs: `run`, `ps`, `history`,
+  `top`, `show`, `logs`, `attach`, `why`, `cancel`, `retry`, `wait`, `gpus`, `cpus`, `notify`,
+  `use`, `up`, `down`, `doctor`.
 - **Composition rule:** Each Porcelain command declares its Plumbing equivalent(s) in its help
   text and in §4.4. Porcelain may:
   - choose ergonomic defaults (`run` derives a name; `logs` follows retries);
@@ -349,7 +350,8 @@ Rules:
 
 ### 4.4 Porcelain–Plumbing Registry
 
-Maintain this table alongside the parser. The parity lint (§9) reads it.
+Maintain this table alongside the parser. The parity lint (§9) checks the executable operation pairs
+listed in `tests/unit/qexp/test_cli_conformance_lint.py`.
 
 | Porcelain | Plumbing equivalent | Known parity gaps (allowlisted until resolved) |
 | --- | --- | --- |
@@ -367,6 +369,9 @@ Maintain this table alongside the parser. The parity lint (§9) reads it.
 | `why` | `task show --details`, `task log-read` | Composite view (acceptable) |
 | `attach` | none (interactive observer pane) | Opens the read-only viewer |
 | `use` | none (local context) | Local CLI preference, not domain semantics (acceptable) |
+| `up` | `init`, `project register`, `project enable`, `agent start` | Composite lifecycle workflow: can renew an expired exact local registration and wait for the selected Project (acceptable) |
+| `down` | `project disable`, `project drain`, `agent stop` | Composite maintenance-drain workflow; agent stop is conditional on verified machine-wide drain (acceptable) |
+| `doctor` | `project binding`, `agent status`, `admin upgrade status` (and `admin check --identity` as a conditional follow-up) | Composite human diagnostics; `--fix` is TTY-only and limited to guarded expired-registration and drain cases (acceptable) |
 
 ---
 
@@ -569,3 +574,60 @@ may only shrink.
 The 1.4.0 CLI uses compact Task IDs, the Dashboard projection and the human output conventions.
 Parser/help conformance runs in the Unit lane. Integration exercises fresh setup, failure triage and
 operational diagnostics. Stories S4–S7 and S11 remain in the catalog for their respective surfaces.
+
+---
+
+## Appendix C: Reviewed Human-Output CLI Commands
+
+This ledger tracks which CLI commands have been audited for human-friendly default output against
+§6 (concise human sentences, actionable evidence on the default view, grouped anomalies, and
+copyable `Next:` / error remediation). **Reviewed** covers the documented daily and lifecycle
+paths verified by tests; commands in **Partially Reviewed** already have targeted summaries or
+disclosure but still have specific §6 gaps; **Not Yet Reviewed** covers remaining command groups
+that have not yet had a dedicated HCI pass.
+
+### 1. Reviewed
+
+| Command | Tier | Coverage / Notes |
+| --- | --- | --- |
+| `qexp ps` | Porcelain | State-grouped summary (`Running`/`Queued`/`Failed`), project binding-name header alignment, inline queue/failure hints, `history` link (`test_cli_human_polish.py`, `test_binding_porcelain.py`). |
+| `qexp history` | Porcelain | Newest-first terminal task list with cursor continuation and empty-page hint (`test_cli_human_polish.py`). |
+| `qexp run` / `qexp run --dry-run` | Porcelain | Concise submission confirmation, multi-line dry-run preview, Porcelain activation-failure guidance, grouped `--help` at 80/120 cols (`test_cli_human_polish.py`). |
+| `qexp why` | Porcelain | Human-readable failure summary with direct `logs` / `retry` or missing-log fallback hints (`test_cli_story_lines.py`, `test_cli_porcelain_journeys.py`). |
+| `qexp cancel` / `qexp retry` | Porcelain | Plain-language batch mutation outcomes and safe separated `Next:` hints (`test_cli_human_polish.py`). |
+| `qexp use` | Porcelain | Single-sentence context confirmation hiding internal fields (`test_cli_human_polish.py`). |
+| `qexp up` / `qexp down` / `qexp doctor` | Porcelain | Guided lifecycle workflows with TTY confirmation, non-interactive remediation commands, and end-to-end journey coverage (`test_cli_porcelain_journeys.py`). |
+| `qexp project list` | Plumbing | Compact list hiding internal revision/convergence columns by default and surfacing `draining` when blockers remain (`test_cli_human_polish.py`, `test_binding_porcelain.py`). |
+| `qexp project enable` / `disable` / `register` / `remove` | Plumbing | Symlink/basename/cwd selection and guided expired-registration remediation (`test_binding_porcelain.py`). |
+| `qexp project drain` | Plumbing | Bounded local drain report separating reservation lanes, recovery evidence, cleanup counts, and exit codes (`test_project_io_executor.py`). |
+| `qexp agent status` | Plumbing | Process and Project binding summary with reservation counts, lock waits, heartbeat and renewal diagnostics, and process-log details (`test_human_output_audit.py`, `test_families.py`). |
+| `qexp project binding` | Plumbing | Binding name, convergence, enablement, and write eligibility with scoped renewal or inspection hints and three-source JSON evidence (`test_human_output_audit.py`, `test_binding_porcelain.py`). |
+| `qexp machine list` | Plumbing | Compact peer observations, heartbeat age, stale capacity suppression, and a scoped inspection hint (`test_human_output_audit.py`, `test_resource_views.py`). |
+| `qexp status` | Plumbing | Bounded enrollment and scheduling evidence, verified binding name, and replay-safe runtime hints (`test_human_output_audit.py`, `test_project_status_binding.py`). |
+| `qexp gpus` / `qexp cpus` | Porcelain | Pending scheduling visibility for stopped automatic discovery, scoped daemon startup guidance, draining GPUs, and concise CPU capacity at 80 and 120 columns (`test_human_output_audit.py`). |
+| `qexp admin check` / `repair` | Admin | Project issue codes, bounded repair outcomes, and scoped drill-down or rerun commands. The machine-only identity workflow retains its own diagnostic view (`test_human_output_audit.py`, `test_resumable_index_maintenance.py`). |
+| `qexp admin clean` | Admin | Scoped preview and apply summaries with copyable Task IDs, blocker reasons, pending acknowledgements, and operation follow-up (`test_human_output_audit.py`, `test_admin_output.py`). |
+
+### 2. Partially Reviewed
+
+| Command | Tier | Remaining Gaps |
+| --- | --- | --- |
+| `qexp init` | Plumbing | Default runtime locators are omitted from human initialization hints and confirmation errors. Broader setup error and interactive confirmation review remains open. |
+| `qexp project init` | Plumbing | Concise happy-path confirmation and next steps in place; error-path and 80/120-col snapshot audit still pending. |
+| `qexp show` / `qexp top` / `qexp logs` / `qexp wait` | Porcelain | Daily ergonomics in place; audit `show --watch`, `top` live refresh, `logs --follow`, and finite `wait` outcomes plus edge/error summaries at 80/120 cols and non-TTY. |
+| `qexp agent start` / `restart` | Plumbing | Concise lifecycle summaries exist; clarify disabled-project startup and readiness-scope phrasing. |
+| `qexp machine show` | Plumbing | Detailed peer observations exist (`test_resource_views.py`). Review of the default detail view and its remediation remains open. |
+| `qexp submit` / `config show` | Plumbing | Structured receipts and grouped config display exist; audit error remediation and 80/120-col snapshots. |
+| `qexp admin migrate` | Admin | Honest phase rendering and advisory warnings delivered (`test_cli_human_polish.py`, `test_compact_task_id_migration.py`); long-running progress and dense blocker summaries can still be clearer. |
+
+### 3. Not Yet Reviewed
+
+| Command Group | Tier | Notable Current Issues |
+| --- | --- | --- |
+| `qexp attach` | Porcelain | Interactive read-only observer pane; audit entry guidance and failure/unavailable-session error messages. |
+| `qexp notify ...` | Porcelain | Not yet audited against §6 human-voice rules, 80/120-col snapshots, and error remediation. |
+| `qexp agent stop` | Plumbing | Needs clearer active-task drain warnings when work is still running. |
+| `qexp agent run` | Plumbing | Foreground debugging stream; audit startup banner and fatal error phrasing separately from finite commands. |
+| `qexp agent config ...` / `reservations` / `diagnostics` / `name` | Plumbing | Raw key/value and diagnostic struct dumps; not yet audited for human readability. |
+| `qexp task ...` / `qexp group ...` / `qexp config set/reset` / `qexp notifications ...` / `qexp resolve` | Plumbing | Uniform key/value and table renderers; not yet audited for §6 human ergonomics. |
+| `qexp admin upgrade ...` / `recover` / `recover-prelaunch` / `takeover` / `machine retire` / `operation show` / `ready inspect` | Admin | Separate operator renderers and contracts; not yet audited for concise plain-language remediation walkthroughs. |

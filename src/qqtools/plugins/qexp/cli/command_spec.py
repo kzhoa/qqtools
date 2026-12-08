@@ -267,9 +267,9 @@ def _detailed_help(parser: argparse.ArgumentParser, spec: CommandSpec) -> str:
     plumbing_equivalents = {
         "use": "none (local preference)",
         "task_attach": "none (interactive observer pane)",
-        "porcelain_up": "project register, project enable, agent start --wait",
-        "porcelain_down": "project disable, project binding, agent stop",
-        "porcelain_doctor": "project binding, agent status, admin upgrade status",
+        "porcelain_up": "init, project register, project enable, agent start",
+        "porcelain_down": "project disable, project drain, agent stop",
+        "porcelain_doctor": "project binding, agent status, admin upgrade status (and admin check --identity when needed)",
         "porcelain_ps": "task list, machine list, agent status",
         "porcelain_history": "task list --order latest",
         "porcelain_top": "task list, machine list, agent status",

@@ -21,7 +21,12 @@ from .outcome import CommandOutcome, validate_command_outcome
 from .output import CliOutput, OutputKind, render
 from .output.style import should_use_color
 from .parser import _JsonParseError, _SubmissionParseError, _wait_arguments
-from .project_presentation import ProjectPresentationState, format_project_line, implicit_project_directory
+from .project_presentation import (
+    ProjectPresentationState,
+    format_project_line,
+    implicit_project_directory,
+    replayable_default_runtime_root,
+)
 
 if TYPE_CHECKING:
     from ..agent.context import ExecutionContext
@@ -352,6 +357,19 @@ def _finalize_outcome(
             presentation = dict(output.presentation)
             if runtime_root := getattr(args, "machine_runtime_root", None):
                 presentation.setdefault("machine_runtime_root", str(runtime_root))
+            if output.kind in {
+                OutputKind.AGENT_STATUS,
+                OutputKind.PROJECT_BINDING,
+                OutputKind.MACHINES,
+                OutputKind.STATUS,
+                OutputKind.GPU_POLICY,
+                OutputKind.DOCTOR_VERIFY,
+                OutputKind.DOCTOR_REPAIR,
+                OutputKind.CLEAN,
+                OutputKind.MACHINE_INIT,
+            }:
+                presentation["default_runtime_root"] = replayable_default_runtime_root()
+                presentation["terminal_width"] = shutil.get_terminal_size(fallback=(120, 24)).columns
             if output.kind in {
                 OutputKind.BATCH_MUTATION,
                 OutputKind.TASK_SHOW,

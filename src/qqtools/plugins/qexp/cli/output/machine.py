@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import shlex
 from collections.abc import Mapping, Sequence
+from datetime import datetime, timezone
 from textwrap import fill
 from typing import Any
 
@@ -12,16 +13,18 @@ from ..project_presentation import encode_display_text
 from .core import OutputContract, OutputKind
 from .primitives import (
     _details,
+    _display_width,
+    _format_duration,
     _mapping,
+    _parse_iso_timestamp,
     _required,
     _required_bool,
     _required_mapping,
     _section,
     _sequence,
     _table,
-    _task_summary,
     _value,
-    format_action,
+    format_runtime_action,
     format_shell_command,
 )
 from .readiness import project_readiness_fields
@@ -42,52 +45,62 @@ _PRELAUNCH_RESERVATION_TEXT = {
 }
 
 
-def _machine_values(item: Mapping[str, Any], tasks: Sequence[Mapping[str, Any]] = ()) -> tuple[Any, ...]:
-    machine = item.get("machine", {}).get("machine_name")
-    state = item.get("state", {})
-    agent_record = state.get("agent", {})
-    agent = agent_record.get("agent", agent_record)
-    gpu_record = state.get("gpu", {})
-    gpu = gpu_record.get("gpu", gpu_record)
-    policy = gpu.get("gpu_policy", {})
-    task_summary = item.get("task_summary")
-    if task_summary is None and tasks:
-        task_summary = _task_summary(tasks, machine=machine)
-    freshness = state.get("freshness")
-    gpu_is_current = freshness not in {"stale", "stopped", "missing"}
-    reason = item.get("reason") or (policy.get("warnings") if policy.get("warnings") else None)
-    if reason is None and freshness in {"stale", "stopped", "missing"}:
-        reason = "resource observation is not current"
-    return (
-        machine,
-        freshness,
-        agent.get("observed_state", agent.get("agent_state")),
-        gpu.get("free_gpu_ids", gpu.get("unreserved")) if gpu_is_current else None,
-        gpu.get("reserved_gpu_ids", gpu.get("reserved")) if gpu_is_current else None,
-        policy.get("draining_gpu_ids") if gpu_is_current else None,
-        task_summary,
-        reason,
-    )
-
-
-def _render_machines(result: Any, _presentation: Mapping[str, object]) -> str:
+def _render_machines(result: Any, presentation: Mapping[str, object]) -> str:
     machines = result["machines"] if isinstance(result, Mapping) else result
-    return _table(
-        (
-            "Machine",
-            "Availability",
-            "Agent state",
-            "GPU free",
-            "GPU reserved",
-            "Draining",
-            "Task summary",
-            "Reason",
-        ),
-        [_machine_values(item) for item in machines],
-        prune_empty=True,
-        value_formatter=lambda v: "—" if v is None else _value(v),
-        empty_message="No Machines.",
-    )
+    rows = []
+    attention = []
+    now = datetime.now(timezone.utc)
+    for item in machines:
+        name = item["machine"]["machine_name"]
+        observation = item["state"]
+        freshness = observation.get("freshness")
+        state = {"fresh": "online"}.get(freshness, freshness or "—")
+        observed = "current" if freshness == "fresh" else item.get("reason") or "—"
+        agent_record = observation.get("agent", {})
+        heartbeat = _parse_iso_timestamp(agent_record.get("agent", agent_record).get("heartbeat_at"))
+        if freshness != "fresh":
+            if heartbeat is not None:
+                age = _format_duration(max(0, (now - heartbeat).total_seconds()))
+                observed = f"last seen {age} ago"
+            elif freshness in {"stale", "stopped", "missing"}:
+                observed = "resource observation is not current"
+        if freshness in {"stale", "stopped"}:
+            attention.append((name, state))
+        gpus, draining = "—", None
+        if freshness == "fresh":
+            gpu_record = observation.get("gpu", {})
+            gpu = gpu_record.get("gpu", gpu_record)
+            free = gpu.get("free_gpu_ids", gpu.get("unreserved"))
+            visible = gpu.get("visible_gpu_ids")
+            draining = gpu.get("gpu_policy", {}).get("draining_gpu_ids")
+            if free is not None:
+                capacity = f"{len(free)}/{len(visible)}" if visible is not None else str(len(free))
+                gpus = f"{capacity} unreserved"
+        rows.append((name, state, observed, gpus, draining))
+    headers = ("Machine", "State", "Freshness", "GPUs")
+    if any(row[-1] for row in rows):
+        headers += ("Draining",)
+    else:
+        rows = [row[:-1] for row in rows]
+    table_options = {
+        "empty_message": "No Machines.",
+        "column_limits": (None, None, 35, None, 12),
+        "value_formatter": lambda value: encode_display_text(_value(value)) if value is not None else "—",
+    }
+    listing = _table(headers, rows, **table_options)
+    if max(map(_display_width, listing.splitlines())) > presentation.get("terminal_width", 120):
+        listing = _table(headers, rows, card_width=80, **table_options)
+    project = presentation.get("project_path")
+    lines = [f"Project: {encode_display_text(project)}"] if isinstance(project, str) else []
+    lines.append(listing)
+    if attention:
+        name, state = attention[0]
+        subject = "1 machine needs" if len(attention) == 1 else f"{len(attention)} machines need"
+        lines.extend(("", f"{subject} attention ({encode_display_text(name)} is {state})."))
+        if isinstance(project, str):
+            command = format_runtime_action(("machine", "show", name, "--project", project), presentation)
+            lines.append(f"Next: {command}")
+    return "\n".join(lines)
 
 
 def _validate_machine(result: Any, label: str) -> None:
@@ -150,7 +163,7 @@ def _scheduler_finding_text(item: Any, *, details: bool = True) -> str | None:
     return " — ".join(fields)
 
 
-def _render_status_takeover(takeover: Mapping[str, Any]) -> str:
+def _render_status_takeover(takeover: Mapping[str, Any], presentation: Mapping[str, object]) -> str:
     departing = takeover["departing_machine"]
     summary = _section(
         "Project takeover",
@@ -167,8 +180,8 @@ def _render_status_takeover(takeover: Mapping[str, Any]) -> str:
     # Keep shell quoting intact for paths with embedded line breaks.
     commands = _details(
         (
-            ("  Operation status", takeover["operation_status_command"]),
-            ("  Request cancellation", takeover["cancel_command"]),
+            ("  Operation status", _status_command(takeover["operation_status_command"], presentation)),
+            ("  Request cancellation", _status_command(takeover["cancel_command"], presentation)),
         )
     )
     return f"{summary}\n{commands}"
@@ -176,6 +189,12 @@ def _render_status_takeover(takeover: Mapping[str, Any]) -> str:
 
 def _status_age(seconds: object) -> str | None:
     return f"{seconds:.0f} seconds" if type(seconds) in {int, float} else None
+
+
+def _status_command(command: str | None, presentation: Mapping[str, object]) -> str | None:
+    if command and command.startswith("qexp "):
+        return format_runtime_action(shlex.split(command)[1:], presentation)
+    return command
 
 
 def _render_prelaunch_claim(
@@ -218,12 +237,13 @@ def _render_prelaunch_claim(
     )
     action = claim.get("recovery_action")
     if action is not None and action["command"] != primary_command:
-        command = format_action(shlex.split(action["command"])[1:], presentation)
+        command = format_runtime_action(shlex.split(action["command"])[1:], presentation)
         evidence += f"\nNext: {command}\n{action['explanation']}"
     return evidence
 
 
-def _render_snapshot_warning(warning: Mapping[str, Any], *, details_enabled: bool) -> str:
+def _render_snapshot_warning(warning: Mapping[str, Any], presentation: Mapping[str, object]) -> str:
+    details_enabled = bool(presentation.get("details"))
     machine = encode_display_text(warning["machine_name"])
     failures = warning.get("consecutive_failures")
     failure_reason = _status_reason(warning.get("publication_failure_reason"))
@@ -241,7 +261,7 @@ def _render_snapshot_warning(warning: Mapping[str, Any], *, details_enabled: boo
     )
     command = warning.get("diagnostics_command")
     if isinstance(command, str):
-        details += f"\nOptional diagnostics (read-only): {command}"
+        details += f"\nOptional diagnostics (read-only): {_status_command(command, presentation)}"
     return details
 
 
@@ -293,16 +313,12 @@ def _render_status(result: Mapping[str, Any], presentation: Mapping[str, object]
             binding_impact = "Local admission eligibility could not be established."
         else:
             name = encode_display_text(binding["machine_name"])
-            details = []
-            if not binding["enabled"]:
-                details.append("disabled")
+            binding_state = "enabled" if binding["enabled"] else "disabled"
+            binding_labels = [binding_state]
             if binding["write_eligibility"] == "expired":
-                details.append("write eligibility expired")
-            host_name = agent.get("machine_name") if isinstance(agent, Mapping) else None
-            if host_name and binding["machine_name"] != host_name:
-                name += f" (local agent {encode_display_text(host_name)})"
-            lines.append(f"Machine: {name}" + (f" ({', '.join(details)})" if details else ""))
-            if details:
+                binding_labels.append("registration expired")
+            lines[0] += f" (bound as {name} · {' · '.join(binding_labels)})"
+            if not binding["enabled"] or binding["write_eligibility"] == "expired":
                 binding_impact = "This binding cannot admit new Tasks locally."
 
     is_mode_conflict = bool(configured_mode and observed_mode and configured_mode != observed_mode)
@@ -355,7 +371,17 @@ def _render_status(result: Mapping[str, Any], presentation: Mapping[str, object]
             lines.append(binding_impact)
 
     agent_reason = _status_reason(agent.get("reason")) if isinstance(agent, Mapping) else None
-    evidence = [f"Local agent: {agent_state}" + (f" ({agent_reason})" if agent_reason else "")]
+    if has_primary_action:
+        agent_state_text = "running" if agent_state == "active" else agent_state or "—"
+        host_name = agent.get("machine_name") if isinstance(agent, Mapping) else None
+        host = f" on {encode_display_text(host_name)}" if host_name else ""
+        freshness = heartbeat.get("freshness")
+        heartbeat_text = f" (heartbeat {freshness})" if freshness else ""
+        evidence = [f"Agent: {agent_state_text}{host}{heartbeat_text}"]
+        if agent_reason:
+            evidence.append(f"  {agent_reason}")
+    else:
+        evidence = [f"Local agent: {agent_state}" + (f" ({agent_reason})" if agent_reason else "")]
     if not isinstance(readiness, Mapping) and isinstance(agent, Mapping) and agent.get("observed_at"):
         evidence.append(f"Agent observed: {agent['observed_at']}")
     if configured_mode != observed_mode:
@@ -366,31 +392,54 @@ def _render_status(result: Mapping[str, Any], presentation: Mapping[str, object]
     if task_state != "active" or task_reason:
         reason = _status_reason(task_reason)
         evidence.append(f"Task observation index: {task_state}" + (f" ({reason})" if reason else ""))
+    elif has_primary_action:
+        evidence.append("Task index: ready")
 
     if isinstance(readiness, Mapping):
         coverage_state = coverage.get("state")
         scheduling_evidence = _details(
             (
-                ("Machine heartbeat", heartbeat.get("freshness")),
+                ("Machine heartbeat", heartbeat.get("freshness") if not has_primary_action else None),
                 (
                     "Heartbeat observed at",
                     heartbeat.get("observed_at") if heartbeat.get("freshness") == "stale" else None,
                 ),
-                ("Project snapshot", snapshot.get("freshness")),
+                ("Project snapshot", "current" if snapshot.get("freshness") == "fresh" else snapshot.get("freshness")),
                 (
                     "Snapshot observed at",
                     snapshot.get("observed_at")
                     if snapshot_warning is None and snapshot.get("freshness") == "stale"
                     else None,
                 ),
-                ("Diagnostic coverage", f"{coverage_state} (Project binding)" if coverage_state else None),
-                ("Scheduling evidence", readiness.get("state")),
+                (
+                    "Diagnostic coverage",
+                    "complete (no active findings)"
+                    if coverage_state == "complete" and scheduler and scheduler.get("active_count") == 0
+                    else coverage_state,
+                ),
+                ("Scheduling evidence", readiness.get("state") if presentation.get("details") else None),
             )
         )
         if scheduling_evidence:
             evidence.append(scheduling_evidence)
     if primary is None:
         sections = ["\n".join([*lines, *evidence])]
+        if (
+            has_primary_action
+            and binding
+            and binding["enabled"]
+            and binding["write_eligibility"] == "eligible"
+            and agent_state == "active"
+            and heartbeat.get("freshness") == "fresh"
+            and snapshot.get("freshness") == "fresh"
+            and task_state == "active"
+            and not task_reason
+            and coverage.get("state") == "complete"
+            and scheduler
+            and scheduler.get("active_count") == 0
+        ):
+            command = format_runtime_action(("ps", "--project", project["path"]), presentation)
+            sections.append(f"Next: {command}")
     else:
         argv = shlex.split(primary["command"])
         explanation = primary["explanation"]
@@ -401,18 +450,20 @@ def _render_status(result: Mapping[str, Any], presentation: Mapping[str, object]
             elif snapshot_warning is not None:
                 argv.append("--details")
                 explanation = "Inspect why this project's scheduling snapshot is overdue."
-        displayed_command = format_action(argv[1:], presentation) if argv[0] == "qexp" else format_shell_command(argv)
+        displayed_command = (
+            format_runtime_action(argv[1:], presentation) if argv[0] == "qexp" else format_shell_command(argv)
+        )
         explanation = fill(explanation, width=80, break_long_words=False, break_on_hyphens=False)
-        sections = ["\n".join(lines), f"Next: {displayed_command}\n{explanation}", "\n".join(evidence)]
+        sections = ["\n".join([*lines, *evidence]), f"Next: {displayed_command}\n{explanation}"]
     if takeover is not None:
         if takeover["operation_status_command"] == primary_command:
             takeover = {**takeover, "operation_status_command": None}
-        sections.append(_render_status_takeover(takeover))
+        sections.append(_render_status_takeover(takeover, presentation))
     sections.extend(
         _render_prelaunch_claim(claim, primary_command, presentation) for claim in result.get("prelaunch_claims", ())
     )
     if snapshot_warning is not None:
-        sections.append(_render_snapshot_warning(snapshot_warning, details_enabled=bool(presentation.get("details"))))
+        sections.append(_render_snapshot_warning(snapshot_warning, presentation))
 
     repair_preview = None
     if isinstance(recovery, Mapping) and recovery.get("state") in {
@@ -439,7 +490,10 @@ def _render_status(result: Mapping[str, Any], presentation: Mapping[str, object]
                     ("Reason", _status_reason(recovery.get("reason"))),
                     ("Last progress", recovery.get("last_progress_at")),
                     ("Next check", recovery.get("next_check_at")),
-                    ("Read-only preview", repair_preview if repair_preview != primary_command else None),
+                    (
+                        "Read-only preview",
+                        _status_command(repair_preview, presentation) if repair_preview != primary_command else None,
+                    ),
                     ("Guidance", recovery_detail),
                 ),
             )
@@ -505,7 +559,9 @@ def _render_status(result: Mapping[str, Any], presentation: Mapping[str, object]
         sections.append(_section("Warnings", warning_rows))
 
     if not has_primary_action:
-        actions = [action for action in result["next_actions"] if action != repair_preview]
+        actions = [
+            _status_command(action, presentation) for action in result["next_actions"] if action != repair_preview
+        ]
         if actions:
             labels = ["Run"] * len(actions)
             if participation_state in {"unregistered", "inventory_only"}:

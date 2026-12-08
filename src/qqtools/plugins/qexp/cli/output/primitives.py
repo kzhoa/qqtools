@@ -264,6 +264,22 @@ def format_action(action: Sequence[str], presentation: Mapping[str, object], *, 
     return format_shell_command(["qexp", *_scoped_action(action, presentation, project)])
 
 
+def format_runtime_action(action: Sequence[str], presentation: Mapping[str, object]) -> str:
+    """Format human guidance, dropping a redundant default runtime locator."""
+    argv = list(action)
+    root = presentation.get("machine_runtime_root")
+    end = argv.index("--") if "--" in argv else len(argv)
+    for index, token in enumerate(argv[:end]):
+        flag, equals, value = token.partition("=")
+        if flag == "--machine-runtime-root":
+            root = value if equals else argv[index + 1]
+            del argv[index : index + (1 if equals else 2)]
+            break
+    if root == presentation.get("default_runtime_root"):
+        root = None
+    return format_action(argv, {**presentation, "machine_runtime_root": root})
+
+
 def _action_identity(action: Sequence[str]) -> tuple[tuple[str, ...], tuple[tuple[str, str], ...]]:
     """Compare operands and normalized switches of generated qexp actions."""
     argv = iter(action)

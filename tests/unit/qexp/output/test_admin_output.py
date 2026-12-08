@@ -33,11 +33,11 @@ def test_doctor_healthy_and_blocked_repair_have_distinct_outcomes() -> None:
     healthy_human = render(CliOutput(OutputKind.DOCTOR_VERIFY, healthy), "human")
     blocked_human = render(CliOutput(OutputKind.DOCTOR_REPAIR, blocked), "human")
 
-    assert "Outcome: healthy" in healthy_human
+    assert "healthy (3 tasks checked)" in healthy_human
     assert "Repair command" not in healthy_human
-    assert "Outcome: blocked" in blocked_human
-    assert "Blocked: 1" in blocked_human
-    assert "qexp admin repair --project /project" in blocked_human
+    assert blocked_human.startswith("Repair blocked for /project")
+    assert "1 blocked" in blocked_human
+    assert "Next: qexp admin repair --project /project --json" in blocked_human
     assert resolve_verify_exit_code(blocked) == 1
     assert json.loads(render(CliOutput(OutputKind.DOCTOR_REPAIR, blocked), "json")) == blocked
 
@@ -80,11 +80,11 @@ def test_clean_dry_run_and_pending_operation_are_not_called_removed() -> None:
     preview_human = render(CliOutput(OutputKind.CLEAN, preview), "human")
     pending_human = render(CliOutput(OutputKind.CLEAN, pending), "human")
 
-    assert "Deletion: none (dry run)" in preview_human
-    assert "Deletion performed: no" in preview_human
-    assert "Outcome: waiting" in pending_human
-    assert "Pending: 1" in pending_human
-    assert "Removed: 0" in pending_human
+    assert "Dry run — 1 eligible candidate" in preview_human
+    assert "No metadata deleted." in preview_human
+    assert "waiting ack" in pending_human
+    assert "1 pending" in pending_human
+    assert "0 removed" in pending_human
     assert "opaque-ref" in pending_human
     assert "qexp admin operation show opaque-ref --project /project" in pending_human
 

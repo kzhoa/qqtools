@@ -26,6 +26,7 @@ from .primitives import (
     _table,
     format_continuation,
     format_next,
+    format_runtime_action,
 )
 from .style import style_dim, style_key_value_line, style_lines, style_padded_state
 
@@ -514,59 +515,50 @@ def _validate_project_binding(result: Any) -> None:
 
 
 def _render_project_binding(result: Mapping[str, Any], presentation: Mapping[str, object]) -> str:
-    color = bool(presentation.get("color", False))
+    project = result["project_root"]
     reg = result["local_registry"]
-    inv = result["local_inventory"]
     shared = result["shared_registration"]
     conv = result["convergence"]
-    header = _section(
-        "Project Binding",
-        (
-            ("Project", _opt(result.get("project_root"))),
-            ("Project ID", _opt(result.get("project_id"))),
-            ("Machine", _opt(result.get("machine_name"))),
-            ("Runtime ID", _opt(result.get("runtime_id"))),
-            ("State", _opt(conv.get("status"))),
-            ("Write eligible", conv.get("write_eligible")),
-            ("Reasons", _format_bounded_list(conv.get("reasons") or (), limit=5) if conv.get("reasons") else None),
-        ),
-    )
-    rows = [
-        (
-            "local_registry",
-            reg.get("present"),
-            reg.get("machine_name"),
-            reg.get("registration_generation"),
-            reg.get("error") or ("enabled" if reg.get("enabled") else "disabled" if reg.get("present") else _EM_DASH),
-        ),
-        (
-            "local_inventory",
-            inv.get("present"),
-            inv.get("name_override") or result.get("machine_name"),
-            _EM_DASH,
-            inv.get("error")
-            or (
-                f"{inv.get('name_source')} / {'enabled' if inv.get('enabled') else 'disabled'}"
-                if inv.get("present")
-                else _EM_DASH
-            ),
-        ),
-        (
-            "shared_registration",
-            shared.get("present"),
-            shared.get("machine_name"),
-            shared.get("registration_generation"),
-            shared.get("error") or shared.get("write_eligibility") or _EM_DASH,
-        ),
-    ]
-    divider_styler = (lambda line: style_dim(line, color=True)) if color else None
-    table = _table(
-        ("Source", "Present", "Machine", "Generation", "State / Detail"),
-        rows,
-        value_formatter=lambda value: _sanitize(value, empty=_EM_DASH),
-        divider_styler=divider_styler,
-    )
-    return "\n\n".join((style_lines(header, color=color), table))
+    status = conv["status"]
+    expired = shared.get("write_eligibility") == "expired"
+    fields = [f"bound as {_sanitize(reg['machine_name'])}"] if reg.get("machine_name") else []
+    if reg.get("enabled") is True:
+        fields.append("enabled")
+    elif reg.get("enabled") is False:
+        fields.append("disabled")
+    label = {
+        "expired": "registration expired",
+        "runtime_mismatch": "registration ownership mismatch",
+        "generation_mismatch": "registration generation mismatch",
+        "conflict": "conflicting binding records",
+        "inaccessible": "Project storage inaccessible",
+        "registration_only": "shared registration only",
+        "registry_only": "local binding records incomplete",
+        "inventory_only": "local inventory only",
+        "disabled": "binding inactive",
+        "unregistered": "not enrolled",
+    }.get(status, status)
+    if status != "disabled" or not expired:
+        fields.append(label)
+    if expired and status != "expired":
+        fields.append("registration expired")
+    fields.append("write eligible" if conv["write_eligible"] else "writes unavailable")
+
+    lines = [f"Project: {_sanitize(project)} ({' · '.join(fields)})"]
+    scope = {**presentation, "machine_runtime_root": result["machine_runtime_root"]}
+    if conv["write_eligible"]:
+        lines.append(f"Next: {format_runtime_action(('ps', '-p', project), scope)}")
+    elif status == "expired":
+        # The producer reports expired only after verifying ownership and generation.
+        lines.append("  Renew this binding before scheduling new work.")
+        lines.append(f"Next: {format_runtime_action(('up', project, '--yes'), scope)}")
+    elif status in {"runtime_mismatch", "generation_mismatch", "registration_only"}:
+        lines.append("  Verify the registration owner and generation before changing this binding.")
+    elif status == "conflict":
+        lines.append("  Compare the binding records and resolve the conflict before making changes.")
+    inspect = format_runtime_action(("project", "binding", project, "--json"), scope)
+    lines.append(f"Next: {inspect}")
+    return "\n".join(lines)
 
 
 CONTRACTS = {

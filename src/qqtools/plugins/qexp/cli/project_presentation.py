@@ -36,6 +36,17 @@ def implicit_project_directory() -> str | None:
         return None
 
 
+def replayable_default_runtime_root() -> str | None:
+    """Identify the canonical default when a command without a locator would select it."""
+    from ..agent.context import default_machine_runtime_root, resolve_machine_runtime_root
+
+    try:
+        root = resolve_machine_runtime_root()
+        return str(root) if root.resolve() == default_machine_runtime_root() else None
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
 def encode_display_text(value: str) -> str:
     """Escape control characters so displayed text stays on one physical line."""
     if not isinstance(value, str):

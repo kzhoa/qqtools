@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shlex
 import textwrap
 from collections.abc import Mapping, Sequence
 from typing import Any
@@ -23,6 +24,7 @@ from .primitives import (
     _table,
     _value,
     format_action,
+    format_runtime_action,
 )
 
 
@@ -383,120 +385,127 @@ def _render_upgrade_repair(result: Mapping[str, Any], presentation: Mapping[str,
     )
 
 
-def _render_doctor(result: Mapping[str, Any], _presentation: Mapping[str, object]) -> str:
+def _admin_work_options(presentation: Mapping[str, object]) -> tuple[str, ...]:
+    max_items = presentation.get("max_work_items")
+    return ("--max-work-items", str(max_items)) if max_items not in (None, 64) else ()
+
+
+def _render_doctor(result: Mapping[str, Any], presentation: Mapping[str, object]) -> str:
+    project = presentation.get("project_path")
+    if project is None and (command := result.get("repair_command") or result.get("next_action")):
+        argv = shlex.split(command)
+        if "--project" in argv:
+            project = argv[argv.index("--project") + 1]
+    display_project = encode_display_text(project) if isinstance(project, str) else None
+    locator = ("--project", project) if isinstance(project, str) else ()
+    work = _admin_work_options(presentation)
+    strict = ("--strict",) if presentation.get("strict") else ()
+    repair = ("admin", "repair", *locator, *work, *strict)
     if "repaired" in result or "blocked" in result:
-        scope = result.get("scope", {})
-        budget = result.get("budget", {})
-        return _details(
-            (
-                ("Outcome", result.get("outcome")),
-                ("Complete", result.get("complete")),
-                ("Scope", scope.get("kind") if isinstance(scope, Mapping) else None),
-                ("Capture ID", scope.get("capture_id") if isinstance(scope, Mapping) else None),
-                ("Work generation", scope.get("work_generation") if isinstance(scope, Mapping) else None),
-                ("Phase", result.get("phase")),
-                ("Cursor", result.get("cursor")),
-                ("Semantic items", budget.get("semantic_items_consumed") if isinstance(budget, Mapping) else None),
-                ("Operations", budget.get("operations_consumed") if isinstance(budget, Mapping) else None),
-                ("Elapsed ms", budget.get("elapsed_ms") if isinstance(budget, Mapping) else None),
-                (
-                    "Semantic items remaining",
-                    budget.get("semantic_items_remaining") if isinstance(budget, Mapping) else None,
-                ),
-                ("Operations remaining", budget.get("operations_remaining") if isinstance(budget, Mapping) else None),
-                ("Exhaustion reason", budget.get("exhaustion_reason") if isinstance(budget, Mapping) else None),
-                ("Deferred phases", result.get("deferred_phases")),
-                ("Deferred phase count", result.get("deferred_phase_count")),
-                ("Remaining work", result.get("remaining_work")),
-                ("Repaired", result.get("repaired_count", len(result.get("repaired", ())))),
-                ("Blocked", result.get("blocked_count", len(result.get("blocked", ())))),
-                ("Rerun required", result.get("rerun_required")),
-                ("Next action", result.get("next_action")),
-                ("Message", result.get("message")),
+        target = f" for {display_project}" if display_project is not None else ""
+        repaired = result.get("repaired_count", len(result.get("repaired", ())))
+        blocked = result.get("blocked_count", len(result.get("blocked", ())))
+        counts = f"{repaired} repair actions, {blocked} blocked"
+        if blocked or result.get("outcome") == "blocked":
+            lines = [
+                f"Repair blocked{target} ({counts}).",
+                "Inspect the recorded intervention before retrying with --retry-intervention.",
+            ]
+            next_action = (*repair, "--json")
+        elif result.get("complete") is False:
+            lines = [f"Repair partial{target} ({counts}).", "Rerun to continue the remaining work in the next slice."]
+            next_action = repair
+        else:
+            lines = [f"Repair complete{target} ({counts})."]
+            next_action = ("status", "-p", project) if locator else ()
+        if locator and next_action:
+            lines.append(f"Next: {format_runtime_action(next_action, presentation)}")
+        return "\n".join(lines)
+    if "healthy" not in result and "complete" not in result:
+        return _render_named_operation(result, "doctor")
+
+    issues = result.get("issues", ())
+    checked = result.get("tasks_checked", 0)
+    count = len(issues)
+    if result.get("healthy"):
+        state = "healthy"
+    else:
+        state = f"{count} {'issue' if count == 1 else 'issues'} found"
+        if not result.get("complete"):
+            state += " so far"
+    width = presentation.get("terminal_width", 80)
+    heading = f"Project check: {display_project}" if display_project is not None else "Project check"
+    lines = textwrap.wrap(
+        f"{heading} — {state} ({checked} {'task' if checked == 1 else 'tasks'} checked).",
+        width=width,
+        break_long_words=False,
+        break_on_hyphens=False,
+    )
+    if not result.get("complete"):
+        lines.append("The check is incomplete.")
+    for issue in issues[:5]:
+        severity = encode_display_text(str(issue["severity"]))
+        code = encode_display_text(str(issue["code"]))
+        lines.append(f"  [{severity}] {code}")
+        detail = " · ".join(encode_display_text(str(issue[key])) for key in ("path", "message") if issue.get(key))
+        lines.extend(
+            textwrap.wrap(
+                detail,
+                width=width,
+                initial_indent="    ",
+                subsequent_indent="    ",
+                break_long_words=False,
+                break_on_hyphens=False,
             )
         )
-    if "healthy" in result or "complete" in result:
-        issues = result.get("issues", ())
-        issue_rows = []
-        if isinstance(issues, Sequence) and not isinstance(issues, (str, bytes, bytearray)):
-            for issue in issues[:20]:
-                if isinstance(issue, Mapping):
-                    issue_rows.append(
-                        (
-                            issue.get("severity"),
-                            issue.get("code"),
-                            issue.get("path"),
-                            issue.get("message"),
-                        )
-                    )
-        summary = _details(
-            (
-                ("Outcome", result.get("outcome", "healthy" if result.get("healthy") else "partial")),
-                ("Complete", result.get("complete")),
-                ("Healthy", result.get("healthy")),
-                ("Tasks checked", result.get("tasks_checked")),
-                ("Issue counts", result.get("issue_counts")),
-                ("Incomplete reasons", result.get("incomplete_reasons")),
-                ("Repair command", result.get("repair_command")),
-            )
-        )
-        if not issue_rows:
-            return summary
-        return "\n\n".join(
-            (
-                summary,
-                _table(("Severity", "Issue", "Path", "Message"), issue_rows, empty_message="No issues."),
-            )
-        )
-    return _render_named_operation(result, "doctor")
+    if count > 5:
+        lines.append(f"  {count - 5} more issues in the JSON report.")
+    if not result.get("healthy") and locator:
+        check = ("admin", "check", *locator, *work, *strict, "--json")
+        lines.extend(f"Next: {format_runtime_action(action, presentation)}" for action in (repair, check))
+    return "\n".join(lines)
 
 
-def _render_clean(result: Mapping[str, Any], _presentation: Mapping[str, object]) -> str:
-    lines = [
-        _details(
-            (
-                ("Outcome", result.get("outcome")),
-                ("Deletion", "none (dry run)" if result.get("dry_run") else result.get("deletion", "requested")),
-                ("Deletion performed", result.get("deletion_performed")),
-                ("Candidates", result.get("candidate_count", len(result.get("candidates", ())))),
-                ("Removed", result.get("removed_count", 0)),
-                ("Pending", result.get("pending_count", 0)),
-                ("Skipped", result.get("skipped_count", len(result.get("skipped", {})))),
-                ("Blocked", result.get("blocked_count", 0)),
-            )
-        )
-    ]
-    if result.get("candidates"):
-        lines.append(_details((("Candidate Task IDs", result.get("candidates")),)))
-    if result.get("removed_task_ids"):
-        lines.append(_details((("Removed Task IDs", result.get("removed_task_ids")),)))
-    if result.get("pending_task_ids"):
-        lines.append(_details((("Pending Task IDs", result.get("pending_task_ids")),)))
-    if result.get("skipped_task_ids"):
-        lines.append(_details((("Skipped Task IDs", result.get("skipped_task_ids")),)))
-    operations = result.get("operations")
-    if isinstance(operations, Mapping):
-        operation_rows = []
-        for task_id, operation in operations.items():
-            if not isinstance(operation, Mapping):
-                continue
-            operation_rows.append(
-                (
-                    task_id,
-                    operation.get("state"),
-                    operation.get("operation_reference"),
-                    operation.get("follow_up_command"),
-                )
-            )
-        if operation_rows:
-            lines.append(
-                _table(
-                    ("Task", "State", "Operation", "Follow-up"),
-                    operation_rows,
-                    empty_message="No cleanup operations.",
-                )
-            )
-    return "\n\n".join(item for item in lines if item)
+def _render_clean(result: Mapping[str, Any], presentation: Mapping[str, object]) -> str:
+    candidates = result["candidates"]
+    skipped = result["skipped"]
+    blockers = set(result.get("blocked_task_ids", ())) | set(skipped)
+    operations = result.get("operations", {})
+    removed = result.get("removed_task_ids", ())
+    pending = result.get("pending_task_ids", ())
+    if result["dry_run"]:
+        eligible = [task_id for task_id in candidates if task_id not in blockers]
+        lines = [
+            f"Dry run — {len(eligible)} eligible {'candidate' if len(eligible) == 1 else 'candidates'}, "
+            f"{len(blockers)} blocked. No metadata deleted."
+        ]
+        lines.extend(f"  eligible  {encode_display_text(task_id)}" for task_id in eligible)
+    else:
+        eligible = []
+        removed_count = result.get("removed_count", len(removed))
+        pending_count = result.get("pending_count", len(pending))
+        lines = [f"Cleanup — {removed_count} removed, {pending_count} pending, {len(blockers)} blocked."]
+        if not result.get("deletion_performed", bool(result["removed"] or removed)):
+            lines.append("No metadata deleted.")
+        lines.extend(f"  removed   {encode_display_text(task_id)}" for task_id in removed)
+        lines.extend(f"  pending   {encode_display_text(task_id)}" for task_id in pending)
+    for task_id in sorted(blockers):
+        lines.append(f"  blocked   {encode_display_text(task_id)}")
+        lines.extend(f"    {encode_display_text(reason)}" for reason in skipped.get(task_id, ()))
+    for task_id, operation in operations.items():
+        if not isinstance(operation, Mapping):
+            continue
+        lines.append(f"  {encode_display_text(task_id)} · {str(operation.get('state', 'unknown')).replace('_', ' ')}")
+        if machines := operation.get("pending_machines"):
+            lines.append(f"    Awaiting acknowledgement from {', '.join(map(encode_display_text, machines))}")
+        lines.extend(f"    {encode_display_text(reason)}" for reason in operation.get("blockers", ()))
+        if command := operation.get("follow_up_command"):
+            lines.append(f"    Follow-up: {format_runtime_action(shlex.split(command)[1:], presentation)}")
+    if eligible and isinstance(project := presentation.get("project_path"), str):
+        options = presentation.get("clean_options", ())
+        apply = ("admin", "clean", "--project", project, *options, *_admin_work_options(presentation))
+        lines.append(f"Next: {format_runtime_action(apply, presentation)}")
+    return "\n".join(lines)
 
 
 def _render_operation(result: Mapping[str, Any], _presentation: Mapping[str, object]) -> str:

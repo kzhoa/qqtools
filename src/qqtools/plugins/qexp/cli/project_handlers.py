@@ -783,12 +783,17 @@ def dispatch_project(
             machine_runtime=execution_context.machine_runtime,
         )
         presentation = {"project_line": project_line, "implicit_project": True} if project_line is not None else {}
+        presentation["machine_runtime_root"] = str(execution_context.machine_runtime.root)
         presentation["snapshot_warning_instance"] = warning_instance
         return CommandOutcome(0, CliOutput(OutputKind.STATUS, result, presentation))
     if handler in {"machine_list", "machine_show"}:
         if handler == "machine_list":
             result = observer.list_machines(cfg)
-            return CommandOutcome(0, CliOutput(OutputKind.MACHINES, result))
+            presentation = {
+                "project_path": str(cfg.project_root),
+                "machine_runtime_root": str(execution_context.machine_runtime.root),
+            }
+            return CommandOutcome(0, CliOutput(OutputKind.MACHINES, result, presentation))
         else:
             result = status_commands.machine_detail(cfg, args.name)
             return CommandOutcome(0, CliOutput(OutputKind.MACHINE_SHOW, result))
@@ -810,7 +815,15 @@ def dispatch_project(
             )
         )
         output_kind = OutputKind.DOCTOR_VERIFY if handler == "admin_check" else OutputKind.DOCTOR_REPAIR
-        return CommandOutcome(resolve_verify_exit_code(result, strict=args.strict), CliOutput(output_kind, result))
+        presentation = {
+            "project_path": str(cfg.project_root),
+            "machine_runtime_root": str(context.machine_runtime.root),
+            "max_work_items": args.max_work_items,
+            "strict": args.strict,
+        }
+        return CommandOutcome(
+            resolve_verify_exit_code(result, strict=args.strict), CliOutput(output_kind, result, presentation)
+        )
     if handler == "admin_operation_show":
         if args.project is None:
             raise CliUsageError("admin operation show requires explicit --project PATH.")
@@ -850,6 +863,19 @@ def dispatch_project(
                     operation["follow_up_command"] = (
                         f"qexp admin operation show {reference} --project {shlex.quote(str(cfg.project_root))}"
                     )
-        return CommandOutcome(0, CliOutput(OutputKind.CLEAN, result))
+        age = args.older_than
+        age_label = f"{age // 86400}d" if age and age % 86400 == 0 else f"{age}s"
+        selection = ()
+        if args.task_id is not None:
+            selection = (f"--task-id={args.task_id}",) if args.task_id.startswith("-") else ("--task-id", args.task_id)
+        elif args.group is not None:
+            selection = (f"--group={args.group}",) if args.group.startswith("-") else ("--group", args.group)
+        presentation = {
+            "project_path": str(cfg.project_root),
+            "machine_runtime_root": str(context.machine_runtime.root),
+            "clean_options": (*selection, "--older-than", age_label, "--limit", str(args.limit)),
+            "max_work_items": args.max_work_items,
+        }
+        return CommandOutcome(0, CliOutput(OutputKind.CLEAN, result, presentation))
 
     return CommandOutcome(0)

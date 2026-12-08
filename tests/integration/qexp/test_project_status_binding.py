@@ -65,7 +65,7 @@ def test_status_observes_exact_local_registration_without_enumerating_peers(proj
 
     assert main(status_args(runtime, root)) == 0
     output = capsys.readouterr().out
-    assert "Machine: g3" in output
+    assert "bound as g3" in output
     assert "Project takeover preview help" not in output
     assert main([*status_args(runtime, root), "--details"]) == 0
     assert "Project takeover preview help" in capsys.readouterr().out

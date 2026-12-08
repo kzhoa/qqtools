@@ -24,6 +24,7 @@ from .primitives import (
     _table,
     _value,
     format_action,
+    format_runtime_action,
 )
 
 _RECOVERY_SUMMARIES = {
@@ -72,11 +73,11 @@ def _render_machine_init(result: Mapping[str, Any], presentation: Mapping[str, o
         lines.append(f"MachineRuntime root: {encode_display_text(root)}")
     project = presentation.get("project_path")
     if isinstance(project, str):
-        command = format_action(("project", "register", project), presentation)
+        command = format_runtime_action(("project", "register", project), presentation)
         lines.append(f"Next: {command}")
     else:
-        init_cmd = format_action(("project", "init", "."), presentation)
-        reg_cmd = format_action(("project", "register", "."), presentation)
+        init_cmd = format_runtime_action(("project", "init", "."), presentation)
+        reg_cmd = format_runtime_action(("project", "register", "."), presentation)
         lines.extend(
             (
                 "From the intended new project directory:",

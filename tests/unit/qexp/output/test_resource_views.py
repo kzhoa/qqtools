@@ -183,7 +183,7 @@ def test_machine_list_does_not_present_stale_gpu_observations_as_free_capacity()
     }
 
     output = _human(OutputKind.MACHINES, [stale])
-    row = output.splitlines()[-1]
+    row = next(line for line in output.splitlines() if line.startswith("gpu-stale "))
 
     assert "gpu-stale" in row
     assert "  7  " not in row
