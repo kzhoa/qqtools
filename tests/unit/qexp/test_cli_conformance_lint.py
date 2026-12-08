@@ -15,12 +15,15 @@ APPENDIX_A_ALLOWLIST = frozenset(
         "qexp run: -n",
         "qexp submit: -n",
         "qexp init: --machine",
+        "qexp up: --machine",
         "qexp project register: --machine",
         "qexp admin takeover: --machine",
         "qexp admin machine retire: --machine",
     }
 )
-_PORCELAIN = set("ps history top run logs attach show why cancel retry wait gpus cpus notify use".split())
+_PORCELAIN = set(
+    "ps history top run logs attach show why cancel retry wait gpus cpus notify use up down doctor".split()
+)
 _TIER3 = re.compile(
     r"\b(fencing|cas|tombstone|generation|writer_floor|journal|reconciliation|machineruntime|schema-6|control-plane|snapshot|activation|lease|idempotency|plumbing)\b",
     re.I,
@@ -52,6 +55,7 @@ _PAIR_DIFFERENCES = {
     **{
         (f"notify {verb}", "notifications set"): {
             "--disabled",
+            "--no-enabled",
             "--enabled",
             "--no-input",
             "--secret-env",
@@ -201,3 +205,17 @@ def test_default_root_help_hides_expert_globals_and_groups_three_tiers(capsys):
 )
 def test_duration_values_reach_handlers_in_seconds(argv, dest, seconds):
     assert getattr(build_parser().parse_args(argv), dest) == seconds
+
+
+@pytest.mark.parametrize(
+    ("command", "flags"),
+    [
+        (["agent", "config", "idle-job", "set"], ("--no-enabled", "--disable")),
+        (["notifications", "set"], ("--no-enabled", "--disabled")),
+        (["config", "set", "progress"], ("--no-enabled", "--disabled")),
+    ],
+)
+def test_boolean_aliases_preserve_handler_input(command, flags):
+    parser = build_parser()
+    canonical, legacy = (parser.parse_args([*command, flag]) for flag in flags)
+    assert vars(canonical) == vars(legacy)

@@ -10,6 +10,7 @@ from ..agent.context import MachineRuntime
 from ..commands import notifications as notification_commands
 from ..config_types import RootConfig
 from .errors import CliOperationalError, CliUsageError
+from .interaction import is_interactive_session
 from .outcome import CommandOutcome
 from .output import CliOutput, OutputKind
 
@@ -26,7 +27,7 @@ def _webhook_input(args: Any) -> str | None:
         return args.webhook
     if args.webhook_stdin:
         return _read_webhook_stdin()
-    if not sys.stdin.isatty():
+    if not is_interactive_session(args):
         raise CliUsageError("Webhook input is required outside an interactive terminal; use --webhook-stdin.")
     webhook = getpass.getpass("Feishu webhook: ")
     if not webhook:

@@ -179,7 +179,9 @@ def _active_machine_identity(runtime: MachineRuntime) -> tuple[int, str, int] | 
     status_path = runtime.paths["agent"] / "status.json"
     try:
         status = read_json(status_path).get("machine_agent", {})
-    except (OSError, ValueError):
+    except (AttributeError, OSError, ValueError):
+        return None
+    if not isinstance(status, dict):
         return None
     instance_id = status.get("instance_id")
     start_ticks = status.get("pid_start_time_ticks")

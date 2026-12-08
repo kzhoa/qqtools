@@ -146,6 +146,48 @@ def _binding_recovery_is_clear(runtime: MachineRuntime, bindings: Sequence[Proje
     return True
 
 
+def _disabled_writers_clear(runtime, bindings, revision):
+    """Page through local writers once for each continuously disabled native roster."""
+    from ..config_types import RootConfig
+    from ..runtime.responsibility_process_capture import observe_runner_processes
+
+    key = (revision, tuple(bindings))
+    previous = getattr(runtime, "_disabled_writer_census", None)
+    if previous is None or previous[0] != key:
+        if previous is not None and previous[1] is not None:
+            previous[1].close()
+
+        def observations():
+            for binding in bindings:
+                cfg = RootConfig.from_canonical_paths(
+                    binding.shared_root,
+                    binding.shared_root.parent,
+                    binding.machine_name,
+                    runtime.project_paths(binding.project_id)["root"],
+                )
+                yield from observe_runner_processes(cfg)
+
+        previous = (key, observations())
+        runtime._disabled_writer_census = previous
+    scan = previous[1]
+    if scan is None:
+        return True
+    try:
+        for _ in range(64):
+            if next(scan):
+                scan.close()
+                runtime._disabled_writer_census = None
+                return False
+    except StopIteration:
+        runtime._disabled_writer_census = (key, None)
+        return True
+    except _ORDINARY_ERRORS:
+        scan.close()
+        runtime._disabled_writer_census = None
+        return False
+    return False
+
+
 def _first_unready_authority(runtime: MachineRuntime, bindings: Sequence[ProjectBinding]) -> ProjectBinding | None:
     ready_generations = getattr(runtime, "authority_ready_generations", None)
     for binding in bindings:
@@ -315,7 +357,23 @@ def advance_machine_idle_job(
             return tick_with_unknown_demand(
                 "upgrade_blocks_idle", project_ids=upgrade_blockers, bindings=observed_bindings
             )
-        if enrollment_blockers := getattr(runtime, "recovery_enrollment_pending_projects", set()):
+        # A disabled native binding can be awaiting its first remote enrollment
+        # observation without owning any local execution. The full local
+        # recovery census below still fences its writers and responsibilities.
+        pending = getattr(runtime, "recovery_enrollment_pending_projects", set())
+        if pending:
+            from ..runtime.authority_scan import is_path_present
+
+            native_disabled = tuple(
+                binding
+                for binding in observed_bindings
+                if not binding.enabled
+                and binding.project_id in pending
+                and not is_path_present(runtime.migration_path(binding.project_id))
+            )
+            if native_disabled and _disabled_writers_clear(runtime, native_disabled, registry_revision):
+                pending = pending.difference(binding.project_id for binding in native_disabled)
+        if enrollment_blockers := pending:
             return tick_with_unknown_demand("recovery_enrollment_pending", project_ids=enrollment_blockers)
         if retry_blockers := getattr(runtime, "maintenance_retry_idle_blocked_projects", set()):
             return tick_with_unknown_demand("maintenance_retry_pending", project_ids=retry_blockers)

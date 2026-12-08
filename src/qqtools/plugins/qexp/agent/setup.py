@@ -23,6 +23,7 @@ from ..layout import (
 from ..runtime.authority_scan import iter_evidence_files
 from ..runtime.paths import shared_paths
 from ..runtime.process_evidence import inspect_local_group_identity, inspect_wrapper_identity
+from ..runtime.registration_authority import RegistrationIdentity
 from ..runtime.store import AtomicReplaceError, atomic_replace, read_json
 from .bindings import REGISTRY_VERSION, ProjectBinding
 from .config import (
@@ -43,6 +44,7 @@ from .inventory import (
     canonical_shared_root,
     exact_binding_for_entry,
     find_inventory_entries,
+    inventory_selection_error,
     inventory_status,
     load_inventory,
     reconcile_live_bindings_locked,
@@ -61,8 +63,24 @@ class SetupUsageError(ValueError):
     """A setup request contains an invalid user-controlled value."""
 
 
+class InventorySelectionError(SetupUsageError):
+    """A local selector has no unique match."""
+
+
 class SetupOperationalError(RuntimeError):
     """A recognized machine or Project state blocks setup progress."""
+
+
+class ProjectRegistrationUnavailable(SetupOperationalError):
+    """Enablement is fenced by an unavailable shared registration."""
+
+    def __init__(self, binding: ProjectBinding, state: str) -> None:
+        self.binding = binding
+        self.state = state
+        super().__init__(
+            f"cannot enable project {binding.project_id!r}: registration is "
+            f"{state}; resolve registration authority first."
+        )
 
 
 class MachineResetConfirmationRequired(SetupOperationalError):
@@ -802,6 +820,10 @@ def register_projects(
     adopt_existing: bool = False,
     replace_current: bool = False,
     cancel_replacement: bool = False,
+    expected_adoption: RegistrationIdentity | None = None,
+    expected_runtime_id: str | None = None,
+    expected_machine_name: str | None = None,
+    expected_project_id: str | None = None,
 ) -> dict[str, Any]:
     """Enroll explicit Projects or the saved local inventory incrementally."""
     machine_runtime = _runtime(runtime)
@@ -841,8 +863,12 @@ def register_projects(
         raise SetupUsageError("--from-pool does not accept --machine or --name-source.")
     if adopt_existing and (from_pool or len(selected_paths) != 1 or machine_name is None):
         raise SetupUsageError("--adopt-existing requires one Project path and --machine NAME.")
+    if expected_adoption is not None and not adopt_existing:
+        raise SetupUsageError("An adoption witness requires explicit adoption.")
     config = load_agent_config(machine_runtime)
     with machine_runtime.agent_lifecycle_guard():
+        if expected_runtime_id is not None and machine_runtime.observe_instance_id() != expected_runtime_id:
+            raise SetupOperationalError("The local machine identity changed before registration.")
         with machine_runtime.inventory_guard():
             with machine_runtime.registry_guard():
                 reconciliation = _reconcile_inventory_for_intent(machine_runtime)
@@ -878,6 +904,8 @@ def register_projects(
                             }
                         )
                         continue
+                    if expected_project_id is not None and stable_id != expected_project_id:
+                        raise SetupOperationalError("Project identity changed before registration.")
                     current = _entry_by_identity(entries, stable_id, root)
                     exact_entry = current or ProjectInventoryEntry(stable_id, root)
                     binding, binding_conflict = exact_binding_for_entry(exact_entry, reconciliation.bindings)
@@ -900,6 +928,8 @@ def register_projects(
                         machine_name=machine_name,
                         name_source=name_source,
                     )
+                    if expected_machine_name is not None and effective != expected_machine_name:
+                        raise SetupOperationalError("The planned Project registration name changed.")
                     updated = ProjectInventoryEntry(
                         stable_id, root, current.enabled if current else True, source, override
                     )
@@ -928,7 +958,8 @@ def register_projects(
                 try:
                     with machine_runtime.registry_guard():
                         assert_binding_mutation_allowed(machine_runtime.root, entry.project_id, binding)
-                    _load_project_identity(entry.shared_root)
+                    if _load_project_identity(entry.shared_root) != entry.project_id:
+                        raise SetupOperationalError("Project identity changed before registration.")
                     _validate_project_enrollment(entry.shared_root)
                     effective, source, override = _name_intent(
                         machine_runtime,
@@ -938,6 +969,8 @@ def register_projects(
                         machine_name=machine_name if not from_pool else None,
                         name_source=name_source if not from_pool else None,
                     )
+                    if expected_machine_name is not None and effective != expected_machine_name:
+                        raise SetupOperationalError("The planned Project registration name changed.")
                     if source != entry.name_source or override != entry.name_override:
                         replacement = ProjectInventoryEntry(
                             entry.project_id, entry.shared_root, entry.enabled, source, override
@@ -952,6 +985,8 @@ def register_projects(
                         effective,
                         enabled=entry.enabled,
                         adopt_existing=adopt_existing,
+                        **({"expected_project_id": expected_project_id} if expected_project_id is not None else {}),
+                        **({"expected_adoption": expected_adoption} if expected_adoption is not None else {}),
                     )
                     result_status = "registered" if registration.binding.enabled else "disabled"
                     results.append(_result_for_binding(entry, registration.binding, status=result_status))
@@ -979,16 +1014,40 @@ def list_projects(runtime: MachineRuntime | str | Path | None) -> dict[str, Any]
         ) from exc
 
 
-def _selected_entry(
-    runtime: MachineRuntime, selector: str | Path
-) -> tuple[int, list[ProjectInventoryEntry], ProjectInventoryEntry]:
-    revision, entries = load_inventory(runtime)
+def renew_local_registration(runtime: MachineRuntime, binding: ProjectBinding) -> None:
+    """Recheck the local binding and renew its exact shared registration."""
+    with runtime.agent_lifecycle_guard():
+        runtime.assert_no_pending_project_registration()
+        with runtime.registry_guard():
+            _, bindings = runtime.load_registry_uncached()
+            if binding not in bindings or runtime.observe_instance_id() != binding.runtime_instance_id:
+                raise RuntimeError("The local binding changed after confirmation.")
+            assert_binding_mutation_allowed(runtime.root, binding.project_id, binding)
+        if not runtime.registration.reactivate_binding(binding, repair_invalid_expiry=False):
+            raise RuntimeError("The shared registration changed after confirmation.")
+
+
+def _selected_entry(entries: list[ProjectInventoryEntry], selector: str | Path) -> ProjectInventoryEntry:
     matches = find_inventory_entries(entries, selector)
     if len(matches) != 1:
-        if not matches:
-            raise SetupUsageError(f"machine Project inventory has no entry for {selector!r}.")
-        raise SetupUsageError(f"machine Project inventory selector {selector!r} is ambiguous.")
-    return revision, entries, matches[0]
+        raise InventorySelectionError(inventory_selection_error(selector, matches, entries))
+    return matches[0]
+
+
+def _reconciled_entry(
+    entries: list[ProjectInventoryEntry] | tuple[ProjectInventoryEntry, ...], selected: ProjectInventoryEntry
+) -> ProjectInventoryEntry:
+    entry = next(
+        (
+            item
+            for item in entries
+            if item.project_id == selected.project_id and item.shared_root == selected.shared_root
+        ),
+        None,
+    )
+    if entry is None:
+        raise SetupOperationalError("Project inventory selection changed during reconciliation; retry.")
+    return entry
 
 
 def remove_project(runtime: MachineRuntime | str | Path | None, selector: str | Path) -> dict[str, Any]:
@@ -999,17 +1058,12 @@ def remove_project(runtime: MachineRuntime | str | Path | None, selector: str | 
         machine_runtime.assert_no_pending_project_registration()
         with machine_runtime.inventory_guard():
             with machine_runtime.registry_guard():
-                _selected_entry(machine_runtime, selector)
+                selected = _selected_entry(load_inventory(machine_runtime)[1], selector)
                 reconciliation = _reconcile_inventory_for_intent(machine_runtime)
             _require_unblocked_reconciliation(reconciliation)
             revision = reconciliation.inventory_revision
             entries = list(reconciliation.entries)
-            matches = find_inventory_entries(entries, selector)
-            if len(matches) != 1:
-                if not matches:
-                    raise SetupUsageError(f"machine Project inventory has no entry for {selector!r}.")
-                raise SetupUsageError(f"machine Project inventory selector {selector!r} is ambiguous.")
-            entry = matches[0]
+            entry = _reconciled_entry(entries, selected)
             if machine_runtime.paths["replacement_transaction"].exists():
                 raise SetupOperationalError("Project removal is blocked by a pending machine replacement.")
             if machine_runtime.paths["registration_transaction"].exists():
@@ -1034,20 +1088,18 @@ def _prepare_project_enablement(
     machine_runtime: MachineRuntime,
     selector: str | Path,
     enabled: bool,
+    *,
+    expected_binding: ProjectBinding | None = None,
 ) -> tuple[InventoryReconciliation, ProjectInventoryEntry, ProjectBinding, dict[str, Any] | None]:
     """Prepare local enablement state while lifecycle, inventory, and registry guards are held."""
-    _selected_entry(machine_runtime, selector)
+    selected = _selected_entry(load_inventory(machine_runtime)[1], selector)
     reconciliation = _reconcile_inventory_for_intent(machine_runtime)
-    entries = list(reconciliation.entries)
-    matches = find_inventory_entries(entries, selector)
-    if len(matches) != 1:
-        if not matches:
-            raise SetupUsageError(f"machine Project inventory has no entry for {selector!r}.")
-        raise SetupUsageError(f"machine Project inventory selector {selector!r} is ambiguous.")
-    entry = matches[0]
+    entry = _reconciled_entry(reconciliation.entries, selected)
     binding, binding_conflict = exact_binding_for_entry(entry, reconciliation.bindings)
     if binding_conflict:
         raise SetupOperationalError("Project registry identity and shared path conflict.")
+    if expected_binding is not None and binding != expected_binding:
+        raise SetupOperationalError("The local binding changed after confirmation.")
     if binding is None:
         raise SetupUsageError(f"Project {entry.project_id!r} is not registered.")
     if (
@@ -1102,6 +1154,9 @@ def set_project_enablement(
     runtime: MachineRuntime | str | Path | None,
     selector: str | Path,
     enabled: bool,
+    *,
+    expected_binding: ProjectBinding | None = None,
+    expected_registry_revision: int | None = None,
 ) -> dict[str, Any]:
     if type(enabled) is not bool:
         raise SetupUsageError("project enablement must be a bool.")
@@ -1117,9 +1172,11 @@ def set_project_enablement(
                         machine_runtime,
                         selector,
                         enabled,
+                        expected_binding=expected_binding,
                     )
                     if early_result is not None:
                         return early_result
+        selector = binding.project_id
         observed_binding = binding
         observed_registry_revision = reconciliation.registry_revision
         is_eligible = machine_runtime.binding_write_eligible(observed_binding, renew=True)
@@ -1129,19 +1186,22 @@ def set_project_enablement(
         machine_runtime.assert_no_pending_project_registration()
         with machine_runtime.inventory_guard():
             with machine_runtime.registry_guard():
+                if (
+                    expected_registry_revision is not None
+                    and machine_runtime.load_registry_uncached()[0] != expected_registry_revision
+                ):
+                    raise SetupOperationalError("Project registry changed before the enablement update; retry.")
                 if enabled:
                     current_revision, current_bindings = machine_runtime.load_registry_uncached()
                     if current_revision != observed_registry_revision or observed_binding not in current_bindings:
                         raise SetupOperationalError("Project registry changed during enablement validation; retry.")
                     if not is_eligible:
-                        raise SetupOperationalError(
-                            f"cannot enable project {observed_binding.project_id!r}: registration is "
-                            f"{authority.get('state', 'unavailable')}; resolve registration authority first."
-                        )
+                        raise ProjectRegistrationUnavailable(observed_binding, authority.get("state", "unavailable"))
                 reconciliation, entry, binding, early_result = _prepare_project_enablement(
                     machine_runtime,
                     selector,
                     enabled,
+                    expected_binding=expected_binding,
                 )
                 if early_result is not None:
                     return early_result

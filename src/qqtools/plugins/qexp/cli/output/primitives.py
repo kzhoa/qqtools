@@ -229,11 +229,24 @@ def _scoped_action(action: Sequence[str], presentation: Mapping[str, object], pr
             del argv[index : index + 2]
     elif project and project.removesuffix("/.qexp") != presentation.get("implicit_directory"):
         argv[end:end] = ["--project", project]
+    runtime = presentation.get("machine_runtime_root")
+    if (
+        isinstance(runtime, str)
+        and runtime
+        and argv[:1] != ["use"]
+        and not any(option.split("=", 1)[0] == "--machine-runtime-root" for option in options)
+    ):
+        argv[:0] = ["--machine-runtime-root", runtime]
+    if "--machine-runtime-root" in argv[: argv.index("--") if "--" in argv else len(argv)]:
+        i = argv.index("--machine-runtime-root")
+        if argv[i + 1].startswith("-"):
+            argv[i : i + 2] = [f"--machine-runtime-root={argv[i + 1]}"]
     return argv
 
 
-def _shell_command(argv: Sequence[str]) -> str:
-    words = ["qexp"]
+def format_shell_command(argv: Sequence[str]) -> str:
+    """Join command arguments without embedding terminal control characters."""
+    words = []
     for value in argv:
         if value.isprintable() or not value:
             words.append(shlex.quote(value))
@@ -248,7 +261,7 @@ def _shell_command(argv: Sequence[str]) -> str:
 
 def format_action(action: Sequence[str], presentation: Mapping[str, object], *, project: str | None = None) -> str:
     """Render a shell-copyable command for the selected Project."""
-    return _shell_command(_scoped_action(action, presentation, project))
+    return format_shell_command(["qexp", *_scoped_action(action, presentation, project)])
 
 
 def _action_identity(action: Sequence[str]) -> tuple[tuple[str, ...], tuple[tuple[str, str], ...]]:
@@ -288,10 +301,10 @@ def format_next(
         if identity in seen:
             continue
         seen.add(identity)
-        commands.append(_shell_command(argv))
+        commands.append(format_shell_command(["qexp", *argv]))
         if len(commands) == 2:
             break
-    return "Next: " + "  |  ".join(commands) if commands else ""
+    return "\n".join(f"Next: {command}" for command in commands)
 
 
 def task_action(command: str, task_id: str, *options: str) -> tuple[str, ...]:

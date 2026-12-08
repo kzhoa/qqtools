@@ -93,6 +93,8 @@ Every story line is evaluated against these targets:
 | S6 | Tune this machine: visible GPUs, CPU slots, idle job, agent mode | Porcelain + Plumbing | Planned |
 | S7 | Notifications: configure once, test, override per Project | Porcelain | Planned |
 | S8 | Something is wrong: Task stuck queued, agent stopped/stale, snapshot overdue; diagnose and recover | Porcelain -> Plumbing | Normative (§2.6) |
+| S8b | Join or restore a Project through its directory or symlink with `qexp up [PATH]`. Confirm the named local binding and wait for that Project to become ready. | Porcelain | Normative |
+| S8c | Use `qexp down [PATH]` to disable new work. Observe draining with `ps` and use `down --wait --stop-agent` to finish maintenance when all local Projects are disabled and drained. | Porcelain | Normative |
 | S9 | Machine lost: take over Project, recover Tasks | Admin | Covered by [qexp-project-recovery.md](../qexp-project-recovery.md) |
 | S10 | Upgrade qexp across machines | Admin | Covered by [qexp_upgrade_guide.md](qexp_upgrade_guide.md) |
 | S11 | Scripting: CI or notebook submits, waits, and parses JSON | Plumbing (JSON) | Planned |
@@ -142,9 +144,10 @@ shared directory `/shared/proj` (not yet initialized).
 - **Command:** `qexp run -- python train.py`
 - **Target Sees:**
   - Single confirmation line with full Task ID, derived name, resource request, and machine (`g3`).
-  - `Next: qexp ps  |  qexp logs <id> -f`
+  - `Next: qexp ps`
+  - `Next: qexp logs c5zxbmxv5h0m -f`
 - **Decides:** Watch overall status (`ps`) or follow logs (`logs -f`).
-- **Failure branch:** Local agent fails to start -> clearly states the Task **is submitted** (do not resubmit), states the failure cause in Tier-1/2 terms, and prints `Next: qexp agent start  |  qexp show <id>`.
+- **Failure branch:** Local agent fails to start -> clearly states the Task **is submitted** (do not resubmit), states the failure cause in Tier-1/2 terms, and prints separate commands to start the agent and inspect the saved Task.
 - Human output gives the cause and a scoped recovery command. The prepared operation and retry key remain available to scripting clients.
 
 #### Step 5: Observe the Task running
@@ -153,7 +156,7 @@ shared directory `/shared/proj` (not yet initialized).
 - **Target Sees:**
   - Single `Project:` header (not duplicated on stdout and stderr), machine/agent state, GPU/CPU occupancy, accurate active summary, and the running Task row with a copyable ID.
 - **Decides:** Leave it running, stream logs with `qexp logs @last -f`, or inspect details with `qexp show @last`.
-- **Failure branch:** Run outside `/shared/proj` without `use` -> prints `Project is required` and `Next: cd <project>  |  qexp use <project>`.
+- **Failure branch:** Run outside `/shared/proj` without `use` -> prints `Project is required` and explains how to enter the Project directory or select it with `qexp use`.
 
 **S1 Metrics (baseline vs. target):**
 - Mandatory steps: 5 (init, project init, project register, run, ps) — justified by separation of machine identity, shared truth, and local enrollment.
@@ -186,7 +189,8 @@ active local agent on `g3`.
 - **Command:** `qexp run --gpus 2 -n "mix-c s233" -- python train.py -c mix_c.yaml`
 - **Target Sees:**
   - `Submitted <task_id>  (mix-c s233 · 2 GPU · g3)`
-  - `Next: qexp ps  |  qexp logs <task_id> -f`
+  - `Next: qexp ps`
+  - `Next: qexp logs c5zxbmxv5h0m -f`
 - **Decides:** Follow logs or check queue overview.
 - **Failure branch:** Invalid resource spec or syntax -> exit 2 with concise cause and example.
 
@@ -211,16 +215,18 @@ active local agent on `g3`.
 - **Command:** `qexp why @last`
 - **Target Sees:**
   - Full Task ID and name, `failed` state with exit code, machine, attempt number, elapsed time, truncated one-line command, and the last N lines of log.
-  - `Next: qexp logs <task_id> --tail 100  |  qexp retry <task_id>`
+  - `Next: qexp logs c5zxbmxv5h0m --tail 100`
+  - `Next: qexp retry c5zxbmxv5h0m`
 - **Decides:** Fix code/config and retry, or inspect more logs.
-- **Failure branch:** Log file missing -> states log is unavailable and prints `Next: qexp show <task_id> --details`.
+- **Failure branch:** With a missing log, show the recorded exit code and identify the unavailable log. Offer `show --details` and `retry` on separate lines with the failed Task ID.
 
 #### Step 5: Retry the failed Task
 - **Intent:** Re-run the Task after fixing the issue.
 - **Command:** `qexp retry @last`
 - **Target Sees:**
   - Confirmation prompt on TTY (or `--yes` non-interactively), then one-line outcome summary (`Retry: 1 accepted · 0 skipped · 0 failed`) and copyable Task ID.
-  - `Next: qexp logs <task_id> -f  |  qexp ps`
+  - `Next: qexp logs c5zxbmxv5h0m -f`
+  - `Next: qexp ps`
 - **Decides:** Watch the new Attempt.
 - **Failure branch:** Task is not in a retryable state -> reports `skipped` with reason, exit 1, and suggests `qexp show <task_id>`.
 
@@ -247,7 +253,7 @@ or `blocked`.
 - **Command:** `qexp why <id>`
 - **Target Sees:**
   - Full Task ID, state (`queued`/`blocked`), explicit blocking reason, and upstream dependency states (if any).
-  - If blocked on agent/capacity/health: `Next: qexp status  |  qexp show <id> --details`.
+  - When the agent or capacity blocks dispatch, print `Next: qexp status` followed on a separate line by `Next: qexp show c5zxbmxv5h0m --details`.
 - **Decides:** Wait for upstream dependency, adjust machine resources (`gpus`/`cpus`), or inspect Project/agent health (`status`).
 - **Failure branch:** Target ambiguous -> interactive TTY picker or clear disambiguation list (exit 2).
 
@@ -271,6 +277,20 @@ or `blocked`.
 **S8 Metrics (target):** 3–4 steps, 0 unsuggested commands, Tier-3 concepts deferred until `--details` or Plumbing escalation, 0 failing hints.
 
 ---
+
+### S8b. Restore or join a Project
+
+Run `qexp up [PATH]` from the Project or supply its directory, symlink, registered ID or unique local basename. On a fresh runtime, `--machine NAME` chooses the Project registration name. Up previews changes before interactive confirmation. A script can replay the scoped `--yes` command shown in the error. Adopting another runtime's inactive registration requires explicit authorization. A write-eligible foreign registration retains its owner.
+
+An unreachable enabled sibling is reported separately during `up`. A healthy selected Project can continue dispatching tasks. The machine Idle Job waits until every enabled Project's demand can be verified. A disabled, drained sibling with a missing mount does not prevent the Idle Job from running.
+
+### S8c. Drain for maintenance
+
+`qexp down [PATH]` closes admission. While local work is draining, `ps` shows the binding as draining. Use `down --wait --stop-agent` to wait for existing work and recovery evidence to settle. Stopping requires every local Project to be disabled and the machine-wide drain to complete.
+
+`qexp doctor [PATH]` observes the selected Project, shared maintenance records and machine-local evidence together. Its default invocation is read-only. `doctor --fix` offers guarded local recovery on an interactive terminal. Check lock ownership on the holding node when doctor reports an external lock.
+
+These commands use existing registration, reservation and recovery records. The daemon changes take effect with a machine-rolling agent restart (L1).
 
 ## 3. Concept Tiers
 
@@ -448,7 +468,7 @@ Rules:
 3. **Context-aware `Next:` hints:** Choose candidate actions by *(current view, object state)*
    rather than a static state-only table, and format them through a shared helper that omits
    `--project <path>` only when an argument-free invocation in the same cwd and environment would
-   resolve to the same Project. Print at most two copy-pasteable commands separated by `  |  `.
+   resolve to the same Project. Print at most two copyable commands, each on its own labelled line. Use the full Task ID and shell-quote operands.
    Never recommend an action semantically equivalent to the current invocation (progressive
    drill-downs such as `show X` -> `show X --details` or `logs X --tail 50` -> `logs X -f` remain
    allowed).
@@ -538,7 +558,7 @@ may only shrink.
 ## Appendix A: Retained exceptions
 
 - Submission accepts `-f/--file` and `-n/--name` on both surfaces.
-- Machine naming and takeover require visible `--machine` help on `init`, `project register`, `admin machine retire` and `admin takeover`. Ordinary identity assertions use `--expect-machine`.
+- Machine naming and takeover require visible `--machine` help on `init`, `up`, `project register`, `admin machine retire` and `admin takeover`. Ordinary identity assertions use `--expect-machine`.
 - `agent config cpu` names the CPU lane; `cpus` controls its capacity. `task attempts` lists records and `task attempt show` addresses one record.
 - Participation uses enable/disable commands. Existing settings commands retain their documented enable/disable switches.
 - `ps --all` expands Project scope. Task and Group cancellation and worker removal retain their documented scope and confirmation rules.

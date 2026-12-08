@@ -39,8 +39,9 @@ from ..runtime.records import TaskRecord
 from ..runtime.resources.cpu_lane import get_cpu_lane_policy, set_cpu_lane_capacity
 from ..runtime.store import bounded_json_files, read_json
 from ..submission_contracts import ProjectSelection, SubmissionRequest
-from .bootstrap import _ask_yes_no as _prompt_confirm
 from .errors import CliOperationalError, CliUsageError
+from .interaction import ask_yes_no as _prompt_confirm
+from .interaction import is_interactive_session
 from .naming import derive_task_name
 from .notification_handlers import _webhook_input
 from .outcome import CommandOutcome
@@ -52,16 +53,6 @@ from .submission import SubmissionInputError, dispatch_submission, resolve_submi
 from .target_resolver import PHASE_HANDLES, resolve_target
 
 PORCELAIN_LOCAL_HANDLERS = frozenset({"porcelain_gpus", "porcelain_cpus"})
-
-
-def is_interactive_session(args: argparse.Namespace) -> bool:
-    return bool(
-        sys.stdin.isatty()
-        and sys.stdout.isatty()
-        and not getattr(args, "no_input", False)
-        and not getattr(args, "yes", False)
-        and getattr(args, "format", "human") == "human"
-    )
 
 
 def _parse_positive_interval(raw: object) -> float:
@@ -79,11 +70,11 @@ def _parse_positive_interval(raw: object) -> float:
 def _ps_continuation(args: argparse.Namespace, next_cursor: str | None) -> str | None:
     if not next_cursor:
         return None
-    cmd = ["qexp", "ps", "-a"]
+    cmd = ["ps", "-a"]
     if getattr(args, "limit", None) is not None:
         cmd.extend(["--limit", str(args.limit)])
     cmd.extend(["--cursor", next_cursor])
-    return shlex.join(cmd)
+    return format_action(cmd, {"machine_runtime_root": getattr(args, "machine_runtime_root", None)})
 
 
 def _watch_ps_loop(
@@ -117,8 +108,9 @@ def _watch_ps_loop(
             "project_line": project_line,
             "implicit_directory": implicit_directory,
         }
-        if is_tty:
-            presentation["terminal_width"] = shutil.get_terminal_size().columns
+        if runtime_root := getattr(args, "machine_runtime_root", None):
+            presentation["machine_runtime_root"] = str(runtime_root)
+        presentation["terminal_width"] = shutil.get_terminal_size(fallback=(120, 24)).columns
         if continuation_command is not None:
             presentation["continuation_command"] = continuation_command
         return render(CliOutput(OutputKind.SUMMARY, payload, presentation), "human")
@@ -524,9 +516,9 @@ def dispatch_porcelain_project(
         }
         next_cursor = page.get("next_cursor")
         if next_cursor:
-            cont_cmd = ["qexp", "history"]
+            cont_cmd = ["history"]
             if getattr(args, "project", None) is not None:
-                cont_cmd.extend(["--project", str(args.project)])
+                cont_cmd.extend(["--project", str(cfg.project_root)])
             if getattr(args, "phase", None):
                 cont_cmd.extend(["--phase", str(args.phase)])
             if getattr(args, "group", None):
@@ -534,7 +526,9 @@ def dispatch_porcelain_project(
             if getattr(args, "page_size", None) is not None:
                 cont_cmd.extend(["--page-size", str(page_size)])
             cont_cmd.extend(["--cursor", str(next_cursor)])
-            presentation["continuation_command"] = shlex.join(cont_cmd)
+            presentation["continuation_command"] = format_action(
+                cont_cmd, {"machine_runtime_root": getattr(args, "machine_runtime_root", None)}
+            )
         return CommandOutcome(0, CliOutput(OutputKind.HISTORY, page, presentation))
 
     if handler == "porcelain_top":
@@ -583,7 +577,10 @@ def dispatch_porcelain_project(
                 if args.format == "json"
                 else format_action(
                     task_action("show", task_id, "--details"),
-                    presentation={"implicit_directory": implicit_project_directory()},
+                    presentation={
+                        "implicit_directory": implicit_project_directory(),
+                        "machine_runtime_root": getattr(args, "machine_runtime_root", None),
+                    },
                     project=str(cfg.project_root),
                 ),
             ) from exc

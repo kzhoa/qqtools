@@ -453,8 +453,16 @@ def _render_task_watch(result: Mapping[str, Any], presentation: Mapping[str, obj
     )
     observation = _sanitize_optional(result.get("observation_state"))
     observation_reason = _sanitize_optional(result.get("observation_reason"))
-    if observation_reason is not None:
+    if presentation.get("details") and observation_reason is not None:
         observation = f"{observation} ({observation_reason})"
+    elif observation_reason == "concurrent_transition":
+        observation = "Waiting for the current attempt"
+    elif observation == "no_report":
+        observation = "No progress report yet"
+    elif observation == "unavailable":
+        observation = "Current progress is unavailable"
+    elif not presentation.get("details"):
+        observation = None
     elapsed_value = presentation.get("elapsed_seconds")
     elapsed_text = (
         _format_duration(elapsed_value)

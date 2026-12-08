@@ -46,7 +46,14 @@ def _add_init_parser(commands: argparse._SubParsersAction) -> None:
         action="store_true",
         help="Detach an existing registered runtime identity when replacing.",
     )
-    init.add_argument("-y", "--yes", action="store_true", help="Confirm non-interactive initialization or replacement.")
+    init.add_argument(
+        "-y",
+        "--yes",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Confirm non-interactive initialization or replacement.",
+    )
+    init.add_argument("--no-input", action="store_true", default=argparse.SUPPRESS, help="Disable interactive prompts.")
     _add_output_format(init)
     bind_command(
         init,
@@ -133,7 +140,19 @@ def _add_project_parser(commands: argparse._SubParsersAction) -> None:
     )
     for project_action in ("enable", "disable", "remove"):
         selector = project_sub.add_parser(project_action, help=f"{project_action.capitalize()} a Project registration.")
-        selector.add_argument("selector", help="Registered Project ID or path.")
+        if project_action == "remove":
+            selector.add_argument("selector", help="Registered Project ID or path.")
+        else:
+            selector.add_argument(
+                "selector",
+                nargs="?",
+                help="Project ID, path, or directory name (defaults to --project or discovered Project).",
+            )
+            selector.add_argument(
+                "--no-input", action="store_true", default=argparse.SUPPRESS, help="Disable interactive prompts."
+            )
+        if project_action == "enable":
+            selector.add_argument("--yes", action="store_true", default=argparse.SUPPRESS, help="Confirm renewal.")
         _add_output_format(selector)
         bind_command(
             selector,
@@ -190,6 +209,67 @@ def _add_resolve_parser(commands: argparse._SubParsersAction) -> None:
     )
 
 
+def _add_up_parser(commands: argparse._SubParsersAction) -> None:
+    up = commands.add_parser("up", help="Bring an existing Project up on this machine.")
+    up.add_argument("path", metavar="PATH", nargs="?", help="Project path, ID, or unique local Project name.")
+    up.add_argument("--machine", dest="up_machine", metavar="NAME", help="Choose the Project registration name.")
+    up.add_argument(
+        "-y", "--yes", action="store_true", default=argparse.SUPPRESS, help="Confirm bringing this Project up."
+    )
+    up.add_argument(
+        "--no-input", action="store_true", default=argparse.SUPPRESS, help="Disable interactive confirmation."
+    )
+    up.add_argument(
+        "--adopt-existing",
+        action="store_true",
+        help="Authorize adoption of an inactive registration after its owner is verified.",
+    )
+    bind_command(
+        up,
+        handler="porcelain_up",
+        context=ContextKind.SETUP,
+        modes=OutputMode.FINITE,
+        output_kinds=OutputKind.PROJECT_UP,
+    )
+
+
+def _add_down_parser(commands: argparse._SubParsersAction) -> None:
+    down = commands.add_parser("down", help="Disable new work and inspect the local Project drain.")
+    down.add_argument("path", metavar="PATH", nargs="?", help="Project path, ID, or unique local Project name.")
+    down.add_argument("--wait", action="store_true", help="Wait up to 30 seconds for local work to drain.")
+    down.add_argument(
+        "--stop-agent", action="store_true", help="Stop the agent after verifying the machine is drained."
+    )
+    down.add_argument("-y", "--yes", action="store_true", default=argparse.SUPPRESS, help="Skip optional prompts.")
+    down.add_argument("--no-input", action="store_true", default=argparse.SUPPRESS, help="Disable interactive prompts.")
+    bind_command(
+        down,
+        handler="porcelain_down",
+        context=ContextKind.SETUP,
+        modes=OutputMode.FINITE,
+        output_kinds=OutputKind.PROJECT_DOWN,
+    )
+
+
+def _add_doctor_parser(commands: argparse._SubParsersAction) -> None:
+    doctor = commands.add_parser("doctor", help="Diagnose one Project and its local lifecycle.")
+    doctor.add_argument("path", metavar="PATH", nargs="?", help="Project path, ID, or unique local Project name.")
+    doctor.add_argument("--fix", action="store_true", help="Offer a guarded repair in an interactive session.")
+    doctor.add_argument(
+        "-y", "--yes", action="store_true", default=argparse.SUPPRESS, help="Confirm a repair on this terminal."
+    )
+    doctor.add_argument(
+        "--no-input", action="store_true", default=argparse.SUPPRESS, help="Disable interactive repair."
+    )
+    bind_command(
+        doctor,
+        handler="porcelain_doctor",
+        context=ContextKind.SETUP,
+        modes=OutputMode.FINITE,
+        output_kinds=OutputKind.PROJECT_DOCTOR,
+    )
+
+
 def _add_ps_parser(commands: argparse._SubParsersAction) -> None:
     ps_parser = commands.add_parser("ps", help="Show a one-screen summary of GPUs, CPUs, and active Tasks.")
     ps_parser.add_argument(
@@ -204,7 +284,9 @@ def _add_ps_parser(commands: argparse._SubParsersAction) -> None:
     ps_parser.add_argument(
         "--interval", type=_interval_token, default=None, help="Refresh interval in seconds when --watch is set."
     )
-    ps_parser.add_argument("--no-input", action="store_true", help="Disable interactive TTY bootstrap prompts.")
+    ps_parser.add_argument(
+        "--no-input", action="store_true", default=argparse.SUPPRESS, help="Disable interactive TTY bootstrap prompts."
+    )
     _add_output_format(ps_parser)
     bind_command(
         ps_parser,
@@ -231,7 +313,9 @@ def _add_history_parser(commands: argparse._SubParsersAction) -> None:
         help="Tasks per page, from 1 through 1000 (default: 20).",
     )
     history_parser.add_argument("--cursor", default=None, help="Opaque continuation cursor from a previous page.")
-    history_parser.add_argument("--no-input", action="store_true", help="Disable interactive TTY bootstrap prompts.")
+    history_parser.add_argument(
+        "--no-input", action="store_true", default=argparse.SUPPRESS, help="Disable interactive TTY bootstrap prompts."
+    )
     _add_output_format(history_parser)
     bind_command(
         history_parser,
@@ -246,7 +330,9 @@ def _add_top_parser(commands: argparse._SubParsersAction) -> None:
     top_parser = commands.add_parser("top", help="Live-refresh the machine and Project overview.")
     top_parser.add_argument("-a", "--all", action="store_true", help="Watch all registered Projects on this machine.")
     top_parser.add_argument("--interval", type=_interval_token, default=None, help="Refresh interval in seconds.")
-    top_parser.add_argument("--no-input", action="store_true", help="Disable interactive TTY bootstrap prompts.")
+    top_parser.add_argument(
+        "--no-input", action="store_true", default=argparse.SUPPRESS, help="Disable interactive TTY bootstrap prompts."
+    )
     bind_command(
         top_parser,
         handler="porcelain_top",
@@ -295,7 +381,9 @@ def _add_run_parser(commands: argparse._SubParsersAction) -> None:
     )
     run_advanced.add_argument("--idempotency-key", help=argparse.SUPPRESS)
     run_advanced.add_argument("--no-activate", action="store_true", help="Submit without activating the local agent.")
-    run_advanced.add_argument("--no-input", action="store_true", help="Disable interactive TTY bootstrap prompts.")
+    run_advanced.add_argument(
+        "--no-input", action="store_true", default=argparse.SUPPRESS, help="Disable interactive TTY bootstrap prompts."
+    )
     run_tmux = run_advanced.add_mutually_exclusive_group()
     run_tmux.add_argument("--tmux", dest="tmux_override", action="store_true", help="Run in a read-only tmux pane.")
     run_tmux.add_argument(
@@ -332,7 +420,12 @@ def _add_logs_parser(commands: argparse._SubParsersAction) -> None:
     logs_parser.add_argument(
         "--interval", type=_interval_token, default=None, help="Polling interval in seconds when --follow is set."
     )
-    logs_parser.add_argument("--no-input", action="store_true", help="Fail deterministically instead of prompting.")
+    logs_parser.add_argument(
+        "--no-input",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Fail deterministically instead of prompting.",
+    )
     bind_command(
         logs_parser,
         handler="porcelain_logs",
@@ -367,7 +460,12 @@ def _add_show_parser(commands: argparse._SubParsersAction) -> None:
         "--interval", type=_interval_token, default=None, help="Polling interval in seconds when --watch is set."
     )
     show_parser.add_argument("--observer-attempt-id", default=None, help=argparse.SUPPRESS)
-    show_parser.add_argument("--no-input", action="store_true", help="Fail deterministically instead of prompting.")
+    show_parser.add_argument(
+        "--no-input",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Fail deterministically instead of prompting.",
+    )
     _add_output_format(show_parser)
     bind_command(
         show_parser,
@@ -384,7 +482,12 @@ def _add_why_parser(commands: argparse._SubParsersAction) -> None:
         "target", nargs="?", default=None, help="Task selector (@last, ID, prefix, or name; defaults to @last)."
     )
     why_parser.add_argument("--details", action="store_true", help="Include Attempt and scheduling diagnostics.")
-    why_parser.add_argument("--no-input", action="store_true", help="Fail deterministically instead of prompting.")
+    why_parser.add_argument(
+        "--no-input",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Fail deterministically instead of prompting.",
+    )
     _add_output_format(why_parser)
     bind_command(
         why_parser,
@@ -399,8 +502,12 @@ def _add_cancel_parser(commands: argparse._SubParsersAction) -> None:
     cancel_parser = commands.add_parser("cancel", help="Cancel one or more Tasks safely.")
     cancel_parser.add_argument("targets", nargs="*", help="Task IDs, unique prefixes, @last, @running, or @queued.")
     cancel_parser.add_argument("--all", action="store_true", help="Select all queued, running, and blocked Tasks.")
-    cancel_parser.add_argument("-y", "--yes", action="store_true", help="Confirm cancellation non-interactively.")
-    cancel_parser.add_argument("--no-input", action="store_true", help="Disable interactive confirmation prompts.")
+    cancel_parser.add_argument(
+        "-y", "--yes", action="store_true", default=argparse.SUPPRESS, help="Confirm cancellation non-interactively."
+    )
+    cancel_parser.add_argument(
+        "--no-input", action="store_true", default=argparse.SUPPRESS, help="Disable interactive confirmation prompts."
+    )
     _add_output_format(cancel_parser)
     bind_command(
         cancel_parser,
@@ -414,8 +521,12 @@ def _add_cancel_parser(commands: argparse._SubParsersAction) -> None:
 def _add_retry_parser(commands: argparse._SubParsersAction) -> None:
     retry_parser = commands.add_parser("retry", help="Retry failed Tasks with or without a Group.")
     retry_parser.add_argument("targets", nargs="*", help="Task IDs, unique prefixes, @last, or @failed.")
-    retry_parser.add_argument("-y", "--yes", action="store_true", help="Confirm retry non-interactively.")
-    retry_parser.add_argument("--no-input", action="store_true", help="Disable interactive confirmation prompts.")
+    retry_parser.add_argument(
+        "-y", "--yes", action="store_true", default=argparse.SUPPRESS, help="Confirm retry non-interactively."
+    )
+    retry_parser.add_argument(
+        "--no-input", action="store_true", default=argparse.SUPPRESS, help="Disable interactive confirmation prompts."
+    )
     _add_output_format(retry_parser)
     bind_command(
         retry_parser,
@@ -434,7 +545,9 @@ def _add_wait_parser(commands: argparse._SubParsersAction) -> None:
     wait_parser.add_argument("--group", default=None, help="Wait for the Group's current Tasks captured at start.")
     wait_parser.add_argument("--timeout", default=None, help="Maximum wait duration (e.g. 30s, 5m, 1h).")
     wait_parser.add_argument("--interval", type=_interval_token, default=None, help="Polling interval in seconds.")
-    wait_parser.add_argument("--no-input", action="store_true", help="Disable interactive disambiguation prompts.")
+    wait_parser.add_argument(
+        "--no-input", action="store_true", default=argparse.SUPPRESS, help="Disable interactive disambiguation prompts."
+    )
     _add_output_format(wait_parser)
     bind_command(
         wait_parser,
@@ -449,7 +562,9 @@ def _add_gpus_parser(commands: argparse._SubParsersAction) -> None:
     gpus_parser = commands.add_parser("gpus", help="View or set visible GPUs on this machine.")
     gpus_parser.add_argument("--details", action="store_true", help="Show full human-readable evidence.")
     gpus_parser.add_argument("spec", nargs="?", default=None, help="GPU list (e.g. 0,1), 'all', or 'none'.")
-    gpus_parser.add_argument("--no-input", action="store_true", help="Disable interactive TTY bootstrap prompts.")
+    gpus_parser.add_argument(
+        "--no-input", action="store_true", default=argparse.SUPPRESS, help="Disable interactive TTY bootstrap prompts."
+    )
     _add_output_format(gpus_parser)
     bind_command(
         gpus_parser,
@@ -466,7 +581,9 @@ def _add_cpus_parser(commands: argparse._SubParsersAction) -> None:
     cpus_parser.add_argument(
         "capacity", nargs="?", default=None, help="Non-negative integer CPU slot capacity (including 0)."
     )
-    cpus_parser.add_argument("--no-input", action="store_true", help="Disable interactive TTY bootstrap prompts.")
+    cpus_parser.add_argument(
+        "--no-input", action="store_true", default=argparse.SUPPRESS, help="Disable interactive TTY bootstrap prompts."
+    )
     _add_output_format(cpus_parser)
     bind_command(
         cpus_parser,
@@ -496,7 +613,9 @@ def _add_notify_parser(commands: argparse._SubParsersAction) -> None:
             default=None,
             help="Notification scope (defaults to global unless -p/--project is passed).",
         )
-        sub_p.add_argument("--no-input", action="store_true", help="Disable interactive prompts.")
+        sub_p.add_argument(
+            "--no-input", action="store_true", default=argparse.SUPPRESS, help="Disable interactive prompts."
+        )
         if action_name == "setup":
             wh_group = sub_p.add_mutually_exclusive_group()
             wh_group.add_argument("--webhook", type=str, metavar="URL", help="Notification webhook URL.")
@@ -554,7 +673,7 @@ def _add_submit_parser(commands: argparse._SubParsersAction) -> None:
         "submit",
         help="Submit one Task using the verified local identity.",
         description=(
-            "Submit one command or a manifest using the verified local identity. "
+            "Submit one command or a manifest using the verified local identity.\n"
             "qexp does not remotely start the target agent."
         ),
     )
@@ -1275,8 +1394,17 @@ def _add_agent_parser(commands: argparse._SubParsersAction) -> None:
     )
     idle_job_set = idle_job_sub.add_parser("set", help="Update Idle Job configuration fields.")
     idle_job_enabled = idle_job_set.add_mutually_exclusive_group()
-    idle_job_enabled.add_argument("--enable", action="store_true", default=None, help="Enable the machine Idle Job.")
-    idle_job_enabled.add_argument("--disable", action="store_true", default=None, help="Disable the machine Idle Job.")
+    idle_job_enabled.add_argument(
+        "--enabled", "--enable", dest="enable", action="store_true", default=None, help="Enable the machine Idle Job."
+    )
+    idle_job_enabled.add_argument(
+        "--no-enabled",
+        "--disable",
+        dest="disable",
+        action="store_true",
+        default=None,
+        help="Disable the machine Idle Job.",
+    )
     idle_job_set.add_argument("--command", dest="idle_job_command", help="Command string to run when GPUs are idle.")
     idle_job_set.add_argument(
         "--gpu-ids",
@@ -1397,7 +1525,9 @@ def _add_notifications_parser(commands: argparse._SubParsersAction) -> None:
     )
     notification_enabled = notification_set.add_mutually_exclusive_group()
     notification_enabled.add_argument("--enabled", action="store_true", default=None, help="Enable notifications.")
-    notification_enabled.add_argument("--disabled", action="store_true", default=None, help="Disable notifications.")
+    notification_enabled.add_argument(
+        "--no-enabled", "--disabled", dest="disabled", action="store_true", default=None, help="Disable notifications."
+    )
     notification_set_webhook = notification_set.add_mutually_exclusive_group()
     notification_set_webhook.add_argument(
         "--webhook-env",
@@ -1492,7 +1622,9 @@ def _add_config_parser(commands: argparse._SubParsersAction) -> None:
     )
     config_boolean = config_set.add_mutually_exclusive_group()
     config_boolean.add_argument("--enabled", action="store_true", default=None, help="Enable this feature/policy.")
-    config_boolean.add_argument("--disabled", action="store_true", default=None, help="Disable this feature/policy.")
+    config_boolean.add_argument(
+        "--no-enabled", "--disabled", dest="disabled", action="store_true", default=None, help="Disable this policy."
+    )
     config_set.add_argument(
         "--interval",
         dest="interval_seconds",
@@ -1873,6 +2005,9 @@ _COMMAND_BUILDERS = {
     "init": _add_init_parser,
     "project": _add_project_parser,
     "resolve": _add_resolve_parser,
+    "up": _add_up_parser,
+    "down": _add_down_parser,
+    "doctor": _add_doctor_parser,
     "ps": _add_ps_parser,
     "history": _add_history_parser,
     "top": _add_top_parser,

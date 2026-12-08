@@ -48,7 +48,7 @@ def test_empty_inventory_messages_are_resource_specific() -> None:
         {"revision": 0, "inventory_revision": 0, "registry_revision": 0, "projects": []},
     )
     assert "No enrolled Projects" in projects
-    assert "qexp project register PATH" in projects
+    assert projects.splitlines()[-1] == "Next: qexp project register ."
 
 
 def test_group_page_renders_stop_reason_and_continuation() -> None:

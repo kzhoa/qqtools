@@ -95,4 +95,18 @@ def test_next_compares_aliases_scope_and_options_without_hiding_drilldowns():
         current=("logs", "shared-id", "--tail", "50"),
         presentation=context,
     )
-    assert hint == "Next: qexp logs shared-id --follow  |  qexp why shared-id"
+    assert hint == "Next: qexp logs shared-id --follow\nNext: qexp why shared-id"
+
+
+def test_paged_summary_hint_retains_option_like_runtime():
+    import shlex
+    from argparse import Namespace
+
+    from qqtools.plugins.qexp.cli.parser import build_parser
+    from qqtools.plugins.qexp.cli.porcelain_handlers import _ps_continuation
+
+    hint = _ps_continuation(Namespace(machine_runtime_root="-sandbox", limit=1), "cursor")
+    program, *args = shlex.split(hint)
+    assert program == "qexp"
+    parsed = build_parser().parse_args(args)
+    assert (parsed.machine_runtime_root, parsed.limit, parsed.cursor) == ("-sandbox", 1, "cursor")

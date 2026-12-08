@@ -69,7 +69,7 @@ def _check_storage_tree(root: Path) -> None:
                 raise ValueError(f"External Project file link {path}")
 
 
-def _documents(directory: Path, *, report=None, category=None):
+def _documents(directory: Path, *, report=None, category=None, active_aliases=()):
     try:
         if directory.resolve() != directory:
             raise ValueError(f"Unsafe Project record directory {directory}")
@@ -91,6 +91,8 @@ def _documents(directory: Path, *, report=None, category=None):
         if observer is not None:
             observer.processed += 1
         try:
+            if path.name in active_aliases and path.is_symlink() and path.readlink() == Path("active") / path.name:
+                continue
             if not stat.S_ISREG(path.lstat().st_mode):
                 raise ValueError(f"Expected a regular record at {path}")
             document = read_json(path)

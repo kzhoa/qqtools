@@ -31,6 +31,9 @@ _ORDINARY_COMMANDS = frozenset(
         "admin",
         "submit",
         "resolve",
+        "up",
+        "down",
+        "doctor",
         "ps",
         "history",
         "top",
@@ -48,6 +51,9 @@ _ORDINARY_COMMANDS = frozenset(
     }
 )
 _PORCELAIN_COMMANDS_ORDER = (
+    "up",
+    "down",
+    "doctor",
     "ps",
     "history",
     "top",
@@ -219,7 +225,8 @@ _RUN_VALUE_OPTIONS = _COMMON_VALUE_OPTIONS | frozenset(
         "--depends-on",
     }
 )
-_RUN_BOOL_FLAGS = frozenset(
+_INTERACTION_FLAGS = {"--no-input", "-y", "--yes"}
+_RUN_BOOL_FLAGS = _INTERACTION_FLAGS | frozenset(
     {
         "--json",
         "--cpu",
@@ -231,7 +238,6 @@ _RUN_BOOL_FLAGS = frozenset(
         "--no-tmux",
         "--live-progress",
         "--no-live-progress",
-        "--no-input",
         "-h",
         "--help",
     }
@@ -255,7 +261,7 @@ def _root_command_index(argv: list[str], start: int = 0) -> int:
         option, equals, _ = argv[index].partition("=")
         if not option.startswith("-") or option == "--":
             break
-        if option == "--json" and not equals:
+        if option in (_INTERACTION_FLAGS | {"--json"}) and not equals:
             index += 1
             continue
         if option.startswith("-p") and option != "-p":
@@ -338,12 +344,12 @@ def _common_option_conflict(argv: list[str]) -> str | None:
         else:
             index += 1
             continue
-        normalized = _normalized_common_value(name, value)
         conflict_name = "--project" if name == "-p" else name
         previous = values.get(conflict_name)
-        if previous is not None and previous != normalized:
-            return f"conflicting values for {conflict_name}: {previous!r} and {value!r}."
-        values[conflict_name] = normalized
+        if previous is not None and previous != value:
+            if _normalized_common_value(name, previous) != _normalized_common_value(name, value):
+                return f"conflicting values for {conflict_name}: {previous!r} and {value!r}."
+        values[conflict_name] = value
         index += 1
     return None
 
@@ -449,8 +455,6 @@ def _ignores_project(handler: str) -> bool:
         "project_init",
         "project_list",
         "project_register",
-        "project_enable",
-        "project_disable",
         "project_remove",
         "project_takeover",
         "project_machine_retire",
@@ -547,6 +551,9 @@ def _positive_int(value: str) -> int:
 
 
 _TOP_LEVEL_HELP: dict[str, str] = {
+    "up": "Bring an existing Project up on this machine.",
+    "down": "Disable new work and inspect the local Project drain.",
+    "doctor": "Diagnose one Project and its local lifecycle.",
     "ps": "Show a one-screen summary of GPUs, CPUs, and active Tasks.",
     "history": "Show completed Tasks in this Project, newest first.",
     "top": "Live-refresh the machine and Project overview.",
@@ -588,6 +595,8 @@ def _make_root_parser() -> _RootQexpArgumentParser:
         ),
     )
     parser.add_argument("--help-all", action=_HelpAllAction, help="Show all global options (also qexp help options).")
+    parser.add_argument("--no-input", action="store_true", help="Disable interactive prompts.")
+    parser.add_argument("-y", "--yes", action="store_true", help="Confirm supported non-interactive operations.")
     parser.add_argument("-p", "--project", help="Project directory or its .qexp control directory.")
     parser.add_argument(
         "--expect-machine",

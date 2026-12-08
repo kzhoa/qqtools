@@ -485,8 +485,7 @@ def test_run_reports_committed_task_when_agent_start_fails(tmp_path, monkeypatch
     assert "do not resubmit" in out and "scheduler unavailable" in out
     assert "operation_id" not in err and "idempotency_key" not in err
     assert "Scheduling readiness" not in out and "task show" not in out
-    next_line = next(line for line in out.splitlines() if line.startswith("Next: "))
-    start, show = next_line.removeprefix("Next: ").split("  |  ")
+    start, show = [line[6:] for line in out.splitlines() if line.startswith("Next: ")]
     assert build_parser().parse_args(shlex.split(start)[1:]).command_spec.handler == "agent_start"
     args = build_parser().parse_args(shlex.split(show)[1:])
     assert args.command_spec.handler == "porcelain_show"
@@ -920,9 +919,11 @@ def test_observation_commands_render_details_and_report_unavailable_projects(
     ps_text_exit_code, detailed_ps_text, _ = _run_cli(["ps", "-p", str(project_root), "--details"], capsys)
     assert ps_text_exit_code == 0
     assert "qexp agent reservations" in detailed_ps_text
-    next_line = next(line for line in detailed_ps_text.splitlines() if line.startswith("Next:"))
-    for part in next_line.removeprefix("Next:").split("|"):
-        _assert_cli_command_parses(part.strip())
+    actions = [line[6:] for line in detailed_ps_text.splitlines() if line.startswith("Next: ")]
+    assert actions
+    for action in actions:
+        assert "|" not in shlex.split(action)
+        _assert_cli_command_parses(action)
 
     # `why` vs `why --details`: identical JSON + parses Next actions.
     why_exit_code, why_plain_json, _ = _run_json(["why", t_why_01, "-p", str(project_root)], capsys)
@@ -1293,8 +1294,8 @@ def test_failed_task_copyable_hints_and_json_note(tmp_path, monkeypatch, capsys,
     expected = ["qexp", "why", task_id]
     if selection == "explicit":
         expected += ["--project", str(project)]
-    hint = next(line.strip() for line in output.splitlines() if line.strip().startswith("hint: "))
-    why, retry = hint.removeprefix("hint: ").split("  |  ")
+    why = next(line.strip()[6:] for line in output.splitlines() if line.startswith("  Next: "))
+    retry = next(line.strip()[10:] for line in output.splitlines() if line.startswith("  To retry: "))
     assert shlex.split(why) == expected
     assert shlex.split(retry) == ["qexp", "retry", *expected[2:]]
     code, payload, _ = _run_json(["ps", *locator], capsys)
@@ -1309,8 +1310,7 @@ def test_failed_task_copyable_hints_and_json_note(tmp_path, monkeypatch, capsys,
     for view, expected in (("show", ["why", "retry"]), ("why", ["logs", "retry"])):
         code, output, _ = _run_cli([view, task_id, *locator], capsys)
         assert code == 0
-        hint = next(line for line in output.splitlines() if line.startswith("Next: "))
-        actions = [shlex.split(command) for command in hint[6:].split("  |  ")]
+        actions = [shlex.split(line[6:]) for line in output.splitlines() if line.startswith("Next: ")]
         assert [args[1] for args in actions] == expected
         for args in actions:
             assert args[2] == task_id
@@ -1421,7 +1421,9 @@ def test_why_without_logs_recommends_available_actions(tmp_path, monkeypatch, ca
     expected = [f"qexp show {task_id} --details"]
     if phase in {"queued", "blocked"}:
         expected.insert(0, "qexp status")
-    assert output.splitlines()[-1] == "Next: " + "  |  ".join(expected)
+    else:
+        expected.append(f"qexp retry {task_id}")
+    assert [line for line in output.splitlines() if line.startswith("Next: ")] == [f"Next: {cmd}" for cmd in expected]
 
 
 def test_next_shell_command_preserves_project_path_and_task_operand():

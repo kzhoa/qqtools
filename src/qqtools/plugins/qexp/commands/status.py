@@ -753,6 +753,8 @@ def observe_project_status(
     agent_record = agent_raw.get("machine_agent") if agent_raw is not None else None
     observed_agent_mode = agent_record.get("observed_agent_mode") if isinstance(agent_record, dict) else None
     local_agent["configured_mode"] = configured_agent_mode
+    if configured_agent is not None and binding is not None:
+        local_agent["machine_name"] = configured_agent.name
     local_agent["observed_mode"] = observed_agent_mode if isinstance(observed_agent_mode, str) else None
     task_observation = _task_observation(
         observation_raw,

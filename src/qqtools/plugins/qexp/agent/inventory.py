@@ -6,9 +6,10 @@ import os
 from dataclasses import InitVar, dataclass, field
 from pathlib import Path
 from stat import S_ISREG
-from typing import Any, Iterable
+from typing import Any, Iterable, Protocol, TypeVar
 
 from ..runtime.store import atomic_replace, read_json
+from .bindings import ProjectBinding
 
 INVENTORY_VERSION = 1
 NAME_SOURCES = frozenset({"default", "explicit", "unresolved"})
@@ -342,16 +343,111 @@ def inventory_payload(runtime: Any) -> dict[str, Any]:
     return {"revision": revision, "entries": [entry.to_dict() for entry in entries]}
 
 
+class _ProjectLocator(Protocol):
+    @property
+    def project_id(self) -> str: ...
+
+    @property
+    def shared_root(self) -> Path: ...
+
+
+_Locator = TypeVar("_Locator", bound=_ProjectLocator)
+
+
 def find_inventory_entries(
-    entries: Iterable[ProjectInventoryEntry], selector: str | Path, *, cwd: Path | None = None
-) -> list[ProjectInventoryEntry]:
-    """Resolve an ID or lexical stored-path selector without touching Projects."""
+    entries: Iterable[_Locator],
+    selector: str | Path,
+    *,
+    cwd: Path | None = None,
+    path_only: bool = False,
+) -> list[_Locator]:
+    """Match an ID, stored path, symlink target, or bare Project directory name."""
+    entries = tuple(entries)
     candidate = str(selector)
-    by_id = [entry for entry in entries if entry.project_id == candidate]
-    if by_id:
-        return by_id
-    lexical = lexical_shared_root(selector, cwd=cwd)
-    return [entry for entry in entries if entry.shared_root == lexical]
+    if not path_only:
+        by_id = [entry for entry in entries if entry.project_id == candidate]
+        if by_id:
+            return by_id
+    try:
+        path = Path(selector).expanduser()
+    except RuntimeError:
+        return []
+    lexical = lexical_shared_root(path, cwd=cwd)
+    by_path = [entry for entry in entries if entry.shared_root == lexical]
+    if by_path:
+        return by_path
+    try:
+        canonical = canonical_shared_root(path, cwd=cwd)
+    except (OSError, RuntimeError, ValueError):
+        canonical = None
+    by_target = [entry for entry in entries if entry.shared_root == canonical]
+    if by_target:
+        return by_target
+    if (
+        not path_only
+        and candidate not in {"", ".", "..", ".qexp"}
+        and "/" not in candidate
+        and not candidate.startswith("~")
+    ):
+        return [entry for entry in entries if entry.shared_root.parent.name == candidate]
+    return []
+
+
+def inventory_selection_error(
+    selector: str | Path,
+    matches: Iterable[_ProjectLocator],
+    entries: Iterable[_ProjectLocator],
+) -> str:
+    """Explain ambiguous and unknown selectors with a bounded disambiguation list."""
+    matches = list(matches)
+    if matches:
+        message = f"machine Project inventory selector {str(selector)!r} is ambiguous."
+        candidates = matches
+    else:
+        message = f"machine Project inventory has no entry for {str(selector)!r}."
+        candidates = list(entries)
+    if candidates:
+        shown = sorted(candidates, key=lambda item: (str(item.shared_root), item.project_id))[:5]
+        choices = ", ".join(f"{item.project_id} ({str(item.shared_root.parent)!r})" for item in shown)
+        remaining = len(candidates) - len(shown)
+        if remaining:
+            choices += f", and {remaining} more"
+        message += f" Select a Project by ID or full path. Candidates: {choices}."
+    return message
+
+
+def binding_presentation(
+    runtime: Any,
+    binding: ProjectBinding,
+    runtime_id: str,
+    *,
+    eligibility: dict[str, Any] | None = None,
+    observed_state: str | None = None,
+) -> dict[str, Any]:
+    """Describe a verified local binding and count its read-only drain blockers."""
+    if (
+        binding.runtime_instance_id != runtime_id
+        or binding.runtime_root not in {None, str(runtime.root)}
+        or not binding.registration_generation
+    ):
+        return {}
+    if eligibility is None:
+        eligibility = runtime.registration_status(binding, runtime_id=runtime_id)
+    state = eligibility["state"]
+    blockers = None
+    if state not in {"superseded", "retired", "invalid", "unregistered", "unknown"}:
+        if binding.enabled:
+            state = "enabled" if state == "eligible" else state
+        elif observed_state is not None:
+            state = observed_state
+        else:
+            try:
+                blockers = len(runtime.binding_blockers(binding, read_only=True))
+            except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+                state = "unavailable"
+            else:
+                state = "draining" if blockers else "disabled"
+    return {"bound_machine_name": binding.machine_name, "binding_state": state, "drain_blocker_count": blockers}
 
 
 def inventory_status(runtime: Any) -> dict[str, Any]:
@@ -367,6 +463,7 @@ def inventory_status(runtime: Any) -> dict[str, Any]:
         with machine_runtime.registry_guard():
             revision, entries = load_inventory(machine_runtime)
             registry_revision, bindings = machine_runtime.load_registry_uncached()
+    runtime_id = machine_runtime.observe_instance_id()
     result: list[dict[str, Any]] = []
     binding_index = BindingIndex(bindings)
     for entry in entries:
@@ -404,8 +501,9 @@ def inventory_status(runtime: Any) -> dict[str, Any]:
             }
         if binding is not None:
             try:
-                item["eligibility"] = machine_runtime.registration_status(binding)
+                item["eligibility"] = machine_runtime.registration_status(binding, runtime_id=runtime_id)
                 item["write_eligible"] = bool(item["eligibility"].get("write_eligible"))
+                item.update(binding_presentation(machine_runtime, binding, runtime_id, eligibility=item["eligibility"]))
             except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
                 item["eligibility"] = {"state": "invalid", "error": str(exc), "write_eligible": False}
                 item["write_eligible"] = False
@@ -428,12 +526,14 @@ __all__ = [
     "InventoryEntry",
     "InventoryReconciliation",
     "ProjectInventoryEntry",
+    "binding_presentation",
     "canonical_shared_root",
     "ensure_inventory",
     "BindingIndex",
     "exact_binding_for_entry",
     "find_inventory_entries",
     "inventory_payload",
+    "inventory_selection_error",
     "inventory_status",
     "lexical_shared_root",
     "load_inventory",

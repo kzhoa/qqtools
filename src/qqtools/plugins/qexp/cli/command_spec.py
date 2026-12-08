@@ -71,6 +71,12 @@ def _detailed_help(parser: argparse.ArgumentParser, spec: CommandSpec) -> str:
     elif spec.handler == "project_register":
         scope = "The local MachineRuntime's Project registration inventory."
         prerequisite = "Pass --machine NAME to select the Project registration name; this is setup naming."
+    elif spec.handler == "porcelain_up":
+        scope = "One existing Project and its local machine registration."
+        prerequisite = (
+            "Pass a Project path, ID, or unique local name, or select the Project with cwd or saved context. "
+            "Use --yes to confirm without a prompt."
+        )
     elif spec.handler == "project_machine_retire":
         scope = "One expired peer registration in the selected Project."
         prerequisite = "Preview on a registered peer machine. Resolve outstanding ownership before applying the plan."
@@ -118,6 +124,11 @@ def _detailed_help(parser: argparse.ArgumentParser, spec: CommandSpec) -> str:
     elif spec.handler == "project_binding":
         scope = "Local MachineRuntime registry, local inventory, and the target Project's shared registration."
         prerequisite = "Initialize the MachineRuntime first."
+    elif spec.handler == "submit":
+        scope = "The selected Project."
+        prerequisite = (
+            "Select a Project with --project, QEXP_SHARED_ROOT,\n              saved context, or cwd discovery."
+        )
     elif spec.context in {ContextKind.PROJECT_READ, ContextKind.PROJECT_WRITE, ContextKind.SECTION}:
         scope = "The selected Project."
         prerequisite = "Select a Project with --project, QEXP_SHARED_ROOT, saved context, or cwd discovery."
@@ -135,18 +146,18 @@ def _detailed_help(parser: argparse.ArgumentParser, spec: CommandSpec) -> str:
         "group_cancel",
         "group_worker_remove",
     }
-    if spec.handler == "submit":
-        activation = "Activates the local agent after commit by default; --dry-run and --no-activate suppress it."
+    if spec.handler in {"submit", "porcelain_run"}:
+        activation = "Activates the local agent after commit by default.\n--dry-run and --no-activate suppress it."
     elif spec.handler == "project_recover":
         activation = (
             "Precheck is offline. After enable confirmation, follow the returned agent commands for this runtime."
         )
     elif spec.handler == "task_availability_set":
         activation = "Activates the local agent after commit unless --no-activate is passed."
-    elif spec.handler == "porcelain_run":
-        activation = "Activates the local agent after commit by default; --dry-run and --no-activate suppress it."
     elif spec.handler == "porcelain_retry":
         activation = "May activate the local machine agent when retries are accepted."
+    elif spec.handler == "porcelain_up":
+        activation = "Prepares the local registration and waits for this Project to be ready."
     elif spec.handler in {"agent_start", "agent_run", "agent_restart", "agent_stop"}:
         activation = "Explicitly controls the machine-wide agent lifecycle."
     elif activates:
@@ -154,18 +165,13 @@ def _detailed_help(parser: argparse.ArgumentParser, spec: CommandSpec) -> str:
     else:
         activation = None
     if spec.handler == "porcelain_show":
-        output = (
-            "Finite human/JSON result by default; --watch is a terminal-only continuous stream that rejects --format."
-        )
+        output = "--watch refreshes continuously and rejects --format and --json."
     elif spec.handler == "porcelain_ps":
-        output = "Finite summary supporting --format/--json by default; -w/--watch refreshes continuously."
+        output = "--watch refreshes continuously and rejects --format and --json."
     elif spec.handler == "porcelain_top":
         output = "Continuous terminal summary stream; --format and --json are rejected."
     elif spec.handler == "porcelain_logs":
-        output = (
-            "Raw application bytes on stdout, with qexp diagnostics and stream boundaries on stderr; "
-            "--format does not apply."
-        )
+        output = "Application logs go to stdout. qexp diagnostics go to stderr."
     elif spec.handler == "agent_run":
         output = (
             "Foreground debugging stream with no finite startup record; --format does not apply, and "
@@ -257,6 +263,9 @@ def _detailed_help(parser: argparse.ArgumentParser, spec: CommandSpec) -> str:
     plumbing_equivalents = {
         "use": "none (local preference)",
         "task_attach": "none (interactive observer pane)",
+        "porcelain_up": "project register, project enable, agent start --wait",
+        "porcelain_down": "project disable, project binding, agent stop",
+        "porcelain_doctor": "project binding, agent status, admin upgrade status",
         "porcelain_ps": "task list, machine list, agent status",
         "porcelain_history": "task list --order latest",
         "porcelain_top": "task list, machine list, agent status",
@@ -273,7 +282,7 @@ def _detailed_help(parser: argparse.ArgumentParser, spec: CommandSpec) -> str:
         "porcelain_notify_show": "notifications show",
         "porcelain_notify_test": "notifications test",
         "porcelain_notify_enable": "notifications set --enabled",
-        "porcelain_notify_disable": "notifications set --disabled",
+        "porcelain_notify_disable": "notifications set --no-enabled",
     }
     plumbing = plumbing_equivalents.get(spec.handler)
     if plumbing:

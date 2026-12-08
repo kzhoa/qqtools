@@ -159,10 +159,13 @@ def machine_project_readiness(
     return view
 
 
-def capture_readiness_snapshot(runtime: MachineRuntime | str | Path | None) -> dict[str, Any]:
+def capture_readiness_snapshot(
+    runtime: MachineRuntime | str | Path | None, *, project_ids: list[str] | None = None
+) -> dict[str, Any]:
     """Freeze effective enabled bindings selected by one start request."""
     machine_runtime = runtime if isinstance(runtime, MachineRuntime) else MachineRuntime(runtime)
     machine_runtime.require_initialized()
+    scope = {"project_scoped": True} if project_ids else {}
     try:
         with machine_runtime.agent_lifecycle_guard():
             with machine_runtime.inventory_guard():
@@ -172,10 +175,11 @@ def capture_readiness_snapshot(runtime: MachineRuntime | str | Path | None) -> d
         return {
             "inventory_revision": None,
             "registry_revision": None,
-            "project_ids": [],
+            "project_ids": project_ids or [],
             "entries": [],
             "reconciliation_blockers": ["registry_enablement_unknown"],
             "inventory_converged": False,
+            **scope,
         }
     bindings = reconciliation.bindings
     binding_index = BindingIndex(bindings)
@@ -189,10 +193,11 @@ def capture_readiness_snapshot(runtime: MachineRuntime | str | Path | None) -> d
     return {
         "inventory_revision": reconciliation.inventory_revision,
         "registry_revision": reconciliation.registry_revision,
-        "project_ids": sorted(enabled_ids),
+        "project_ids": sorted(set(project_ids) if project_ids else enabled_ids),
         "entries": [entry.to_dict() for entry in reconciliation.entries],
         "reconciliation_blockers": list(reconciliation.blockers),
         "inventory_converged": reconciliation.converged,
+        **scope,
     }
 
 
@@ -318,7 +323,12 @@ def evaluate_readiness(runtime: MachineRuntime | str | Path | None, snapshot: di
     bindings = reconciliation.bindings
     binding_index = BindingIndex(bindings)
     bindings_by_project = {binding.project_id: binding for binding in bindings}
-    for project_id in snapshot.get("project_ids", []):
+    selected_ids = snapshot.get("project_ids", [])
+    scoped = snapshot.get("project_scoped") is True and bool(selected_ids)
+    if scoped and status.get("inventory_revision") != captured_revision:
+        reasons.append("agent_inventory_revision_pending")
+    observed_at = datetime.now(timezone.utc)
+    for project_id in selected_ids:
         entry = entry_map.get(project_id)
         binding = bindings_by_project.get(project_id)
         project: dict[str, Any] = {"project_id": project_id, "status": "unknown", "reason": None}
@@ -334,6 +344,15 @@ def evaluate_readiness(runtime: MachineRuntime | str | Path | None, snapshot: di
             exact_binding, conflict = binding_index.match(entry)
             if conflict or exact_binding != binding:
                 project.update(status="conflicting", reason="identity_path_conflict")
+                projects.append(project)
+                reasons.append(f"{project_id}:{project['reason']}")
+                continue
+            if (
+                scoped
+                and snapshot.get("expected_binding") is not None
+                and snapshot["expected_binding"] != binding.to_dict()
+            ):
+                project.update(status="conflicting", reason="confirmed_binding_changed")
                 projects.append(project)
                 reasons.append(f"{project_id}:{project['reason']}")
                 continue
@@ -360,6 +379,15 @@ def evaluate_readiness(runtime: MachineRuntime | str | Path | None, snapshot: di
                     project["error"] = authority["error"]
             elif project_id not in reconciled_ids:
                 project.update(status="registered", reason="initial_reconciliation_pending")
+            elif scoped and identity is not None:
+                reason = _snapshot_observation_reason(
+                    machine_runtime.project_paths(project_id)["root"] / "snapshot-observation.json",
+                    runtime_id=machine_runtime.instance_id,
+                    instance_id=identity[1],
+                    generation=binding.registration_generation,
+                    now=observed_at,
+                )
+                project.update(status="registered", reason=reason)
             else:
                 project.update(status="registered", reason=None)
             project["machine_name"] = binding.machine_name
@@ -367,8 +395,23 @@ def evaluate_readiness(runtime: MachineRuntime | str | Path | None, snapshot: di
         projects.append(project)
         if project["reason"] is not None:
             reasons.append(f"{project_id}:{project['reason']}")
-    if not status.get("ready"):
+    if not scoped and not status.get("ready"):
         reasons.append("agent_not_ready")
+    affected_projects = []
+    if scoped:
+        for entry in entries:
+            if entry.project_id in selected_ids:
+                continue
+            sibling, conflict = binding_index.match(entry)
+            if sibling is None and entry.enabled:
+                reason = "identity_path_conflict" if conflict else "not_registered"
+            elif sibling is not None and sibling.enabled and entry.project_id not in reconciled_ids:
+                reason = "initial_reconciliation_pending"
+            else:
+                continue
+            affected_projects.append({"path": str(entry.shared_root.parent), "reason": reason})
+            if len(affected_projects) == _PROJECT_STATUS_SAMPLE:
+                break
     # Preserve first-seen order while avoiding repeated generic diagnostics.
     unique_reasons = list(dict.fromkeys(reasons))
     return {
@@ -389,6 +432,7 @@ def evaluate_readiness(runtime: MachineRuntime | str | Path | None, snapshot: di
         "inventory_converged": reconciliation.converged,
         "enablement_blockers": list(reconciliation.blockers),
         "projects": projects,
+        **({"affected_projects": affected_projects} if scoped else {}),
     }
 
 

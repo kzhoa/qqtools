@@ -1,4 +1,5 @@
 import json
+import shlex
 from pathlib import Path
 
 import pytest
@@ -518,7 +519,11 @@ def test_empty_project_list_human_output_uses_fixed_message(tmp_path: Path, caps
     capsys.readouterr()
 
     assert main([*prefix, "project", "list"]) == 0
-    assert capsys.readouterr().out == "No enrolled Projects.\nNext: qexp project register PATH\n"
+    message, instruction, action = capsys.readouterr().out.splitlines()
+    assert message == "No enrolled Projects."
+    assert "from its directory" in instruction
+    assert action.startswith("Next: ")
+    assert shlex.split(action[6:]) == ["qexp", *prefix, "project", "register", "."]
 
 
 def test_cpu_lane_human_and_json_share_the_policy_result(tmp_path: Path, capsys):

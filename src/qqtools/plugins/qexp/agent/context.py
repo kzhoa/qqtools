@@ -29,6 +29,7 @@ from ..runtime.locks import exclusive, shared
 from ..runtime.paths import local_paths, machine_project_paths, machine_runtime_paths, shared_paths
 from ..runtime.project_format import UnsupportedFormatError
 from ..runtime.records import utc_now
+from ..runtime.registration_authority import RegistrationIdentity
 from ..runtime.store import atomic_replace, read_json
 from ..runtime.work_budget import AdaptiveBatchSizer
 from .activation_consumer_retirement import ActivationConsumerRetirements
@@ -640,12 +641,16 @@ class MachineRuntime:
         *,
         enabled: bool = True,
         adopt_existing: bool = False,
+        expected_adoption: RegistrationIdentity | None = None,
+        expected_project_id: str | None = None,
     ) -> tuple[ProjectBinding, bool]:
         return self.registration.ensure_binding(
             shared_root,
             machine_name,
             enabled=enabled,
             adopt_existing=adopt_existing,
+            **({"expected_project_id": expected_project_id} if expected_project_id is not None else {}),
+            **({"expected_adoption": expected_adoption} if expected_adoption is not None else {}),
         )
 
     def _recover_removed_consumer_locked(

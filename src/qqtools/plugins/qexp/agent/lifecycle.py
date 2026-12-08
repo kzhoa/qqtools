@@ -53,6 +53,7 @@ from .scheduler_diagnostics import SchedulerDiagnosticStore, unavailable_summary
 
 if TYPE_CHECKING:
     from ..executor import Executor
+    from .bindings import ProjectBinding
     from .control_plane import _MachineControlPlane
 
 
@@ -69,7 +70,10 @@ class MachineAgentStopError(RuntimeError):
 
 
 def get_machine_agent_status(
-    runtime: MachineRuntime | str | Path | None = None, *, probe_local_pid: bool = True
+    runtime: MachineRuntime | str | Path | None = None,
+    *,
+    probe_local_pid: bool = True,
+    inspect_projects: bool = True,
 ) -> dict[str, Any]:
     """Return machine-agent process and project-registry status."""
     from ..runtime.upgrade.machine import inspect_registered_upgrades
@@ -85,6 +89,11 @@ def get_machine_agent_status(
     machine_runtime.require_initialized()
     agent_config = load_agent_config(machine_runtime)
     runtime_id = machine_runtime.observe_instance_id()
+    if not inspect_projects:
+        from .diagnostic_recovery import _verified_agent
+
+        process = _verified_agent(machine_runtime, runtime_id)
+        return {"pid": process[0] if process else None, "is_running": process is not None}
     observation_errors = (OSError, RuntimeError, ValueError, KeyError, TypeError)
     try:
         process_status = read_json(machine_runtime.paths["agent"] / "status.json").get("machine_agent", {})
@@ -1249,8 +1258,10 @@ def _start_machine_agent_locked(
     stdin=None,
     stdout=None,
     stderr=None,
+    inspect_projects: bool = True,
 ):
-    status = get_machine_agent_status(machine_runtime)
+    status_options = {} if inspect_projects else {"inspect_projects": False}
+    status = get_machine_agent_status(machine_runtime, **status_options)
     if status["is_running"]:
         raise RuntimeError(f"machine agent is already running with pid {status['pid']}.")
     from .process import spawn_machine_agent_process
@@ -1298,15 +1309,20 @@ def ensure_machine_agent_started(
     stdin=None,
     stdout=None,
     stderr=None,
+    inspect_projects: bool = True,
+    verify_locked: Callable[[], object] | None = None,
 ):
     """Return the running agent status, starting it atomically when absent."""
     machine_runtime = runtime if isinstance(runtime, MachineRuntime) else MachineRuntime(runtime)
     machine_runtime.require_initialized()
     if machine_runtime.paths["replacement_transaction"].exists():
         raise MachineAgentStartBlockedError("machine agent start is blocked by a pending machine replacement.")
+    status_options = {} if inspect_projects else {"inspect_projects": False}
     with machine_runtime.agent_lifecycle_guard():
+        if verify_locked is not None:
+            verify_locked()
         machine_runtime.activation_wake.publish_locked()
-        status = get_machine_agent_status(machine_runtime)
+        status = get_machine_agent_status(machine_runtime, **status_options)
         if status["is_running"]:
             return None, status
         try:
@@ -1317,13 +1333,14 @@ def ensure_machine_agent_started(
                 stdin=stdin,
                 stdout=stdout,
                 stderr=stderr,
+                **status_options,
             )
         except RuntimeError:
-            status = get_machine_agent_status(machine_runtime)
+            status = get_machine_agent_status(machine_runtime, **status_options)
             if status["is_running"]:
                 return None, status
             raise
-        return process, {**get_machine_agent_status(machine_runtime), "pid": process.pid}
+        return process, {**get_machine_agent_status(machine_runtime, **status_options), "pid": process.pid}
 
 
 def _stop_machine_agent_locked(machine_runtime: MachineRuntime, *, timeout: float) -> bool:
@@ -1387,6 +1404,157 @@ def stop_machine_agent(runtime: MachineRuntime | str | Path | None = None, *, ti
     machine_runtime.require_initialized()
     with machine_runtime.agent_lifecycle_guard():
         return _stop_machine_agent_locked(machine_runtime, timeout=timeout)
+
+
+_DRAIN_PROJECT_IO_OPERATIONS = frozenset(
+    {
+        "scheduler_claim",
+        "scheduler_launch_authorize",
+        "scheduler_reservation_reconcile",
+        "authority_service",
+        "authority_renewal",
+        "authority_orphan_recovery",
+        "authority_termination_commit",
+        "authority_terminal_observe",
+        "authority_terminal_publish",
+        "authority_running_publish",
+        "maintenance_flush_event",
+        "takeover_registration",
+    }
+)
+
+
+def inspect_local_project_io_drain(runtime: MachineRuntime, binding: ProjectBinding) -> list[str]:
+    """Read durable in-flight work that can create or consume local Attempt evidence."""
+    executor = ProjectIOExecutor(runtime, runtime_id=runtime.observe_instance_id())
+    epoch = executor._load_epoch(missing_ok=True)
+    requests, processes, results = executor._scan_records()
+    if not requests:
+        return []
+    if epoch is None or executor._status_from_records(epoch, requests, processes, results)["envelope"] == "unknown":
+        return ["project_io_unavailable"]
+    blockers = []
+    for request in requests.values():
+        if request.project_id != binding.project_id:
+            continue
+        if (
+            request.canonical_shared_root != str(binding.shared_root)
+            or request.registration_generation != binding.generation
+        ):
+            blockers.append(f"project_io_ownership_unavailable:{request.request_id}")
+        elif request.operation_kind in _DRAIN_PROJECT_IO_OPERATIONS:
+            blockers.append(f"{request.operation_kind}:{request.request_id}")
+    return blockers
+
+
+def machine_drain_blockers(runtime: MachineRuntime, bindings, *, timeout: float = 10.0) -> list[str]:
+    """Observe machine-wide reservations, queued I/O and recovery partitions."""
+    from contextlib import closing
+
+    from ..runtime.authority_scan import iter_evidence_files
+    from .drain_inspection import inspect_local_drain
+
+    executor = ProjectIOExecutor(runtime, runtime_id=runtime.observe_instance_id())
+    epoch = executor._load_epoch(missing_ok=True)
+    requests, processes, results = executor._scan_records()
+    if requests and (
+        epoch is None or executor._status_from_records(epoch, requests, processes, results)["envelope"] == "unknown"
+    ):
+        return ["project_io_unavailable"]
+    registered = {item.project_id: item for item in bindings}
+    for request in requests.values():
+        owner = registered.get(request.project_id)
+        if request.project_id == "@idle-decision" and request.operation_kind == "idle_decision_guard":
+            continue
+        if (
+            owner is None
+            or request.registration_generation != owner.generation
+            or request.canonical_shared_root != str(owner.shared_root)
+            or request.operation_kind in _DRAIN_PROJECT_IO_OPERATIONS
+        ):
+            return ["project_io_pending", f"{request.operation_kind}:{request.request_id}"]
+
+    # The global lanes include reservations without any registered owner.
+    for lane in ("active", "provisional", "cpu_active", "cpu_provisional"):
+        with closing(iter_evidence_files(runtime.paths[lane], recursive=True)) as evidence:
+            if (reservation := next(evidence, None)) is not None:
+                return ["local_reservations_pending", f"{lane}:{reservation.stem}"]
+    deadline = time.monotonic() + timeout
+    state = _observe_unregistered_partitions(runtime, bindings)
+    while state == "pending" and time.monotonic() < deadline:
+        state = _observe_unregistered_partitions(runtime, bindings, continuation_due=True)
+    if state != "clear":
+        return ["unregistered_partition_unverified"]
+    for item in bindings:
+        inspection = inspect_local_drain(runtime, item.project_id, item.shared_root, item)
+        blockers = runtime.binding_blockers(item, read_only=True)
+        if inspection["state"] != "drained" or blockers:
+            return ["project_drain_incomplete", str(item.shared_root.parent), *blockers]
+
+    return []
+
+
+def stop_drained_machine_agent(
+    runtime: MachineRuntime,
+    binding: ProjectBinding,
+    *,
+    expected_registry_revision: int,
+    timeout: float = 10.0,
+) -> dict[str, Any]:
+    """Stop only after a guarded census proves that every binding is disabled and drained."""
+    from contextlib import closing
+
+    from ..runtime.authority_scan import is_path_present, iter_evidence_files
+    from ..runtime.locks import exclusive
+    from .drain_inspection import inspect_local_drain
+
+    def blocked(reason: str, blockers: list[str] | None = None) -> dict[str, Any]:
+        return {"status": "blocked", "reason": reason, "blockers": blockers or []}
+
+    def matches(roster) -> bool:
+        return (
+            roster.converged
+            and roster.registry_revision == expected_registry_revision
+            and binding in roster.bindings
+            and not binding.enabled
+        )
+
+    try:
+        runtime_id = runtime.observe_instance_id()
+        roster = observe_live_bindings(runtime, runtime_id=runtime_id)
+        if not matches(roster):
+            return blocked("registry_changed")
+        enabled = [str(item.shared_root.parent) for item in roster.bindings if item.enabled]
+        if enabled:
+            return blocked("other_projects_enabled", enabled)
+        # Shared registration reads stay outside the machine lifecycle lock.
+        for item in roster.bindings:
+            authority = runtime.registration_status(item, runtime_id=runtime_id)
+            if authority["state"] not in {"eligible", "expired"} or authority["generation"] != item.generation:
+                return blocked("registration_unavailable", [str(item.shared_root.parent)])
+
+        with runtime.agent_lifecycle_guard():
+            if any(
+                is_path_present(runtime.paths[key]) for key in ("replacement_transaction", "registration_transaction")
+            ):
+                return blocked("registration_transition_pending")
+            runtime.assert_no_pending_project_registration()
+            current = observe_live_bindings(runtime, runtime_id=runtime_id)
+            if not matches(current) or current.bindings != roster.bindings:
+                return blocked("registry_changed")
+
+            blockers = machine_drain_blockers(runtime, current.bindings, timeout=timeout)
+            if blockers:
+                return blocked(blockers[0], blockers[1:])
+
+            if _active_machine_identity(runtime) is None:
+                with exclusive(runtime.paths["scheduler_lock"], blocking=False) as scheduler_stopped:
+                    if not scheduler_stopped:
+                        return blocked("agent_ownership_unavailable")
+            stopped = _stop_machine_agent_locked(runtime, timeout=timeout)
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError, RecursionError) as exc:
+        return blocked("agent_stop_unverified", [str(exc)])
+    return {"status": "stopped" if stopped else "already_stopped", "reason": None, "blockers": []}
 
 
 def restart_machine_agent(

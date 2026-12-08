@@ -197,7 +197,7 @@ def _render_submission(result: Mapping[str, Any], presentation: Mapping[str, obj
                 reason = encode_display_text(str(error.get("message") or "agent failed to start")).rstrip(".")
                 lines.append(f"Warning: Task is saved (do not resubmit), but the local agent did not start: {reason}.")
                 follow_up = activation.get("follow_up_command")
-                start = "qexp agent start"
+                start = format_action(("agent", "start"), presentation)
                 if isinstance(follow_up, str) and follow_up:
                     action = shlex.split(follow_up)
                     if action[:2] == ["qexp", "--machine-runtime-root"] and not presentation.get(
@@ -208,11 +208,11 @@ def _render_submission(result: Mapping[str, Any], presentation: Mapping[str, obj
                 locator = presentation.get("machine_runtime_root")
                 prefix = ("--machine-runtime-root", locator) if isinstance(locator, str) else ()
                 show = format_action((*prefix, *task_action("show", tid)), presentation, project=project_path)
-                lines.append(f"Next: {start}  |  {show}")
+                lines.extend((f"Next: {start}", f"Next: {show}"))
             else:
                 lines.append(
                     format_next(
-                        [("ps",), task_action("logs", tid, "-f")],
+                        [task_action("logs", tid, "-f"), ("ps",)],
                         current=("run",),
                         presentation=presentation,
                         project=project_path,
@@ -287,10 +287,12 @@ def _render_submission(result: Mapping[str, Any], presentation: Mapping[str, obj
         follow_up = activation.get("follow_up_command")
         if activation_outcome == "failed" and isinstance(follow_up, str) and follow_up:
             try:
-                action = shlex.split(follow_up)
+                follow_up_argv = shlex.split(follow_up)
             except ValueError:
-                action = []
-            action = action[3:] if action[:2] == ["qexp", "--machine-runtime-root"] else action[1:]
+                follow_up_argv = []
+            action = (
+                follow_up_argv[3:] if follow_up_argv[:2] == ["qexp", "--machine-runtime-root"] else follow_up_argv[1:]
+            )
             match action:
                 case ["agent", "start", *_]:
                     instruction = "Start the local agent with the command below."
@@ -304,7 +306,8 @@ def _render_submission(result: Mapping[str, Any], presentation: Mapping[str, obj
                     instruction = "Inspect this Project's local binding and agent evidence."
                 case _:
                     instruction = "Address the local activation failure with the command below."
-            lines.extend((instruction, f"Next: {follow_up}"))
+            if follow_up_argv and follow_up_argv[0] == "qexp":
+                lines.extend((instruction, f"Next: {format_action(follow_up_argv[1:], presentation)}"))
 
         if project_path:
             if task_id is not None:

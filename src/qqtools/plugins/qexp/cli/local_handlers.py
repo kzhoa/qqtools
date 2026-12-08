@@ -14,7 +14,7 @@ from typing import Any
 from qqtools.version import __version__
 
 from ..agent.config import agent_config_payload, set_agent_config
-from ..agent.context import MachineRuntime, MachineRuntimeUninitializedError
+from ..agent.context import MACHINE_RUNTIME_ENV, MachineRuntime, MachineRuntimeUninitializedError
 from ..agent.diagnostic_recovery import repair_scheduler_diagnostics
 from ..agent.identity import MachineRuntimeIdentityError
 from ..agent.idle_job_config import load_idle_job_config, set_idle_job_config
@@ -36,6 +36,8 @@ from ..agent.readiness import (
 )
 from ..agent.scheduler_diagnostics import SchedulerDiagnosticStore
 from ..agent.setup import (
+    InventorySelectionError,
+    ProjectRegistrationUnavailable,
     SetupOperationalError,
     SetupUsageError,
     initialize_machine,
@@ -44,6 +46,7 @@ from ..agent.setup import (
     machine_init_facts,
     register_projects,
     remove_project,
+    renew_local_registration,
     set_project_enablement,
 )
 from ..agent.takeover_intent import _TERMINAL_PHASES, read_takeover_issue
@@ -61,7 +64,8 @@ from ..runtime.attempt_logs import log_readiness
 from ..runtime.resources.cpu_lane import get_cpu_lane_policy, set_cpu_lane_capacity
 from ..runtime.upgrade.framework import UpgradeCoordinator
 from ..runtime.upgrade.machine import advance_registered_upgrades, inspect_project_upgrade, inspect_registered_upgrades
-from .errors import CliOperationalError, CliUsageError
+from .errors import CliOperationalError, CliUsageError, RemediationStep
+from .interaction import ask_yes_no, is_interactive_session
 from .outcome import CommandOutcome
 from .output import CliOutput, OutputKind
 from .project_presentation import encode_display_text
@@ -327,6 +331,47 @@ def _scoped_machine_command(runtime: MachineRuntime, *args: str) -> str:
     return shlex.join(("qexp", "--machine-runtime-root", str(runtime.root), *args))
 
 
+def _project_registration_error(runtime: MachineRuntime, error: ProjectRegistrationUnavailable) -> CliOperationalError:
+    binding = error.binding
+    project_id = binding.project_id
+    inspect = _scoped_machine_command(runtime, "project", "binding", project_id)
+    if error.state == "expired":
+        enable = _scoped_machine_command(runtime, "project", "enable", project_id, "--yes")
+        steps = (RemediationStep("Renew and enable this runtime's expired registration.", enable),)
+        cause = f"The registration for {binding.machine_name!r} on this runtime has expired."
+    else:
+        steps = (RemediationStep("Inspect the current Project registration.", inspect, safe_auto=True),)
+        cause = f"The local binding could not verify registration authority for {binding.machine_name!r}."
+    code = "registration_expired" if error.state == "expired" else "operational_failure"
+    return CliOperationalError(str(error), code=code, cause=cause, remediation=steps)
+
+
+def _enable_project(runtime: MachineRuntime, selector: str | Path, args: argparse.Namespace) -> dict[str, Any]:
+    try:
+        return set_project_enablement(runtime, selector, True)
+    except ProjectRegistrationUnavailable as error:
+        binding = error.binding
+        if error.state != "expired" or (not args.yes and not is_interactive_session(args)):
+            raise _project_registration_error(runtime, error) from error
+        if not args.yes and not ask_yes_no(
+            f"Renew this runtime's expired registration as {binding.machine_name!r} and enable the Project? [Y/n] ",
+        ):
+            raise _project_registration_error(runtime, error) from error
+        try:
+            renew_local_registration(runtime, binding)
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
+            command = _scoped_machine_command(runtime, "project", "binding", binding.project_id)
+            raise CliOperationalError(
+                "The Project registration could not be renewed.",
+                cause=str(exc),
+                remediation=(RemediationStep("Inspect the current Project registration.", command, safe_auto=True),),
+            ) from exc
+        try:
+            return set_project_enablement(runtime, binding.project_id, True, expected_binding=binding)
+        except ProjectRegistrationUnavailable as exc:
+            raise _project_registration_error(runtime, exc) from exc
+
+
 def _machine_scope(runtime: MachineRuntime) -> str:
     return f"MachineRuntime root: {encode_display_text(str(runtime.root))}"
 
@@ -459,8 +504,7 @@ def dispatch_local(
                 raise CliOperationalError(
                     f"machine identity replacement requires --yes when --format=json is selected.\n{consequence}"
                 )
-            isatty = getattr(sys.stdin, "isatty", None)
-            if not callable(isatty) or not isatty():
+            if not is_interactive_session(args):
                 raise CliUsageError(
                     f"machine identity replacement requires --yes in noninteractive input.\n{consequence}"
                 )
@@ -503,6 +547,8 @@ def dispatch_local(
             raise _machine_operation_error(runtime, exc, output_format=args.format) from exc
         presentation: dict[str, object] = {}
         if result["action"] == "initialized" and args.format != "json":
+            if args.machine_runtime_root is not None or os.environ.get(MACHINE_RUNTIME_ENV):
+                presentation["machine_runtime_root"] = str(runtime.root)
             try:
                 selection = context_commands.resolve_project(getattr(args, "project", None))
             except (context_commands.ProjectSelectionError, OSError):
@@ -680,7 +726,44 @@ def dispatch_local(
             if handler == "project_remove":
                 result = remove_project(runtime, args.selector)
             else:
-                result = set_project_enablement(runtime, args.selector, handler == "project_enable")
+                selector = args.selector
+                if args.project is not None:
+                    if selector is not None:
+                        raise CliUsageError("Pass either positional SELECTOR or --project PATH.")
+                    try:
+                        selector = Path(args.project).expanduser().absolute()
+                    except RuntimeError as exc:
+                        raise CliUsageError(str(exc)) from exc
+                if selector is None:
+                    try:
+                        selector = context_commands.resolve_project().shared_root
+                    except context_commands.ProjectSelectionError as exc:
+                        raise CliUsageError(str(exc)) from exc
+                if handler == "project_enable":
+                    result = _enable_project(runtime, selector, args)
+                else:
+                    result = set_project_enablement(runtime, selector, False)
+        except InventorySelectionError as exc:
+            raise CliUsageError(
+                str(exc),
+                code="inventory_entry_not_found",
+                remediation=(
+                    RemediationStep("List local projects.", _scoped_machine_command(runtime, "project", "list")),
+                ),
+            ) from exc
+        except MachineRuntimeUninitializedError as exc:
+            import socket
+
+            name = socket.gethostname().split(".", 1)[0] or "local"
+            raise CliOperationalError(
+                str(exc),
+                code="machine_uninitialized",
+                remediation=(
+                    RemediationStep(
+                        "Initialize this machine.", _scoped_machine_command(runtime, "init", f"--machine={name}")
+                    ),
+                ),
+            ) from exc
         except SetupUsageError as exc:
             raise CliUsageError(str(exc)) from exc
         except (SetupOperationalError, MachineRuntimeUninitializedError) as exc:

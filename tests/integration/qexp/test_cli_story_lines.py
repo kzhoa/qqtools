@@ -4,6 +4,7 @@ import json
 import re
 import shlex
 import sys
+import time
 
 import pytest
 
@@ -22,26 +23,37 @@ def cli(tmp_path, monkeypatch, capsys):
 
     def invoke(*argv, codes=(0,)):
         current = parser.parse_args(list(argv))
-        rc = main(list(argv))
-        captured = capsys.readouterr()
+        deadline = time.monotonic() + 10
+        while True:
+            rc = main(list(argv))
+            captured = capsys.readouterr()
+            if (
+                current.command_spec.handler != "task_show"
+                or rc != 1
+                or "Task observation publication is in progress." not in captured.err
+                or time.monotonic() >= deadline
+            ):
+                break
+            time.sleep(0.05)
         assert rc in codes, f"{argv} returned {rc}\n{captured.out}\n{captured.err}"
         hints = []
         for line in (captured.out + "\n" + captured.err).splitlines():
+            line = line.lstrip()
             if line.startswith("Next: "):
-                for command in line[6:].split("  |  "):
-                    program, *args = shlex.split(command)
-                    assert program == "qexp"
-                    following = parser.parse_args(args)
-                    assert (
-                        following.command_spec.handler,
-                        getattr(following, "details", False),
-                        getattr(following, "watch", False),
-                    ) != (
-                        current.command_spec.handler,
-                        getattr(current, "details", False),
-                        getattr(current, "watch", False),
-                    ), command
-                    hints.append(args)
+                command = line[6:]
+                program, *args = shlex.split(command)
+                assert program == "qexp"
+                following = parser.parse_args(args)
+                assert (
+                    following.command_spec.handler,
+                    getattr(following, "details", False),
+                    getattr(following, "watch", False),
+                ) != (
+                    current.command_spec.handler,
+                    getattr(current, "details", False),
+                    getattr(current, "watch", False),
+                ), command
+                hints.append(args)
         return captured.out, hints
 
     _, init_hints = invoke("init", "--machine", "story")
@@ -62,7 +74,9 @@ def test_first_task_from_fresh_machine(cli):
     cli("cpus", "1")
     output, actions = cli("run", "--cpu", "--", sys.executable, "-c", "print('first task output')")
     task_id = re.search(r"\b([a-z0-9]{12})\b", output).group(1)
-    dashboard, _ = cli(*next(action for action in actions if action[0] == "ps"))
+    dashboard, _ = cli(
+        *next(action for action in actions if build_parser().parse_args(action).command_spec.handler == "porcelain_ps")
+    )
     assert dashboard.count("Project: ") == 1 and task_id in dashboard
     shown, _ = cli("show", "@last")
     assert task_id in shown
@@ -88,7 +102,7 @@ def test_failure_diagnosis_missing_log_and_retry(cli, tmp_path):
     (log,) = (tmp_path / "training project" / ".qexp" / "logs" / task_id).glob("*.log")
     log.unlink()
     _, missing_actions = cli(*why)
-    assert missing_actions == [["show", task_id, "--details"]]
+    assert missing_actions == [["show", task_id, "--details"], ["retry", task_id]]
     cli(*missing_actions[0])
     cli("cpus", "0")
     cli(*actions[1])

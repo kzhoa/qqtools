@@ -218,7 +218,9 @@ class RecoveryMutationBlocked(RecoveryOperationalError):
         )
 
 
-def assert_binding_mutation_allowed(root: Path, project_id: str, current: ProjectBinding | None) -> None:
+def assert_binding_mutation_allowed(
+    root: Path, project_id: str, current: ProjectBinding | None, *, read_only: bool = False
+) -> None:
     """Fence ordinary mutations while the registry guard is held."""
     operation = _read_current(root, project_id)
     if operation is None:
@@ -228,7 +230,8 @@ def assert_binding_mutation_allowed(root: Path, project_id: str, current: Projec
     if operation.phase == "confirmed":
         return
     if current is not None and _is_confirmed_binding(operation, current):
-        _record_confirmation(root, operation, current)
+        if not read_only:
+            _record_confirmation(root, operation, current)
         return
     raise RecoveryMutationBlocked(root, operation)
 

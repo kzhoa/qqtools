@@ -13,20 +13,27 @@ from pathlib import Path
 from typing import Any
 
 from .. import observer
+from ..agent.bindings import ProjectBinding
 from ..agent.config import load_agent_config
 from ..agent.context import MachineRuntime
-from ..agent.inventory import load_inventory
+from ..agent.inventory import binding_presentation, load_inventory
 from ..agent.lifecycle import get_machine_agent_status
+from ..agent.setup import _load_project_identity
 from ..config_types import RootConfig
 from ..layout import load_root_config, project_id, validate_root_contract
 from ..progress_format import format_progress_compact
+from ..runtime.group_namespace import group_directory, group_visibility
 from ..runtime.observation.api import ObservationError
+from ..runtime.records import validate_group_name
+from ..runtime.store import read_json_limited
 from .logs import LogUnavailableError
 from .plumbing import inspect_agent_reservations, inspect_ready_index, read_task_log_range
 
 _DEFAULT_PROJECT_LIMIT = 16
 _DEFAULT_TASK_LIMIT = 50
 _DEFAULT_TOTAL_BUDGET = 800
+_MAX_GROUP_READS = 5
+_MAX_GROUP_BYTES = 256 * 1024
 _PROJECT_CURSOR_FIELDS = frozenset({"v", "offset"})
 _CANONICAL_BASE64_PATTERN = re.compile(r"^(?:[A-Za-z0-9_-]{4})*(?:[A-Za-z0-9_-]{2}(?:==)?|[A-Za-z0-9_-]{3}=?){0,1}$")
 
@@ -65,6 +72,31 @@ def _decode_project_cursor(cursor: str) -> int:
     return payload["offset"]
 
 
+def _observed_borrow_blocks(agent: Mapping[str, Any]) -> list[str]:
+    """Read the latest recorded primary-demand decision per resource lane."""
+    diagnostics = agent.get("scheduler_diagnostics") or {}
+    if diagnostics.get("status") != "available" or not isinstance(agent.get("runtime_id"), str):
+        return []
+    latest: dict[str, dict[str, Any]] = {}
+    for sample in diagnostics.get("decision_samples", ()):
+        identity = sample.get("identity") or {}
+        lane = identity.get("resource_lane")
+        if (
+            lane in {"gpu", "cpu"}
+            and identity.get("runtime_id") == agent["runtime_id"]
+            and identity.get("producer") == "primary_probe"
+            and identity.get("check") == "primary_demand"
+            and str(sample.get("observed_at", "")) >= str(latest.get(lane, {}).get("observed_at", ""))
+        ):
+            latest[lane] = sample
+    return sorted(
+        lane
+        for lane, sample in latest.items()
+        if sample.get("outcome") == "blocked"
+        and sample["identity"].get("reason_code") == "borrow_blocked_unresolved_primary"
+    )
+
+
 def _machine_header(runtime: MachineRuntime) -> dict[str, Any]:
     if not runtime.paths["identity"].exists():
         return {
@@ -76,20 +108,6 @@ def _machine_header(runtime: MachineRuntime) -> dict[str, Any]:
             "gpu_slots": [],
             "cpu_lane": {"capacity": 0, "reserved_slots": 0, "free_slots": 0},
         }
-    try:
-        reservations = inspect_agent_reservations(runtime)
-    except (OSError, ValueError, RuntimeError):
-        agent_cfg = load_agent_config(runtime, require_initialized=False)
-        return {
-            "initialized": agent_cfg is not None,
-            "machine_name": agent_cfg.name if agent_cfg is not None else None,
-            "machine_runtime_root": str(runtime.root),
-            "agent_running": False,
-            "agent_state": "unavailable",
-            "gpu_slots": [],
-            "cpu_lane": {"capacity": 0, "reserved_slots": 0, "free_slots": 0},
-        }
-
     agent_diag = {}
     try:
         agent_diag = get_machine_agent_status(runtime)
@@ -101,6 +119,21 @@ def _machine_header(runtime: MachineRuntime) -> dict[str, Any]:
         agent_running = False
         agent_state = "unknown"
 
+    try:
+        reservations = inspect_agent_reservations(runtime)
+    except (OSError, ValueError, RuntimeError):
+        agent_cfg = load_agent_config(runtime, require_initialized=False)
+        return {
+            "initialized": agent_cfg is not None,
+            "machine_name": agent_cfg.name if agent_cfg is not None else None,
+            "machine_runtime_root": str(runtime.root),
+            "agent_running": False,
+            "agent_state": "unavailable",
+            "_binding_snapshot": agent_diag.get("projects", []),
+            "gpu_slots": [],
+            "cpu_lane": {"capacity": 0, "reserved_slots": 0, "free_slots": 0},
+        }
+
     gpu_to_task: dict[int, str] = {}
     for reservation in reservations.get("reservations", ()):
         if reservation.get("lane") == "gpu" and reservation.get("task_id"):
@@ -111,6 +144,7 @@ def _machine_header(runtime: MachineRuntime) -> dict[str, Any]:
     visible_gpus = reservations.get("gpu_policy", {}).get("visible_gpu_ids")
     gpu_ids: list[int] = sorted({*(visible_gpus or ()), *gpu_to_task.keys()})
     gpu_slots = [{"gpu_id": gpu_id, "task_id": gpu_to_task.get(gpu_id)} for gpu_id in gpu_ids]
+    borrow_blocked = _observed_borrow_blocks(agent_diag) if agent_running else []
     return {
         "initialized": True,
         "machine_name": reservations["machine_name"],
@@ -118,8 +152,10 @@ def _machine_header(runtime: MachineRuntime) -> dict[str, Any]:
         "agent_running": agent_running,
         "agent_state": agent_state,
         "gpu_slots": gpu_slots,
+        "_binding_snapshot": agent_diag.get("projects", []),
         "ready_scan_stalls": agent_diag.get("ready_scan_stalls", []) if agent_running else [],
         "cpu_lane": reservations["cpu_lane"],
+        **({"borrow_blocked_lanes": borrow_blocked} if borrow_blocked else {}),
     }
 
 
@@ -166,6 +202,34 @@ def _progress_note(item: dict[str, Any]) -> str | None:
     return str(reason) if reason else None
 
 
+def _paused_sample_groups(cfg: RootConfig, items: list[dict[str, Any]]) -> set[str]:
+    queued_groups = dict.fromkeys(
+        row["group"]
+        for row in items
+        if isinstance(row, dict) and row.get("phase") == "queued" and isinstance(row.get("group"), str)
+    )
+    if not queued_groups:
+        return set()
+    try:
+        directory = group_directory(cfg.shared_root)
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError):
+        return set()
+    paused = set()
+    for name in list(queued_groups)[:_MAX_GROUP_READS]:
+        try:
+            validate_group_name(name)
+            record = read_json_limited(directory / f"{name}.json", max_bytes=_MAX_GROUP_BYTES)
+            if record["group"]["name"] != name or record["group"].get("dispatch_state") != "paused":
+                continue
+            # Only Group creation can affect the visibility of its dispatch state.
+            record["group"]["worker_set"] = {}
+            group_visibility(cfg.shared_root, name, record, should_request_repair=False)
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError):
+            continue
+        paused.add(name)
+    return paused
+
+
 def _summarize_project_tasks(
     cfg: RootConfig,
     *,
@@ -182,11 +246,14 @@ def _summarize_project_tasks(
     active = dashboard["active_samples"]
     items = active + dashboard["recent_failed_samples"] if active else dashboard["recent_terminal_samples"]
     counts = dashboard["phase_counts"]
+    paused_groups = _paused_sample_groups(cfg, items)
     rows: list[dict[str, Any]] = []
     for raw in items:
         if not isinstance(raw, dict):
             continue
         phase = str(raw.get("phase") or "unknown")
+        group = raw.get("group")
+        group_paused = phase == "queued" and isinstance(group, str) and group in paused_groups
         rows.append(
             {
                 "task_id": str(raw.get("task_id") or ""),
@@ -201,6 +268,7 @@ def _summarize_project_tasks(
                 "note": _progress_note(raw),
                 "depends_on_task_ids": raw.get("depends_on_task_ids"),
                 "exit_code": raw.get("exit_code"),
+                **({"group_dispatch_paused": True} if group_paused else {}),
             }
         )
 
@@ -242,37 +310,73 @@ def build_ps_summary(
         raise ValueError(f"task limit must be an integer from 1 through {_DEFAULT_TASK_LIMIT}.")
 
     machine = _machine_header(runtime)
+    observed_bindings = {
+        (item["project_id"], item["shared_root"]): item for item in machine.pop("_binding_snapshot", ())
+    }
+
+    def observed_presentation(binding: ProjectBinding, runtime_id: str) -> dict[str, Any]:
+        item = observed_bindings.get((binding.project_id, str(binding.shared_root)))
+        if not item or any(item.get(key) != value for key, value in binding.to_dict().items()):
+            return {}
+        return binding_presentation(
+            runtime, binding, runtime_id, eligibility=item["eligibility"], observed_state=item["state"]
+        )
+
     projects: list[dict[str, Any]] = []
     next_cursor: str | None = None
+
+    runtime_id = None
+    if machine["initialized"]:
+        try:
+            runtime_id = runtime.observe_instance_id()
+        except (OSError, RuntimeError, ValueError):
+            pass
 
     if not all_projects:
         if cfg is None:
             raise ValueError("Project configuration is required when --all is not set.")
-        projects.append(
-            _summarize_project_tasks(cfg, selected_project_id=project_id(cfg.shared_root), task_limit=task_limit)
-        )
+        selected_project_id = _load_project_identity(cfg.shared_root)
+        summary = _summarize_project_tasks(cfg, selected_project_id=selected_project_id, task_limit=task_limit)
+        if runtime_id is not None:
+            try:
+                _, bindings = runtime.load_registry_uncached()
+            except (OSError, RuntimeError, ValueError, TypeError):
+                bindings = []
+            matches = [
+                binding
+                for binding in bindings
+                if binding.project_id == selected_project_id or binding.shared_root == cfg.shared_root
+            ]
+            if len(matches) == 1:
+                binding = matches[0]
+                if binding.project_id == selected_project_id and binding.shared_root == cfg.shared_root:
+                    summary.update(observed_presentation(binding, runtime_id))
+        projects.append(summary)
     else:
         offset = _decode_project_cursor(cursor) if cursor is not None else 0
-        _, bindings = runtime.load_registry_snapshot()
+        _, bindings = runtime.load_registry_uncached()
         _, inventory = load_inventory(runtime)
-        entries: list[tuple[str, Path, str]] = []
+        entries: list[tuple[str, Path, str, ProjectBinding | None]] = []
         seen_roots: set[Path] = set()
         for binding in sorted(bindings, key=lambda b: (str(b.shared_root), b.project_id)):
             if binding.shared_root not in seen_roots:
                 seen_roots.add(binding.shared_root)
-                entries.append((binding.project_id, binding.shared_root, binding.machine_name))
+                entries.append((binding.project_id, binding.shared_root, binding.machine_name, binding))
         for item in sorted(inventory, key=lambda i: (str(i.shared_root), i.project_id)):
             if item.shared_root not in seen_roots:
                 seen_roots.add(item.shared_root)
-                entries.append((item.project_id, item.shared_root, machine.get("machine_name") or "default"))
+                entries.append((item.project_id, item.shared_root, machine.get("machine_name") or "default", None))
 
         remaining_entries = entries[offset:]
         budget_left = max_total_candidates
         consumed = 0
-        for selected_project_id, shared_root, machine_name in remaining_entries[:limit]:
+        for selected_project_id, shared_root, machine_name, binding in remaining_entries[:limit]:
             if budget_left <= 0:
                 break
             per_project = min(task_limit, budget_left)
+            presentation = (
+                observed_presentation(binding, runtime_id) if binding is not None and runtime_id is not None else {}
+            )
             try:
                 if not shared_root.is_dir() or not os.access(shared_root, os.R_OK | os.X_OK):
                     raise OSError(f"shared root is inaccessible: {shared_root}")
@@ -296,6 +400,7 @@ def build_ps_summary(
                         "tasks": [],
                         "error": str(exc),
                         "continuation_command": None,
+                        **presentation,
                     }
                 )
                 consumed += 1
@@ -303,6 +408,7 @@ def build_ps_summary(
             summary = _summarize_project_tasks(
                 project_config, selected_project_id=selected_project_id, task_limit=per_project
             )
+            summary.update(presentation)
             projects.append(summary)
             budget_left -= max(summary["observed_total"], summary["reads_consumed"])
             consumed += 1

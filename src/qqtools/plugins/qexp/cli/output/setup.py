@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import os
 import re
 import shlex
 from collections.abc import Mapping, Sequence
-from pathlib import Path
 from typing import Any
 
 from ...takeover_contract import TAKEOVER_CANCELLABLE_PHASES, TAKEOVER_PHASES, TAKEOVER_PLAN_ID
@@ -41,17 +39,6 @@ _RECOVERY_SUMMARIES = {
 }
 
 
-def _is_default_runtime_root(root: object) -> bool:
-    if not isinstance(root, str) or not root:
-        return True
-    if os.environ.get("QEXP_MACHINE_RUNTIME_ROOT"):
-        return False
-    try:
-        return Path(root).expanduser().resolve() == (Path.home() / ".qexp" / "machine").resolve()
-    except OSError:
-        return False
-
-
 def _display_project_dir(shared_root: object) -> str:
     text = encode_display_text(str(shared_root))
     return text.removesuffix("/.qexp")
@@ -83,15 +70,22 @@ def _render_machine_init(result: Mapping[str, Any], presentation: Mapping[str, o
     ]
     if details:
         lines.append(f"MachineRuntime root: {encode_display_text(root)}")
-    prefix = () if _is_default_runtime_root(root) else ("--machine-runtime-root", root)
     project = presentation.get("project_path")
     if isinstance(project, str):
-        command = format_action((*prefix, "project", "register", project), presentation)
+        command = format_action(("project", "register", project), presentation)
+        lines.append(f"Next: {command}")
     else:
-        init_cmd = format_action((*prefix, "project", "init", "."), presentation)
-        reg_cmd = format_action((*prefix, "project", "register", "<path>"), presentation)
-        command = f"{init_cmd}  |  {reg_cmd}"
-    return "\n".join((*lines, f"Next: {command}"))
+        init_cmd = format_action(("project", "init", "."), presentation)
+        reg_cmd = format_action(("project", "register", "."), presentation)
+        lines.extend(
+            (
+                "From the intended new project directory:",
+                f"Next: {init_cmd}",
+                "For an existing project:",
+                f"Next: {reg_cmd}",
+            )
+        )
+    return "\n".join(lines)
 
 
 def _render_project_operation(result: Mapping[str, Any], _presentation: Mapping[str, object]) -> str:
@@ -118,10 +112,9 @@ def _render_project_operation(result: Mapping[str, Any], _presentation: Mapping[
     elif status is None:
         status = "completed"
 
-    proj_dir = _display_project_dir(result.get("shared_root", "")) if result.get("shared_root") else ""
+    proj_path = str(result.get("shared_root") or "").removesuffix("/.qexp")
+    proj_dir = encode_display_text(proj_path)
     machine = encode_display_text(str(result["machine_name"])) if _present(result.get("machine_name")) else None
-    scope = _presentation.get("machine_runtime_root")
-    prefix = () if _is_default_runtime_root(scope) else ("--machine-runtime-root", str(scope))
 
     if (
         not details
@@ -133,26 +126,26 @@ def _render_project_operation(result: Mapping[str, Any], _presentation: Mapping[
         }
     ):
         if action == "project_initialized":
-            reg_cmd = format_action((*prefix, "project", "register", proj_dir), _presentation)
+            reg_cmd = format_action(("project", "register", proj_path), _presentation)
             return f"Initialized project at {proj_dir}.\nNext: {reg_cmd}"
         if action == "project_already_initialized":
-            reg_cmd = format_action((*prefix, "project", "register", proj_dir), _presentation)
+            reg_cmd = format_action(("project", "register", proj_path), _presentation)
             return f"Project at {proj_dir} is already initialized.\nNext: {reg_cmd}"
         if action == "project_enabled":
             on_mach = f" on {machine}" if machine else ""
-            ps_cmd = format_action((*prefix, "ps", "-p", proj_dir), _presentation)
+            ps_cmd = format_action(("ps", "-p", proj_path), _presentation)
             return f"Enabled {proj_dir}{on_mach}.\nNext: {ps_cmd}"
         if action == "project_disabled":
             on_mach = f" on {machine}" if machine else ""
-            en_cmd = format_action((*prefix, "project", "enable", proj_dir), _presentation)
-            list_cmd = format_action((*prefix, "project", "list"), _presentation)
+            en_cmd = format_action(("project", "enable", proj_path), _presentation)
+            list_cmd = format_action(("project", "list"), _presentation)
             return (
                 f"Disabled {proj_dir}{on_mach}. New tasks will not be scheduled here until re-enabled.\n"
-                f"Next: {en_cmd}  |  {list_cmd}"
+                f"Next: {en_cmd}\nNext: {list_cmd}"
             )
         if action == "project_removed":
             on_mach = f" from {machine}" if machine else ""
-            list_cmd = format_action((*prefix, "project", "list"), _presentation)
+            list_cmd = format_action(("project", "list"), _presentation)
             return f"Removed {proj_dir}{on_mach} (shared project files were kept).\nNext: {list_cmd}"
 
     lines = [
@@ -176,18 +169,18 @@ def _render_project_operation(result: Mapping[str, Any], _presentation: Mapping[
         )
     ]
     if action in {"project_initialized", "project_already_initialized"}:
-        command = format_action((*prefix, "project", "register", str(result["shared_root"])), _presentation)
+        command = format_action(("project", "register", str(result["shared_root"])), _presentation)
         lines.append(f"Next: {command}")
     elif status == "partially_committed":
-        lines.append(
-            "Next: retry the same project enable/disable command; the registry choice is already effective "
-            "and retry repairs the inventory mirror."
+        lines.append("The registry choice is already effective. Retry the same command to repair the inventory mirror.")
+        command = format_action(
+            ("project", "enable" if result.get("requested_enabled") else "disable", proj_path), _presentation
         )
+        lines.append(f"Next: {command}")
     elif status == "outcome_unknown":
-        lines.append(
-            "Next: inspect a fresh qexp project list, then retry the same project enable/disable request "
-            "to establish convergence. Do not issue the inverse request as rollback."
-        )
+        lines.append("Check the current enrollment before repeating the original request.")
+        command = format_action(("project", "list"), _presentation)
+        lines.append(f"Next: {command}")
     elif result.get("reason") == "project_recovery_confirmation_required":
         lines.append("This binding requires explicit confirmation through Project recovery.")
         lines.append(_details((("Recovery operation", result.get("operation_id")), ("Phase", result.get("phase")))))
@@ -230,18 +223,17 @@ def _render_project_recovery(result: Mapping[str, Any]) -> str:
     return "\n".join((summary, details, *_project_recovery_next_actions(result)))
 
 
-def _render_project_registration_replacement(result: Mapping[str, Any]) -> str:
+def _render_project_registration_replacement(result: Mapping[str, Any], presentation: Mapping[str, object]) -> str:
     proj_dir = _display_project_dir(result.get("shared_root", ""))
     old_name = encode_display_text(str(result.get("old_machine_name") or ""))
     new_name = encode_display_text(str(result.get("requested_machine_name") or ""))
     status = str(result.get("status") or "")
     lines: list[str] = []
     if status == "replacement_pending":
-        phase = encode_display_text(str(result.get("phase") or "pending"))
-        lines.append(
-            f"Renaming registration for {proj_dir}: {old_name} -> {new_name} ({phase}; waiting for running work to finish)."
-        )
-        lines.append(f"  Old admission is paused; {new_name} is reserved.")
+        lines.append(f"Renaming registration for {proj_dir} from {old_name} to {new_name} is pending.")
+        lines.append(f"  New tasks are paused for {old_name}. The name {new_name} is reserved.")
+        if presentation.get("details"):
+            lines.append(f"  Phase: {encode_display_text(str(result.get('phase') or 'pending'))}")
     elif status == "replacement_completed":
         lines.append(f"Renamed registration for {proj_dir}: {old_name} -> {new_name}.")
     elif status == "replacement_cancelled":
@@ -253,27 +245,30 @@ def _render_project_registration_replacement(result: Mapping[str, Any]) -> str:
         lines.append("  Blockers: " + "; ".join(encode_display_text(str(b)) for b in blockers))
     actions = result.get("next_actions") or result.get("follow_up_actions") or []
     if actions:
-        lines.append("Next: " + "  |  ".join(str(action) for action in actions))
+        lines.append("After the blockers clear, repeat the registration request.")
+        commands = [format_action(shlex.split(action)[1:], presentation) for action in actions[:2]]
+        lines.append(f"Next: {commands[0]}")
+        if len(commands) > 1:
+            lines.append(f"To cancel the pending rename: {commands[1]}")
     return "\n".join(lines)
 
 
 def _render_project_register(result: Mapping[str, Any], _presentation: Mapping[str, object]) -> str:
     if result.get("action") == "project_registration_replacement":
-        return _render_project_registration_replacement(result)
+        return _render_project_registration_replacement(result, _presentation)
     projects = result.get("projects", ())
     successful = [project for project in projects if project.get("status") in {"registered", "disabled"}]
     failed = [project for project in projects if project not in successful]
-    scope = _presentation.get("machine_runtime_root")
-    prefix = () if _is_default_runtime_root(scope) else ("--machine-runtime-root", str(scope))
     if len(projects) == 1 and len(successful) == 1 and not _presentation.get("details"):
         item = projects[0]
-        proj_dir = _display_project_dir(item["shared_root"])
+        proj_path = str(item["shared_root"]).removesuffix("/.qexp")
+        proj_dir = encode_display_text(proj_path)
         machine = encode_display_text(str(item.get("machine_name") or ""))
         state_word = "disabled" if item.get("status") == "disabled" else "enabled"
-        ps_cmd = format_action((*prefix, "ps", "-p", proj_dir), _presentation)
-        use_cmd = format_action(("use", proj_dir), _presentation)
-        return f"Registered {proj_dir} on {machine} ({state_word}).\nNext: {ps_cmd}  |  {use_cmd}"
-    summary = f"Project register: {len(successful)} succeeded, {len(failed)} failed"
+        ps_cmd = format_action(("ps", "-p", proj_path), _presentation)
+        use_cmd = format_action(("use", proj_path), _presentation)
+        return f"Registered {proj_dir} on {machine} ({state_word}).\nNext: {ps_cmd}\nNext: {use_cmd}"
+    summary = f"Project enrollment finished with {len(successful)} registered and {len(failed)} failed."
     if not projects:
         return summary
     table = _table(
@@ -282,8 +277,8 @@ def _render_project_register(result: Mapping[str, Any], _presentation: Mapping[s
             (
                 _display_project_dir(project.get("shared_root", "")),
                 project.get("machine_name"),
-                project.get("status"),
-                project.get("reason"),
+                _registration_state(project.get("status")),
+                _registration_reason(project.get("reason")),
             )
             for project in projects
         ],
@@ -291,11 +286,24 @@ def _render_project_register(result: Mapping[str, Any], _presentation: Mapping[s
     )
     lines = [summary, table]
     if failed:
-        lines.append("Next: qexp project register PATH")
+        command = format_action(("project", "list"), _presentation)
+        lines.append(f"Next: {command}")
     elif len(projects) == 1 and projects[0].get("status") == "registered":
-        command = format_action((*prefix, "ps", "--project", str(projects[0]["shared_root"])), _presentation)
+        command = format_action(("ps", "--project", str(projects[0]["shared_root"])), _presentation)
         lines.append(f"Next: {command}")
     return "\n".join(lines)
+
+
+def _registration_state(state: Any) -> Any:
+    return {"inventory_only": "saved only", "conflicting": "conflict"}.get(state, state)
+
+
+def _registration_reason(reason: Any) -> Any:
+    known = {
+        "missing_mount": "Project folder is unavailable. Check the mount.",
+        "name_source_unresolved": "Choose the registration name with --machine or --name-source.",
+    }
+    return known.get(reason, encode_display_text(str(reason))) if reason else None
 
 
 def _render_project_takeover(result: Mapping[str, Any], presentation: Mapping[str, object]) -> str:
@@ -538,14 +546,15 @@ def _render_takeover_tasks(result: Mapping[str, Any], selected_groups: Sequence[
 def _render_project_list(result: Mapping[str, Any], _presentation: Mapping[str, object]) -> str:
     projects = result.get("projects", ())
     if not projects:
-        return "No enrolled Projects.\nNext: qexp project register PATH"
+        command = format_action(("project", "register", "."), _presentation)
+        return f"No enrolled Projects.\nTo enroll an existing project from its directory:\nNext: {command}"
     if _presentation.get("details"):
         rows = [
             (
                 project.get("project_id"),
                 project.get("shared_root"),
                 project.get("machine_name"),
-                project.get("status"),
+                project.get("binding_state") or project.get("status"),
                 project.get("effective_enabled"),
                 project.get("inventory_enabled"),
                 project.get("inventory_converged"),
@@ -579,12 +588,28 @@ def _render_project_list(result: Mapping[str, Any], _presentation: Mapping[str, 
     saved_root = _presentation.get("saved_project_root")
     lines = [f"Enrolled projects ({len(projects)}):"]
     for project in projects:
-        proj_dir = _display_project_dir(project.get("shared_root", ""))
-        marker = "*" if saved_root and proj_dir == saved_root else " "
+        proj_path = str(project.get("shared_root", "")).removesuffix("/.qexp")
+        proj_dir = encode_display_text(proj_path)
+        marker = "*" if saved_root and proj_path == saved_root else " "
         machine = encode_display_text(str(project.get("machine_name") or ""))
-        enabled = "enabled" if project.get("effective_enabled", True) else "disabled"
+        effective = project.get("effective_enabled")
+        enabled = (
+            _registration_state(project["status"])
+            if project.get("status") in {"inventory_only", "conflicting"}
+            else "enabled"
+            if effective is True
+            else "disabled"
+            if effective is False
+            else "—"
+        )
+        binding_state = project.get("binding_state")
+        if binding_state in {"draining", "retired", "superseded", "unavailable"}:
+            enabled = binding_state
         notes: list[str] = []
-        if saved_root and proj_dir == saved_root:
+        if binding_state == "draining":
+            count = project["drain_blocker_count"]
+            notes.append(f"{count} pending {'item' if count == 1 else 'items'}")
+        if saved_root and proj_path == saved_root:
             notes.append("default context")
         if project.get("mount_available") is False:
             notes.append("mount unavailable")
@@ -595,9 +620,18 @@ def _render_project_list(result: Mapping[str, Any], _presentation: Mapping[str, 
         lines.append(f"  {marker} {proj_dir}   {machine}   {enabled}{note_text}")
     if any(not project.get("inventory_converged", True) for project in projects):
         lines.append("Warning: registry enablement is effective; some project inventory mirrors are still syncing.")
-    first_dir = _display_project_dir(projects[0].get("shared_root", ""))
-    if first_dir:
-        lines.append(f"Next: qexp ps -p {first_dir}")
+    for project in projects:
+        path = str(project.get("shared_root") or "").removesuffix("/.qexp")
+        if path and project.get("mount_available") is not False:
+            command = format_action(("ps", "-p", path), _presentation)
+            lines.append(f"Next: {command}")
+            break
+    for project in projects:
+        path = str(project.get("shared_root") or "").removesuffix("/.qexp")
+        if path and project.get("status") == "disabled" and project.get("mount_available") is not False:
+            command = format_action(("project", "enable", path), _presentation)
+            lines.append(f"To enable scheduling: {command}")
+            break
     return "\n".join(lines)
 
 

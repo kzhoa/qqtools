@@ -51,7 +51,7 @@ def test_init_human_guides_fresh_setup_without_enrolling(tmp_path, monkeypatch, 
     assert str(runtime.root) in output
     assert "no project is registered" in output.lower()
     assert "the agent is not running" in output.lower()
-    command = next(line[6:] for line in output.splitlines() if line.startswith("Next: ")).split("  |  ", 1)[0]
+    command = next(line[6:] for line in output.splitlines() if line.startswith("Next: "))
     assert shlex.split(command) == [
         "qexp",
         "--machine-runtime-root",

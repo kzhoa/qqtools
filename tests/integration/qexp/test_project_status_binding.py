@@ -65,7 +65,7 @@ def test_status_observes_exact_local_registration_without_enumerating_peers(proj
 
     assert main(status_args(runtime, root)) == 0
     output = capsys.readouterr().out
-    assert "Local binding: g3" in output
+    assert "Machine: g3" in output
     assert "Project takeover preview help" not in output
     assert main([*status_args(runtime, root), "--details"]) == 0
     assert "Project takeover preview help" in capsys.readouterr().out
@@ -113,6 +113,8 @@ def test_status_uses_persisted_project_id(projects, capsys, tmp_path, monkeypatc
     assert main([*status_args(runtime, root), "--format=json"]) == 0
 
     result = json.loads(capsys.readouterr().out)
+    assert main([*status_args(runtime, root)[:-1], "ps"]) == 0
+    assert "Machine: g4" in capsys.readouterr().out
     assert result["project"]["project_id"] == "retained project id"
     assert result["local_participation"]["binding"]["machine_name"] == "g4"
     assert result["scheduler_diagnostics"]["reason"] == "project_id_unavailable"

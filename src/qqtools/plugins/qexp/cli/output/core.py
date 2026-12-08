@@ -67,6 +67,9 @@ class OutputKind(str, Enum):
     AGENT_RESERVATIONS = "agent-reservations"
     READY_INSPECT = "ready-inspect"
     PROJECT_BINDING = "project-binding"
+    PROJECT_UP = "project-up"
+    PROJECT_DOWN = "project-down"
+    PROJECT_DOCTOR = "project-doctor"
     SUMMARY = "summary"
     HISTORY = "history"
     TASK_WHY = "task-why"
@@ -134,6 +137,7 @@ _OUTPUT_MODULES: tuple[str, ...] = (
     "submission",
     "plumbing",
     "porcelain",
+    "lifecycle",
 )
 
 _KIND_TO_MODULE: dict[OutputKind, str] = {
@@ -191,6 +195,9 @@ _KIND_TO_MODULE: dict[OutputKind, str] = {
     OutputKind.AGENT_RESERVATIONS: "plumbing",
     OutputKind.READY_INSPECT: "plumbing",
     OutputKind.PROJECT_BINDING: "plumbing",
+    OutputKind.PROJECT_UP: "lifecycle",
+    OutputKind.PROJECT_DOWN: "lifecycle",
+    OutputKind.PROJECT_DOCTOR: "lifecycle",
     OutputKind.SUMMARY: "porcelain",
     OutputKind.HISTORY: "porcelain",
     OutputKind.TASK_WHY: "porcelain",

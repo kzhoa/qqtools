@@ -8,6 +8,7 @@ from pathlib import Path
 
 from ..config_types import RootConfig
 from ..layout import load_machine_registration, load_root_config
+from ..runtime.registration_authority import RegistrationIdentity
 from .context import MachineRuntime, ProjectBinding, default_machine_runtime_root
 
 
@@ -45,6 +46,8 @@ def register_project(
     *,
     enabled: bool = True,
     adopt_existing: bool = False,
+    expected_adoption: RegistrationIdentity | None = None,
+    expected_project_id: str | None = None,
 ) -> ProjectRegistration:
     """Register a current-generation project with the machine agent.
 
@@ -75,6 +78,8 @@ def register_project(
         machine_name,
         enabled=enabled,
         adopt_existing=adopt_existing,
+        **({"expected_project_id": expected_project_id} if expected_project_id is not None else {}),
+        **({"expected_adoption": expected_adoption} if expected_adoption is not None else {}),
     )
     is_generation_replaced = bool(
         previous is not None and previous.registration_generation != binding.registration_generation

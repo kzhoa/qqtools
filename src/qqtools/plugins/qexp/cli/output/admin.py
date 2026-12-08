@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import json
-import shlex
 import textwrap
 from collections.abc import Mapping, Sequence
 from typing import Any
 
 from ...upgrade_progress import validate_progress
+from ..project_presentation import encode_display_text
 from .core import OutputContract, OutputKind
 from .primitives import (
     _details,
@@ -22,6 +22,7 @@ from .primitives import (
     _sequence,
     _table,
     _value,
+    format_action,
 )
 
 
@@ -671,26 +672,24 @@ def _validate_offline_migration(result: Any) -> None:
 
 def _render_offline_migration(result: Mapping[str, Any], presentation: Mapping[str, object]) -> str:
     project = str(result["project"])
+    display_project = encode_display_text(project)
     dry_run = bool(result["dry_run"])
     state = str(result["state"])
     renames = result.get("renames")
     phase = result.get("phase")
     blocker = result.get("blocker")
-    quoted_project = shlex.quote(project)
-    runtime_root = presentation.get("machine_runtime_root")
-    runtime_prefix = (
-        f"--machine-runtime-root {shlex.quote(str(runtime_root))} "
-        if isinstance(runtime_root, str) and runtime_root
-        else ""
-    )
-    migrate_cmd = f"qexp {runtime_prefix}admin migrate {quoted_project}"
+    dry_run_options = ("--dry-run",)
+    apply_options = ("--exclusive-storage", "--machines-drained")
+    path_operand = ("--", project) if project.startswith("-") else (project,)
+    options = dry_run_options if state == "blocked" and not phase else apply_options
+    migrate_args = (*options, *path_operand) if project.startswith("-") else (*path_operand, *options)
+    migrate_cmd = format_action(("admin", "migrate", *migrate_args), presentation)
     stripped = project.rstrip("/")
     control_root = stripped if stripped == ".qexp" or stripped.endswith("/.qexp") else f"{stripped}/.qexp"
-    next_action = result.get("next_action")
     if state == "blocked":
         mode = "Migration dry run" if dry_run else "Migration"
         lines = [
-            f"{mode} for {project} (schema 6 -> 1.4.0 schema 7)",
+            f"{mode} for {display_project} (schema 6 -> 1.4.0 schema 7)",
             f"  [blocked]     {blocker}",
             *(
                 f"  [{check['status'].replace('_', ' ')}] {check['category']}: {check['reason']} "
@@ -701,24 +700,26 @@ def _render_offline_migration(result: Mapping[str, Any], presentation: Mapping[s
             "  [manual]      confirm all remote machines are drained and storage write access is exclusive",
             "",
             "Cannot apply yet (blocked).",
-            "Next: "
-            + str(result.get("next_action") or f"resolve the blocker above, then rerun {migrate_cmd} --dry-run"),
+            "Keep storage exclusive and machines drained while resolving the blocker."
+            if phase
+            else "Resolve the blocker before repeating the dry run.",
+            f"Next: {migrate_cmd}",
         ]
         return "\n".join(lines)
     if state == "current":
-        return f"Project at {project} is already on 1.4.0 format (schema 7).\nNext: " + str(
-            next_action or f"qexp {runtime_prefix}ps -p {quoted_project}"
-        )
+        locator = (f"--project={project}",) if project.startswith("-") else ("-p", project)
+        command = format_action(("ps", *locator), presentation)
+        return f"Project at {display_project} is already on 1.4.0 format (schema 7).\nNext: {command}"
     if state == "interrupted":
         phase_label = phase or "fenced"
         return "\n".join(
             (
-                f"Migration dry run for {project} (interrupted cutover at phase: {phase_label})",
+                f"Migration dry run for {display_project} (interrupted cutover at phase: {phase_label})",
                 f"  [verified]    migration fence detected (phase: {phase_label})",
                 "  [manual]      keep exclusive storage access and drained machines until cutover finishes",
                 "",
                 "Interrupted migration can be resumed safely.",
-                "Next: " + str(next_action or f"{migrate_cmd} --exclusive-storage --machines-drained"),
+                f"Next: {migrate_cmd}",
             )
         )
     if state == "ready":
@@ -727,27 +728,26 @@ def _render_offline_migration(result: Mapping[str, Any], presentation: Mapping[s
         )
         return "\n".join(
             (
-                f"Migration dry run for {project} (schema 6 -> 1.4.0 schema 7)",
+                f"Migration dry run for {display_project} (schema 6 -> 1.4.0 schema 7)",
                 "  [verified]    storage layout, local drain, and registration reservations clear",
                 "  [verified]    1.3.35 bridge complete",
                 f"  [verified]    {count_text} (rename map will be saved)",
                 "  [manual]      confirm all remote machines are drained and storage write access is exclusive",
                 "",
                 "Ready to apply once remote drain and exclusive storage are enforced.",
-                "Next: " + str(next_action or f"{migrate_cmd} --exclusive-storage --machines-drained"),
+                f"Next: {migrate_cmd}",
             )
         )
     count_text = f": {renames} tasks renamed" if renames is not None else ""
+    register = format_action(("project", "register", *path_operand), presentation)
+    enable = format_action(("project", "enable", *path_operand), presentation)
     return "\n".join(
         (
-            f"Migrated {project} to 1.4.0 format (schema 7){count_text}.",
-            f"Rename map: {control_root}/upgrades/task-id-v140/rename_map.json",
-            "Next: "
-            + str(
-                next_action
-                or f"restore storage access, then run qexp {runtime_prefix}project register {quoted_project} "
-                f"(or qexp {runtime_prefix}project enable {quoted_project})"
-            ),
+            f"Migrated {display_project} to 1.4.0 format (schema 7){count_text}.",
+            f"Rename map: {encode_display_text(control_root)}/upgrades/task-id-v140/rename_map.json",
+            "Restore storage access before enrolling the project.",
+            f"Next: {register}",
+            f"If already enrolled but disabled: {enable}",
         )
     )
 

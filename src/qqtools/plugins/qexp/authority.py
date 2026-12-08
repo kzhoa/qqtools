@@ -905,7 +905,9 @@ class AuthoritySupervisor:
             receipt,
         )
 
-    def _cleanup_request_for_membership(self, entry: dict) -> CleanupRequest | None:
+    def _cleanup_request_for_membership(
+        self, entry: dict, *, reconcile_accounting: bool = True
+    ) -> CleanupRequest | None:
         """Use a prefetched locator only to load and validate authoritative truth."""
         if entry["stage"] != "active":
             return None
@@ -913,8 +915,10 @@ class AuthoritySupervisor:
         locator = recovery_locator(attempt_id, entry["payload"])
         task_id, number = locator["task_id"], locator["attempt_number"]
         if task_id is None:
-            return self._cleanup_request_for_evidence(attempt_id, attempt_number=number)
-        if number is not None:
+            return self._cleanup_request_for_evidence(
+                attempt_id, attempt_number=number, reconcile_accounting=reconcile_accounting
+            )
+        if reconcile_accounting and number is not None:
             self._reconcile_terminal_accounting(task_id, attempt_id, attempt_number=number)
         return self._cleanup_request(task_id, attempt_id, attempt_number=number)
 
@@ -936,7 +940,7 @@ class AuthoritySupervisor:
             self._remove_terminal_attempt_evidence(attempt_id)
 
     def _cleanup_request_for_evidence(
-        self, attempt_id: str, *, attempt_number: int | None = None
+        self, attempt_id: str, *, attempt_number: int | None = None, reconcile_accounting: bool = True
     ) -> CleanupRequest | None:
         paths = local_paths(self.cfg.runtime_root)
         task_id = None
@@ -967,7 +971,7 @@ class AuthoritySupervisor:
             task_id = None if locator is None else locator["task_id"]
         if task_id is None:
             return None
-        if attempt_number is not None:
+        if reconcile_accounting and attempt_number is not None:
             self._reconcile_terminal_accounting(task_id, attempt_id, attempt_number=attempt_number)
         return self._cleanup_request(task_id, attempt_id, attempt_number=attempt_number)
 
@@ -999,7 +1003,7 @@ class AuthoritySupervisor:
             self._record_diagnostic({"attempt_id": attempt_id}, "terminal_cleanup_unavailable", exc)
             return request is not None
 
-    def reconcile_terminal_cleanup(self) -> None:
+    def reconcile_terminal_cleanup(self, *, reconcile_accounting: bool = True) -> None:
         """Service one stored responsibility per bucket for an explicit drain retry.
 
         Reuse terminal/accounting proof and writer-quiescence checks. No running
@@ -1008,9 +1012,9 @@ class AuthoritySupervisor:
         from .runtime.responsibility_store import BUCKETS
 
         for _ in range(BUCKETS):
-            self._replay_terminal_cleanup()
+            self._replay_terminal_cleanup(reconcile_accounting=reconcile_accounting)
 
-    def _replay_terminal_cleanup(self) -> None:
+    def _replay_terminal_cleanup(self, *, reconcile_accounting: bool = True) -> None:
         """Service stored receipts even after all evidence and shared truth are gone."""
         try:
             if self._cleanup_traversal is None:
@@ -1026,7 +1030,7 @@ class AuthoritySupervisor:
             try:
                 request = CleanupRequest.from_entry(entry)
                 if request is None:
-                    request = self._cleanup_request_for_membership(entry)
+                    request = self._cleanup_request_for_membership(entry, reconcile_accounting=reconcile_accounting)
                 if request is not None and complete_cleanup(
                     self._cleanup_traversal.ledger, self.cfg.runtime_root, request
                 ):

@@ -62,6 +62,18 @@ class _CompetingRegistration(ValueError):
     """Refused a new binding before changing the existing registration."""
 
 
+def _assert_adoption_witness(record: dict[str, Any] | None, expected: RegistrationIdentity) -> None:
+    if record is None or (
+        record["project_id"],
+        record["generation"],
+        record["runtime_instance_id"],
+        record["runtime_root"],
+    ) != (expected.project_id, expected.generation, expected.runtime_id, expected.runtime_root):
+        raise _CompetingRegistration("The shared registration changed after adoption was confirmed.")
+    if registration_state(record) == "eligible":
+        raise _CompetingRegistration("The shared registration now has active write eligibility.")
+
+
 class MachineRegistration:
     """Own durable machine registration and project binding mutations."""
 
@@ -525,6 +537,8 @@ class MachineRegistration:
         *,
         enabled: bool = True,
         adopt_existing: bool = False,
+        expected_adoption: RegistrationIdentity | None = None,
+        expected_project_id: str | None = None,
     ) -> tuple[ProjectBinding, bool]:
         """Persist one binding after project-owned generation and eligibility checks."""
         cfg = load_root_config(shared_root, machine_name, require_initialized=True)
@@ -533,6 +547,10 @@ class MachineRegistration:
         stable_id = identity.get("project_id")
         if not isinstance(stable_id, str) or not stable_id:
             raise RuntimeError(f"qexp project identity is malformed: {identity_path}")
+        if expected_project_id is not None and stable_id != expected_project_id:
+            raise RuntimeError("The selected Project identity changed.")
+        if expected_adoption is not None and not adopt_existing:
+            raise ValueError("An adoption witness requires explicit adoption.")
         load_machine_registration(cfg)
         record = load_machine_record(cfg)
         if record is not None and record.get("machine", {}).get("machine_name") != machine_name:
@@ -545,6 +563,8 @@ class MachineRegistration:
             from .project_recovery import assert_binding_mutation_allowed
 
             previous = next((item for item in bindings if item.project_id == stable_id), None)
+            if expected_adoption is not None and previous is not None:
+                raise _CompetingRegistration("A local Project binding appeared after adoption was confirmed.")
             assert_binding_mutation_allowed(self.root, stable_id, previous)
             force_new_generation = bool(
                 self._recover_removed_consumer is not None
@@ -588,6 +608,11 @@ class MachineRegistration:
                 for item, snapshot in registration_records:
                     if snapshot is not None:
                         validate_registration_record(snapshot.get("registration"), stable_id, item)
+                if expected_adoption is not None:
+                    snapshot = registration_records[0][1]
+                    _assert_adoption_witness(
+                        snapshot["registration"] if snapshot is not None else None, expected_adoption
+                    )
                 machine_records = [(item, load_machine_record(item)) for item in affected_configs]
                 self._save_registration_transaction(
                     revision=revision,
@@ -612,6 +637,7 @@ class MachineRegistration:
                         current,
                         adopt_existing=adopt_existing,
                         force_new_generation=force_new_generation,
+                        expected_adoption=expected_adoption,
                     )
                 binding = ProjectBinding(
                     stable_id,
@@ -661,6 +687,7 @@ class MachineRegistration:
         *,
         adopt_existing: bool,
         force_new_generation: bool = False,
+        expected_adoption: RegistrationIdentity | None = None,
     ) -> dict[str, str]:
         """Acquire or renew one project-owned logical-machine generation."""
         with self._registration_guard(cfg):
@@ -671,6 +698,7 @@ class MachineRegistration:
                 current,
                 adopt_existing=adopt_existing,
                 force_new_generation=force_new_generation,
+                expected_adoption=expected_adoption,
             )
 
     def _acquire_registration_locked(
@@ -682,6 +710,7 @@ class MachineRegistration:
         *,
         adopt_existing: bool,
         force_new_generation: bool = False,
+        expected_adoption: RegistrationIdentity | None = None,
     ) -> dict[str, str]:
         """Acquire registration while the caller holds the project registration fence."""
         assert_name_unreserved(cfg)
@@ -690,6 +719,8 @@ class MachineRegistration:
         registration = raw.get("registration") if isinstance(raw, dict) else None
         if raw is not None:
             validate_registration_record(registration, project_id, cfg)
+        if expected_adoption is not None:
+            _assert_adoption_witness(registration, expected_adoption)
         current_generation = current.registration_generation if current is not None else None
         same_owner = bool(
             isinstance(registration, dict)
@@ -924,7 +955,7 @@ class MachineRegistration:
         with self.binding_write_guard(binding, renewal_horizon_seconds=renewal_horizon_seconds) as is_eligible:
             return is_eligible
 
-    def reactivate_binding(self, binding: ProjectBinding) -> bool:
+    def reactivate_binding(self, binding: ProjectBinding, *, repair_invalid_expiry: bool = True) -> bool:
         """Renew an expired registration when its generation was not superseded."""
         cfg = binding.root_config()
         identity = RegistrationIdentity(
@@ -938,7 +969,7 @@ class MachineRegistration:
             }
 
         with registration_write_guard(
-            cfg, identity, is_current=is_current, allow_reactivation=True, force_renewal=True
+            cfg, identity, is_current=is_current, allow_reactivation=True, force_renewal=repair_invalid_expiry
         ) as record:
             return record is not None
 

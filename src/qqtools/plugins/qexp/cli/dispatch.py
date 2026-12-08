@@ -11,6 +11,7 @@ import shlex
 import shutil
 import sys
 from collections.abc import Callable
+from dataclasses import asdict
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -55,7 +56,10 @@ _LAZY_IMPORTS: dict[str, tuple[str, str | None]] = {
     "dispatch_porcelain_local": (".porcelain_handlers", "dispatch_porcelain_local"),
     "dispatch_porcelain_notify": (".porcelain_handlers", "dispatch_porcelain_notify"),
     "dispatch_porcelain_project": (".porcelain_handlers", "dispatch_porcelain_project"),
-    "is_interactive_session": (".porcelain_handlers", "is_interactive_session"),
+    "dispatch_up": (".lifecycle_porcelain", "dispatch_up"),
+    "dispatch_down": (".lifecycle_down", "dispatch_down"),
+    "dispatch_doctor": (".lifecycle_doctor", "dispatch_doctor"),
+    "is_interactive_session": (".interaction", "is_interactive_session"),
     "prepare_porcelain_run_request": (".porcelain_handlers", "prepare_porcelain_run_request"),
     "_validate_continuous_options": (".project_handlers", "_validate_continuous_options"),
     "dispatch_project": (".project_handlers", "dispatch_project"),
@@ -205,10 +209,19 @@ def _emit_user_error(error: CliUsageError | CliOperationalError, output_format: 
         payload: dict[str, Any] = {"code": classified.code, "message": classified.message}
         if classified.next_action is not None:
             payload["next_action"] = classified.next_action
+        if classified.cause is not None:
+            payload["cause"] = classified.cause
+        if classified.remediation:
+            payload["remediation"] = [asdict(step) for step in classified.remediation]
         print(json.dumps({"error": payload}))
     else:
         print(f"qexp: {classified.message}", file=sys.stderr)
-        if classified.next_action is not None:
+        if classified.cause is not None:
+            print(f"Cause: {classified.cause}", file=sys.stderr)
+        if classified.remediation:
+            for step in classified.remediation:
+                print(f"Next: {step.command}", file=sys.stderr)
+        elif classified.next_action is not None:
             print(f"Next: {classified.next_action}", file=sys.stderr)
     return classified.exit_code
 
@@ -336,7 +349,10 @@ def _finalize_outcome(
         assert output is not None
         if output_format == "human":
             presentation = dict(output.presentation)
+            if runtime_root := getattr(args, "machine_runtime_root", None):
+                presentation.setdefault("machine_runtime_root", str(runtime_root))
             if output.kind in {
+                OutputKind.BATCH_MUTATION,
                 OutputKind.TASK_SHOW,
                 OutputKind.TASK_WHY,
                 OutputKind.SUBMISSION,
@@ -346,6 +362,8 @@ def _finalize_outcome(
                 OutputKind.STATUS,
             }:
                 selection = getattr(args, "_resolved_project_selection", None)
+                if output.kind == OutputKind.BATCH_MUTATION and selection is not None:
+                    presentation["project_path"] = str(selection.shared_root.parent)
                 if (
                     selection
                     and selection.source in {"cwd", "environment", "saved"}
@@ -356,10 +374,9 @@ def _finalize_outcome(
                     presentation["implicit_directory"] = implicit_project_directory()
             if hasattr(args, "details"):
                 presentation["details"] = args.details
-            if (
-                output.kind in {OutputKind.SUMMARY, OutputKind.HISTORY, OutputKind.TASK_LIST, OutputKind.TASK_PAGE}
-                and sys.stdout.isatty()
-            ):
+            if output.kind in {OutputKind.SUMMARY, OutputKind.HISTORY}:
+                presentation["terminal_width"] = shutil.get_terminal_size(fallback=(120, 24)).columns
+            elif output.kind in {OutputKind.TASK_LIST, OutputKind.TASK_PAGE} and sys.stdout.isatty():
                 presentation["terminal_width"] = shutil.get_terminal_size().columns
             presentation.setdefault("color", should_use_color(stream=sys.stdout, output_format=output_format))
             output = CliOutput(output.kind, output.payload, presentation)
@@ -692,6 +709,12 @@ def dispatch_command(args: argparse.Namespace, raw_argv: list[str]) -> int:
             except ValueError as exc:
                 raise CliUsageError(str(exc)) from exc
         invocation_cwd = Path.cwd().expanduser().resolve()
+        if handler == "porcelain_up":
+            return _finalize_outcome(args, _lazy("dispatch_up")(args, invocation_cwd=invocation_cwd))
+        if handler == "porcelain_down":
+            return _finalize_outcome(args, _lazy("dispatch_down")(args, invocation_cwd=invocation_cwd))
+        if handler == "porcelain_doctor":
+            return _finalize_outcome(args, _lazy("dispatch_doctor")(args, invocation_cwd=invocation_cwd))
         if handler.startswith("porcelain_notify_"):
             explicit_project_opt = args.project is not None
             if args.scope == "global" and explicit_project_opt:

@@ -5,7 +5,6 @@ from __future__ import annotations
 import os
 import shlex
 import socket
-import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import TextIO
@@ -23,45 +22,11 @@ from ..agent.setup import (
 )
 from ..commands import context as context_commands
 from ..layout import load_root_config, project_id, validate_root_contract
-from .errors import CliOperationalError, CliUsageError
+from .errors import CliOperationalError, CliUsageError, RemediationStep
+from .interaction import ask_yes_no, read_prompt
 
 _PROJECT_MARKER = ".qexp"
 _LEGACY_PROJECT_MARKERS = (".qexp-legacy", ".qexp_v1", ".qqexp", "qexp.db")
-
-
-def _read_prompt(
-    prompt: str,
-    *,
-    prompt_fn: Callable[[str], str] | None,
-    stderr: TextIO | None,
-) -> str:
-    if prompt_fn is not None:
-        return prompt_fn(prompt)
-    stream = sys.stderr if stderr is None else stderr
-    stream.write(prompt)
-    stream.flush()
-    raw = sys.stdin.readline()
-    if raw == "":
-        raise CliUsageError("Confirmation cancelled on EOF.")
-    return raw
-
-
-def _ask_yes_no(
-    prompt: str,
-    *,
-    default_yes: bool = True,
-    prompt_fn: Callable[[str], str] | None = None,
-    stderr: TextIO | None = None,
-) -> bool:
-    raw = _read_prompt(prompt, prompt_fn=prompt_fn, stderr=stderr)
-    answer = raw.strip().lower()
-    if not answer:
-        return default_yes
-    if answer in {"y", "yes"}:
-        return True
-    if answer in {"n", "no"}:
-        return False
-    raise CliUsageError(f"invalid confirmation response {raw.strip()!r}; expected yes or no.")
 
 
 def _ask_machine_name(
@@ -71,7 +36,7 @@ def _ask_machine_name(
 ) -> str:
     suggestion = socket.gethostname().split(".", 1)[0] or "local"
     prompt = f"Machine name [{suggestion}]: "
-    raw = _read_prompt(prompt, prompt_fn=prompt_fn, stderr=stderr)
+    raw = read_prompt(prompt, prompt_fn=prompt_fn, stderr=stderr)
     chosen = raw.strip() or suggestion
     return chosen
 
@@ -84,6 +49,11 @@ def _has_runtime_residue(runtime: MachineRuntime) -> bool:
         return any(root.iterdir())
     except OSError:
         return True
+
+
+def _identity_diagnosis(runtime: MachineRuntime) -> RemediationStep:
+    command = shlex.join(["qexp", "--machine-runtime-root", str(runtime.root), "admin", "check", "--identity"])
+    return RemediationStep("Inspect the local machine identity.", command, safe_auto=True)
 
 
 def _ensure_machine_initialized(
@@ -104,9 +74,11 @@ def _ensure_machine_initialized(
             return cfg.name
         except (OSError, RuntimeError, TypeError, ValueError, KeyError, MachineRuntimeIdentityError) as exc:
             raise CliOperationalError(
-                f"MachineRuntime identity at {runtime.root} is damaged or incomplete: {exc}",
+                f"MachineRuntime identity at {runtime.root} is damaged or incomplete.",
                 code="damaged_machine_runtime",
                 next_action="qexp admin check --identity",
+                cause=str(exc),
+                remediation=(_identity_diagnosis(runtime),),
             ) from exc
 
     if _has_runtime_residue(runtime):
@@ -114,12 +86,13 @@ def _ensure_machine_initialized(
             f"MachineRuntime directory {runtime.root} contains residual or legacy data; refusing automatic initialization.",
             code="residual_machine_runtime",
             next_action="qexp admin check --identity",
+            remediation=(_identity_diagnosis(runtime),),
         )
 
     if not interactive:
         raise CliUsageError("This machine is not initialized for qexp yet; run 'qexp init --machine NAME' first.")
 
-    confirmed = _ask_yes_no(
+    confirmed = ask_yes_no(
         "This machine is not initialized for qexp yet. Initialize it now? [Y/n] ",
         default_yes=True,
         prompt_fn=prompt_fn,
@@ -218,18 +191,19 @@ def maybe_bootstrap_for_porcelain(
             raise CliOperationalError(
                 f"Existing qexp or legacy metadata in {invocation_cwd} cannot be opened automatically.",
                 code="damaged_or_legacy_project",
-                next_action=f"qexp admin check --project {invocation_cwd}",
+                next_action=shlex.join(["qexp", "admin", "check", "--project", str(invocation_cwd)]),
             ) from exc
         if not interactive:
             raise CliUsageError(msg) from exc
-        confirmed = _ask_yes_no(
+        confirmed = ask_yes_no(
             f"No qexp project found in {invocation_cwd}. Initialize and register it on {machine_name}? [Y/n] ",
             default_yes=True,
             prompt_fn=prompt_fn,
             stderr=stderr,
         )
         if not confirmed:
-            raise CliUsageError(f"Aborted. Initialize with 'qexp project init {invocation_cwd}'.") from exc
+            command = shlex.join(["qexp", "project", "init", str(invocation_cwd)])
+            raise CliUsageError(f"Aborted. Initialize the project with {command}.") from exc
         try:
             initialize_project(invocation_cwd)
             register_projects(runtime, [invocation_cwd])
@@ -287,7 +261,7 @@ def maybe_bootstrap_for_porcelain(
             code="project_not_writable",
         )
     require_project_log_readiness(shared_root, runtime.root)
-    confirmed = _ask_yes_no(
+    confirmed = ask_yes_no(
         f"Project at {shared_root.parent} is not registered on {machine_name}. Register it now? [Y/n] ",
         default_yes=True,
         prompt_fn=prompt_fn,

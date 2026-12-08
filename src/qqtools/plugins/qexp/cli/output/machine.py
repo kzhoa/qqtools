@@ -22,6 +22,7 @@ from .primitives import (
     _task_summary,
     _value,
     format_action,
+    format_shell_command,
 )
 from .readiness import project_readiness_fields
 
@@ -109,6 +110,8 @@ def _status_reason(value: Any) -> str | None:
             return "no status record"
         if value == "record_unreadable":
             return "status record unreadable"
+        if value == "borrow_blocked_unresolved_primary":
+            return "borrowing was blocked because primary demand could not be verified"
         return value.replace("_", " ")
     return None
 
@@ -175,7 +178,9 @@ def _status_age(seconds: object) -> str | None:
     return f"{seconds:.0f} seconds" if type(seconds) in {int, float} else None
 
 
-def _render_prelaunch_claim(claim: Mapping[str, Any], primary_command: str | None) -> str:
+def _render_prelaunch_claim(
+    claim: Mapping[str, Any], primary_command: str | None, presentation: Mapping[str, object]
+) -> str:
     gpu_ids = claim.get("gpu_ids") or []
     if gpu_ids:
         capacity = "GPU" if len(gpu_ids) == 1 else "GPUs"
@@ -213,7 +218,8 @@ def _render_prelaunch_claim(claim: Mapping[str, Any], primary_command: str | Non
     )
     action = claim.get("recovery_action")
     if action is not None and action["command"] != primary_command:
-        evidence += f"\nNext: {action['command']}\n{action['explanation']}"
+        command = format_action(shlex.split(action["command"])[1:], presentation)
+        evidence += f"\nNext: {command}\n{action['explanation']}"
     return evidence
 
 
@@ -265,9 +271,6 @@ def _render_status(result: Mapping[str, Any], presentation: Mapping[str, object]
     primary = result.get("primary_action")
     primary_command = primary["command"] if primary is not None else None
 
-    displayed_command = primary_command
-    if primary_command and primary_command.startswith("qexp "):
-        displayed_command = format_action(shlex.split(primary_command)[1:], presentation)
     project_line = presentation.get("project_line")
     implicit = presentation.get("implicit_project") is True and isinstance(project_line, str)
     if implicit:
@@ -283,8 +286,8 @@ def _render_status(result: Mapping[str, Any], presentation: Mapping[str, object]
     }.get(participation_state, participation_state)
     lines = [project_header, f"Local enrollment: {enrollment}"]
     binding_impact = None
+    binding = participation.get("binding") if isinstance(participation, Mapping) else None
     if participation_state == "registered" and isinstance(participation, Mapping) and "binding" in participation:
-        binding = participation["binding"]
         if binding is None:
             lines.append("Local binding: unverified (identity and registration could not be matched)")
             binding_impact = "Local admission eligibility could not be established."
@@ -295,7 +298,10 @@ def _render_status(result: Mapping[str, Any], presentation: Mapping[str, object]
                 details.append("disabled")
             if binding["write_eligibility"] == "expired":
                 details.append("write eligibility expired")
-            lines.append(f"Local binding: {name}" + (f" ({', '.join(details)})" if details else ""))
+            host_name = agent.get("machine_name") if isinstance(agent, Mapping) else None
+            if host_name and binding["machine_name"] != host_name:
+                name += f" (local agent {encode_display_text(host_name)})"
+            lines.append(f"Machine: {name}" + (f" ({', '.join(details)})" if details else ""))
             if details:
                 binding_impact = "This binding cannot admit new Tasks locally."
 
@@ -324,7 +330,7 @@ def _render_status(result: Mapping[str, Any], presentation: Mapping[str, object]
         elif binding_impact is not None:
             impact = binding_impact
         elif agent_state == "stopped":
-            impact = "The agent reports that it stopped. Local scheduling is unverified."
+            impact = "The local agent is stopped."
         elif agent_state == "unavailable":
             impact = "Scheduling by the local agent could not be verified."
         elif is_mode_conflict:
@@ -386,13 +392,25 @@ def _render_status(result: Mapping[str, Any], presentation: Mapping[str, object]
     if primary is None:
         sections = ["\n".join([*lines, *evidence])]
     else:
-        explanation = fill(primary["explanation"], width=80, break_long_words=False, break_on_hyphens=False)
+        argv = shlex.split(primary["command"])
+        explanation = primary["explanation"]
+        if argv[0] == "qexp" and argv[-2:] == ["agent", "status"]:
+            if agent_state == "stopped" and binding is not None and binding["enabled"] and not binding_impact:
+                argv[-1] = "start"
+                explanation = "Start the local agent so it can schedule tasks."
+            elif snapshot_warning is not None:
+                argv.append("--details")
+                explanation = "Inspect why this project's scheduling snapshot is overdue."
+        displayed_command = format_action(argv[1:], presentation) if argv[0] == "qexp" else format_shell_command(argv)
+        explanation = fill(explanation, width=80, break_long_words=False, break_on_hyphens=False)
         sections = ["\n".join(lines), f"Next: {displayed_command}\n{explanation}", "\n".join(evidence)]
     if takeover is not None:
         if takeover["operation_status_command"] == primary_command:
             takeover = {**takeover, "operation_status_command": None}
         sections.append(_render_status_takeover(takeover))
-    sections.extend(_render_prelaunch_claim(claim, primary_command) for claim in result.get("prelaunch_claims", ()))
+    sections.extend(
+        _render_prelaunch_claim(claim, primary_command, presentation) for claim in result.get("prelaunch_claims", ())
+    )
     if snapshot_warning is not None:
         sections.append(_render_snapshot_warning(snapshot_warning, details_enabled=bool(presentation.get("details"))))
 

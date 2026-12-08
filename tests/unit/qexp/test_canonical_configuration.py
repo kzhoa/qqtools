@@ -69,3 +69,21 @@ def test_explicit_configuration_construction_still_resolves_symlinks(tmp_path):
     inventory = ProjectInventoryEntry("project-a", alias / ".qexp")
     assert cfg.shared_root == binding.shared_root == inventory.shared_root == target / ".qexp"
     assert cfg.project_root == target
+
+
+def test_inventory_selector_precedence_and_ambiguous_basename(tmp_path):
+    from qqtools.plugins.qexp.agent.inventory import find_inventory_entries
+
+    first = tmp_path / "one" / "experiment"
+    second = tmp_path / "two" / "experiment"
+    first.mkdir(parents=True)
+    second.mkdir(parents=True)
+    alias = tmp_path / "via link"
+    alias.symlink_to(first, target_is_directory=True)
+    a = ProjectInventoryEntry("first", first / ".qexp")
+    b = ProjectInventoryEntry("second", second / ".qexp")
+    assert find_inventory_entries(iter([a, b]), alias) == [a]
+    assert find_inventory_entries([a, b], "experiment", cwd=tmp_path) == [a, b]
+    assert find_inventory_entries([a], "experiment", cwd=tmp_path) == [a]
+    assert find_inventory_entries([a], "/missing/experiment", cwd=tmp_path) == []
+    assert find_inventory_entries([b, a], "first", cwd=tmp_path) == [a]

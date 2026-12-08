@@ -635,7 +635,12 @@ class ProjectIOController:
                 self._upgrade_due[identity] = self._monotonic() + delay
             else:
                 self._record_service_failure(key)
-                self._upgrade_status.pop(identity, None)
+                previous = self._upgrade_status.get(identity, {})
+                if previous.get("census_blocking", previous.get("idle_blocking", False)):
+                    # A failed refresh cannot release an already observed upgrade fence.
+                    self._upgrade_status[identity] = dict(previous, pending=True, can_run=False, admission_blocked=True)
+                else:
+                    self._upgrade_status.pop(identity, None)
 
         # Missing evidence blocks only its own Project, never healthy peers.
         unknown = {identity.project_id for identity in current if identity not in self._upgrade_status}
@@ -646,7 +651,14 @@ class ProjectIOController:
         self.runtime.upgrade_idle_blocked_projects = unknown | {
             identity.project_id for identity, evidence in self._upgrade_status.items() if evidence["idle_blocking"]
         }
-        self.runtime.upgrade_census_blocked_projects = unknown | {
+        # An offline disabled Project admits no work. Its local reservations
+        # and recovery evidence still participate in the machine idle checks.
+        unknown_enabled = {
+            identity.project_id
+            for identity, binding in current.items()
+            if binding.enabled and identity.project_id in unknown
+        }
+        self.runtime.upgrade_census_blocked_projects = unknown_enabled | {
             identity.project_id
             for identity, evidence in self._upgrade_status.items()
             if evidence.get("census_blocking", evidence["idle_blocking"])

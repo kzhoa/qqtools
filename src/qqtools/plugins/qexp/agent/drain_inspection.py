@@ -72,25 +72,29 @@ def inspect_local_drain(runtime, project_id, shared_root, binding):
                     unavailable(evidence)
                 kind, _, identity = evidence.rpartition(":")
                 record(kind or evidence, identity)
-            membership = responsibility_root(runtime.project_paths(project_id)["root"])
-            if is_path_present(membership):
-                ledger = Ledger(membership, is_observation=True)
-                for bucket in range(BUCKETS):
-                    try:
-                        entries, _, count = ledger.observe_page(bucket, limit=1)
-                        if count:
-                            first = entries[0]
-                            record(
-                                "recovery_responsibilities",
-                                {"attempt_id": first["identity"], "task_id": first["payload"].get("task_id")},
-                                count,
-                            )
-                    except failures as exc:
-                        unavailable(f"{membership}/{bucket}: {exc}")
         except failures as exc:
             unavailable(exc)
-    elif is_path_present(runtime.project_paths(project_id)["root"]):
-        unavailable("Unregistered local Project partition requires ownership inspection")
+    try:
+        partition = runtime.project_paths(project_id)["root"]
+        if binding is None and is_path_present(partition):
+            unavailable("Unregistered local Project partition requires ownership inspection")
+        membership = responsibility_root(partition)
+        if is_path_present(membership):
+            ledger = Ledger(membership, is_observation=True)
+            for bucket in range(BUCKETS):
+                try:
+                    entries, _, count = ledger.observe_page(bucket, limit=1)
+                    if count:
+                        first = entries[0]
+                        record(
+                            "recovery_responsibilities",
+                            {"attempt_id": first["identity"], "task_id": first["payload"].get("task_id")},
+                            count,
+                        )
+                except failures as exc:
+                    unavailable(f"{membership}/{bucket}: {exc}")
+    except failures as exc:
+        unavailable(exc)
     enabled = bool(binding and binding.enabled)
     state = "drained"
     if error_count:

@@ -313,3 +313,19 @@ def test_qread_and_qcgen_cli_hygiene(tmp_path, capsys) -> None:
         mock.patch("qqtools.plugins.qConfigGen.main.prompt_global_params", side_effect=KeyboardInterrupt),
     ):
         assert qcgen_main.main([]) == 130
+
+
+@pytest.mark.parametrize("width", (80, 120))
+@pytest.mark.parametrize("tty", (False, True))
+def test_run_help_groups_at_terminal_width(width, tty, monkeypatch):
+    from tests.helpers.qexp.porcelain_journey import Journey
+
+    monkeypatch.setenv("COLUMNS", str(width))
+    journey = Journey("run")
+    help_result = journey("run", "--help", tty=tty)
+    assert help_result.code == 0
+    basic, advanced = help_result.out.split("Basic Options:", 1)[1].split("Advanced Options:", 1)
+    assert "--name" in basic and "--gpus" in basic and "--dry-run" in basic
+    assert "--home-machine" in advanced and "--no-tmux" in advanced
+    assert "Plumbing: submit" in " ".join(help_result.out.split())
+    assert all(len(line) <= width for line in help_result.out.splitlines())

@@ -21,104 +21,9 @@ from qqtools.plugins.qexp.task_id_migration import (
     TASK_ID_MIGRATION_FENCE,
     _rebuild_observation,
 )
+from tests.fixtures.qexp_fault_worlds import make_schema6_project
 
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
-
-
-def _make_schema6_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    from qqtools.plugins.qexp.runtime.group_discovery import locator
-    from qqtools.plugins.qexp.runtime.group_namespace import authority_path
-
-    cfg = init_shared_root(tmp_path / ".qexp", "host", runtime_root=tmp_path / "rt")
-    with monkeypatch.context() as patch:
-        patch.setattr(submission_plan, "new_task_id", lambda: "legacy-task-0")
-        submit_specs(cfg, [{"command": ["true"]}], idempotency_key="k0")
-    submit(cfg, ["true"])
-    root = cfg.shared_root
-    pin = authority_path(root)
-    identity = read_json(pin)["group_directory"]
-    atomic_replace(
-        root / "schema/group-authority.json",
-        {
-            "group_authority": {
-                "version": 1,
-                "source": "groups",
-                "destination": "groups-v2",
-                "phase": "completed",
-                "project_id": identity["project_id"],
-                "shared_root": str(root),
-                "source_identity": identity,
-            }
-        },
-    )
-    layout = locator.read_group_service_layout_marker(root)
-    atomic_replace(
-        root / "schema/group-service.json",
-        {
-            "version": 1,
-            "revision": 1,
-            "protocol": "group-service-v1",
-            "identity": layout["identity"],
-            "state": "active",
-            "writer_floor": "1.3.22",
-            "activation_epoch": "1" * 32,
-            "layout": {"revision": 1, "manifest_digest": layout["manifest_digest"]},
-            "bootstrap": {
-                "generation": "2" * 32,
-                "phase": "complete",
-                "stable_pass": 1,
-                "post_fence": True,
-                "completed_at": layout["created_at"],
-                "cursors": {
-                    key: {"directory_revision": None, "cookie": 0, "complete": True}
-                    for key in (
-                        "groups",
-                        "submissions",
-                        "submission_control",
-                        "group_control",
-                        "cleanup",
-                        "discovery_debt",
-                    )
-                },
-            },
-            "diagnostic": None,
-            "updated_at": layout["created_at"],
-        },
-    )
-    atomic_replace(root / "schema/group-working-set-v1.json", {"version": 1, "root": str(root), "state": "active"})
-    atomic_replace(root / "indexes/group-working-set/initialized-v1.json", {"version": 1})
-    atomic_replace(root / "schema/attempt-log-enrollment.json", {"project_id": identity["project_id"]})
-    pin.unlink()
-    path = cfg.shared_root / "schema/version.json"
-    schema = read_json(path)
-    caps = sorted(SUPPORTED_REQUIRED_CAPABILITIES)
-    schema["schema"].update(
-        version=6,
-        minimum_reader_version=6,
-        required_capabilities=caps,
-        writer_capabilities=["ready-v1", "ready-v2"],
-    )
-    atomic_replace(path, schema)
-    base = dict(
-        schema["schema"],
-        writer_capabilities=["ready-v1"],
-        required_capabilities=["cpu-lane-v1", "group-ready-members-v1", "task-dependencies-v1"],
-    )
-    digest = hashlib.sha256(json.dumps({"schema": base}, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-    atomic_replace(
-        shared_paths(cfg.shared_root)["upgrade"] / "protocol-manifest.json",
-        {
-            "upgrade_protocol_manifest": {
-                "version": 1,
-                "capability": "upgrade-journal-v1",
-                "source_protocol": "schema-6",
-                "protocol": "metadata:upgrade-journal-v1",
-                "target_protocol": "metadata:upgrade-journal-v1",
-                "schema_digest": digest,
-            }
-        },
-    )
-    return cfg
 
 
 def test_history_cross_page_mixed_terminal_monotonic_order(tmp_path: Path, capsys) -> None:
@@ -188,7 +93,7 @@ def test_history_cross_page_mixed_terminal_monotonic_order(tmp_path: Path, capsy
 def test_admin_migrate_bypasses_format7_handles_blocker_apply_and_interrupted_resume(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
 ) -> None:
-    cfg = _make_schema6_project(tmp_path, monkeypatch)
+    cfg = make_schema6_project(tmp_path, monkeypatch)
     runtime_root = tmp_path / "local-machine"
 
     # 1. Early registration reservation blocker: downstream checks MUST NOT appear as verified.
@@ -283,7 +188,7 @@ def _snapshot(*roots):
 
 
 def test_inspection_collects_independent_blockers_without_writes(tmp_path, monkeypatch, capsys):
-    cfg = _make_schema6_project(tmp_path, monkeypatch)
+    cfg = make_schema6_project(tmp_path, monkeypatch)
     root = cfg.shared_root
     runtime = tmp_path / "machine"
     project_id = read_json(root / "project/identity.json")["project"]["project_id"]
@@ -333,7 +238,7 @@ def test_inspection_collects_independent_blockers_without_writes(tmp_path, monke
 
 
 def test_unexpected_work_directory_blocks_preview_and_apply(tmp_path, monkeypatch, capsys):
-    cfg = _make_schema6_project(tmp_path, monkeypatch)
+    cfg = make_schema6_project(tmp_path, monkeypatch)
     directory = cfg.shared_root / "upgrades/task-id-v140"
     directory.mkdir(parents=True)
     before = _snapshot(cfg.shared_root)
@@ -346,7 +251,7 @@ def test_unexpected_work_directory_blocks_preview_and_apply(tmp_path, monkeypatc
 def test_verified_rebuild_phase_survives_local_blocker(tmp_path, monkeypatch, capsys):
     from qqtools.plugins.qexp import task_id_migration as migration
 
-    cfg = _make_schema6_project(tmp_path, monkeypatch)
+    cfg = make_schema6_project(tmp_path, monkeypatch)
     runtime = tmp_path / "local-machine"
     with monkeypatch.context() as patch:
 
@@ -377,7 +282,7 @@ def test_cli_reports_progress_during_slow_inventory(tmp_path, monkeypatch):
     import subprocess
     import sys
 
-    cfg = _make_schema6_project(tmp_path, monkeypatch)
+    cfg = make_schema6_project(tmp_path, monkeypatch)
     script = """
 import sys, time
 from qqtools.plugins.qexp import task_id_migration
@@ -416,7 +321,7 @@ raise SystemExit(main(sys.argv[1:]))
 def test_busy_lock_and_unsafe_root_leave_inventory_unchecked(tmp_path, monkeypatch, capsys):
     from qqtools.plugins.qexp.runtime.locks import schema_lock
 
-    cfg = _make_schema6_project(tmp_path, monkeypatch)
+    cfg = make_schema6_project(tmp_path, monkeypatch)
     with schema_lock(cfg.shared_root):
         code, data, _ = _migration_cli(cfg, tmp_path / "machine", capsys)
     assert code == 1 and str(cfg.shared_root / "locks/schema.lock") in data["blocker"]

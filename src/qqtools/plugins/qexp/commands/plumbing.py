@@ -16,7 +16,13 @@ from .. import observer
 from ..agent.config import load_agent_config
 from ..agent.context import MachineRuntime, _effective_runtime_id
 from ..agent.identity import MachineRuntimeIdentityError, load_identity_record
-from ..agent.inventory import BindingIndex, find_inventory_entries, lexical_shared_root, load_inventory
+from ..agent.inventory import (
+    BindingIndex,
+    canonical_shared_root,
+    find_inventory_entries,
+    inventory_selection_error,
+    load_inventory,
+)
 from ..config_types import RootConfig
 from ..gpu_policy import show_gpu_policy
 from ..layout import project_id
@@ -802,18 +808,17 @@ def _select_binding_target(
 ) -> tuple[str | None, Path]:
     if selector is not None and explicit_project is not None:
         raise ValueError("pass either positional SELECTOR or --project PATH, not both.")
-    if selector is not None:
-        matched_entries = find_inventory_entries(entries, selector, cwd=invocation_cwd)
-        if len(matched_entries) == 1:
-            return matched_entries[0].project_id, matched_entries[0].shared_root
-        lexical = lexical_shared_root(selector, cwd=invocation_cwd)
-        matched_bindings = [item for item in bindings if item.project_id == selector or item.shared_root == lexical]
-        if len(matched_bindings) == 1:
-            return matched_bindings[0].project_id, matched_bindings[0].shared_root
-        shared_root = context_commands.normalize_project_path(selector)
-        return (project_id(shared_root) if shared_root.is_dir() else None), shared_root
-    if explicit_project is not None:
-        shared_root = context_commands.normalize_project_path(explicit_project)
+    candidate = selector if selector is not None else explicit_project
+    if candidate is not None:
+        locators = {(item.project_id, item.shared_root): item for item in (*entries, *bindings)}
+        matches = find_inventory_entries(
+            locators.values(), candidate, cwd=invocation_cwd, path_only=explicit_project is not None
+        )
+        if len(matches) > 1:
+            raise ValueError(inventory_selection_error(candidate, matches, locators.values()))
+        if matches:
+            return matches[0].project_id, matches[0].shared_root
+        shared_root = canonical_shared_root(Path(candidate).expanduser(), cwd=invocation_cwd)
         return (project_id(shared_root) if shared_root.is_dir() else None), shared_root
     selection = context_commands.resolve_project(None, invocation_cwd=invocation_cwd)
     return project_id(selection.shared_root), selection.shared_root

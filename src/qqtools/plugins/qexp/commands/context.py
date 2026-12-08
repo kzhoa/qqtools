@@ -45,12 +45,12 @@ def _validate_project_path(path: Path, *, source: str) -> Path:
     return path
 
 
-def _cwd_project(invocation_cwd: Path) -> Path | None:
+def _cwd_project(invocation_cwd: Path, *, validate_contract: bool) -> Path | None:
     current = invocation_cwd
     for candidate in (current, *current.parents):
         control = candidate / ".qexp"
         if control.exists():
-            return _validate_project_path(control, source="cwd")
+            return _validate_project_path(control, source="cwd") if validate_contract else control.resolve()
     return None
 
 
@@ -58,19 +58,24 @@ def resolve_project(
     explicit: str | os.PathLike[str] | None = None,
     *,
     invocation_cwd: str | os.PathLike[str] | None = None,
+    validate_contract: bool = True,
 ) -> ProjectSelection:
     """Resolve an ordinary Project using explicit, environment, cwd, saved order."""
     cwd = Path.cwd().expanduser().resolve() if invocation_cwd is None else Path(invocation_cwd).expanduser().resolve()
     if explicit is not None:
-        return ProjectSelection(_validate_project_path(normalize_project_path(explicit), source="explicit"), "explicit")
+        root = normalize_project_path(explicit)
+        return ProjectSelection(
+            _validate_project_path(root, source="explicit") if validate_contract else root, "explicit"
+        )
 
     environment = os.environ.get("QEXP_SHARED_ROOT")
     if environment:
+        root = normalize_project_path(environment)
         return ProjectSelection(
-            _validate_project_path(normalize_project_path(environment), source="environment"), "environment"
+            _validate_project_path(root, source="environment") if validate_contract else root, "environment"
         )
 
-    discovered = _cwd_project(cwd)
+    discovered = _cwd_project(cwd, validate_contract=validate_contract)
     if discovered is not None:
         return ProjectSelection(discovered, "cwd")
 
@@ -83,7 +88,8 @@ def resolve_project(
         if not isinstance(value, str) or not value:
             display_context = encode_display_text(str(context_path()))
             raise ProjectSelectionError(f"saved qexp Project context at {display_context} is malformed")
-        return ProjectSelection(_validate_project_path(normalize_project_path(value), source="saved"), "saved")
+        root = normalize_project_path(value)
+        return ProjectSelection(_validate_project_path(root, source="saved") if validate_contract else root, "saved")
 
     raise ProjectSelectionError("Project is required; pass --project PATH or run 'qexp use --project PATH'.")
 

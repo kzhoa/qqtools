@@ -154,14 +154,22 @@ def _observe_runner(cfg: RootConfig, legacy_source: Path | None, entry: os.DirEn
     return record
 
 
-def has_live_runner(cfg: RootConfig) -> bool:
-    """Observe the current PID namespace after the caller has closed runner admission."""
+def observe_runner_processes(cfg: RootConfig):
+    """Yield one local observation per process entry after runner admission closes."""
     scope = _process_scope()
     with os.scandir(PROC_ROOT) as entries:
-        found = any(_observe_runner(cfg, None, entry, scope) is not None for entry in entries)
+        for entry in entries:
+            yield _observe_runner(cfg, None, entry, scope) is not None
     if _process_scope() != scope:
         raise Unavailable("runner process observation scope changed")
-    return found
+
+
+def has_live_runner(cfg: RootConfig) -> bool:
+    """Observe the current PID namespace after the caller has closed runner admission."""
+    from contextlib import closing
+
+    with closing(observe_runner_processes(cfg)) as observations:
+        return any(observations)
 
 
 @dataclass(frozen=True)

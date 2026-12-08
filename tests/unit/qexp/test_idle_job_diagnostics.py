@@ -266,3 +266,26 @@ def test_cached_writer_floor_names_the_peer(demand_context):
     project = advance().observations[-1][1]["projects"][0]
     assert project["blocker"] == "writer_floor" and project["machines"] == ["peer"]
     assert binding.project_id in project["detail_command"]
+
+
+def test_disabled_native_binding_requires_complete_local_writer_census(demand_context, monkeypatch):
+    from qqtools.plugins.qexp.runtime import responsibility_process_capture
+
+    runtime, binding, _, _ = demand_context
+    disabled = replace(binding, shared_root=binding.shared_root / ".qexp", enabled=False)
+    scans = []
+
+    def observe(_cfg):
+        scans.append(_cfg.machine_name)
+        yield from [False] * 65
+        if len(scans) == 1:
+            yield True
+
+    monkeypatch.setattr(responsibility_process_capture, "observe_runner_processes", observe)
+    assert not integration._disabled_writers_clear(runtime, [disabled], 7)
+    assert not integration._disabled_writers_clear(runtime, [disabled], 7)
+    assert not integration._disabled_writers_clear(runtime, [disabled], 7)
+    assert integration._disabled_writers_clear(runtime, [disabled], 7)
+    assert integration._disabled_writers_clear(runtime, [disabled], 7)
+    assert len(scans) == 2
+    assert not integration._disabled_writers_clear(runtime, [disabled], 8)
