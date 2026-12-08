@@ -82,6 +82,7 @@ LOCAL_HANDLERS = frozenset(
         "project_binding",
         "project_enable",
         "project_disable",
+        "project_drain",
         "project_remove",
         "resolve",
         "agent_start",
@@ -447,6 +448,14 @@ def dispatch_local(
     """Dispatch a command that does not use ordinary Project selection."""
     if handler not in LOCAL_HANDLERS:
         raise ValueError(f"unsupported local handler {handler!r}.")
+    if handler == "project_drain":
+        from ..project_drain import drain
+
+        try:
+            result, exit_code = drain(MachineRuntime(args.machine_runtime_root), args.path, args.wait, args.timeout)
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise CliOperationalError(str(exc)) from exc
+        return CommandOutcome(exit_code, CliOutput(OutputKind.PROJECT_OPERATION, result))
     if handler == "resolve":
         try:
             result, exit_code = plumbing_commands.resolve_context(

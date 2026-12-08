@@ -99,6 +99,15 @@ class MigrationInspection:
         if len(details["examples"]) < 5:
             details["examples"].append({"path": str(path) if path else None, "reason": str(error)})
 
+    def warn(self, category, reason, path, *, detail):
+        check = self.check(category)
+        if check["status"] == "passed":
+            check.update(status="warning", reason=reason)
+        warnings = check["details"].setdefault("warnings", {"reason": reason, "count": 0, "examples": []})
+        warnings["count"] += 1
+        if len(warnings["examples"]) < 5:
+            warnings["examples"].append({"path": str(path), "reason": detail})
+
     @contextmanager
     def inspect(self, category, path=None):
         self.check(category)

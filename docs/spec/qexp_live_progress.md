@@ -1,9 +1,22 @@
 # qexp live application progress
 
-## V2 metric snapshots and independent viewer
+New Attempts publish v3 activity progress. The frozen live-progress selection
+authorizes additional scoped and metric reports. The public Python API remains
+`update`, `flush` and `Counter`. Producers using the wire format write only to
+`QEXP_PROGRESS_V3_PATH`; see [V3 storage and whole-report selection](#v3-storage-and-whole-report-selection).
 
-This section defines the v2 extension. The v1 API, paths, payload limits,
-envelope, and reader behavior below remain a permanent supported contract.
+The v1 and v2 wire descriptions below document the read-only rollout transition
+for already-running Attempts (QQTOOLS-COMPAT-0031). Outgoing runners keep their
+original environment and an already-imported writer continues publishing.
+An outgoing workload that first imports the upgraded helper after package
+replacement can lose progress until its next Attempt supplies a v3 mailbox.
+Older viewers may omit basic progress from a v3-only Attempt until their
+package is upgraded.
+
+## Outgoing v2 metric snapshots and independent viewer
+
+This section describes v2 reports from outgoing runners, including their original
+v1 compatibility contract.
 Extended reporting is selected per Task; it adds no required execution
 capability, training PTY, mandatory stdout/stderr sink, delivery acknowledgement,
 or historical metric store. qexp owns display. A framework-neutral producer
@@ -52,7 +65,7 @@ discards a base that cannot fit. Readers strictly reject oversized records,
 duplicate or unknown keys, invalid types/completeness, and more than 32 metrics
 as a whole. They never perform producer-style partial normalization.
 
-The runner provides `QEXP_PROGRESS_V2_PATH` only for a frozen-enabled Task with
+The outgoing runner provides `QEXP_PROGRESS_V2_PATH` only for a frozen-enabled Task with
 a provisioned v2 context. The existing `QEXP_PROGRESS_PATH` and interval remain;
 nested launch strips both path variables. The new local paths are
 `progress/<attempt-id>/latest-v2.json`,
@@ -124,7 +137,7 @@ stdout/stderr -------------------------------------------------> attempt log
 
 The runner validates launch authority first, releases launch authority locks,
 then provisions only machine-local progress state. It never creates or writes a
-shared progress path. The application receives `QEXP_PROGRESS_PATH` and the frozen
+shared progress path. The application receives `QEXP_PROGRESS_V3_PATH` and the frozen
 `QEXP_PROGRESS_INTERVAL_SECONDS`; nested submissions have inherited progress
 variables removed. Producers never choose a
 Task ID, Attempt ID, fencing token, or machine registration generation.
@@ -146,7 +159,7 @@ progress.flush()
 
 The supported application surface is `update()` and `flush()`. The implementation
 is standard-library-only and does not import qexp scheduling or a training
-framework. Without `QEXP_PROGRESS_PATH`, `update()` is a no-op returning `False`.
+framework. Without `QEXP_PROGRESS_V3_PATH`, `update()` is a no-op returning `False`.
 String fields accept strings and string subclasses (including `StrEnum`); the
 producer extracts plain text without invoking overridden conversion methods.
 Arbitrary objects are not implicitly converted to text.
@@ -182,7 +195,7 @@ Only canonical global rank zero should report. The helper recognizes `RANK`,
 `SLURM_PROCID`, and `OMPI_COMM_WORLD_RANK` without importing torch. An inherited
 reporter is disabled after fork. This is not a multi-writer election protocol.
 
-## Complete replacement protocol
+## Outgoing v1 complete replacement protocol
 
 ```json
 {
@@ -207,7 +220,7 @@ unsupported versions, unknown payload fields, nested metrics, and control
 characters are rejected. Readers bound bytes and refuse symlink/FIFO/device
 payload files. Malformed reports never fail the application.
 
-## Local storage and cleanup fencing
+## Outgoing v1 local storage and cleanup fencing
 
 The local project runtime holds:
 
@@ -222,7 +235,7 @@ New contexts include `reporting_policy_version: 1` and `interval_seconds`. The
 runner resolves those values once before local channel provisioning and injects
 both `QEXP_PROGRESS_PATH` and `QEXP_PROGRESS_INTERVAL_SECONDS` into the
 application. Provisioning itself performs no shared-root read. A context without
-policy fields is a permanent legacy-v1 interpretation and retains its original
+policy fields is the legacy-v1 interpretation during the transition and retains its original
 agent projection cadence; restarting an agent does not resample project policy
 for an existing Attempt.
 
@@ -355,7 +368,7 @@ automatic cancellation, speed, or ETA is included in Phase 1.
 A rank-zero best-effort observation plugin consumes committed runner facts. It
 shares the process-level reporter used by `qqtools.qexp.progress.update()` calls
 from user code. There is no qPipeline-owned Reporter and no second mailbox writer.
-Only a configured v1, v2 or v3 channel on rank zero creates this connector.
+A configured v3 channel on rank zero creates this connector.
 
 `train_runner(..., *, observation_plugins=None)` selects the explicit default
 integration providers. An empty sequence disables optional connectors; a
@@ -579,7 +592,7 @@ variable is QEXP_PROGRESS_V3_PATH; mailbox progress/<attempt>/latest-v3.json,
 context progress-v3-contexts/, cache progress-v3-observed/, shared snapshot
 progress-v3/<task>/<attempt>.json and cadence progress-coordinator/v3/.
 
-All configured channels share an offer ID and retry independently. Overall-only
+New offers write to the v3 channel. Overall-only
 changes advance semantic observation; label/message/metric-only changes retain
 advanced_at. V3 shares the v2 cadence state machine and the coordinator's
 unchanged total work budget. Cleanup uses the existing Task progress lock and
@@ -594,12 +607,11 @@ newer v1/v2 report replaces the older v3 report, including its overall/metrics.
 Legacy JSON selectors remain v1/v2-only; additive progress_scoped and
 selected_progress_protocol_version expose v3 without changing list JSON.
 
-V1/v2 remain permanent formats. The required normal upgrade is L1: install the package
-and restart the global agent one machine at a time while workloads continue.
-Newly launched enabled Attempts receive v3; already running producers keep
-their existing channels. Package rollout and availability of overall reports
-are separate milestones. No Project migration, backfill or fleet barrier is
-required by the progress channel.
+The L1 rollout installs the package and restarts the global agent one machine
+at a time while workloads continue. New Attempts receive v3, including basic
+progress with detail disabled. Already-running producers keep their existing
+channels. The v1/v2 readers are registered for removal in 1.5.0 after verifying
+that the supported outgoing Attempts no longer need them.
 
 
 ### Scoped-progress qualification status

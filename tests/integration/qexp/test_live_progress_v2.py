@@ -1,4 +1,4 @@
-"""End-to-end v2 observation by an application with no qPipeline imports."""
+"""End-to-end v3 observation by an application with no qPipeline imports."""
 
 import os
 import subprocess
@@ -25,7 +25,7 @@ pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
 
 
 @pytest.mark.parametrize("scoped", [False, True])
-def test_selected_third_party_producer_projects_both_versions_and_details(tmp_path, monkeypatch, scoped):
+def test_selected_third_party_producer_projects_v3_and_details(tmp_path, monkeypatch, scoped):
     source_root = str(Path(__file__).resolve().parents[3] / "src")
     monkeypatch.setenv("PYTHONPATH", source_root + os.pathsep + os.environ.get("PYTHONPATH", ""))
     monkeypatch.setenv("QEXP_PROGRESS_V2_PATH", "/must-not-be-inherited")
@@ -82,25 +82,14 @@ def test_selected_third_party_producer_projects_both_versions_and_details(tmp_pa
     assert runner.returncode == 0, runner.stderr
     AuthoritySupervisor(cfg).tick()
 
-    base_projector = ProgressProjector(cfg, registration_generation="test-generation")
-    base_projector.tick()
-    base_projector.close()
-    extended_projector = ProgressV2Projector(cfg, registration_generation="test-generation")
-    extended_projector.tick()
-    extended_projector.close()
-
-    if scoped:
-        scoped_projector = ProgressV3Projector(cfg, registration_generation="test-generation")
-        scoped_projector.tick()
-        scoped_projector.close()
-
+    projector = ProgressV3Projector(cfg, registration_generation="test-generation")
+    projector.tick()
+    projector.close()
     view = inspect_task(cfg, task.task_id)
     assert view["task"]["state"]["projection"] == "succeeded"
-    assert view["progress"]["progress"]["stage"] == "custom-stage"
-    assert set(view["progress"]["progress"]) == {"stage", "current", "total", "unit", "message"}
-    assert view["progress_extended"]["progress"]["metrics"] == {"loss": 0.25, "lr": 0.001}
-    assert view["progress_extended"]["progress"]["completeness"]["complete"] is True
-    assert view["selected_progress_version"] == 2
+    assert view["selected_progress_protocol_version"] == 3
+    assert view["progress_scoped"]["progress"]["activity"]["stage"] == "custom-stage"
+    assert view["progress_scoped"]["progress"]["metrics"] == {"loss": 0.25, "lr": 0.001}
     if scoped:
         assert view["selected_progress_protocol_version"] == 3
         assert view["progress_scoped"]["progress"]["overall"]["current"] == 8
@@ -109,26 +98,14 @@ def test_selected_third_party_producer_projects_both_versions_and_details(tmp_pa
     assert "Task ID" in render(CliOutput(OutputKind.TASK_SHOW, view), "human")
     assert "Metric loss" in render(CliOutput(OutputKind.TASK_SHOW, view, {"details": True}), "human")
 
-    reported_at = view["progress_extended"]["reported_at"]
-    restarted_projector = ProgressV2Projector(cfg, registration_generation="restarted-agent")
-    restarted_projector.tick()
-    restarted_projector.close()
-    assert inspect_task(cfg, task.task_id)["progress_extended"]["reported_at"] == reported_at
-
-    original_v1_timestamp = view["progress"]["reported_at"]
-    extended_path = cfg.shared_root / "progress-v2" / task.task_id / f"{attempt.attempt_id}.json"
-    malformed = read_json(extended_path)
+    path = cfg.shared_root / "progress-v3" / task.task_id / f"{attempt.attempt_id}.json"
+    malformed = read_json(path)
     malformed["progress"]["metrics"]["loss"] = True
-    replace_advisory_snapshot(extended_path, malformed)
+    replace_advisory_snapshot(path, malformed)
     fallback = inspect_task(cfg, task.task_id)
-    assert fallback["progress_extended"]["reason"] == "invalid_snapshot"
-    assert fallback["selected_progress_version"] == 1
-    assert fallback["progress"]["reported_at"] == original_v1_timestamp
-    if scoped:
-        assert fallback["selected_progress_protocol_version"] == 3
-        assert "Metric loss" in render(CliOutput(OutputKind.TASK_SHOW, fallback, {"details": True}), "human")
-    else:
-        assert "Metric loss" not in render(CliOutput(OutputKind.TASK_SHOW, fallback, {"details": True}), "human")
+    assert fallback["task"]["state"]["projection"] == "succeeded"
+    assert fallback["progress_scoped"]["reason"] == "invalid_snapshot"
+    assert "Metric loss" not in render(CliOutput(OutputKind.TASK_SHOW, fallback, {"details": True}), "human")
 
     cleanup_result = clean(cfg, task_id=task.task_id, reservation_runtime_root=cfg.runtime_root)
     assert cleanup_result["operations"][task.task_id]["state"] == "completed", (

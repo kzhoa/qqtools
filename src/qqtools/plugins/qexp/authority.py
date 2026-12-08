@@ -757,7 +757,9 @@ class AuthoritySupervisor:
             recovery_locator=recovery,
         )
 
-    def _has_terminal_attempt(self, task_id: str, attempt_id: str, *, attempt_number: int | None = None) -> bool:
+    def _has_terminal_attempt(
+        self, task_id: str, attempt_id: str, *, attempt_number: int | None = None, reclaim_only: bool = False
+    ) -> bool:
         try:
             attempt = self._terminal_attempt_for_cleanup(task_id, attempt_id, attempt_number=attempt_number)
             if attempt is None:
@@ -793,6 +795,18 @@ class AuthoritySupervisor:
                     return False
             except (OSError, RuntimeError, ValueError, KeyError, TypeError):
                 return False
+            if reclaim_only:
+                claim = read_json(archive)["claim_archive"]
+                owner = claim["claim"]
+                return (
+                    claim.get("task_id") == task_id
+                    and claim.get("attempt_id") == attempt_id
+                    and claim.get("fencing_token") == attempt.current_fencing_token
+                    and owner.get("attempt_id") == attempt_id
+                    and owner.get("fencing_token") == attempt.current_fencing_token
+                    and owner.get("machine_name") == self.cfg.machine_name
+                    and owner.get("reservation_id") == attempt.reservation_id
+                )
             if self._work is not None:
                 return self._work.reconcile_archives(task_id)
             return reconcile_claim_archives(self.cfg, task_id)
@@ -807,12 +821,12 @@ class AuthoritySupervisor:
                 self._termination_deadlines.pop(key, None)
 
     def _cleanup_request(
-        self, task_id: str, attempt_id: str, *, attempt_number: int | None = None
+        self, task_id: str, attempt_id: str, *, attempt_number: int | None = None, reclaim_only: bool = False
     ) -> CleanupRequest | None:
         """Retain proof before removing the last local recovery locator."""
         validate_identifier(task_id, "task_id")
         validate_identifier(attempt_id, "attempt_id")
-        if self._has_terminal_attempt(task_id, attempt_id, attempt_number=attempt_number):
+        if self._has_terminal_attempt(task_id, attempt_id, attempt_number=attempt_number, reclaim_only=reclaim_only):
             attempt = self._terminal_attempt_for_cleanup(task_id, attempt_id, attempt_number=attempt_number)
             if attempt is None:
                 return None
@@ -857,7 +871,9 @@ class AuthoritySupervisor:
                 return None
             if any(
                 record.get("task_id") == task_id and record.get("project_id") in {None, self.cfg.runtime_root.name}
-                for record in reservation_snapshot(self.reservation_runtime_root).reservations
+                for record in reservation_snapshot(
+                    self.reservation_runtime_root, reconcile_expired=not reclaim_only
+                ).reservations
             ):
                 return None
             # Older cleanup acknowledgements did not retain wrapper identity.
@@ -905,9 +921,11 @@ class AuthoritySupervisor:
             receipt,
         )
 
-    def _cleanup_request_for_membership(
-        self, entry: dict, *, reconcile_accounting: bool = True
-    ) -> CleanupRequest | None:
+    def drain_cleanup_request(self, entry: dict) -> CleanupRequest | None:
+        """Use durable terminal proof without reconciling claims or reservations."""
+        return CleanupRequest.from_entry(entry) or self._cleanup_request_for_membership(entry, reclaim_only=True)
+
+    def _cleanup_request_for_membership(self, entry: dict, *, reclaim_only: bool = False) -> CleanupRequest | None:
         """Use a prefetched locator only to load and validate authoritative truth."""
         if entry["stage"] != "active":
             return None
@@ -915,12 +933,10 @@ class AuthoritySupervisor:
         locator = recovery_locator(attempt_id, entry["payload"])
         task_id, number = locator["task_id"], locator["attempt_number"]
         if task_id is None:
-            return self._cleanup_request_for_evidence(
-                attempt_id, attempt_number=number, reconcile_accounting=reconcile_accounting
-            )
-        if reconcile_accounting and number is not None:
+            return self._cleanup_request_for_evidence(attempt_id, attempt_number=number, reclaim_only=reclaim_only)
+        if not reclaim_only and number is not None:
             self._reconcile_terminal_accounting(task_id, attempt_id, attempt_number=number)
-        return self._cleanup_request(task_id, attempt_id, attempt_number=number)
+        return self._cleanup_request(task_id, attempt_id, attempt_number=number, reclaim_only=reclaim_only)
 
     def _remove_terminal_evidence(self) -> None:
         paths = local_paths(self.cfg.runtime_root)
@@ -940,7 +956,7 @@ class AuthoritySupervisor:
             self._remove_terminal_attempt_evidence(attempt_id)
 
     def _cleanup_request_for_evidence(
-        self, attempt_id: str, *, attempt_number: int | None = None, reconcile_accounting: bool = True
+        self, attempt_id: str, *, attempt_number: int | None = None, reclaim_only: bool = False
     ) -> CleanupRequest | None:
         paths = local_paths(self.cfg.runtime_root)
         task_id = None
@@ -971,9 +987,9 @@ class AuthoritySupervisor:
             task_id = None if locator is None else locator["task_id"]
         if task_id is None:
             return None
-        if reconcile_accounting and attempt_number is not None:
+        if not reclaim_only and attempt_number is not None:
             self._reconcile_terminal_accounting(task_id, attempt_id, attempt_number=attempt_number)
-        return self._cleanup_request(task_id, attempt_id, attempt_number=attempt_number)
+        return self._cleanup_request(task_id, attempt_id, attempt_number=attempt_number, reclaim_only=reclaim_only)
 
     def _remove_terminal_attempt_evidence(self, attempt_id: str) -> bool:
         """Return whether proven cleanup owns this candidate, even if still pending."""
@@ -1030,7 +1046,7 @@ class AuthoritySupervisor:
             try:
                 request = CleanupRequest.from_entry(entry)
                 if request is None:
-                    request = self._cleanup_request_for_membership(entry, reconcile_accounting=reconcile_accounting)
+                    request = self._cleanup_request_for_membership(entry, reclaim_only=not reconcile_accounting)
                 if request is not None and complete_cleanup(
                     self._cleanup_traversal.ledger, self.cfg.runtime_root, request
                 ):

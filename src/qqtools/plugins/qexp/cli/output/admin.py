@@ -670,6 +670,19 @@ def _validate_offline_migration(result: Any) -> None:
     _required_bool(value, "dry_run", "offline-migration payload")
 
 
+def _offline_migration_warnings(result: Mapping[str, Any]) -> list[str]:
+    lines = []
+    for check in result.get("checks", ()):
+        warnings = check["details"].get("warnings")
+        if warnings:
+            lines.append(f"  [warning]     {check['category']} ({warnings['count']}): {warnings['reason']}")
+            lines.extend(
+                f"                {encode_display_text(example['path'])}: {encode_display_text(example['reason'])}"
+                for example in warnings["examples"]
+            )
+    return lines
+
+
 def _render_offline_migration(result: Mapping[str, Any], presentation: Mapping[str, object]) -> str:
     project = str(result["project"])
     display_project = encode_display_text(project)
@@ -686,6 +699,7 @@ def _render_offline_migration(result: Mapping[str, Any], presentation: Mapping[s
     migrate_cmd = format_action(("admin", "migrate", *migrate_args), presentation)
     stripped = project.rstrip("/")
     control_root = stripped if stripped == ".qexp" or stripped.endswith("/.qexp") else f"{stripped}/.qexp"
+    warnings = _offline_migration_warnings(result)
     if state == "blocked":
         mode = "Migration dry run" if dry_run else "Migration"
         lines = [
@@ -693,9 +707,11 @@ def _render_offline_migration(result: Mapping[str, Any], presentation: Mapping[s
             f"  [blocked]     {blocker}",
             *(
                 f"  [{check['status'].replace('_', ' ')}] {check['category']}: {check['reason']} "
-                f"{json.dumps(check['details'], ensure_ascii=False)}"
+                f"{json.dumps({key: value for key, value in check['details'].items() if key != 'warnings'}, ensure_ascii=False)}"
                 for check in result.get("checks", ())
+                if check["status"] != "warning"
             ),
+            *warnings,
             *(["  [not checked] downstream checks after the blocker were not run"] if not result.get("checks") else []),
             "  [manual]      confirm all remote machines are drained and storage write access is exclusive",
             "",
@@ -716,6 +732,7 @@ def _render_offline_migration(result: Mapping[str, Any], presentation: Mapping[s
             (
                 f"Migration dry run for {display_project} (interrupted cutover at phase: {phase_label})",
                 f"  [verified]    migration fence detected (phase: {phase_label})",
+                *warnings,
                 "  [manual]      keep exclusive storage access and drained machines until cutover finishes",
                 "",
                 "Interrupted migration can be resumed safely.",
@@ -732,6 +749,7 @@ def _render_offline_migration(result: Mapping[str, Any], presentation: Mapping[s
                 "  [verified]    storage layout, local drain, and registration reservations clear",
                 "  [verified]    1.3.35 bridge complete",
                 f"  [verified]    {count_text} (rename map will be saved)",
+                *warnings,
                 "  [manual]      confirm all remote machines are drained and storage write access is exclusive",
                 "",
                 "Ready to apply once remote drain and exclusive storage are enforced.",
@@ -745,6 +763,7 @@ def _render_offline_migration(result: Mapping[str, Any], presentation: Mapping[s
         (
             f"Migrated {display_project} to 1.4.0 format (schema 7){count_text}.",
             f"Rename map: {encode_display_text(control_root)}/upgrades/task-id-v140/rename_map.json",
+            *warnings,
             "Restore storage access before enrolling the project.",
             f"Next: {register}",
             f"If already enrolled but disabled: {enable}",

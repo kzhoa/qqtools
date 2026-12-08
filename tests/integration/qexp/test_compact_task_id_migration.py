@@ -7,6 +7,7 @@ import pytest
 from qqtools.plugins.qexp import init_shared_root, submit
 from qqtools.plugins.qexp import task_id_migration as migration
 from qqtools.plugins.qexp.layout import load_root_config
+from qqtools.plugins.qexp.migration_inspection import MigrationInspection
 from qqtools.plugins.qexp.runtime import submission_plan
 from qqtools.plugins.qexp.runtime.dependencies import is_committed_submission_task
 from qqtools.plugins.qexp.runtime.dependency_projection import projected_dependents
@@ -593,32 +594,151 @@ def test_retry_retires_orphan_for_cutover(tmp_path, monkeypatch, has_successor):
 
 
 @pytest.mark.parametrize(
-    ("channel", "content"), [("progress", "{"), ("progress-v2", "{}"), ("progress-v3", '{"task_id":"other"}')]
+    ("channel", "content"),
+    [("progress", "{"), ("progress-v2", "{}"), ("progress-v3", '{"task_id":"other"}'), ("progress-v3", " " * 16385)],
 )
-def test_progress_errors_precede_migration_fence(tmp_path, monkeypatch, channel, content):
+def test_invalid_advisory_progress_is_preserved_until_apply(tmp_path, monkeypatch, channel, content):
     cfg, first, _ = _legacy(tmp_path, monkeypatch)
     root = cfg.shared_root
-    path = root / channel / first.task_id / "attempt.json"
+    path = root / channel / first.task_id / "malformed.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content)
+    valid = path.with_name("attempt.json")
+    version = {"progress": 1, "progress-v2": 2, "progress-v3": 3}[channel]
+    payload = {"stage": "train", "current": 1, "total": 2, "unit": "step", "message": None}
+    details = {"metrics": {}, "completeness": {"complete": True, "omitted_metrics": 0, "reasons": []}}
+    if version == 2:
+        payload.update(details)
+    elif version == 3:
+        payload = {"activity": payload, "overall": None, **details}
+    snapshot = {
+        "protocol_version": version,
+        "task_id": first.task_id,
+        "attempt_id": valid.stem,
+        "attempt_number": 1,
+        "machine_name": "host",
+        "launch_id": "launch",
+        "wrapper_pid": 123,
+        "wrapper_start_time_ticks": 1,
+        "registration_generation": "generation",
+        "fencing_token": 1,
+        "source_update_id": "update",
+        "sequence": 1,
+        "reported_at": "2026-12-08T00:00:00Z",
+        "advanced_at": "2026-12-08T00:00:00Z",
+        "progress": payload,
+    }
+    atomic_replace(valid, snapshot)
     schema = (root / "schema/version.json").read_bytes()
-    for dry_run in (True, False):
-        with pytest.raises(ValueError) as exc:
-            migration.migrate(
-                cfg.project_root,
-                dry_run=dry_run,
-                exclusive_storage=True,
-                machines_drained=True,
-                machine_runtime_root=tmp_path / "local-machine",
-            )
-        assert str(path) in str(exc.value)
-        assert (root / "schema/version.json").read_bytes() == schema
-        assert not (root / "upgrades/task-id-v140").exists()
-        assert path.read_text() == content
-    atomic_replace(path, {"task_id": first.task_id, "update_id": 42})
+    report = MigrationInspection()
+    ready = migration.migrate(
+        cfg.project_root, dry_run=True, machine_runtime_root=tmp_path / "local-machine", report=report
+    )
+    assert ready["state"] == "ready"
+    assert report.checks["progress"]["details"]["warnings"]["examples"][0]["path"] == str(path)
+    assert path.read_text() == content
+    assert (root / "schema/version.json").read_bytes() == schema
+    assert not (root / "upgrades/task-id-v140").exists()
+
     assert _apply(cfg)["state"] == "completed"
     new = read_json(root / "upgrades/task-id-v140/rename_map.json")[first.task_id]
-    assert read_json(root / channel / new / path.name) == {"task_id": new, "update_id": 42}
+    assert not path.exists()
+    assert not (root / channel / new / path.name).exists()
+    assert read_json(root / channel / new / valid.name) == dict(snapshot, task_id=new)
+
+
+def test_stale_group_ready_journal_and_active_claim_are_reported_together(tmp_path, monkeypatch):
+    from qqtools.plugins.qexp.layout import project_id
+    from qqtools.plugins.qexp.scheduler import cancel_task, claim_task
+
+    cfg, task, _ = _legacy(tmp_path, monkeypatch)
+    root = cfg.shared_root
+    schema_path = root / "schema/version.json"
+    schema = read_json(schema_path)
+    # Claim before switching to the bridge format, as an active outgoing agent would.
+    current = init_shared_root(tmp_path / "current" / ".qexp", "host", runtime_root=tmp_path / "unused")
+    format7 = read_json(current.shared_root / "schema/version.json")
+    atomic_replace(schema_path, format7)
+    attempt = claim_task(cfg, task.task_id, [0], reservation_runtime_root=cfg.runtime_root, project_id=project_id(root))
+    assert attempt is not None
+    atomic_replace(schema_path, schema)
+    journal = root / "schema/group-ready-members-upgrade.json"
+    atomic_replace(journal, {"group_ready_members_upgrade": {"phase": "building"}})
+    report = MigrationInspection()
+
+    with pytest.raises(ValueError, match="Disable and drain"):
+        migration.migrate(cfg.project_root, dry_run=True, machine_runtime_root=cfg.runtime_root, report=report)
+    assert report.checks["tasks"]["status"] == "blocked"
+    local = report.checks["local_drain"]["details"]["observation"]
+    assert local["examples"]["active"][0]["reservation_id"] == attempt.reservation_id
+    assert report.checks["group_ready_members_upgrade"]["status"] == "warning"
+    assert read_json(journal)["group_ready_members_upgrade"]["phase"] == "building"
+    assert read_json(schema_path) == schema
+
+    atomic_replace(schema_path, format7)
+    cancel_task(cfg, task.task_id, reservation_runtime_root=cfg.runtime_root)
+    atomic_replace(schema_path, schema)
+    assert _apply(cfg)["state"] == "completed"
+    assert not journal.exists()
+
+
+@pytest.mark.parametrize("matches_archive", [True, False])
+def test_migration_requires_exact_terminal_archive_to_discard_active_index(tmp_path, monkeypatch, matches_archive):
+    cfg, _, _ = _legacy(tmp_path, monkeypatch)
+    archived = cfg.shared_root / "operations/group-control/old-op.json"
+    active = archived.parent / "active" / archived.name
+    record = {"group_control": {"operation_id": "old-op", "operation_type": "cancel", "state": "completed"}}
+    atomic_replace(archived, record)
+    if not matches_archive:
+        record["group_control"]["state"] = "blocked"
+    atomic_replace(active, record)
+    report = MigrationInspection()
+    options = {"dry_run": True, "machine_runtime_root": cfg.runtime_root, "report": report}
+    if not matches_archive:
+        with pytest.raises(ValueError, match="active group_control operations"):
+            migration.migrate(cfg.project_root, **options)
+        assert report.checks["operations"]["status"] == "blocked"
+        return
+    assert migration.migrate(cfg.project_root, **options)["state"] == "ready"
+    assert report.checks["operations"]["status"] == "warning"
+    assert active.exists()
+    assert _apply(cfg)["state"] == "completed"
+    assert not active.exists()
+
+
+@pytest.mark.parametrize("placement", ["exact", "wrong_identity", "wrong_position"])
+def test_retired_maintenance_receipt_clears_stale_descriptor_with_missing_operation(tmp_path, monkeypatch, placement):
+    from qqtools.plugins.qexp.runtime.maintenance_outbox import _identity_key, _record_path, prepare_work, retire_work
+
+    cfg, _, _ = _legacy(tmp_path, monkeypatch)
+    key = {"kind": "submission", "target_id": "historical", "work_generation": "g1"}
+    descriptor = prepare_work(cfg, **key)
+    path = _record_path(cfg, descriptor["identity"], "active")
+    retire_work(cfg, **key, proof={"operation_state": "completed", "operation_id": key["target_id"]})
+    if placement == "wrong_identity":
+        other = prepare_work(cfg, **dict(key, target_id="other"))
+        path = _record_path(cfg, other["identity"], "active")
+    elif placement == "wrong_position":
+        descriptor["queue_position"] += 1
+        path = path.with_name(f"{descriptor['queue_position']:020d}-{_identity_key(descriptor['identity'])}.json")
+    atomic_replace(path, descriptor)
+
+    if placement != "exact":
+        reason = "does not match its path" if placement == "wrong_identity" else "does not match the queue position"
+        with pytest.raises(ValueError, match=reason):
+            migration.migrate(cfg.project_root, dry_run=True, machine_runtime_root=cfg.runtime_root)
+        with pytest.raises(ValueError, match=reason):
+            _apply(cfg)
+        assert read_json(path) == descriptor
+        return
+
+    report = MigrationInspection()
+    ready = migration.migrate(cfg.project_root, dry_run=True, machine_runtime_root=cfg.runtime_root, report=report)
+    assert ready["state"] == "ready"
+    assert path.exists()
+    assert report.checks["maintenance"]["status"] == "warning"
+    assert _apply(cfg)["state"] == "completed"
+    assert not path.exists()
 
 
 def _registered_bridge(tmp_path):

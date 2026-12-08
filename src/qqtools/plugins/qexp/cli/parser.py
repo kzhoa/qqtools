@@ -455,6 +455,7 @@ def _ignores_project(handler: str) -> bool:
         "project_init",
         "project_list",
         "project_register",
+        "project_drain",
         "project_remove",
         "project_takeover",
         "project_machine_retire",

@@ -25,7 +25,13 @@ from pathlib import Path
 from qqtools.qexp import progress
 root = Path(sys.argv[1])
 root.mkdir(exist_ok=True)
-(root / "started.json").write_text(json.dumps({"pid": os.getpid(), "v3": os.environ.get("QEXP_PROGRESS_V3_PATH"), "source": progress.__file__}))
+(root / "started.json").write_text(json.dumps({
+    "pid": os.getpid(),
+    "v1": os.environ.get("QEXP_PROGRESS_PATH"),
+    "v2": os.environ.get("QEXP_PROGRESS_V2_PATH"),
+    "v3": os.environ.get("QEXP_PROGRESS_V3_PATH"),
+    "source": progress.__file__,
+}))
 deadline = time.monotonic() + 180
 current = 0
 while not (root / "release").exists():
@@ -285,6 +291,7 @@ def qualify(output: Path, ref: str, scenario: str = "rollout") -> None:
             call("new", "start")
         new_process = wait(lambda: started("submit-new"), "target workload start")
         assert new_process["v3"] and str(repo / "src") in new_process["source"]
+        assert new_process["v1"] is None and new_process["v2"] is None
         scoped = wait(
             lambda: (
                 view if (view := call("new", "show", new_task)).get("selected_progress_protocol_version") == 3 else None
@@ -292,8 +299,9 @@ def qualify(output: Path, ref: str, scenario: str = "rollout") -> None:
             "target scoped report",
         )
         assert scoped["progress_scoped"]["progress"]["overall"]["label"] == "Training"
-        legacy = wait(lambda: snapshot("old", new_task), "released reader sees new producer v2")
-        assert legacy["progress_extended"]["progress"]["stage"] == "work"
+        outgoing = call("old", "show", new_task)
+        assert outgoing["progress"].get("status") != "available"
+        assert outgoing["progress_extended"].get("status") != "available"
         # Released reader/writer and target agent coexist against the same Project.
         assert new_task in call("old", "clean-running", new_task)["blocked_task_ids"]
         os.kill(new_process["pid"], 0)
@@ -301,8 +309,17 @@ def qualify(output: Path, ref: str, scenario: str = "rollout") -> None:
         wait(lambda: call("new", "show", new_task)["task"]["state"]["projection"] == "succeeded", "target completion")
         disabled = call("new", "submit-disabled")["task_id"]
         disabled_process = wait(lambda: started("submit-disabled"), "opt-out workload")
-        assert disabled_process["v3"] is None
-        assert call("new", "show", disabled)["progress_scoped"]["status"] != "available"
+        assert disabled_process["v3"]
+        assert disabled_process["v1"] is None and disabled_process["v2"] is None
+        basic = wait(
+            lambda: (
+                view if (view := call("new", "show", disabled)).get("selected_progress_protocol_version") == 3 else None
+            ),
+            "basic v3 report",
+        )
+        assert basic["progress_scoped"]["progress"]["overall"] is None
+        assert basic["progress_scoped"]["progress"]["metrics"] == {}
+        assert call("old", "show", disabled)["progress"].get("status") != "available"
         (output / "submit-disabled/release").touch()
         wait(lambda: call("new", "show", disabled)["task"]["state"]["projection"] == "succeeded", "opt-out completion")
         cleaned = call("old", "clean", new_task)
@@ -344,10 +361,11 @@ def qualify(output: Path, ref: str, scenario: str = "rollout") -> None:
             )
             + [
                 "new v3 activation",
-                "old reader of new v1/v2",
+                "new Attempts have only a v3 mailbox",
+                "outgoing reader ignores unavailable legacy channels",
                 "old cleanup cannot remove live task",
                 "old terminal cleanup accepts new attempt",
-                "frozen opt-out",
+                "frozen opt-out retains basic v3 progress",
             ],
         )
         (output / "results.json").write_text(json.dumps(results, indent=2) + "\n")

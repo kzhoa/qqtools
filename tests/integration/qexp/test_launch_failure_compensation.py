@@ -88,7 +88,7 @@ def test_dispatch_handoff_failure_preserves_runner_after_intent(tmp_path, monkey
             assert entered.wait(5)
             raise RuntimeError("handoff observation failed after intent publication")
 
-    monkeypatch.setattr(runner, "prepare_progress_channel", pause_after_intent)
+    monkeypatch.setattr(runner, "prepare_progress_v3_channel", pause_after_intent)
     arguments = {"available_cpus": 1} if is_cpu else {"available_gpus": [0]}
     try:
         assert run_dispatch_cycle(cfg, executor=FailedHandoff(), **arguments) == []

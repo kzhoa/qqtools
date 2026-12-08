@@ -51,6 +51,7 @@ def _run(monkeypatch, *, slice_seconds=0, discovery_seconds=0, transform=None):
     monkeypatch.setattr(worker, "time", SimpleNamespace(monotonic=lambda: now[0]))
     monkeypatch.setattr(worker, "load_root_config", lambda *a: SimpleNamespace(shared_root="root"))
     monkeypatch.setattr(worker, "fenced_mutations", lambda *a: nullcontext())
+    monkeypatch.setattr(worker, "_current_registry_binding", lambda *a: None)
     request = SimpleNamespace(canonical_shared_root="/unused", parameters={"machine_name": "machine"})
     result = worker._upgrade_service(request, None, {}, [False])
     return calls, result

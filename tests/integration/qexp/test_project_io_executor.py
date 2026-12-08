@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import subprocess
 import sys
@@ -2665,7 +2666,9 @@ def test_scheduler_observe_rejects_oversized_project_record_before_parsing(tmp_p
     assert result.evidence["reason"] == "candidate_unresolved"
 
 
-@pytest.mark.parametrize("replay", [None, "committed", "partially_settled", "attempt_machine", "claim_machine"])
+@pytest.mark.parametrize(
+    "replay", [None, "committed", "partially_settled", "attempt_machine", "claim_machine", "restart_without_ack"]
+)
 def test_scheduler_claim_commits_shared_truth_without_touching_local_offer(tmp_path: Path, replay: str | None) -> None:
     runtime = MachineRuntime(tmp_path / "machine")
     initialize_machine(runtime, "gpu-1")
@@ -2737,7 +2740,28 @@ def test_scheduler_claim_commits_shared_truth_without_touching_local_offer(tmp_p
     identity = ReservationIdentity.from_record(reservation)
 
     executor.start(claim.request_id)
-    claimed = _wait_for_result(executor, claim.request_id)
+    if replay == "restart_without_ack":
+        worker = executor._pool.find(claim.request_id)
+        assert worker is not None
+        with patch.object(worker, "acknowledged", return_value=None):
+            claimed = _wait_for_result(executor, claim.request_id)
+            assert executor.consume(claim.request_id, claim) is None
+            executor._record_path("results", claim.request_id).unlink()
+            worker.channel.close()
+        worker.child.wait(timeout=5)
+        restarted = ProjectIOExecutor(runtime)
+        assert restarted.begin_epoch() != executor_epoch
+        assert _wait_for_result(restarted, claim.request_id).status == "outcome_unknown"
+        assert restarted.reset_ambiguous_claim_for_retry(claim.request_id, claim)
+        process = restarted.start(claim.request_id, reconcile_fenced_claim=True)
+        assert process is not None and process.pid != worker.child.pid
+        confirmed = _wait_for_result(restarted, claim.request_id)
+        assert confirmed.evidence == claimed.evidence
+        claimed = confirmed
+        executor = restarted
+        replay = None
+    else:
+        claimed = _wait_for_result(executor, claim.request_id)
 
     assert claimed.status == "completed"
     assert claimed.evidence["outcome"] == "claimed"
@@ -2785,7 +2809,18 @@ def test_scheduler_claim_commits_shared_truth_without_touching_local_offer(tmp_p
         claimed = replayed
     assert attach_executor_offer(runtime.root, identity, candidate["attempt_id"], candidate["fencing_token"])
     assert classify_executor_offer(runtime.root, identity) == "matching_active"
-    assert _wait_for_consumed(executor, claim) == claimed
+    if claim.executor_epoch != executor._load_epoch().executor_epoch:
+        assert executor.consume(claim.request_id, claim) is None
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            executor.poll()
+            if executor._find_resolution(claim.request_id, claim) == ("stale", claimed):
+                break
+            time.sleep(0.02)
+        else:
+            pytest.fail("fenced claim result was not archived after worker exit")
+    else:
+        assert _wait_for_consumed(executor, claim) == claimed
 
 
 @pytest.mark.parametrize("reason", ["task_changed", "attempt_logs_unverified"])
@@ -3077,6 +3112,209 @@ def test_blocked_project_worker_does_not_block_healthy_peer_and_capacity_stays_b
     assert stopped["active_worker_count"] + stopped["exit_unverified_worker_count"] <= 1
 
 
+def test_project_drain_reclaims_unindexed_terminal_evidence_and_preserves_live_writer(tmp_path, capsys):
+    from qqtools.plugins.qexp.cli.entrypoint import main
+    from qqtools.plugins.qexp.runtime.responsibility import responsibility_root
+    from qqtools.plugins.qexp.runtime.responsibility_store import Ledger
+    from qqtools.plugins.qexp.scheduler import cancel_task
+
+    runtime = MachineRuntime(tmp_path / "machine")
+    initialize_machine(runtime, "gpu-1")
+    cfg, binding, _ = _registered(tmp_path, "project", runtime)
+    cfg = replace(cfg, runtime_root=runtime.project_paths(binding.project_id)["root"])
+    manifests = []
+    for index in range(52):
+        task = submit(cfg, ["true"])
+        attempt = claim_task(
+            cfg, task.task_id, [0], reservation_runtime_root=runtime.root, project_id=binding.project_id
+        )
+        assert attempt is not None
+        cancel_task(cfg, task.task_id, reservation_runtime_root=runtime.root)
+        evidence = local_paths(cfg.runtime_root)["processes"] / f"{attempt.attempt_id}.json"
+        live = index == 51
+        atomic_replace(
+            evidence,
+            {
+                "process": {
+                    "task_id": task.task_id,
+                    "attempt_id": attempt.attempt_id,
+                    "fencing_token": attempt.current_fencing_token,
+                    "wrapper_pid": os.getpid() if live else 99999991,
+                    "wrapper_start_time_ticks": project_io_worker_module._process_start_time_ticks(os.getpid())
+                    if live
+                    else 1,
+                }
+            },
+        )
+        manifests.append(evidence)
+
+    runtime.set_enabled(binding.project_id, False)
+    ledger_root = responsibility_root(cfg.runtime_root)
+    assert not ledger_root.exists() or not Ledger(ledger_root, is_observation=True).has_members(read_only=True)
+    args = [
+        "--machine-runtime-root",
+        str(runtime.root),
+        "project",
+        "drain",
+        str(cfg.project_root),
+        "--format",
+        "json",
+    ]
+    assert main(args) == 2
+    first = json.loads(capsys.readouterr().out)
+    assert 0 < first["cleanup"]["retired"] <= 4
+
+    from qqtools.plugins.qexp.project_drain import cleanup_pass
+
+    disabled = runtime.load_registry_uncached()[1][0]
+    for _ in range(30):
+        if not any(path.exists() for path in manifests[:-1]):
+            break
+        cleanup_pass(runtime, disabled)
+    assert not any(path.exists() for path in manifests[:-1])
+    assert manifests[-1].exists()
+    document = read_json(manifests[-1])
+    process = document["process"]
+    process.update(wrapper_pid=99999991, wrapper_start_time_ticks=1)
+    atomic_replace(manifests[-1], document)
+    assert main([*args, "--wait", "--timeout", "5"]) == 0
+    assert not manifests[-1].exists()
+
+
+@pytest.mark.parametrize("stalled", ["inspection", "cleanup"])
+def test_project_drain_timeout_includes_inspection_and_cleanup(tmp_path, monkeypatch, stalled):
+    from qqtools.plugins.qexp.project_drain import drain
+
+    runtime = MachineRuntime(tmp_path / "machine")
+    initialize_machine(runtime, "gpu-1")
+    cfg, binding, _ = _registered(tmp_path, "project", runtime)
+    runtime.set_enabled(binding.project_id, False)
+    marker = tmp_path / "entered"
+    if stalled == "inspection":
+        patch = "module.local_state = stall"
+    else:
+        patch = 'module.local_state = lambda *_: {"state": "draining"}\nmodule.cleanup_pass = stall'
+    script = (
+        "import time\n"
+        "from pathlib import Path\n"
+        "from qqtools.plugins.qexp import project_drain as module\n"
+        "def stall(*args, **kwargs):\n"
+        f"    Path({str(marker)!r}).touch()\n"
+        "    time.sleep(30)\n" + patch + "\n"
+        "raise SystemExit(module.main())\n"
+    )
+    real_popen = subprocess.Popen
+
+    def inject_stall(command, **kwargs):
+        return real_popen([command[0], "-c", script, *command[3:]], **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", inject_stall)
+    started = time.monotonic()
+    result, code = drain(runtime, cfg.project_root, wait=True, timeout=1.5)
+    assert marker.exists()
+    assert time.monotonic() - started < 5
+    assert code == 2 and not result["inspection_complete"]
+    assert "Timed out" in result["reason"]
+
+
+def test_prewarms_without_request_records_hold_slots_after_restart(tmp_path: Path) -> None:
+    runtime = MachineRuntime(tmp_path / "machine")
+    initialize_machine(runtime, "gpu-1")
+    _, binding, revision = _registered(tmp_path, "healthy", runtime)
+    real_popen = subprocess.Popen
+    abandoned = []
+
+    def hang_during_import(_command, **kwargs):
+        return real_popen([sys.executable, "-c", "import time; time.sleep(60)"], **kwargs)
+
+    restarted = ProjectIOExecutor(runtime)
+    try:
+        with patch.object(project_io_executor_module.subprocess, "Popen", side_effect=hang_during_import):
+            for _ in range(4):
+                old = ProjectIOExecutor(runtime)
+                old.begin_epoch()
+                worker = old._pool.idle()
+                assert worker is not None
+                abandoned.append(worker.child)
+                worker.channel.close()
+        restarted.begin_epoch()
+        assert restarted._pool.idle() is None
+        assert restarted.status_view()["free_slot_count"] == 0
+        with pytest.raises(ProjectIOProtocolError, match="capacity"):
+            restarted.prepare_validate_binding(binding, revision)
+
+        abandoned[0].kill()
+        abandoned[0].wait(timeout=5)
+        assert restarted.status_view()["free_slot_count"] == 1
+        request = restarted.prepare_validate_binding(binding, revision)
+        process = restarted.start(request.request_id)
+        assert process is not None
+        result = _wait_for_consumed(restarted, request)
+        assert result.status == "completed"
+        assert all(child.poll() is None for child in abandoned[1:])
+    finally:
+        for child in abandoned:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=5)
+        restarted.shutdown()
+
+
+def test_outgoing_durable_worker_shares_capacity_with_prior_epoch_prewarms(tmp_path):
+    runtime = MachineRuntime(tmp_path / "machine")
+    initialize_machine(runtime, "gpu-1")
+    _, legacy, _ = _registered(tmp_path, "outgoing", runtime)
+    _, healthy, revision = _registered(tmp_path, "healthy", runtime)
+    real_popen = subprocess.Popen
+    old_workers = []
+
+    def hung_import(_command, **kwargs):
+        return real_popen([sys.executable, "-c", "import time; time.sleep(60)"], **kwargs)
+
+    restarted = ProjectIOExecutor(runtime)
+    try:
+        # The outgoing controller publishes its request and exact identity without a slot lock.
+        outgoing = ProjectIOExecutor(runtime)
+        with patch.object(outgoing._pool, "spawn", return_value=None):
+            outgoing.begin_epoch()
+        request = outgoing.prepare_validate_binding(legacy, revision)
+        legacy_child = hung_import(None)
+        old_workers.append(legacy_child)
+        ticks = outgoing._worker_start_ticks(legacy_child)
+        assert ticks is not None
+        outgoing._write_record(
+            outgoing._record_path("processes", request.request_id),
+            ProjectIOProcess(request, legacy_child.pid, ticks, utc_now(), "running").to_dict(),
+            "project_io_process",
+        )
+        with patch.object(subprocess, "Popen", side_effect=hung_import):
+            for _ in range(3):
+                old = ProjectIOExecutor(runtime)
+                old.begin_epoch()
+                worker = old._pool.idle()
+                assert worker is not None
+                worker.channel.close()
+                old_workers.append(worker.child)
+        restarted.begin_epoch()
+        assert restarted._pool.idle() is None
+        assert restarted.status_view()["free_slot_count"] == 0
+        with pytest.raises(ProjectIOProtocolError, match="capacity"):
+            restarted.prepare_validate_binding(healthy, revision)
+
+        legacy_child.kill()
+        legacy_child.wait(timeout=5)
+        assert restarted.poll()["free_slot_count"] == 1
+        next_request = restarted.prepare_validate_binding(healthy, revision)
+        assert restarted.start(next_request.request_id) is not None
+        assert _wait_for_consumed(restarted, next_request).status == "completed"
+    finally:
+        for child in old_workers:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=5)
+        restarted.shutdown()
+
+
 def test_four_blocked_workers_prevent_a_fifth_request(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -3224,6 +3462,10 @@ def test_restart_replays_archived_resolution_without_retaining_capacity(tmp_path
     with exclusive(executor.paths["project_io_lock"]):
         executor._commit_resolution(request.request_id, "consumed", request, result)
 
+    idle = executor._pool.idle()
+    assert idle is not None
+    idle.channel.close()
+    idle.child.wait(timeout=5)
     restarted = ProjectIOExecutor(runtime)
     restarted.begin_epoch()
 
@@ -3300,6 +3542,10 @@ def test_restart_archives_unconsumed_old_epoch_requests_as_stale(tmp_path: Path)
     requests = [executor.prepare_validate_binding(binding, revision) for binding in bindings]
     assert executor.status_view()["free_slot_count"] == 0
 
+    idle = executor._pool.idle()
+    assert idle is not None
+    idle.channel.close()
+    idle.child.wait(timeout=5)
     restarted = ProjectIOExecutor(runtime)
     restarted.begin_epoch()
 
@@ -3365,11 +3611,12 @@ def test_empty_executor_shutdown_does_not_spend_worker_grace_periods(
     runtime = MachineRuntime(tmp_path / "machine")
     initialize_machine(runtime, "gpu-1")
     executor = ProjectIOExecutor(runtime)
-    executor.begin_epoch()
+    with patch.object(executor._pool, "spawn", side_effect=OSError("prewarm unavailable")):
+        executor.begin_epoch()
 
     grace_calls: list[float] = []
-    with monkeypatch.context() as patch:
-        patch.setattr(executor, "_grace_period", grace_calls.append)
+    with monkeypatch.context() as scoped_patch:
+        scoped_patch.setattr(executor, "_grace_period", grace_calls.append)
         status = executor.shutdown()
 
     assert grace_calls == []
@@ -3383,12 +3630,13 @@ def test_unknown_executor_shutdown_does_not_infer_worker_absence(
     runtime = MachineRuntime(tmp_path / "machine")
     initialize_machine(runtime, "gpu-1")
     executor = ProjectIOExecutor(runtime)
-    executor.begin_epoch()
+    with patch.object(executor._pool, "spawn", side_effect=OSError("prewarm unavailable")):
+        executor.begin_epoch()
 
     grace_calls: list[float] = []
-    with monkeypatch.context() as patch:
-        patch.setattr(executor, "poll", executor._unknown_status)
-        patch.setattr(executor, "_grace_period", grace_calls.append)
+    with monkeypatch.context() as scoped_patch:
+        scoped_patch.setattr(executor, "poll", executor._unknown_status)
+        scoped_patch.setattr(executor, "_grace_period", grace_calls.append)
         status = executor.shutdown()
 
     assert grace_calls == [2.0]
@@ -3533,21 +3781,14 @@ def test_start_publication_failure_retains_child_and_prevents_duplicate_launch(t
     executor.begin_epoch()
     request = executor.prepare_validate_binding(binding, revision)
 
-    class LiveChild:
-        pid = 1234
-
-        def poll(self):
-            return None
-
-    child = LiveChild()
-    monkeypatch.setattr(project_io_executor_module, "_process_start_time_ticks", lambda pid: 42)
-    with patch.object(project_io_executor_module.subprocess, "Popen", return_value=child) as spawn:
+    child = executor._pool.idle().child
+    with patch.object(child, "poll", return_value=None), patch.object(executor._pool, "spawn") as spawn:
         with patch.object(executor, "_write_record", side_effect=OSError("injected process publication failure")):
             with pytest.raises(OSError, match="publication failure"):
                 executor.start(request.request_id)
         assert executor.start(request.request_id) is None
-    spawn.assert_called_once()
-    assert executor._children[request.request_id] is child
+        spawn.assert_not_called()
+        assert executor._children[request.request_id] is child
     assert executor.unresolved_requests() == (request,)
     assert executor.poll()["free_slot_count"] == executor.status_view()["capacity"] - 1
 
@@ -3565,19 +3806,13 @@ def test_concurrent_start_waits_for_exact_worker_identity(tmp_path, monkeypatch)
     child_started = threading.Event()
     publish = threading.Event()
 
-    class LiveChild:
-        pid = os.getpid()
-
-        def poll(self):
-            return None
-
     def observe_ticks(pid):
         child_started.set()
         assert publish.wait(5)
         return project_io_worker_module._process_start_time_ticks(pid)
 
     monkeypatch.setattr(project_io_executor_module, "_process_start_time_ticks", observe_ticks)
-    with patch.object(project_io_executor_module.subprocess, "Popen", return_value=LiveChild()) as spawn:
+    with patch.object(project_io_executor_module.subprocess, "Popen", wraps=subprocess.Popen) as spawn:
         with ThreadPoolExecutor(max_workers=2) as pool:
             first = pool.submit(executor.start, request.request_id)
             try:
@@ -3588,7 +3823,7 @@ def test_concurrent_start_waits_for_exact_worker_identity(tmp_path, monkeypatch)
                 publish.set()
             process = first.result(timeout=5)
             assert process is not None and process == second.result(timeout=5)
-        spawn.assert_called_once()
+        spawn.assert_not_called()
         assert peer.begin_epoch() != request.executor_epoch
         with pytest.raises(ProjectIOProtocolError, match="fenced"):
             peer.start(request.request_id)
@@ -3609,12 +3844,16 @@ def test_worker_start_measures_spawn_and_delayed_ticks_separately(tmp_path, monk
 
     diagnostics = executor.start_diagnostics
     try:
+        worker_ids = set()
         for delayed in (False, True):
             request = executor.prepare_validate_binding(binding, revision)
             monkeypatch.setattr(project_io_executor_module, "_process_start_time_ticks", ticks if delayed else original)
-            assert executor.start(request.request_id)
+            process = executor.start(request.request_id)
+            assert process is not None
+            worker_ids.add((process.pid, process.start_time_ticks))
             assert _wait_for_consumed(executor, request).status == "completed"
-        assert diagnostics.counters["project_io.start.popen.calls"] == 2
+        assert len(worker_ids) == 1
+        assert diagnostics.counters["project_io.start.popen.calls"] == 1
         assert diagnostics.counters["project_io.start.tick_retry.calls"] == 1
         assert diagnostics.counters["project_io.start.tick_retries"] == 2
         assert diagnostics.elapsed_ns["project_io.start.tick_retry"] >= 20_000_000

@@ -10,7 +10,6 @@ import signal
 import socket
 import stat
 import subprocess
-import sys
 import time
 import uuid
 from collections.abc import Sequence
@@ -33,6 +32,7 @@ from ...runtime.store import atomic_replace, read_json_bytes_limited, read_json_
 from ...runtime.work_budget import RuntimeDiagnostics
 from ..group_service_transport import GroupServiceRequestSpec
 from ..takeover_intent import TakeoverIntent
+from .pool import ProjectIOWorker, ProjectIOWorkerPool
 from .protocol import (
     IDLE_DECISION_GUARD_PROJECT_ID,
     PROJECT_IO_CAPACITY,
@@ -51,7 +51,7 @@ from .protocol import (
     authority_terminal_transition_digest,
 )
 from .protocol.scheduler import OPERATIONS as SCHEDULER_WORK_OPERATIONS
-from .scheduling.stalls import SCAN_YIELD_REQUEST_ENV, ScanStalls
+from .scheduling.stalls import ScanStalls
 from .transport import (
     _PROCESS_ABSENT,
     _PROCESS_LIVE,
@@ -66,7 +66,7 @@ _RECORD_ID = re.compile(r"^[0-9a-f]{32}$")
 _RECORD_NAME = re.compile(r"([0-9a-f]{32})\.json")
 _ATOMIC_TEMP_SUFFIX = re.compile(r"[a-z0-9_]{8}")
 _RESOLVED_NAME = re.compile(r"^(\d{20})-([0-9a-f]{32})\.json$")
-_WORKER_HANDSHAKE_SECONDS = 2.0
+_WORKER_ACK_SECONDS = 2.0
 _START_IDENTITY_SECONDS = 1.0
 _EVENT_ID = re.compile(r"^(?:[0-9a-f]{16}|[0-9a-f]{32})$")
 _SHA256_DIGEST = re.compile(r"^[0-9a-f]{64}$")
@@ -179,6 +179,7 @@ class ProjectIOExecutor:
         self.runtime_id = runtime_id or _resolve_runtime_id(self.root)
         self.scan_stalls = ScanStalls()
         self.start_diagnostics = RuntimeDiagnostics()
+        self._pool = ProjectIOWorkerPool(self.paths["project_io_lock"].parent)
         self._children: dict[str, subprocess.Popen[bytes]] = {}
         self._reconciliation_unknown = False
         self._idle_guard_response: tuple[str, float] | None = None
@@ -433,10 +434,17 @@ class ProjectIOExecutor:
                 sequence = self._sequence_from_history()
             epoch = self._next_epoch(active=True, sequence=sequence)
             self._write_record(self.paths["project_io_epoch"], epoch.to_dict(), "project_io_epoch")
+            self._close_pool()
             try:
-                self._reconcile_locked()
+                _, processes, _ = self._reconcile_locked(epoch=epoch)
             except (OSError, RuntimeError, ValueError, KeyError, TypeError, ProjectIOProtocolError):
                 self._reconciliation_unknown = True
+            else:
+                try:
+                    self._pool.spawn(self.root, epoch.executor_epoch, self.start_diagnostics, processes)
+                except OSError:
+                    # The first request can retry an unavailable prewarm.
+                    pass
             return epoch.executor_epoch
 
     def prepare_validate_binding(
@@ -2022,8 +2030,8 @@ class ProjectIOExecutor:
             epoch = self._load_epoch()
             if not epoch.active:
                 raise ProjectIOProtocolError("executor epoch is fenced.")
-            requests, _processes, _results = self._reconcile_locked()
-            if len(requests) >= PROJECT_IO_CAPACITY:
+            requests, processes, _results = self._reconcile_locked(epoch=epoch)
+            if not self._free_request_slots(epoch, requests, processes):
                 raise ProjectIOProtocolError("executor capacity is saturated.")
             identity = (self.runtime_id, project_id, registration_generation)
             if any(
@@ -2073,13 +2081,12 @@ class ProjectIOExecutor:
         reconcile_authority_terminal_publish: bool = False,
         idle_guard_socket: socket.socket | None = None,
     ) -> ProjectIOProcess | None:
-        """Start one fresh interpreter for a prepared typed request without waiting."""
-        child: subprocess.Popen[bytes] | None = None
+        """Assign a prepared request to a worker after publishing exact process evidence."""
         with exclusive(self.paths["project_io_lock"]):
             epoch = self._load_epoch()
             if not epoch.active:
                 raise ProjectIOProtocolError("executor epoch is fenced.")
-            requests, processes, results = self._reconcile_locked()
+            requests, processes, results = self._reconcile_locked(epoch=epoch)
             request = requests.get(request_id)
             if request is None:
                 raise ProjectIOProtocolError("prepared request does not exist.")
@@ -2134,68 +2141,53 @@ class ProjectIOExecutor:
                 if previous_child.poll() is None:
                     return None
                 self._children.pop(request_id, None)
-            command = [
-                sys.executable,
-                "-m",
-                "qqtools.plugins.qexp.agent.project_io_worker",
-                "--runtime-root",
-                str(self.root),
-                "--request-id",
-                request_id,
-            ]
-            if is_fenced_claim_reconciliation:
-                command.append("--reconcile-fenced-claim")
-            if is_authority_orphan_reconciliation:
-                command.append("--reconcile-authority-orphan-recovery")
-            if is_authority_termination_reconciliation:
-                command.append("--reconcile-authority-termination-commit")
-            if is_authority_terminal_reconciliation:
-                command.append("--reconcile-authority-terminal-publish")
-            pass_fds = ()
-            if idle_guard_socket is not None:
-                guard_fd = idle_guard_socket.fileno()
-                command.extend(("--idle-guard-fd", str(guard_fd)))
-                pass_fds = (guard_fd,)
-            with self.start_diagnostics.measure("project_io.start.popen"):
-                child = subprocess.Popen(
-                    command,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    start_new_session=True,
-                    pass_fds=pass_fds,
-                    env={**os.environ, SCAN_YIELD_REQUEST_ENV: request_id},
-                )
-                # Retain the child before any later identity or record operation can
-                # fail. A retry may then observe this exact process instead of
-                # spawning an unbounded replacement with no ownership evidence.
-                self._children[request_id] = child
-            deadline = time.monotonic() + _START_IDENTITY_SECONDS
-            ticks = _process_start_time_ticks(child.pid)
-            if ticks is None:
-                with self.start_diagnostics.measure("project_io.start.tick_retry"):
-                    while ticks is None and time.monotonic() < deadline:
-                        if child.poll() is not None:
-                            self._children.pop(request_id, None)
-                            return None
-                        self.start_diagnostics.increment("project_io.start.tick_retries")
-                        time.sleep(0.01)
-                        ticks = _process_start_time_ticks(child.pid)
-            if ticks is None:
-                return None
-            process = ProjectIOProcess(
-                request=request,
-                pid=child.pid,
-                start_time_ticks=ticks,
-                started_at=utc_now(),
-                state="running",
-            )
-            path = self._record_path("processes", request_id)
-            if self._validate_local_path(path, must_exist=False):
-                self._children[request_id] = child
-                raise ProjectIOProtocolError("process evidence already exists for this request.")
-            self._write_record(path, process.to_dict(), "project_io_process")
+            worker = self._pool.idle()
+            if worker is None:
+                worker = self._pool.spawn(self.root, epoch.executor_epoch, self.start_diagnostics, processes)
+                if worker is None:
+                    return None
+            worker.request_id = request_id
+            worker.previous_result = results.get(request_id)
+            self._children[request_id] = worker.child
+            try:
+                ticks = self._worker_start_ticks(worker.child)
+                if ticks is None:
+                    worker.channel.close()
+                    return None
+                process = ProjectIOProcess(request, worker.child.pid, ticks, utc_now(), "running")
+                worker.process = process
+                path = self._record_path("processes", request_id)
+                if self._validate_local_path(path, must_exist=False):
+                    raise ProjectIOProtocolError("process evidence already exists for this request.")
+                self._write_record(path, process.to_dict(), "project_io_process")
+                flags = [
+                    name
+                    for name, enabled in (
+                        ("reconcile_fenced_claim", is_fenced_claim_reconciliation),
+                        ("reconcile_authority_orphan_recovery", is_authority_orphan_reconciliation),
+                        ("reconcile_authority_termination_commit", is_authority_termination_reconciliation),
+                        ("reconcile_authority_terminal_publish", is_authority_terminal_reconciliation),
+                    )
+                    if enabled
+                ]
+                worker.dispatch(request_id, flags, idle_guard_socket)
+            except BaseException:
+                worker.channel.close()
+                raise
             return process
+
+    def _worker_start_ticks(self, child: subprocess.Popen[bytes]) -> int | None:
+        deadline = time.monotonic() + _START_IDENTITY_SECONDS
+        ticks = _process_start_time_ticks(child.pid)
+        if ticks is None:
+            with self.start_diagnostics.measure("project_io.start.tick_retry"):
+                while ticks is None and time.monotonic() < deadline:
+                    if child.poll() is not None:
+                        return None
+                    self.start_diagnostics.increment("project_io.start.tick_retries")
+                    time.sleep(0.01)
+                    ticks = _process_start_time_ticks(child.pid)
+        return ticks
 
     def poll(self) -> dict[str, Any]:
         """Reconcile current process identities without waiting for any worker."""
@@ -2254,7 +2246,7 @@ class ProjectIOExecutor:
                 if not epoch.active:
                     return self._unknown_status(), ()
 
-                requests, processes, results = self._reconcile_locked(replay_archives=replay_archives)
+                requests, processes, results = self._reconcile_locked(replay_archives=replay_archives, epoch=epoch)
                 # All record publishers share this lock. Process lifetime is
                 # independent, so status still checks each live process identity.
                 status = self._status_from_records(epoch, requests, processes, results, require_reconciled=True)
@@ -2272,25 +2264,43 @@ class ProjectIOExecutor:
             epoch = self._load_epoch()
             if not epoch.active:
                 raise ProjectIOProtocolError("executor epoch is fenced.")
-            requests, _, _ = self._reconcile_locked(replay_archives=False)
+            requests, _, _ = self._reconcile_locked(replay_archives=False, epoch=epoch)
             current_epoch = self._load_epoch()
             if not current_epoch.active or current_epoch.executor_epoch != epoch.executor_epoch:
                 raise ProjectIOProtocolError("executor epoch changed while reading unresolved requests.")
             return tuple(sorted(requests.values(), key=lambda request: request.request_id))
 
     def _reconcile_locked(
-        self, *, replay_archives: bool = True
+        self, *, replay_archives: bool = True, epoch: ProjectIOEpoch | None = None
     ) -> tuple[dict[str, ProjectIORequest], dict[str, ProjectIOProcess], dict[str, ProjectIOResult]]:
         # Reap children owned by this controller before consulting /proc. An
         # exited but unreaped child still has the same PID/start identity and
         # would otherwise be misclassified as a live worker indefinitely.
-        for request_id, child in tuple(self._children.items()):
-            if child.poll() is not None:
-                self._children.pop(request_id, None)
-        requests, processes, results = self._scan_records(discard_temporaries=True)
+        self._reap_pool()
+        try:
+            requests, processes, results = self._scan_records(discard_temporaries=True)
+            epoch = epoch or self._load_epoch()
+        except BaseException:
+            self._close_pool()
+            raise
+        for worker in self._pool.workers:
+            if not epoch.active or worker.epoch != epoch.executor_epoch:
+                worker.channel.close()
+            elif worker.request_id is not None and not self._owns_pool_process(
+                worker, processes.get(worker.request_id)
+            ):
+                self._abandon_pool_worker(worker)
         for request_id, process in tuple(processes.items()):
             state = inspect_process_identity(process.pid, process.start_time_ticks)
             result = results.get(request_id)
+            worker = self._pool.find(request_id)
+            if worker is not None and not worker.closed:
+                if state == _PROCESS_LIVE:
+                    if self._settle_pool_worker(worker, process, result, epoch):
+                        del processes[request_id]
+                        continue
+                else:
+                    worker.channel.close()
             if state == _PROCESS_UNVERIFIED:
                 if process.state not in {"exit_unverified", "stop_targeted"}:
                     processes[request_id] = replace(process, state="exit_unverified")
@@ -2335,7 +2345,6 @@ class ProjectIOExecutor:
             del processes[request_id]
             self._children.pop(request_id, None)
         if replay_archives:
-            epoch = self._load_epoch()
             for request_id, request in tuple(requests.items()):
                 if request_id in processes:
                     continue
@@ -2376,6 +2385,112 @@ class ProjectIOExecutor:
                 results.pop(request_id, None)
         self._reconciliation_unknown = False
         return requests, processes, results
+
+    def _reap_pool(self) -> None:
+        self._pool.reap()
+        for request_id, child in tuple(self._children.items()):
+            if child.poll() is not None:
+                self._children.pop(request_id, None)
+
+    def _close_pool(self) -> None:
+        for worker in self._pool.workers:
+            worker.channel.close()
+
+    def _owns_pool_process(self, worker: ProjectIOWorker, process: ProjectIOProcess | None) -> bool:
+        assigned = worker.process
+        return (
+            process is not None
+            and assigned is not None
+            and self._children.get(process.request.request_id) is worker.child
+            and process.request == assigned.request
+            and process.pid == assigned.pid
+            and process.start_time_ticks == assigned.start_time_ticks
+        )
+
+    def _abandon_pool_worker(self, worker: ProjectIOWorker) -> None:
+        if worker.closed:
+            return
+        worker.channel.close()
+        if worker.process is not None:
+            self._signal_exact_process(worker.process, signal.SIGKILL)
+
+    def _settle_pool_worker(
+        self,
+        worker: ProjectIOWorker,
+        process: ProjectIOProcess,
+        result: ProjectIOResult | None,
+        epoch: ProjectIOEpoch,
+    ) -> bool:
+        """Retire acknowledged process evidence before the child can accept new work."""
+        request_id = process.request.request_id
+        ack = worker.acknowledged(request_id)
+        fresh_result = result if result != worker.previous_result else None
+        if ack is False or (fresh_result is not None and fresh_result.status != "completed"):
+            self._abandon_pool_worker(worker)
+            return False
+        if ack is None:
+            if fresh_result is not None:
+                now = time.monotonic()
+                if worker.ack_deadline is None:
+                    worker.ack_deadline = now + _WORKER_ACK_SECONDS
+                elif now >= worker.ack_deadline:
+                    self._abandon_pool_worker(worker)
+            return False
+        if (
+            not self._can_accept_pool_ack(worker, process, result, epoch)
+            or worker.acknowledged(request_id, peek=True) is not None
+        ):
+            self._abandon_pool_worker(worker)
+            return False
+        try:
+            self._retire_worker_process(request_id, process.pid)
+        except BaseException:
+            self._abandon_pool_worker(worker)
+            raise
+        self._pool.release(worker)
+        self._children.pop(request_id, None)
+        return True
+
+    @staticmethod
+    def _can_accept_pool_ack(
+        worker: ProjectIOWorker, process: ProjectIOProcess, result: ProjectIOResult | None, epoch: ProjectIOEpoch
+    ) -> bool:
+        return (
+            result is not None
+            and result != worker.previous_result
+            and result.status == "completed"
+            and result.request == process.request
+            and process.state == "running"
+            and epoch.active
+            and process.request.executor_epoch == worker.epoch == epoch.executor_epoch
+        )
+
+    def _retire_process_if_settled(self, process: ProjectIOProcess) -> bool:
+        """Check only this request, as required by the idle guard retirement path."""
+        request_id = process.request.request_id
+        worker = self._pool.find(request_id)
+        child = self._children.get(request_id)
+        if child is not None:
+            child.poll()
+        state = inspect_process_identity(process.pid, process.start_time_ticks)
+        if state == _PROCESS_ABSENT:
+            self._retire_worker_process(request_id, process.pid)
+            self._children.pop(request_id, None)
+            if worker is not None:
+                worker.channel.close()
+            return True
+        if state != _PROCESS_LIVE or worker is None or worker.closed or not self._owns_pool_process(worker, process):
+            return False
+        try:
+            epoch = self._load_epoch()
+            result = self.load_result(request_id)
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+            self._abandon_pool_worker(worker)
+            raise
+        if not epoch.active or worker.epoch != epoch.executor_epoch:
+            worker.channel.close()
+            return False
+        return self._settle_pool_worker(worker, process, result, epoch)
 
     def load_result(self, request_id: str) -> ProjectIOResult | None:
         try:
@@ -2439,12 +2554,8 @@ class ProjectIOExecutor:
                     if child.poll() is None:
                         return False
                     self._children.pop(request_id, None)
-            if process is not None:
-                state = inspect_process_identity(process.pid, process.start_time_ticks)
-                if state != _PROCESS_ABSENT:
-                    return False
-                self._retire_worker_process(request_id, process.pid)
-                self._children.pop(request_id, None)
+            elif not self._retire_process_if_settled(process):
+                return False
             try:
                 result = self._load_result(request_id)
             except FileNotFoundError:
@@ -2568,12 +2679,8 @@ class ProjectIOExecutor:
                     if child.poll() is None:
                         return False
                     self._children.pop(request_id, None)
-            if process is not None:
-                state = inspect_process_identity(process.pid, process.start_time_ticks)
-                if state != _PROCESS_ABSENT:
-                    return False
-                self._retire_worker_process(request_id, process.pid)
-                self._children.pop(request_id, None)
+            elif not self._retire_process_if_settled(process):
+                return False
             try:
                 result = self._load_result(request_id)
             except FileNotFoundError:
@@ -2622,10 +2729,8 @@ class ProjectIOExecutor:
                     if child.poll() is None:
                         return False
                     self._children.pop(request_id, None)
-            if process is not None:
-                if inspect_process_identity(process.pid, process.start_time_ticks) != _PROCESS_ABSENT:
-                    return False
-                self._retire_worker_process(request_id, process.pid)
+            elif not self._retire_process_if_settled(process):
+                return False
             try:
                 result = self._load_result(request_id)
             except FileNotFoundError:
@@ -2660,8 +2765,7 @@ class ProjectIOExecutor:
             except FileNotFoundError:
                 process = None
             if process is not None:
-                # Publication precedes worker exit. Retain every linked record until
-                # reconciliation has positively observed PID/start-time absence.
+                # Publication precedes the worker acknowledgment or exit.
                 return None
 
             archived = self._find_resolution(request_id, stored)
@@ -2860,7 +2964,7 @@ class ProjectIOExecutor:
         except (OSError, RuntimeError, ValueError, KeyError, TypeError, ProjectIOProtocolError):
             return self._unknown_status()
 
-    def _has_idle_guard_child_exited(self, request_id: str) -> bool:
+    def _has_owned_child_exited(self, request_id: str) -> bool:
         # A zombie retains matching /proc start ticks. Leave reaping to reconciliation.
         child = self._children.get(request_id)
         if child is None:
@@ -2903,6 +3007,17 @@ class ProjectIOExecutor:
         prepared_at = _timestamp_seconds(request.prepared_at)
         return request.prepared_at if now - prepared_at > PROJECT_IO_OVERDUE_SECONDS else None
 
+    def _free_request_slots(
+        self,
+        epoch: ProjectIOEpoch,
+        requests: dict[str, ProjectIORequest],
+        processes: dict[str, ProjectIOProcess],
+    ) -> int:
+        if len(requests) >= PROJECT_IO_CAPACITY:
+            return 0
+        untracked = self._pool.untracked_slots(epoch.executor_epoch, set(requests), processes)
+        return max(0, PROJECT_IO_CAPACITY - len(requests) - untracked)
+
     def _status_from_records(
         self,
         epoch: ProjectIOEpoch,
@@ -2928,7 +3043,7 @@ class ProjectIOExecutor:
                 if (
                     state == _PROCESS_LIVE
                     and request.operation_kind == "idle_decision_guard"
-                    and self._has_idle_guard_child_exited(request_id)
+                    and self._has_owned_child_exited(request_id)
                 ):
                     state = _PROCESS_ABSENT
                 if state == _PROCESS_LIVE:
@@ -2978,7 +3093,7 @@ class ProjectIOExecutor:
             "overdue_worker_count": overdue_count,
             "exit_unverified_worker_count": exit_unverified_count,
             "unreaped_worker_count": unreaped_count,
-            "free_slot_count": max(0, PROJECT_IO_CAPACITY - len(requests)),
+            "free_slot_count": self._free_request_slots(epoch, requests, processes),
             "supported_hang_limit": PROJECT_IO_SUPPORTED_HANG_LIMIT,
             "envelope": envelope,
             "oldest_overdue_at": min(overdue_times, key=_timestamp_seconds, default=None),
@@ -3019,14 +3134,27 @@ class ProjectIOExecutor:
         """Return whether a published result can be consumed without waiting on its worker."""
         try:
             requests, processes, results = self._scan_records()
+            epoch = self._load_epoch()
         except (OSError, RuntimeError, ValueError, KeyError, TypeError, ProjectIOProtocolError):
             return False
         for request_id in requests.keys() & results.keys():
-            child = self._children.get(request_id)
-            if child is not None and child.poll() is not None:
+            if self._has_owned_child_exited(request_id):
                 return True
             process = processes.get(request_id)
-            if process is None or inspect_process_identity(process.pid, process.start_time_ticks) == _PROCESS_ABSENT:
+            if process is None:
+                return True
+            state = inspect_process_identity(process.pid, process.start_time_ticks)
+            if state == _PROCESS_ABSENT:
+                return True
+            worker = self._pool.find(request_id)
+            if (
+                state == _PROCESS_LIVE
+                and worker is not None
+                and not worker.closed
+                and self._owns_pool_process(worker, process)
+                and self._can_accept_pool_ack(worker, process, results[request_id], epoch)
+                and worker.acknowledged(request_id, peek=True) is True
+            ):
                 return True
         return False
 
@@ -3043,36 +3171,64 @@ class ProjectIOExecutor:
             else:
                 fenced = self._next_epoch(active=False)
             self._write_record(self.paths["project_io_epoch"], fenced.to_dict(), "project_io_epoch")
+            self._close_pool()
             return fenced.executor_epoch
 
     def shutdown(self) -> dict[str, Any]:
         """Fence workers, allow bounded graceful exit, signal exact identities, and re-probe."""
         self.fence_epoch()
         status = self.poll()
-        if (
-            status["envelope"] != "unknown"
-            and status["active_worker_count"] == 0
-            and status["exit_unverified_worker_count"] == 0
-            and status["unreaped_worker_count"] == 0
-        ):
+        if self._workers_drained(status):
             return status
         self._grace_period(PROJECT_IO_STOP_GRACE_SECONDS)
         targets = self._mark_live_workers_stop_targeted()
         for process in targets:
             self._signal_exact_process(process, signal.SIGTERM)
-        if targets:
+        signaled_pool = self._signal_closed_pool_workers(targets, signal.SIGTERM)
+        if targets or signaled_pool:
             self._grace_period(PROJECT_IO_STOP_GRACE_SECONDS)
         targets = self._mark_live_workers_stop_targeted()
         for process in targets:
             self._signal_exact_process(process, signal.SIGKILL)
+        self._signal_closed_pool_workers(targets, signal.SIGKILL)
         self.poll()
         return self.status_view()
+
+    def _workers_drained(self, status: dict[str, Any]) -> bool:
+        return (
+            not self._pool.workers
+            and status["envelope"] != "unknown"
+            and status["active_worker_count"] == 0
+            and status["exit_unverified_worker_count"] == 0
+            and status["unreaped_worker_count"] == 0
+        )
 
     def _grace_period(self, seconds: float) -> None:
         deadline = time.monotonic() + seconds
         while time.monotonic() < deadline:
-            self.poll()
+            if self._workers_drained(self.poll()):
+                return
             time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+
+    def _signal_closed_pool_workers(self, targets: list[ProjectIOProcess], signum: int) -> bool:
+        """Signal owned children that have no stop target in the durable process lane."""
+        targeted = {process.pid for process in targets}
+        signaled = False
+        for worker in tuple(self._pool.workers):
+            pid = worker.child.pid
+            if not worker.closed or pid in targeted:
+                continue
+            ticks = worker.process.start_time_ticks if worker.process is not None else _process_start_time_ticks(pid)
+            if ticks is None or worker.child.poll() is not None:
+                continue
+            try:
+                if os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None:
+                    continue
+            except ChildProcessError:
+                continue
+            if self._signal_exact_identity(pid, ticks, signum):
+                signaled = True
+        return signaled
 
     def _mark_live_workers_stop_targeted(self) -> list[ProjectIOProcess]:
         targets: list[ProjectIOProcess] = []
@@ -3104,12 +3260,16 @@ class ProjectIOExecutor:
 
     @staticmethod
     def _signal_exact_process(process: ProjectIOProcess, signum: int) -> bool:
+        return ProjectIOExecutor._signal_exact_identity(process.pid, process.start_time_ticks, signum)
+
+    @staticmethod
+    def _signal_exact_identity(pid: int, start_time_ticks: int, signum: int) -> bool:
         if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
             return False
         descriptor: int | None = None
         try:
-            descriptor = os.pidfd_open(process.pid, 0)
-            if inspect_process_identity(process.pid, process.start_time_ticks) != _PROCESS_LIVE:
+            descriptor = os.pidfd_open(pid, 0)
+            if inspect_process_identity(pid, start_time_ticks) != _PROCESS_LIVE:
                 return False
             signal.pidfd_send_signal(descriptor, signum)
             return True

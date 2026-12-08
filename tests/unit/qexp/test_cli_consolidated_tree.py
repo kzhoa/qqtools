@@ -86,6 +86,7 @@ def test_every_command_leaf_retains_its_frozen_dispatch_contract() -> None:
         ("project", "enable"): ("project_enable", "machine", "project-operation"),
         ("admin", "recover"): ("project_recover", "machine", "project-operation"),
         ("project", "disable"): ("project_disable", "machine", "project-operation"),
+        ("project", "drain"): ("project_drain", "machine", "project-operation"),
         ("project", "remove"): ("project_remove", "machine", "project-operation"),
         ("use",): ("use", "none", "context"),
         ("resolve",): ("resolve", "none", "resolve"),
@@ -204,7 +205,8 @@ def test_normalized_leaf_help_matches_the_characterization_baseline() -> None:
     text = "\n".join(
         f"{' '.join(parser.prog.split()[1:])}\n{' '.join(parser.format_help().split())}"
         for parser in _leaf_parsers(build_parser())
-        if parser.get_default("command_spec").handler not in {"agent_diagnostics_repair", "project_recover"}
+        if parser.get_default("command_spec").handler
+        not in {"agent_diagnostics_repair", "project_recover", "project_drain"}
     )
 
     # argparse produces distinct stable normalized forms on Python 3.12 and the

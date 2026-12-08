@@ -520,7 +520,7 @@ class TestTrainRunner:
         assert calls[-1] == ("close", None)
 
     def test_empty_observation_sequence_disables_optional_factories(self, tmp_path, monkeypatch):
-        monkeypatch.setenv("QEXP_PROGRESS_PATH", str(tmp_path / "progress.json"))
+        monkeypatch.setenv("QEXP_PROGRESS_V3_PATH", str(tmp_path / "progress.json"))
         task, model, loss_fn, optimizer = self._create_training_components()
 
         result = train_runner(
@@ -540,7 +540,7 @@ class TestTrainRunner:
 
     def test_default_observation_provider_reaches_direct_runner(self, tmp_path, monkeypatch):
         updates = []
-        monkeypatch.setenv("QEXP_PROGRESS_PATH", str(tmp_path / "progress.json"))
+        monkeypatch.setenv("QEXP_PROGRESS_V3_PATH", str(tmp_path / "progress.json"))
         monkeypatch.setattr(
             "qqtools.qexp.progress._offer_managed_progress",
             lambda **fields: updates.append(fields) or True,

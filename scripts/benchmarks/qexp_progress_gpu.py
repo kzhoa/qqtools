@@ -8,13 +8,11 @@ a transport proxy; they are not qexp viewers or agent projections.
 from __future__ import annotations
 
 import argparse
-import ctypes
 import json
 import math
 import os
 import stat
 import statistics
-import struct
 import subprocess
 import sys
 import tempfile
@@ -25,14 +23,17 @@ from collections import deque
 from pathlib import Path
 from typing import Any
 
-_PROFILES = ("baseline_v1", "candidate_v1", "candidate_v2")
+_PROFILES = {
+    "baseline_v1": ("v1", "QEXP_PROGRESS_PATH", None),
+    "candidate_basic": ("v3", "QEXP_PROGRESS_V3_PATH", "0"),
+    "candidate_detail": ("v3", "QEXP_PROGRESS_V3_PATH", "1"),
+}
+_MIN_CANDIDATE_SNAPSHOT_REPLACEMENTS = 3
 _THROUGHPUT_TARGET_PERCENT = 3.0
 _CASE_LIMIT_SECONDS = 600.0
 _CASE_CLEANUP_RESERVE_SECONDS = 10.0
 _LATENCY_SAMPLE_LIMIT = 8192
 _SNAPSHOT_LIMIT_BYTES = 16 * 1024
-_IN_MOVED_TO = 0x80
-_INOTIFY_EVENT = struct.Struct("iIII")
 
 
 def _positive_int(value: str) -> int:
@@ -148,63 +149,38 @@ def _wait_for_start(ready_path: Path, go_path: Path) -> tuple[float, float]:
     return float(start_at), started_at
 
 
-def _new_snapshot_watcher() -> int:
-    if not sys.platform.startswith("linux"):
-        raise RuntimeError("snapshot write counting requires Linux inotify")
-    libc = ctypes.CDLL(None, use_errno=True)
-    init = libc.inotify_init1
-    init.argtypes = [ctypes.c_int]
-    init.restype = ctypes.c_int
-    fd = init(os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0))
-    if fd < 0:
-        error = ctypes.get_errno()
-        raise OSError(error, os.strerror(error))
-    return fd
+class _SnapshotReplacementCounter:
+    """Count successful replacements of the selected file in the worker window."""
 
+    def __init__(self, path: str) -> None:
+        self._path = path
+        self._replace = os.replace
+        self._lock = threading.Lock()
+        self._is_measuring = False
+        self._count = 0
 
-def _watch_snapshot_directory(fd: int, path: Path) -> int:
-    libc = ctypes.CDLL(None, use_errno=True)
-    add_watch = libc.inotify_add_watch
-    add_watch.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
-    add_watch.restype = ctypes.c_int
-    watch = add_watch(fd, os.fsencode(path), _IN_MOVED_TO)
-    if watch < 0:
-        error = ctypes.get_errno()
-        raise OSError(error, os.strerror(error), str(path))
-    return watch
+    def start(self) -> None:
+        with self._lock:
+            self._is_measuring = True
 
+    def finish(self) -> tuple[float, int]:
+        with self._lock:
+            self._is_measuring = False
+            return time.monotonic(), self._count
 
-def _drain_snapshot_events(
-    fd: int,
-    watches: dict[int, tuple[int, Path]],
-    counts: dict[int, dict[str, int]],
-    start_wall_ns: int,
-    end_wall_ns: int,
-) -> None:
-    while True:
-        try:
-            events = os.read(fd, 64 * 1024)
-        except BlockingIOError:
-            return
-        if not events:
-            return
-        offset = 0
-        while offset + _INOTIFY_EVENT.size <= len(events):
-            watch, mask, _cookie, name_size = _INOTIFY_EVENT.unpack_from(events, offset)
-            offset += _INOTIFY_EVENT.size
-            raw_name = events[offset : offset + name_size].split(b"\0", 1)[0]
-            offset += name_size
-            watched = watches.get(watch)
-            name = raw_name.decode("utf-8", errors="replace")
-            channel = {"progress-v1.json": "v1", "progress-v2.json": "v2"}.get(name)
-            if mask & _IN_MOVED_TO and watched is not None and channel is not None:
-                worker_index, directory = watched
-                try:
-                    modified_ns = (directory / name).stat().st_mtime_ns
-                except OSError:
-                    continue
-                if start_wall_ns <= modified_ns <= end_wall_ns:
-                    counts[worker_index][channel] += 1
+    def replace(
+        self,
+        src: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        dst: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        *,
+        src_dir_fd: int | None = None,
+        dst_dir_fd: int | None = None,
+    ) -> None:
+        self._replace(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+        if os.fsdecode(dst) == self._path:
+            with self._lock:
+                if self._is_measuring:
+                    self._count += 1
 
 
 def _validate_import_origin(expected_package: Path) -> tuple[str, str]:
@@ -227,6 +203,16 @@ def _validate_import_origin(expected_package: Path) -> tuple[str, str]:
 
 
 def _worker_main(args: argparse.Namespace) -> int:
+    replacements = _SnapshotReplacementCounter(args.snapshot_path)
+    original_replace = os.replace
+    os.replace = replacements.replace
+    try:
+        return _run_worker(args, replacements)
+    finally:
+        os.replace = original_replace
+
+
+def _run_worker(args: argparse.Namespace, replacements: _SnapshotReplacementCounter) -> int:
     import torch
 
     expected_package = Path(args.expected_package)
@@ -244,12 +230,6 @@ def _worker_main(args: argparse.Namespace) -> int:
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA is unavailable in the selected interpreter")
     device = torch.device("cuda:0")
-    if args.mode in {"v1", "v2"}:
-        Path(args.v1_path).parent.mkdir(parents=True, exist_ok=True)
-        os.environ["QEXP_PROGRESS_PATH"] = args.v1_path
-    if args.mode == "v2":
-        Path(args.v2_path).parent.mkdir(parents=True, exist_ok=True)
-        os.environ["QEXP_PROGRESS_V2_PATH"] = args.v2_path
 
     left = torch.rand((args.matrix_size, args.matrix_size), device=device, dtype=torch.float32)
     right = torch.rand((args.matrix_size, args.matrix_size), device=device, dtype=torch.float32)
@@ -262,6 +242,7 @@ def _worker_main(args: argparse.Namespace) -> int:
     start_lateness = max(0.0, started_at - start_at)
     if start_lateness > args.max_start_lateness_seconds:
         raise RuntimeError(f"worker start was late by {start_lateness:.3f}s")
+    replacements.start()
     stop_at = started_at + args.window_seconds
     cpu_start = _cpu_seconds()
     io_start = _io_counters()
@@ -296,7 +277,7 @@ def _worker_main(args: argparse.Namespace) -> int:
             end_event.record()
 
             step_count += 1
-            if args.mode == "v2":
+            if args.profile == "candidate_detail":
                 loss = 1.0 / (step_count + 1)
                 producer_started = time.perf_counter_ns()
                 update(
@@ -318,7 +299,7 @@ def _worker_main(args: argparse.Namespace) -> int:
                 complete_batch()
 
     complete_batch()
-    finished_at = time.monotonic()
+    finished_at, replacement_count = replacements.finish()
     elapsed_seconds = max(0.0, finished_at - started_at)
     cpu_finish = _cpu_seconds()
     io_finish = _io_counters()
@@ -367,7 +348,8 @@ def _worker_main(args: argparse.Namespace) -> int:
         "device_in_process": str(device),
         "package_origin": package_origin,
         "progress_module_origin": progress_origin,
-        "mode": args.mode,
+        "mode": args.channel,
+        "snapshot_replace_count": {args.channel: replacement_count},
     }
     _write_json(Path(args.result_path), result)
     return 0
@@ -402,7 +384,7 @@ def _client_read(path: Path) -> tuple[str, int]:
 
 
 def _client_main(args: argparse.Namespace) -> int:
-    files = json.loads(Path(args.snapshot_manifest).read_text(encoding="utf-8"))
+    paths = [Path(name) for name in json.loads(Path(args.snapshot_manifest).read_text(encoding="utf-8"))]
     start_at, started_at = _wait_for_start(Path(args.ready_path), Path(args.go_path))
     start_lateness = max(0.0, started_at - start_at)
     if start_lateness > args.max_start_lateness_seconds:
@@ -427,19 +409,18 @@ def _client_main(args: argparse.Namespace) -> int:
     while time.monotonic() < stop_at:
         poll_started = time.monotonic()
         counts["poll_iterations"] += 1
-        for entry in files:
-            for channel in entry["channels"]:
-                counts["files_polled"] += 1
-                status, size = _client_read(Path(entry[channel]))
-                bytes_read += size
-                if status == "read":
-                    counts["json_objects_read"] += 1
-                elif status == "missing":
-                    counts["missing_reads"] += 1
-                elif status == "malformed":
-                    counts["malformed_reads"] += 1
-                else:
-                    counts["read_errors"] += 1
+        for path in paths:
+            counts["files_polled"] += 1
+            status, size = _client_read(path)
+            bytes_read += size
+            if status == "read":
+                counts["json_objects_read"] += 1
+            elif status == "missing":
+                counts["missing_reads"] += 1
+            elif status == "malformed":
+                counts["malformed_reads"] += 1
+            else:
+                counts["read_errors"] += 1
         peak_threads = max(peak_threads, _thread_count())
         remaining = poll_interval - (time.monotonic() - poll_started)
         if remaining > 0:
@@ -470,13 +451,11 @@ def _client_main(args: argparse.Namespace) -> int:
 def _launch_environment(
     import_root: Path, gpu_index: int, cpu_threads: int, progress_interval: float
 ) -> dict[str, str]:
-    env = os.environ.copy()
+    env = {name: value for name, value in os.environ.items() if not name.startswith("QEXP_PROGRESS_")}
     # Put only the selected package on PYTHONPATH so an inherited editable
     # checkout cannot silently replace either side of the comparison.
     env["PYTHONPATH"] = str(import_root)
     env["CUDA_VISIBLE_DEVICES"] = str(gpu_index)
-    env.pop("QEXP_PROGRESS_PATH", None)
-    env.pop("QEXP_PROGRESS_V2_PATH", None)
     for name in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
         env[name] = str(cpu_threads)
     env["QEXP_PROGRESS_INTERVAL_SECONDS"] = str(progress_interval)
@@ -557,41 +536,37 @@ def _run_profile(
         raise TimeoutError(f"benchmark cell {workers} workers/{clients} clients exceeded ten minutes")
     run_root = work_root / f"case-{case_index:02d}-{measurement_kind}-{profile}-rep-{repetition:02d}"
     children: list[dict[str, Any]] = []
-    watch_fd: int | None = None
     try:
         run_root.mkdir(parents=True)
-        watch_fd = _new_snapshot_watcher()
         ready_paths: list[Path] = []
         worker_results: list[Path] = []
         client_results: list[Path] = []
-        snapshot_entries = []
-        worker_watches: dict[int, tuple[int, Path]] = {}
-        write_counts = {index: {"v1": 0, "v2": 0} for index in range(workers)}
-        mode = "v2" if profile == "candidate_v2" else "v1"
-        channels = ["v1", "v2"] if mode == "v2" else ["v1"]
+        snapshot_paths: list[str] = []
+        channel, progress_path_env, progress_detail = _PROFILES[profile]
+        channels = [channel]
         env = _launch_environment(import_root, args.gpu_index, args.cpu_threads, args.progress_interval_seconds)
 
         for index in range(workers):
             worker_root = run_root / f"worker-{index:03d}"
             worker_root.mkdir()
-            worker_watches[_watch_snapshot_directory(watch_fd, worker_root)] = (index, worker_root)
-            v1_path = worker_root / "progress-v1.json"
-            v2_path = worker_root / "progress-v2.json"
+            snapshot_path = str(worker_root / f"progress-{channel}.json")
+            worker_env = {**env, progress_path_env: snapshot_path}
+            if progress_detail is not None:
+                worker_env["QEXP_PROGRESS_DETAIL"] = progress_detail
             ready = worker_root / "ready"
             result_path = worker_root / "result.json"
             ready_paths.append(ready)
             worker_results.append(result_path)
-            snapshot_entries.append({"v1": str(v1_path), "v2": str(v2_path), "channels": channels})
+            snapshot_paths.append(snapshot_path)
             config = {
                 "role": "worker",
                 "profile": profile,
-                "mode": mode,
+                "channel": channel,
                 "expected_package": str(expected_package),
                 "ready_path": str(ready),
                 "go_path": str(run_root / "go.json"),
                 "result_path": str(result_path),
-                "v1_path": str(v1_path),
-                "v2_path": str(v2_path),
+                "snapshot_path": snapshot_path,
                 "worker_index": index,
                 "gpu_index": args.gpu_index,
                 "matrix_size": args.matrix_size,
@@ -602,10 +577,10 @@ def _run_profile(
                 "seed": 1729 + repetition * 101 + index,
                 "max_start_lateness_seconds": args.max_start_lateness_seconds,
             }
-            children.append(_spawn(config=config, env=env, log_root=run_root, label=f"worker-{index:03d}"))
+            children.append(_spawn(config=config, env=worker_env, log_root=run_root, label=f"worker-{index:03d}"))
 
         manifest_path = run_root / "snapshots.json"
-        manifest_path.write_text(json.dumps(snapshot_entries, separators=(",", ":")), encoding="utf-8")
+        manifest_path.write_text(json.dumps(snapshot_paths, separators=(",", ":")), encoding="utf-8")
         for index in range(clients):
             client_root = run_root / f"client-{index:03d}"
             client_root.mkdir()
@@ -637,15 +612,10 @@ def _run_profile(
             if time.monotonic() >= deadline:
                 raise TimeoutError(f"children did not reach the start barrier for {profile}")
             time.sleep(0.05)
-        start_clock = time.monotonic()
-        wall_clock_ns = time.time_ns()
-        start_at = start_clock + args.start_lead_seconds
-        start_wall_ns = wall_clock_ns + int(args.start_lead_seconds * 1_000_000_000)
-        end_wall_ns = start_wall_ns + int(args.window_seconds * 1_000_000_000)
-        _write_json_atomically(run_root / "go.json", {"start_monotonic": start_at, "start_wall_ns": start_wall_ns})
+        start_at = time.monotonic() + args.start_lead_seconds
+        _write_json_atomically(run_root / "go.json", {"start_monotonic": start_at})
         run_deadline = min(start_at + args.window_seconds + args.completion_timeout_seconds, case_deadline)
         while any(child["process"].poll() is None for child in children):
-            _drain_snapshot_events(watch_fd, worker_watches, write_counts, start_wall_ns, end_wall_ns)
             failed = [child for child in children if child["process"].poll() not in (None, 0)]
             if failed:
                 details = "\n".join(f"{item['label']}: {_child_error(item)}" for item in failed)
@@ -653,17 +623,21 @@ def _run_profile(
             if time.monotonic() >= run_deadline:
                 raise TimeoutError(f"benchmark children did not finish profile {profile}")
             time.sleep(0.05)
-        _drain_snapshot_events(watch_fd, worker_watches, write_counts, start_wall_ns, end_wall_ns)
         for child in children:
             child["stderr_stream"].close()
         worker_data = [json.loads(path.read_text(encoding="utf-8")) for path in worker_results]
         client_data = [json.loads(path.read_text(encoding="utf-8")) for path in client_results]
-        if profile == "candidate_v2":
-            insufficient = [index for index, count in write_counts.items() if count["v1"] < 3 or count["v2"] < 3]
+        if progress_detail is not None:
+            insufficient = [
+                item["worker_index"]
+                for item in worker_data
+                if item["snapshot_replace_count"][channel] < _MIN_CANDIDATE_SNAPSHOT_REPLACEMENTS
+            ]
             if insufficient:
-                raise RuntimeError(f"fewer than three in-window v1/v2 snapshot replacements for workers {insufficient}")
-        for item in worker_data:
-            item["snapshot_replace_count"] = write_counts[item["worker_index"]]
+                raise RuntimeError(
+                    f"{profile} requires at least {_MIN_CANDIDATE_SNAPSHOT_REPLACEMENTS} in-window "
+                    f"{channel} snapshot replacements for each worker; shortfall for workers {insufficient}"
+                )
 
         windows = worker_data + client_data
         shared_start = max(item["window_started_at_monotonic"] for item in windows)
@@ -724,8 +698,6 @@ def _run_profile(
         }
     finally:
         _stop_children(children, deadline=case_deadline + _CASE_CLEANUP_RESERVE_SECONDS)
-        if watch_fd is not None:
-            os.close(watch_fd)
 
 
 def _sum_optional(values: Any) -> int | None:
@@ -808,9 +780,9 @@ def _comparisons(runs: list[dict[str, Any]], repeats: int) -> list[dict[str, Any
     for workers, clients in keys:
         group = [run for run in runs if run["workers"] == workers and run["clients_requested"] == clients]
         for base, candidate in (
-            ("baseline_v1", "candidate_v1"),
-            ("baseline_v1", "candidate_v2"),
-            ("candidate_v1", "candidate_v2"),
+            ("baseline_v1", "candidate_basic"),
+            ("baseline_v1", "candidate_detail"),
+            ("candidate_basic", "candidate_detail"),
         ):
             comparisons.append({"workers": workers, "clients": clients, **_compare(group, base, candidate, repeats)})
     return comparisons
@@ -859,7 +831,8 @@ def _cli_parser() -> argparse.ArgumentParser:
 def _run_cli(args: argparse.Namespace) -> dict[str, Any]:
     baseline_import_root, baseline_package = _package_paths(args.baseline_package_path, label="baseline path")
     candidate_import_root, candidate_package = _package_paths(args.candidate_source_path, label="candidate source path")
-    if args.window_seconds < 3 * args.progress_interval_seconds:
+    minimum_window = _MIN_CANDIDATE_SNAPSHOT_REPLACEMENTS * args.progress_interval_seconds
+    if args.window_seconds < minimum_window:
         raise ValueError(
             "window must be at least three progress intervals to measure an initial and two periodic writes"
         )
@@ -873,9 +846,10 @@ def _run_cli(args: argparse.Namespace) -> dict[str, Any]:
     latency_runs: list[dict[str, Any]] = []
     case_labels = {
         "baseline_v1": (baseline_import_root, baseline_package),
-        "candidate_v1": (candidate_import_root, candidate_package),
-        "candidate_v2": (candidate_import_root, candidate_package),
+        "candidate_basic": (candidate_import_root, candidate_package),
+        "candidate_detail": (candidate_import_root, candidate_package),
     }
+    profiles = tuple(_PROFILES)
     output_parent = None
     if args.output != "-":
         output_parent = Path(args.output).expanduser().resolve().parent
@@ -886,8 +860,8 @@ def _run_cli(args: argparse.Namespace) -> dict[str, Any]:
         for case_index, (worker_count, client_count) in enumerate(cases):
             case_deadline = time.monotonic() + _CASE_LIMIT_SECONDS - _CASE_CLEANUP_RESERVE_SECONDS
             for repetition in range(args.repeats):
-                rotation = (case_index + repetition) % len(_PROFILES)
-                profile_order = _PROFILES[rotation:] + _PROFILES[:rotation]
+                rotation = (case_index + repetition) % len(profiles)
+                profile_order = profiles[rotation:] + profiles[:rotation]
                 for profile in profile_order:
                     import_root, expected_package = case_labels[profile]
                     throughput_runs.append(
@@ -907,7 +881,7 @@ def _run_cli(args: argparse.Namespace) -> dict[str, Any]:
                         )
                     )
             if latency_case == (worker_count, client_count):
-                for profile in _PROFILES:
+                for profile in profiles:
                     import_root, expected_package = case_labels[profile]
                     latency_runs.append(
                         _run_profile(
@@ -932,11 +906,11 @@ def _run_cli(args: argparse.Namespace) -> dict[str, Any]:
         "interpretation": {
             "workload": "synthetic single-GPU float32 matrix multiplication; not a representative model or distributed training run",
             "gpu_allocation": "all worker processes share the selected physical GPU; each process sees it as cuda:0",
-            "client_model": "clients poll only their profile's available local channels: baseline and candidate-v1 read v1, candidate-v2 reads v1 and v2; they do not perform qexp identity/freshness validation, agent projection, shared-storage reads, or terminal rendering",
+            "client_model": "clients poll one local snapshot per worker, v1 for baseline_v1 and v3 for both candidate profiles. The proxy measures local JSON reads without qexp identity/freshness validation, agent projection, shared-storage reads, or terminal rendering",
             "timing": "throughput_runs use the configured periodic synchronization; an optional representative latency case separately synchronizes every step and reports completed-step wall p99 including CUDA synchronization",
             "io": "/proc/self/io read_bytes/write_bytes deltas over timed worker/client windows where available; these are process kernel counters, not full physical-device accounting",
             "comparison": "per-repetition throughput regressions are paired by repetition; classification uses their median and robust spread in percentage points, while raw throughput medians are descriptive",
-            "snapshot_writes": "Linux inotify counts atomic replacements whose file modification times fall in the timed window; candidate-v2 requires an initial and two periodic replacements on both channels per worker",
+            "snapshot_writes": "workers count successful Python os.replace calls for their selected snapshot during the timed worker window. Each candidate worker requires at least three v3 replacements. Final flush runs after counting stops",
             "latency_samples": f"p99 uses the most recent at most {_LATENCY_SAMPLE_LIMIT} samples; each worker reports total, retained, and truncation status",
             "acceptance": "this microbenchmark is one performance input and does not establish the pitch's complete Torch, DDP, isolation, rollout, or viewer acceptance",
         },
@@ -961,19 +935,19 @@ def _run_cli(args: argparse.Namespace) -> dict[str, Any]:
             "poll_interval_seconds": args.poll_interval_seconds,
             "start_lead_seconds": args.start_lead_seconds,
             "max_start_lateness_seconds": args.max_start_lateness_seconds,
-            "minimum_window_seconds": 3 * args.progress_interval_seconds,
-            "minimum_candidate_v2_snapshot_replacements_per_channel": 3,
+            "minimum_window_seconds": minimum_window,
+            "minimum_candidate_v3_snapshot_replacements_per_worker": _MIN_CANDIDATE_SNAPSHOT_REPLACEMENTS,
             "profiles": [
                 {"name": "baseline_v1", "package": str(baseline_package), "writer": "v1 only"},
                 {
-                    "name": "candidate_v1",
+                    "name": "candidate_basic",
                     "package": str(candidate_package),
-                    "writer": "v1 only; extended protocol disabled",
+                    "writer": "v3 only, QEXP_PROGRESS_DETAIL=0, basic fields",
                 },
                 {
-                    "name": "candidate_v2",
+                    "name": "candidate_detail",
                     "package": str(candidate_package),
-                    "writer": "v1 and v2; finite scalar metrics",
+                    "writer": "v3 only, QEXP_PROGRESS_DETAIL=1, finite scalar metrics",
                 },
             ],
         },

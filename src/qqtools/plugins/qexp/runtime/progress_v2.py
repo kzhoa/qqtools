@@ -111,6 +111,7 @@ def _context_interval(context: dict[str, Any]) -> float:
         return float("inf")
 
 
+# QQTOOLS-COMPAT-0031: outgoing runners can still provision the selected v2 channel.
 def prepare_progress_v2_channel(
     cfg: Any,
     task: Any,

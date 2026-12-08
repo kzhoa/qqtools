@@ -91,8 +91,10 @@ def _local_path(cfg: Any, directory: str, attempt_id: str) -> Path:
 def record_progress_diagnostic(cfg: Any, attempt_id: str, reason: str) -> None:
     """Best-effort bounded policy/launch diagnostic after context creation."""
     try:
-        context_path = _local_path(cfg, "progress-contexts", attempt_id)
-        if not context_path.exists():
+        if not any(
+            _local_path(cfg, directory, attempt_id).exists()
+            for directory in ("progress-contexts", "progress-v3-contexts")
+        ):
             return
         path = _local_path(cfg, "progress-diagnostics", attempt_id)
         try:
@@ -104,6 +106,7 @@ def record_progress_diagnostic(cfg: Any, attempt_id: str, reason: str) -> None:
                 return
         except (OSError, ValueError, KeyError, TypeError):
             pass
+        path.parent.mkdir(parents=True, exist_ok=True)
         replace_advisory_snapshot(
             path,
             {"attempt_id": attempt_id, "reason": str(reason)[:160], "at": _now()},
@@ -130,6 +133,7 @@ def has_local_progress_mailbox(runtime_root: Path) -> bool:
     return False
 
 
+# QQTOOLS-COMPAT-0031: outgoing runners still provision the v1 channel.
 def prepare_progress_channel(
     cfg: Any,
     task: Any,

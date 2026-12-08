@@ -12,11 +12,15 @@ from .config_types import RootConfig
 from .layout import _schema_path
 from .migration_inspection import MigrationInspection
 from .offline_records import (
+    _check_regular_file,
     _documents,
     _normalize_terminal_authority,
+    _read_advisory_record,
     _require_completed_bridge_journal,
     backfill_phase_changed_at,
     inspect_attempt,
+    progress_directories,
+    progress_snapshots,
 )
 from .runtime.group_namespace import group_directory
 from .runtime.operation_store import _operation_is_terminal
@@ -190,6 +194,18 @@ def _inventory(
     retained_cleanup = set()
     for kind in ("availability", "group_control", "cleanup"):
         for active, doc in _documents(paths[f"{kind}_active"], report=report, category="operations"):
+            archive = paths[kind] / active.name
+            if archive.is_file() and not archive.is_symlink():
+                with report.inspect("operations", archive):
+                    archived = read_json(archive)
+                    if archived == doc and _operation_is_terminal(kind, archived):
+                        report.warn(
+                            "operations",
+                            "Terminal operation index entries will be discarded during migration",
+                            active,
+                            detail="Matching terminal archive",
+                        )
+                        continue
             detail = (
                 str(doc[kind].get("blocked_reason") or "")
                 if isinstance(doc, dict) and isinstance(doc.get(kind), dict)
@@ -229,7 +245,7 @@ def _inventory(
                         retained_cleanup.add(path.stem)
     if cleanup_ids & task_ids:
         report.blocked("membership", ValueError("Cleanup has not retired Task truth"))
-    join_inputs_ready = all(report.check(k)["status"] == "passed" for k in ("tasks", "operations"))
+    join_inputs_ready = all(report.check(k)["status"] != "blocked" for k in ("tasks", "operations"))
     committed = set()
     witnessed = set()
     for path, document in _documents(paths["submissions"], report=report, category="submissions"):
@@ -305,30 +321,71 @@ def _inventory(
     return task_ids, cleanup_ids, retained_cleanup
 
 
-def _terminal_maintenance(cfg):
-    from .runtime.maintenance_outbox import maintenance_root
+def _terminal_maintenance(cfg, *, report=None):
+    from .runtime.maintenance_outbox import _identity, _identity_key, _read_record, _record_path, maintenance_root
     from .runtime.maintenance_service import _operation_section, _work_operation_path
 
-    for path, descriptor in _documents(maintenance_root(cfg) / "active"):
-        identity = descriptor["identity"]
-        kind = identity["kind"]
-        if kind == "deadline_index":
-            yield identity
-            continue
-        if kind not in {"submission", "cleanup", "availability", "group_cancel"}:
-            raise ValueError(f"Finish Project maintenance before migration: {path}")
-        operation = _work_operation_path(cfg, descriptor)
-        if operation is None or operation.resolve() != operation:
-            raise ValueError(f"Invalid maintenance operation at {path}")
-        section = read_json(operation)[_operation_section(kind)]
-        if section.get("operation_id") != identity["target_id"] or section["state"] not in {
-            "completed",
-            "superseded",
-            "committed",
-            "aborted",
-        }:
-            raise ValueError(f"Unfinished maintenance operation at {path}")
-        yield identity
+    own_report = report is None
+    report = report or MigrationInspection()
+    for path, descriptor in _documents(maintenance_root(cfg) / "active", report=report, category="maintenance"):
+        with report.inspect("maintenance", path):
+            identity = descriptor["identity"]
+            kind = identity["kind"]
+            expected = _identity(cfg, kind, identity["target_id"], identity["work_generation"])
+            position = descriptor["queue_position"]
+            if (
+                identity != expected
+                or type(position) is not int
+                or position < 1
+                or path.name != f"{position:020d}-{_identity_key(identity)}.json"
+            ):
+                raise ValueError(f"Maintenance descriptor identity does not match its path: {path}")
+            retired_path = _record_path(cfg, identity, "retired")
+            try:
+                receipt = _read_record(retired_path, identity)
+            except FileNotFoundError:
+                receipt = None
+            if receipt is not None and receipt["queue_position"] != position:
+                raise ValueError(f"Maintenance retirement receipt does not match the queue position: {path}")
+            if (
+                receipt is not None
+                and receipt["state"] in {"completed", "superseded"}
+                and isinstance(receipt["retirement_proof"], dict)
+                and receipt["progress_revision"] >= descriptor["progress_revision"]
+            ):
+                if not own_report:
+                    report.warn(
+                        "maintenance",
+                        "Settled maintenance descriptors will be retired during migration",
+                        path,
+                        detail=f"Durable {receipt['state']} receipt for {kind} {identity['target_id']}",
+                    )
+                yield identity, path
+                continue
+            if kind != "deadline_index":
+                if kind not in {"submission", "cleanup", "availability", "group_cancel"}:
+                    raise ValueError(f"Finish Project maintenance before migration: {path}")
+                operation = _work_operation_path(cfg, descriptor)
+                if operation is None or operation.resolve() != operation:
+                    raise ValueError(f"Invalid maintenance operation at {path}")
+                section = read_json(operation)[_operation_section(kind)]
+                if section.get("operation_id") != identity["target_id"] or section["state"] not in {
+                    "completed",
+                    "superseded",
+                    "committed",
+                    "aborted",
+                }:
+                    raise ValueError(f"Unfinished maintenance operation at {path}")
+            if not own_report:
+                report.warn(
+                    "maintenance",
+                    "Settled maintenance descriptors will be retired during migration",
+                    path,
+                    detail=f"{kind} {identity['target_id']}",
+                )
+            yield identity, None
+    if own_report:
+        report.require_passed()
 
 
 def _require_no_registration_reservations(cfg: RootConfig) -> None:
@@ -373,27 +430,46 @@ def inspect_claims_and_progress(root, report):
                     archive = document["claim_archive"]
                     if archive["task_id"] != directory.name or not isinstance(archive["claim"], dict):
                         raise ValueError(f"Claim archive identity mismatch at {path}")
-    with report.inspect("progress"):
-        for kind in ("progress", "progress-v2", "progress-v3"):
-            parent = root / kind
-            if parent.exists():
-                for directory in parent.iterdir():
-                    if directory.is_dir():
-                        for path, snapshot in _documents(directory, report=report, category="progress"):
-                            if snapshot.get("task_id") != directory.name:
-                                report.blocked(
-                                    "progress", ValueError(f"Invalid progress snapshot identity at {path}"), path
-                                )
+    report.check("progress")
+    for directory in progress_directories(root, report=report):
+        for _ in progress_snapshots(directory, (directory.name,), report=report):
+            pass
 
 
 def inspect_bridge_journals(cfg, report):
-    for filename, key, suffix in (
-        ("schema6-upgrade.json", "schema6_upgrade", ""),
-        ("group-ready-members-upgrade.json", "group_ready_members_upgrade", " --group-ready-members"),
-    ):
-        path = cfg.shared_root / "schema" / filename
-        with report.inspect(key, path):
-            command = f"qexp --project {shlex.quote(str(cfg.shared_root.parent))} admin migrate schema6 status{suffix}"
-            _require_completed_bridge_journal(path, key, status_command=command)
-    with report.inspect("bridge_upgrade"):
+    paths = shared_paths(cfg.shared_root)
+    schema_journal = cfg.shared_root / "schema/schema6-upgrade.json"
+    command = f"qexp --project {shlex.quote(str(cfg.shared_root.parent))} admin migrate schema6 status"
+    with report.inspect("schema6_upgrade", schema_journal):
+        _require_completed_bridge_journal(schema_journal, "schema6_upgrade", status_command=command)
+    with report.inspect("bridge_upgrade", paths["upgrade_journal"]):
+        for path in (paths["upgrade_journal"], paths["upgrade"] / "protocol-manifest.json"):
+            try:
+                metadata = path.lstat()
+            except FileNotFoundError:
+                continue
+            _check_regular_file(path, metadata)
         _require_bridge_completion(cfg)
+    category = "group_ready_members_upgrade"
+    path = cfg.shared_root / "schema/group-ready-members-upgrade.json"
+    with report.inspect(category, path):
+        schema = read_json(_schema_path(cfg))["schema"]
+        if (
+            schema["version"] != 6
+            or GROUP_READY_MEMBERS_CAPABILITY not in schema["required_capabilities"]
+            or any(report.check(key)["status"] != "passed" for key in ("schema6_upgrade", "bridge_upgrade"))
+        ):
+            _require_completed_bridge_journal(path, category, status_command=command + " --group-ready-members")
+            return
+        reason = "Superseded Group ready members journal will be discarded during migration"
+        try:
+            record = _read_advisory_record(path, missing_ok=True)
+        except (ValueError, RecursionError):
+            report.warn(category, reason, path, detail="Malformed journal")
+        else:
+            if record is not None:
+                journal = record.get(category)
+                if not isinstance(journal, dict) or journal.get("phase") != "completed":
+                    report.warn(
+                        category, reason, path, detail="Group ready members activation is already authoritative"
+                    )

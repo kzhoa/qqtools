@@ -138,6 +138,18 @@ def _add_project_parser(commands: argparse._SubParsersAction) -> None:
         modes=OutputMode.FINITE,
         output_kinds=OutputKind.PROJECT_LIST,
     )
+    drain = project_sub.add_parser("drain", help="Service terminal cleanup on a disabled local binding.")
+    drain.add_argument("path", metavar="PATH", help="Project directory or its .qexp control directory.")
+    drain.add_argument("--wait", action="store_true", help="Continue servicing cleanup until drained or timed out.")
+    drain.add_argument("--timeout", type=float, default=30.0, help="Maximum seconds to wait (default: 30).")
+    _add_output_format(drain)
+    bind_command(
+        drain,
+        handler="project_drain",
+        context=ContextKind.MACHINE,
+        modes=OutputMode.FINITE,
+        output_kinds=OutputKind.PROJECT_OPERATION,
+    )
     for project_action in ("enable", "disable", "remove"):
         selector = project_sub.add_parser(project_action, help=f"{project_action.capitalize()} a Project registration.")
         if project_action == "remove":

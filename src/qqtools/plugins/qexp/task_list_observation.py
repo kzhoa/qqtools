@@ -469,8 +469,7 @@ def _progress_observations(
 
     disabled = policy.get("state") == "disabled"
     candidates: dict[int, dict[str, Any]] = {}
-    # v1 remains eligible even when the frozen selection explicitly disables
-    # extended reporting.  Unknown policy leaves every channel eligible.
+    # New basic and detailed attempts both publish v3. Outgoing basic attempts used v1.
     candidates[1] = _channel_result(
         cfg,
         shared_progress_path(cfg.shared_root, task.task_id, attempt.attempt_id),
@@ -488,15 +487,15 @@ def _progress_observations(
             terminal=terminal,
             validator=_validate_projection_v2,
         )
-        candidates[3] = _channel_result(
-            cfg,
-            shared_progress_v3_path(cfg, task.task_id, attempt.attempt_id),
-            identity,
-            3,
-            terminal=terminal,
-            validator=_validate_projection_v3,
-            max_bytes=MAX_SNAPSHOT_V3_BYTES,
-        )
+    candidates[3] = _channel_result(
+        cfg,
+        shared_progress_v3_path(cfg, task.task_id, attempt.attempt_id),
+        identity,
+        3,
+        terminal=terminal,
+        validator=_validate_projection_v3,
+        max_bytes=MAX_SNAPSHOT_V3_BYTES,
+    )
 
     progress = candidates.get(1, _observation("no_report", "no_snapshot"))
     progress_extended = candidates.get(2, _observation("no_report", "no_snapshot"))

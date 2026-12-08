@@ -30,7 +30,14 @@ from .offline_inventory import (
     inspect_bridge_journals,
     inspect_claims_and_progress,
 )
-from .offline_records import _check_attempt_log, _check_storage_tree, _documents
+from .offline_records import (
+    PROGRESS_DIRECTORIES,
+    _check_attempt_log,
+    _check_storage_tree,
+    _documents,
+    progress_directories,
+    progress_snapshots,
+)
 from .runtime.attempt_logs import require_log_admission
 from .runtime.compact_task_records import (
     admission_baseline,
@@ -51,7 +58,6 @@ from .runtime.store import atomic_replace, read_json
 from .runtime.submission_control import publish_submission
 
 _SOURCE_DIRECTORIES = ("tasks", "submissions", "cleanup", "availability", "group_control", "idempotency")
-_PROGRESS_DIRECTORIES = ("progress", "progress-v2", "progress-v3")
 
 
 def milestone(journal: Path, document):
@@ -109,14 +115,19 @@ def _move(source, target):
             fsync_directory(source.parent)
 
 
-def _check_progress_snapshots(directory: Path, old: str, *, rename_to: str | None = None) -> None:
+def _check_progress_snapshots(directory: Path, old: str, *, rename_to: str | None = None, report=None) -> None:
     accepted_ids = (old,) if rename_to is None else (old, rename_to)
-    for path, snapshot in _documents(directory):
-        if snapshot.get("task_id") not in accepted_ids:
-            raise ValueError(f"Invalid progress snapshot identity at {path}")
-        if rename_to is not None:
+    for path, snapshot in progress_snapshots(directory, accepted_ids, report=report):
+        if snapshot is None:
+            path.unlink()
+        elif rename_to is not None and snapshot["task_id"] != rename_to:
             snapshot["task_id"] = rename_to
             atomic_replace(path, snapshot)
+    try:
+        fsync_directory(directory)
+    except FileNotFoundError:
+        if rename_to is None:
+            raise
 
 
 def _rewrite_children(root, mapping):
@@ -141,7 +152,7 @@ def _rewrite_children(root, mapping):
                         archive["claim"]["task_id"] = new
                 atomic_replace(path, document)
 
-        for kind in _PROGRESS_DIRECTORIES:
+        for kind in PROGRESS_DIRECTORIES:
             target = root / kind / new
             _move(root / kind / old, target)
             _check_progress_snapshots(target, old, rename_to=new)
@@ -576,7 +587,8 @@ def migrate(
             if path.resolve() != path:
                 raise ValueError(f"Unsafe Project migration path {path}")
         mapping = None
-        if TASK_ID_MIGRATION_FENCE not in caps:
+        is_fresh = TASK_ID_MIGRATION_FENCE not in caps
+        if is_fresh:
             report.start("initial inventory")
             with report.inspect("migration_directory", work):
                 if work.exists():
@@ -589,7 +601,7 @@ def migrate(
             with report.inspect("group_mutations"):
                 _require_drained_group_mutations(root)
             with report.inspect("maintenance"):
-                list(_terminal_maintenance(cfg))
+                list(_terminal_maintenance(cfg, report=report))
             task_ids, cleanup_ids, retained = _inventory(cfg, validate_submission_observation=True, report=report)
             inspect_claims_and_progress(root, report)
             report.require_passed()
@@ -632,9 +644,29 @@ def migrate(
             milestone(journal, {"phase": "retire_maintenance"})
         phase = read_json(journal)["phase"]
         if phase == "retire_maintenance":
-            from .runtime.maintenance_outbox import retire_work
+            from .runtime.maintenance_outbox import read_work, retire_work
 
-            for identity in list(_terminal_maintenance(cfg)):
+            # Screen snapshots under their original directory identities before
+            # allowing either the old or new ID during resumable child rewrites.
+            cleanup_report = None if is_fresh else report
+            for directory in progress_directories(root, report=cleanup_report):
+                _check_progress_snapshots(directory, directory.name, report=cleanup_report)
+            report.require_passed()
+            for identity, stale_path in list(_terminal_maintenance(cfg)):
+                if stale_path is not None:
+                    # Replay the outbox's retirement, then remove a surviving
+                    # directory entry if its retirement index already committed.
+                    retired = read_work(
+                        cfg,
+                        kind=identity["kind"],
+                        target_id=identity["target_id"],
+                        work_generation=identity["work_generation"],
+                    )
+                    if retired is None or retired["state"] not in {"completed", "superseded"}:
+                        raise ValueError(f"Maintenance retirement changed during migration: {stale_path}")
+                    stale_path.unlink(missing_ok=True)
+                    fsync_directory(stale_path.parent)
+                    continue
                 retire_work(
                     cfg,
                     kind=identity["kind"],

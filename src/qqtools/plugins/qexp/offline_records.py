@@ -3,6 +3,7 @@
 # QQTOOLS-COMPAT-0029: initial schema 6 inventory for the offline cutover.
 from __future__ import annotations
 
+import json
 import os
 import stat
 from pathlib import Path
@@ -10,9 +11,117 @@ from pathlib import Path
 from .migration_inspection import CURRENT
 from .runtime.attempt_logs import attempt_may_have_output, shared_log_blocker
 from .runtime.paths import shared_paths
+from .runtime.progress import _validate_projection
+from .runtime.progress_v2 import _validate_projection_v2
+from .runtime.progress_v3 import _validate_projection_v3
 from .runtime.records import AttemptRecord
 from .runtime.store import atomic_replace, read_json
 from .runtime.supersession import has_supersession_annotation, inspect_supersession_event, validate_supersession_receipt
+
+_MAX_ADVISORY_BYTES = 16 * 1024
+_PROGRESS_VALIDATORS = {
+    "progress": _validate_projection,
+    "progress-v2": _validate_projection_v2,
+    "progress-v3": _validate_projection_v3,
+}
+PROGRESS_DIRECTORIES = tuple(_PROGRESS_VALIDATORS)
+
+
+def _check_regular_file(path: Path, metadata: os.stat_result) -> None:
+    if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
+        raise RuntimeError(f"Expected an unlinked regular file at {path}")
+
+
+def _read_advisory_record(path: Path, *, missing_ok: bool = False) -> dict | None:
+    try:
+        metadata = path.lstat()
+    except FileNotFoundError:
+        if missing_ok:
+            return None
+        raise
+    _check_regular_file(path, metadata)
+    descriptor = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(descriptor, "rb") as stream:
+        _check_regular_file(path, os.fstat(stream.fileno()))
+        data = stream.read(_MAX_ADVISORY_BYTES + 1)
+        if len(data) > _MAX_ADVISORY_BYTES:
+            raise ValueError("advisory record exceeds 16 KiB")
+        document = json.loads(data.decode("utf-8"))
+    if not isinstance(document, dict):
+        raise ValueError("expected a JSON object")
+    return document
+
+
+def progress_directories(root: Path, *, report=None):
+    for kind in PROGRESS_DIRECTORIES:
+        parent = root / kind
+        try:
+            if not stat.S_ISDIR(parent.lstat().st_mode):
+                raise ValueError(f"Expected a progress directory at {parent}")
+            directories = sorted(parent.iterdir())
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError) as exc:
+            if report is None:
+                raise
+            report.blocked("progress", exc, parent)
+            continue
+        for directory in directories:
+            try:
+                if not stat.S_ISDIR(directory.lstat().st_mode):
+                    raise ValueError(f"Expected a Task progress directory at {directory}")
+            except (OSError, ValueError) as exc:
+                if report is None:
+                    raise
+                report.blocked("progress", exc, directory)
+                continue
+            yield directory
+
+
+def progress_snapshots(directory: Path, accepted_ids: tuple[str, ...], *, report=None):
+    try:
+        if directory.resolve() != directory:
+            raise ValueError(f"Unsafe Task progress directory {directory}")
+        entries = sorted(directory.iterdir())
+    except FileNotFoundError:
+        return
+    except (OSError, ValueError) as exc:
+        if report is None:
+            raise
+        report.blocked("progress", exc, directory)
+        return
+    for path in entries:
+        if path.suffix != ".json":
+            continue
+        if report is not None:
+            details = report.check("progress")["details"]
+            details["inspected"] = details.get("inspected", 0) + 1
+        observer = CURRENT.get()
+        if observer is not None:
+            observer.processed += 1
+        try:
+            snapshot = _read_advisory_record(path)
+            if snapshot["task_id"] not in accepted_ids or snapshot["attempt_id"] != path.stem:
+                raise ValueError("Progress snapshot identity does not match its path")
+            _PROGRESS_VALIDATORS[directory.parent.name](snapshot, snapshot)
+        except (KeyError, TypeError, ValueError, RecursionError) as exc:
+            reason = f"Malformed progress snapshot ({exc})"
+        except (OSError, RuntimeError) as exc:
+            if report is None:
+                raise
+            report.blocked("progress", exc, path)
+            continue
+        else:
+            yield path, snapshot
+            continue
+        if report is not None:
+            report.warn(
+                "progress",
+                "Invalid advisory progress snapshots will be discarded during migration",
+                path,
+                detail=reason,
+            )
+        yield path, None
 
 
 def _require_completed_bridge_journal(path: Path, record_key: str, *, status_command: str) -> None:

@@ -306,6 +306,11 @@ qexp agent status  # observe readiness after process replacement
 qexp agent stop
 ```
 
+To drain a registered Project on the local machine, run `qexp project disable PATH` followed by
+`qexp project drain PATH --wait`. Keep the agent running so it can supervise owned Attempts.
+Drain reports outstanding reservations and local recovery evidence and reclaims settled evidence
+when the archived claim and writer state establish that cleanup is safe.
+
 `agent restart` returns after process replacement and reports the Project evidence available at
 that time. Follow the scoped inspection command if readiness is still unverified. Use
 `qexp status` from a Project to see its verified local binding, snapshot freshness and
@@ -653,9 +658,11 @@ qexp config set tmux --enabled
 The setting applies to subsequent launches and retries; already-running Attempts keep the
 interval resolved when they launched. The interval controls write frequency, not a visibility
 deadline: producer, agent, scan, and filesystem delays can make an update visible later. Generic
-Python applications can use `qqtools.qexp.progress.update()` directly, while custom producers may
-atomically replace the injected `QEXP_PROGRESS_PATH` progress-v1 mailbox and honor
-`QEXP_PROGRESS_INTERVAL_SECONDS`. Progress remains advisory and never controls Task execution.
+Python applications can use `qqtools.qexp.progress.update()` directly. Custom producers can
+atomically replace the injected `QEXP_PROGRESS_V3_PATH` mailbox using the v3 wire format and honor
+`QEXP_PROGRESS_INTERVAL_SECONDS`. Progress remains advisory. During a machine-rolling upgrade,
+upgraded agents and viewers can still read progress from outgoing Attempts. Older viewers may omit
+basic progress from newly launched v3 Attempts until their package is upgraded.
 
 qexp-created tmux windows are optional, read-only Attempt-log observers and are disabled by
 default. Enable the project fallback for future decisions with `qexp config set tmux --enabled`,

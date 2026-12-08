@@ -84,6 +84,7 @@ _KNOWN_LOCAL_HANDLERS = frozenset(
         "project_binding",
         "project_enable",
         "project_disable",
+        "project_drain",
         "project_remove",
         "resolve",
         "agent_start",

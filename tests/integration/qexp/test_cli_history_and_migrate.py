@@ -216,22 +216,21 @@ def test_inspection_collects_independent_blockers_without_writes(tmp_path, monke
         checks = {c["category"]: c for c in payload["checks"]}
         for key in (
             "local_drain",
-            "group_ready_members_upgrade",
             "operations",
             "tasks",
             "attempts",
             "claims",
-            "progress",
         ):
             assert checks[key]["status"] == "blocked", checks[key]
         assert checks["membership"]["status"] == "not_checked"
         observation = checks["local_drain"]["details"]["observation"]
         assert observation["counts"]["cpu_active"] == 7 and len(observation["examples"]["cpu_active"]) == 5
-        assert (
-            f"qexp --project {cfg.project_root} admin migrate schema6 status --group-ready-members"
-            in checks["group_ready_members_upgrade"]["reason"]
-        )
-        assert "session-1" in checks["group_ready_members_upgrade"]["reason"]
+        for key, path in (
+            ("group_ready_members_upgrade", journal),
+            ("progress", root / "progress-v3/legacy/bad.json"),
+        ):
+            assert checks[key]["status"] == "warning"
+            assert checks[key]["details"]["warnings"]["examples"][0]["path"] == str(path)
         assert "membership_uncertified" in checks["operations"]["reason"]
         assert "initial inventory" in log
         assert _snapshot(root, runtime) == before

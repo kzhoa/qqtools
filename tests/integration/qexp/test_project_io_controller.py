@@ -4211,9 +4211,9 @@ def test_admission_replays_archives_at_boundaries_and_rechecks_live_capacity(tmp
         snapshot_calls.append(replays[before:])
         return result
 
-    def reconcile(*, replay_archives=True):
+    def reconcile(*, replay_archives=True, epoch=None):
         replays.append(replay_archives)
-        return original_reconcile(replay_archives=replay_archives)
+        return original_reconcile(replay_archives=replay_archives, epoch=epoch)
 
     def changed_status(*args, **kwargs):
         value = original_status(*args, **kwargs)
@@ -4855,9 +4855,9 @@ def test_admission_retries_opening_replay_and_requires_evidence_of_completion(tm
     reconciliations = []
     reconcile = executor._reconcile_locked
 
-    def observe_reconcile(*, replay_archives):
+    def observe_reconcile(*, replay_archives, epoch=None):
         reconciliations.append(replay_archives)
-        return reconcile(replay_archives=replay_archives)
+        return reconcile(replay_archives=replay_archives, epoch=epoch)
 
     with monkeypatch.context() as patch:
         patch.setattr(executor, "_reconcile_locked", observe_reconcile)

@@ -1,4 +1,4 @@
-"""Fresh-interpreter worker for the closed Project I/O operation set."""
+"""Isolated worker for the closed Project I/O operation set."""
 
 from __future__ import annotations
 
@@ -10,8 +10,10 @@ import re
 import socket
 import stat
 import time
+from array import array
 from collections.abc import Callable, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
+from contextvars import Context
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -92,6 +94,14 @@ from .scheduling.stalls import SCAN_YIELD_REQUEST_ENV, ScanYield
 from .transport import ProjectIOProtocolError, _process_start_time_ticks, _resolve_runtime_id
 
 _REQUEST_ID = re.compile(r"^[0-9a-f]{32}$")
+_POOL_REQUEST_MAX_BYTES = 4096
+_DESCRIPTOR_SIZE = array("i").itemsize
+_RECONCILE_FLAGS = (
+    "reconcile_fenced_claim",
+    "reconcile_authority_orphan_recovery",
+    "reconcile_authority_termination_commit",
+    "reconcile_authority_terminal_publish",
+)
 _HANDSHAKE_SECONDS = 2.0
 _HANDSHAKE_POLL_SECONDS = 0.025
 _MAX_SHARED_RECORD_BYTES = 8 * 1024 * 1024
@@ -2628,18 +2638,20 @@ def _upgrade_service(
     write_possible: list[bool],
 ) -> dict[str, Any]:
     """Use the shared upgrade journal as the sole recovery authority."""
+    from ...migration_inspection import RECORD_ERRORS
+    from ...project_drain import DRAIN_DIAGNOSTIC, cleanup_pass
     from ...runtime.upgrade.framework import (
         DeterministicUpgradeError,
         UpgradeCoordinator,
         pending_upgrade_requires_completion,
         upgrade_blocks_idle_census,
     )
+    from ..context import MachineRuntime
     from ..idle_job_diagnostics import upgrade_blocker_detail
 
     cfg = load_root_config(Path(request.canonical_shared_root), request.parameters["machine_name"])
 
-    def before_shared_mutation() -> None:
-        # Authority reads are worker fencing, not migration-owned record I/O.
+    def check_epoch() -> None:
         with authorized_migration_json_io():
             epoch = _read_epoch(paths)
             if (
@@ -2648,10 +2660,36 @@ def _upgrade_service(
                 or epoch.executor_epoch != request.executor_epoch
             ):
                 raise _ExecutorEpochFenced
+
+    def before_shared_mutation() -> None:
+        # Authority reads are worker fencing, not migration-owned record I/O.
+        check_epoch()
+        with authorized_migration_json_io():
             if not _claim_binding_is_current(request, runtime_root, cfg):
                 raise _BindingAuthorityChanged
         write_possible[0] = True
 
+    binding = _current_registry_binding(request, runtime_root)
+    if binding is not None:
+        runtime = MachineRuntime(runtime_root)
+        try:
+            cleanup = cleanup_pass(
+                runtime,
+                binding,
+                before_mutation=check_epoch,
+                allow_enabled=True,
+                registry_revision=request.registry_revision,
+            )
+        except (_ExecutorEpochFenced, _BindingAuthorityChanged):
+            raise
+        except RECORD_ERRORS as exc:
+            cleanup = {"error": str(exc)}
+        if warning := cleanup.get("error") or cleanup.get("warning"):
+            diagnostic = runtime.project_paths(binding.project_id)["root"] / DRAIN_DIAGNOSTIC
+            check_epoch()
+            # A diagnostic write failure must leave upgrade servicing available.
+            with suppress(OSError):
+                atomic_replace(diagnostic, {"request_id": request.request_id, "warning": warning[:1024]})
     with fenced_mutations(cfg.shared_root, before_shared_mutation):
         coordinator = UpgradeCoordinator(cfg)
         started_at = time.monotonic()
@@ -2888,7 +2926,7 @@ def _run_idle_decision_guard(
     paths: dict[str, Path],
     request: ProjectIORequest,
     process: ProjectIOProcess,
-    descriptor: int | None,
+    channel: socket.socket | None,
 ) -> int:
     from ..idle_guard_worker import serve_idle_decision_guard
 
@@ -2904,9 +2942,9 @@ def _run_idle_decision_guard(
         )
 
     try:
-        if descriptor is None:
+        if channel is None:
             raise ValueError("Idle Job guard requires its live channel.")
-        with socket.socket(fileno=descriptor) as channel:
+        with channel:
             if channel.family != socket.AF_UNIX or channel.type != socket.SOCK_SEQPACKET:
                 raise ValueError("Idle Job guard requires a Unix seqpacket socket.")
             if request.canonical_shared_root != str(root):
@@ -2969,6 +3007,41 @@ def _run(
     reconcile_authority_terminal_publish: bool = False,
     idle_guard_fd: int | None = None,
 ) -> int:
+    """Run one durable request, taking ownership of any supplied guard descriptor."""
+    channel = None
+    if idle_guard_fd is not None:
+        try:
+            channel = socket.socket(fileno=idle_guard_fd)
+        except OSError:
+            with suppress(OSError):
+                os.close(idle_guard_fd)
+            return 1
+    try:
+        return _run_request(
+            root,
+            request_id,
+            reconcile_fenced_claim=reconcile_fenced_claim,
+            reconcile_authority_orphan_recovery=reconcile_authority_orphan_recovery,
+            reconcile_authority_termination_commit=reconcile_authority_termination_commit,
+            reconcile_authority_terminal_publish=reconcile_authority_terminal_publish,
+            idle_guard_channel=channel,
+        )
+    finally:
+        # A refused handshake or fenced request can return before the guard serves.
+        if channel is not None and channel.fileno() != -1:
+            channel.close()
+
+
+def _run_request(
+    root: Path,
+    request_id: str,
+    *,
+    reconcile_fenced_claim: bool,
+    reconcile_authority_orphan_recovery: bool,
+    reconcile_authority_termination_commit: bool,
+    reconcile_authority_terminal_publish: bool,
+    idle_guard_channel: socket.socket | None,
+) -> int:
     paths = machine_runtime_paths(root)
     runtime_id = _resolve_runtime_id(root)
     pid = os.getpid()
@@ -2983,7 +3056,7 @@ def _run(
     if handshake is None:
         return 1
     request, process, epoch = handshake
-    if idle_guard_fd is not None and request.operation_kind != "idle_decision_guard":
+    if idle_guard_channel is not None and request.operation_kind != "idle_decision_guard":
         return 1
     if reconcile_authority_orphan_recovery and (
         request.operation_kind != "authority_orphan_recovery"
@@ -3085,7 +3158,7 @@ def _run(
             else 1
         )
     if request.operation_kind == "idle_decision_guard":
-        return _run_idle_decision_guard(root, paths, request, process, idle_guard_fd)
+        return _run_idle_decision_guard(root, paths, request, process, idle_guard_channel)
     if request.operation_kind == "takeover_registration":
         return _run_takeover_registration(root, paths, request, process)
     fenced = False
@@ -3854,30 +3927,111 @@ def _run(
     return 0 if published else 1
 
 
+def _unique_pool_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    value: dict[str, Any] = {}
+    for key, field in pairs:
+        if key in value:
+            raise ValueError("duplicate Project I/O pool request field")
+        value[key] = field
+    return value
+
+
+def _receive_pool_request(channel: socket.socket) -> tuple[str, dict[str, bool], int | None] | None:
+    packet, ancillary, flags, _address = channel.recvmsg(
+        _POOL_REQUEST_MAX_BYTES, socket.CMSG_SPACE(_DESCRIPTOR_SIZE), socket.MSG_CMSG_CLOEXEC
+    )
+    descriptors: list[int] = []
+    try:
+        valid = not flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC)
+        for level, message_type, data in ancillary:
+            if level != socket.SOL_SOCKET or message_type != socket.SCM_RIGHTS:
+                valid = False
+                continue
+            complete_size = len(data) - len(data) % _DESCRIPTOR_SIZE
+            received = array("i")
+            received.frombytes(data[:complete_size])
+            descriptors.extend(received)
+            if not complete_size or complete_size != len(data):
+                valid = False
+        if not valid or len(descriptors) > 1:
+            raise ValueError("invalid Project I/O pool request packet")
+        if not packet and not descriptors:
+            return None
+        value = json.loads(packet.decode("utf-8"), object_pairs_hook=_unique_pool_fields)
+        if not isinstance(value, dict) or set(value) != {"request_id", "flags"}:
+            raise ValueError("invalid Project I/O pool request fields")
+        request_id = value["request_id"]
+        reconcile_flags = value["flags"]
+        if not isinstance(request_id, str) or not _REQUEST_ID.fullmatch(request_id):
+            raise ValueError("invalid Project I/O pool request ID")
+        if (
+            not isinstance(reconcile_flags, list)
+            or any(not isinstance(flag, str) or flag not in _RECONCILE_FLAGS for flag in reconcile_flags)
+            or len(reconcile_flags) != len(set(reconcile_flags))
+        ):
+            raise ValueError("invalid Project I/O pool request flags")
+        return request_id, dict.fromkeys(reconcile_flags, True), descriptors.pop() if descriptors else None
+    finally:
+        for descriptor in descriptors:
+            with suppress(OSError):
+                os.close(descriptor)
+
+
+def _serve_pool(root: Path, channel: socket.socket) -> int:
+    if channel.family != socket.AF_UNIX or channel.type != socket.SOCK_SEQPACKET:
+        return 2
+    channel.set_inheritable(False)
+    channel.setblocking(True)
+    os.environ.pop(SCAN_YIELD_REQUEST_ENV, None)
+    while (received := _receive_pool_request(channel)) is not None:
+        request_id, reconcile_flags, guard_fd = received
+        os.environ[SCAN_YIELD_REQUEST_ENV] = request_id
+        try:
+            code = Context().run(_run, root, request_id, idle_guard_fd=guard_fd, **reconcile_flags)
+        finally:
+            os.environ.pop(SCAN_YIELD_REQUEST_ENV, None)
+        if code != 0:
+            return code
+        acknowledgement = request_id.encode("ascii")
+        if channel.send(acknowledgement, socket.MSG_DONTWAIT) != len(acknowledgement):
+            return 1
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--runtime-root", required=True)
-    parser.add_argument("--request-id", required=True)
-    parser.add_argument("--reconcile-fenced-claim", action="store_true")
-    parser.add_argument("--reconcile-authority-orphan-recovery", action="store_true")
-    parser.add_argument("--reconcile-authority-termination-commit", action="store_true")
-    parser.add_argument("--reconcile-authority-terminal-publish", action="store_true")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--pool-fd", type=int)
+    # QQTOOLS-COMPAT-0030: outgoing controllers can still launch this worker.
+    mode.add_argument("--request-id")
+    for flag in _RECONCILE_FLAGS:
+        parser.add_argument("--" + flag.replace("_", "-"), action="store_true")
     parser.add_argument("--idle-guard-fd", type=int)
+    parser.add_argument("--slot-fd", type=int)
     args = parser.parse_args(argv)
-    if not _REQUEST_ID.fullmatch(args.request_id):
-        return 2
     try:
         root = Path(args.runtime_root).expanduser().resolve()
         if not root.is_absolute() or str(root) != args.runtime_root:
             return 2
+        reconcile_flags = {flag: getattr(args, flag) for flag in _RECONCILE_FLAGS}
+        if args.pool_fd is not None:
+            if args.pool_fd < 3 or args.idle_guard_fd is not None or any(reconcile_flags.values()):
+                return 2
+            if args.slot_fd is None or args.slot_fd < 3 or args.slot_fd == args.pool_fd:
+                return 2
+            # Keep the slot through worker exit, including a stuck import. Do
+            # not transfer it to subprocesses launched by a request.
+            os.set_inheritable(args.slot_fd, False)
+            with socket.socket(fileno=args.pool_fd) as channel:
+                return _serve_pool(root, channel)
+        if args.slot_fd is not None or not _REQUEST_ID.fullmatch(args.request_id):
+            return 2
         return _run(
             root,
             args.request_id,
-            reconcile_fenced_claim=args.reconcile_fenced_claim,
-            reconcile_authority_orphan_recovery=args.reconcile_authority_orphan_recovery,
-            reconcile_authority_termination_commit=args.reconcile_authority_termination_commit,
-            reconcile_authority_terminal_publish=args.reconcile_authority_terminal_publish,
             idle_guard_fd=args.idle_guard_fd,
+            **reconcile_flags,
         )
-    except (OSError, RuntimeError, ValueError, KeyError, TypeError, ProjectIOProtocolError):
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError, OverflowError):
         return 1

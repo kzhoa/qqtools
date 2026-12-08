@@ -22,7 +22,7 @@ def clean_reporter(monkeypatch):
         "RANK",
         "SLURM_PROCID",
         "OMPI_COMM_WORLD_RANK",
-        "QEXP_PROGRESS_PATH",
+        "QEXP_PROGRESS_V3_PATH",
         "QEXP_PROGRESS_INTERVAL_SECONDS",
     ):
         monkeypatch.delenv(name, raising=False)
@@ -51,23 +51,23 @@ def test_final_flush_and_full_replacement(tmp_path):
     reporter.update(stage="train", current=9, total=10, unit="step")
     reporter.update(stage="validation")
     reporter.close(timeout=1)
-    assert read_advisory_snapshot(path)["stage"] == "validation"
-    assert read_advisory_snapshot(path)["current"] is None
+    assert read_advisory_snapshot(path)["activity"]["stage"] == "validation"
+    assert read_advisory_snapshot(path)["activity"]["current"] is None
 
 
 def test_global_helper_and_flush_reset(tmp_path, monkeypatch):
     first = tmp_path / "first.json"
     second = tmp_path / "second.json"
-    monkeypatch.setenv("QEXP_PROGRESS_PATH", str(first))
+    monkeypatch.setenv("QEXP_PROGRESS_V3_PATH", str(first))
     assert progress.update(stage="train", current=4, total=5)
     progress.flush(timeout=1)
-    assert read_advisory_snapshot(first)["current"] == 4
+    assert read_advisory_snapshot(first)["activity"]["current"] == 4
     assert progress._reporter is None
 
-    monkeypatch.setenv("QEXP_PROGRESS_PATH", str(second))
+    monkeypatch.setenv("QEXP_PROGRESS_V3_PATH", str(second))
     assert progress.update(stage="train", current=7, total=8)
     progress.flush(timeout=1)
-    assert read_advisory_snapshot(second)["current"] == 7
+    assert read_advisory_snapshot(second)["activity"]["current"] == 7
 
 
 def test_timed_out_flush_fences_next_attempt_path_until_old_writer_exits(tmp_path, monkeypatch):
@@ -80,7 +80,7 @@ def test_timed_out_flush_fences_next_attempt_path_until_old_writer_exits(tmp_pat
     monkeypatch.setattr(progress, "replace_advisory_snapshot", blocked)
     first = tmp_path / "first.json"
     second = tmp_path / "second.json"
-    monkeypatch.setenv("QEXP_PROGRESS_PATH", str(first))
+    monkeypatch.setenv("QEXP_PROGRESS_V3_PATH", str(first))
     assert progress.update(stage="train", current=1)
     assert entered.wait(1)
     old = progress._reporter
@@ -88,7 +88,7 @@ def test_timed_out_flush_fences_next_attempt_path_until_old_writer_exits(tmp_pat
     assert progress._reporter is old
 
     # A later Attempt must never reuse the still-running writer for the old path.
-    monkeypatch.setenv("QEXP_PROGRESS_PATH", str(second))
+    monkeypatch.setenv("QEXP_PROGRESS_V3_PATH", str(second))
     assert progress.update(stage="train", current=2) is False
     assert progress._reporter is old
 
@@ -142,7 +142,7 @@ def test_failed_storage_backs_off_and_keeps_latest_update(tmp_path, monkeypatch)
     success = threading.Event()
 
     def write(path, value, **kwargs):
-        attempts.append((time.monotonic(), value["current"]))
+        attempts.append((time.monotonic(), value["activity"]["current"]))
         if len(attempts) == 1:
             first_failure.set()
             assert release_failure.wait(2)
@@ -198,7 +198,7 @@ def test_blocked_storage_keeps_a_bounded_latest_slot(tmp_path, monkeypatch):
     def blocked(path, value, **kwargs):
         entered.set()
         release.wait(3)
-        writes.append(value["current"])
+        writes.append(value["activity"]["current"])
 
     monkeypatch.setattr(progress, "replace_advisory_snapshot", blocked)
     reporter = progress._Reporter(tmp_path / "progress.json")
@@ -220,7 +220,7 @@ def test_identical_update_during_slow_initial_write_is_not_rewritten(tmp_path, m
     writes = []
 
     def blocked(path, value, **kwargs):
-        writes.append(value["current"])
+        writes.append(value["activity"]["current"])
         entered.set()
         release.wait(2)
 
@@ -257,7 +257,7 @@ def test_slow_ordinary_write_preserves_phase_without_shortening_minimum_spacing(
     clock[0] = reporter._next_due
     assert reporter.update(stage="train", current=2)
     assert written.wait(1)
-    while reporter._last_written_key[-4] != 2:
+    while reporter._last_written_key[0][1] != 2:
         time.sleep(0.001)
 
     assert reporter._next_due >= completions[-1] + 30
@@ -271,7 +271,7 @@ def test_large_finite_interval_keeps_writer_alive_and_final_flushes(tmp_path, mo
     first = threading.Event()
 
     def capture(path, value, **kwargs):
-        writes.append(value["current"])
+        writes.append(value["activity"]["current"])
         first.set()
 
     monkeypatch.setattr(progress, "replace_advisory_snapshot", capture)
@@ -319,7 +319,7 @@ def test_managed_close_does_not_wait_for_blocked_writer(tmp_path, monkeypatch):
         release.wait(3)
 
     monkeypatch.setattr(progress, "replace_advisory_snapshot", blocked)
-    monkeypatch.setenv("QEXP_PROGRESS_PATH", str(tmp_path / "progress.json"))
+    monkeypatch.setenv("QEXP_PROGRESS_V3_PATH", str(tmp_path / "progress.json"))
     assert progress._offer_managed_progress(
         stage="train", current=1, message_parts=("ready",), render_message=_render_managed_test_message
     )
@@ -337,7 +337,7 @@ def test_managed_close_does_not_wait_for_blocked_writer(tmp_path, monkeypatch):
 
 
 def test_managed_close_does_not_wait_for_reporter_lock(tmp_path, monkeypatch):
-    monkeypatch.setenv("QEXP_PROGRESS_PATH", str(tmp_path / "progress.json"))
+    monkeypatch.setenv("QEXP_PROGRESS_V3_PATH", str(tmp_path / "progress.json"))
     assert progress._offer_managed_progress(
         stage="train", current=1, message_parts=("ready",), render_message=_render_managed_test_message
     )
@@ -358,7 +358,7 @@ def test_normal_updates_are_coalesced(tmp_path, monkeypatch):
     first = threading.Event()
 
     def capture(path, value, **kwargs):
-        writes.append(value["current"])
+        writes.append(value["activity"]["current"])
         first.set()
 
     monkeypatch.setattr(progress, "replace_advisory_snapshot", capture)
@@ -376,7 +376,7 @@ def test_stage_changes_wait_for_interval_and_close_flushes_once(tmp_path, monkey
     first = threading.Event()
 
     def capture(path, value, **kwargs):
-        writes.append((value["stage"], value["current"]))
+        writes.append((value["activity"]["stage"], value["activity"]["current"]))
         first.set()
 
     monkeypatch.setattr(progress, "replace_advisory_snapshot", capture)
@@ -418,7 +418,7 @@ def test_latest_accepted_value_replaces_a_pending_change_even_if_previously_writ
     first = threading.Event()
 
     def capture(path, value, **kwargs):
-        writes.append(value["current"])
+        writes.append(value["activity"]["current"])
         first.set()
 
     monkeypatch.setattr(progress, "replace_advisory_snapshot", capture)
@@ -443,8 +443,8 @@ def test_latest_accepted_value_survives_inflight_different_write(tmp_path, monke
     writes = []
 
     def capture(path, value, **kwargs):
-        writes.append(value["current"])
-        if value["current"] == 2:
+        writes.append(value["activity"]["current"])
+        if value["activity"]["current"] == 2:
             entered.set()
             release.wait(3)
 
@@ -483,10 +483,10 @@ def test_public_update_accepts_string_subclasses_without_executing_overrides(tmp
             raise AssertionError("must not retain user comparison")
 
     path = tmp_path / "progress.json"
-    monkeypatch.setenv("QEXP_PROGRESS_PATH", str(path))
+    monkeypatch.setenv("QEXP_PROGRESS_V3_PATH", str(path))
     assert progress.update(stage=Phase.TRAIN, current=1, total=2, unit=Text("step"), message=Text("ready"))
     progress.flush(timeout=1)
-    payload = read_advisory_snapshot(path)
+    payload = read_advisory_snapshot(path)["activity"]
     assert (payload["stage"], payload["unit"], payload["message"]) == ("train", "step", "ready")
 
 

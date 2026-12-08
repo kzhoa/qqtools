@@ -77,6 +77,9 @@ def _detailed_help(parser: argparse.ArgumentParser, spec: CommandSpec) -> str:
             "Pass a Project path, ID, or unique local name, or select the Project with cwd or saved context. "
             "Use --yes to confirm without a prompt."
         )
+    elif spec.handler == "project_drain":
+        scope = "One Project binding on the selected MachineRuntime."
+        prerequisite = "Disable the Project on this MachineRuntime before draining."
     elif spec.handler == "project_machine_retire":
         scope = "One expired peer registration in the selected Project."
         prerequisite = "Preview on a registered peer machine. Resolve outstanding ownership before applying the plan."
@@ -227,6 +230,7 @@ def _detailed_help(parser: argparse.ArgumentParser, spec: CommandSpec) -> str:
         "init": "qexp init --machine NAME",
         "resolve": "qexp resolve",
         "project_register": "qexp project register PATH",
+        "project_drain": "qexp project drain PATH --wait",
         "project_recover": "qexp admin recover SELECTOR",
         "project_binding": "qexp project binding",
         "use": "qexp use --project PATH",

@@ -54,12 +54,24 @@ def launch(cfg, task, monkeypatch, *, code=0, payload=None, expected_interval="3
 
     def popen(*args, **kwargs):
         envs.append(kwargs["env"])
-        assert kwargs["env"]["QEXP_PROGRESS_PATH"] == str(local_progress_path(cfg.runtime_root, attempt.attempt_id))
+        assert "QEXP_PROGRESS_PATH" not in kwargs["env"]
+        assert kwargs["env"]["QEXP_PROGRESS_DETAIL"] == "0"
+        # Recreate a pre-upgrade writer context for transition-reader tests.
+        from qqtools.plugins.qexp.runtime.progress import prepare_progress_channel
+        from qqtools.plugins.qexp.runtime.records import AttemptRecord
+
+        launched = AttemptRecord.from_dict(
+            read_json(attempt_path(cfg.shared_root, task.task_id, attempt.attempt_number))
+        )
+        channel = prepare_progress_channel(
+            cfg, task, launched, wrapper_start_time_ticks=os.getpid() + 100, interval_seconds=float(expected_interval)
+        )
+        assert channel is not None
         assert kwargs["env"]["QEXP_PROGRESS_INTERVAL_SECONDS"] == expected_interval
         assert "QEXP_PROGRESS_FD" not in kwargs["env"]
         assert "QEXP_PROGRESS_V2_PATH" not in kwargs["env"]
         if payload is not None:
-            replace_advisory_snapshot(Path(kwargs["env"]["QEXP_PROGRESS_PATH"]), payload)
+            replace_advisory_snapshot(Path(channel.path), payload)
         kwargs["stdout"].write(b"application event\n")
         return Child()
 
@@ -384,10 +396,12 @@ def test_real_guardian_inherits_channel_and_runs_public_api(cfg, monkeypatch):
         == 0
     )
     AuthoritySupervisor(cfg).tick()
-    p = projector(cfg)
+    from qqtools.plugins.qexp.runtime.progress_v3 import ProgressV3Projector
+
+    p = ProgressV3Projector(cfg, registration_generation=_TEST_GENERATION)
     p.tick()
     p.close()
-    assert inspect_task(cfg, task.task_id)["progress"]["progress"]["current"] == 3
+    assert inspect_task(cfg, task.task_id)["progress_scoped"]["progress"]["activity"]["current"] == 3
     assert read_logs(cfg, task.task_id).strip() == "done"
 
 

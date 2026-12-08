@@ -15,7 +15,7 @@ import os
 import time
 from qqtools.qexp import progress
 
-os.environ['QEXP_PROGRESS_PATH'] = os.environ['TEST_PROGRESS_PATH']
+os.environ['QEXP_PROGRESS_V3_PATH'] = os.environ['TEST_PROGRESS_PATH']
 def render(parts):
     return str(parts[0])
 assert progress._offer_managed_progress(stage='train', current=1, message_parts=('ready',), render_message=render)
@@ -33,7 +33,7 @@ def test_direct_progress_caller_retains_bounded_exit_flush(tmp_path):
 import os
 from qqtools.qexp import progress
 
-os.environ['QEXP_PROGRESS_PATH'] = os.environ['TEST_PROGRESS_PATH']
+os.environ['QEXP_PROGRESS_V3_PATH'] = os.environ['TEST_PROGRESS_PATH']
 assert progress.update(stage='train', current=1)
 def record_close(self, *, timeout=0.1):
     with open(os.environ['TEST_CLOSE_MARKER'], 'w') as marker:

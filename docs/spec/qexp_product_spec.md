@@ -3191,11 +3191,16 @@ exit 6 if its fallback scan cannot establish membership within budget.
 ### Offline migration inspection
 
 The 1.3.36 schema 6 maintenance candidate exposes `project drain PATH` and
-`admin migrate-preflight PATH`. The target exposes `admin migrate PATH --dry-run`.
+`admin migrate-preflight PATH`. The target exposes `admin migrate PATH --dry-run`
+and `project drain PATH [--wait] [--timeout SECONDS]`. Disable local admission
+before draining. A completed drain exits 0. A pending or timed-out drain exits
+2. Enabled admission or unreadable evidence can cause exit 1.
 The target retains its migration state, phase, renames, blocker and exit codes.
 Both inspections return ordered checks with category, machine or Project scope,
 status, reason and details. Blocked checks count failures and retain bounded
-examples. Dependent checks report `not_checked` and the failed prerequisite.
+examples. Invalid advisory progress snapshots and superseded Group-ready journals
+are reported as warnings. Dry run preserves them. Apply discards them under
+the migration fence after authoritative checks pass. Dependent checks report `not_checked` and the failed prerequisite.
 Local drain reports separate GPU and CPU reservation lanes and recovery evidence,
 including representative identities and inspection completeness.
 

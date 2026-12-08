@@ -17,8 +17,7 @@ from .layout import load_root_config, shared_attempt_log_path
 from .progress_policy import canonical_interval_seconds, resolve_progress_policy
 from .runtime.authority_lock import authority_locks
 from .runtime.paths import attempt_path, local_paths
-from .runtime.progress import prepare_progress_channel, record_progress_diagnostic
-from .runtime.progress_v2 import prepare_progress_v2_channel
+from .runtime.progress import record_progress_diagnostic
 from .runtime.progress_v3 import prepare_progress_v3_channel
 from .runtime.records import AttemptRecord, utc_now
 from .runtime.responsibility import require_launch_responsibility
@@ -204,75 +203,46 @@ def run_attempt(
             raise RuntimeError("Attempt is not authorized to launch.")
         _publish_launch_intent(cfg, attempt, task)
 
-    # Progress is optional advisory state. Policy resolution and local
-    # provisioning are deliberately outside launch authority locks and never
-    # touch the shared progress tree.
-    progress_policy = resolve_progress_policy(cfg)
-    progress_channel = None
-    wrapper_start_time_ticks = None
+    environment = os.environ.copy()
+    # Never let a nested submission inherit another Attempt's channel.
+    for name in (
+        "QEXP_PROGRESS_PATH",
+        "QEXP_PROGRESS_V2_PATH",
+        "QEXP_PROGRESS_V3_PATH",
+        "QEXP_PROGRESS_FD",
+        "QEXP_PROGRESS_INTERVAL_SECONDS",
+        "QEXP_PROGRESS_DETAIL",
+    ):
+        environment.pop(name, None)
+
+    # Resolve policy and provision progress after releasing launch authority locks.
+    progress_path = None
     try:
-        wrapper_start_time_ticks = _process_start_time_ticks(os.getpid())
-        progress_channel = prepare_progress_channel(
+        progress_policy = resolve_progress_policy(cfg)
+        interval_seconds = progress_policy["interval_seconds"]
+        progress_interval = canonical_interval_seconds(interval_seconds)
+        progress_path = prepare_progress_v3_channel(
             cfg,
             task,
             attempt,
-            wrapper_start_time_ticks=wrapper_start_time_ticks,
-            interval_seconds=progress_policy["interval_seconds"],
+            wrapper_start_time_ticks=_process_start_time_ticks(os.getpid()),
+            interval_seconds=interval_seconds,
         )
     except Exception:
         pass
-    if progress_channel is not None and progress_policy.get("diagnostic_reason"):
-        record_progress_diagnostic(cfg, attempt.attempt_id, progress_policy["diagnostic_reason"])
-
-    progress_v2_channel = None
-    progress_v3_channel = None
-    live_progress_enabled = False
-    if progress_channel is not None:
+    if progress_path is not None:
+        if diagnostic_reason := progress_policy.get("diagnostic_reason"):
+            record_progress_diagnostic(cfg, attempt.attempt_id, diagnostic_reason)
+        has_live_progress_detail = False
         try:
             # The executor records malformed or historical selection diagnostics;
             # a stalled optional Operation read must not delay the child launch.
-            live_progress_enabled = _read_live_progress_bounded(cfg, task_id)
+            has_live_progress_detail = _read_live_progress_bounded(cfg, task_id)
         except Exception:
             pass
-        if live_progress_enabled:
-            try:
-                progress_v2_channel = prepare_progress_v2_channel(
-                    cfg,
-                    task,
-                    attempt,
-                    wrapper_start_time_ticks=wrapper_start_time_ticks,
-                    interval_seconds=progress_channel.interval_seconds,
-                )
-            except Exception:
-                pass
-            try:
-                progress_v3_channel = prepare_progress_v3_channel(
-                    cfg,
-                    task,
-                    attempt,
-                    wrapper_start_time_ticks=wrapper_start_time_ticks,
-                    interval_seconds=progress_channel.interval_seconds,
-                )
-            except Exception:
-                pass
-
-    environment = os.environ.copy()
-    # Never let a nested submission inherit another Attempt's channel.
-    environment.pop("QEXP_PROGRESS_PATH", None)
-    environment.pop("QEXP_PROGRESS_V2_PATH", None)
-    environment.pop("QEXP_PROGRESS_V3_PATH", None)
-    environment.pop("QEXP_PROGRESS_FD", None)
-    environment.pop("QEXP_PROGRESS_INTERVAL_SECONDS", None)
-    if progress_channel is not None:
-        environment["QEXP_PROGRESS_PATH"] = progress_channel.path
-        if progress_channel.interval_seconds is not None:
-            environment["QEXP_PROGRESS_INTERVAL_SECONDS"] = canonical_interval_seconds(
-                progress_channel.interval_seconds
-            )
-        if progress_v2_channel is not None:
-            environment["QEXP_PROGRESS_V2_PATH"] = progress_v2_channel
-        if progress_v3_channel is not None:
-            environment["QEXP_PROGRESS_V3_PATH"] = progress_v3_channel
+        environment["QEXP_PROGRESS_V3_PATH"] = progress_path
+        environment["QEXP_PROGRESS_INTERVAL_SECONDS"] = progress_interval
+        environment["QEXP_PROGRESS_DETAIL"] = "1" if has_live_progress_detail else "0"
     if task.spec.is_cpu_only:
         environment["CUDA_VISIBLE_DEVICES"] = ""
     elif attempt.assigned_gpus:

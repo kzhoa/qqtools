@@ -1,4 +1,4 @@
-"""One source offer fans out to independent bounded channels."""
+"""Canonical progress reporting and retired mailbox isolation."""
 
 import time
 
@@ -35,18 +35,18 @@ def channels(tmp_path, monkeypatch, versions=(1, 2, 3)):
     return paths
 
 
-def test_one_offer_shared_identity_independent_payloads(tmp_path, monkeypatch):
+def test_one_offer_writes_only_the_canonical_mailbox(tmp_path, monkeypatch):
     paths = channels(tmp_path, monkeypatch)
     counter = progress.Counter(current=33574, total=42000, unit="step", label="Training")
     assert progress.update(
         stage="validation", current=184, total=256, unit="batch", metrics={"loss": 0.3}, overall=counter
     )
     progress.flush(timeout=1)
-    values = {v: read_advisory_snapshot(p) for v, p in paths.items()}
-    assert len({item["update_id"] for item in values.values()}) == 1
-    assert values[3]["activity"] == {k: values[1][k] for k in ("stage", "current", "total", "unit", "message")}
-    assert values[3]["overall"] == {"current": 33574, "total": 42000, "unit": "step", "label": "Training"}
-    assert "overall" not in values[1] and "overall" not in values[2]
+    assert not paths[1].exists() and not paths[2].exists()
+    value = read_advisory_snapshot(paths[3])
+    assert value["activity"] == {"stage": "validation", "current": 184, "total": 256, "unit": "batch", "message": None}
+    assert value["metrics"] == {"loss": 0.3}
+    assert value["overall"] == {"current": 33574, "total": 42000, "unit": "step", "label": "Training"}
 
 
 @pytest.mark.parametrize("versions", [(1,), (1, 2), (3,), (1, 2, 3)])
@@ -57,14 +57,11 @@ def test_invalid_overall_rejects_before_any_channel_write(tmp_path, monkeypatch,
     assert not any(p.exists() for p in paths.values())
 
 
-def test_no_v3_accepts_valid_overall_and_keeps_old_flat_shape(tmp_path, monkeypatch):
+def test_retired_channels_alone_leave_reporter_inactive(tmp_path, monkeypatch):
     paths = channels(tmp_path, monkeypatch, (1, 2))
-    assert progress.update(
-        stage="epoch", current=0, total=4, unit="epoch", overall=progress.Counter(current=0, unit="epoch")
-    )
+    assert not progress.update(stage="epoch", current=0, total=4, unit="epoch")
     progress.flush(timeout=1)
-    assert read_advisory_snapshot(paths[1])["current"] == 0
-    assert "overall" not in read_advisory_snapshot(paths[2])
+    assert not any(path.exists() for path in paths.values())
 
 
 def test_omitting_overall_replaces_instead_of_retaining_counter(tmp_path, monkeypatch):
@@ -79,21 +76,16 @@ def test_omitting_overall_replaces_instead_of_retaining_counter(tmp_path, monkey
     assert read_advisory_snapshot(paths[3])["overall"] is None
 
 
-def test_failed_v3_channel_keeps_v1_v2_and_retry_source_id(tmp_path, monkeypatch):
+def test_basic_report_excludes_opt_in_fields(tmp_path, monkeypatch):
     paths = channels(tmp_path, monkeypatch)
-    broken = tmp_path / "missing" / "v3.json"
-    monkeypatch.setenv("QEXP_PROGRESS_V3_PATH", str(broken))
-    monkeypatch.setattr(progress, "_INITIAL_RETRY_DELAY_SECONDS", 0.01)
-    # OutputState defaults are frozen at definition; set the actual state's retry after first offer.
-    assert progress.update(stage="train", current=1, overall=progress.Counter(current=1, unit="step"))
-    deadline = time.monotonic() + 2
-    while not paths[2].exists() and time.monotonic() < deadline:
-        time.sleep(0.01)
-    assert read_advisory_snapshot(paths[1])["current"] == 1
-    assert read_advisory_snapshot(paths[2])["current"] == 1
-    broken.parent.mkdir()
+    monkeypatch.setenv("QEXP_PROGRESS_DETAIL", "0")
+    assert progress.update(
+        stage="train", current=2, metrics={"loss": 0.5}, overall=progress.Counter(current=2, unit="step")
+    )
     progress.flush(timeout=1)
-    assert read_advisory_snapshot(broken)["update_id"] == read_advisory_snapshot(paths[1])["update_id"]
+    value = read_advisory_snapshot(paths[3])
+    assert value["activity"]["current"] == 2
+    assert value["metrics"] == {} and value["overall"] is None
 
 
 def test_valid_input_no_channel_is_not_accepted():
@@ -103,7 +95,7 @@ def test_valid_input_no_channel_is_not_accepted():
 
 def test_metrics_only_offer_is_not_deduplicated_by_v3_writer(tmp_path):
     path = tmp_path / "v3.json"
-    reporter = progress._Reporter(path_v3=path, interval_seconds=1)
+    reporter = progress._Reporter(path, interval_seconds=1)
     try:
         assert reporter.update(stage="train", metrics={"loss": 0.8})
         deadline = time.monotonic() + 2

@@ -1,0 +1,405 @@
+"""Bounded terminal responsibility cleanup and explicit local Project drain."""
+
+from __future__ import annotations
+
+import json
+import logging
+import math
+import re
+import shlex
+import stat
+import subprocess
+import sys
+import time
+from collections.abc import Callable
+from dataclasses import replace
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from .agent.drain_inspection import inspect_local_drain
+from .migration_inspection import RECORD_ERRORS
+from .runtime.authority_scan import is_path_present, validate_evidence_path
+from .runtime.directory_capture import directory_stream
+from .runtime.locks import exclusive, schema_writer_lock
+from .runtime.paths import local_paths
+from .runtime.responsibility import responsibility_root
+from .runtime.responsibility_cleanup import FLAT_EVIDENCE, complete_cleanup
+from .runtime.responsibility_evidence import RECORD_KEYS
+from .runtime.responsibility_store import BUCKETS, MAX_COUNTER, DurableIO, Ledger
+from .runtime.store import atomic_replace, fenced_mutations, read_json, read_json_limited
+
+if TYPE_CHECKING:
+    from .agent.bindings import ProjectBinding
+    from .agent.context import MachineRuntime
+
+_LOG = logging.getLogger(__name__)
+DRAIN_DIAGNOSTIC = "terminal-cleanup-warning.json"
+DRAIN_DIAGNOSTIC_BYTES = 8192
+_CURSOR_BYTES = 8192
+_EVIDENCE_SLICE_SIZE = 4
+_EVIDENCE_LANES = (*FLAT_EVIDENCE, "termination_decisions")
+_BUCKET_KEYS = frozenset(str(bucket) for bucket in range(BUCKETS))
+
+
+def local_state(runtime: MachineRuntime, binding: ProjectBinding) -> dict[str, Any]:
+    return inspect_local_drain(runtime, binding.project_id, binding.shared_root, binding)
+
+
+def binding_label(observation: dict[str, Any]) -> str:
+    state = observation["state"]
+    return "disabled" if state == "drained" else state
+
+
+def _project_root(path: str | Path) -> Path:
+    root = Path(path).expanduser().absolute()
+    return root if root.name == ".qexp" else root / ".qexp"
+
+
+def _select_binding(runtime: MachineRuntime, root: Path) -> tuple[int, ProjectBinding]:
+    revision, bindings = runtime.load_registry_uncached()
+    matches = [item for item in bindings if item.shared_root == root]
+    if len(matches) != 1:
+        raise ValueError(f"Expected one existing local binding for {root}")
+    return revision, matches[0]
+
+
+def _binding(runtime: MachineRuntime, path: str | Path) -> ProjectBinding:
+    return _select_binding(runtime, _project_root(path))[1]
+
+
+def has_cleanup_debt(local_root: Path) -> bool:
+    """Check machine-local ledger headers and directory presence."""
+    root = responsibility_root(local_root)
+    try:
+        if is_path_present(root) and Ledger(root, is_observation=True).has_members(read_only=True):
+            return True
+        paths = local_paths(local_root)
+        for lane in _EVIDENCE_LANES:
+            try:
+                with directory_stream(paths[lane]) as advance:
+                    if advance()[0] is not None:
+                        return True
+            except FileNotFoundError:
+                continue
+        return False
+    except RECORD_ERRORS:
+        return True
+
+
+def _load_cursor(path: Path, instance: str, progress: dict[str, Any]) -> tuple[dict, dict]:
+    try:
+        if not validate_evidence_path(path, path.parent):
+            return {}, {}
+        saved = read_json_limited(path, max_bytes=_CURSOR_BYTES, record_type="Project drain cursor")
+        if (
+            not isinstance(saved.get("instance"), str)
+            or re.fullmatch(r"[0-9a-f]{32}", saved["instance"]) is None
+            or not isinstance(saved.get("positions"), dict)
+        ):
+            raise ValueError("invalid cursor record")
+        if saved["instance"] != instance:
+            return {}, {}
+        positions = saved["positions"]
+        for key, position in positions.items():
+            if key not in _BUCKET_KEYS or (
+                position is not None
+                and (
+                    not isinstance(position, dict)
+                    or position.get("instance") != instance
+                    or type(position.get("bucket")) is not int
+                    or position["bucket"] != int(key)
+                    or position.get("stage") is not None
+                    or type(position.get("before")) is not int
+                    or not 0 < position["before"] <= MAX_COUNTER
+                )
+            ):
+                raise ValueError(f"invalid position for bucket {key!r}")
+        evidence = saved.get("evidence", {})
+        if not isinstance(evidence, dict) or any(
+            key not in _EVIDENCE_LANES
+            or not isinstance(position, list)
+            or len(position) != 3
+            or any(type(value) is not int or value < 0 for value in position)
+            or position[2] > (1 << 63) - 1
+            for key, position in evidence.items()
+        ):
+            raise ValueError("invalid evidence cursor")
+        return positions, evidence
+    except FileNotFoundError:
+        return {}, {}
+    except RECORD_ERRORS as exc:
+        warning = f"Rebuilding Project drain cursor {path}: {exc}"
+        progress["warning"] = warning
+        _LOG.warning("%s", warning)
+        return {}, {}
+
+
+class _CleanupIO(DurableIO):
+    """Check operation authority after waiting for a ledger or evidence lock."""
+
+    def __init__(self, check_current: Callable[[], None]) -> None:
+        self.check_current = check_current
+
+    def replace(self, path: Path, value: dict, *, should_sync_directory: bool = True) -> None:
+        self.check_current()
+        super().replace(path, value, should_sync_directory=should_sync_directory)
+
+    def delete(self, path: Path, *, should_sync_directory: bool = True) -> None:
+        self.check_current()
+        super().delete(path, should_sync_directory=should_sync_directory)
+
+
+def _unindexed_entries(local_root: Path, ledger: Ledger, cursors: dict, progress: dict):
+    paths = local_paths(local_root)
+    for lane in _EVIDENCE_LANES:
+        directory = paths[lane]
+        try:
+            metadata = directory.lstat()
+            identity = [metadata.st_dev, metadata.st_ino]
+            saved = cursors.get(lane, [])
+            offset = saved[2] if saved[:2] == identity else 0
+            with directory_stream(directory, offset) as advance:
+                for _ in range(_EVIDENCE_SLICE_SIZE):
+                    name, next_offset = advance()
+                    if name is None:
+                        cursors.pop(lane, None)
+                        break
+                    cursors[lane] = [*identity, next_offset]
+                    path = directory / name
+                    try:
+                        if lane == "termination_decisions":
+                            if not stat.S_ISDIR(path.lstat().st_mode):
+                                continue
+                            attempt_id, record = name, {}
+                        elif path.suffix == ".json" and validate_evidence_path(path, local_root):
+                            attempt_id = path.stem
+                            if ledger.find(attempt_id) is not None:
+                                continue
+                            record = read_json_limited(path, max_bytes=64 * 1024, record_type="local Attempt evidence")[
+                                RECORD_KEYS[lane]
+                            ]
+                        else:
+                            continue
+                        if lane == "termination_decisions" and ledger.find(attempt_id) is not None:
+                            continue
+                        yield {"stage": "active", "identity": attempt_id, "payload": record}
+                    except (FileNotFoundError, KeyError):
+                        continue
+                    except RECORD_ERRORS as exc:
+                        progress.setdefault("error", f"Evidence {path}: {exc}")
+        except FileNotFoundError:
+            cursors.pop(lane, None)
+        except RECORD_ERRORS as exc:
+            progress.setdefault("error", f"Evidence directory {directory}: {exc}")
+
+
+def cleanup_pass(
+    runtime: MachineRuntime,
+    binding: ProjectBinding,
+    *,
+    before_mutation: Callable[[], None] | None = None,
+    allow_enabled: bool = False,
+    registry_revision: int | None = None,
+) -> dict[str, Any]:
+    """Service one reverse ledger slice per bucket under the exact binding fence."""
+    from .authority import AuthoritySupervisor
+
+    local_root = runtime.project_paths(binding.project_id)["root"]
+    progress = {"examined": 0, "retired": 0, "remaining": "unexamined"}
+    if not has_cleanup_debt(local_root):
+        return progress
+    ledger_root = responsibility_root(local_root)
+
+    def check_current() -> None:
+        revision, bindings = runtime.load_registry_snapshot()
+        if (
+            (registry_revision is not None and revision != registry_revision)
+            or binding not in bindings
+            or (binding.enabled and not allow_enabled)
+        ):
+            raise ValueError("Project binding changed during drain")
+        if before_mutation is not None:
+            before_mutation()
+
+    with runtime.binding_commit_guard(binding, blocking=False) as acquired:
+        if not acquired:
+            return progress
+        check_current()
+        cfg = replace(binding.root_config(), runtime_root=local_root)
+        if cfg.shared_root != binding.shared_root:
+            raise ValueError("Project root changed")
+        with schema_writer_lock(cfg), runtime._registration_guard(cfg), fenced_mutations(local_root, check_current):
+            check_current()
+            identity = read_json(cfg.shared_root / "project/identity.json")["project"]
+            if identity.get("project_id") != binding.project_id or identity.get("shared_root") != str(cfg.shared_root):
+                raise ValueError("Project identity changed")
+            ownership = runtime.registration_status(binding)
+            if ownership["state"] not in {"eligible", "expired"}:
+                raise ValueError(
+                    f"Registration ownership is {ownership['state']}; inspect the current owner before recovery"
+                )
+            if not ownership["write_eligible"]:
+                raise ValueError(
+                    "Current registration cannot publish. Check same-owner registration with "
+                    + shlex.join(
+                        [
+                            "qexp",
+                            "--machine-runtime-root",
+                            str(runtime.root),
+                            "project",
+                            "register",
+                            str(binding.shared_root),
+                            "--machine",
+                            binding.machine_name,
+                        ]
+                    )
+                )
+
+            if not is_path_present(ledger_root):
+                with exclusive(local_root / "locks/responsibility-initialize.lock"):
+                    check_current()
+                    Ledger.open_or_create(ledger_root)
+            ledger = Ledger(ledger_root, io=_CleanupIO(check_current))
+            cursor_path = local_root / "bridge-drain-cursor.json"
+            positions, evidence = _load_cursor(cursor_path, ledger.instance, progress)
+            supervisor = AuthoritySupervisor(cfg, reservation_runtime_root=runtime.root)
+            try:
+                for bucket in range(BUCKETS):
+                    check_current()
+                    try:
+                        entries, following = ledger.service_page(bucket, positions.get(str(bucket)), limit=1)
+                        positions[str(bucket)] = following
+                        for entry in entries:
+                            progress["examined"] += 1
+                            request = supervisor.drain_cleanup_request(entry)
+                            if request is not None and complete_cleanup(ledger, local_root, request):
+                                progress["retired"] += 1
+                    except RECORD_ERRORS as exc:
+                        progress.setdefault("error", f"Ledger bucket {bucket}: {exc}")
+                for entry in _unindexed_entries(local_root, ledger, evidence, progress):
+                    check_current()
+                    progress["examined"] += 1
+                    try:
+                        request = supervisor.drain_cleanup_request(entry)
+                        if request is not None and complete_cleanup(ledger, local_root, request):
+                            progress["retired"] += 1
+                    except RECORD_ERRORS as exc:
+                        progress.setdefault("error", f"Attempt {entry['identity']}: {exc}")
+            finally:
+                supervisor.close()
+            atomic_replace(cursor_path, {"instance": ledger.instance, "positions": positions, "evidence": evidence})
+    return progress
+
+
+def _initial_result(runtime: MachineRuntime, root: Path) -> dict[str, Any]:
+    return {
+        "action": "project_drain",
+        "runtime_root": str(runtime.root),
+        "shared_root": str(root),
+        "inspection_complete": False,
+        "cleanup": {"examined": 0, "retired": 0, "remaining": "unexamined"},
+    }
+
+
+def drain(runtime: MachineRuntime, path: str | Path, wait: bool, timeout: float) -> tuple[dict[str, Any], int]:
+    """Bound the complete local inspection and terminal cleanup in an isolated process."""
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("--timeout must be positive and finite")
+    root = _project_root(path)
+    deadline = time.monotonic() + timeout
+    command = [
+        sys.executable,
+        "-m",
+        __package__ + ".project_drain",
+        str(runtime.root),
+        str(root),
+        "wait" if wait else "once",
+        str(deadline),
+    ]
+    worker = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        stdout, stderr = worker.communicate(timeout=max(0, deadline - time.monotonic()))
+    except BaseException as exc:
+        # Killed children stuck in storage can take an unbounded time to exit.
+        worker.kill()
+        worker.poll()
+        if isinstance(exc, subprocess.TimeoutExpired):
+            result = _initial_result(runtime, root)
+            result.update(state="unavailable", reason="Timed out inspecting or cleaning local drain evidence")
+            return result, 2
+        raise
+    finally:
+        worker.stdout.close()
+        worker.stderr.close()
+    if worker.returncode:
+        raise ValueError(stderr.strip() or "Drain worker failed")
+    result, code = json.loads(stdout)
+    return result, code
+
+
+def _drain_local(runtime: MachineRuntime, root: Path, wait: bool, deadline: float) -> tuple[dict[str, Any], int]:
+    result = _initial_result(runtime, root)
+    progress = result["cleanup"]
+    try:
+        revision, binding = _select_binding(runtime, root)
+
+        def observe() -> str:
+            observation = local_state(runtime, binding)
+            if _select_binding(runtime, root) != (revision, binding):
+                raise ValueError("Project binding changed during drain")
+            result.update(observation)
+            return observation["state"]
+
+        should_service = True
+        while True:
+            state = observe()
+            if binding.enabled:
+                result["reason"] = "Close admission first with " + shlex.join(
+                    ["qexp", "--machine-runtime-root", str(runtime.root), "project", "disable", str(root)]
+                )
+                return result, 1
+            if state == "drained":
+                progress["remaining"] = "none"
+                return result, 0
+            if not should_service or time.monotonic() >= deadline:
+                break
+            if state == "unavailable" and not has_cleanup_debt(runtime.project_paths(binding.project_id)["root"]):
+                return result, 1
+            counts = cleanup_pass(runtime, binding, registry_revision=revision)
+            for key in ("examined", "retired"):
+                progress[key] += counts[key]
+            if warning := counts.get("warning"):
+                progress["warning"] = warning
+            if error := counts.get("error"):
+                raise ValueError(error)
+            should_service = wait
+            if wait and not counts["retired"]:
+                time.sleep(min(0.25, max(0, deadline - time.monotonic())))
+    except RECORD_ERRORS as exc:
+        result.update(state="unavailable", inspection_complete=False, reason=str(exc))
+        progress["remaining"] = "blocked"
+        return result, 1
+    if result["state"] == "unavailable":
+        return result, 1
+    progress["remaining"] = "known"
+    result["reason"] = "Drain pending. Keep the agent supervising owned work."
+    return result, 2
+
+
+def main() -> int:
+    from .agent.context import MachineRuntime
+
+    try:
+        runtime_arg, path, mode, deadline = sys.argv[1:]
+        if mode not in {"wait", "once"}:
+            raise ValueError("Invalid Project drain mode")
+        runtime = MachineRuntime(Path(runtime_arg))
+        print(json.dumps(_drain_local(runtime, _project_root(path), mode == "wait", float(deadline))))
+    except RECORD_ERRORS as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

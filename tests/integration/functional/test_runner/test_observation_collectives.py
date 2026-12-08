@@ -55,7 +55,7 @@ def _rank_run(rank: int, directory: str, modes: tuple[str, ...]) -> None:
         for with_builtins in (False, True):
             for mode in modes:
                 torch.manual_seed(1234 + rank)
-                os.environ.pop("QEXP_PROGRESS_V2_PATH", None)
+                os.environ.pop("QEXP_PROGRESS_DETAIL", None)
                 model = SimpleModel()
                 calls.clear()
                 observers = ObserverBindings()
@@ -69,10 +69,9 @@ def _rank_run(rank: int, directory: str, modes: tuple[str, ...]) -> None:
                     observers.bind("evaluation_started", tracker.on_eval_start)
                     observers.bind("evaluation_committed", tracker.on_eval_end)
                 if rank == 0 and mode != "disabled":
-                    if mode in {"qexp", "qexp_v2"}:
-                        os.environ["QEXP_PROGRESS_PATH"] = str(root / "progress.json")
-                        if mode == "qexp_v2":
-                            os.environ["QEXP_PROGRESS_V2_PATH"] = str(root / "progress-v2.json")
+                    if mode in {"qexp", "qexp_detail"}:
+                        os.environ["QEXP_PROGRESS_V3_PATH"] = str(root / "progress.json")
+                        os.environ["QEXP_PROGRESS_DETAIL"] = "1" if mode == "qexp_detail" else "0"
                         factories = (qexp_progress_factory,)
                     elif mode == "factory_failure":
 
@@ -131,7 +130,7 @@ def _rank_run(rank: int, directory: str, modes: tuple[str, ...]) -> None:
     "modes",
     [
         ("disabled", "qexp", "factory_failure", "callback_failure"),
-        ("disabled", "qexp_v2"),
+        ("disabled", "qexp_detail"),
     ],
     ids=("existing-plugins", "qexp-v2"),
 )

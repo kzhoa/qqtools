@@ -12,7 +12,7 @@ from qqtools.plugins.qexp.authority import AuthoritySupervisor
 from qqtools.plugins.qexp.observer import inspect_task
 from qqtools.plugins.qexp.runner import run_attempt
 from qqtools.plugins.qexp.runtime.paths import attempt_path
-from qqtools.plugins.qexp.runtime.progress import ProgressProjector
+from qqtools.plugins.qexp.runtime.progress_v3 import ProgressV3Projector
 from qqtools.plugins.qexp.runtime.resources.cpu_lane import set_cpu_lane_capacity
 from qqtools.plugins.qexp.runtime.store import read_json
 from qqtools.plugins.qexp.scheduler import authorize_launch, claim_task
@@ -86,11 +86,13 @@ def test_unchanged_qpipeline_command_reaches_task_show_progress(tmp_path, monkey
         == 0
     )
     AuthoritySupervisor(cfg).tick()
-    projector = ProgressProjector(cfg, registration_generation="test-generation")
+    projector = ProgressV3Projector(cfg, registration_generation="test-generation")
     projector.tick()
     projector.close()
     view = inspect_task(cfg, task.task_id)
 
-    assert view["progress"]["observation_state"] == "available"
-    assert view["progress"]["progress"]["stage"] == "train"
-    assert "Epoch 1" in view["progress"]["progress"]["message"]
+    assert view["selected_progress_protocol_version"] == 3
+    assert view["progress_scoped"]["observation_state"] == "available"
+    activity = view["progress_scoped"]["progress"]["activity"]
+    assert activity["stage"] == "train"
+    assert "Epoch 1" in activity["message"]

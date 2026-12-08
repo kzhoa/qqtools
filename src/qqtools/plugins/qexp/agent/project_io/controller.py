@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import os
 import re
@@ -21,6 +22,7 @@ from typing import Any, Iterator
 from weakref import finalize
 
 from ...config_types import RootConfig
+from ...project_drain import DRAIN_DIAGNOSTIC, DRAIN_DIAGNOSTIC_BYTES, has_cleanup_debt
 from ...runtime.authority_scan import validate_evidence_path
 from ...runtime.paths import local_paths, machine_project_paths
 from ...runtime.records import utc_now, validate_identifier
@@ -78,6 +80,7 @@ from .scheduling.rotation import BindingRotation
 _INITIAL_BACKOFF_SECONDS = 5.0
 _MAX_BACKOFF_SECONDS = 300.0
 _RECOVERY_WAIT_RETRY_SECONDS = 1.0
+_TERMINAL_CLEANUP_PROBE_SECONDS = 30.0
 _PRELAUNCH_RESERVATION_RECHECK_SECONDS = 15.0
 _MAX_RETAINED_SCHEDULER_INTENTS = 64
 _MAX_RETAINED_RESERVATION_RECONCILIATIONS = 256
@@ -358,6 +361,7 @@ class ProjectIOController:
         self._upgrade_probe_required: set[ValidationIdentity] = set()
         self._upgrade_status: dict[ValidationIdentity, Mapping[str, Any]] = {}
         self._upgrade_due: dict[ValidationIdentity, float] = {}
+        self._terminal_cleanup_due: dict[ValidationIdentity, float | None] = {}
         self._submission_cursors: dict[ValidationIdentity, Mapping[str, Any]] = {}
         self._submission_due: dict[ValidationIdentity, float] = {}
         self._observation_due: dict[ValidationIdentity, float] = {}
@@ -589,6 +593,7 @@ class ProjectIOController:
         }
         self._upgrade_status = {key: value for key, value in self._upgrade_status.items() if key in current}
         self._upgrade_due = {key: value for key, value in self._upgrade_due.items() if key in current}
+        self._terminal_cleanup_due = {key: value for key, value in self._terminal_cleanup_due.items() if key in current}
 
         self._upgrade_probe_required.intersection_update(current)
         owners = {self._request_identity(request).request_owner for request in unresolved}
@@ -624,6 +629,20 @@ class ProjectIOController:
                 continue
             owners.discard(identity.request_owner)
             self._started_requests.discard(request.request_id)
+            diagnostic_path = machine_project_paths(self.runtime.root, identity.project_id)["root"] / DRAIN_DIAGNOSTIC
+            try:
+                if validate_evidence_path(diagnostic_path, diagnostic_path.parent):
+                    diagnostic = read_json_limited(
+                        diagnostic_path, max_bytes=DRAIN_DIAGNOSTIC_BYTES, record_type="Project drain warning"
+                    )
+                    if diagnostic.get("request_id") == request.request_id and isinstance(
+                        diagnostic.get("warning"), str
+                    ):
+                        logging.getLogger(__name__).warning(
+                            "Project %s terminal evidence cleanup: %s", identity.project_id, diagnostic["warning"]
+                        )
+            except (OSError, ValueError):
+                pass
             if consumed.status == "completed":
                 self._upgrade_status[identity] = consumed.evidence
                 self._service_backoff.pop(key, None)
@@ -676,6 +695,7 @@ class ProjectIOController:
         }
         self.runtime.upgrade_discovery_complete = not unknown
         self.runtime.upgrade_registry_revision = registry_revision
+        now = self._monotonic()
         for identity, binding in current.items():
             evidence = self._upgrade_status.get(identity)
             if (
@@ -685,18 +705,28 @@ class ProjectIOController:
                 and identity not in self._upgrade_probe_required
             ):
                 continue
-            if (evidence is not None and not evidence["pending"]) or self._upgrade_due.get(
-                identity, 0.0
-            ) > self._monotonic():
+            if self._upgrade_due.get(identity, 0.0) > now:
                 continue
             key = (identity, "upgrade_service", "upgrade", "advance")
             if not self._service_retry_is_due(key):
                 continue
+            is_settled = evidence is not None and not evidence["pending"]
+            if is_settled:
+                cleanup_due = self._terminal_cleanup_due.get(identity, 0.0)
+                if cleanup_due is not None:
+                    if cleanup_due > now:
+                        continue
+                    if not has_cleanup_debt(machine_project_paths(self.runtime.root, binding.project_id)["root"]):
+                        self._terminal_cleanup_due[identity] = now + _TERMINAL_CLEANUP_PROBE_SECONDS
+                        continue
+                    # Keep offering known debt until the admission action runs.
+                    self._terminal_cleanup_due[identity] = None
             self._offer_new_request(
                 identity,
                 "upgrade_service",
                 partial(self._prepare_upgrade_request, binding, registry_revision, key),
                 "upgrade",
+                is_settled_recheck=is_settled,
             )
 
     def upgrade_wait_detail(self, binding: ProjectBinding, revision: int) -> dict[str, Any] | None:
@@ -716,6 +746,7 @@ class ProjectIOController:
         registry_revision: int,
         key: tuple[ValidationIdentity, str, str, str],
     ) -> None:
+        self._terminal_cleanup_due[key[0]] = self._monotonic() + _TERMINAL_CLEANUP_PROBE_SECONDS
         try:
             request = self.executor.prepare_upgrade_service(binding, registry_revision)
         except (OSError, RuntimeError, ValueError):

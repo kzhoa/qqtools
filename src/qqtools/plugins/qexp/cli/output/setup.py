@@ -91,6 +91,31 @@ def _render_machine_init(result: Mapping[str, Any], presentation: Mapping[str, o
 def _render_project_operation(result: Mapping[str, Any], _presentation: Mapping[str, object]) -> str:
     action = str(result.get("action") or "project operation")
     details = bool(_presentation.get("details", False))
+    if action == "project_drain":
+        cleanup = result["cleanup"]
+        counts = result.get("counts", {})
+        remaining = ", ".join(f"{kind.replace('_', ' ')} {count}" for kind, count in counts.items() if count)
+        examples = [
+            f"{kind.replace('_', ' ')} {identity}"
+            for kind, items in result.get("examples", {}).items()
+            for item in items
+            if (identity := (item.get("reservation_id") or item.get("attempt_id")) if isinstance(item, dict) else item)
+        ]
+        return _operation(
+            "Project drain",
+            result["state"],
+            (
+                ("Project", result["shared_root"]),
+                ("Machine", result.get("machine")),
+                ("Outstanding", remaining or None),
+                ("Examples", ", ".join(examples) or None),
+                ("Examined", cleanup["examined"]),
+                ("Retired", cleanup["retired"]),
+                ("Reason", result.get("reason")),
+                ("Warning", cleanup.get("warning")),
+                ("Inspection errors", "\n".join(result.get("errors", [])) or None),
+            ),
+        )
     if action == "machine_retirement":
         return _operation(
             "Machine retirement",

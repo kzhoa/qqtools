@@ -256,7 +256,8 @@ def test_combined_enrichment_read_budget_counts_all_sources(cfg, monkeypatch, sh
         cfg, tasks, [observer._task_view(t) for t in tasks], ("task", "location", "activity", "overall-progress")
     )
     unique = 1 if shared else 3
-    assert counts == {"policy": unique, "attempt": 3, "snapshot": 3 if disabled else 9, "registration": 2, "task": 3}
+    # Basic Attempts can publish v3 now, and outgoing basic Attempts still use v1.
+    assert counts == {"policy": unique, "attempt": 3, "snapshot": 6 if disabled else 9, "registration": 2, "task": 3}
     assert sum(counts.values()) <= 7 * len(tasks) + unique
     assert all(r["location"]["assigned_gpus"] == [0, 2] for r in rows)
     assert len({r["observation_time"] for r in rows}) == 1

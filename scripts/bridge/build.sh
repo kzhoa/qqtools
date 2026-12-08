@@ -12,7 +12,7 @@ fi
 git -C "$repo" archive 28d60b67a7d62dccf671491e07f5936bae616e60 "${sources[@]}" | tar -x -C "$stage"
 git -C "$stage" apply "$repo/scripts/bridge/schema6.patch"
 qexp=src/qqtools/plugins/qexp
-for source in agent/drain_inspection.py offline_records.py offline_inventory.py migration_inspection.py runtime/supersession.py runtime/worker_lock_wait.py; do
+for source in agent/drain_inspection.py project_drain.py offline_records.py offline_inventory.py migration_inspection.py runtime/responsibility_evidence.py runtime/supersession.py runtime/worker_lock_wait.py; do
     cp "$repo/$qexp/$source" "$stage/$qexp/$source"
 done
 cp "$repo/scripts/bridge/bridge_maintenance.py" "$stage/$qexp/"

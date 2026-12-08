@@ -73,7 +73,7 @@ def test_broken_isatty_is_noninteractive(monkeypatch):
 
 
 def _observer(monkeypatch, *, rank=0, max_steps=15000, max_epochs=10):
-    monkeypatch.setenv("QEXP_PROGRESS_PATH", "/unused")
+    monkeypatch.setenv("QEXP_PROGRESS_V3_PATH", "/unused")
     return qexp_progress.qexp_progress_factory(
         ObservationContext(rank=rank, max_steps=max_steps, max_epochs=max_epochs)
     )
@@ -85,7 +85,7 @@ def test_nonzero_rank_does_not_create_plugin(monkeypatch, rank):
 
 
 def test_adapter_absent_outside_qexp(monkeypatch):
-    monkeypatch.delenv("QEXP_PROGRESS_PATH", raising=False)
+    monkeypatch.delenv("QEXP_PROGRESS_V3_PATH", raising=False)
     assert qexp_progress.qexp_progress_factory(ObservationContext(rank=0, max_steps=10, max_epochs=2)) is None
 
 
@@ -179,7 +179,7 @@ def test_fact_adapter_preserves_training_and_loader_local_evaluation(monkeypatch
 
 
 def test_selected_adapter_emits_only_already_computed_cpu_metrics(monkeypatch):
-    monkeypatch.setenv("QEXP_PROGRESS_V2_PATH", "/unused-v2")
+    monkeypatch.setenv("QEXP_PROGRESS_DETAIL", "1")
     sink = Sink()
     monkeypatch.setattr(progress_api, "_offer_managed_progress", sink.offer)
     observer = _observer(monkeypatch)
@@ -202,7 +202,7 @@ def test_selected_adapter_emits_only_already_computed_cpu_metrics(monkeypatch):
 
 
 def test_selected_adapter_preserves_bounded_source_omission_count(monkeypatch):
-    monkeypatch.setenv("QEXP_PROGRESS_V2_PATH", "/unused-v2")
+    monkeypatch.setenv("QEXP_PROGRESS_DETAIL", "1")
     sink = Sink()
     monkeypatch.setattr(progress_api, "_offer_managed_progress", sink.offer)
     observer = _observer(monkeypatch)

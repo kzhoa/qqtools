@@ -5129,8 +5129,12 @@ and terminal samples share enrichment within a snapshot.
 
 ## Scoped progress v3 and bounded list observations
 
-Progress v3 is an independent advisory channel enabled by frozen live-progress
-selection. It uses QEXP_PROGRESS_V3_PATH, local progress/<attempt>/latest-v3.json,
+Progress v3 is the canonical advisory writer for new Attempts. Frozen
+live-progress selection controls detailed authorization and rendering. Basic
+overall progress uses v3 even when detail is disabled. Existing v1 and v2
+channels remain readable during the machine-rolling transition
+(QQTOOLS-COMPAT-0031). An outgoing viewer may omit basic progress from a new
+v3-only Attempt. The writer uses QEXP_PROGRESS_V3_PATH, local progress/<attempt>/latest-v3.json,
 progress-v3-contexts/, progress-v3-observed/, shared progress-v3/<task>/<attempt>.json,
 and progress-coordinator/v3/<attempt>.json. No Task/Attempt schema changes.
 Context and snapshot envelopes retain exact v2 identity fields with version 3.
@@ -5529,7 +5533,7 @@ flags and no error. The established standard Attempt log wait retains its existi
 Census permission still requires the full Idle Job proof. Recovery still verifies its manifest
 and every participating machine. The on-demand agent stays resident for other pending probes.
 
-### Schema 6 maintenance drain and local lock diagnostics
+### Project maintenance drain and local lock diagnostics
 
 A disabled binding with owned work is `draining`. Local evidence inspection
 counts reservations in all four lanes, recovery evidence and ledger membership.
@@ -5539,8 +5543,10 @@ remaining local work. Daemon machine-only readiness requires verified empty
 inventory. On-demand startup retains its enabled-binding prerequisite.
 
 The isolated maintenance worker and explicit drain service retain a per-Project
-reverse traversal position for each ledger bucket. A retained Attempt yields
-its turn to later members across bounded calls. Cleanup uses current binding and
+reverse traversal position for each ledger bucket and directory positions
+for unindexed local evidence. A retained Attempt yields its turn to later
+entries across bounded calls. Isolated agent servicing and explicit
+`project drain` use the same cleanup proof. Cleanup uses current binding and
 registration ownership, quiescence, matching archived claims and terminal proof.
 Interrupted cleanup retains its durable evidence. An abandoned membership-blocked
 removal records the matching operation, keeps the worker draining, and replays
@@ -5551,3 +5557,16 @@ acquisitions in machine-local records. Agent status attributes a wait to the
 current worker request, PID, start identity and executor epoch, and reports the
 lock path and elapsed time. Holder identity is unknown. Release, process exit
 or replacement ends the live diagnosis.
+
+
+### Persistent Project I/O workers
+
+The agent prewarms one local worker and dispatches requests over a Unix
+sequenced-packet socket. The worker publishes the existing durable result and
+acknowledges the exact request only after it returns to its request boundary.
+The controller reuses the PID only after verifying a completed result, that
+acknowledgement, and the current executor epoch. Failures close the worker
+channel and retain the existing PID-absence reconciliation path. Machine-local
+slot locks survive a controller exit while the process holds them. The active
+and abandoned process budget is four workers, including outgoing one-shot
+processes with durable process records.

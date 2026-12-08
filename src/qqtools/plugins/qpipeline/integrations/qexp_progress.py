@@ -9,7 +9,7 @@ from itertools import islice
 from types import MappingProxyType
 from typing import Any
 
-from qqtools.qexp.progress import Counter
+from qqtools.qexp.progress import Counter, _detail_enabled
 
 from ..runner.contracts import (
     EpochCommittedFact,
@@ -182,7 +182,7 @@ class QexpProgressObserver:
 
     def __init__(self, progress_api: Any, context: ObservationContext) -> None:
         self._progress_api = progress_api
-        self._has_v2_channel = bool(os.environ.get("QEXP_PROGRESS_V2_PATH") or os.environ.get("QEXP_PROGRESS_V3_PATH"))
+        self._detail = _detail_enabled()
         self._max_epochs = _as_int(context.max_epochs)
         self._max_steps = _as_int(context.max_steps)
         self._last_committed_training_step: int | None = None
@@ -204,6 +204,8 @@ class QexpProgressObserver:
         return total
 
     def _overall_counter(self, step: object) -> Counter | None:
+        if not self._detail:
+            return None
         current = _as_int(step)
         if current is None:
             return None
@@ -230,7 +232,9 @@ class QexpProgressObserver:
             return
         step = context.global_step if context.global_step is not None else self._last_committed_training_step
         metrics_kwargs = (
-            {"metrics": metrics, "_metrics_source_count": metrics_source_count} if self._has_v2_channel else {}
+            {"metrics": metrics, "_metrics_source_count": metrics_source_count}
+            if metrics_source_count is not None
+            else {}
         )
         self._progress_api._offer_managed_progress(
             stage="train",
@@ -289,7 +293,7 @@ class QexpProgressObserver:
     def on_train_boundary(self, fact: object) -> None:
         if type(fact) is not TrainBoundaryCommittedFact:
             return
-        metrics, source_count = _progress_metrics(fact.batch_metrics, fact.lr) if self._has_v2_channel else (None, None)
+        metrics, source_count = _progress_metrics(fact.batch_metrics, fact.lr) if self._detail else (None, None)
         global_step = _as_int(fact.global_step)
         if global_step is not None:
             self._last_committed_training_step = global_step
@@ -304,7 +308,7 @@ class QexpProgressObserver:
     def on_epoch_committed(self, fact: object) -> None:
         if type(fact) is not EpochCommittedFact:
             return
-        metrics, source_count = _progress_metrics(fact.epoch_metrics) if self._has_v2_channel else (None, None)
+        metrics, source_count = _progress_metrics(fact.epoch_metrics) if self._detail else (None, None)
         completed_epoch = _as_position(fact.completed_epoch)
         if completed_epoch is None and self._training_context is not None:
             completed_epoch = self._training_context.epoch
@@ -381,13 +385,7 @@ class QexpProgressObserver:
 
 def qexp_progress_factory(context: ObservationContext) -> QexpProgressObserver | None:
     """Create the connector only for a configured primary-rank progress channel."""
-    if (
-        not any(
-            os.environ.get(name) for name in ("QEXP_PROGRESS_PATH", "QEXP_PROGRESS_V2_PATH", "QEXP_PROGRESS_V3_PATH")
-        )
-        or type(context.rank) is not int
-        or context.rank != 0
-    ):
+    if not os.environ.get("QEXP_PROGRESS_V3_PATH") or type(context.rank) is not int or context.rank != 0:
         return None
     from qqtools.qexp import progress as progress_api
 
