@@ -1048,7 +1048,13 @@ class MachineRuntime:
         blockers: list[str] = []
         for name in ("provisional", "active", "cpu_provisional", "cpu_active"):
             for path in iter_evidence_files(self.paths[name], recursive=True):
-                reservation = read_json(path).get("reservation")
+                try:
+                    record = read_json(path)
+                except RecursionError:
+                    # The JSON decoder rejects records deeper than its nesting limit.
+                    blockers.append(f"reservation_unavailable:{path.stem}")
+                    continue
+                reservation = record.get("reservation")
                 if (
                     path.parent != self.paths[name]
                     or not isinstance(reservation, dict)

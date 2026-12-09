@@ -310,7 +310,14 @@ def test_agent_status_rejects_inconsistent_project_io_isolation(
         render(CliOutput(OutputKind.AGENT_STATUS, payload), "json")
 
 
-def test_agent_status_groups_diagnostics_for_human_scanning() -> None:
+@pytest.mark.parametrize(
+    ("scheduler_reason", "explanation"),
+    [
+        ("probe_data_unavailable", "Probe data unavailable."),
+        ("publication_budget_exhausted", "The scheduler diagnostic publication budget was exhausted."),
+    ],
+)
+def test_agent_status_groups_diagnostics_for_human_scanning(scheduler_reason: str, explanation: str) -> None:
     payload = {
         "action": "status",
         "machine_runtime_root": "/machine-runtime",
@@ -343,7 +350,7 @@ def test_agent_status_groups_diagnostics_for_human_scanning() -> None:
             "status": "available",
             "coverage": "incomplete",
             "truncated": False,
-            "reason": "probe_data_unavailable",
+            "reason": scheduler_reason,
             "observed_at": "2026-10-05T01:42:07Z",
             "active_count": 0,
         },
@@ -417,7 +424,7 @@ def test_agent_status_groups_diagnostics_for_human_scanning() -> None:
     for field in ("project-b", "generation-b", "OSError", "2026-10-05T01:42:22Z", "ValueError"):
         assert field in rendered
     assert "Scheduler diagnostic coverage is incomplete." in rendered
-    assert "Probe data unavailable." in rendered
+    assert explanation in rendered
     assert rendered.count("qexp --machine-runtime-root /machine-runtime agent diagnostics active") == 1
     assert "agent restart" not in rendered
     assert "Capture health" not in rendered

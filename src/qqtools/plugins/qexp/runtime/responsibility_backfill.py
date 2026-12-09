@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     from .responsibility_process_capture import RunnerProcessCapture
 
 FORMAT = "qexp-local-responsibility-backfill-v1"
+LOCAL_BACKFILL_FILE = "responsibility-backfill.json"
 LANES = tuple(RECORD_KEYS)
 BATCH_SIZE = 64
 STATE_BYTES = 1024 * 1024
@@ -249,7 +250,7 @@ class ResponsibilityBackfill:
             if checkpoint.legacy_source is not None:
                 self.sources.append(checkpoint.legacy_source)
         self.total_lanes = len(LANES) * len(self.sources)
-        filename = "responsibility-backfill.json" if process_capture is None else "responsibility-capture-backfill.json"
+        filename = LOCAL_BACKFILL_FILE if process_capture is None else "responsibility-capture-backfill.json"
         self.path = self.runtime_root / filename
         self._entries: Generator[Path | None, None, None] | None = None
         self._cursor_key: tuple[str, int] | None = None

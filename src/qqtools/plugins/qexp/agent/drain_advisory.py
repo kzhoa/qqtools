@@ -3,12 +3,13 @@
 from collections.abc import Callable
 from contextlib import ExitStack
 from pathlib import Path
+from stat import S_ISREG
 
 from ..runtime.authority_scan import is_path_present
 from ..runtime.locks import exclusive
 from ..runtime.paths import local_paths
 from ..runtime.responsibility import responsibility_root
-from ..runtime.responsibility_backfill import require_completed_local_backfill
+from ..runtime.responsibility_backfill import LOCAL_BACKFILL_FILE, require_completed_local_backfill
 from ..runtime.responsibility_capture import CAPTURE_FILE, capture_cleanup_guard, cleanup_runtime_guard
 from ..runtime.responsibility_cleanup import FLAT_EVIDENCE, FencedCleanupIO, evidence_write_guard
 from ..runtime.responsibility_completion import (
@@ -84,10 +85,15 @@ def retire_advisory_membership(
             target / COMPLETION_FILE,
             target / CAPTURE_FILE,
             target / "responsibility-capture-backfill.json",
+            target / LOCAL_BACKFILL_FILE,
             *((source / CAPTURE_FILE,) if source is not None else ()),
         ):
-            if is_path_present(path) and (path.resolve() != path or not path.is_file()):
-                raise Unavailable("control-plane membership cannot inspect redirected capture metadata")
+            try:
+                mode = path.lstat().st_mode
+            except FileNotFoundError:
+                continue
+            if not S_ISREG(mode):
+                raise Unavailable(f"control-plane membership requires regular capture metadata: {path.name}")
         proof = read_capture_completion(target)
         if proof is None and (source is not None or is_path_present(target / "responsibility-capture-backfill.json")):
             raise Unavailable("control-plane membership requires completed retained capture")

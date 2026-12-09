@@ -773,7 +773,10 @@ def test_generation_result_loss_after_source_effect_is_unknown_not_local_reset(c
         process_path.unlink(missing_ok=True)
 
 
-@pytest.mark.parametrize("mode", ["new_scan", "old_pending", "foreign_hold", "captured_writer", "local_release_replay"])
+@pytest.mark.parametrize(
+    "mode",
+    ["new_scan", "old_pending", "foreign_hold", "captured_writer", "local_release_replay", "redirected_backfill"],
+)
 def test_control_plane_diagnostic_capture_and_drain(case, mode, monkeypatch):
     from qqtools.plugins.qexp.agent import drain_advisory
     from qqtools.plugins.qexp.project_drain import cleanup_pass
@@ -820,6 +823,8 @@ def test_control_plane_diagnostic_capture_and_drain(case, mode, monkeypatch):
     if mode == "foreign_hold":
         hold_path = source / completion.CAPTURE_FILE
         atomic_replace(hold_path, {**read_json(hold_path), "capture_id": "0" * 32})
+    if mode == "redirected_backfill":
+        (target / "responsibility-backfill.json").symlink_to(capture.path)
     disabled = runtime.set_enabled(binding.project_id, False)
     if mode == "local_release_replay":
         with monkeypatch.context() as interrupted:
@@ -832,10 +837,15 @@ def test_control_plane_diagnostic_capture_and_drain(case, mode, monkeypatch):
     progress = cleanup_pass(runtime, disabled)
     assert progress["retired"] == int(mode == "old_pending")
     assert diagnostic.exists()
-    if mode in {"foreign_hold", "captured_writer"}:
+    if mode in {"foreign_hold", "captured_writer", "redirected_backfill"}:
         assert ledger.find("control-plane") is not None
         assert any("Advisory membership" in error for error in progress["errors"])
         assert (source / completion.CAPTURE_FILE).exists()
+        if mode == "redirected_backfill":
+            assert any(
+                "requires regular capture metadata: responsibility-backfill.json" in error
+                for error in progress["errors"]
+            )
     else:
         assert ledger.find("control-plane") is None
         assert completion.is_source_released(target, proof)

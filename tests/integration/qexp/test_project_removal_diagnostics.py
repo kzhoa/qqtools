@@ -3,6 +3,7 @@
 import errno
 import json
 import shlex
+import sys
 from itertools import count
 from pathlib import Path
 from types import SimpleNamespace
@@ -158,7 +159,19 @@ def test_interrupted_handoff_rechecks_diagnostic_after_restart(enrolled, monkeyp
 
 
 @pytest.mark.parametrize(
-    "kind", ["enabled", "malformed", "ledger", "gpu", "cpu", "capture", "migration", "completion", "runtime_busy"]
+    "kind",
+    [
+        "enabled",
+        "malformed",
+        "ledger",
+        "gpu",
+        "cpu",
+        "reservation_depth",
+        "capture",
+        "migration",
+        "completion",
+        "runtime_busy",
+    ],
 )
 def test_remove_refusal_has_scoped_remediation(enrolled, capsys, monkeypatch, kind):
     runtime, project = enrolled
@@ -181,6 +194,9 @@ def test_remove_refusal_has_scoped_remediation(enrolled, capsys, monkeypatch, ki
                 runtime.paths[lane] / f"{reservation_id}.json",
                 {"reservation": {"project_id": binding.project_id, "reservation_id": reservation_id}},
             )
+    if kind == "reservation_depth":
+        depth = sys.getrecursionlimit()
+        (runtime.paths["active"] / "deep.json").write_text('{"reservation":' + "[" * depth + "0" + "]" * depth + "}")
     if kind == "migration":
         atomic_replace(runtime.migration_path(binding.project_id), {"migration": {"legacy_runtime_root": "relative"}})
     if kind == "completion":
@@ -203,6 +219,7 @@ def test_remove_refusal_has_scoped_remediation(enrolled, capsys, monkeypatch, ki
         "ledger": ("local_evidence", "drain"),
         "gpu": ("local_evidence", "drain"),
         "cpu": ("local_evidence", "drain"),
+        "reservation_depth": ("local_evidence", "drain"),
         "capture": ("capture_busy", "remove"),
         "migration": ("migration_unavailable", "drain"),
         "completion": ("capture_unavailable", "drain"),
@@ -224,6 +241,8 @@ def test_remove_refusal_has_scoped_remediation(enrolled, capsys, monkeypatch, ki
                 command = error["remediation"][0]["command"]
                 if kind in {"gpu", "cpu"}:
                     assert len(error["cause"].split(", ")) == 5
+                if kind == "reservation_depth":
+                    assert error["cause"] == "reservation_unavailable:deep"
             else:
                 assert "Traceback" not in captured.err
                 command = captured.err.split("Next: ", 1)[1].strip()
@@ -234,7 +253,7 @@ def test_remove_refusal_has_scoped_remediation(enrolled, capsys, monkeypatch, ki
         assert retries == [0.05] * 4
 
 
-@pytest.mark.parametrize("conflict", ["damaged_backfill", "process_manifest"])
+@pytest.mark.parametrize("conflict", ["damaged_backfill", "redirected_backfill", "process_manifest"])
 def test_historical_membership_requires_complete_and_unambiguous_proof(enrolled, conflict):
     from qqtools.plugins.qexp.runtime.responsibility_backfill import FORMAT, LANES
 
@@ -251,6 +270,9 @@ def test_historical_membership_requires_complete_and_unambiguous_proof(enrolled,
             {"format": FORMAT, "instance": ledger.instance, "lane": len(LANES), "pending": [], "at_end": False},
         )
         expected = "invalid local backfill checkpoint"
+    elif conflict == "redirected_backfill":
+        (root / "responsibility-backfill.json").symlink_to(root / "missing.json")
+        expected = "requires regular capture metadata: responsibility-backfill.json"
     else:
         atomic_replace(local_paths(root)["processes"] / "control-plane.json", {"process": {}})
         expected = "conflicts with processes evidence"

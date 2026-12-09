@@ -286,17 +286,15 @@ def _cleanup_attempt_slice(
             )
         if not ownership["write_eligible"]:
             raise ValueError(
-                "Current registration cannot publish. Check same-owner registration with "
+                "Current registration cannot publish. Inspect the local binding with "
                 + shlex.join(
                     [
                         "qexp",
                         "--machine-runtime-root",
                         str(runtime.root),
                         "project",
-                        "register",
+                        "binding",
                         str(binding.shared_root),
-                        "--machine",
-                        binding.machine_name,
                     ]
                 )
             )
