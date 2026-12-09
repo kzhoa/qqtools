@@ -93,22 +93,25 @@ _INOTIFY_CENSUS_MASK = (
 _INOTIFY_EVENT = struct.Struct("iIII")
 
 
-class _DirectoryMutationWatch:
-    """Fail-closed Linux mutation witness for one bounded local census."""
+class _InotifyMux:
+    """Share a Linux inotify instance across a coordinator's local censuses."""
 
     def __init__(self) -> None:
         self._fd: int | None = None
         self._failed = False
-        self._dirty = False
-        self._filters: dict[int, set[str | None]] = {}
+        self._subscribers: dict[int, dict[_DirectoryMutationWatch, set[str | None]]] = {}
+        self._active_watches: set[_DirectoryMutationWatch] = set()
         try:
             libc = ctypes.CDLL(None, use_errno=True)
             init = libc.inotify_init1
             init.argtypes = [ctypes.c_int]
             init.restype = ctypes.c_int
-            add = libc.inotify_add_watch
-            add.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
-            add.restype = ctypes.c_int
+            self._add_watch = libc.inotify_add_watch
+            self._add_watch.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
+            self._add_watch.restype = ctypes.c_int
+            self._rm_watch = libc.inotify_rm_watch
+            self._rm_watch.argtypes = [ctypes.c_int, ctypes.c_int]
+            self._rm_watch.restype = ctypes.c_int
             fd = init(os.O_NONBLOCK | os.O_CLOEXEC)
             if fd < 0:
                 raise OSError(ctypes.get_errno(), "inotify_init1 failed")
@@ -116,10 +119,14 @@ class _DirectoryMutationWatch:
             self._failed = True
             return
         self._fd = fd
-        self._add_watch = add
 
-    def watch(self, path: Path) -> None:
+    @property
+    def failed(self) -> bool:
+        return self._failed or self._fd is None
+
+    def add_watch(self, watch_obj: _DirectoryMutationWatch, path: Path) -> None:
         if self._failed or self._fd is None:
+            watch_obj._failed = True
             return
         target = path
         selected_name: str | None = None
@@ -130,54 +137,116 @@ class _DirectoryMutationWatch:
             target = target.parent
         else:
             if not stat.S_ISDIR(metadata.st_mode):
-                self._failed = True
+                watch_obj._failed = True
                 return
-        watch = self._add_watch(
-            self._fd,
-            os.fsencode(target),
-            _INOTIFY_CENSUS_MASK | _IN_ONLYDIR,
-        )
-        if watch < 0:
-            self._failed = True
+        self.drain()
+        if self._failed or self._fd is None:
+            watch_obj._failed = True
             return
-        self._filters.setdefault(watch, set()).add(selected_name)
+        wd = self._add_watch(self._fd, os.fsencode(target), _INOTIFY_CENSUS_MASK | _IN_ONLYDIR)
+        if wd < 0:
+            watch_obj._failed = True
+            return
+        self._subscribers.setdefault(wd, {}).setdefault(watch_obj, set()).add(selected_name)
+        watch_obj._wds.add(wd)
 
-    def unchanged(self) -> bool:
-        if self._failed or self._fd is None or self._dirty:
-            return False
+    def _fail(self) -> None:
+        self._failed = True
+        for watch_obj in self._active_watches:
+            watch_obj._failed = True
+
+    def drain(self) -> None:
+        if self._failed or self._fd is None:
+            return
         while True:
             try:
-                event = os.read(self._fd, 4096)
+                events = os.read(self._fd, 4096)
             except BlockingIOError:
-                break
+                return
             except OSError:
-                self._failed = True
-                return False
-            if not event:
-                self._failed = True
-                return False
+                self._fail()
+                return
+            if not events:
+                self._fail()
+                return
             offset = 0
-            while offset < len(event):
-                if len(event) - offset < _INOTIFY_EVENT.size:
-                    self._failed = True
-                    return False
-                watch, _mask, _cookie, name_length = _INOTIFY_EVENT.unpack_from(event, offset)
+            while offset < len(events):
+                if len(events) - offset < _INOTIFY_EVENT.size:
+                    self._fail()
+                    return
+                wd, _mask, _cookie, name_length = _INOTIFY_EVENT.unpack_from(events, offset)
                 offset += _INOTIFY_EVENT.size
                 end = offset + name_length
-                if end > len(event):
-                    self._failed = True
-                    return False
-                name = os.fsdecode(event[offset:end].split(b"\0", 1)[0])
+                if end > len(events):
+                    self._fail()
+                    return
+                name_bytes, separator, _padding = events[offset:end].partition(b"\0")
+                if name_length and not separator:
+                    self._fail()
+                    return
+                name = os.fsdecode(name_bytes)
                 offset = end
-                filters = self._filters.get(watch)
-                if watch == -1 or filters is None or None in filters or name in filters:
-                    self._dirty = True
-        return not self._dirty
+                if wd == -1:
+                    for watch_obj in self._active_watches:
+                        watch_obj._dirty = True
+                else:
+                    for watch_obj, filters in self._subscribers.get(wd, {}).items():
+                        if None in filters or name in filters:
+                            watch_obj._dirty = True
+
+    def unsubscribe(self, watch_obj: _DirectoryMutationWatch) -> None:
+        self._active_watches.discard(watch_obj)
+        for wd in watch_obj._wds:
+            subscribers = self._subscribers.get(wd)
+            if subscribers is None:
+                continue
+            subscribers.pop(watch_obj, None)
+            if not subscribers:
+                self._subscribers.pop(wd)
+                if self._fd is not None:
+                    self._rm_watch(self._fd, wd)
+        watch_obj._wds.clear()
 
     def close(self) -> None:
         if self._fd is not None:
-            os.close(self._fd)
-            self._fd = None
+            fd, self._fd = self._fd, None
+            os.close(fd)
+        for watch_obj in self._active_watches:
+            watch_obj._wds.clear()
+        self._active_watches.clear()
+        self._subscribers.clear()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except OSError:
+            pass
+
+
+class _DirectoryMutationWatch:
+    """Fail-closed Linux mutation witness for one bounded local census."""
+
+    def __init__(self, mux: _InotifyMux | None = None) -> None:
+        self._owns_mux = mux is None
+        self._mux = _InotifyMux() if mux is None else mux
+        self._failed = False
+        self._dirty = False
+        self._wds: set[int] = set()
+        self._mux._active_watches.add(self)
+
+    def watch(self, path: Path) -> None:
+        if not self._failed:
+            self._mux.add_watch(self, path)
+
+    def unchanged(self) -> bool:
+        self._mux.drain()
+        return not (self._failed or self._mux.failed or self._dirty)
+
+    def close(self) -> None:
+        self._failed = True
+        self._mux.unsubscribe(self)
+        if self._owns_mux:
+            self._mux.close()
 
 
 def _discard_authority_due_for_manifest(
@@ -1547,6 +1616,7 @@ class AttemptSupervisionCoordinator:
         self._initial_reconciled: set[tuple[str, ...]] = set()
         self._initial_reconciliation_offset = 0
         self._initial_complete_lanes: dict[tuple[str, ...], set[str]] = {}
+        self._inotify_mux = _InotifyMux()
         self._authority_quiescence: dict[tuple[str, ...], _AuthorityQuiescenceCensus] = {}
 
     def close(self) -> None:
@@ -1585,6 +1655,7 @@ class AttemptSupervisionCoordinator:
         for census in self._authority_quiescence.values():
             census.close()
         self._authority_quiescence.clear()
+        self._inotify_mux.close()
 
     def _discard_initial_scan(self, signature: tuple[str, ...]) -> None:
         for scan in self._initial_reconciliation_scans.pop(signature, {}).values():
@@ -2158,7 +2229,9 @@ class AttemptSupervisionCoordinator:
                 self._termination_convergence_findings.pop(signature, None)
                 if should_require_quiescence:
                     census = _AuthorityQuiescenceCensus(
-                        self.runtime.working_set.begin_turn(binding, "authority"), executor_epoch
+                        self.runtime.working_set.begin_turn(binding, "authority"),
+                        executor_epoch,
+                        mutation_watch=_DirectoryMutationWatch(self._inotify_mux),
                     )
                     self._authority_quiescence[signature] = census
                     try:

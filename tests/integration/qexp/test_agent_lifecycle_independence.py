@@ -287,19 +287,15 @@ def test_real_agent_two_hung_worker_primary_and_renewal_qualification(tmp_path: 
     trace = tmp_path / "worker-trace.jsonl"
     try:
         agent_script = r'''
-import json, subprocess, sys, time
+import sys
 from pathlib import Path
 from qqtools.plugins.qexp.agent.lifecycle import run_machine_agent_loop
 from qqtools.plugins.qexp.agent.project_io.admission import ProjectIOAdmission
-from qqtools.plugins.qexp.agent.project_io import executor as project_io_executor
-from qqtools.plugins.qexp.runtime.paths import shared_paths
+from qqtools.plugins.qexp.agent.project_io import pool
 
 root, healthy, foreground_hold, background_arm, background_started, measurement_gate, trace = sys.argv[1:]
 foreground_hold = Path(foreground_hold)
-background_arm = Path(background_arm)
-background_started = Path(background_started)
 measurement_gate = Path(measurement_gate)
-trace = Path(trace)
 
 real_offer = ProjectIOAdmission.offer
 def offer(self, intent, action):
@@ -313,87 +309,72 @@ def offer(self, intent, action):
     return real_offer(self, intent, action)
 ProjectIOAdmission.offer = offer
 
-worker_wrapper = r"""
-import json, sys, time
+pool_worker_wrapper = r"""
+import json, os, sys, time
 from pathlib import Path
-trace, project_id, operation_kind, began, started, gate, hold, *args = sys.argv[1:]
-try:
-    if hold == "1":
-        Path(started).touch()
-        deadline = time.monotonic() + 5
-        while not Path(gate).exists():
-            if time.monotonic() >= deadline:
-                raise SystemExit(98)
-            time.sleep(0.005)
-    from qqtools.plugins.qexp.agent.project_io.worker import main
-    code = main(args)
-finally:
-    with Path(trace).open("a", encoding="utf-8") as stream:
-        stream.write(json.dumps({
-            "project_id": project_id,
-            "operation_kind": operation_kind,
-            "started_at": float(began),
-            "qualification_background": hold == "1",
-            "elapsed_seconds": time.monotonic() - float(began),
-        }, sort_keys=True) + "\n")
-raise SystemExit(code)
-"""
+from qqtools.plugins.qexp.agent.project_io import worker as worker_mod
+from qqtools.plugins.qexp.runtime.paths import machine_runtime_paths, shared_paths
+from qqtools.plugins.qexp.runtime.store import read_json
+
+healthy, background_arm, background_started, measurement_gate, trace, *worker_args = sys.argv[1:]
 background_operations = {
     "upgrade_service", "submission_control_service", "observation_service",
     "machine_snapshot_publish", "activation_observe",
     "activation_consumer_register", "activation_consumer_ack",
 }
-blocked_worker_wrapper = r"""
-import sys
-from pathlib import Path
-schema, *args = sys.argv[1:]
-# Every selected blocked-binding invocation crosses the injected I/O boundary,
-# even when its particular operation would otherwise use cached schema state.
-Path(schema).read_bytes()
-from qqtools.plugins.qexp.agent.project_io.worker import main
-raise SystemExit(main(args))
-"""
-real_popen = project_io_executor.subprocess.Popen
-launching = [None]
-background_selected = [False]
-def popen(command, *args, **kwargs):
-    item = launching[0]
-    if item is not None and item[0].project_id == healthy:
-        request, began = item
-        hold = (
-            request is not None
-            and request.operation_kind in background_operations
-            and background_arm.exists()
-            and self_runtime.authority_ready_generations.get(healthy) == request.registration_generation
-            and not background_selected[0]
-        )
-        if hold:
-            background_selected[0] = True
-        command = [
-            command[0], "-c", worker_wrapper, trace, request.project_id, request.operation_kind,
-            str(began), str(background_started), str(measurement_gate), "1" if hold else "0", *command[3:]
-        ]
-    elif item is not None:
-        request, _began = item
-        schema = shared_paths(Path(request.canonical_shared_root))["schema"] / "version.json"
-        command = [command[0], "-c", blocked_worker_wrapper, str(schema), *command[3:]]
-    return real_popen(command, *args, **kwargs)
-project_io_executor.subprocess.Popen = popen
 
-real_start = project_io_executor.ProjectIOExecutor.start
-self_runtime = None
-def start(self, request_id, **kwargs):
-    global self_runtime
-    self_runtime = self.runtime
-    request = self._load_request(request_id)
+real_run = worker_mod._run
+def run(root, request_id, **kwargs):
+    request_path = machine_runtime_paths(root)["project_io_requests"] / f"{request_id}.json"
+    req = read_json(request_path)["project_io_request"]
+    if req["project_id"] != healthy:
+        # Exercise the blocked I/O boundary even when the operation uses cached schema state.
+        schema = shared_paths(Path(req["canonical_shared_root"]))["schema"] / "version.json"
+        schema.read_bytes()
+        return real_run(root, request_id, **kwargs)
+
     began = time.monotonic()
-    launching[0] = (request, began)
+    hold = False
+    if req["operation_kind"] in background_operations and Path(background_arm).exists():
+        try:
+            fd = os.open(background_started, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            pass
+        else:
+            os.close(fd)
+            hold = True
     try:
-        process = real_start(self, request_id, **kwargs)
+        if hold:
+            deadline = time.monotonic() + 5
+            while not Path(measurement_gate).exists():
+                if time.monotonic() >= deadline:
+                    raise SystemExit(98)
+                time.sleep(0.005)
+        return real_run(root, request_id, **kwargs)
     finally:
-        launching[0] = None
-    return process
-project_io_executor.ProjectIOExecutor.start = start
+        with Path(trace).open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps({
+                "project_id": req["project_id"],
+                "operation_kind": req["operation_kind"],
+                "started_at": began,
+                "qualification_background": hold,
+                "elapsed_seconds": time.monotonic() - began,
+            }, sort_keys=True) + "\n")
+
+worker_mod._run = run
+raise SystemExit(worker_mod.main(worker_args))
+"""
+
+real_popen = pool.subprocess.Popen
+def popen(command, *args, **kwargs):
+    if command[1:3] == ["-m", "qqtools.plugins.qexp.agent.project_io_worker"] and "--pool-fd" in command:
+        command = [
+            command[0], "-c", pool_worker_wrapper, healthy, background_arm, background_started,
+            str(measurement_gate), trace, *command[3:]
+        ]
+    return real_popen(command, *args, **kwargs)
+pool.subprocess.Popen = popen
+
 run_machine_agent_loop(root, available_gpus=[0])
 '''
         qualifying_agent = subprocess.Popen(
@@ -1026,34 +1007,29 @@ def test_agent_projects_both_progress_versions_through_isolated_transactions(tmp
 
         def all_reports(current: int) -> bool:
             view = inspect_task(cfg, task.task_id)
+            progress = view["progress_scoped"].get("progress", {})
             return (
-                view["progress"].get("progress", {}).get("current") == current
-                and view["progress_extended"].get("progress", {}).get("current") == current
-                and view["progress_scoped"].get("progress", {}).get("overall", {}).get("current") == current
+                progress.get("overall", {}).get("current") == current
+                and progress.get("activity", {}).get("current") == current
             )
 
-        # All three protocols share the binding slot with registration, scheduling,
-        # supervision and maintenance. Their full cold-start chain is not the
-        # single-peer primary/renewal 15-second qualification.
         _wait_for(
             lambda: all_reports(1),
             timeout=45,
-            description="all three live progress projections",
+            description="live scoped progress projection",
             on_timeout=lambda: inspect_task(cfg, task.task_id),
         )
         view = inspect_task(cfg, task.task_id)
-        assert view["progress_extended"]["progress"]["metrics"] == {"loss": 1.0}
-        from datetime import datetime
-
-        accepted_v1 = datetime.fromisoformat(view["progress"]["reported_at"].replace("Z", "+00:00"))
-        accepted_v2 = datetime.fromisoformat(view["progress_extended"]["reported_at"].replace("Z", "+00:00"))
-        # Legacy JSON remains timestamp-only even when the richer same-source
-        # report was accepted first by the fair three-channel rotation.
-        assert view["selected_progress_version"] == (2 if accepted_v2 >= accepted_v1 else 1)
+        scoped = view["progress_scoped"]
+        assert scoped["status"] == "available"
+        assert scoped["protocol_version"] == 3
+        assert scoped["progress"]["metrics"] == {"loss": 1.0}
+        assert scoped["progress"]["activity"]["stage"] == "train"
+        assert scoped["progress"]["overall"]["label"] == "Training"
         assert view["selected_progress_protocol_version"] == 3
-        assert len({view[key]["source_update_id"] for key in ("progress", "progress_extended", "progress_scoped")}) == 1
-        assert view["progress_scoped"]["progress"]["activity"] == view["progress"]["progress"]
-        assert view["progress_scoped"]["progress"]["overall"]["label"] == "Training"
+        assert view["progress"]["status"] == "unavailable"
+        assert view["progress_extended"]["status"] == "unavailable"
+        assert view["selected_progress_version"] is None
         assert marker.read_text() == "1"
         marker.with_suffix(".finish").touch()
         terminal = _wait_terminal(cfg, task.task_id)
@@ -1061,9 +1037,13 @@ def test_agent_projects_both_progress_versions_through_isolated_transactions(tmp
         _wait_for(
             lambda: all_reports(2),
             timeout=75,
-            description="all three terminal progress projections",
+            description="terminal scoped progress projection",
             on_timeout=lambda: inspect_task(cfg, task.task_id),
         )
+        final_progress = inspect_task(cfg, task.task_id)["progress_scoped"]["progress"]
+        assert final_progress["overall"]["current"] == 2
+        assert final_progress["activity"]["stage"] == "done"
+        assert final_progress["metrics"] == {"loss": 0.5}
         assert load_task(cfg, task.task_id).attempt_control["next_attempt_number"] == 2
         local_root = runtime.project_paths(binding.project_id)["root"]
         _wait_for(

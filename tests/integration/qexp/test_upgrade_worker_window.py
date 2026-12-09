@@ -44,9 +44,9 @@ def test_controller_rotates_backlogged_projects_with_one_slot(tmp_path, monkeypa
         runtime.add_binding(cfg.shared_root, cfg.machine_name)
     revision, bindings = runtime.load_registry()
     executor = ProjectIOExecutor(runtime)
-    executor.begin_epoch()
     controller = ProjectIOController(runtime, executor, monotonic=lambda: time.monotonic() + 10)
     monkeypatch.setattr("qqtools.plugins.qexp.agent.project_io.executor.PROJECT_IO_CAPACITY", 1)
+    monkeypatch.setattr("qqtools.plugins.qexp.agent.project_io.pool.PROJECT_IO_CAPACITY", 1)
     _instrument_children(
         monkeypatch,
         tmp_path,
@@ -66,6 +66,7 @@ worker._upgrade_service = service""",
 
     monkeypatch.setattr(executor, "start", start)
     try:
+        executor.begin_epoch()
         deadline = time.monotonic() + 15
         while len(admitted) < 6 and time.monotonic() < deadline:
             controller.advance_upgrade_work(bindings, revision)

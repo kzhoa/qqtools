@@ -258,8 +258,7 @@ def _render_project_registration_replacement(result: Mapping[str, Any], presenta
     if status == "replacement_pending":
         lines.append(f"Renaming registration for {proj_dir} from {old_name} to {new_name} is pending.")
         lines.append(f"  New tasks are paused for {old_name}. The name {new_name} is reserved.")
-        if presentation.get("details"):
-            lines.append(f"  Phase: {encode_display_text(str(result.get('phase') or 'pending'))}")
+        lines.append(f"  Phase: {encode_display_text(str(result.get('phase') or 'pending'))}")
     elif status == "replacement_completed":
         lines.append(f"Renamed registration for {proj_dir}: {old_name} -> {new_name}.")
     elif status == "replacement_cancelled":

@@ -304,14 +304,26 @@ def test_detached_raw_descriptors_follow_repeated_rotation(tmp_path: Path) -> No
         status = read_json(runtime.paths["agent"] / "status.json")["machine_agent"]
         record = read_json(runtime.paths["diagnostic_instances"] / f"{status['instance_id']}.json")
         log_path = Path(record["log_path"])
+        raw_stdout_path = Path(f"/proc/{process.pid}/fd/1")
+        raw_stderr_path = Path(f"/proc/{process.pid}/fd/2")
+
+        def rotation_complete(expected_count: int) -> bool:
+            if len(list(log_path.parent.glob("_agent_*.log"))) < expected_count:
+                return False
+            try:
+                inode = log_path.stat().st_ino
+                return raw_stdout_path.stat().st_ino == raw_stderr_path.stat().st_ino == inode
+            except FileNotFoundError:
+                return False
+
         for rotation in range(2):
-            with Path(f"/proc/{process.pid}/fd/1").open("wb", buffering=0) as raw_stdout:
+            with raw_stdout_path.open("wb", buffering=0) as raw_stdout:
                 raw_stdout.write(bytes([65 + rotation]) * (MIN_LOG_MAX_BYTES + 4096))
             _wait_for(
-                lambda: len(list(log_path.parent.glob("_agent_*.log"))) >= rotation + 1,
+                lambda: rotation_complete(rotation + 1),
                 description=f"rotation {rotation + 1}",
             )
-        with Path(f"/proc/{process.pid}/fd/2").open("wb", buffering=0) as raw_stderr:
+        with raw_stderr_path.open("wb", buffering=0) as raw_stderr:
             raw_stderr.write(b"after-rotation\n")
         _wait_for(
             lambda: b"after-rotation" in log_path.read_bytes(),

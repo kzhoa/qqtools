@@ -99,9 +99,15 @@ def test_sigkill_before_atomic_replace_recovers_executor(executor_case, lane, st
     if should_restart and lane == "resolved":
         # Also exercise sequence recovery when the epoch record is unavailable.
         executor.paths["project_io_epoch"].unlink()
+    if should_restart:
+        executor._close_pool()
+        for worker in list(executor._pool.workers):
+            worker.child.wait(timeout=5)
+        executor._pool.reap()
     restarted = ProjectIOExecutor(runtime) if should_restart else executor
     try:
         if should_restart:
+            assert temporary.exists()
             restarted.begin_epoch()
         assert restarted.poll()["envelope"] != "unknown"
         assert not temporary.exists()

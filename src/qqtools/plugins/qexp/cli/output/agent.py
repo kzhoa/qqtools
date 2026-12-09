@@ -423,10 +423,9 @@ def _readiness_card(result: Mapping[str, Any], *, restarting: bool = False) -> t
             "Inspect the first Project outside this sample.",
             _machine_command(result, "--project", path, "status"),
         )
-        if not restarting and not affected:
+        if not affected and not restarting:
             return lines, step
-        if restarting:
-            lines.extend(_next_step(*step))
+        lines.extend(_next_step(*step))
         if not affected:
             return lines, None
     if restarting or not affected:

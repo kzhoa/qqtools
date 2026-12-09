@@ -34,7 +34,7 @@ def test_stop_snapshots_publish_through_fresh_executor_epoch(tmp_path: Path, mon
     worker_entries = []
 
     def start_worker(command, **kwargs):
-        if "--request-id" in command:
+        if "qqtools.plugins.qexp.agent.project_io_worker" in command and "--pool-fd" in command:
             worker_entries.append(command[1:3])
         return popen(command, **kwargs)
 
@@ -54,7 +54,8 @@ def test_stop_snapshots_publish_through_fresh_executor_epoch(tmp_path: Path, mon
         stop_reason="idle",
     )
 
-    assert worker_entries == [["-m", "qqtools.plugins.qexp.agent.project_io_worker"]] * len(pairs)
+    assert 1 <= len(worker_entries) <= len(pairs)
+    assert all(entry == ["-m", "qqtools.plugins.qexp.agent.project_io_worker"] for entry in worker_entries)
     for cfg, _binding in pairs:
         agent = read_json(machine_state_path(cfg, "agent.json"))["agent"]
         assert agent["instance_id"] == "agent-a"

@@ -18,7 +18,7 @@ from qqtools.plugins.qexp.agent.context import MachineRuntime
 from qqtools.plugins.qexp.agent.lifecycle import get_machine_agent_status, start_machine_agent, stop_machine_agent
 from qqtools.plugins.qexp.agent.setup import initialize_machine
 from qqtools.plugins.qexp.progress_policy import set_progress_policy
-from qqtools.plugins.qexp.runtime.progress import shared_progress_path
+from qqtools.plugins.qexp.runtime.progress_v3 import _shared_path
 from qqtools.plugins.qexp.runtime.tasks import load_task
 from tests.helpers.qexp.resources import _has_active_unix_socket
 
@@ -129,7 +129,7 @@ def test_independent_viewers_do_not_control_training_and_default_viewers_follow_
         attempt_id = stored.attempt_control["current_attempt_id"]
         assert isinstance(attempt_id, str)
         _wait_for(
-            lambda: shared_progress_path(cfg.shared_root, task.task_id, attempt_id).exists(),
+            lambda: _shared_path(cfg, task.task_id, attempt_id).exists(),
             "projected application progress",
         )
 
