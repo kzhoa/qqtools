@@ -16,7 +16,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from qqtools.plugins.qexp import init_shared_root, submit
+from qqtools.plugins.qexp import init_shared_root, prelaunch_recovery, submit
 from qqtools.plugins.qexp.agent.context import MachineRuntime
 from qqtools.plugins.qexp.agent.dispatch_loop import dispatch_machine_cycle
 from qqtools.plugins.qexp.agent.project_admin import register_project
@@ -246,8 +246,6 @@ def test_daemon_recovers_prelaunch_gpu_while_other_execution_continues(machine, 
 
 @pytest.mark.parametrize("successor_gpu", [None, 0, 1])
 def test_project_commit_survives_owner_cleanup_interruption(machine, capsys, monkeypatch, successor_gpu):
-    from qqtools.plugins.qexp import prelaunch_recovery
-
     runtime, cfg, _ = machine
     publish_heartbeat(runtime)
     task = submit(cfg, ["true"])
@@ -417,12 +415,14 @@ def test_snapshot_warning_explains_age_and_scope_without_recovery_action(machine
     atomic_replace(receipt, {"snapshot_observation": envelope})
     publication.update(overdue=False, stage="published", reason_code=None, consecutive_failures=0)
     atomic_replace(health_path, health)
-    assert store.resolve_finding(
-        identity=identity,
-        episode=finding["episode"],
-        observation_revision=finding["observation_revision"],
-        source_revision={"registry_revision": 1},
-    )
+    with monkeypatch.context() as teardown:
+        teardown.setattr(scheduler_diagnostics, "time", SimpleNamespace(monotonic_ns=lambda: 0))
+        assert store.resolve_finding(
+            identity=identity,
+            episode=finding["episode"],
+            observation_revision=finding["observation_revision"],
+            source_revision={"registry_revision": 1},
+        )
     assert cli(capsys, args)["project_snapshot_warning"] is None
 
 
@@ -535,8 +535,6 @@ def test_placement_identifies_reserved_gpu_before_launch(machine, capsys):
 
 
 def test_authorization_wins_between_recovery_observation_and_authority_lock(machine, capsys, monkeypatch):
-    from qqtools.plugins.qexp import prelaunch_recovery
-
     runtime, cfg, _ = machine
     publish_heartbeat(runtime)
     task = submit(cfg, ["true"])
@@ -585,7 +583,6 @@ def test_recovery_rechecks_registration_before_project_commit(machine, capsys, m
 
 
 def test_recovery_holds_registration_fence_through_project_commit(machine, capsys, monkeypatch):
-    from qqtools.plugins.qexp import prelaunch_recovery
     from qqtools.plugins.qexp.runtime.locks import exclusive
     from qqtools.plugins.qexp.runtime.paths import shared_paths
 

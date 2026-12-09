@@ -216,7 +216,7 @@ def test_previously_acknowledged_cleanup_cannot_continue_after_binding_removal(
 
 
 def test_cleanup_cursor_publication_excludes_binding_removal(tmp_path, monkeypatch):
-    from qqtools.plugins.qexp.agent.context import MachineRuntime
+    from qqtools.plugins.qexp.agent.context import MachineRuntime, ProjectRemovalBlocked
     from qqtools.plugins.qexp.runtime import operation_store
 
     cfg, task, _, reservation_root, _ = cleanup_capture_fixture(tmp_path, is_legacy_source=True)
@@ -228,8 +228,9 @@ def test_cleanup_cursor_publication_excludes_binding_removal(tmp_path, monkeypat
 
     def write(path, value):
         if path == local_paths(cfg.runtime_root)["maintenance_cursors"] / "cleanup.json":
-            with pytest.raises(RuntimeError, match="writer capture"):
+            with pytest.raises(ProjectRemovalBlocked) as exc:
                 runtime.remove_binding(binding.project_id)
+            assert exc.value.code in {"project_remove_capture_busy", "project_remove_local_evidence"}
             assert cfg.runtime_root.exists()
             checked.append(path)
         return original(path, value)

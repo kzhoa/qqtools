@@ -3,7 +3,7 @@
 import pytest
 
 from qqtools.plugins.qexp import init_shared_root
-from qqtools.plugins.qexp.agent.context import MachineRuntime
+from qqtools.plugins.qexp.agent.context import MachineRuntime, ProjectRemovalBlocked
 from qqtools.plugins.qexp.runtime.paths import local_paths
 from qqtools.plugins.qexp.runtime.responsibility import responsibility_root
 from qqtools.plugins.qexp.runtime.responsibility_cleanup import CLEANUP_FORMAT, CleanupRequest, complete_cleanup
@@ -49,8 +49,10 @@ def test_cpu_reservation_only_binding_cannot_be_removed(tmp_path, lane):
     disabled = runtime.set_enabled(binding.project_id, False)
 
     assert runtime.binding_blockers(disabled) == ["reservation:cpu-pending"]
-    with pytest.raises(RuntimeError, match="reservation:cpu-pending"):
+    with pytest.raises(ProjectRemovalBlocked) as exc:
         runtime.remove_binding(disabled.project_id)
+    assert exc.value.code == "project_remove_local_evidence"
+    assert "reservation:cpu-pending" in exc.value.blockers
     assert runtime.binding_state(disabled) == "draining"
     assert target.exists() and reservation.exists() and unrelated.exists()
 
@@ -142,8 +144,10 @@ def test_binding_removal_cannot_discard_receipt_only_or_unavailable_membership(t
         (ledger.root / "marker").write_text("broken")
     disabled = runtime.set_enabled(binding.project_id, False)
 
-    with pytest.raises(RuntimeError, match="recovery_responsibilities"):
+    with pytest.raises(ProjectRemovalBlocked) as exc:
         runtime.remove_binding(disabled.project_id)
+    assert exc.value.code == "project_remove_local_evidence"
+    assert any("recovery_responsibilities" in item for item in exc.value.blockers)
 
     assert target.exists()
     assert runtime.binding_state(disabled) == "draining"

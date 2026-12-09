@@ -9,7 +9,7 @@ from threading import Event, Thread
 import pytest
 
 from qqtools.plugins.qexp import init_shared_root
-from qqtools.plugins.qexp.agent.context import MachineRuntime
+from qqtools.plugins.qexp.agent.context import MachineRuntime, ProjectRemovalBlocked
 from qqtools.plugins.qexp.agent.idle_exit import can_exit_when_idle
 from qqtools.plugins.qexp.agent.setup import initialize_machine
 from qqtools.plugins.qexp.events import flush_local_events
@@ -29,8 +29,9 @@ def test_binding_removal_cannot_overlap_cleanup(tmp_path):
     _, runtime, binding, root = binding_fixture(tmp_path)
     with capture_cleanup_guard(root) as can_cleanup:
         assert can_cleanup
-        with pytest.raises(RuntimeError, match="writer capture"):
+        with pytest.raises(ProjectRemovalBlocked, match="Writer capture") as exc:
             runtime.remove_binding(binding.project_id)
+        assert exc.value.code == "project_remove_capture_busy"
         assert root.exists()
         assert runtime.load_registry()[1] == [binding]
     assert runtime.remove_binding(binding.project_id) == binding
@@ -132,8 +133,10 @@ def test_pending_writer_capture_retains_an_empty_binding(tmp_path, is_corrupt, l
     prefix = "legacy:" if location == "legacy" else ""
     assert f"{prefix}writer_capture_pending" in runtime.binding_blockers(binding)
     assert not can_exit_when_idle(runtime, has_consumed_binding=True)
-    with pytest.raises(RuntimeError, match="writer capture"):
+    with pytest.raises(ProjectRemovalBlocked) as exc:
         runtime.remove_binding(binding.project_id)
+    assert exc.value.code == "project_remove_capture_busy"
+    assert f"{prefix}writer_capture_pending" in exc.value.blockers
     assert root.exists() and (capture_root / CAPTURE_FILE).exists()
 
 
@@ -166,8 +169,10 @@ def test_membership_without_evidence_prevents_idle_exit(tmp_path, enabled, state
     assert not can_exit_when_idle(runtime, has_consumed_binding=True)
     disabled = runtime.set_enabled(binding.project_id, False)
     assert runtime.binding_state(disabled) == "draining"
-    with pytest.raises(RuntimeError, match="recovery_responsibilities"):
+    with pytest.raises(ProjectRemovalBlocked) as exc:
         runtime.remove_binding(binding.project_id)
+    assert exc.value.code == "project_remove_local_evidence"
+    assert any("recovery_responsibilities" in item for item in exc.value.blockers)
     assert root.exists()
 
 
@@ -178,8 +183,10 @@ def test_incomplete_migration_is_retained_before_first_capture(tmp_path, state):
     atomic_replace(runtime.migration_path(binding.project_id), value)
 
     assert not can_exit_when_idle(runtime, has_consumed_binding=True)
-    with pytest.raises(RuntimeError, match="legacy_migration_incomplete"):
+    with pytest.raises(ProjectRemovalBlocked) as exc:
         runtime.remove_binding(binding.project_id)
+    assert exc.value.code == "project_remove_local_evidence"
+    assert any("legacy_migration_incomplete" in item for item in exc.value.blockers)
     assert root.exists()
 
     value["migration"]["state"] = "active"
@@ -212,8 +219,10 @@ def test_unimported_source_evidence_prevents_retirement(tmp_path, lane):
     atomic_replace(source, {"fixture": "uncaptured source evidence"})
 
     assert not can_exit_when_idle(runtime, has_consumed_binding=True)
-    with pytest.raises(RuntimeError, match=f"legacy:{lane}"):
+    with pytest.raises(ProjectRemovalBlocked) as exc:
         runtime.remove_binding(binding.project_id)
+    assert exc.value.code == "project_remove_local_evidence"
+    assert any(f"legacy:{lane}" in item for item in exc.value.blockers)
     assert source.exists() and root.exists()
 
     source.unlink()
@@ -225,8 +234,10 @@ def test_unreadable_migration_retains_binding_and_prevents_idle_exit(tmp_path):
     cfg, runtime, binding, root = binding_fixture(tmp_path)
     runtime.migration_path(binding.project_id).write_text("broken")
     assert not can_exit_when_idle(runtime, has_consumed_binding=True)
-    with pytest.raises(RuntimeError, match="legacy_migration_unavailable"):
+    with pytest.raises(ProjectRemovalBlocked) as exc:
         runtime.remove_binding(binding.project_id)
+    assert exc.value.code == "project_remove_migration_unavailable"
+    assert "legacy_migration_unavailable" in exc.value.blockers
     assert root.exists()
 
 
@@ -296,8 +307,10 @@ def test_unreadable_evidence_directory_retains_recovery(tmp_path, monkeypatch, i
     with monkeypatch.context() as patch:
         patch.setattr(os, "scandir", unavailable)
         assert not can_exit_when_idle(runtime, has_consumed_binding=True)
-        with pytest.raises(RuntimeError, match="unavailable"):
+        with pytest.raises(ProjectRemovalBlocked) as exc:
             runtime.remove_binding(binding.project_id)
+        assert exc.value.code == "project_remove_local_evidence"
+        assert any("unavailable" in item for item in exc.value.blockers)
     assert evidence.exists() and root.exists()
 
 
@@ -306,8 +319,10 @@ def test_evidence_lane_replaced_by_file_is_not_empty(tmp_path):
     directory = local_paths(root)["observations"]
     directory.write_text("damaged lane")
     assert not can_exit_when_idle(runtime, has_consumed_binding=True)
-    with pytest.raises(RuntimeError, match="unavailable"):
+    with pytest.raises(ProjectRemovalBlocked) as exc:
         runtime.remove_binding(binding.project_id)
+    assert exc.value.code == "project_remove_local_evidence"
+    assert any("unavailable" in item for item in exc.value.blockers)
     assert directory.read_text() == "damaged lane"
 
 
@@ -316,8 +331,10 @@ def test_unknown_reservation_ownership_prevents_binding_removal(tmp_path, value)
     cfg, runtime, binding, root = binding_fixture(tmp_path)
     path = runtime.paths["active"] / "unknown.json"
     atomic_replace(path, value)
-    with pytest.raises(RuntimeError, match="reservation_unavailable"):
+    with pytest.raises(ProjectRemovalBlocked) as exc:
         runtime.remove_binding(binding.project_id)
+    assert exc.value.code == "project_remove_local_evidence"
+    assert any("reservation_unavailable" in item for item in exc.value.blockers)
     assert root.exists() and read_json(path) == value
 
 
@@ -335,8 +352,10 @@ def test_inaccessible_recovery_metadata_never_proves_idle(tmp_path, monkeypatch,
     with monkeypatch.context() as patch:
         patch.setattr(Path, "stat", unavailable)
         assert not can_exit_when_idle(runtime, has_consumed_binding=True)
-        with pytest.raises(PermissionError, match="metadata inaccessible"):
+        with pytest.raises(ProjectRemovalBlocked) as exc:
             runtime.remove_binding(binding.project_id)
+        assert isinstance(exc.value.__cause__, PermissionError)
+        assert "metadata inaccessible" in str(exc.value.__cause__)
     assert root.exists()
 
 
@@ -346,8 +365,10 @@ def test_pending_local_event_retains_binding_until_shared_publication(tmp_path):
     source = local_paths(root)["events"] / "machine" / "diagnostic.json"
     atomic_replace(source, event)
     assert not can_exit_when_idle(runtime, has_consumed_binding=True)
-    with pytest.raises(RuntimeError, match="events:"):
+    with pytest.raises(ProjectRemovalBlocked) as exc:
         runtime.remove_binding(binding.project_id)
+    assert exc.value.code == "project_remove_local_evidence"
+    assert any("events:" in item for item in exc.value.blockers)
     assert flush_local_events(replace(cfg, runtime_root=root)) == 1
     assert read_json(cfg.shared_root / "events" / "2026-09-18" / source.name) == event
     assert can_exit_when_idle(runtime, has_consumed_binding=True)

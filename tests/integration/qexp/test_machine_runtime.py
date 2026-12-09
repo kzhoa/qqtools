@@ -17,6 +17,7 @@ from qqtools.plugins.qexp.agent.context import (
     MACHINE_RUNTIME_ENV,
     MachineRuntime,
     ProjectBinding,
+    ProjectRemovalBlocked,
     resolve_machine_runtime_root,
 )
 from qqtools.plugins.qexp.agent.dispatch_loop import dispatch_machine_cycle, dispatch_machine_cycle_locked
@@ -823,8 +824,10 @@ def test_disabled_binding_is_draining_while_project_evidence_exists(tmp_path: Pa
     atomic_replace(process_path, {"process": {"process_id": "process-1"}})
 
     assert runtime.binding_state(disabled) == "draining"
-    with pytest.raises(RuntimeError, match="active local evidence"):
+    with pytest.raises(ProjectRemovalBlocked) as exc:
         runtime.remove_binding(disabled.project_id)
+    assert exc.value.code == "project_remove_local_evidence"
+    assert any(item.startswith("processes:") for item in exc.value.blockers)
 
     process_path.unlink()
     decision_path = (
@@ -832,8 +835,10 @@ def test_disabled_binding_is_draining_while_project_evidence_exists(tmp_path: Pa
     )
     atomic_replace(decision_path, {"termination_decision": {"state": "signal_committed"}})
     assert runtime.binding_state(disabled) == "draining"
-    with pytest.raises(RuntimeError, match="active local evidence"):
+    with pytest.raises(ProjectRemovalBlocked) as exc:
         runtime.remove_binding(disabled.project_id)
+    assert exc.value.code == "project_remove_local_evidence"
+    assert any(item.startswith("termination_decisions:") for item in exc.value.blockers)
 
     decision_path.unlink()
     assert runtime.binding_state(disabled) == "disabled"
