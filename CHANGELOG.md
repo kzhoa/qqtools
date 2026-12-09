@@ -21,6 +21,7 @@
   Attempts launched by outgoing 1.4.0 runners), preserve ready-scan progress on
   slow storage, and tighten cleanup backoff and inotify scaling.
 - qexp: add `qexp project drain` and offline conversion readiness verification,
+  retire orphaned terminal observation requests after local drain completes,
   harden disabled Project removal evidence checks with structured diagnostics and
   remediation guidance, and polish human-readable CLI output and porcelain
   lifecycle workflows.
