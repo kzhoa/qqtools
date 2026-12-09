@@ -1,12 +1,13 @@
 """Revisioned machine-global agent configuration.
 
-The effective binding registry remains the authority for project names and
-generations.  This module only owns the machine-wide default name and
-residency policy, so changing either value cannot rewrite a Project binding.
+A MachineRuntime has exactly one machine name. Every Project binding uses it,
+so a rename is accepted only while no binding uses a different name.
 """
 
 from __future__ import annotations
 
+import shlex
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -14,6 +15,7 @@ from typing import Any
 from ..models import AGENT_MODE_DAEMON, AGENT_MODE_ON_DEMAND
 from ..runtime.store import atomic_replace, read_json
 from .diagnostics import DEFAULT_LOG_MAX_BYTES, format_log_size, parse_log_size
+from .machine_naming import machine_command_prefix
 
 AGENT_CONFIG_VERSION = 1
 AGENT_MODES = frozenset({AGENT_MODE_DAEMON, AGENT_MODE_ON_DEMAND})
@@ -35,6 +37,10 @@ def validate_agent_mode(agent_mode: str) -> str:
     if not isinstance(agent_mode, str) or agent_mode not in AGENT_MODES:
         raise ValueError(f"agent mode must be one of: {AGENT_MODE_DAEMON}, {AGENT_MODE_ON_DEMAND}.")
     return agent_mode
+
+
+class MachineRenameBlocked(RuntimeError):
+    """A rename would make the machine name differ from existing Project bindings."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -173,6 +179,29 @@ def initialize_agent_config(runtime: Any, name: str, *, agent_mode: str | None =
         return _write_locked(machine_runtime, updated)
 
 
+def _require_rename_allowed(runtime: Any, name: str) -> None:
+    """Allow a rename only when every Project binding already uses ``name``."""
+    _revision, bindings = runtime.load_registry_uncached()
+    diverged = sorted({binding.machine_name for binding in bindings if binding.machine_name != name})
+    if not diverged:
+        return
+    projects = sorted(str(binding.shared_root.parent) for binding in bindings if binding.machine_name != name)
+    prefix = machine_command_prefix(runtime.root)
+    retire_commands = [
+        shlex.join([*prefix, "project", action, project, *options])
+        for project in projects
+        for action, options in (("disable", ()), ("drain", ("--wait",)), ("remove", ()))
+    ]
+    register_commands = [shlex.join([*prefix, "project", "register", project]) for project in projects]
+    rename_command = shlex.join([*prefix, "agent", "name", "--set-to", name])
+    steps = "\n".join(f"  {command}" for command in [*retire_commands, rename_command, *register_commands])
+    raise MachineRenameBlocked(
+        f"cannot rename this machine to {name!r}: Projects are registered as {', '.join(map(repr, diverged))}. "
+        "Disable, drain, and remove the affected Projects before renaming. "
+        f"Register them again after the rename succeeds.\n{steps}"
+    )
+
+
 def set_agent_config(
     runtime: Any,
     *,
@@ -189,17 +218,32 @@ def set_agent_config(
         current = _stored_config(machine_runtime)
         if current is None:
             current = load_agent_config(machine_runtime)
-        updated = AgentConfig(
-            validate_agent_name(name) if name is not None else current.name,
-            validate_agent_mode(agent_mode) if agent_mode is not None else current.agent_mode,
-            log_max_bytes=parse_log_size(log_max_bytes) if log_max_bytes is not None else current.log_max_bytes,
-            revision=current.revision + 1,
-            provenance="configured",
-        )
-        from .idle_job_config import load_idle_job_config, validate_idle_job_mode
+        renaming = name is not None and validate_agent_name(name) != current.name
+        # Hold the registry through the write so no Project registers under the old name meanwhile.
+        with machine_runtime.registry_guard() if renaming else nullcontext():
+            if renaming:
+                _require_rename_allowed(machine_runtime, validate_agent_name(name))
+            return _publish_update(machine_runtime, current, name, agent_mode, log_max_bytes)
 
-        validate_idle_job_mode(load_idle_job_config(machine_runtime), updated.agent_mode)
-        return _write_locked(machine_runtime, updated)
+
+def _publish_update(
+    machine_runtime: Any,
+    current: AgentConfig,
+    name: str | None,
+    agent_mode: str | None,
+    log_max_bytes: str | int | None,
+) -> AgentConfig:
+    updated = AgentConfig(
+        validate_agent_name(name) if name is not None else current.name,
+        validate_agent_mode(agent_mode) if agent_mode is not None else current.agent_mode,
+        log_max_bytes=parse_log_size(log_max_bytes) if log_max_bytes is not None else current.log_max_bytes,
+        revision=current.revision + 1,
+        provenance="configured",
+    )
+    from .idle_job_config import load_idle_job_config, validate_idle_job_mode
+
+    validate_idle_job_mode(load_idle_job_config(machine_runtime), updated.agent_mode)
+    return _write_locked(machine_runtime, updated)
 
 
 def agent_config_payload(runtime: Any) -> dict[str, Any]:
@@ -223,6 +267,7 @@ __all__ = [
     "AGENT_MODES",
     "AgentConfig",
     "GlobalAgentConfig",
+    "MachineRenameBlocked",
     "agent_config_payload",
     "initialize_agent_config",
     "load_agent_config",

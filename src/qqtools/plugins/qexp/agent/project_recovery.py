@@ -35,13 +35,16 @@ from ..runtime.registration_protocol import _read_protocol_record, assert_name_u
 from ..runtime.responsibility_store import DurableIO
 from ..runtime.store import atomic_replace, read_json
 from .bindings import ProjectBinding
+from .config import load_agent_config
 from .inventory import (
     ProjectInventoryEntry,
     canonical_shared_root,
-    decode_inventory,
     exact_binding_for_entry,
+    read_inventory_record,
     save_inventory_locked,
 )
+from .legacy_naming import legacy_inventory_entry
+from .machine_naming import name_mismatch_details
 
 if TYPE_CHECKING:
     from .context import MachineRuntime
@@ -113,7 +116,11 @@ class RecoveryOperation:
         try:
             value = document["project_recovery"]
             old = ProjectBinding.from_dict(value["old"])
-            entry = ProjectInventoryEntry.from_dict(value["entry"])
+            entry_value = value["entry"]
+            if isinstance(entry_value, dict) and set(entry_value) - {"project_id", "shared_root", "enabled"}:
+                # QQTOOLS-COMPAT-0032: a recovery prepared by qexp 1.4.0 records naming fields.
+                entry_value = legacy_inventory_entry(entry_value, old.machine_name, runtime_root=runtime_root)
+            entry = ProjectInventoryEntry.from_dict(entry_value)
             result = cls(
                 value["operation_id"],
                 old,
@@ -304,7 +311,7 @@ def _read_inventory(runtime: MachineRuntime) -> tuple[int, list[ProjectInventory
     path = runtime.paths["inventory"]
     if not stat.S_ISREG(path.lstat().st_mode):
         raise RecoveryOperationalError("Machine Project inventory must be a regular non-symlink file.")
-    return decode_inventory(read_json(path))
+    return read_inventory_record(runtime, path)
 
 
 def _matching_entry(binding: ProjectBinding, entries: list[ProjectInventoryEntry]) -> ProjectInventoryEntry:
@@ -421,8 +428,13 @@ def _new_operation(
     registry_revision: int,
     inventory_revision: int,
 ) -> RecoveryOperation:
-    if entry.enabled != binding.enabled or entry.name_source not in {"default", "explicit"}:
-        raise RecoveryOperationalError("Resolve the Project inventory's enablement and naming intent before recovery.")
+    if entry.enabled != binding.enabled:
+        raise RecoveryOperationalError("Resolve the Project inventory's enablement before recovery.")
+    machine_name = load_agent_config(runtime).name
+    if binding.machine_name != machine_name:
+        raise RecoveryOperationalError(
+            name_mismatch_details(runtime.root, binding.shared_root, binding.machine_name, machine_name)["message"]
+        )
     cfg, root_identity = _project_config(binding)
     record = _registration(cfg, binding)
     if record["generation"] != binding.registration_generation:
@@ -631,8 +643,6 @@ def _result(
         runtime_id=old.runtime_instance_id,
         runtime_root=str(runtime.root),
         machine_name=old.machine_name,
-        name_source=operation.entry.name_source,
-        name_override=operation.entry.name_override,
         old_generation=old.registration_generation,
         new_generation=operation.target_generation if status != "preview" and operation.phase != "prepared" else None,
         registration_generation=current.registration_generation if current is not None else None,

@@ -125,9 +125,9 @@ def stale_binding(machine, tmp_path, monkeypatch):
     from qqtools.plugins.qexp.agent.setup import initialize_machine, register_projects, set_project_enablement
     from tests.fixtures.qexp_fault_worlds import expire_registration, shared_project_with_alias
 
-    initialize_machine(machine, "g3")
+    initialize_machine(machine, "g2")
     project, alias = shared_project_with_alias(tmp_path)
-    register_projects(machine, [project], machine_name="g2")
+    register_projects(machine, [project])
     (binding,) = machine.load_registry()[1]
     set_project_enablement(machine, binding.project_id, False)
     expire_registration(project, "g2")

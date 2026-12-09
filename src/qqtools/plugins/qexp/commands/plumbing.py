@@ -23,6 +23,7 @@ from ..agent.inventory import (
     inventory_selection_error,
     load_inventory,
 )
+from ..agent.machine_naming import NAME_MISMATCH, name_mismatch_details
 from ..config_types import RootConfig
 from ..gpu_policy import show_gpu_policy
 from ..layout import project_id
@@ -882,11 +883,7 @@ def inspect_project_binding(
         elif entry is not None:
             target_project_id = entry.project_id
 
-    machine_name = (
-        binding.machine_name
-        if binding is not None
-        else (entry.name_override if entry is not None and entry.name_override else default_machine_name)
-    )
+    machine_name = binding.machine_name if binding is not None else default_machine_name
 
     local_registry: dict[str, Any] = {
         "present": binding is not None,
@@ -905,8 +902,6 @@ def inspect_project_binding(
         "error": inventory_error
         or ("multiple conflicting inventory entries matched" if len(matching_entries) > 1 else None),
         "enabled": entry.enabled if entry is not None else None,
-        "name_source": entry.name_source if entry is not None else None,
-        "name_override": entry.name_override if entry is not None else None,
     }
 
     reg_path = machine_registration_path(shared_root, machine_name)
@@ -951,6 +946,9 @@ def inspect_project_binding(
             reasons.append(local_registry["error"])
         if local_inventory["error"]:
             reasons.append(local_inventory["error"])
+    elif binding is not None and binding.machine_name != default_machine_name:
+        status = NAME_MISMATCH
+        reasons.append("binding_machine_name_mismatch")
     elif not shared_registration["accessible"]:
         status = "inaccessible"
         reasons.append("shared_root_inaccessible")
@@ -999,7 +997,7 @@ def inspect_project_binding(
             reasons.append(f"shared_registration_{shared_registration['write_eligibility']}")
 
     write_eligible = bool(status == "converged" and shared_registration["write_eligibility"] == "eligible")
-    return {
+    result: dict[str, Any] = {
         "schema_version": 1,
         "machine_runtime_root": str(runtime.root),
         "machine_name": default_machine_name,
@@ -1016,6 +1014,11 @@ def inspect_project_binding(
             "reasons": reasons,
         },
     }
+    if status == NAME_MISMATCH:
+        result["name_mismatch"] = name_mismatch_details(
+            runtime.root, shared_root, binding.machine_name, default_machine_name
+        )
+    return result
 
 
 __all__ = [

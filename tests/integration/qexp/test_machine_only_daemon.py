@@ -219,7 +219,7 @@ def test_restart_cli_reports_only_fresh_observations_for_the_replaced_agent(tmp_
     for index, name in enumerate(project_names):
         project = tmp_path / name
         initialize_project(project)
-        assert register_projects(runtime, [project], machine_name=f"g{index}")["projects"][0]["status"] == "registered"
+        assert register_projects(runtime, [project])["projects"][0]["status"] == "registered"
         bindings.append(runtime.resolve_project_binding(project / ".qexp"))
 
     pid = os.getpid()

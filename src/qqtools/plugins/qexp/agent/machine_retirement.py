@@ -11,22 +11,149 @@ from pathlib import Path
 from ..config_types import RootConfig
 from ..layout import save_machine_registration, validate_root_contract
 from ..lease import lease_policy_lock_path, load_lease_policy, parse_utc
+from ..runtime.authority_scan import validate_evidence_path
 from ..runtime.locks import exclusive, machine_lock, schema_lock
-from ..runtime.paths import attempt_path, shared_paths
+from ..runtime.paths import attempt_path, lock_path, shared_paths
 from ..runtime.records import AttemptRecord, TaskRecord, utc_now, validate_identifier
 from ..runtime.registration_protocol import (
     MAX_REGISTRATION_RECORD_BYTES,
+    _read_protocol_record,
     assert_name_unreserved,
-    reservation_path,
+    read_registration_document,
     validate_registration,
 )
 from ..runtime.store import read_json, require_json_size
-from ..runtime.takeover_registration import _RegistrationScope
+from .bindings import ProjectBinding
 from .config import validate_agent_name
 from .context import MachineRuntime
 from .inventory import canonical_shared_root
 from .project_io_terminal import _has_superseded_ownership
-from .project_takeover import _observe_binding, _observe_project_id, _observe_registration
+
+
+def _directory_identity(path: Path) -> tuple[int, int]:
+    metadata = path.lstat()
+    if not stat.S_ISDIR(metadata.st_mode):
+        raise RuntimeError(f"Project directory is redirected or unavailable: {path}")
+    return metadata.st_dev, metadata.st_ino
+
+
+class _RetirementScope:
+    """Verify that the retirement write stays within the Project directories we locked."""
+
+    def __init__(self, root: Path, cfg: RootConfig) -> None:
+        self.root = root
+        paths = shared_paths(root)
+        required = (
+            root,
+            paths["locks"],
+            paths["locks"] / "machines",
+            paths["project"],
+            paths["schema"],
+            paths["machines"],
+            paths["machines"] / cfg.machine_name,
+        )
+        if root.resolve(strict=True) != root:
+            raise RuntimeError("Project root is redirected during retirement.")
+        try:
+            self.directories = {path: _directory_identity(path) for path in required}
+        except FileNotFoundError as exc:
+            raise RuntimeError(f"Project directory is missing: {exc.filename}") from exc
+        self.lock_paths = (
+            lock_path(root, "schema"),
+            paths["locks"] / "registrations.lock",
+            lock_path(root, "machines", cfg.machine_name),
+        )
+        self.locks = {path: self._lock_identity(path) for path in self.lock_paths}
+
+    def _lock_identity(self, path: Path) -> tuple[int, int] | None:
+        if not validate_evidence_path(path, self.root):
+            return None
+        metadata = path.lstat()
+        return metadata.st_dev, metadata.st_ino
+
+    def record_acquired_locks(self) -> None:
+        for path, expected in self.locks.items():
+            current = self._lock_identity(path)
+            if current is None or (expected is not None and expected != current):
+                raise RuntimeError("Project registration lock identity changed.")
+            self.locks[path] = current
+
+    def check_current(self) -> None:
+        try:
+            changed = self.root.resolve(strict=True) != self.root or any(
+                _directory_identity(path) != identity for path, identity in self.directories.items()
+            )
+        except FileNotFoundError:
+            changed = True
+        if changed:
+            raise RuntimeError("Project directories changed during retirement.")
+        if any(self._lock_identity(path) != identity for path, identity in self.locks.items()):
+            raise RuntimeError("Project registration lock identity changed.")
+
+
+def _observe_project_id(root: Path) -> str:
+    path = shared_paths(root)["project"] / "identity.json"
+    try:
+        envelope = _read_protocol_record(path)
+    except (OSError, RuntimeError) as exc:
+        raise RuntimeError(f"Project identity cannot be read at {path}: {exc}") from exc
+    record = envelope.get("project") if envelope is not None else None
+    stable_id = record.get("project_id") if isinstance(record, dict) else None
+    if (
+        not isinstance(stable_id, str)
+        or not stable_id
+        or stable_id == "."
+        or any(token in stable_id for token in ("/", "\\", "..", "\x00"))
+        or record.get("shared_root") != str(root)
+    ):
+        raise RuntimeError(f"Project identity does not match the selected Project at {path}.")
+    return stable_id
+
+
+def _observe_binding(
+    runtime: MachineRuntime, root: Path, selected_project_id: str, runtime_id: str
+) -> ProjectBinding | None:
+    _, bindings = runtime.load_registry_uncached()
+    matches = [
+        binding for binding in bindings if binding.project_id == selected_project_id or binding.shared_root == root
+    ]
+    if not matches:
+        return None
+    if len(matches) != 1:
+        raise RuntimeError("Local registry has multiple bindings matching the selected Project.")
+    binding = matches[0]
+    if (
+        binding.project_id != selected_project_id
+        or binding.shared_root != root
+        or binding.runtime_instance_id != runtime_id
+        or binding.runtime_root not in {None, str(runtime.root)}
+        or not binding.registration_generation
+        or binding.machine_name == "."
+        or "\x00" in binding.machine_name
+    ):
+        raise RuntimeError("Local registry binding does not match the selected Project and machine runtime.")
+    return binding
+
+
+def _observe_registration(cfg: RootConfig, selected_project_id: str) -> dict | None:
+    try:
+        envelope = read_registration_document(cfg)
+        if envelope is None:
+            return None
+        record = envelope.get("registration")
+        validate_registration(record, selected_project_id, cfg)
+        runtime_root = record["runtime_root"]
+        runtime_path = Path(runtime_root)
+        if (
+            runtime_path.anchor != "/"
+            or ".." in runtime_path.parts
+            or "\x00" in runtime_root
+            or str(runtime_path) != runtime_root
+        ):
+            raise RuntimeError("registration runtime_root is not a canonical absolute path.")
+    except (OSError, RuntimeError, TypeError) as exc:
+        raise RuntimeError(f"Project registration for {cfg.machine_name!r} cannot be read or validated: {exc}") from exc
+    return record
 
 
 def _directory_stamp(path: Path) -> tuple[int, int, int]:
@@ -142,7 +269,7 @@ def retire_machine(runtime: MachineRuntime, path: str, machine: str, plan_id: st
     if name == "." or "\x00" in name:
         raise ValueError("Invalid target machine name")
     cfg = RootConfig.from_canonical_paths(root, root.parent, name, runtime.root)
-    scope = _RegistrationScope(root, [cfg], reservation_path(cfg).parent)
+    scope = _RetirementScope(root, cfg)
     validate_root_contract(cfg)
     project_id = _observe_project_id(root)
     runtime_id = runtime.observe_instance_id()

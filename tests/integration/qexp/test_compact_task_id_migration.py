@@ -894,16 +894,19 @@ def test_empty_bridge_without_first_group_service_enrollment(tmp_path):
     assert activation.is_group_service_active(root)
 
 
-def test_registration_reservation_for_another_name_blocks_cutover(tmp_path):
-    from qqtools.plugins.qexp.agent.registration_replacement import _reservation_document
+def _registration_reservation(fields):
+    """Shape a shared-format reservation, as a qexp 1.4.0 machine left it during a rename."""
+    return {"registration_reservation": {"version": 1, **fields}}
 
+
+def test_registration_reservation_for_another_name_blocks_cutover(tmp_path):
     cfg = _registered_bridge(tmp_path)
     root = cfg.shared_root
     reservation = root / "project/registration-reservations/requested-peer.json"
     host = read_json(root / "machines/host/registration.json")["registration"]
     atomic_replace(
         reservation,
-        _reservation_document(
+        _registration_reservation(
             {
                 "transaction_id": "pending-replacement",
                 "project_id": host["project_id"],

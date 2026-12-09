@@ -27,6 +27,7 @@ from .primitives import (
     format_continuation,
     format_next,
     format_runtime_action,
+    name_mismatch_repair_lines,
 )
 from .style import style_dim, style_key_value_line, style_lines, style_padded_state
 
@@ -528,6 +529,7 @@ def _render_project_binding(result: Mapping[str, Any], presentation: Mapping[str
         fields.append("disabled")
     label = {
         "expired": "registration expired",
+        "name_mismatch": "machine name mismatch",
         "runtime_mismatch": "registration ownership mismatch",
         "generation_mismatch": "registration generation mismatch",
         "conflict": "conflicting binding records",
@@ -546,7 +548,11 @@ def _render_project_binding(result: Mapping[str, Any], presentation: Mapping[str
 
     lines = [f"Project: {_sanitize(project)} ({' · '.join(fields)})"]
     scope = {**presentation, "machine_runtime_root": result["machine_runtime_root"]}
-    if conv["write_eligible"]:
+    mismatch = result.get("name_mismatch")
+    if isinstance(mismatch, Mapping):
+        lines.append(f"Blocked: {_sanitize(mismatch.get('message'))}")
+        lines.extend(name_mismatch_repair_lines(mismatch, indent="  "))
+    elif conv["write_eligible"]:
         lines.append(f"Next: {format_runtime_action(('ps', '-p', project), scope)}")
     elif status == "expired":
         # The producer reports expired only after verifying ownership and generation.

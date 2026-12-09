@@ -594,17 +594,9 @@ def dispatch_submission(
             else:
                 resource_summary = f"{first_task_spec.get('requested_gpus', 1)} GPU"
             machine_name = first_task_spec.get("home_machine")
-            if machine_name == "current":
-                machine_name = execution_context.machine_runtime.root.name
-                try:
-                    from ..agent.config import load_agent_config
-
-                    machine_name = load_agent_config(
-                        execution_context.machine_runtime,
-                        require_initialized=True,
-                    ).name
-                except (OSError, ValueError, RuntimeError):
-                    pass
+            if machine_name in (None, "current"):
+                # "current" resolves to the submitting binding's machine name, as in the Task record.
+                machine_name = cfg.machine_name
             presentation.update(
                 {
                     "porcelain_run": True,

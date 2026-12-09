@@ -1,4 +1,4 @@
-next_id = 32
+next_id = 33
 
 [[items]]
 id = "QQTOOLS-COMPAT-0029"
@@ -71,3 +71,27 @@ machine_status_command = "qexp agent status --format json"
 recovery_command = "qexp agent restart"
 workload_continuity = true
 interruption_budget_seconds = 30
+
+[[items]]
+id = "QQTOOLS-COMPAT-0032"
+component = "qexp.unified-machine-name"
+kind = "cli_and_local_state"
+status = "legacy_removed"
+summary = "Per-Project registration names, the register --machine/--name-source/--replace-current/--cancel-replacement options and admin takeover are removed; every binding uses agent.name. Transition checks remain: a version-1 local inventory is accepted when its name overrides equal agent.name, a 1.4.0 recovery operation entry is read the same way, and a leftover project-registration-replacement.json blocks agent start and enrollment."
+introduced_in = "1.4.0"
+legacy_removed_in = "1.5.0"
+transition_purged_in = "1.6.0"
+marker = "QQTOOLS-COMPAT-0032"
+owner = "qexp"
+verification = ["tests/integration/qexp/test_unified_machine_naming.py"]
+extensions = []
+normal_level = "L1"
+recovery_level = "L1"
+source_versions = ["1.4.0"]
+target_version = "1.5.0"
+mixed_version_range = ["1.4.0", "1.5.0"]
+normal_commands = ["qexp project list --details", "qexp agent restart"]
+machine_status_command = "qexp agent status"
+recovery_command = "qexp agent name --set-to NAME"
+workload_continuity = true
+interruption_budget_seconds = 60

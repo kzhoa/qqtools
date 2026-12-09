@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- qexp: every Project on a MachineRuntime now registers under its single machine
+  name (`agent.name`). `qexp project register` drops `--machine` and
+  `--name-source`, and its `--replace-current` and `--cancel-replacement` options
+  are removed along with `qexp admin takeover`. `qexp agent name --set-to` refuses
+  to rename while any Project binding uses another name. A 1.4.0 binding frozen
+  under an older name is reported as `name_mismatch` and admits no new Tasks until
+  you run `qexp agent name --set-to <binding name>` or re-register the Project.
+  `qexp run` now echoes the Task's actual home machine. Submissions to a remote
+  `--home-machine` without a write-eligible registration warn in the dry-run
+  preview and in scheduling readiness. Finish pending 1.4.0 renames or takeovers
+  before upgrading. See the
+  [upgrade guide](docs/spec/qexp_upgrade_guide.md#one-machine-name-per-machineruntime).
+
 ## v1.4.0
 
 - Upgrade every existing installation through the released 1.3.35 bridge before

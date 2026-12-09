@@ -17,7 +17,7 @@ def test_secret_env_can_be_cleared_alone_and_with_another_edit(tmp_path, capsys)
     runtime_root = tmp_path / "machine-runtime"
     runtime = MachineRuntime(runtime_root)
     initialize_machine(runtime, "gpu-1")
-    register_projects(runtime, [cfg.shared_root], machine_name="gpu-1")
+    register_projects(runtime, [cfg.shared_root])
     command = [
         "--project",
         str(cfg.shared_root),
@@ -51,8 +51,8 @@ def test_secret_env_can_be_cleared_alone_and_with_another_edit(tmp_path, capsys)
 def test_project_notification_edit_reads_stdin_without_enabling_delivery(tmp_path, monkeypatch, capsys):
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
     runtime = MachineRuntime(tmp_path / "machine-runtime")
-    initialize_machine(runtime, "global-gpu")
-    register_projects(runtime, [cfg.shared_root], machine_name="gpu-1")
+    initialize_machine(runtime, "gpu-1")
+    register_projects(runtime, [cfg.shared_root])
     command = [
         "--project",
         str(cfg.shared_root),

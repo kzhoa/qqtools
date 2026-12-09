@@ -1,7 +1,7 @@
 ---
 doc_type: spec
 status: active
-updated_at: 2026-12-08
+updated_at: 2026-12-09
 archived_at:
 ---
 
@@ -18,6 +18,37 @@ Fresh installations can initialize a Project directly on 1.4.0.
 Projects created with 1.3.35 start with a verified empty Attempt log inventory.
 Existing Projects acquire the writer fence and verify their historical Attempts
 through the upgrade coordinator.
+
+## One machine name per MachineRuntime
+
+From the release after 1.4.0, every Project on a MachineRuntime uses its
+`agent.name`. Upgrade machine by machine and restart each agent; shared Project,
+Task, Group and Attempt records are unchanged (QQTOOLS-COMPAT-0032, L1).
+
+Before upgrading a machine, run `qexp project list --details` with 1.4.0 and check
+that every Project shows the name from `qexp agent name`. On each machine, also
+finish or cancel any pending `project register --replace-current` or
+`admin takeover` operation. The new release refuses to start an agent while one
+is pending. A local inventory entry with a different explicit name also blocks
+the upgraded commands. Fix either case with 1.4.0 first.
+
+A binding that kept an older name after `qexp agent name --set-to` (for example
+registered as `g2` on a machine now named `g3`) stays supervised after the
+upgrade but admits no new Tasks. `qexp project list`, `project binding`,
+`agent status` and `ps` mark it `name_mismatch`. Repair it in one of two ways:
+
+```sh
+qexp agent name --set-to g2          # keep the registered name
+# or drain the Project, then
+qexp project disable PATH && qexp project remove PATH
+qexp project register PATH           # registers it as g3
+```
+
+`project register --machine`, `--name-source`, `--replace-current`,
+`--cancel-replacement` and `qexp admin takeover` are removed. Replacement
+hardware initializes as the lost machine (`qexp init --machine g2`) and runs
+`qexp project register PATH --adopt-existing`. To serve a lost machine's Tasks
+from a peer, use Group spillover or `qexp admin machine retire`.
 
 ## Offline Task ID migration in 1.4.0
 

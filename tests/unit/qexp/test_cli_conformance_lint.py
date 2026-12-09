@@ -16,8 +16,6 @@ APPENDIX_A_ALLOWLIST = frozenset(
         "qexp submit: -n",
         "qexp init: --machine",
         "qexp up: --machine",
-        "qexp project register: --machine",
-        "qexp admin takeover: --machine",
         "qexp admin machine retire: --machine",
     }
 )

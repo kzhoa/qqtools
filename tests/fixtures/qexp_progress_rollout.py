@@ -62,7 +62,7 @@ def actor(root: Path, action: str, task_id: str | None) -> dict:
         cfg = init_shared_root(root / ".qexp", "rollout-machine", runtime_root=root / "local")
         if not runtime.has_identity:
             initialize_machine(runtime, cfg.machine_name, agent_mode="daemon")
-        register_projects(runtime, [cfg.shared_root], machine_name=cfg.machine_name)
+        register_projects(runtime, [cfg.shared_root])
         binding = runtime.ensure_binding(cfg.shared_root, cfg.machine_name)[0]
         runtime_root = runtime.project_paths(binding.project_id)["root"]
         (root / "runtime-root").write_text(str(runtime_root))

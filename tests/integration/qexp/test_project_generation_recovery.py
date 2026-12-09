@@ -26,17 +26,16 @@ from qqtools.plugins.qexp.runtime.store import atomic_replace
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
 
 
-@pytest.fixture(params=["explicit", "default"])
-def enrolled(tmp_path, request):
+@pytest.fixture
+def enrolled(tmp_path):
     runtime = MachineRuntime(tmp_path / "custom runtime")
-    initialize_machine(runtime, "frozen")
+    initialize_machine(runtime, "g3")
     project = tmp_path / "my project"
     initialize_project(project)
-    options = {"machine_name": "g3"} if request.param == "explicit" else {}
-    register_projects(runtime, [project], **options)
+    register_projects(runtime, [project])
     from qqtools.plugins.qexp.agent.config import set_agent_config
 
-    set_agent_config(runtime, name="changed-default", agent_mode="on_demand")
+    set_agent_config(runtime, agent_mode="on_demand")
     binding = runtime.resolve_project_binding(project / ".qexp")
     return runtime, binding
 
@@ -80,7 +79,7 @@ def test_recovery_requires_distinct_rebind_and_enable_authorizations(enrolled, c
     assert code == 0
     after = runtime.resolve_project_binding(old.shared_root)
     inventory = load_inventory(runtime)[1][0]
-    assert (inventory.name_source, inventory.name_override) == (before.name_source, before.name_override)
+    assert (inventory.project_id, inventory.shared_root) == (before.project_id, before.shared_root)
     assert after.machine_name == old.machine_name and after.enabled is False
     assert after.registration_generation != old.registration_generation
     assert read_consumer_progress(old.shared_root, **retired)["project_activation_consumer"]["state"] == "retired"
@@ -245,7 +244,7 @@ def test_enable_guard_persists_through_precheck_failure_and_restart(enrolled, tm
     retire(runtime, old)
     peer = tmp_path / "other"
     initialize_project(peer)
-    register_projects(runtime, [peer], machine_name="peer")
+    register_projects(runtime, [peer])
     assert set_project_enablement(runtime, peer, False)["status"] == "committed"
     plan = recovery.recover_project(runtime, old.project_id)
     entered, release = Event(), Event()
@@ -315,7 +314,7 @@ def test_shared_registration_delay_leaves_other_machine_bindings_manageable(enro
     runtime, old = enrolled
     peer = tmp_path / "peer"
     initialize_project(peer)
-    register_projects(runtime, [peer], machine_name="g2")
+    register_projects(runtime, [peer])
     retire(runtime, old)
     plan = recovery.recover_project(runtime, old.project_id)
     # Hold the live shared operation after the conditional journal write.

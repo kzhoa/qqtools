@@ -13,6 +13,7 @@ from .layout import project_id
 from .runtime.dependencies import DependencyGate, dependency_gate
 from .runtime.group_cancellation import has_active_cancellation
 from .runtime.group_namespace import group_visibility, read_group_raw
+from .runtime.home_machine_eligibility import home_machine_gap
 from .runtime.operation_store import operation_exists
 from .runtime.paths import machine_path
 from .runtime.project_readiness import read_project_readiness
@@ -82,6 +83,7 @@ class TaskSchedulingObserver:
         self._submissions: dict[str, str] = {}
         self._readiness: dict[str, dict[str, Any]] = {}
         self._gpu_counts: dict[str, tuple[int, int] | None] = {}
+        self._home_gaps: dict[str, str | None] = {}
         self._observed_tasks = 0
 
     def inspect_submission(self, tasks: list[TaskRecord]) -> list[dict[str, Any]]:
@@ -248,6 +250,22 @@ class TaskSchedulingObserver:
                 action="Review Task placement, requested resources, and Group Worker configuration.",
             )
 
+        if task.placement_runtime["queue_scope"] == "home" and set(candidates) == {home}:
+            if home not in self._home_gaps:
+                self._home_gaps[home] = home_machine_gap(self.cfg, home)
+            gap = self._home_gaps[home]
+            if gap is not None:
+                return _explain(
+                    base,
+                    "blocked",
+                    "home_machine_ineligible",
+                    f"The Task's {gap}.",
+                    role="Task owner",
+                    action=(
+                        f"Start or re-register the agent on {home}, or cancel the Task and resubmit it with "
+                        "--home-machine current."
+                    ),
+                )
         for machine, worker in candidates.items():
             if len(base["candidates"]) >= _MAX_MACHINE_OBSERVATIONS:
                 break

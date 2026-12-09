@@ -39,6 +39,7 @@ from .config import (
 from .context import MachineRuntime
 from .identity import load_identity_record, require_fresh_runtime
 from .inventory import (
+    INVENTORY_VERSION,
     InventoryReconciliation,
     ProjectInventoryEntry,
     canonical_shared_root,
@@ -50,13 +51,10 @@ from .inventory import (
     reconcile_live_bindings_locked,
     save_inventory_locked,
 )
+from .legacy_naming import LegacyNamingBlocked
+from .machine_naming import name_mismatch_details
 from .project_admin import register_project, unregister_project
 from .project_recovery import RecoveryMutationBlocked, assert_binding_mutation_allowed
-from .registration_replacement import (
-    ReplacementOperationalError,
-    ReplacementUsageError,
-    replace_current_project_registration,
-)
 
 
 class SetupUsageError(ValueError):
@@ -498,7 +496,8 @@ def initialize_machine(
                 )
             if not machine_runtime.paths["inventory"].exists():
                 atomic_replace(
-                    machine_runtime.paths["inventory"], {"inventory": {"version": 1, "revision": 0, "entries": []}}
+                    machine_runtime.paths["inventory"],
+                    {"inventory": {"version": INVENTORY_VERSION, "revision": 0, "entries": []}},
                 )
             return {
                 "action": "initialized",
@@ -677,6 +676,8 @@ def _entry_by_identity(
 def _reconcile_inventory_for_intent(machine_runtime: MachineRuntime):
     try:
         result = reconcile_live_bindings_locked(machine_runtime)
+    except LegacyNamingBlocked as exc:
+        raise SetupOperationalError(str(exc)) from exc
     except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
         raise SetupOperationalError(
             "machine registry or Project inventory is unavailable; preserve local state and retry."
@@ -734,8 +735,6 @@ def _result_for_binding(
         "project_id": entry.project_id,
         "shared_root": str(entry.shared_root),
         "enabled": entry.enabled,
-        "name_source": entry.name_source,
-        "name_override": entry.name_override,
         "status": status,
     }
     if binding is not None:
@@ -747,8 +746,6 @@ def _result_for_binding(
                 "runtime_instance_id": binding.runtime_instance_id,
             }
         )
-    elif entry.name_override is not None:
-        result["machine_name"] = entry.name_override
     if reason is not None:
         result["reason"] = reason
     return result
@@ -773,41 +770,12 @@ def _validate_project_enrollment(root: Path) -> None:
     load_root_config(root, "project-enrollment", require_initialized=True)
 
 
-def _name_intent(
-    runtime: MachineRuntime,
-    config: AgentConfig,
-    entry: ProjectInventoryEntry | None,
-    binding: Any | None,
-    *,
-    machine_name: str | None,
-    name_source: str | None,
-) -> tuple[str, str, str | None]:
-    if machine_name is not None and name_source == "default":
-        raise SetupUsageError("--machine and --name-source default are mutually exclusive.")
-    requested_source = "explicit" if machine_name is not None else name_source
-    if requested_source is not None and requested_source not in {"default", "explicit"}:
-        raise SetupUsageError("--name-source must be default or explicit for registration.")
-    if entry is not None and entry.name_source == "unresolved" and requested_source is None:
-        raise SetupUsageError("name_source_unresolved")
-    source = requested_source or (entry.name_source if entry is not None else "default")
-    override = machine_name if machine_name is not None else (entry.name_override if entry is not None else None)
-    if source == "default":
-        override = None
-    if binding is not None:
-        if machine_name is not None and machine_name != binding.machine_name:
-            raise SetupUsageError(
-                f"Project {binding.project_id!r} is already registered as {binding.machine_name!r}; "
-                "ordinary registration cannot adopt or rename it."
-            )
-        effective = binding.machine_name
-        # Source confirmation changes only future inventory intent; effective
-        # registration name remains frozen.
-        return effective, source, override
-    if source == "explicit" and override is None:
-        effective = config.name
-    else:
-        effective = override or config.name
-    return validate_agent_name(effective), source, override
+def _binding_name_conflict(
+    machine_runtime: MachineRuntime, binding: ProjectBinding | None, machine_name: str
+) -> dict[str, Any] | None:
+    if binding is None or binding.machine_name == machine_name:
+        return None
+    return name_mismatch_details(machine_runtime.root, binding.shared_root, binding.machine_name, machine_name)
 
 
 def register_projects(
@@ -815,57 +783,26 @@ def register_projects(
     paths: Iterable[str | Path] = (),
     *,
     from_pool: bool = False,
-    machine_name: str | None = None,
-    name_source: str | None = None,
     adopt_existing: bool = False,
-    replace_current: bool = False,
-    cancel_replacement: bool = False,
     expected_adoption: RegistrationIdentity | None = None,
     expected_runtime_id: str | None = None,
     expected_machine_name: str | None = None,
     expected_project_id: str | None = None,
 ) -> dict[str, Any]:
-    """Enroll explicit Projects or the saved local inventory incrementally."""
+    """Enroll explicit Projects or the saved local inventory under the runtime machine name."""
     machine_runtime = _runtime(runtime)
     machine_runtime.require_initialized()
     selected_paths = list(paths)
-    if replace_current or cancel_replacement:
-        if replace_current and cancel_replacement:
-            raise SetupUsageError("--replace-current and --cancel-replacement are mutually exclusive.")
-        if from_pool or len(selected_paths) != 1:
-            raise SetupUsageError("replacement requires exactly one explicit Project path.")
-        if name_source is not None or adopt_existing:
-            raise SetupUsageError("replacement does not accept --name-source or --adopt-existing.")
-        if cancel_replacement and machine_name is not None:
-            raise SetupUsageError("--cancel-replacement does not accept --machine.")
-        if replace_current and machine_name is None:
-            raise SetupUsageError("--replace-current requires --machine NAME.")
-        try:
-            return replace_current_project_registration(
-                machine_runtime,
-                selected_paths[0],
-                machine_name,
-                cancel_replacement=cancel_replacement,
-            )
-        except ReplacementUsageError as exc:
-            raise SetupUsageError(str(exc)) from exc
-        except ReplacementOperationalError as exc:
-            raise SetupOperationalError(str(exc)) from exc
     if from_pool and selected_paths:
         raise SetupUsageError("Project register paths and --from-pool are mutually exclusive.")
     if not from_pool and not selected_paths:
         raise SetupUsageError("project register requires at least one Project path or --from-pool.")
-    if machine_name is not None and (from_pool or len(selected_paths) != 1):
-        raise SetupUsageError("--machine requires exactly one explicit Project path.")
-    if machine_name is not None and name_source == "default":
-        raise SetupUsageError("--machine and --name-source default are mutually exclusive.")
-    if from_pool and (machine_name is not None or name_source is not None):
-        raise SetupUsageError("--from-pool does not accept --machine or --name-source.")
-    if adopt_existing and (from_pool or len(selected_paths) != 1 or machine_name is None):
-        raise SetupUsageError("--adopt-existing requires one Project path and --machine NAME.")
+    if adopt_existing and (from_pool or len(selected_paths) != 1):
+        raise SetupUsageError("--adopt-existing requires exactly one explicit Project path.")
     if expected_adoption is not None and not adopt_existing:
         raise SetupUsageError("An adoption witness requires explicit adoption.")
     config = load_agent_config(machine_runtime)
+    machine_name = validate_agent_name(config.name)
     with machine_runtime.agent_lifecycle_guard():
         if expected_runtime_id is not None and machine_runtime.observe_instance_id() != expected_runtime_id:
             raise SetupOperationalError("The local machine identity changed before registration.")
@@ -891,14 +828,6 @@ def register_projects(
                                 "project_id": known_entry.project_id if known_entry is not None else None,
                                 "shared_root": str(root),
                                 "enabled": known_entry.enabled if known_entry is not None else True,
-                                "name_source": (
-                                    known_entry.name_source
-                                    if known_entry is not None
-                                    else ("explicit" if machine_name is not None else (name_source or "default"))
-                                ),
-                                "name_override": (
-                                    known_entry.name_override if known_entry is not None else machine_name
-                                ),
                                 "status": "conflicting",
                                 "reason": str(exc),
                             }
@@ -920,23 +849,11 @@ def register_projects(
                             _result_for_binding(exact_entry, binding, status="conflicting", reason=str(exc))
                         )
                         continue
-                    effective, source, override = _name_intent(
-                        machine_runtime,
-                        config,
-                        current,
-                        binding,
-                        machine_name=machine_name,
-                        name_source=name_source,
-                    )
-                    if expected_machine_name is not None and effective != expected_machine_name:
+                    if expected_machine_name is not None and machine_name != expected_machine_name:
                         raise SetupOperationalError("The planned Project registration name changed.")
-                    updated = ProjectInventoryEntry(
-                        stable_id, root, current.enabled if current else True, source, override
-                    )
-                    entries = [updated if item == current else item for item in entries]
                     if current is None:
-                        entries.append(updated)
-                    selected_entries.append(updated)
+                        entries.append(exact_entry)
+                    selected_entries.append(exact_entry)
             if entries != load_inventory(machine_runtime)[1]:
                 revision += 1
                 save_inventory_locked(machine_runtime, revision, entries)
@@ -947,10 +864,11 @@ def register_projects(
                 binding, binding_conflict = exact_binding_for_entry(entry, reconciliation.bindings)
                 if binding_conflict:
                     raise SetupOperationalError("Project registry identity and shared path conflict.")
-                if from_pool and entry.name_source == "unresolved":
-                    results.append(
-                        _result_for_binding(entry, binding, status="conflicting", reason="name_source_unresolved")
-                    )
+                mismatch = _binding_name_conflict(machine_runtime, binding, machine_name)
+                if mismatch is not None:
+                    result = _result_for_binding(entry, binding, status="name_mismatch", reason=mismatch["message"])
+                    result["name_mismatch"] = mismatch
+                    results.append(result)
                     continue
                 if not entry.shared_root.is_dir():
                     results.append(_result_for_binding(entry, binding, status="inventory_only", reason="missing_mount"))
@@ -961,28 +879,12 @@ def register_projects(
                     if _load_project_identity(entry.shared_root) != entry.project_id:
                         raise SetupOperationalError("Project identity changed before registration.")
                     _validate_project_enrollment(entry.shared_root)
-                    effective, source, override = _name_intent(
-                        machine_runtime,
-                        config,
-                        entry,
-                        binding,
-                        machine_name=machine_name if not from_pool else None,
-                        name_source=name_source if not from_pool else None,
-                    )
-                    if expected_machine_name is not None and effective != expected_machine_name:
+                    if expected_machine_name is not None and machine_name != expected_machine_name:
                         raise SetupOperationalError("The planned Project registration name changed.")
-                    if source != entry.name_source or override != entry.name_override:
-                        replacement = ProjectInventoryEntry(
-                            entry.project_id, entry.shared_root, entry.enabled, source, override
-                        )
-                        entries = [replacement if item == entry else item for item in entries]
-                        entry = replacement
-                        revision += 1
-                        save_inventory_locked(machine_runtime, revision, entries)
                     registration = register_project(
                         machine_runtime,
                         entry.shared_root,
-                        effective,
+                        machine_name,
                         enabled=entry.enabled,
                         adopt_existing=adopt_existing,
                         **({"expected_project_id": expected_project_id} if expected_project_id is not None else {}),
@@ -1008,6 +910,8 @@ def list_projects(runtime: MachineRuntime | str | Path | None) -> dict[str, Any]
     machine_runtime.require_initialized()
     try:
         return inventory_status(machine_runtime)
+    except LegacyNamingBlocked:
+        raise
     except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
         raise SetupOperationalError(
             "machine Project registry or inventory is unavailable; registry enablement cannot fall back to inventory."
@@ -1109,6 +1013,10 @@ def _prepare_project_enablement(
         or not binding.registration_generation
     ):
         raise SetupOperationalError("Project binding belongs to a different runtime generation.")
+    if enabled:
+        mismatch = _binding_name_conflict(machine_runtime, binding, load_agent_config(machine_runtime).name)
+        if mismatch is not None:
+            raise SetupOperationalError(mismatch["message"])
     try:
         assert_binding_mutation_allowed(machine_runtime.root, binding.project_id, binding)
     except RecoveryMutationBlocked as exc:
@@ -1290,8 +1198,6 @@ def set_project_enablement(
                     entry.project_id,
                     entry.shared_root,
                     enabled,
-                    entry.name_source,
-                    entry.name_override,
                     _canonical_paths=True,
                 )
                 updated_entries = [updated_entry if item == entry else item for item in entries]

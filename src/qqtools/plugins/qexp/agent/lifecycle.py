@@ -47,6 +47,8 @@ from .helpers import (
     _read_pid,
 )
 from .inventory import BindingIndex, load_inventory, observe_live_bindings, reconcile_live_bindings_locked
+from .legacy_naming import LegacyNamingBlocked, require_no_legacy_registration_intent
+from .machine_naming import NAME_MISMATCH, name_mismatch_details
 from .project_io.executor import ProjectIOExecutor
 from .project_io_stop import publish_project_stop_snapshots
 from .scheduler_diagnostics import SchedulerDiagnosticStore, unavailable_summary
@@ -114,14 +116,12 @@ def get_machine_agent_status(
         identity = None
     pid = identity[0] if identity is not None else _read_pid(machine_runtime)
     running = bool(identity or (pid and not probe_local_pid))
-    from .registration_replacement import CANCELLABLE_PHASES, read_replacement_intent
-
-    try:
-        pending_replacement = read_replacement_intent(machine_runtime)
-    except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
-        pending_replacement = {"phase": "unavailable", "error": str(exc)}
+    status_warnings: list[dict[str, str]] = []
     try:
         reconciliation = observe_live_bindings(machine_runtime, runtime_id=runtime_id)
+    except LegacyNamingBlocked as exc:
+        reconciliation = None
+        status_warnings.append({"reason": "legacy_naming_blocked", "message": str(exc)})
     except observation_errors:
         reconciliation = None
     revision = reconciliation.registry_revision if reconciliation is not None else None
@@ -212,20 +212,19 @@ def get_machine_agent_status(
         }
         if waiting:
             project["reason"] = "project_io_lock_wait"
-        if isinstance(pending_replacement, dict) and pending_replacement.get("project_id") == binding.project_id:
-            project["replacement"] = {
-                "action": "project_registration_replacement",
-                "phase": pending_replacement.get("phase"),
-                "old_machine_name": pending_replacement.get("old_machine_name"),
-                "requested_machine_name": pending_replacement.get("requested_machine_name"),
-                "cancellable": pending_replacement.get("phase") in CANCELLABLE_PHASES,
-                "blockers": [],
-            }
-        if eligibility.get("state") == "superseded":
-            replacement_name = f"{binding.machine_name}-replacement"
+        if binding.machine_name != agent_config.name:
+            mismatch = name_mismatch_details(
+                machine_runtime.root, binding.shared_root, binding.machine_name, agent_config.name
+            )
+            project["status"] = NAME_MISMATCH
+            project["name_mismatch"] = mismatch
+            project["blocker"] = mismatch["message"]
+            project["recovery_command"] = mismatch["repair_commands"][0]
+            project["recovery_note"] = mismatch["repair_note"]
+        elif eligibility.get("state") == "superseded":
             project["blocker"] = (
-                f"registration generation {eligibility.get('generation')!r} superseded this environment; "
-                "explicit takeover is required before this binding can dispatch or publish authoritative state."
+                f"registration generation {eligibility.get('generation')!r} superseded this environment; another "
+                f"MachineRuntime now registers as {binding.machine_name!r} in this Project."
             )
             project["recovery_command"] = shlex.join(
                 [
@@ -233,14 +232,13 @@ def get_machine_agent_status(
                     "--machine-runtime-root",
                     str(machine_runtime.root),
                     "project",
-                    "register",
+                    "remove",
                     str(binding.shared_root),
-                    "--machine",
-                    replacement_name,
                 ]
             )
             project["recovery_note"] = (
-                f"The example logical name {replacement_name!r} is illustrative; verify its availability before use."
+                "Two hosts cannot share one machine name. Remove this Project locally, or give this host a new "
+                "machine name once no other Project bindings remain."
             )
         projects.append(project)
     bound_pairs = {(binding.project_id, binding.shared_root) for binding in bindings}
@@ -258,7 +256,7 @@ def get_machine_agent_status(
                 "state": "conflicting" if conflict else "inventory_only",
                 "status": "conflicting" if conflict else "inventory_only",
                 "mount_available": mount_available,
-                "machine_name": inventory_entry.name_override,
+                "machine_name": agent_config.name,
                 "registration_generation": None,
                 "runtime_instance_id": None,
                 "effective_enabled": None,
@@ -343,12 +341,11 @@ def get_machine_agent_status(
         "waiting_for_first_registration": waiting_for_first_registration if running else False,
         "registry_revision": revision,
         "projects": projects,
-        "pending_replacement": pending_replacement,
         "upgrade": upgrade,
         "gpu_policy": gpu_policy,
         "idle_job": idle_job,
         "project_io_isolation": project_io_isolation,
-        "warnings": list(gpu_policy.get("warnings", [])),
+        "warnings": [*status_warnings, *gpu_policy.get("warnings", [])],
     }
     if diagnostics is not None:
         result["diagnostics"] = diagnostics
@@ -392,14 +389,15 @@ def run_machine_agent_loop(
     if machine_runtime.paths["replacement_transaction"].exists():
         raise MachineAgentStartBlockedError("machine agent activation is blocked by a pending machine replacement.")
     machine_runtime.ensure_layout(create_identity=False)
-    from .registration_replacement import read_registration_intents
+    try:
+        require_no_legacy_registration_intent(machine_runtime)
+    except LegacyNamingBlocked as exc:
+        raise MachineAgentStartBlockedError(str(exc)) from exc
 
     with machine_runtime.inventory_guard():
         with machine_runtime.registry_guard():
-            pending_replacement, pending_takeover = read_registration_intents(machine_runtime)
             machine_runtime.load_registry_uncached()
-            if pending_replacement is None and pending_takeover is None:
-                machine_runtime.registration.rollback_pending_locked()
+            machine_runtime.registration.rollback_pending_locked()
     agent_config = load_agent_config(machine_runtime)
     instance_id = instance_id or uuid.uuid4().hex
     if effective_log_max_bytes is None:
@@ -1419,7 +1417,6 @@ _DRAIN_PROJECT_IO_OPERATIONS = frozenset(
         "authority_terminal_publish",
         "authority_running_publish",
         "maintenance_flush_event",
-        "takeover_registration",
     }
 )
 

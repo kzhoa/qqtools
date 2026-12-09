@@ -23,11 +23,11 @@ pytestmark = pytest.mark.integration
 @pytest.fixture
 def projects(tmp_path):
     runtime = MachineRuntime(tmp_path / "machine runtime")
-    initialize_machine(runtime, "machine-default")
+    initialize_machine(runtime, "g3")
     root, other = tmp_path / "project one", tmp_path / "project two"
-    for project, machine in ((root, "g3"), (other, "g2")):
+    for project in (root, other):
         initialize_project(project)
-        assert register_projects(runtime, [project], machine_name=machine)["projects"][0]["status"] == "registered"
+        assert register_projects(runtime, [project])["projects"][0]["status"] == "registered"
     return runtime, root, other
 
 
@@ -66,9 +66,7 @@ def test_status_observes_exact_local_registration_without_enumerating_peers(proj
     assert main(status_args(runtime, root)) == 0
     output = capsys.readouterr().out
     assert "bound as g3" in output
-    assert "Project takeover preview help" not in output
-    assert main([*status_args(runtime, root), "--details"]) == 0
-    assert "Project takeover preview help" in capsys.readouterr().out
+    assert "takeover" not in output
     assert "--machine=g2" not in output
     assert "--machine g2" not in output
 
@@ -108,15 +106,15 @@ def test_status_uses_persisted_project_id(projects, capsys, tmp_path, monkeypatc
     with monkeypatch.context() as patch:
         patch.setattr(layout, "project_id", lambda shared_root: "retained project id")
         initialize_project(root)
-    assert register_projects(runtime, [root], machine_name="g4")["projects"][0]["status"] == "registered"
+    assert register_projects(runtime, [root])["projects"][0]["status"] == "registered"
 
     assert main([*status_args(runtime, root), "--format=json"]) == 0
 
     result = json.loads(capsys.readouterr().out)
     assert main([*status_args(runtime, root)[:-1], "ps"]) == 0
-    assert "Machine: g4" in capsys.readouterr().out
+    assert "Machine: g3" in capsys.readouterr().out
     assert result["project"]["project_id"] == "retained project id"
-    assert result["local_participation"]["binding"]["machine_name"] == "g4"
+    assert result["local_participation"]["binding"]["machine_name"] == "g3"
     assert result["scheduler_diagnostics"]["reason"] == "project_id_unavailable"
     assert all("--project-id" not in command for command in result["next_actions"])
 
@@ -213,7 +211,7 @@ def test_unbound_status_bypasses_execution_context_lookup(projects, capsys, monk
 
     result = json.loads(capsys.readouterr().out)
     assert result["local_participation"]["state"] == "unregistered"
-    assert result["takeover_preview_help"]
+    assert "takeover_preview_help" not in result
     assert not runtime.root.exists()
 
 

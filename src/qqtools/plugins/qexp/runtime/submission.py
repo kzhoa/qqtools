@@ -15,6 +15,7 @@ from .dependency_projection import begin_mutation, complete_mutation, read_proje
 from .group_activity import finalize_submission_activity, prepare_submission_activity, require_activity_writer
 from .group_namespace import provisional_group_reader
 from .group_observation_policy import read_policy_snapshot
+from .home_machine_eligibility import home_machine_gap
 from .locks import (
     dependency_lock,
     group_lock,
@@ -342,10 +343,13 @@ def preview_specs(
         group_action = "create"
     else:
         group_action = "reuse"
+    remote_homes = sorted({item["home_machine"] for item in tasks if item.get("home_machine") != cfg.machine_name})
+    evidence_gaps = tuple(gap for machine in remote_homes if (gap := home_machine_gap(cfg, machine)) is not None)
     return SubmissionPreview(
         tasks=tuple(tasks),
         group_action=group_action,
         worker_additions=_thaw(plan.worker_set_additions),
+        evidence_gaps=evidence_gaps,
         operation_id=operation_id,
         operation_state=operation_state,
         idempotency_key=idempotency_key,

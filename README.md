@@ -366,12 +366,13 @@ be reconciled after a deliberate fresh identity with `qexp project register --fr
 per-project-agent metadata still uses the distinct `qexp admin migrate agent --project PATH --machine NAME` recovery workflow.
 
 `qexp init` always creates a fresh runtime identity when one already exists, even when the name is
-unchanged. It therefore requires confirmation or `--yes`; use `qexp agent name --set-to NAME` for a
-name-only change. Copied images with unfinished evidence require the explicit
+unchanged. It therefore requires confirmation or `--yes`. Every Project on a machine uses its one
+name; `qexp agent name --set-to NAME` renames only while no Project binding uses another name. Copied images with unfinished evidence require the explicit
 `--detach-old-runtime` decision; do not use it when the copy is the only recovery environment.
 
 If a new runtime must take over an expired Project registration for the same logical machine,
-register one Project explicitly with `qexp project register PATH --machine NAME --adopt-existing`.
+initialize it with that name (`qexp init --machine NAME`) and register one Project explicitly with
+`qexp project register PATH --adopt-existing`.
 An actively eligible registration still blocks takeover. Ordinary `project register` never adopts
 another runtime's registration.
 

@@ -8,7 +8,6 @@ from datetime import datetime, timezone
 from textwrap import fill
 from typing import Any
 
-from ...takeover_contract import TAKEOVER_PHASES, TAKEOVER_PLAN_ID
 from ..project_presentation import encode_display_text
 from .core import OutputContract, OutputKind
 from .primitives import (
@@ -31,12 +30,6 @@ from .readiness import project_readiness_fields
 
 _STATUS_FINDING_SAMPLE_LIMIT = 16
 _STATUS_WARNING_LIMIT = 16
-_TAKEOVER_DRAIN_TEXT = {
-    "waiting_for_work": "Running or reserved work is draining.",
-    "drain_pending": "Local writer or Attempt obligations remain.",
-    "drain_unavailable": "Drain evidence cannot be verified.",
-    "drained": "Drain evidence verified.",
-}
 _PRELAUNCH_RESERVATION_TEXT = {
     "waiting_for_launch": "reserved, waiting for launch",
     "clock_safety_window": "reserved after lease expiry until the clock safety window closes",
@@ -163,30 +156,6 @@ def _scheduler_finding_text(item: Any, *, details: bool = True) -> str | None:
     return " — ".join(fields)
 
 
-def _render_status_takeover(takeover: Mapping[str, Any], presentation: Mapping[str, object]) -> str:
-    departing = takeover["departing_machine"]
-    summary = _section(
-        "Project takeover",
-        (
-            ("Plan ID", takeover["plan_id"]),
-            ("Phase", takeover["phase"]),
-            ("Departing machine", encode_display_text(departing) if departing is not None else "none"),
-            ("Target machine", encode_display_text(takeover["target_machine"])),
-            ("Cancellation requested", takeover["is_cancel_requested"]),
-            ("Drain observation", _TAKEOVER_DRAIN_TEXT.get(takeover["drain_observation"])),
-            ("Current issue", takeover["operation_issue"]),
-        ),
-    )
-    # Keep shell quoting intact for paths with embedded line breaks.
-    commands = _details(
-        (
-            ("  Operation status", _status_command(takeover["operation_status_command"], presentation)),
-            ("  Request cancellation", _status_command(takeover["cancel_command"], presentation)),
-        )
-    )
-    return f"{summary}\n{commands}"
-
-
 def _status_age(seconds: object) -> str | None:
     return f"{seconds:.0f} seconds" if type(seconds) in {int, float} else None
 
@@ -285,7 +254,6 @@ def _render_status(result: Mapping[str, Any], presentation: Mapping[str, object]
     snapshot = result.get("project_snapshot", {})
     snapshot_warning = result.get("project_snapshot_warning")
     coverage = readiness.get("diagnostic_coverage", {}) if isinstance(readiness, Mapping) else {}
-    takeover = result.get("takeover")
     recovery = result.get("diagnostic_recovery")
     has_primary_action = "primary_action" in result
     primary = result.get("primary_action")
@@ -341,8 +309,6 @@ def _render_status(result: Mapping[str, Any], presentation: Mapping[str, object]
             impact = "Local admission requires Project enrollment on this runtime."
         elif participation_state == "unavailable":
             impact = "Local enrollment and admission eligibility could not be verified."
-        elif takeover is not None:
-            impact = "An accepted takeover may affect local admission. Check its current phase."
         elif binding_impact is not None:
             impact = binding_impact
         elif agent_state == "stopped":
@@ -455,10 +421,6 @@ def _render_status(result: Mapping[str, Any], presentation: Mapping[str, object]
         )
         explanation = fill(explanation, width=80, break_long_words=False, break_on_hyphens=False)
         sections = ["\n".join([*lines, *evidence]), f"Next: {displayed_command}\n{explanation}"]
-    if takeover is not None:
-        if takeover["operation_status_command"] == primary_command:
-            takeover = {**takeover, "operation_status_command": None}
-        sections.append(_render_status_takeover(takeover, presentation))
     sections.extend(
         _render_prelaunch_claim(claim, primary_command, presentation) for claim in result.get("prelaunch_claims", ())
     )
@@ -567,8 +529,6 @@ def _render_status(result: Mapping[str, Any], presentation: Mapping[str, object]
             if participation_state in {"unregistered", "inventory_only"}:
                 labels[0] = "To run Tasks on this machine"
             sections.append(_section("Next actions", tuple(zip(labels, actions, strict=True))))
-    if takeover is not None or presentation.get("details"):
-        sections.append(_details((("Project takeover preview help", result.get("takeover_preview_help")),)))
     return "\n\n".join(section for section in sections if section)
 
 
@@ -600,27 +560,6 @@ def _render_machine_show(result: Mapping[str, Any], _presentation: Mapping[str, 
         section("Summary", summary, ("agent_state", "task_count", "machine_reservations"), "observed"),
         (("Warnings", result.get("warnings")),),
     )
-
-
-def _validate_status_takeover(takeover: Mapping[str, Any], label: str) -> None:
-    plan_id = _required(takeover, "plan_id", label)
-    if not isinstance(plan_id, str) or not TAKEOVER_PLAN_ID.fullmatch(plan_id):
-        raise ValueError(f"{label}.plan_id must be 64 lowercase hexadecimal characters")
-    phase = _required(takeover, "phase", label)
-    if not isinstance(phase, str) or phase not in TAKEOVER_PHASES:
-        raise ValueError(f"{label}.phase is invalid")
-    for key in ("target_machine", "operation_status_command"):
-        value = _required(takeover, key, label)
-        if not isinstance(value, str) or not value:
-            raise ValueError(f"{label}.{key} must be a non-empty string")
-    for key in ("departing_machine", "cancel_command", "operation_issue"):
-        value = _required(takeover, key, label)
-        if value is not None and (not isinstance(value, str) or not value):
-            raise ValueError(f"{label}.{key} must be a non-empty string or null")
-    drain = _required(takeover, "drain_observation", label)
-    if drain is not None and (not isinstance(drain, str) or drain not in _TAKEOVER_DRAIN_TEXT):
-        raise ValueError(f"{label}.drain_observation is invalid")
-    _required_bool(takeover, "is_cancel_requested", label)
 
 
 def _validate_status(result: Any) -> None:
@@ -663,12 +602,6 @@ def _validate_status(result: Any) -> None:
             text = _required(primary, key, label)
             if not isinstance(text, str) or not text.strip():
                 raise ValueError(f"{label}.{key} must be a non-empty string")
-    if "takeover" in value:
-        _validate_status_takeover(_required_mapping(value, "takeover", "status payload"), "status payload.takeover")
-    if "takeover_preview_help" in value and (
-        not isinstance(value["takeover_preview_help"], str) or not value["takeover_preview_help"]
-    ):
-        raise ValueError("status payload.takeover_preview_help must be a non-empty string")
 
 
 def _validate_machine_show(result: Any) -> None:

@@ -14,10 +14,10 @@ pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
 
 def test_cwd_symlink_and_unique_basename_select_same_binding(tmp_path, monkeypatch):
     runtime = MachineRuntime()
-    initialize_machine(runtime, "g3")
+    initialize_machine(runtime, "g2")
     project = tmp_path / "shared" / "experiment"
     initialize_project(project)
-    register_projects(runtime, [project], machine_name="g2")
+    register_projects(runtime, [project])
     alias = tmp_path / "operator path"
     alias.symlink_to(project, target_is_directory=True)
     monkeypatch.chdir(alias)
@@ -31,20 +31,20 @@ def test_cwd_symlink_and_unique_basename_select_same_binding(tmp_path, monkeypat
         observed = cli(command, "-p", str(alias))
         assert observed.code == 0, observed
         if command == "ps":
-            assert any(line.startswith("Machine: g2") and "g3" in line for line in observed.out.splitlines()), observed
+            assert any(line.startswith("Machine: g2") for line in observed.out.splitlines()), observed
         else:
             assert f"Project: {project} (bound as g2" in observed.out, observed
-            assert any(line.startswith("Agent:") and "g3" in line for line in observed.out.splitlines()), observed
+            assert any(line.startswith("Agent:") and "g2" in line for line in observed.out.splitlines()), observed
     missing = cli("project", "disable", "mistyped")
     assert missing.code != 0 and str(project) in missing.err
 
 
 def test_disabled_binding_with_reservation_displays_draining(tmp_path, monkeypatch):
     runtime = MachineRuntime()
-    initialize_machine(runtime, "g3")
+    initialize_machine(runtime, "g2")
     project = tmp_path / "experiment"
     initialize_project(project)
-    register_projects(runtime, [project], machine_name="g2")
+    register_projects(runtime, [project])
     monkeypatch.chdir(project)
     cli = Journey("project", "ps")
     assert cli("project", "disable").code == 0

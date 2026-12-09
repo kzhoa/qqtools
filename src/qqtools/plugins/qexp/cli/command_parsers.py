@@ -83,10 +83,10 @@ def _add_project_parser(commands: argparse._SubParsersAction) -> None:
     )
     project_register = project_sub.add_parser(
         "register",
-        help="Enroll explicit Projects or saved inventory entries using a registration name.",
+        help="Enroll explicit Projects or saved inventory entries under this machine's name.",
         description=(
-            "Enroll explicit Projects or saved inventory entries. The --machine NAME option selects the local "
-            "Project registration name; it is a setup name, not an identity assertion."
+            "Enroll explicit Projects or saved inventory entries under this MachineRuntime's machine name "
+            "(see `qexp agent name`)."
         ),
     )
     project_register.add_argument("paths", nargs="*", help="Project directories or .qexp roots to register.")
@@ -96,30 +96,9 @@ def _add_project_parser(commands: argparse._SubParsersAction) -> None:
         help="Register Projects listed in the local saved inventory pool.",
     )
     project_register.add_argument(
-        "--machine",
-        dest="project_machine",
-        metavar="NAME",
-        help="Local Project registration name selected during setup.",
-    )
-    project_register.add_argument(
-        "--name-source",
-        choices=("default", "explicit"),
-        help="Record whether the registration name was explicit or defaulted.",
-    )
-    project_register.add_argument(
         "--adopt-existing",
         action="store_true",
-        help="Explicitly replace a prior ineligible Project registration for one named machine.",
-    )
-    project_register.add_argument(
-        "--replace-current",
-        action="store_true",
-        help="Replace the current local Project registration name after its workload drains.",
-    )
-    project_register.add_argument(
-        "--cancel-replacement",
-        action="store_true",
-        help="Cancel a pending Project registration-name replacement.",
+        help="Explicitly replace a prior ineligible Project registration that uses this machine's name.",
     )
     _add_output_format(project_register)
     bind_command(
@@ -130,6 +109,7 @@ def _add_project_parser(commands: argparse._SubParsersAction) -> None:
         output_kinds=OutputKind.PROJECT_REGISTER,
     )
     project_list = project_sub.add_parser("list", help="List local Project registrations.")
+    project_list.add_argument("--details", action="store_true", help="Show registry and inventory details.")
     _add_output_format(project_list)
     bind_command(
         project_list,
@@ -1754,46 +1734,6 @@ def _add_admin_parser(commands: argparse._SubParsersAction) -> None:
         context=ContextKind.MACHINE,
         modes=OutputMode.FINITE,
         output_kinds=OutputKind.PROJECT_OPERATION,
-    )
-    project_takeover = admin_sub.add_parser(
-        "takeover",
-        help="Plan or manage takeover of an existing Project machine name.",
-        description="Plan, apply, cancel, or inspect a takeover of one explicit Project machine name.",
-    )
-    project_takeover.add_argument("path", metavar="PATH", help="Project directory or .qexp root.")
-    project_takeover.add_argument(
-        "--machine",
-        dest="project_machine",
-        required=True,
-        metavar="NAME",
-        help="Existing Project registration name to take over.",
-    )
-    project_takeover.add_argument(
-        "--expect-machine",
-        metavar="NAME",
-        default=argparse.SUPPRESS,
-        help=argparse.SUPPRESS,
-    )
-    takeover_actions = project_takeover.add_mutually_exclusive_group(required=True)
-    takeover_actions.add_argument("--plan", action="store_true", help="Show a read-only preview.")
-    takeover_actions.add_argument("--apply", metavar="PLAN_ID", help="Confirm and accept a previewed takeover.")
-    takeover_actions.add_argument("--cancel", metavar="PLAN_ID", help="Request cancellation before shared commit.")
-    takeover_actions.add_argument("--operation-status", metavar="PLAN_ID", help="Inspect an accepted takeover.")
-    project_takeover.add_argument(
-        "--add-primary-worker",
-        action="append",
-        metavar="GROUP",
-        help="Include a primary worker addition for the target machine in this Group. Repeat for each Group.",
-    )
-    project_takeover.add_argument("--recovery-cursor", help="Continue paging local recovery records.")
-    project_takeover.add_argument("--tasks-after", metavar="TASK_ID", help="Show affected Tasks after this ID.")
-    _add_output_format(project_takeover)
-    bind_command(
-        project_takeover,
-        handler="project_takeover",
-        context=ContextKind.MACHINE,
-        modes=OutputMode.FINITE,
-        output_kinds=OutputKind.PROJECT_TAKEOVER,
     )
     project_recover = admin_sub.add_parser(
         "recover",

@@ -79,9 +79,17 @@ def test_project_init_register_inventory_name_and_local_only_removal(
     assert [item["status"] for item in registered["projects"]] == ["registered", "registered"]
     assert {item["machine_name"] for item in registered["projects"]} == {"g1"}
 
-    assert main(_invoke(runtime_root, "agent", "name", "--set-to", "g2", "--format=json")) == 0
+    # One MachineRuntime uses one name: a rename cannot leave the bindings behind.
+    assert main(_invoke(runtime_root, "agent", "name", "--set-to", "g2", "--format=json")) == 1
+    blocked = _json(capsys)["error"]
+    assert "cannot rename this machine to 'g2'" in blocked["message"]
+    for project in (first_project, second_project):
+        disable = f"qexp --machine-runtime-root {runtime_root} project disable {project}"
+        remove = f"qexp --machine-runtime-root {runtime_root} project remove {project}"
+        assert blocked["message"].index(disable) < blocked["message"].index(remove)
+    assert main(_invoke(runtime_root, "agent", "name", "--set-to", "g1", "--format=json")) == 0
     renamed = _json(capsys)
-    assert renamed["agent_name"] == "g2"
+    assert renamed["agent_name"] == "g1"
     assert renamed["runtime_id"] == registered["runtime_id"]
 
     assert main(_invoke(runtime_root, "project", "list", "--format=json")) == 0
@@ -157,7 +165,7 @@ def test_interactive_reset_rejects_identity_changed_during_prompt(
     assert runtime.instance_id == competing["runtime_id"]
 
 
-def test_explicit_alias_is_frozen_and_pool_inputs_are_exclusive(
+def test_registration_uses_the_machine_name_and_pool_inputs_are_exclusive(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     runtime_root = tmp_path / "machine"
@@ -166,32 +174,17 @@ def test_explicit_alias_is_frozen_and_pool_inputs_are_exclusive(
     capsys.readouterr()
     assert main(_invoke(runtime_root, "project", "init", str(project), "--format=json")) == 0
     capsys.readouterr()
-    assert (
-        main(
-            _invoke(
-                runtime_root,
-                "project",
-                "register",
-                str(project),
-                "--machine",
-                "trainer",
-                "--name-source",
-                "explicit",
-                "--format=json",
-            )
-        )
-        == 0
-    )
-    first = _json(capsys)["projects"][0]
-    assert first["machine_name"] == "trainer"
-    assert first["name_source"] == "explicit"
-
-    assert main(_invoke(runtime_root, "agent", "name", "--set-to", "g2", "--format=json")) == 0
-    capsys.readouterr()
+    with pytest.raises(SystemExit) as rejected:
+        main(_invoke(runtime_root, "project", "register", str(project), "--machine", "trainer"))
+    assert rejected.value.code == 2
+    assert "qexp agent name --set-to NAME" in capsys.readouterr().err
     assert main(_invoke(runtime_root, "project", "register", str(project), "--format=json")) == 0
-    repeated = _json(capsys)["projects"][0]
-    assert repeated["machine_name"] == "trainer"
-    assert repeated["name_source"] == "explicit"
+    first = _json(capsys)["projects"][0]
+    assert first["machine_name"] == "g1"
+    assert "name_source" not in first
+    inventory = read_json(runtime_root / "inventory.json")["inventory"]
+    assert inventory["version"] == 2
+    assert set(inventory["entries"][0]) == {"project_id", "shared_root", "enabled"}
 
     assert (
         main(
@@ -221,23 +214,22 @@ def test_expired_registration_requires_explicit_single_project_adoption(
     capsys.readouterr()
     assert main(_invoke(old_runtime, "project", "init", str(project), "--format=json")) == 0
     capsys.readouterr()
-    assert main(_invoke(old_runtime, "project", "register", str(project), "--machine", "g8", "--format=json")) == 0
+    assert main(_invoke(old_runtime, "project", "register", str(project), "--format=json")) == 0
     original = _json(capsys)["projects"][0]
     registration_path = project / ".qexp" / "machines" / "g8" / "registration.json"
 
+    # Replacement hardware initializes under the lost machine's name and adopts its registration.
     assert main(_invoke(new_runtime, "init", "--machine", "g8", "--format=json")) == 0
     capsys.readouterr()
-    adoption_args = ("project", "register", str(project), "--machine", "g8", "--adopt-existing", "--format=json")
+    adoption_args = ("project", "register", str(project), "--adopt-existing", "--format=json")
     registration = read_json(registration_path)["registration"]
     registration["eligibility_expires_at"] = "2000-01-01T00:00:00Z"
     atomic_replace(registration_path, {"registration": registration})
-    assert main(_invoke(new_runtime, "project", "register", str(project), "--machine", "g8", "--format=json")) == 2
+    assert main(_invoke(new_runtime, "project", "register", str(project), "--format=json")) == 2
     ordinary = _json(capsys)["projects"][0]
     assert "explicit --adopt-existing is required" in ordinary["reason"]
 
     assert main(_invoke(new_runtime, "project", "register", "--from-pool", "--adopt-existing", "--format=json")) == 2
-    assert _json(capsys)["error"]["code"] == "invalid_argument"
-    assert main(_invoke(new_runtime, "project", "register", str(project), "--adopt-existing", "--format=json")) == 2
     assert _json(capsys)["error"]["code"] == "invalid_argument"
     assert main(_invoke(new_runtime, *adoption_args)) == 0
     adopted = _json(capsys)["projects"][0]
@@ -246,7 +238,7 @@ def test_expired_registration_requires_explicit_single_project_adoption(
     assert adopted["registration_generation"] != original["registration_generation"]
     runtime = MachineRuntime(new_runtime)
     assert runtime.registration_status(runtime.load_registry()[1][0])["write_eligible"]
-    assert main(_invoke(new_runtime, "project", "register", str(project), "--machine", "g8", "--format=json")) == 0
+    assert main(_invoke(new_runtime, "project", "register", str(project), "--format=json")) == 0
     repeated = _json(capsys)["projects"][0]
     assert repeated["registration_generation"] == adopted["registration_generation"]
 
@@ -259,7 +251,7 @@ def test_explicit_adoption_rejects_active_registration(tmp_path: Path, capsys: p
     capsys.readouterr()
     assert main(_invoke(old_runtime, "project", "init", str(project), "--format=json")) == 0
     capsys.readouterr()
-    assert main(_invoke(old_runtime, "project", "register", str(project), "--machine", "g8", "--format=json")) == 0
+    assert main(_invoke(old_runtime, "project", "register", str(project), "--format=json")) == 0
     original = _json(capsys)["projects"][0]
 
     assert main(_invoke(new_runtime, "init", "--machine", "g8", "--format=json")) == 0
@@ -271,8 +263,6 @@ def test_explicit_adoption_rejects_active_registration(tmp_path: Path, capsys: p
                 "project",
                 "register",
                 str(project),
-                "--machine",
-                "g8",
                 "--adopt-existing",
                 "--format=json",
             )
@@ -296,7 +286,7 @@ def test_agent_start_rejects_a_registered_project_that_becomes_legacy(
     cfg = init_shared_root(tmp_path / "project" / ".qexp", "g1", runtime_root=tmp_path / "legacy")
     runtime = MachineRuntime(runtime_root)
     initialize_machine(runtime, "g1")
-    register_projects(runtime, [cfg.shared_root], machine_name="g1")
+    register_projects(runtime, [cfg.shared_root])
     record_path = cfg.shared_root / "machines" / cfg.machine_name / "machine.json"
     record = json.loads(record_path.read_text(encoding="utf-8"))
     record["machine"].pop("agent_runtime")

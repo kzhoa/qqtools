@@ -13,11 +13,12 @@ from typing import Any
 
 from qqtools.version import __version__
 
-from ..agent.config import agent_config_payload, set_agent_config
+from ..agent.config import MachineRenameBlocked, agent_config_payload, set_agent_config
 from ..agent.context import MACHINE_RUNTIME_ENV, MachineRuntime, MachineRuntimeUninitializedError
 from ..agent.diagnostic_recovery import repair_scheduler_diagnostics
 from ..agent.identity import MachineRuntimeIdentityError
 from ..agent.idle_job_config import load_idle_job_config, set_idle_job_config
+from ..agent.legacy_naming import LegacyNamingBlocked
 from ..agent.lifecycle import (
     MachineAgentStartBlockedError,
     MachineAgentStartError,
@@ -27,7 +28,6 @@ from ..agent.lifecycle import (
     restart_machine_agent,
     stop_machine_agent,
 )
-from ..agent.project_takeover import TakeoverUsageError, preview_project_takeover
 from ..agent.readiness import (
     allows_machine_only_start,
     capture_readiness_snapshot,
@@ -48,12 +48,6 @@ from ..agent.setup import (
     remove_project,
     renew_local_registration,
     set_project_enablement,
-)
-from ..agent.takeover_intent import _TERMINAL_PHASES, read_takeover_issue
-from ..agent.takeover_requests import (
-    accept_project_takeover,
-    read_project_takeover_operation,
-    request_takeover_cancellation,
 )
 from ..commands import configuration as configuration_commands
 from ..commands import context as context_commands
@@ -76,7 +70,6 @@ LOCAL_HANDLERS = frozenset(
         "init",
         "project_init",
         "project_register",
-        "project_takeover",
         "project_machine_retire",
         "project_recover",
         "project_list",
@@ -639,75 +632,6 @@ def dispatch_local(
             raise CliOperationalError(str(exc)) from exc
         return CommandOutcome(int(result["status"] == "blocked"), CliOutput(OutputKind.PROJECT_OPERATION, result))
     if handler.startswith("project_"):
-        if handler == "project_takeover":
-            selected_groups = tuple(args.add_primary_worker or ())
-            retry_option = None
-            try:
-                runtime = MachineRuntime(args.machine_runtime_root)
-                if args.plan:
-                    result = preview_project_takeover(
-                        runtime,
-                        args.path,
-                        args.project_machine,
-                        recovery_cursor=args.recovery_cursor,
-                        after_task_id=args.tasks_after,
-                        selected_groups=selected_groups,
-                    )
-                    exit_code = 1 if result["status"] == "blocked" else 0
-                    return CommandOutcome(
-                        exit_code,
-                        CliOutput(OutputKind.PROJECT_TAKEOVER, result, {"selected_groups": selected_groups}),
-                    )
-                if args.apply is not None:
-                    intent = accept_project_takeover(
-                        runtime, args.path, args.project_machine, args.apply, selected_groups=selected_groups
-                    )
-                    retry_option = "--apply"
-                elif args.cancel is not None:
-                    intent = request_takeover_cancellation(runtime, args.path, args.project_machine, args.cancel)
-                    retry_option = "--cancel"
-                else:
-                    intent = read_project_takeover_operation(
-                        runtime, args.path, args.project_machine, args.operation_status
-                    )
-            except TakeoverUsageError as exc:
-                raise CliUsageError(str(exc)) from exc
-            except (OSError, RuntimeError, ValueError) as exc:
-                raise CliOperationalError(str(exc)) from exc
-
-            agent_start_error = None
-            if retry_option is not None and intent.phase not in _TERMINAL_PHASES:
-                try:
-                    ensure_machine_agent_started(runtime)
-                except (OSError, RuntimeError, ValueError) as exc:
-                    agent_start_error = str(exc) or type(exc).__name__
-
-            transition = intent.transition
-            result = {
-                "action": "project_takeover_operation",
-                "plan_id": intent.plan_id,
-                "phase": intent.phase,
-                "is_cancel_requested": intent.is_cancel_requested,
-                "project_id": transition.project_id,
-                "shared_root": str(transition.shared_root),
-                "machine_runtime_root": str(transition.successor_runtime_root),
-                "target_machine": transition.target.machine_name,
-                "departing_machine": transition.departing.machine_name if transition.departing is not None else None,
-                "group_approvals": [
-                    {
-                        **approval.to_dict(),
-                        "outcome": intent.group_outcomes[index] if index < len(intent.group_outcomes) else None,
-                    }
-                    for index, approval in enumerate(intent.group_approvals)
-                ],
-                "agent_start_error": agent_start_error,
-                "operation_issue": read_takeover_issue(runtime.root, intent),
-                "drain_observation": intent.drain_observation,
-            }
-            exit_code = 1 if intent.phase == "stale" or agent_start_error is not None else 0
-            return CommandOutcome(
-                exit_code, CliOutput(OutputKind.PROJECT_TAKEOVER, result, {"retry_option": retry_option})
-            )
         runtime = MachineRuntime(args.machine_runtime_root)
         if handler == "project_init":
             try:
@@ -725,31 +649,14 @@ def dispatch_local(
                     runtime,
                     args.paths,
                     from_pool=args.from_pool,
-                    machine_name=args.project_machine,
-                    name_source=args.name_source,
                     adopt_existing=args.adopt_existing,
-                    replace_current=args.replace_current,
-                    cancel_replacement=args.cancel_replacement,
                 )
             except SetupUsageError as exc:
                 raise CliUsageError(str(exc)) from exc
             except (SetupOperationalError, MachineRuntimeUninitializedError) as exc:
                 raise CliOperationalError(str(exc)) from exc
-            if result.get("action") == "project_registration_replacement":
-                exit_code = (
-                    0
-                    if result.get("status")
-                    in {
-                        "replacement_pending",
-                        "replacement_completed",
-                        "replacement_cancelled",
-                        "unchanged",
-                    }
-                    else 1
-                )
-            else:
-                statuses = [item.get("status") for item in result.get("projects", ())]
-                exit_code = 0 if not statuses or all(item in {"registered", "disabled"} for item in statuses) else 2
+            statuses = [item.get("status") for item in result.get("projects", ())]
+            exit_code = 0 if not statuses or all(item in {"registered", "disabled"} for item in statuses) else 2
             return CommandOutcome(
                 exit_code,
                 CliOutput(OutputKind.PROJECT_REGISTER, result, {"machine_runtime_root": args.machine_runtime_root}),
@@ -812,7 +719,7 @@ def dispatch_local(
             ) from exc
         except SetupUsageError as exc:
             raise CliUsageError(str(exc)) from exc
-        except (SetupOperationalError, MachineRuntimeUninitializedError) as exc:
+        except (SetupOperationalError, LegacyNamingBlocked) as exc:
             raise CliOperationalError(str(exc)) from exc
         exit_code = 0
         if handler in {"project_enable", "project_disable"} and result.get("status") != "committed":
@@ -822,7 +729,10 @@ def dispatch_local(
         runtime = MachineRuntime(args.machine_runtime_root)
         changed = args.set_to is not None
         if args.set_to is not None:
-            set_agent_config(runtime, name=args.set_to)
+            try:
+                set_agent_config(runtime, name=args.set_to)
+            except MachineRenameBlocked as exc:
+                raise CliOperationalError(str(exc)) from exc
         result = agent_config_payload(runtime)
         result["action"] = "updated" if changed else "shown"
         return CommandOutcome(0, CliOutput(OutputKind.AGENT_CONFIG, result))
@@ -1012,7 +922,10 @@ def dispatch_local(
                 }.items()
                 if value is not None
             }
-            result = configuration_commands.set_config("agent", cfg=None, runtime=runtime, values=values)
+            try:
+                result = configuration_commands.set_config("agent", cfg=None, runtime=runtime, values=values)
+            except MachineRenameBlocked as exc:
+                raise CliOperationalError(str(exc)) from exc
             return CommandOutcome(0, CliOutput(OutputKind.CONFIG, result))
         if handler in {"agent_config_idle_job_show", "agent_config_idle_job_set"}:
             changes: dict[str, object] = {}

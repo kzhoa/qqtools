@@ -169,8 +169,12 @@ def _render_submission(result: Mapping[str, Any], presentation: Mapping[str, obj
             if sources:
                 lines.append(f"     sources: {_value(sources)}")
         gaps = preview.get("evidence_gaps", ()) if isinstance(preview, Mapping) else ()
+        for gap in gaps:
+            lines.append(encode_display_text(f"Warning: {str(gap).rstrip('.')}."))
         if gaps:
-            lines.append(f"Evidence gaps: {_value(gaps)}")
+            lines.append(
+                "  Restore the home machine's Project registration or use --home-machine current before submitting."
+            )
         return "\n".join(lines)
     if outcome == "committed":
         task_ids = list(result.get("task_ids", ()))
@@ -193,6 +197,17 @@ def _render_submission(result: Mapping[str, Any], presentation: Mapping[str, obj
             lines = [encode_display_text(f"Submitted {tid} ({name}) · {res_text} · {machine}")]
             if presentation.get("pointer_warning"):
                 lines.append(str(presentation["pointer_warning"]))
+            home_blocked = next(
+                (
+                    scheduling
+                    for scheduling in result.get("scheduling_readiness", ())
+                    if scheduling.get("task_id") == tid and scheduling.get("reason") == "home_machine_ineligible"
+                ),
+                None,
+            )
+            if home_blocked is not None:
+                lines.append(encode_display_text(f"Warning: {home_blocked['message']}"))
+                lines.append(encode_display_text(f"  {home_blocked['next_action']}"))
             if activation_outcome == "failed":
                 reason = encode_display_text(str(error.get("message") or "agent failed to start")).rstrip(".")
                 lines.append(f"Warning: Task is saved (do not resubmit), but the local agent did not start: {reason}.")
@@ -212,7 +227,9 @@ def _render_submission(result: Mapping[str, Any], presentation: Mapping[str, obj
             else:
                 lines.append(
                     format_next(
-                        [task_action("logs", tid, "-f"), ("ps",)],
+                        [task_action("show", tid)]
+                        if home_blocked is not None
+                        else [task_action("logs", tid, "-f"), ("ps",)],
                         current=("run",),
                         presentation=presentation,
                         project=project_path,

@@ -109,6 +109,18 @@ def _sanitize(value: object, *, empty: str = _EM_DASH) -> str:
     return "".join(output)
 
 
+def name_mismatch_repair_lines(mismatch: Mapping[str, Any], *, indent: str = "") -> list[str]:
+    """Display the restore command separately from the re-registration sequence."""
+    restore, *reregister = mismatch["repair_commands"]
+    return [
+        f"{indent}Choose one repair option:",
+        f"{indent}  1. Restore the name if every local binding uses it.",
+        f"{indent}     {_sanitize(restore)}",
+        f"{indent}  2. Keep the current name. Continue only after each step succeeds.",
+        *(f"{indent}     {_sanitize(command)}" for command in reregister),
+    ]
+
+
 def _truncate_text(text: str, limit: int) -> tuple[str, bool]:
     """Truncate text cleanly by grapheme display width, returning (text, truncated)."""
     if _display_width(text) <= limit:

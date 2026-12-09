@@ -40,7 +40,6 @@ class OutputKind(str, Enum):
     MACHINE_INIT = "machine-init"
     PROJECT_OPERATION = "project-operation"
     PROJECT_REGISTER = "project-register"
-    PROJECT_TAKEOVER = "project-takeover"
     PROJECT_LIST = "project-list"
     CPU_LANE = "cpu-lane"
     GPU_POLICY = "gpu-policy"
@@ -166,7 +165,6 @@ _KIND_TO_MODULE: dict[OutputKind, str] = {
     OutputKind.MACHINE_INIT: "setup",
     OutputKind.PROJECT_OPERATION: "setup",
     OutputKind.PROJECT_REGISTER: "setup",
-    OutputKind.PROJECT_TAKEOVER: "setup",
     OutputKind.PROJECT_LIST: "setup",
     OutputKind.CONTEXT: "setup",
     OutputKind.AGENT_OPERATION: "agent",

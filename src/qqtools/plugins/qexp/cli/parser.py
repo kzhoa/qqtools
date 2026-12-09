@@ -132,7 +132,17 @@ class _QexpArgumentParser(argparse.ArgumentParser):
             self.error(conflict)
         prefix, payload = _split_run_argv(raw)
         parse_argv = [*prefix, "--", *payload] if payload and payload[0] != "--" else raw
-        parsed = super().parse_args(parse_argv, namespace)
+        parsed, unknown = super().parse_known_args(parse_argv, namespace)
+        if unknown:
+            if parsed.command_spec.handler == "project_register" and any(
+                option.partition("=")[0] == "--machine" for option in unknown
+            ):
+                self.error(
+                    "project register no longer accepts a per-Project machine name (--machine). "
+                    "Use 'qexp agent name' to inspect the machine name or "
+                    "'qexp agent name --set-to NAME' to change it before registering."
+                )
+            self.error(f"unrecognized arguments: {' '.join(unknown)}")
         if parsed.project is not None and _ignores_project(parsed.command_spec.handler):
             self.error(f"{parsed.command} does not accept --project.")
         parsed.explicit_format = hasattr(parsed, "format") or parsed.json_flag
@@ -143,9 +153,6 @@ class _QexpArgumentParser(argparse.ArgumentParser):
         setup_error = _setup_machine_assertion_error(parsed)
         if setup_error is not None:
             self.error(setup_error)
-        takeover_error = _takeover_options_error(parsed)
-        if takeover_error is not None:
-            self.error(takeover_error)
         return parsed
 
 
@@ -366,24 +373,12 @@ def _setup_machine_assertion_error(args: argparse.Namespace) -> str | None:
         return "qexp init accepts --machine NAME as setup naming; identity assertions are not valid here."
     if handler == "project_register":
         return (
-            "qexp project register accepts --machine NAME as the registration name; identity assertions are not "
-            "valid here."
+            "qexp project register always uses this machine's name (see `qexp agent name`); identity assertions "
+            "are not valid here."
         )
     if handler == "project_init":
         return "qexp project init does not accept a machine identity option."
     return "qexp use does not accept a machine identity assertion."
-
-
-def _takeover_options_error(args: argparse.Namespace) -> str | None:
-    command_spec = getattr(args, "command_spec", None)
-    if getattr(command_spec, "handler", None) != "project_takeover":
-        return None
-    if not args.plan:
-        if args.tasks_after is not None or args.recovery_cursor is not None:
-            return "--tasks-after and --recovery-cursor require --plan."
-        if args.apply is None and args.add_primary_worker is not None:
-            return "--add-primary-worker requires --plan or --apply."
-    return None
 
 
 def _wait_arguments(argv: list[str]) -> list[str] | None:
@@ -457,7 +452,6 @@ def _ignores_project(handler: str) -> bool:
         "project_register",
         "project_drain",
         "project_remove",
-        "project_takeover",
         "project_machine_retire",
     }
 

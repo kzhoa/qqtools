@@ -18,6 +18,7 @@ from ..agent.config import load_agent_config
 from ..agent.context import MachineRuntime
 from ..agent.inventory import binding_presentation, load_inventory
 from ..agent.lifecycle import get_machine_agent_status
+from ..agent.machine_naming import name_mismatch_details
 from ..agent.setup import _load_project_identity
 from ..config_types import RootConfig
 from ..layout import load_root_config, project_id, validate_root_contract
@@ -293,6 +294,18 @@ def _summarize_project_tasks(
     }
 
 
+def _annotate_name_mismatch(
+    summary: dict[str, Any], runtime: MachineRuntime, machine: Mapping[str, Any], binding_machine_name: str
+) -> dict[str, Any]:
+    """Flag a Project whose binding name differs from the runtime machine name shown in the header."""
+    machine_name = machine.get("machine_name")
+    if isinstance(machine_name, str) and binding_machine_name != machine_name:
+        summary["name_mismatch"] = name_mismatch_details(
+            runtime.root, summary["shared_root"], binding_machine_name, machine_name
+        )
+    return summary
+
+
 def build_ps_summary(
     runtime: MachineRuntime,
     *,
@@ -351,7 +364,7 @@ def build_ps_summary(
                 binding = matches[0]
                 if binding.project_id == selected_project_id and binding.shared_root == cfg.shared_root:
                     summary.update(observed_presentation(binding, runtime_id))
-        projects.append(summary)
+        projects.append(_annotate_name_mismatch(summary, runtime, machine, cfg.machine_name))
     else:
         offset = _decode_project_cursor(cursor) if cursor is not None else 0
         _, bindings = runtime.load_registry_uncached()
@@ -409,7 +422,7 @@ def build_ps_summary(
                 project_config, selected_project_id=selected_project_id, task_limit=per_project
             )
             summary.update(presentation)
-            projects.append(summary)
+            projects.append(_annotate_name_mismatch(summary, runtime, machine, machine_name))
             budget_left -= max(summary["observed_total"], summary["reads_consumed"])
             consumed += 1
         if offset + consumed < len(entries):

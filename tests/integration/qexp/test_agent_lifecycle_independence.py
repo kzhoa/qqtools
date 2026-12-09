@@ -53,7 +53,7 @@ def _initialized_runtime(root: Path, *, agent_mode: str = "on_demand") -> Machin
 
 
 def _register_project(runtime: MachineRuntime, cfg: RootConfig):
-    register_projects(runtime, [cfg.shared_root], machine_name=cfg.machine_name)
+    register_projects(runtime, [cfg.shared_root])
     return runtime.ensure_binding(cfg.shared_root, cfg.machine_name)[0]
 
 
@@ -734,10 +734,10 @@ def test_stopped_home_task_is_offered_and_executed_by_only_helper_agent(
     helper_scope = TestResourceScope.create(tmp_path / "hosts", "g8")
     home_runtime = MachineRuntime(home_scope.runtime_root)
     initialize_machine(home_runtime, "g2", agent_mode="daemon")
-    register_projects(home_runtime, [cfg.shared_root], machine_name="g2")
+    register_projects(home_runtime, [cfg.shared_root])
     helper_runtime = MachineRuntime(helper_scope.runtime_root)
     initialize_machine(helper_runtime, "g8", agent_mode="daemon")
-    register_projects(helper_runtime, [cfg.shared_root], machine_name="g8")
+    register_projects(helper_runtime, [cfg.shared_root])
     home_lab = LifecycleLab(home_runtime, [0])
     helper_lab = LifecycleLab(helper_runtime, [0])
     marker = tmp_path / "helper-executed"

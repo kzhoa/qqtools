@@ -10,9 +10,11 @@ from typing import Any, Iterable, Protocol, TypeVar
 
 from ..runtime.store import atomic_replace, read_json
 from .bindings import ProjectBinding
+from .legacy_naming import LEGACY_INVENTORY_VERSION, legacy_inventory_entry, require_no_legacy_registration_intent
+from .machine_naming import NAME_MISMATCH, name_mismatch_details
 
-INVENTORY_VERSION = 1
-NAME_SOURCES = frozenset({"default", "explicit", "unresolved"})
+# Version 2 removed per-Project registration names; every binding uses agent.name.
+INVENTORY_VERSION = 2
 
 
 def canonical_shared_root(value: str | Path, *, cwd: Path | None = None) -> Path:
@@ -42,8 +44,6 @@ class ProjectInventoryEntry:
     project_id: str
     shared_root: Path
     enabled: bool = True
-    name_source: str = "default"
-    name_override: str | None = None
     _canonical_paths: InitVar[bool] = field(default=False, kw_only=True)
 
     def __post_init__(self, _canonical_paths: bool) -> None:
@@ -60,33 +60,25 @@ class ProjectInventoryEntry:
             object.__setattr__(self, "shared_root", Path(self.shared_root).expanduser().resolve())
         if type(self.enabled) is not bool:
             raise ValueError("inventory enabled must be a bool.")
-        if not isinstance(self.name_source, str) or self.name_source not in NAME_SOURCES:
-            raise ValueError("inventory name_source must be default, explicit, or unresolved.")
-        if self.name_override is not None and (not isinstance(self.name_override, str) or not self.name_override):
-            raise ValueError("inventory name_override is invalid.")
-        if self.name_source == "default" and self.name_override is not None:
-            raise ValueError("default inventory entries cannot have a name_override.")
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "project_id": self.project_id,
             "shared_root": str(self.shared_root),
             "enabled": self.enabled,
-            "name_source": self.name_source,
-            "name_override": self.name_override,
         }
 
     @classmethod
     def from_dict(cls, value: dict[str, Any]) -> "ProjectInventoryEntry":
         if not isinstance(value, dict):
             raise ValueError("inventory entry must be an object.")
+        if set(value) != {"project_id", "shared_root", "enabled"}:
+            raise ValueError("inventory entry has unexpected fields.")
         try:
             return cls(
                 project_id=value["project_id"],
                 shared_root=value["shared_root"],
                 enabled=value["enabled"],
-                name_source=value.get("name_source", "default"),
-                name_override=value.get("name_override"),
                 _canonical_paths=True,
             )
         except (KeyError, TypeError, ValueError) as exc:
@@ -144,14 +136,26 @@ def _inventory_path(runtime: Any) -> Path:
     return _as_runtime(runtime).paths["inventory"]
 
 
-def decode_inventory(value: dict[str, Any]) -> tuple[int, list[ProjectInventoryEntry]]:
+def decode_inventory(
+    value: dict[str, Any], *, agent_name: str | None = None, runtime_root: Path | None = None
+) -> tuple[int, list[ProjectInventoryEntry]]:
+    """Decode the inventory; a version-1 record also needs the runtime's ``agent_name``."""
     raw = value.get("inventory")
-    if not isinstance(raw, dict) or raw.get("version") != INVENTORY_VERSION:
+    version = raw.get("version") if isinstance(raw, dict) else None
+    if version not in {INVENTORY_VERSION, LEGACY_INVENTORY_VERSION}:
         raise RuntimeError("machine Project inventory is malformed or unsupported.")
     revision = raw.get("revision")
     entries = raw.get("entries")
     if type(revision) is not int or revision < 0 or not isinstance(entries, list):
         raise RuntimeError("machine Project inventory is malformed.")
+    if version == LEGACY_INVENTORY_VERSION:
+        # QQTOOLS-COMPAT-0032: accept a 1.4.0 inventory whose names all match agent.name.
+        if agent_name is None:
+            raise RuntimeError("machine Project inventory version 1 requires the MachineRuntime name to upgrade.")
+        try:
+            entries = [legacy_inventory_entry(item, agent_name, runtime_root=runtime_root) for item in entries]
+        except ValueError as exc:
+            raise RuntimeError("machine Project inventory contains a malformed entry.") from exc
     try:
         parsed = [ProjectInventoryEntry.from_dict(item) for item in entries]
     except (TypeError, ValueError) as exc:
@@ -173,6 +177,20 @@ def _encode(revision: int, entries: Iterable[ProjectInventoryEntry]) -> dict[str
     }
 
 
+def read_inventory_record(runtime: Any, path: Path | None = None) -> tuple[int, list[ProjectInventoryEntry]]:
+    """Decode one inventory file, resolving the runtime name only for a version-1 record."""
+    machine_runtime = _as_runtime(runtime)
+    value = read_json(path or _inventory_path(machine_runtime))
+    raw = value.get("inventory")
+    if isinstance(raw, dict) and raw.get("version") == LEGACY_INVENTORY_VERSION:
+        from .config import load_agent_config
+
+        return decode_inventory(
+            value, agent_name=load_agent_config(machine_runtime).name, runtime_root=machine_runtime.root
+        )
+    return decode_inventory(value)
+
+
 def ensure_inventory(runtime: Any, *, require_initialized: bool = True) -> tuple[int, list[ProjectInventoryEntry]]:
     """Load the inventory, creating an empty canonical record when absent."""
     machine_runtime = _as_runtime(runtime)
@@ -180,15 +198,15 @@ def ensure_inventory(runtime: Any, *, require_initialized: bool = True) -> tuple
         machine_runtime.require_initialized()
     path = _inventory_path(machine_runtime)
     if path.exists():
-        return decode_inventory(read_json(path))
+        return read_inventory_record(machine_runtime, path)
     if getattr(machine_runtime, "_inventory_lock_depth", 0):
         if path.exists():
-            return decode_inventory(read_json(path))
+            return read_inventory_record(machine_runtime, path)
         atomic_replace(path, _encode(0, ()))
         return 0, []
     with machine_runtime.inventory_guard():
         if path.exists():
-            return decode_inventory(read_json(path))
+            return read_inventory_record(machine_runtime, path)
         atomic_replace(path, _encode(0, ()))
         return 0, []
 
@@ -208,20 +226,12 @@ def save_inventory_locked(runtime: Any, revision: int, entries: Iterable[Project
 
 def observe_live_bindings(runtime: Any, *, runtime_id: str) -> InventoryReconciliation:
     """Read one consistent roster without creating layout, lock files, or records."""
-    from .registration_replacement import _intent_path
-
-    paths = (runtime.paths["identity"], _inventory_path(runtime), runtime.paths["registry"], _intent_path(runtime))
+    paths = (runtime.paths["identity"], _inventory_path(runtime), runtime.paths["registry"])
 
     def roster_witness() -> tuple[object, ...]:
         witness = []
         for path in paths:
-            try:
-                info = path.lstat()
-            except FileNotFoundError:
-                if path == paths[-1]:
-                    witness.append(None)
-                    continue
-                raise
+            info = path.lstat()
             if not S_ISREG(info.st_mode):
                 raise RuntimeError(f"MachineRuntime roster record is not a regular file: {path}")
             witness.append((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
@@ -245,19 +255,14 @@ def reconcile_live_bindings_locked(runtime: Any) -> InventoryReconciliation:
 
 
 def _reconcile_live_bindings(machine_runtime: Any, *, repair: bool, runtime_id: str) -> InventoryReconciliation:
+    require_no_legacy_registration_intent(machine_runtime)
     if repair:
         inventory_revision, entries = load_inventory(machine_runtime)
     else:
-        inventory_revision, entries = decode_inventory(read_json(_inventory_path(machine_runtime)))
+        inventory_revision, entries = read_inventory_record(machine_runtime)
     registry_revision, bindings = machine_runtime.load_registry_uncached()
-    from .registration_replacement import read_registration_intents
-
-    pending, takeover = read_registration_intents(machine_runtime)
-    pending_project = pending["project_id"] if pending is not None else None
-    if takeover is not None:
-        pending_project = takeover.transition.project_id
     next_entries = list(entries)
-    blockers = ["project_registration_transition_pending"] if not repair and pending_project is not None else []
+    blockers: list[str] = []
     runtime_root = str(machine_runtime.root)
 
     # decode_inventory enforces uniqueness of both IDs and roots.
@@ -278,19 +283,11 @@ def _reconcile_live_bindings(machine_runtime: Any, *, repair: bool, runtime_id: 
             blockers.append("binding_identity_changed")
             continue
         entry = entries[position]
-        if binding.project_id == pending_project:
-            continue
         if entry.enabled == binding.enabled:
             continue
-        updated = ProjectInventoryEntry(
-            entry.project_id,
-            entry.shared_root,
-            binding.enabled,
-            entry.name_source,
-            entry.name_override,
-            _canonical_paths=True,
+        next_entries[position] = ProjectInventoryEntry(
+            entry.project_id, entry.shared_root, binding.enabled, _canonical_paths=True
         )
-        next_entries[position] = updated
 
     changed = next_entries != entries
     if changed and not repair:
@@ -311,9 +308,7 @@ def _reconcile_live_bindings(machine_runtime: Any, *, repair: bool, runtime_id: 
                 pass
 
     is_converged = not blockers and all(
-        entries[positions[binding.project_id]].enabled == binding.enabled
-        for binding in bindings
-        if binding.project_id != pending_project
+        entries[positions[binding.project_id]].enabled == binding.enabled for binding in bindings
     )
     return InventoryReconciliation(
         registry_revision=registry_revision,
@@ -331,10 +326,8 @@ def project_inventory_entry(
     shared_root: str | Path,
     *,
     enabled: bool = True,
-    name_source: str = "default",
-    name_override: str | None = None,
 ) -> ProjectInventoryEntry:
-    return ProjectInventoryEntry(project_id_value, shared_root, enabled, name_source, name_override)
+    return ProjectInventoryEntry(project_id_value, shared_root, enabled)
 
 
 def inventory_payload(runtime: Any) -> dict[str, Any]:
@@ -453,12 +446,13 @@ def binding_presentation(
 def inventory_status(runtime: Any) -> dict[str, Any]:
     """Classify each inventory item against current effective bindings."""
     machine_runtime = _as_runtime(runtime)
-    from .registration_replacement import CANCELLABLE_PHASES, read_replacement_intent
+    require_no_legacy_registration_intent(machine_runtime)
+    from .config import load_agent_config
 
     try:
-        pending_replacement = read_replacement_intent(machine_runtime)
-    except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
-        pending_replacement = {"phase": "unavailable", "error": str(exc)}
+        machine_name: str | None = load_agent_config(machine_runtime).name
+    except (OSError, RuntimeError, ValueError):
+        machine_name = None
     with machine_runtime.inventory_guard():
         with machine_runtime.registry_guard():
             revision, entries = load_inventory(machine_runtime)
@@ -473,6 +467,8 @@ def inventory_status(runtime: Any) -> dict[str, Any]:
             state = "conflicting"
         elif binding is None:
             state = "inventory_only"
+        elif machine_name is not None and binding.machine_name != machine_name:
+            state = NAME_MISMATCH
         elif binding.enabled:
             state = "registered"
         else:
@@ -481,7 +477,7 @@ def inventory_status(runtime: Any) -> dict[str, Any]:
             **entry.to_dict(),
             "status": state,
             "mount_available": mount_available,
-            "machine_name": binding.machine_name if binding is not None else entry.name_override,
+            "machine_name": binding.machine_name if binding is not None else machine_name,
             "registration_generation": binding.registration_generation if binding is not None else None,
             "runtime_instance_id": binding.runtime_instance_id if binding is not None else None,
             "effective_enabled": binding.enabled if binding is not None and not conflict else None,
@@ -490,15 +486,10 @@ def inventory_status(runtime: Any) -> dict[str, Any]:
             "registry_revision": registry_revision,
             "inventory_revision": revision,
         }
-        if isinstance(pending_replacement, dict) and pending_replacement.get("project_id") == entry.project_id:
-            item["replacement"] = {
-                "action": "project_registration_replacement",
-                "phase": pending_replacement.get("phase"),
-                "old_machine_name": pending_replacement.get("old_machine_name"),
-                "requested_machine_name": pending_replacement.get("requested_machine_name"),
-                "cancellable": pending_replacement.get("phase") in CANCELLABLE_PHASES,
-                "blockers": [],
-            }
+        if state == NAME_MISMATCH:
+            item["name_mismatch"] = name_mismatch_details(
+                machine_runtime.root, entry.shared_root, binding.machine_name, machine_name
+            )
         if binding is not None:
             try:
                 item["eligibility"] = machine_runtime.registration_status(binding, runtime_id=runtime_id)
@@ -515,14 +506,14 @@ def inventory_status(runtime: Any) -> dict[str, Any]:
         "revision": revision,
         "inventory_revision": revision,
         "registry_revision": registry_revision,
-        "pending_replacement": pending_replacement,
+        "machine_name": machine_name,
         "projects": result,
     }
 
 
 __all__ = [
     "INVENTORY_VERSION",
-    "NAME_SOURCES",
+    "NAME_MISMATCH",
     "InventoryEntry",
     "InventoryReconciliation",
     "ProjectInventoryEntry",
@@ -537,7 +528,9 @@ __all__ = [
     "inventory_status",
     "lexical_shared_root",
     "load_inventory",
+    "name_mismatch_details",
     "project_inventory_entry",
+    "read_inventory_record",
     "reconcile_live_bindings_locked",
     "save_inventory_locked",
 ]

@@ -61,6 +61,7 @@ from ..runtime.work_budget import (
 )
 from ..scheduler import _BorrowAdmissionGrant, _BorrowAdmissionRevision, resume_starting_attempt, run_dispatch_cycle
 from . import helpers as _helpers
+from .config import load_agent_config
 from .context import MachineRuntime, ProjectBinding, default_machine_runtime_root
 from .control_plane_health import snapshot_batch_error_code
 from .helpers import (
@@ -1697,6 +1698,13 @@ def _dispatch_isolated_machine_cycle(
     return results
 
 
+def _runtime_machine_name(runtime: MachineRuntime) -> str | None:
+    try:
+        return load_agent_config(runtime).name
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
 def _dispatch_machine_cycle_locked(
     runtime: MachineRuntime,
     *,
@@ -1726,27 +1734,16 @@ def _dispatch_machine_cycle_locked(
     with diagnostic_span("machine.registry.load"):
         registry_revision, registered = runtime.load_registry_snapshot()
     project_io_controller = _project_io_controller(runtime)
-    service_filter: tuple[ProjectBinding, ...] | None = None
-    if project_io_controller is not None and project_io_controller.advance_takeover(registry_revision):
-        runtime.last_cycle_had_demand = True
-        registry_revision, registered = runtime.load_registry_snapshot()
-        service_bindings = tuple(
-            binding for binding in registered if not project_io_controller.is_takeover_binding_retiring(binding)
-        )
-        if len(service_bindings) != len(registered):
-            service_filter = service_bindings
     registry_snapshot = (registry_revision, registered)
-    runtime.working_set.reconcile(registered if service_filter is None else service_filter, revision=registry_revision)
+    runtime.working_set.reconcile(registered, revision=registry_revision)
     if has_isolation_executor:
         try:
-            runtime.activation_wake.capture(registry_revision, registered, bindings_to_activate=service_filter)
+            runtime.activation_wake.capture(registry_revision, registered)
         except (OSError, RuntimeError, ValueError, KeyError, TypeError):
             runtime.last_cycle_had_demand = True
     runtime.working_set.poll_dormant(limit=4)
-    if service_filter is not None:
-        registered = service_filter
     _activate_due_maintenance_retries(runtime, registered)
-    resident_bindings = runtime.working_set.resident_bindings(service_filter)
+    resident_bindings = runtime.working_set.resident_bindings()
     validated_configs = (
         project_io_controller.advance_binding_validation(resident_bindings, registry_revision)
         if project_io_controller is not None
@@ -1759,18 +1756,13 @@ def _dispatch_machine_cycle_locked(
         _advance_registration_renewals(runtime, project_io_controller, registry_revision, registered)
         _advance_activation_working_set(runtime, project_io_controller, registry_revision, registered)
         project_io_controller.advance_upgrade_work(registered, registry_revision, await_health_observation=True)
-        resident_bindings = runtime.working_set.resident_bindings(service_filter)
+        resident_bindings = runtime.working_set.resident_bindings()
         project_io_controller.advance_submission_control(resident_bindings, registry_revision)
         project_io_controller.advance_observation_maintenance(resident_bindings, registry_revision)
         project_io_controller.advance_progress_work(registered, registry_revision)
         recovery_enrollment = getattr(runtime, "recovery_enrollment", None)
         if recovery_enrollment is not None:
-            frozen_binding = next(
-                (binding for binding in registered if project_io_controller.is_takeover_binding_frozen(binding)), None
-            )
-            recovery_enrollment.advance(
-                project_io_controller, registered, registry_revision, frozen_binding=frozen_binding
-            )
+            recovery_enrollment.advance(project_io_controller, registered, registry_revision)
         project_io_controller.advance_group_service_probes(resident_bindings, registry_revision)
         launch_batch.poll(isolated=True)
         if getattr(runtime, "pending_launch_handoffs", {}):
@@ -1950,7 +1942,13 @@ def _dispatch_machine_cycle_locked(
     cpu_policy, cpu_reservations = cpu_reservation_snapshot(runtime.root)
     free_cpu_slots = cpu_policy.capacity - sum(item.get("cpu_slots", 0) for item in cpu_reservations)
     cursor_project_id = runtime.load_cursor()
-    enabled_by_project = {binding.project_id: binding for binding in supervised if binding.enabled}
+    machine_name = _runtime_machine_name(runtime)
+    # A binding frozen under another name keeps supervision and renewal but admits no new Tasks.
+    enabled_by_project = {
+        binding.project_id: binding
+        for binding in supervised
+        if binding.enabled and (machine_name is None or binding.machine_name == machine_name)
+    }
     ordered_project_ids = order_dispatch_project_ids(
         tuple(enabled_by_project),
         cursor_project_id,

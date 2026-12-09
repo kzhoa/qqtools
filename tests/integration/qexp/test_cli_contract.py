@@ -863,7 +863,7 @@ def test_legacy_project_requires_explicit_migration(tmp_path: Path, monkeypatch,
     runtime_root = tmp_path / "machine-runtime"
     initialize_machine(MachineRuntime(runtime_root), "gpu-1")
     record_path = cfg.shared_root / "machines" / cfg.machine_name / "machine.json"
-    registered = register_projects(MachineRuntime(runtime_root), [cfg.shared_root], machine_name="gpu-1")
+    registered = register_projects(MachineRuntime(runtime_root), [cfg.shared_root])
     assert registered["projects"][0]["status"] == "registered"
     record = json.loads(record_path.read_text(encoding="utf-8"))
     record["machine"].pop("agent_runtime")

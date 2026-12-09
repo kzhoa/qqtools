@@ -11,7 +11,6 @@ from ..runtime.resources.reservations import reservation_snapshot
 from .config import load_agent_config
 from .context import MachineRuntime
 from .helpers import _binding_config
-from .takeover_intent import read_takeover_intent
 
 if TYPE_CHECKING:
     from ..executor import Executor
@@ -22,7 +21,7 @@ def can_exit_when_idle(runtime: MachineRuntime, *, has_consumed_binding: bool) -
     project_io_executor = getattr(runtime, "project_io_executor", None)
     if project_io_executor is not None:
         try:
-            if read_takeover_intent(runtime.root) is not None or project_io_executor.has_unfinished_work():
+            if project_io_executor.has_unfinished_work():
                 return False
         except (OSError, RuntimeError, ValueError, KeyError, TypeError):
             return False

@@ -80,7 +80,6 @@ def test_every_command_leaf_retains_its_frozen_dispatch_contract() -> None:
         ("init",): ("init", "machine", "machine-init"),
         ("project", "init"): ("project_init", "setup", "project-operation"),
         ("project", "register"): ("project_register", "machine", "project-register"),
-        ("admin", "takeover"): ("project_takeover", "machine", "project-takeover"),
         ("project", "list"): ("project_list", "machine", "project-list"),
         ("project", "binding"): ("project_binding", "machine", "project-binding"),
         ("project", "enable"): ("project_enable", "machine", "project-operation"),
@@ -212,7 +211,7 @@ def test_normalized_leaf_help_matches_the_characterization_baseline() -> None:
     # argparse produces distinct stable normalized forms on Python 3.12 and the
     # standard Python 3.13 toolchain even though the parser definitions match.
     assert hashlib.sha256(text.encode()).hexdigest() in {
-        "094f154f9cd04884b9964e67bbab97333c4cfc8be83d93d7e7a5801fdf73846d",
+        "efb0567d7f8b654c727ff39519add8727ef5e9634bab10c4e0924c45e29fc57c",
     }
 
 

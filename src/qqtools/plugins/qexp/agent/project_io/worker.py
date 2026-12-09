@@ -77,7 +77,6 @@ from ..recovery_worker import (
     RecoveryWorkerIdentity,
     handle_recovery_request,
 )
-from ..takeover_transport import run_takeover_step
 from .protocol import (
     PROJECT_IO_MAX_RECORD_BYTES,
     PROJECT_IO_PROTOCOL_VERSION,
@@ -2873,7 +2872,6 @@ def _publish_result(
                 "maintenance_flush_event",
                 "machine_snapshot_publish",
                 "registration_renew",
-                "takeover_registration",
                 "activation_consumer_register",
                 "activation_consumer_ack",
                 "activation_consumer_retire",
@@ -2968,38 +2966,6 @@ def _run_idle_decision_guard(
         )
     else:
         published = _publish_result(root, paths, request, process, "completed", None, {"closed": True})
-    return 0 if published else 1
-
-
-def _run_takeover_registration(
-    root: Path, paths: dict[str, Path], request: ProjectIORequest, process: ProjectIOProcess
-) -> int:
-    def require_current_epoch() -> None:
-        epoch = _read_epoch(paths)
-        if not epoch.active or epoch.runtime_id != request.runtime_id or epoch.executor_epoch != request.executor_epoch:
-            raise _ExecutorEpochFenced
-
-    try:
-        from ...runtime.worker_lock_wait import observe_worker_locks
-
-        with observe_worker_locks(paths, request, process), _bounded_project_reads(Path(request.canonical_shared_root)):
-            evidence = run_takeover_step(root, request.parameters, before_mutation=require_current_epoch)
-    except _ExecutorEpochFenced:
-        status, reason_code, evidence = "fenced", "project_io_executor_epoch_fenced", {}
-    except Exception:
-        status, reason_code, evidence = "outcome_unknown", "project_io_outcome_unknown", {}
-    else:
-        status, reason_code = "completed", None
-    published = _publish_result(
-        root,
-        paths,
-        request,
-        process,
-        status,
-        reason_code,
-        evidence,
-        shared_write_possible=request.parameters["step"] != "observe",
-    )
     return 0 if published else 1
 
 
@@ -3165,8 +3131,6 @@ def _run_request(
         )
     if request.operation_kind == "idle_decision_guard":
         return _run_idle_decision_guard(root, paths, request, process, idle_guard_channel)
-    if request.operation_kind == "takeover_registration":
-        return _run_takeover_registration(root, paths, request, process)
     fenced = False
     cursor_write_possible = [False]
     claim_cursor_commit_started = [False]

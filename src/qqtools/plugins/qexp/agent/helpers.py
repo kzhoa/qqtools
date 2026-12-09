@@ -28,7 +28,6 @@ from ..runtime.store import atomic_replace, iter_json, read_json, read_json_limi
 from ..runtime.work_budget import diagnostic_increment, diagnostic_span
 from .config import load_agent_config
 from .context import MachineRuntime, ProjectBinding
-from .takeover_intent import read_takeover_intent
 
 if TYPE_CHECKING:
     from ..executor import Executor

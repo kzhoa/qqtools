@@ -1,7 +1,7 @@
 ---
 doc_type: spec
 status: active
-updated_at: 2026-12-07
+updated_at: 2026-12-09
 archived_at:
 ---
 
@@ -26,37 +26,53 @@ Terminal bridge Attempts with no execution authority store a null authority mode
 preserving their attribution, outcome and retry restrictions. The online migration coordinator remains available for future
 plugins, including bounded advancement, progress reporting, pause and recovery.
 
-## Project registration replacement delivery contract
+## One machine name per MachineRuntime
 
-`qexp project register PATH --machine NAME --replace-current` replaces exactly
-one current local Project binding. It preserves the MachineRuntime identity,
-host binding, global default name, other Projects, and historical Task attribution.
-It cannot combine with pool enrollment, adoption, multiple paths, or default name
-source. No current binding is an error; an already matching name is unchanged.
-The requested name must be free: an existing registration requires ordinary
-registration or separately confirmed adoption, never implicit takeover.
+A MachineRuntime has exactly one machine name, `agent.name`, set by `qexp init --machine NAME`.
+Every Project registered on that runtime uses it: `qexp project register PATH` and
+`qexp project register --from-pool` always enroll under `agent.name`, and the command accepts no
+per-Project name. Task `home_machine`, Group Worker Sets and shared registrations therefore name the
+same machine that `qexp ps`, `qexp agent status`, `qexp project binding` and `qexp run` display.
 
-The operation reserves the requested name, durably disables old admission, and
-uses the existing removal blockers. Running work finishes under its old name and
-generation. An accepted drain returns exit 0 with `replacement_pending`; exact
-repetition resumes it. `--cancel-replacement` accepts only one explicit path and
-no naming/adoption/pool options. Before retirement commits, cancellation releases
-the exact reservation and restores the original enablement. After that boundary,
-only completion is allowed. Originally disabled bindings remain disabled after
-either cancellation or completion. No waiting locks or background replacement
-daemon are introduced.
+`qexp agent name --set-to NAME` and `qexp agent config set --name NAME` succeed only when no local
+binding uses a different name. To rename a machine with Projects, run `qexp project disable PATH`,
+`qexp project drain PATH --wait`, and `qexp project remove PATH` for each affected Project. Rename
+the machine, then run `qexp project register PATH` again. Setting the name that every binding
+already uses is always allowed.
 
-Finite JSON results use action `project_registration_replacement`, status
-`replacement_pending`, `replacement_completed`, `replacement_cancelled`, or
-`unchanged`, and include `project_id`, `shared_root`, `runtime_id`,
-`old_machine_name`, `requested_machine_name`, `phase`, `cancellable`, bounded
-`blockers`, and shell-safe follow-up actions. Completion also includes
-`registration_generation` and confirms unchanged runtime identity. Human output
-renders that same result. Usage errors return 2 before mutation; operational
-errors return 1 and identify whether a prior intent remains active. Upgrade
-pending is an operational error, not an accepted replacement.
+Replacement hardware that takes over a lost machine initializes under that machine's name
+(`qexp init --machine g2`) and runs `qexp project register PATH --adopt-existing` for each
+expired `g2` registration. A peer that helps without becoming `g2` uses Group Worker spillover,
+or retires the expired peer with `qexp admin machine retire` and retries or cancels its Tasks.
+Two hosts using one name in a Project is a machine-level naming collision; the superseded host
+removes the Project locally or renames itself once no other bindings remain.
 
-### One-time registration protocol downtime exception
+### Bindings frozen under an earlier name
+
+qexp 1.4.0 allowed a binding to keep a name after the runtime was renamed. Such a binding is
+reported as `name_mismatch` by `qexp project list`, `qexp project binding`, `qexp agent status`
+and `qexp ps`, with both names and two mutually exclusive repair options. Restore the registered
+name with `qexp agent name --set-to NAME` if every local binding uses it. To keep the current name,
+disable, drain, and remove the affected Project, then register it again. Until then the agent
+keeps supervising its running Attempts and renewing the registration, but admits no new Tasks
+for that binding. Project write commands,
+`project enable` and `admin recover` fail with the same guidance; `project disable` and
+`project remove` stay available. QQTOOLS-COMPAT-0032 also accepts a version-1 local inventory
+whose per-Project names all equal `agent.name`, rewriting it as version 2. A version-1 entry
+naming any other machine, or an unfinished 1.4.0 Project rename or takeover in
+`project-registration-replacement.json`, blocks agent start and Project changes until the operator
+finishes or cancels it with qexp 1.4.0.
+
+### Explicit remote home machines
+
+`--home-machine NAME` still selects any machine with a current Project machine record. When the
+named home differs from the submitting machine and its shared registration is missing, expired,
+superseded or retired, `--dry-run` reports it in `preview.evidence_gaps`. A committed submission
+reports scheduling readiness `blocked` with reason `home_machine_ineligible`. Both human views
+warn and suggest how to restore scheduling or select the current machine. The committed view
+suggests inspecting the saved Task. The submission JSON keeps `schema_version` 1.
+
+## One-time registration protocol downtime exception
 
 For the registration protocol upgrade from qqtools 1.3.27 only, the owner approved
 a coordinated downtime deployment on 2026-11-02. Before upgrading, the operator
@@ -71,8 +87,7 @@ status` is optional inspection.
 This is an explicit deployment precondition, not a remote-process detection
 guarantee. Source registration rollback does not honor a new protocol marker;
 stopping only agents or replacing package files cannot exclude old writers.
-The exception does not change other rolling-upgrade promises or the runtime
-replacement drain behavior above. Durable unfinished effects remain recovery
+The exception does not change other rolling-upgrade promises. Durable unfinished effects remain recovery
 obligations even when their processes have exited. Unavailable roots retry when
 accessible; unknown or damaged state blocks conversion without resetting it.
 Each newly started machine prepares its own local registration journal before
@@ -90,80 +105,6 @@ and unresolved work. Resolve active claims and non-terminal Attempts before runn
 reservation, or changed ownership evidence requires a fresh preview. Historical Tasks, Attempts,
 logs and machine metadata stay accessible. On return, the retired machine must run
 `qexp project register PATH` to acquire a fresh generation. Local removal uses `qexp project remove`.
-
-## Project takeover after machine loss
-
-To inspect a registration after machine loss, run
-`qexp admin takeover PATH --machine NAME --plan`. Ordinary Project status
-links to the preview help with the selected Project and MachineRuntime paths.
-It also reports the Project-local machine name when the local runtime binding
-and the shared registration agree. Status shows disabled or expired bindings
-and reports when it cannot verify the match.
-The operator supplies the target name explicitly. The preview reports the
-current local binding if present and the target owner, registration generation,
-and write-eligibility expiry. It leaves registration, admission, Task history,
-and Group membership untouched. A live target registration blocks takeover.
-Expired eligibility alone provides no evidence that an old training process
-has exited.
-
-The registration preview returns exit code 0 with status `preview` when these
-registration checks pass, and exit code 1 with status `blocked` and scoped
-reasons when a registration check fails. Unreadable or invalid input records
-return an operational error. The preview is an observation and does not grant
-authority to replace a registration.
-
-For an existing local binding, the preview includes the observed count and a
-page of its recovery ledger. Use the returned `--recovery-cursor` to continue.
-A record can identify an Attempt, a known control-plane diagnostic, or an
-unidentified obligation. A recorded cleanup receipt describes evidence in
-the ledger. It cannot authorize retirement from the preview. Records may
-change between pages. If a cursor expires, start a new preview. A pending or
-unreadable ledger is reported as unavailable and is left for normal recovery.
-
-When the target's eligibility has expired or is superseded, the preview counts
-published Tasks whose home or active claim names that target. It also counts
-unclaimed queued Group Tasks from other homes when their current fallback
-policy permits the target. Each page reports Task state, exact Attempt evidence
-when available, and queued Task placement.
-Continue from the returned Task ID with `--tasks-after TASK_ID`. If a Group
-lacks the target worker, the preview identifies a possible primary worker
-addition and the affected Tasks on the page. Placement observations do not
-verify capacity or dependencies. Shared Attempt evidence cannot establish the
-old process's current state on an inaccessible machine.
-
-A clear preview on a Project that supports registration replacement provides a
-fresh plan ID. Confirm it with
-`qexp admin takeover PATH --machine NAME --apply PLAN_ID`. Repeat each
-`--add-primary-worker GROUP` selection used in the preview. The plan binds the
-Project and runtime, the departing binding and its enablement, the target's
-observed owner and expiry, and each selected Group's revision and affected
-queued Tasks. Re-preview if those inputs change. Normal lease renewal of the
-departing binding can continue while the target remains ineligible.
-
-After acceptance the agent continues in the background. It closes admission on
-the departing Project binding while existing Attempts finish. The machine-wide
-default and other Project bindings retain their scope. Project status shows the
-active phase, the effective local binding, and any drain evidence that the
-agent could not verify. Use `--operation-status PLAN_ID` on the same takeover
-command to read an active operation or its terminal receipt.
-
-Use `--cancel PLAN_ID` to request cancellation. The agent settles any in-flight
-registration worker and checks the shared grant before resolving the request.
-Before the grant, cancellation restores the departing admission when its
-registration remains current. After the grant, replay publishes the successor.
-Existing training continues independently of takeover and cancellation. Terminal
-local evidence that passes the drain check is retained in a machine-local archive
-under `archives/project-takeovers/PLAN_ID`. Shared Task history and Attempt
-attribution remain queryable. Recovery of interrupted training requires an
-explicit Task recovery decision.
-
-The successor's registration and binding can be effective while Group changes
-are pending. The agent applies only confirmed additions and records the result
-of each. A temporary failure is retried at the same step. Repeating
-`--apply PLAN_ID` resumes the exact operation. If a Group or its confirmed
-placement impact changes, the agent reports a stale Group step and keeps the
-newer state. Inspect the updated Group and affected Tasks before authorizing a
-new Group change.
 
 ## Record schema 6 clock capability and local-safe execution
 
@@ -324,10 +265,10 @@ Normal enrollment continues to require a supported active Project.
 
 ## Machine setup, Project enrollment, and image reuse
 
-One local MachineRuntime owns one random runtime ID, one mutable global `agent.name`, one global
-residency policy, one Project inventory, and one resource authority. Project-specific registration
-names do not create additional GPU or CPU pools. Names are administrative assertions rather than
-host attestations.
+One local MachineRuntime owns one random runtime ID, one global `agent.name`, one global
+residency policy, one Project inventory, and one resource authority. Every Project binding uses
+`agent.name` (see [One machine name per MachineRuntime](#one-machine-name-per-machineruntime)).
+Names are administrative assertions rather than host attestations.
 
 `qexp init --machine NAME [--agent-mode daemon|on_demand]` always means fresh machine setup. The
 first invocation creates an identity without prompting. Replacing an existing identity, including
@@ -384,18 +325,17 @@ runtime IDs, archive, and unresolved obligations. A new runtime never consumes t
 
 `qexp project init [PATH]` creates only shared Project truth and preserves a valid existing Project.
 `qexp project register PATH...` and `qexp project register --from-pool` enroll existing Projects
-without creating them or starting an agent. The saved inventory is distinct from effective
-bindings and records stable Project ID, canonical path, enablement, and whether the registration
-name follows the global default, is explicit, or has unresolved legacy provenance. Existing
-bindings keep their frozen effective names. A missing mount or name conflict is an entry-specific
-failure and does not roll back successful entries.
+without creating them or starting an agent, always under `agent.name`. The saved inventory
+(version 2) is distinct from effective bindings and records stable Project ID, canonical path and
+enablement. A missing mount, name mismatch or registration conflict is an entry-specific failure
+and does not roll back successful entries.
 
-`qexp project register PATH --machine NAME --adopt-existing` explicitly takes over one registration
-without active write eligibility for that logical name. It never replaces an actively eligible
+`qexp project register PATH --adopt-existing` explicitly takes over one registration for this
+machine's name that has no active write eligibility. It never replaces an actively eligible
 registration. The flag cannot be combined with `--from-pool` or multiple Project paths. Ordinary
 registration keeps the existing ownership guard.
 
-`project list` reports inventory-only, registered, disabled, and conflicting entries. `project
+`project list` reports inventory-only, registered, disabled, name-mismatch and conflicting entries. `project
 remove ID_OR_PATH` removes an inventory-only entry without mounting or reading the Project. A
 current binding retains its existing disable, recovery, reservation, and process-safety checks.
 Removal and pool enrollment serialize so a stale selection cannot recreate a removed entry.
@@ -411,8 +351,8 @@ registry value as effective and warns on divergence. An unreadable registry is
 an operational failure and never falls back to inventory enablement.
 
 `qexp agent name` reads `agent.name`; `qexp agent name --set-to NAME` and `qexp agent config set
---name NAME` update the same locked global value without changing the runtime ID or existing
-bindings. New default-source registrations use the current name. The default residency for a new
+--name NAME` update the same locked global value without changing the runtime ID. Either command
+fails while a local binding uses another name. The default residency for a new
 runtime is `daemon`; `on_demand` is explicit. Legacy per-binding modes migrate once: any enabled
 daemon binding selects daemon, otherwise enabled bindings select on-demand; stored bindings are the
 fallback and an empty inventory selects daemon.
@@ -778,7 +718,7 @@ Groups, Attempts, claims, leases, fencing tokens, logs, and terminal transitions
 
 A machine agent binds explicitly registered projects to that one resource authority. A project
 binding contains the stable project ID from `project/identity.json`, canonical shared root, the
-project-local machine name, and persistent `enabled` state. The registry has no Task copies,
+machine name (always the runtime's `agent.name`), and persistent `enabled` state. The registry has no Task copies,
 commands, environments, credentials, or project lifecycle truth. Its observable state is:
 
 - `enabled`: the binding may supply new candidates;
@@ -1932,8 +1872,7 @@ Human output gives the primary action and its purpose. Each follow-up supplies
 the known runtime and Project scope. Missing enrollment offers registration
 for local execution. Unavailable enrollment evidence points to the local
 registry and inventory. Project-scoped diagnostics can explain missing
-observations or incomplete coverage. Takeover preview help remains accessible
-as a separate entry point for users who intend to select a target by name.
+observations or incomplete coverage.
 Scheduler finding details are limited to the bounded samples returned by the
 Project summary. These follow-ups require no additional status reads.
 
@@ -2249,9 +2188,8 @@ qexp init --machine gpu2a
 qexp project register /path/to/project
 ```
 
-The machine name identifies a project-local logical worker; it does not identify a physical server.
-Projects on one physical server may use different machine names while the one global agent retains
-one shared GPU resource pool.
+The machine name identifies one MachineRuntime's logical worker in every Project it joins; it does
+not attest a physical server. The one global agent retains one shared GPU resource pool.
 
 Operational commands derive the submitting machine from the unique local `MachineRuntime` binding
 for the canonical shared root and stable Project ID. Pass `--expect-machine` or set `QEXP_MACHINE`
@@ -2261,9 +2199,8 @@ machine/runtime fields and standalone `--runtime-root` inputs do not select oper
 local resource ownership.
 
 Equal `--expect-machine` values at multiple command levels are accepted. Conflicting assertions
-fail before dispatch. `init --machine NAME` names the machine-global identity, `project register
-PATH --machine NAME` selects the Project registration name, and `admin takeover PATH --machine
-NAME` selects an existing registration as the takeover target.
+fail before dispatch. `init --machine NAME` names the machine-global identity that every Project
+registration uses, and `admin machine retire PATH --machine NAME` selects an expired peer.
 
 Ordinary Project commands resolve `--project PATH`, `QEXP_SHARED_ROOT`, the nearest initialized
 Project in the current-directory ancestry, then saved context. A directory and its `.qexp` control
@@ -2293,13 +2230,14 @@ backslashes.
 `qexp use --project <project/.qexp>` is a local default-project selector. It writes only a
 canonical `shared_root`; it does not validate or register the Project, create a machine record, or
 select machine identity. `qexp project register` is the normal enrollment path. `qexp use` rejects
-machine/runtime inputs. `project register --machine NAME` accepts one explicit Project; the legacy
-`admin migrate agent` workflow still requires explicit machine identity and may receive an
+machine/runtime inputs. The legacy `admin migrate agent` workflow still requires explicit machine identity and may receive an
 explicit custom legacy runtime.
 
 `qexp submit --home-machine <name>` selects Task placement independently. `current` and omission
 resolve to the verified local machine. A remote home needs valid current-generation shared Project
-machine metadata, but qexp does not remotely activate its agent or transfer project files.
+machine metadata, but qexp does not remotely activate its agent or transfer project files. A remote
+home without a write-eligible registration is reported as described in
+[Explicit remote home machines](#explicit-remote-home-machines).
 
 Submission accepts `--project` as either an initialized Project directory or its `.qexp` control
 directory, never as an opaque ID. Command input resolves explicit `--project`,

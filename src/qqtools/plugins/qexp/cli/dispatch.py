@@ -19,6 +19,7 @@ from .command_spec import CommandSpec, ContextKind, OutputMode
 from .errors import CliOperationalError, CliUsageError, classify_cli_error
 from .outcome import CommandOutcome, validate_command_outcome
 from .output import CliOutput, OutputKind, render
+from .output.primitives import format_runtime_action, name_mismatch_repair_lines
 from .output.style import should_use_color
 from .parser import _JsonParseError, _SubmissionParseError, _wait_arguments
 from .project_presentation import (
@@ -36,6 +37,7 @@ if TYPE_CHECKING:
 
 _LAZY_IMPORTS: dict[str, tuple[str, str | None]] = {
     "load_agent_config": ("..agent.config", "load_agent_config"),
+    "name_mismatch_details": ("..agent.machine_naming", "name_mismatch_details"),
     "ExecutionContext": ("..agent.context", "ExecutionContext"),
     "MachineRuntime": ("..agent.context", "MachineRuntime"),
     "ProjectBindingRequiredError": ("..agent.context", "ProjectBindingRequiredError"),
@@ -82,7 +84,6 @@ _KNOWN_LOCAL_HANDLERS = frozenset(
         "init",
         "project_init",
         "project_register",
-        "project_takeover",
         "project_machine_retire",
         "project_recover",
         "project_list",
@@ -456,6 +457,31 @@ def _requires_verified_binding(args: argparse.Namespace) -> bool:
     return args.command_spec.context is ContextKind.PROJECT_WRITE
 
 
+def _require_binding_matches_machine(machine_runtime: Any, execution_context: Any, load_agent_cfg: Any) -> None:
+    """Block Project writes through a binding frozen under another machine name."""
+    binding = execution_context.binding
+    if binding is None:
+        return
+    try:
+        machine_name = load_agent_cfg(machine_runtime).name
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError):
+        # A runtime without a readable machine config has no name to compare; other checks own that state.
+        return
+    if binding.machine_name != machine_name:
+        details = _lazy("name_mismatch_details")(
+            machine_runtime.root, binding.shared_root, binding.machine_name, machine_name
+        )
+        repair = "\n".join(name_mismatch_repair_lines(details))
+        inspect = format_runtime_action(
+            ("project", "binding", str(binding.shared_root.parent)),
+            {
+                "machine_runtime_root": str(machine_runtime.root),
+                "default_runtime_root": replayable_default_runtime_root(),
+            },
+        )
+        raise CliOperationalError(f"{details['message']}\n{repair}", next_action=inspect)
+
+
 def _resolve_cfg(
     args: argparse.Namespace,
     selection: context_commands.ProjectSelection,
@@ -522,6 +548,7 @@ def _resolve_cfg(
             raise CliUsageError(str(exc)) from exc
         cfg = execution_context.cfg
         verified_machine = cfg.machine_name
+        _require_binding_matches_machine(machine_runtime, execution_context, load_agent_cfg)
         if assertion is not None and assertion != verified_machine:
             raise CliUsageError(
                 f"Local project binding is {verified_machine!r}, but --expect-machine asserted {assertion!r}.\n"

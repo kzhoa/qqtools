@@ -172,7 +172,6 @@ def test_project_list_and_use_human_output_hide_internal_columns_by_default() ->
                 "machine_name": "g3",
                 "status": "active",
                 "enabled": True,
-                "name_source": "default",
                 "effective_enabled": True,
                 "inventory_enabled": True,
                 "inventory_converged": True,
@@ -187,6 +186,17 @@ def test_project_list_and_use_human_output_hide_internal_columns_by_default() ->
     assert "uuid-1234" not in text
     assert "* /shared/proj" in text
     assert "default context" in text
+
+    healthy = payload["projects"][0]
+    mismatch = {
+        **healthy,
+        "project_id": "uuid-5678",
+        "shared_root": "/shared/mismatch/.qexp",
+        "status": "name_mismatch",
+    }
+    mixed = {**payload, "projects": [mismatch, healthy]}
+    mixed_text = render(CliOutput(OutputKind.PROJECT_LIST, mixed), "human")
+    assert [line for line in mixed_text.splitlines() if line.startswith("Next:")] == ["Next: qexp ps -p /shared/proj"]
 
     ctx_text = render(
         CliOutput(OutputKind.CONTEXT, {"action": "selected", "shared_root": "/shared/proj/.qexp", "changed": True}),

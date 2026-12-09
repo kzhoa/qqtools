@@ -255,7 +255,7 @@ def test_environment_machine_assertion_must_match_local_binding(
     assert not list((shared_root / "tasks").glob("*.json"))
 
 
-def test_expect_machine_checks_project_binding_name_when_it_differs_from_global_agent(
+def test_binding_frozen_under_another_name_blocks_submission(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     shared_root = tmp_path / ".qexp"
@@ -264,27 +264,12 @@ def test_expect_machine_checks_project_binding_name_when_it_differs_from_global_
     initialize_machine(runtime, "global-gpu")
     runtime.add_binding(shared_root, "project-gpu")
 
-    assert (
-        main(
-            _args(
-                shared_root,
-                runtime,
-                "submit",
-                "--expect-machine",
-                "project-gpu",
-                "--no-activate",
-                "--quiet",
-                "--",
-                "echo",
-                "ok",
-            )
-        )
-        == 0
-    )
-    capsys.readouterr()
-
-    assert main(_args(shared_root, runtime, "status", "--expect-machine", "global-gpu")) == 2
-    assert "Local project binding is 'project-gpu'" in capsys.readouterr().err
+    args = ("submit", "--expect-machine", "project-gpu", "--no-activate", "--quiet", "--", "echo", "ok")
+    assert main(_args(shared_root, runtime, *args)) == 1
+    error = capsys.readouterr().err
+    assert "registered as 'project-gpu'" in error
+    assert "agent name --set-to project-gpu" in error
+    assert not list((shared_root / "tasks").glob("*.json"))
 
 
 @pytest.mark.parametrize(

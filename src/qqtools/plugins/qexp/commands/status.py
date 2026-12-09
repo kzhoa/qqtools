@@ -29,14 +29,6 @@ from ..agent.machine_snapshot_publication_health import (
     observation_timestamp,
 )
 from ..agent.scheduler_diagnostics import SchedulerDiagnosticStore, unavailable_summary
-from ..agent.takeover_intent import (
-    _CANCELLABLE_PHASES,
-    _INTENT_NAME,
-    _LEGACY_KEY,
-    TakeoverIntent,
-    decode_takeover_issue,
-    takeover_issue_path,
-)
 from ..config_types import RootConfig
 from ..layout import machine_path, project_id
 from ..prelaunch_observation import observe_prelaunch
@@ -383,90 +375,6 @@ def _project_upgrade(
     return upgrade
 
 
-def _project_takeover(
-    cfg: RootConfig,
-    selected_project_id: str,
-    runtime: MachineRuntime,
-    reader: _ReadBudget,
-    warnings: list[str],
-) -> dict[str, object] | None:
-    """Observe the active local slot only for the selected Project and runtime."""
-    path = runtime.root / _INTENT_NAME
-    component = "Project takeover"
-    try:
-        metadata = path.lstat()
-    except FileNotFoundError:
-        return None
-    except OSError as exc:
-        warnings.append(f"{component} unavailable (lstat_failed:{type(exc).__name__}).")
-        return None
-    if metadata.st_size > MAX_REGISTRATION_RECORD_BYTES:
-        warnings.append(f"{component} unavailable (record_oversized).")
-        return None
-
-    warning_count = len(warnings)
-    try:
-        value = _optional_read(reader, path, component, warnings)
-        if value is None:
-            if len(warnings) == warning_count:
-                warnings.append(f"{component} unavailable (record_missing).")
-            return None
-        if value.keys() == {_LEGACY_KEY} and isinstance(value[_LEGACY_KEY], dict):
-            return None
-        intent = TakeoverIntent.from_dict(value)
-    except (TypeError, ValueError, OverflowError, RecursionError):
-        warnings.append(f"{component} unavailable (record_malformed).")
-        return None
-
-    transition = intent.transition
-    if transition.project_id != selected_project_id or transition.shared_root != cfg.shared_root:
-        return None
-    if transition.successor_runtime_root != runtime.root:
-        warnings.append(f"{component} unavailable (runtime_root_mismatch).")
-        return None
-
-    try:
-        identity = reader.read_json(runtime.paths["identity"])
-        record = decode_identity_record(identity) if identity is not None else None
-        runtime_id = _effective_runtime_id(record["instance_id"], record.get("runtime_id")) if record else None
-    except _BoundedReadFailure as exc:
-        warnings.append(_warning(f"{component} runtime identity", exc))
-        return None
-    except (OSError, RuntimeError, ValueError):
-        runtime_id = None
-    if runtime_id is None:
-        warnings.append(f"{component} unavailable (runtime_identity_unverified).")
-        return None
-    if transition.successor_runtime_id != runtime_id:
-        warnings.append(f"{component} unavailable (runtime_identity_mismatch).")
-        return None
-
-    target = transition.target.machine_name
-    command = [
-        "qexp",
-        "--machine-runtime-root",
-        str(runtime.root),
-        "admin",
-        "takeover",
-        str(transition.shared_root),
-        f"--machine={target}",
-    ]
-    can_cancel = intent.phase in _CANCELLABLE_PHASES or intent.phase == "cancelling"
-    return {
-        "plan_id": intent.plan_id,
-        "phase": intent.phase,
-        "departing_machine": transition.departing.machine_name if transition.departing is not None else None,
-        "target_machine": target,
-        "is_cancel_requested": intent.is_cancel_requested,
-        "drain_observation": intent.drain_observation,
-        "operation_issue": decode_takeover_issue(
-            _optional_read(reader, takeover_issue_path(runtime.root), "Project takeover issue", warnings), intent
-        ),
-        "operation_status_command": shlex.join([*command, f"--operation-status={intent.plan_id}"]),
-        "cancel_command": shlex.join([*command, f"--cancel={intent.plan_id}"]) if can_cancel else None,
-    }
-
-
 def _finding_reason(sample: Mapping[str, Any]) -> str | None:
     identity = sample.get("identity")
     reason = identity.get("reason_code") if isinstance(identity, Mapping) else None
@@ -616,11 +524,6 @@ def _primary_status_action(
         return {"command": actions[0], "explanation": "Enroll this Project on the selected runtime."}
     if participation == "unavailable":
         return {"command": actions[0], "explanation": "Inspect the local registry and inventory files."}
-    if takeover := result.get("takeover"):
-        return {
-            "command": takeover["operation_status_command"],
-            "explanation": "Check the phase and blockers of the accepted Project takeover.",
-        }
     if binding is None or not binding["enabled"] or binding["write_eligibility"] == "expired":
         return {"command": agent_status, "explanation": "Inspect this runtime's registration status."}
 
@@ -736,7 +639,9 @@ def observe_project_status(
             warnings.append(f"local registry unavailable (malformed_record:{type(exc).__name__}).")
     if inventory_raw is not None:
         try:
-            _, inventory = decode_inventory(inventory_raw)
+            _, inventory = decode_inventory(
+                inventory_raw, agent_name=configured_agent.name if configured_agent else None
+            )
         except RuntimeError as exc:
             inventory_failed = True
             warnings.append(f"local inventory unavailable (malformed_record:{type(exc).__name__}).")
@@ -788,7 +693,6 @@ def observe_project_status(
     except (OSError, UnsupportedFormatError, _BoundedReadFailure) as exc:
         binding_reason = "local_binding_unreadable"
         warnings.append(f"Local binding unreadable ({exc}).")
-    takeover = _project_takeover(cfg, selected_project_id, machine_runtime, reader, warnings)
     heartbeat, project_snapshot, readiness, recovery, snapshot_warning = _scheduling_observations(
         machine_runtime,
         reader,
@@ -857,17 +761,6 @@ def observe_project_status(
         "prelaunch_claims": prelaunch_claims,
         "scheduling_readiness": readiness,
         "totals": {"tasks": None, "machines": None, "reason": "not_available"},
-        "takeover_preview_help": shlex.join(
-            [
-                "qexp",
-                "--machine-runtime-root",
-                str(machine_runtime.root),
-                "admin",
-                "takeover",
-                str(cfg.project_root),
-                "--help",
-            ]
-        ),
         "next_actions": _follow_up_actions(
             cfg.project_root,
             selected_project_id,
@@ -888,8 +781,6 @@ def observe_project_status(
         "budget": reader.as_dict(),
         "warnings": warnings,
     }
-    if takeover is not None:
-        result["takeover"] = takeover
     result["primary_action"] = _primary_status_action(machine_runtime, result, prelaunch_actions)
     return result, agent_record["instance_id"] if snapshot_warning is not None else None
 

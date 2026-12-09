@@ -154,7 +154,11 @@ def _read_project(
 
 
 def _proposed_name(
-    explicit: str | None, binding: ProjectBinding | None, entry: ProjectInventoryEntry | None, default: str
+    explicit: str | None,
+    binding: ProjectBinding | None,
+    *,
+    initialized: bool,
+    default: str,
 ) -> str:
     try:
         explicit = validate_agent_name(explicit) if explicit is not None else None
@@ -162,12 +166,17 @@ def _proposed_name(
             if explicit is not None and explicit != binding.machine_name:
                 raise CliUsageError(
                     f"This Project is already registered locally as {binding.machine_name!r}. "
-                    "Use its current name or run qexp project register with --replace-current."
+                    "A MachineRuntime uses one machine name for every Project."
                 )
             return binding.machine_name
-        if entry is not None and entry.name_source == "unresolved" and explicit is None:
-            raise CliUsageError("The Project inventory has no confirmed machine name. Pass --machine NAME.")
-        return validate_agent_name(explicit or (entry.name_override if entry else None) or default)
+        if initialized:
+            if explicit is not None and explicit != default:
+                raise CliUsageError(
+                    f"This MachineRuntime is already initialized as {default!r}. "
+                    "Every Project uses this machine name; omit --machine."
+                )
+            return validate_agent_name(default)
+        return validate_agent_name(explicit or default)
     except ValueError as exc:
         raise CliUsageError(str(exc)) from exc
 
@@ -222,7 +231,7 @@ def inspect_up_plan(
             "The local registry or inventory conflicts with the selected Project.",
             code="project_identity_conflict",
         )
-    chosen_name = _proposed_name(machine_name, binding, entry, default_name)
+    chosen_name = _proposed_name(machine_name, binding, initialized=runtime_id is not None, default=default_name)
     try:
         if runtime_id is not None:
             assert_binding_mutation_allowed(runtime.root, stable_id, binding, read_only=True)
@@ -335,7 +344,6 @@ def _apply_registration(plan: UpPlan, runtime_id: str) -> ProjectBinding:
         result = register_projects(
             runtime,
             (plan.shared_root,),
-            machine_name=plan.machine_name if plan.requested_machine is not None or plan.foreign_generation else None,
             adopt_existing=plan.foreign_generation is not None,
             expected_adoption=plan.foreign_owner,
             expected_runtime_id=runtime_id,

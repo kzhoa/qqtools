@@ -27,6 +27,7 @@ from .primitives import (
     _sequence,
     _table,
     format_runtime_action,
+    name_mismatch_repair_lines,
 )
 
 CpuLanePayload = Mapping[str, Any]
@@ -478,6 +479,23 @@ def _render_agent_restart(result: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _name_mismatch_lines(result: Mapping[str, Any]) -> list[str]:
+    """Show every Project frozen under another machine name, with its repair commands."""
+    lines: list[str] = []
+    for warning in result.get("warnings") or ():
+        if isinstance(warning, Mapping) and warning.get("reason") == "legacy_naming_blocked":
+            lines.append(f"Blocked: {encode_display_text(str(warning.get('message')))}")
+    mismatched = [
+        project.get("name_mismatch")
+        for project in result.get("projects") or ()
+        if isinstance(project.get("name_mismatch"), Mapping)
+    ]
+    for mismatch in mismatched:
+        lines.append(f"Blocked: {encode_display_text(str(mismatch.get('message')))}")
+        lines.extend(name_mismatch_repair_lines(mismatch, indent="  "))
+    return lines
+
+
 def _render_agent_status(result: Mapping[str, Any], _presentation: Mapping[str, object]) -> str:
     details = bool(_presentation.get("details"))
     projects = result.get("projects") or ()
@@ -502,6 +520,7 @@ def _render_agent_status(result: Mapping[str, Any], _presentation: Mapping[str, 
     else:
         title = f"Agent stopped{host}"
     lines = [f"{title} ({' · '.join(summary)})" if summary else f"{title}."]
+    lines.extend(_name_mismatch_lines(result))
     scope_lines = _agent_scope_lines(result)
     lines.extend(
         scope_lines if details else [line for line in scope_lines if line.startswith("Mode:") and " observed" in line]
@@ -721,7 +740,12 @@ def _render_agent_status(result: Mapping[str, Any], _presentation: Mapping[str, 
                 lines.append(line)
             else:
                 lines.extend(textwrap.wrap(line, width=80, break_long_words=False, break_on_hyphens=False))
-    for warning in (result.get("warnings") or ())[:3]:
+    warnings = [
+        warning
+        for warning in result.get("warnings") or ()
+        if not isinstance(warning, Mapping) or warning.get("reason") != "legacy_naming_blocked"
+    ]
+    for warning in warnings[:3]:
         message = warning.get("message") if isinstance(warning, Mapping) else warning
         if message:
             lines.extend(textwrap.wrap(str(message), width=80, break_long_words=False, break_on_hyphens=False))

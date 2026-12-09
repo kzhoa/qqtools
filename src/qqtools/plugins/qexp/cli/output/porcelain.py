@@ -31,6 +31,7 @@ from .primitives import (
     format_continuation,
     format_next,
     format_task_chip,
+    name_mismatch_repair_lines,
     task_action,
 )
 from .style import (
@@ -203,6 +204,10 @@ def _render_project_summary(
         lines.append(_machine_header_line(machine, color=color, bound_name=bound_name))
     elif bound_name:
         lines.append(f"Machine: {_sanitize(bound_name)}")
+    mismatch = proj.get("name_mismatch")
+    if isinstance(mismatch, Mapping):
+        lines.append(style_state(f"Blocked: {_sanitize(mismatch.get('message'))}", color=color))
+        lines.extend(style_dim(line, color=color) for line in name_mismatch_repair_lines(mismatch, indent="  "))
     binding_state = proj.get("binding_state")
     if binding_state == "draining":
         count = proj["drain_blocker_count"]
