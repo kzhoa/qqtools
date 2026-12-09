@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import hashlib
 import os
 import threading
@@ -4575,32 +4576,21 @@ def test_blocked_snapshot_publication_does_not_delay_healthy_peer(tmp_path: Path
     blocked_machine_record.unlink()
     os.mkfifo(blocked_machine_record)
 
+    snapshot = dict(
+        instance_id="agent-1",
+        pid=123,
+        visible_gpu_ids=[],
+        reservations=[],
+        heartbeat_interval_seconds=5.0,
+        started_at="2026-09-28T00:00:00+00:00",
+        gpu_policy={"mode": "none", "warnings": []},
+    )
     try:
-        controller.advance_machine_snapshot_publications(
-            bindings,
-            revision,
-            instance_id="agent-1",
-            pid=123,
-            visible_gpu_ids=[],
-            reservations=[],
-            heartbeat_interval_seconds=5.0,
-            started_at="2026-09-28T00:00:00+00:00",
-            gpu_policy={"mode": "none", "warnings": []},
-        )
+        controller.advance_machine_snapshot_publications(bindings, revision, **snapshot)
         deadline = time.monotonic() + 5.0
         healthy_completion = None
         while time.monotonic() < deadline:
-            completions = controller.advance_machine_snapshot_publications(
-                bindings,
-                revision,
-                instance_id="agent-1",
-                pid=123,
-                visible_gpu_ids=[],
-                reservations=[],
-                heartbeat_interval_seconds=5.0,
-                started_at="2026-09-28T00:00:00+00:00",
-                gpu_policy={"mode": "none", "warnings": []},
-            )
+            completions = controller.advance_machine_snapshot_publications(bindings, revision, **snapshot)
             healthy_completion = completions.get(healthy.project_id)
             if healthy_completion is not None:
                 break
@@ -4615,8 +4605,30 @@ def test_blocked_snapshot_publication_does_not_delay_healthy_peer(tmp_path: Path
         assert publication_by_project[healthy.project_id]["stage"] == "published"
         assert publication_by_project[blocked.project_id]["stage"] == "started"
         assert publication_by_project[blocked.project_id]["worker_elapsed_seconds"] is not None
+
+        def release_snapshot():
+            try:
+                fd = os.open(blocked_machine_record, os.O_WRONLY | os.O_NONBLOCK)
+            except OSError as exc:
+                if exc.errno != errno.ENXIO:
+                    raise
+                return False
+            with os.fdopen(fd, "wb") as fifo:
+                blocked_machine_record.unlink()
+                blocked_machine_record.write_bytes(original)
+                fifo.write(original)
+            return True
+
+        wait_until("temporarily blocked snapshot reader", release_snapshot)
+
+        def publish():
+            completions = controller.advance_machine_snapshot_publications(bindings, revision, **snapshot)
+            return completions.get(blocked.project_id, {}).get("outcome") == "published"
+
+        wait_until("snapshot recovery after peer storage returns", publish, timeout=5)
+        assert machine_state_path(blocked_cfg, "agent.json").exists()
     finally:
-        blocked_machine_record.unlink()
+        blocked_machine_record.unlink(missing_ok=True)
         blocked_machine_record.write_bytes(original)
         executor.shutdown()
 
@@ -8125,6 +8137,8 @@ def test_deferred_snapshot_keeps_original_admission_deadline_and_then_publishes(
         with controller.admission_turn():
             controller.advance_machine_snapshot_publications(bindings, revision, **kwargs)
         assert executor.unresolved_requests() == ()
+        (intent,) = controller.machine_snapshot_health_view()["items"]
+        assert intent["reason_code"] == "project_io_admission_deferred"
     assert [intent.deadline for intent in offered] == [110.0] * 3
     assert {intent.service_class for intent in offered} == {"background"}
 
@@ -8134,6 +8148,7 @@ def test_deferred_snapshot_keeps_original_admission_deadline_and_then_publishes(
         controller.advance_machine_snapshot_publications(bindings, revision, **kwargs)
         failed = controller.machine_snapshot_health_view()["items"][0]
         assert failed["stage"] == "backoff" and failed["consecutive_failures"] == 1
+        assert failed["reason_code"] == "worker_start_failed"
         controller.advance_machine_snapshot_publications(bindings, revision, **kwargs)
         assert controller.machine_snapshot_health_view()["items"][0]["stage"] == "backoff"
     now[0] += 60
@@ -8391,4 +8406,131 @@ def test_primary_arrival_between_scan_and_verification_withholds_borrow(tmp_path
         assert ("verify", "unresolved") in observations
         assert ("scan", "runnable_now") in observations
     finally:
+        executor.shutdown()
+
+
+def test_snapshot_intent_reports_current_executor_reason(machine_snapshot_controller, monkeypatch):
+    controller, binding, revision, inputs = machine_snapshot_controller
+    snapshot = controller.executor.admission_snapshot
+    mode = "hung"
+
+    def observe(**options):
+        status, requests = snapshot(**options)
+        if mode == "hung":
+            return {**status, "overdue_worker_count": status["supported_hang_limit"] + 1}, requests
+        if mode == "unknown":
+            return {**status, "envelope": "unknown", "executor_epoch": None}, requests
+        return {**status, "executor_epoch": "f" * 32}, requests
+
+    monkeypatch.setattr(controller.executor, "admission_snapshot", observe)
+    controller.advance_machine_snapshot_publications([binding], revision, **inputs)
+    (hung,) = controller.machine_snapshot_health_view()["items"]
+    assert hung["stage"] == "intent" and hung["request_id"] is None
+    assert hung["reason_code"] == "executor_hang_limit_exceeded"
+
+    mode = "unknown"
+    controller.advance_machine_snapshot_publications([binding], revision, **inputs)
+    (unknown,) = controller.machine_snapshot_health_view()["items"]
+    assert unknown["last_attempt_at"] == hung["last_attempt_at"]
+    assert unknown["reason_code"] is None
+
+    mode = "replacement"
+    controller.advance_machine_snapshot_publications([binding], revision, **inputs)
+    assert controller.machine_snapshot_health_view()["items"] == []
+
+
+def test_group_task_launches_once_while_its_machine_snapshot_intent_is_overdue(tmp_path, monkeypatch):
+    runtime = MachineRuntime(tmp_path / "machine")
+    initialize_machine(runtime, "gpu-1")
+    cfg, binding, revision, bindings = _registered(tmp_path, "project", runtime)
+    create_group(cfg, "eligible")
+    dependency = submit(cfg, ["true"], group="eligible", home_machine="gpu-1", working_dir=tmp_path)
+    marker = tmp_path / "executions"
+    task = submit(
+        cfg,
+        ["sh", "-c", 'echo run >> "$1"', "sh", str(marker)],
+        group="eligible",
+        home_machine="gpu-1",
+        working_dir=tmp_path,
+        depends_on_task_ids=[dependency.task_id],
+    )
+    executor = ProjectIOExecutor(runtime)
+    executor.begin_epoch()
+    time_offset = [0.0]
+    controller = ProjectIOController(runtime, executor, monotonic=lambda: time.monotonic() + time_offset[0])
+    runtime.project_io_executor = executor
+    runtime.project_io_controller = controller
+    snapshot_offered = []
+    launch_requests = []
+    original_offer = controller._offer_new_request
+    original_start = executor.start
+    defer_snapshot = True
+
+    def offer(identity, kind, action, *parts, **options):
+        if kind == "machine_snapshot_publish" and defer_snapshot:
+            snapshot_offered.append(identity)
+            return
+        return original_offer(identity, kind, action, *parts, **options)
+
+    def start(request_id, **options):
+        process = original_start(request_id, **options)
+        if process is not None and process.request.operation_kind == "scheduler_launch_authorize":
+            launch_requests.append(process.request)
+        return process
+
+    monkeypatch.setattr(controller, "_offer_new_request", offer)
+    monkeypatch.setattr(executor, "start", start)
+    snapshot = dict(
+        instance_id="agent-1",
+        pid=123,
+        visible_gpu_ids=[0],
+        reservations=[],
+        heartbeat_interval_seconds=5.0,
+        started_at=utc_now(),
+        gpu_policy={},
+    )
+    try:
+        _advance_until_validated(controller, bindings, revision, binding.project_id)
+        controller.advance_machine_snapshot_publications(bindings, revision, **snapshot)
+        time_offset[0] = 20.0
+        controller.advance_machine_snapshot_publications(bindings, revision, **snapshot)
+        (intent,) = controller.machine_snapshot_health_view()["items"]
+        assert intent["stage"] == "intent" and intent["overdue"]
+        assert intent["reason_code"] == "project_io_admission_deferred"
+        assert intent["registration_generation"] == binding.registration_generation
+
+        def dispatch():
+            dispatch_machine_cycle_locked(runtime, available_gpus=[0], supervise=True, publish_snapshots=False)
+            return load_task(cfg, task.task_id).state["projection"] == "succeeded"
+
+        wait_until("Group Task launch and terminal outcome", dispatch, timeout=20)
+        assert load_task(cfg, dependency.task_id).state["projection"] == "succeeded"
+        assert marker.read_text().splitlines() == ["run"]
+        assert load_task(cfg, task.task_id).attempt_control["next_attempt_number"] == 2
+        assert launch_requests and all(
+            request.registration_generation == binding.registration_generation for request in launch_requests
+        )
+        (still_stale,) = controller.machine_snapshot_health_view()["items"]
+        assert still_stale["stage"] == "intent" and still_stale["overdue"]
+        assert snapshot_offered and not machine_state_path(cfg, "agent.json").exists()
+
+        defer_snapshot = False
+        runtime.publish_machine_snapshot_intent(bindings=bindings, registry_revision=revision, **snapshot)
+
+        def publish():
+            dispatch()
+            return controller.machine_snapshot_health_view()["items"][0]["stage"] == "published"
+
+        wait_until(
+            "advisory snapshot publishes after admission returns",
+            publish,
+            timeout=5,
+            on_timeout=lambda: (controller.machine_snapshot_health_view(), describe_project_io_workers(executor)),
+        )
+        (published,) = controller.machine_snapshot_health_view()["items"]
+        assert published["stage"] == "published" and published["reason_code"] is None
+        assert marker.read_text().splitlines() == ["run"]
+    finally:
+        if coordinator := getattr(runtime, "attempt_supervision_coordinator", None):
+            coordinator.close()
         executor.shutdown()

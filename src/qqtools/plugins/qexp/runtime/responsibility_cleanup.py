@@ -5,7 +5,7 @@ from __future__ import annotations
 import errno
 import os
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,6 +26,21 @@ EVIDENCE_RECORDS = (
     ("launch_intents", "launch_intent"),
 )
 FLAT_EVIDENCE = ("processes", "registrations", "observations", "launch_intents", "wrappers", "authority_diagnostics")
+
+
+class FencedCleanupIO(DurableIO):
+    """Check operation authority after waiting for a ledger or evidence lock."""
+
+    def __init__(self, check_current: Callable[[], None]) -> None:
+        self.check_current = check_current
+
+    def replace(self, path: Path, value: dict, *, should_sync_directory: bool = True) -> None:
+        self.check_current()
+        super().replace(path, value, should_sync_directory=should_sync_directory)
+
+    def delete(self, path: Path, *, should_sync_directory: bool = True) -> None:
+        self.check_current()
+        super().delete(path, should_sync_directory=should_sync_directory)
 
 
 @contextmanager

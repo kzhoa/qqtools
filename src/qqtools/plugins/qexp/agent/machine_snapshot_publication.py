@@ -194,6 +194,10 @@ class SnapshotDisposition:
     failure_reason: str | None
 
 
+SNAPSHOT_HANG_LIMIT = "executor_hang_limit_exceeded"
+SNAPSHOT_OFFER_DEFERRED = "project_io_admission_deferred"
+
+
 class MachineSnapshotPublication:
     """Own heartbeat scheduling, publication health, and recovery coverage receipts."""
 
@@ -203,6 +207,7 @@ class MachineSnapshotPublication:
         self.runtime = runtime
         self.health = health
         self._monotonic = monotonic
+        self._offers: set[tuple[ValidationIdentity, str]] = set()
         self._coverage_cursor: tuple[str, str] | None = None
 
     def due_offers(
@@ -214,7 +219,11 @@ class MachineSnapshotPublication:
         if not can_start:
             for identity in identities:
                 if self.health.stage(identity, instance_id) in {None, "published"}:
-                    self.health.begin_intent(identity, instance_id, interval, new_attempt=True)
+                    self.health.begin_intent(
+                        identity, instance_id, interval, new_attempt=True, reason=SNAPSHOT_HANG_LIMIT
+                    )
+                else:
+                    self.health.report_intent_reason(identity, instance_id, SNAPSHOT_HANG_LIMIT)
             return
 
         now = self._monotonic()
@@ -229,7 +238,32 @@ class MachineSnapshotPublication:
                 identity, instance_id, interval, new_attempt=stage in {None, "published", "backoff"}
             )
             # Leave one heartbeat for publication before the three-interval stale diagnostic.
+            self._offers.add((identity, instance_id))
             yield identity, parameters, started + 2 * interval
+
+    def record_grant(self, identity: ValidationIdentity, instance_id: str) -> None:
+        self._offers.discard((identity, instance_id))
+
+    def clear_unknown_admission(self) -> None:
+        self.health.reconcile_intent_reasons(executor_epoch=None, hang_reason=SNAPSHOT_HANG_LIMIT)
+
+    def finish_admission(self, status: Mapping[str, Any] | None) -> None:
+        try:
+            if status is None:
+                return
+            epoch = status.get("executor_epoch")
+            if not isinstance(epoch, str) or status.get("envelope") == "unknown":
+                self.clear_unknown_admission()
+                return
+            is_hang_limit_exceeded = status["overdue_worker_count"] > status["supported_hang_limit"]
+            self.health.reconcile_intent_reasons(
+                executor_epoch=epoch, hang_reason=SNAPSHOT_HANG_LIMIT, is_hang_limit_exceeded=is_hang_limit_exceeded
+            )
+            if not is_hang_limit_exceeded:
+                for identity, instance_id in self._offers:
+                    self.health.report_intent_reason(identity, instance_id, SNAPSHOT_OFFER_DEFERRED)
+        finally:
+            self._offers.clear()
 
     def can_prepare(self, binding: ProjectBinding, identity: ValidationIdentity | None, instance_id: str) -> bool:
         """Check residency at grant time so a heartbeat cannot keep an idle agent alive."""

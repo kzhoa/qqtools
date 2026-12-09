@@ -16,6 +16,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from .agent.drain_advisory import retire_advisory_membership
 from .agent.drain_inspection import inspect_local_drain
 from .migration_inspection import RECORD_ERRORS
 from .runtime.authority_scan import is_path_present, validate_evidence_path
@@ -23,9 +24,9 @@ from .runtime.directory_capture import directory_stream
 from .runtime.locks import exclusive, schema_writer_lock
 from .runtime.paths import local_paths
 from .runtime.responsibility import responsibility_root
-from .runtime.responsibility_cleanup import FLAT_EVIDENCE, complete_cleanup
-from .runtime.responsibility_evidence import RECORD_KEYS
-from .runtime.responsibility_store import BUCKETS, MAX_COUNTER, DurableIO, Ledger
+from .runtime.responsibility_cleanup import FLAT_EVIDENCE, FencedCleanupIO, complete_cleanup
+from .runtime.responsibility_evidence import RECORD_KEYS, is_advisory_control_plane_file
+from .runtime.responsibility_store import BUCKETS, MAX_COUNTER, Ledger
 from .runtime.store import atomic_replace, fenced_mutations, read_json, read_json_limited
 
 if TYPE_CHECKING:
@@ -84,8 +85,12 @@ def has_cleanup_debt(local_root: Path) -> bool:
         for lane in _EVIDENCE_LANES:
             try:
                 with directory_stream(paths[lane]) as advance:
-                    if advance()[0] is not None:
-                        return True
+                    name, _ = advance()
+                    if name is None:
+                        continue
+                    if is_advisory_control_plane_file(local_root, paths[lane] / name) and advance()[0] is None:
+                        continue
+                    return True
             except FileNotFoundError:
                 continue
         return False
@@ -141,21 +146,6 @@ def _load_cursor(path: Path, instance: str, progress: dict[str, Any]) -> tuple[d
         return {}, {}
 
 
-class _CleanupIO(DurableIO):
-    """Check operation authority after waiting for a ledger or evidence lock."""
-
-    def __init__(self, check_current: Callable[[], None]) -> None:
-        self.check_current = check_current
-
-    def replace(self, path: Path, value: dict, *, should_sync_directory: bool = True) -> None:
-        self.check_current()
-        super().replace(path, value, should_sync_directory=should_sync_directory)
-
-    def delete(self, path: Path, *, should_sync_directory: bool = True) -> None:
-        self.check_current()
-        super().delete(path, should_sync_directory=should_sync_directory)
-
-
 def _unindexed_entries(
     local_root: Path, ledger: Ledger, cursors: dict, errors: list[str], sweep: dict[str, Any] | None
 ):
@@ -182,6 +172,8 @@ def _unindexed_entries(
                             if not stat.S_ISDIR(path.lstat().st_mode):
                                 continue
                             attempt_id, record = name, {}
+                        elif lane == "authority_diagnostics" and is_advisory_control_plane_file(local_root, path):
+                            continue
                         elif path.suffix == ".json" and validate_evidence_path(path, local_root):
                             attempt_id = path.stem
                             if ledger.find(attempt_id) is not None:
@@ -220,14 +212,9 @@ def cleanup_pass(
     sweep: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Service one reverse ledger slice per bucket under the exact binding fence."""
-    from .authority import AuthoritySupervisor
-
     local_root = runtime.project_paths(binding.project_id)["root"]
     errors: list[str] = []
     progress = {"examined": 0, "retired": 0, "remaining": "unexamined", "errors": errors}
-    if not has_cleanup_debt(local_root):
-        return progress
-    ledger_root = responsibility_root(local_root)
 
     def check_current() -> None:
         revision, bindings = runtime.load_registry_snapshot()
@@ -244,86 +231,125 @@ def cleanup_pass(
         if not acquired:
             return progress
         check_current()
-        cfg = replace(binding.root_config(), runtime_root=local_root)
-        if cfg.shared_root != binding.shared_root:
-            raise ValueError("Project root changed")
-        with schema_writer_lock(cfg), runtime._registration_guard(cfg), fenced_mutations(local_root, check_current):
-            check_current()
-            identity = read_json(cfg.shared_root / "project/identity.json")["project"]
-            if identity.get("project_id") != binding.project_id or identity.get("shared_root") != str(cfg.shared_root):
-                raise ValueError("Project identity changed")
-            ownership = runtime.registration_status(binding)
-            if ownership["state"] not in {"eligible", "expired"}:
-                raise ValueError(
-                    f"Registration ownership is {ownership['state']}; inspect the current owner before recovery"
-                )
-            if not ownership["write_eligible"]:
-                raise ValueError(
-                    "Current registration cannot publish. Check same-owner registration with "
-                    + shlex.join(
-                        [
-                            "qexp",
-                            "--machine-runtime-root",
-                            str(runtime.root),
-                            "project",
-                            "register",
-                            str(binding.shared_root),
-                            "--machine",
-                            binding.machine_name,
-                        ]
-                    )
-                )
-
-            if not is_path_present(ledger_root):
-                with exclusive(local_root / "locks/responsibility-initialize.lock"):
-                    check_current()
-                    Ledger.open_or_create(ledger_root)
-            ledger = Ledger(ledger_root, io=_CleanupIO(check_current))
-            cursor_path = local_root / "bridge-drain-cursor.json"
-            positions, evidence = _load_cursor(cursor_path, ledger.instance, progress)
-            supervisor = AuthoritySupervisor(cfg, reservation_runtime_root=runtime.root)
+        if not binding.enabled:
             try:
-                for bucket in range(BUCKETS):
-                    key = str(bucket)
-                    if sweep is not None and key not in sweep:
-                        continue
-                    check_current()
-                    try:
-                        cursor = positions.get(key) if sweep is None else sweep[key]
-                        entries, following = ledger.service_page(bucket, cursor, limit=1)
-                    except RECORD_ERRORS as exc:
-                        _record_cleanup_error(errors, f"Ledger bucket {bucket}: {exc}")
-                        if sweep is not None:
-                            sweep.pop(key)
-                        continue
-                    positions[key] = following
+                with runtime.migration_read_guard(blocking=False) as can_inspect:
+                    retired = retire_advisory_membership(runtime, binding, check_current) if can_inspect else None
+            except RECORD_ERRORS as exc:
+                check_current()
+                _record_cleanup_error(errors, f"Advisory membership: {exc}")
+            else:
+                if retired is None:
+                    return progress
+                progress["examined"] = progress["retired"] = retired
+                if retired:
+                    # Observe the exact remaining debt on the next turn, before
+                    # consulting shared authority or entering an Attempt scan.
+                    progress["remaining"] = "known"
+                    return progress
+        if not has_cleanup_debt(local_root):
+            return progress
+        try:
+            _cleanup_attempt_slice(runtime, binding, local_root, check_current, progress, sweep)
+        except RECORD_ERRORS as exc:
+            if not errors:
+                raise
+            check_current()
+            _record_cleanup_error(errors, str(exc))
+    return progress
+
+
+def _cleanup_attempt_slice(
+    runtime: MachineRuntime,
+    binding: ProjectBinding,
+    local_root: Path,
+    check_current: Callable[[], None],
+    progress: dict[str, Any],
+    sweep: dict[str, Any] | None,
+) -> None:
+    from .authority import AuthoritySupervisor
+
+    errors = progress["errors"]
+    ledger_root = responsibility_root(local_root)
+    cfg = replace(binding.root_config(), runtime_root=local_root)
+    if cfg.shared_root != binding.shared_root:
+        raise ValueError("Project root changed")
+    with schema_writer_lock(cfg), runtime._registration_guard(cfg), fenced_mutations(local_root, check_current):
+        check_current()
+        identity = read_json(cfg.shared_root / "project/identity.json")["project"]
+        if identity.get("project_id") != binding.project_id or identity.get("shared_root") != str(cfg.shared_root):
+            raise ValueError("Project identity changed")
+        ownership = runtime.registration_status(binding)
+        if ownership["state"] not in {"eligible", "expired"}:
+            raise ValueError(
+                f"Registration ownership is {ownership['state']}; inspect the current owner before recovery"
+            )
+        if not ownership["write_eligible"]:
+            raise ValueError(
+                "Current registration cannot publish. Check same-owner registration with "
+                + shlex.join(
+                    [
+                        "qexp",
+                        "--machine-runtime-root",
+                        str(runtime.root),
+                        "project",
+                        "register",
+                        str(binding.shared_root),
+                        "--machine",
+                        binding.machine_name,
+                    ]
+                )
+            )
+
+        if not is_path_present(ledger_root):
+            with exclusive(local_root / "locks/responsibility-initialize.lock"):
+                check_current()
+                Ledger.open_or_create(ledger_root)
+        ledger = Ledger(ledger_root, io=FencedCleanupIO(check_current))
+        cursor_path = local_root / "bridge-drain-cursor.json"
+        positions, evidence = _load_cursor(cursor_path, ledger.instance, progress)
+        supervisor = AuthoritySupervisor(cfg, reservation_runtime_root=runtime.root)
+        try:
+            for bucket in range(BUCKETS):
+                key = str(bucket)
+                if sweep is not None and key not in sweep:
+                    continue
+                check_current()
+                try:
+                    cursor = positions.get(key) if sweep is None else sweep[key]
+                    entries, following = ledger.service_page(bucket, cursor, limit=1)
+                except RECORD_ERRORS as exc:
+                    _record_cleanup_error(errors, f"Ledger bucket {bucket}: {exc}")
                     if sweep is not None:
-                        if following is None:
-                            sweep.pop(key)
-                        else:
-                            sweep[key] = following
-                    try:
-                        for entry in entries:
-                            progress["examined"] += 1
-                            request = supervisor.drain_cleanup_request(entry)
-                            if request is not None and complete_cleanup(ledger, local_root, request):
-                                progress["retired"] += 1
-                    except RECORD_ERRORS as exc:
-                        _record_cleanup_error(errors, f"Ledger bucket {bucket}: {exc}")
-                for entry in _unindexed_entries(local_root, ledger, evidence, errors, sweep):
-                    check_current()
-                    progress["examined"] += 1
-                    try:
+                        sweep.pop(key)
+                    continue
+                positions[key] = following
+                if sweep is not None:
+                    if following is None:
+                        sweep.pop(key)
+                    else:
+                        sweep[key] = following
+                try:
+                    for entry in entries:
+                        progress["examined"] += 1
                         request = supervisor.drain_cleanup_request(entry)
                         if request is not None and complete_cleanup(ledger, local_root, request):
                             progress["retired"] += 1
-                    except RECORD_ERRORS as exc:
-                        _record_cleanup_error(errors, f"Attempt {entry['identity']}: {exc}")
-            finally:
-                supervisor.close()
-            atomic_replace(cursor_path, {"instance": ledger.instance, "positions": positions, "evidence": evidence})
-            progress["remaining"] = "known"
-    return progress
+                except RECORD_ERRORS as exc:
+                    _record_cleanup_error(errors, f"Ledger bucket {bucket}: {exc}")
+            for entry in _unindexed_entries(local_root, ledger, evidence, errors, sweep):
+                check_current()
+                progress["examined"] += 1
+                try:
+                    request = supervisor.drain_cleanup_request(entry)
+                    if request is not None and complete_cleanup(ledger, local_root, request):
+                        progress["retired"] += 1
+                except RECORD_ERRORS as exc:
+                    _record_cleanup_error(errors, f"Attempt {entry['identity']}: {exc}")
+        finally:
+            supervisor.close()
+        atomic_replace(cursor_path, {"instance": ledger.instance, "positions": positions, "evidence": evidence})
+        progress["remaining"] = "known"
 
 
 def _initial_result(runtime: MachineRuntime, root: Path) -> dict[str, Any]:

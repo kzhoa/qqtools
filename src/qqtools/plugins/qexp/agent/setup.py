@@ -51,7 +51,7 @@ from .inventory import (
     reconcile_live_bindings_locked,
     save_inventory_locked,
 )
-from .legacy_naming import LegacyNamingBlocked
+from .legacy_naming import LegacyNamingBlocked, require_no_legacy_registration_intent
 from .machine_naming import name_mismatch_details
 from .project_admin import register_project, unregister_project
 from .project_recovery import RecoveryMutationBlocked, assert_binding_mutation_allowed
@@ -959,7 +959,7 @@ def remove_project(runtime: MachineRuntime | str | Path | None, selector: str | 
     machine_runtime = _runtime(runtime)
     machine_runtime.require_initialized()
     with machine_runtime.agent_lifecycle_guard():
-        machine_runtime.assert_no_pending_project_registration()
+        require_no_legacy_registration_intent(machine_runtime)
         with machine_runtime.inventory_guard():
             with machine_runtime.registry_guard():
                 selected = _selected_entry(load_inventory(machine_runtime)[1], selector)

@@ -2373,6 +2373,15 @@ remain supervised, and re-enablement restores only future eligibility. Borrow
 authorization still revalidates current primary demand and cannot reuse a cached
 no-demand result from the disabled interval.
 
+After disablement, `qexp project drain PATH --wait` can settle a previously
+captured producer-only control-plane diagnostic. This local repair also works
+when the shared Project is unavailable or the binding reports `name_mismatch`.
+Unreadable or ambiguous evidence, unfinished writer capture, unresolved
+Attempts and GPU or CPU reservations continue to block local removal.
+`qexp project remove PATH` reports a recognized refusal with exit 1 in both
+formats. It gives the reason and a remediation command scoped to the selected
+MachineRuntime. Shared Project data remains available to other machines.
+
 `start`, `run`, `stop`, `restart`, and `status` are global-agent commands. They operate on the
 machine authority and therefore affect every registered Project. Activation-triggering commands
 require their Project to be registered; `submit --no-activate` may still persist work without
@@ -2387,6 +2396,13 @@ Machine runtime loss is not project loss. A replacement machine agent starts fro
 registered bindings and does not infer, supervise, or declare the terminal state of processes
 from a discarded runtime. Durable ownership and fencing keep an unreachable previously running
 Attempt owned with its reservation retained; no automatic retry follows.
+
+`qexp why TASK` shows a sample of matching Machines and their Project intake
+reasons. An unpublished or expired intake observation, an expired
+confirmation, and pending scheduling verification describe the available
+evidence. Agent status reports an overdue machine snapshot separately from
+the scheduler's diagnostic coverage budget. These observations are advisory.
+Dispatch and launch use the current binding, ready route and claim authority.
 
 ### 15.6 Scheduling Logs Only
 

@@ -14,7 +14,7 @@ from typing import Any
 from qqtools.version import __version__
 
 from ..agent.config import MachineRenameBlocked, agent_config_payload, set_agent_config
-from ..agent.context import MACHINE_RUNTIME_ENV, MachineRuntime, MachineRuntimeUninitializedError
+from ..agent.context import MACHINE_RUNTIME_ENV, MachineRuntime, MachineRuntimeUninitializedError, ProjectRemovalBlocked
 from ..agent.diagnostic_recovery import repair_scheduler_diagnostics
 from ..agent.identity import MachineRuntimeIdentityError
 from ..agent.idle_job_config import load_idle_job_config, set_idle_job_config
@@ -28,6 +28,7 @@ from ..agent.lifecycle import (
     restart_machine_agent,
     stop_machine_agent,
 )
+from ..agent.project_recovery import RecoveryMutationBlocked, RecoveryOperationalError
 from ..agent.readiness import (
     allows_machine_only_start,
     capture_readiness_snapshot,
@@ -677,7 +678,58 @@ def dispatch_local(
             if handler == "project_list":
                 return CommandOutcome(0, CliOutput(OutputKind.PROJECT_LIST, list_projects(runtime)))
             if handler == "project_remove":
-                result = remove_project(runtime, args.selector)
+                try:
+                    result = remove_project(runtime, args.selector)
+                except ProjectRemovalBlocked as exc:
+                    if exc.code == "project_remove_enabled":
+                        action, trailing = "disable", ()
+                        summary = "Disable the local Project."
+                    elif exc.code in {"project_remove_capture_busy", "project_remove_runtime_busy"}:
+                        action, trailing = "remove", ()
+                        summary = "Retry removal once the local writer or cleanup finishes."
+                    else:
+                        action, trailing = "drain", ("--wait",)
+                        summary = "Inspect or drain retained local Project work."
+                    raise CliOperationalError(
+                        str(exc),
+                        code=exc.code,
+                        cause=", ".join(encode_display_text(item) for item in exc.blockers) or None,
+                        remediation=(
+                            RemediationStep(
+                                summary,
+                                _scoped_machine_command(
+                                    runtime, "project", action, str(exc.binding.shared_root), *trailing
+                                ),
+                            ),
+                        ),
+                    ) from exc
+                except RecoveryOperationalError as exc:
+                    steps = (
+                        tuple(
+                            RemediationStep("Continue the existing recovery.", command) for command in exc.next_actions
+                        )
+                        if isinstance(exc, RecoveryMutationBlocked)
+                        else (
+                            RemediationStep(
+                                "Inspect the local Project binding.",
+                                _scoped_machine_command(runtime, "project", "binding", args.selector),
+                            ),
+                        )
+                    )
+                    raise CliOperationalError(
+                        str(exc), code="project_remove_recovery_blocked", remediation=steps
+                    ) from exc
+                except OSError as exc:
+                    raise CliOperationalError(
+                        "Local storage prevented Project removal.",
+                        code="project_remove_storage_unavailable",
+                        remediation=(
+                            RemediationStep(
+                                "Inspect the local Project binding and storage.",
+                                _scoped_machine_command(runtime, "project", "binding", args.selector),
+                            ),
+                        ),
+                    ) from exc
             else:
                 selector = args.selector
                 if args.project is not None:

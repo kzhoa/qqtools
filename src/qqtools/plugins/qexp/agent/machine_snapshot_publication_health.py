@@ -166,6 +166,7 @@ class SnapshotPublicationHealth:
         heartbeat_interval_seconds: int | float,
         *,
         new_attempt: bool = False,
+        reason: str | None = None,
     ) -> float:
         """Report an intent and return the original monotonic start of this attempt."""
         entry = self._entry(identity, instance_id, heartbeat_interval_seconds)
@@ -178,9 +179,29 @@ class SnapshotPublicationHealth:
             entry.worker_started = None
             entry.worker_elapsed = None
         entry.stage = "intent"
+        entry.request_id = None
+        entry.reason_code = reason
         entry.retry_deadline = None
         self._measure_worker(entry, now)
         return attempt_started
+
+    def report_intent_reason(self, identity: ValidationIdentity, instance_id: str, reason: str | None) -> None:
+        entry = self._progress.get((identity, instance_id))
+        if entry is not None and entry.stage == "intent":
+            entry.reason_code = reason
+
+    def reconcile_intent_reasons(
+        self, *, executor_epoch: str | None, hang_reason: str, is_hang_limit_exceeded: bool = False
+    ) -> None:
+        if executor_epoch is not None:
+            self.prune({identity for identity, _ in self._progress if identity.executor_epoch == executor_epoch})
+        for entry in self._progress.values():
+            if entry.stage != "intent":
+                continue
+            if executor_epoch is None or entry.reason_code == hang_reason:
+                entry.reason_code = None
+            if is_hang_limit_exceeded:
+                entry.reason_code = hang_reason
 
     def report_request(
         self,
@@ -206,6 +227,7 @@ class SnapshotPublicationHealth:
         self._ensure_attempt_started(entry)
         entry.request_id = request_id
         entry.stage = stage
+        entry.reason_code = self._reason_code(reason, fallback="outcome_unknown") if reason is not None else None
         self._measure_worker(entry, self._now())
         if stage == "started":
             now = self._now()
@@ -214,8 +236,6 @@ class SnapshotPublicationHealth:
             entry.retry_deadline = None
             self._measure_worker(entry, self._now())
         elif stage == "result_ready":
-            if reason is not None:
-                entry.reason_code = self._reason_code(reason, fallback="outcome_unknown")
             self._measure_worker(entry, self._now())
             entry.worker_started = None
         elif stage == "published":
@@ -226,7 +246,6 @@ class SnapshotPublicationHealth:
             )
             entry.consecutive_failures = 0
             entry.retry_deadline = None
-            entry.reason_code = None
             entry.worker_started = None
         return True
 

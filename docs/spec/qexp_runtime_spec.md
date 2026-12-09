@@ -2710,6 +2710,16 @@ runtime ID, agent instance ID, registry revision, registration generation, and e
 are discarded when that identity is no longer current. No command, environment value, credential,
 absolute user payload, traceback, or arbitrary exception representation enters this view.
 
+An intent can report `executor_hang_limit_exceeded` when observed Project I/O
+worker hangs exceed the supported limit, or `project_io_admission_deferred`
+when the completed admission turn does not grant the observed offer. The
+intent retains its original age. Unknown executor status clears the intent
+reason, a replacement epoch discards the old progress, and subsequent stages
+report their own reasons. `publication_budget_exhausted` belongs to the separate
+scheduler diagnostic coverage view. Project intake evidence uses the separate
+`scheduling_readiness_publish` operation. Neither observation grants or
+revokes dispatch authority.
+
 Agent status reads no Project roots for this feature. It reports a fixed worst-first sample and an
 omitted count, preferring overdue workers or requests, backoff, and the oldest unpublished entries.
 The existing scheduler-diagnostic active/history store provides
@@ -5448,6 +5458,24 @@ Unreadable evidence prevents a complete drain result. Project and machine views
 use the same blocker rules. Stopping the agent remains possible and reports
 remaining local work. Daemon machine-only readiness requires verified empty
 inventory. On-demand startup retains its enabled-binding prerequisite.
+
+A regular `authority-diagnostics/control-plane.json` written by an identified
+control-plane producer is advisory. The path, envelope, identity, timestamp
+and reason must validate. New local backfill and retained-source enumeration
+skip that file and preserve their cursors. A previously journaled source read
+finishes through the existing capture protocol.
+
+Under the disabled binding and local capture and evidence fences, drain may
+retire a historical membership for that diagnostic using the existing Ledger
+generation and handoff. It must prove the diagnostic remains in the recorded
+root, both locator fields are null, and no conflicting evidence, writer or
+cleanup receipt owns the same identity. Imported members also require
+completion and the exact retained-source hold for that binding. The diagnostic
+stays present through retirement so interruption can be replayed. Empty
+memberships release imported source retention through the existing protocol.
+Removal can then discard the local partition. Ambiguous provenance prevents
+repair and surfaces in drain. These changes support L1 machine-rolling
+deployment with the existing Ledger, checkpoint and health record formats.
 
 The isolated maintenance worker and explicit drain service retain a per-Project
 reverse traversal position for each ledger bucket and directory positions

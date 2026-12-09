@@ -10,13 +10,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Mapping
 
-from .authority_scan import iter_evidence_entries
+from .authority_scan import iter_evidence_entries, validate_evidence_path
 from .locks import exclusive
 from .paths import local_paths
 from .records import validate_identifier
 from .responsibility import responsibility_root
 from .responsibility_cleanup import evidence_write_guard
-from .responsibility_evidence import RECORD_KEYS, recovery_locator
+from .responsibility_evidence import RECORD_KEYS, is_advisory_control_plane_file, recovery_locator
 from .responsibility_store import Conflict, Ledger, Unavailable
 from .store import atomic_replace, read_json, read_json_limited
 from .termination import is_retired_termination_record
@@ -174,9 +174,11 @@ def capture_local_record(
     with evidence_write_guard(runtime_root, identity) as acquired:
         if not acquired:
             raise Conflict(f"backfill evidence is busy: {identity}")
-        captured = read_capture_locator(
-            source_root or runtime_root, name, relative, should_require_record=should_require_record
-        )
+        root = source_root or runtime_root
+        path = local_paths(root)[name] / relative
+        if is_advisory_control_plane_file(root, path):
+            return
+        captured = read_capture_locator(root, name, relative, should_require_record=should_require_record)
         if captured is not None:
             _apply_capture_locator_locked(ledger, runtime_root, captured)
 
@@ -258,7 +260,7 @@ class ResponsibilityBackfill:
         self._entries = None
         self._cursor_key = None
 
-    def _load(self) -> tuple[Ledger, dict]:
+    def _load(self, *, should_create: bool = True) -> tuple[Ledger, dict]:
         context = {}
         if self.process_capture is not None:
             context = {
@@ -268,6 +270,8 @@ class ResponsibilityBackfill:
         try:
             state = read_json_limited(self.path, max_bytes=STATE_BYTES)
         except FileNotFoundError:
+            if not should_create:
+                raise
             if self.process_capture is None:
                 with exclusive(self.runtime_root / "locks" / "responsibility-initialize.lock"):
                     ledger = Ledger.open_or_create(responsibility_root(self.runtime_root))
@@ -567,3 +571,12 @@ class ResponsibilityBackfill:
         return BackfillProgress(
             state["capture_id"], state["lane"], len(state["pending"]), visited, processed, self.total_lanes
         )
+
+
+def require_completed_local_backfill(runtime_root: Path) -> None:
+    """Validate any standalone checkpoint while the caller holds its backfill lock."""
+    backfill = ResponsibilityBackfill(runtime_root)
+    if validate_evidence_path(backfill.path, runtime_root):
+        _, state = backfill._load(should_create=False)
+        if state["lane"] != backfill.total_lanes:
+            raise Unavailable("control-plane membership requires completed local backfill")

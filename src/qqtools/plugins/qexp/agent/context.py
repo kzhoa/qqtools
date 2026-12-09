@@ -30,6 +30,7 @@ from ..runtime.paths import local_paths, machine_project_paths, machine_runtime_
 from ..runtime.project_format import UnsupportedFormatError
 from ..runtime.records import utc_now
 from ..runtime.registration_authority import RegistrationIdentity
+from ..runtime.responsibility_capture import CaptureBusy
 from ..runtime.store import atomic_replace, read_json
 from ..runtime.work_budget import AdaptiveBatchSizer
 from .activation_consumer_retirement import ActivationConsumerRetirements
@@ -42,6 +43,22 @@ from .registration import MachineRegistration
 from .working_set import BindingWorkingSet
 
 MACHINE_RUNTIME_ENV = "QEXP_MACHINE_RUNTIME_ROOT"
+
+
+class ProjectRemovalBlocked(RuntimeError):
+    """Expected refusal to retire one local Project binding."""
+
+    def __init__(self, code: str, message: str, binding: ProjectBinding, blockers: Sequence[str] = ()) -> None:
+        super().__init__(message)
+        self.code = code
+        self.binding = binding
+        self.blockers = tuple(item[:160] for item in blockers[:5])
+
+
+class _RemovalCaptureBusy(CaptureBusy):
+    def __init__(self, refusal: ProjectRemovalBlocked) -> None:
+        super().__init__(str(refusal))
+        self.refusal = refusal
 
 
 class ProjectBindingRequiredError(ValueError):
@@ -899,20 +916,18 @@ class MachineRuntime:
 
     def remove_binding(self, identifier: str | Path) -> ProjectBinding:
         """Remove a disabled partition, allowing an active capture to finish first."""
-        from ..runtime.responsibility_capture import CaptureBusy
-
         deadline = time.monotonic() + 30.0
         while True:
             try:
                 return self._remove_binding_once(identifier)
-            except CaptureBusy:
+            except _RemovalCaptureBusy as exc:
                 # Never keep lifecycle locks while the background worker needs
                 # them to finish its bounded census and publish completion.
                 if self._scheduler_authority_pid == os.getpid() or time.monotonic() >= deadline:
-                    raise
+                    raise exc.refusal from exc
                 with exclusive(self.paths["scheduler_lock"], blocking=False) as is_stopped:
                     if is_stopped:
-                        raise
+                        raise exc.refusal from exc
                 time.sleep(0.05)
 
     def _remove_binding_once(
@@ -922,26 +937,33 @@ class MachineRuntime:
         before_retire: Callable[[], None] | None = None,
         replacement_fence: bool = False,
     ) -> ProjectBinding:
-        from ..runtime.responsibility_capture import CaptureBusy, capture_cleanup_guard
+        from ..runtime.responsibility_capture import capture_cleanup_guard
         from ..runtime.responsibility_completion import COMPLETION_FILE, release_completed_source
+        from .legacy_naming import require_no_legacy_registration_intent
         from .project_recovery import assert_binding_mutation_allowed
 
         with self.migration_guard():
             with self.registry_guard():
                 if not replacement_fence:
-                    self.registration._assert_no_pending_project_registration()
+                    require_no_legacy_registration_intent(self)
                 revision, bindings = self.load_registry()
                 binding = self._find_binding(bindings, identifier)
                 assert_binding_mutation_allowed(self.root, binding.project_id, binding)
                 if binding.enabled:
-                    raise ValueError("disable a project before removing it from the machine registry.")
+                    raise ProjectRemovalBlocked(
+                        "project_remove_enabled",
+                        "Disable the Project before removing it from the machine registry.",
+                        binding,
+                    )
                 project_root = self.project_paths(binding.project_id)["root"]
-                has_migration = is_path_present(self.migration_path(binding.project_id))
                 try:
-                    source_paths = self._legacy_evidence_paths(binding) if has_migration else None
+                    source_paths = self._legacy_evidence_paths(binding)
                 except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError) as exc:
-                    raise RuntimeError(
-                        "cannot remove project with active local evidence: legacy_migration_unavailable"
+                    raise ProjectRemovalBlocked(
+                        "project_remove_migration_unavailable",
+                        "Cannot inspect legacy migration evidence before Project removal.",
+                        binding,
+                        ("legacy_migration_unavailable",),
                     ) from exc
                 capture_roots = [project_root] if source_paths is None else [project_root, source_paths["root"]]
                 initialization_lock = project_root / "locks" / "responsibility-initialize.lock"
@@ -949,31 +971,38 @@ class MachineRuntime:
                 # disable. Let its bounded Ledger initialization finish before
                 # checking blockers or walking the project tree. The registry
                 # guard prevents a later worker from becoming eligible.
-                if is_path_present(project_root / COMPLETION_FILE):
-                    try:
+                try:
+                    if is_path_present(project_root / COMPLETION_FILE):
                         release_completed_source(project_root)
-                    except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
-                        raise RuntimeError("cannot remove project with unavailable capture completion") from exc
+                except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
+                    raise ProjectRemovalBlocked(
+                        "project_remove_capture_unavailable",
+                        "Cannot verify retained capture completion before Project removal.",
+                        binding,
+                        ("capture_completion_unavailable",),
+                    ) from exc
                 with capture_cleanup_guard(*capture_roots, should_remove_roots=True) as can_cleanup:
                     if not can_cleanup:
-                        blockers = self.binding_blockers(binding)
+                        blockers = self._removal_blockers(binding)
                         active = [
                             item
                             for item in blockers
                             if item not in {"writer_capture_pending", "legacy:writer_capture_pending"}
                         ]
                         if active:
-                            raise RuntimeError(
-                                "cannot remove project while writer capture is pending; active local evidence: "
-                                + ", ".join(active)
+                            self._raise_removal_evidence_blocked(binding, active)
+                        raise _RemovalCaptureBusy(
+                            ProjectRemovalBlocked(
+                                "project_remove_capture_busy",
+                                "Writer capture or another runtime cleanup is still in progress.",
+                                binding,
+                                blockers,
                             )
-                        raise CaptureBusy("cannot remove project while writer capture is pending")
+                        )
                     with exclusive(initialization_lock):
-                        blockers = self.binding_blockers(binding)
+                        blockers = self._removal_blockers(binding)
                         if blockers:
-                            raise RuntimeError(
-                                "cannot remove project with active local evidence: " + ", ".join(blockers)
-                            )
+                            self._raise_removal_evidence_blocked(binding, blockers)
                         if before_retire is not None:
                             before_retire()
                         self.activation_consumer_retirements.prepare(binding)
@@ -987,10 +1016,33 @@ class MachineRuntime:
                                 # disable may finish one bounded staging write.
                                 # Release lifecycle locks and retry after that
                                 # writer observes the registry.
-                                raise CaptureBusy("project runtime removal is busy") from exc
+                                raise _RemovalCaptureBusy(
+                                    ProjectRemovalBlocked(
+                                        "project_remove_runtime_busy",
+                                        "The local Project partition is still changing.",
+                                        binding,
+                                    )
+                                ) from exc
                 self.registration.save_registry_locked(revision + 1, [item for item in bindings if item != binding])
                 self.activation_consumer_retirements.complete(binding)
         return binding
+
+    def _removal_blockers(self, binding: ProjectBinding) -> list[str]:
+        try:
+            return self.binding_blockers(binding)
+        except (OSError, ValueError) as exc:
+            raise ProjectRemovalBlocked(
+                "project_remove_local_evidence", "Cannot inspect local removal evidence.", binding
+            ) from exc
+
+    @staticmethod
+    def _raise_removal_evidence_blocked(binding: ProjectBinding, blockers: list[str]) -> None:
+        raise ProjectRemovalBlocked(
+            "project_remove_local_evidence",
+            "Cannot remove Project while local evidence is retained or unavailable.",
+            binding,
+            blockers,
+        )
 
     def binding_blockers(self, binding: ProjectBinding, *, read_only: bool = False) -> list[str]:
         blockers: list[str] = []
@@ -1023,6 +1075,7 @@ class MachineRuntime:
         from ..runtime.responsibility_capture import has_pending_writer_capture
         from ..runtime.responsibility_cleanup import FLAT_EVIDENCE
         from ..runtime.responsibility_completion import is_source_released
+        from ..runtime.responsibility_evidence import is_advisory_control_plane_file
         from ..runtime.responsibility_store import Ledger
         from .recovery_discovery import read_binding_capture
 
@@ -1086,7 +1139,8 @@ class MachineRuntime:
                 try:
                     with closing(iter_evidence_files(root, recursive=True)) as evidence:
                         for path in evidence:
-                            yield f"{prefix}{directory}:{path.stem}"
+                            if not is_advisory_control_plane_file(source_paths["root"], path):
+                                yield f"{prefix}{directory}:{path.stem}"
                 except OSError:
                     yield f"{prefix}{directory}:unavailable"
         if not inspect_ledger:

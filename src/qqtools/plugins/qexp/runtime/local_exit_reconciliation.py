@@ -15,6 +15,9 @@ from .resources.reservations import (
     release_termination_if_matches,
     reservation_snapshot,
 )
+from .responsibility_capture import CaptureBusy, cleanup_runtime_guard
+from .responsibility_cleanup import evidence_write_guard
+from .responsibility_evidence import CONTROL_PLANE_ID
 from .store import atomic_replace, iter_json, read_json
 
 
@@ -313,10 +316,15 @@ class LocalExitReconciler:
         if error is not None:
             value["error_type"] = type(error).__name__
             value["error"] = str(error)
+        path = local_paths(self.runtime_root)["authority_diagnostics"] / f"{attempt_id}.json"
         try:
-            atomic_replace(
-                local_paths(self.runtime_root)["authority_diagnostics"] / f"{attempt_id}.json",
-                {"authority_diagnostic": value},
-            )
-        except OSError:
+            if attempt_id == CONTROL_PLANE_ID:
+                with cleanup_runtime_guard(self.runtime_root):
+                    if self.runtime_root.is_dir():
+                        with evidence_write_guard(self.runtime_root, attempt_id) as acquired:
+                            if acquired:
+                                atomic_replace(path, {"authority_diagnostic": value})
+            else:
+                atomic_replace(path, {"authority_diagnostic": value})
+        except (OSError, CaptureBusy):
             pass

@@ -9,6 +9,7 @@ from typing import Any, Mapping
 from .directory_capture import read_directory_entry
 from .paths import local_paths
 from .responsibility_backfill import BATCH_SIZE, LANES, _relative_record
+from .responsibility_evidence import is_advisory_control_plane_file
 from .responsibility_source_read import SourceCaptureStale, SourceReadContext, validate_source_hold
 from .responsibility_store import Unavailable
 
@@ -106,7 +107,7 @@ def scan_retained_source(
 ) -> dict[str, Any]:
     """Visit at most 64 names; return hints, never modify source or target.
 
-    The local owner journals returned paths before any record read. Directory
+    The local owner journals returned paths before reading their locators. Directory
     replacement cannot silently advance a cookie into a different namespace.
     Retention preserves records while live captured writers remain discoverable.
     """
@@ -161,7 +162,8 @@ def scan_retained_source(
                 raise Unavailable("source discovery evidence is not a regular file")
             relative = str(path.relative_to(directory))
             _relative_record(lane, relative)
-            pending.append(relative)
+            if not is_advisory_control_plane_file(context.source_root, path):
+                pending.append(relative)
     if _directory_identity(directory) != identity:
         raise SourceCaptureStale("source discovery directory changed during enumeration")
     validate_source_hold(context)

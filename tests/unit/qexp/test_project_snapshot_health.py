@@ -47,13 +47,17 @@ def test_snapshot_progress_stages_use_deterministic_clocks_and_recover() -> None
     assert intent["consecutive_failures"] == 0
 
     # An admission turn may defer this intent without making it a failure.
-    tracker.begin_intent(identity, "agent-instance", 5.0)
+    tracker.begin_intent(identity, "agent-instance", 5.0, reason="project_io_admission_deferred")
     deferred = tracker.view()["items"][0]
     assert deferred["stage"] == "intent"
     assert deferred["consecutive_failures"] == 0
+    assert deferred["reason_code"] == "project_io_admission_deferred"
+    assert deferred["last_attempt_at"] == intent["last_attempt_at"]
 
     tracker.report_request(identity, "agent-instance", 5.0, "request-1", stage="queued")
-    assert tracker.view()["items"][0]["stage"] == "queued"
+    queued = tracker.view()["items"][0]
+    assert queued["stage"] == "queued"
+    assert queued["reason_code"] is None
     tracker.report_request(identity, "agent-instance", 5.0, "request-1", stage="started")
     clock.advance(3.0)
     started = tracker.view()["items"][0]
@@ -78,6 +82,10 @@ def test_snapshot_progress_stages_use_deterministic_clocks_and_recover() -> None
     assert failed["consecutive_failures"] == 1
     assert failed["retry_at"] == "2026-10-16T00:00:08Z"
 
+    tracker.begin_intent(identity, "agent-instance", 5.0, new_attempt=True)
+    retry = tracker.view()["items"][0]
+    assert retry["stage"] == "intent"
+    assert retry["request_id"] is retry["reason_code"] is retry["retry_at"] is None
     tracker.report_request(identity, "agent-instance", 5.0, "request-2", stage="consumed")
     tracker.report_request(identity, "agent-instance", 5.0, "request-2", stage="published")
     published = tracker.view()["items"][0]

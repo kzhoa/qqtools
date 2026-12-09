@@ -771,3 +771,71 @@ def test_generation_result_loss_after_source_effect_is_unknown_not_local_reset(c
         )
     finally:
         process_path.unlink(missing_ok=True)
+
+
+@pytest.mark.parametrize("mode", ["new_scan", "old_pending", "foreign_hold", "captured_writer", "local_release_replay"])
+def test_control_plane_diagnostic_capture_and_drain(case, mode, monkeypatch):
+    from qqtools.plugins.qexp.agent import drain_advisory
+    from qqtools.plugins.qexp.project_drain import cleanup_pass
+    from tests.integration.qexp.test_project_removal_diagnostics import write_diagnostic
+
+    runtime, binding, source, target, _scanner, capture, ledger, _executor = case
+    diagnostic_root = target if mode == "local_release_replay" else source
+    diagnostic = write_diagnostic(diagnostic_root)
+    if mode == "local_release_replay":
+        ledger.capture_local("control-plane", {"task_id": None, "attempt_number": None})
+    for _ in range(len(LANES) + 1):
+        work = capture.next_source_work()
+        if work is None:
+            break
+        parameters = work["parameters"]
+        if work["operation"] == "read":
+            assert mode != "new_scan"
+            context = source_only_context(case, parameters)
+            locator = read_retained_source_locator(context, parameters["lane"], parameters["relative"])
+            assert locator.payload == {"task_id": None, "attempt_number": None}
+            assert capture.apply_source_record(parameters, locator)
+            continue
+        context = source_only_context(
+            case, {**{key: value for key, value in parameters.items() if key != "cursor"}, "relative": None}
+        )
+        result = scan_retained_source(context, parameters["lane"], parameters["cursor"])
+        assert not result["pending"] and result["at_end"]
+        if parameters["lane"] == "authority_diagnostics" and diagnostic_root == source:
+            assert result["entries_visited"] == 1
+            if mode != "new_scan":
+                # Journal the result an old worker would have returned.
+                result["pending"].append(diagnostic.name)
+        assert capture.apply_source_scan(parameters, result)
+    assert capture.next_source_work() is None
+    assert (ledger.find("control-plane") is not None) == (mode != "new_scan")
+    if mode == "captured_writer":
+        ledger.capture_writer(
+            "control-plane",
+            {"task_id": None, "attempt_number": None},
+            {**processes._process_scope(), "pid": 123, "start_time_ticks": 456},
+            source_root=source,
+        )
+    proof = completion.publish_capture_completion(capture, owner=recovery_owner(runtime, binding))
+    if mode == "foreign_hold":
+        hold_path = source / completion.CAPTURE_FILE
+        atomic_replace(hold_path, {**read_json(hold_path), "capture_id": "0" * 32})
+    disabled = runtime.set_enabled(binding.project_id, False)
+    if mode == "local_release_replay":
+        with monkeypatch.context() as interrupted:
+            interrupted.setattr(drain_advisory, "release_completed_source", lambda *_: False)
+            progress = cleanup_pass(runtime, disabled)
+        assert progress["retired"] == 1
+        assert ledger.find("control-plane") is None
+        assert (source / completion.CAPTURE_FILE).exists()
+        runtime = MachineRuntime(runtime.root)
+    progress = cleanup_pass(runtime, disabled)
+    assert progress["retired"] == int(mode == "old_pending")
+    assert diagnostic.exists()
+    if mode in {"foreign_hold", "captured_writer"}:
+        assert ledger.find("control-plane") is not None
+        assert any("Advisory membership" in error for error in progress["errors"])
+        assert (source / completion.CAPTURE_FILE).exists()
+    else:
+        assert ledger.find("control-plane") is None
+        assert completion.is_source_released(target, proof)

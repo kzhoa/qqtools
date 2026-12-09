@@ -14,6 +14,11 @@ from .runtime.paths import local_paths
 from .runtime.records import validate_identifier
 from .runtime.responsibility import ResponsibilityReader
 from .runtime.responsibility_cleanup import CleanupRequest
+from .runtime.responsibility_evidence import (
+    CLAIM_ARCHIVE_REPLAY_UNAVAILABLE,
+    CONTROL_PLANE_ID,
+    CONTROL_PLANE_LANE_REASONS,
+)
 from .runtime.store import read_json
 from .runtime.termination import attempt_control_lock
 from .runtime.work_budget import RuntimeDiagnostics, activate_diagnostics
@@ -211,7 +216,7 @@ class AuthorityWork:
         try:
             self._archives.step(8)
         except (OSError, ValueError, KeyError, TypeError) as exc:
-            self.supervisor._record_diagnostic({"attempt_id": "control-plane"}, "claim_archive_replay_unavailable", exc)
+            self.supervisor._record_diagnostic({"attempt_id": CONTROL_PLANE_ID}, CLAIM_ARCHIVE_REPLAY_UNAVAILABLE, exc)
             raise
         return is_pending_archive_clear(self.supervisor.cfg, task_id)
 
@@ -464,7 +469,9 @@ class AuthorityWork:
                     self._responsibilities.failures += 1
                 else:
                     self._cleanup_failures += 1
-                self.supervisor._record_diagnostic({"attempt_id": "control-plane"}, f"{name}_unavailable", exc)
+                self.supervisor._record_diagnostic(
+                    {"attempt_id": CONTROL_PLANE_ID}, CONTROL_PLANE_LANE_REASONS[name], exc
+                )
             finally:
                 if lane is not None:
                     lane.seconds += max(0.0, time.monotonic() - started)

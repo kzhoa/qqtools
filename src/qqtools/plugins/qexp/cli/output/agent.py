@@ -347,6 +347,7 @@ _STATUS_REASONS = {
     "inventory_mirror_incomplete": "The Project inventory and registry have not converged.",
     "no_enabled_projects": "This agent mode requires an enabled Project registered here.",
     "not_registered": "The Project is in the inventory and needs registration.",
+    "publication_budget_exhausted": "The scheduler diagnostic publication budget was exhausted.",
     "project_roster_unavailable": "The Project inventory or registry could not be read.",
     "registry_enablement_unknown": "The Project inventory or registry could not be read.",
     "replacement_observation_unavailable": "The replacement process has no matching status observation yet.",

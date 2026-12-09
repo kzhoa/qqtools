@@ -667,6 +667,7 @@ class ProjectIOController:
         self._final_healthy_executor_epoch = None
         self._needs_successor_turn = False
         final_healthy_epoch = None
+        snapshot_admission_status = None
         try:
             try:
                 yield
@@ -689,8 +690,10 @@ class ProjectIOController:
             else:
                 if self._admission.active:
                     self._admission.finish()
+                    snapshot_admission_status = status
                     self._final_healthy_executor_epoch = final_healthy_epoch
         finally:
+            self._snapshots.finish_admission(snapshot_admission_status)
             # A capability not selected by this turn's arbiter must expire.
             # Keep discovery progress, but require a fresh verification pass
             # before another capability can be issued.
@@ -3796,6 +3799,7 @@ class ProjectIOController:
         executor_status, unresolved = self._poll_admission_executor()
         executor_epoch = executor_status.get("executor_epoch")
         if executor_status.get("envelope") == "unknown" or not isinstance(executor_epoch, str):
+            self._snapshots.clear_unknown_admission()
             return {}
         self._observed_executor_epoch = executor_epoch
         current: dict[ValidationIdentity, ProjectBinding] = {}
@@ -3950,6 +3954,7 @@ class ProjectIOController:
         service_key: tuple[ValidationIdentity, str, str, str],
     ) -> None:
         instance_id = parameters["instance_id"]
+        self._snapshots.record_grant(service_key[0], instance_id)
         identity = self._binding_identity(binding, registry_revision, self._observed_executor_epoch)
         if not self._snapshots.can_prepare(binding, identity, instance_id):
             return

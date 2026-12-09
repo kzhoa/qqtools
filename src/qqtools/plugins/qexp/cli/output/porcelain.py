@@ -503,6 +503,18 @@ def _render_task_why(result: Mapping[str, Any], presentation: Mapping[str, objec
     scheduling = raw_task.get("scheduling_readiness")
     if isinstance(scheduling, Mapping):
         lines.append(f"Ready:    {_sanitize(scheduling.get('summary') or scheduling.get('status'))}")
+        candidates = scheduling.get("candidates")
+        if isinstance(candidates, Sequence) and not isinstance(candidates, (str, bytes)):
+            candidate_reasons = [
+                f"{_sanitize(candidate['machine_name'])} ({_sanitize(readiness['reason'])})"
+                for candidate in candidates
+                if isinstance(candidate, Mapping)
+                and isinstance(candidate.get("machine_name"), str)
+                and isinstance(readiness := candidate.get("project_readiness"), Mapping)
+                and isinstance(readiness.get("reason"), str)
+            ]
+            if candidate_reasons:
+                lines.append(f"Intake:   {_format_bounded_list(candidate_reasons, limit=5)}")
 
     blocks = [style_lines("\n".join(lines), color=color)]
 

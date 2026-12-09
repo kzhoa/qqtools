@@ -27,7 +27,7 @@ from .runtime.responsibility_cleanup import (
     evidence_write_guard,
     writers_are_quiescent,
 )
-from .runtime.responsibility_evidence import recovery_locator
+from .runtime.responsibility_evidence import CLEANUP_REPLAY_UNAVAILABLE, CONTROL_PLANE_ID, recovery_locator
 from .runtime.responsibility_store import Ledger, ServiceTraversal
 from .runtime.running_publication import publish_running_registration
 from .runtime.store import atomic_replace, iter_json, read_json
@@ -1040,7 +1040,7 @@ class AuthoritySupervisor:
                 self._cleanup_traversal = ServiceTraversal(Ledger(root))
             entries = self._cleanup_traversal.take(limit=1)
         except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
-            self._record_diagnostic({"attempt_id": "control-plane"}, "cleanup_replay_unavailable", exc)
+            self._record_diagnostic({"attempt_id": CONTROL_PLANE_ID}, CLEANUP_REPLAY_UNAVAILABLE, exc)
             return
         for entry in entries:
             try:

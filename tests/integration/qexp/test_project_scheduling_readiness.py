@@ -434,3 +434,33 @@ def test_committed_submission_observations_report_unreadable_and_over_budget_tas
     assert len(reads) == 50
     assert [item["reason"] for item in results] == ["scheduling_evidence_unavailable"] * 50 + ["observation_limit"]
     assert all(item["status"] == "unknown" and item["task_id"] == task.task_id for item in results)
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "readiness_unpublished",
+        "readiness_publication_expired",
+        "readiness_confirmation_expired",
+        "scheduling_verification_pending",
+    ],
+)
+def test_why_displays_the_candidate_readiness_reason_in_both_formats(retired, capsys, monkeypatch, reason):
+    from qqtools.plugins.qexp import submit, task_scheduling_readiness
+
+    runtime, cfg, _ = retired
+    task = submit(cfg, ["true"], home_machine=cfg.machine_name)
+    monkeypatch.setattr(
+        task_scheduling_readiness,
+        "read_project_readiness",
+        lambda *_args: {"status": "unknown", "reason": reason},
+    )
+    args = ["--machine-runtime-root", str(runtime.root), "--project", str(cfg.project_root), "why", task.task_id]
+    assert main(args) == 0
+    rendered = capsys.readouterr().out
+    assert f"{cfg.machine_name} ({reason})" in rendered
+    assert main([*args, "--format=json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    (candidate,) = payload["task"]["scheduling_readiness"]["candidates"]
+    assert candidate["machine_name"] == cfg.machine_name
+    assert candidate["project_readiness"]["reason"] == reason
