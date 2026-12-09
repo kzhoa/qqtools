@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v1.4.1
+
 - qexp: every Project on a MachineRuntime now registers under its single machine
   name (`agent.name`). `qexp project register` drops `--machine` and
   `--name-source`, and its `--replace-current` and `--cancel-replacement` options
@@ -14,6 +16,14 @@
   preview and in scheduling readiness. Finish pending 1.4.0 renames or takeovers
   before upgrading. See the
   [upgrade guide](docs/spec/qexp_upgrade_guide.md#one-machine-name-per-machineruntime).
+- qexp: use a persistent isolated Project I/O worker pool, consolidate live
+  progress onto the v3 writer format (preserving read-only v1/v2 observation for
+  Attempts launched by outgoing 1.4.0 runners), preserve ready-scan progress on
+  slow storage, and tighten cleanup backoff and inotify scaling.
+- qexp: add `qexp project drain` and offline conversion readiness verification,
+  harden disabled Project removal evidence checks with structured diagnostics and
+  remediation guidance, and polish human-readable CLI output and porcelain
+  lifecycle workflows.
 
 ## v1.4.0
 
