@@ -2389,6 +2389,7 @@ class AttemptSupervisionCoordinator:
         from progressing.
         """
         results: dict[str, Mapping[str, Any]] = {}
+        completed_lanes: set[str] = set()
         lanes: tuple[tuple[str, Callable[[], Mapping[str, Any]]], ...] = (
             ("reservation_recovery", lambda: self._reservation_recovery.advance(bindings)),
             (
@@ -2418,10 +2419,39 @@ class AttemptSupervisionCoordinator:
             except _SUPERVISION_LANE_ERRORS:
                 diagnostic_increment(f"scheduler.isolated.{name}_dispatch_failed")
                 continue
+            completed_lanes.add(name)
             if isinstance(value, Mapping):
                 results[name] = value
+        if {"terminal_completions", "terminations"}.issubset(completed_lanes):
+            self._reconcile_orphaned_terminal_observations(bindings)
         self._advance_initial_reconciliation(bindings, registry_revision, validated_registry=validated_registry)
         return results
+
+    def _reconcile_orphaned_terminal_observations(self, bindings: Sequence[ProjectBinding]) -> None:
+        """Retire read-only terminal observations after their local evidence drains."""
+        inspected_projects = {binding.project_id for binding in bindings}
+        if not inspected_projects:
+            return
+        active_projects = set(self._terminal_candidates) | {
+            candidate.binding.project_id for candidate in self._termination_candidates.values()
+        }
+        try:
+            unresolved = self.controller.executor.unresolved_requests()
+        except _SUPERVISION_LANE_ERRORS:
+            return
+        for request in unresolved:
+            if request.operation_kind != "authority_terminal_observe":
+                continue
+            if request.project_id not in inspected_projects or request.project_id in active_projects:
+                continue
+            try:
+                resolved = self.controller.executor.resolve_stale_authority_terminal_observe(
+                    request.request_id, request
+                )
+            except _SUPERVISION_LANE_ERRORS:
+                continue
+            if resolved:
+                self.controller._started_requests.discard(request.request_id)
 
     def advance_terminal_completions(
         self,

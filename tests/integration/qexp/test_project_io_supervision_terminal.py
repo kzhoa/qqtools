@@ -972,3 +972,38 @@ def test_pending_settled_recheck_does_not_block_new_exit(tmp_path):
         assert observed[-1] == (next_attempt_id, False)
     finally:
         coordinator.close()
+
+
+def test_advance_all_retires_orphaned_terminal_observe_after_local_drain(tmp_path: Path):
+    runtime, _cfg, binding, revision, _task, attempt, paths, manifest, observation = _case(
+        tmp_path, exit_code=0, disabled=True
+    )
+    executor = ProjectIOExecutor(runtime)
+    executor.begin_epoch()
+    controller = ProjectIOController(runtime, executor)
+    coordinator = AttemptSupervisionCoordinator(runtime, controller)
+    registration = paths["registrations"] / f"{attempt.attempt_id}.json"
+
+    try:
+        _until(lambda: controller.advance_binding_validation([binding], revision), bool)
+        _until(
+            lambda: (
+                controller.advance_binding_validation([binding], revision),
+                coordinator.advance_all([binding], revision),
+                [req for req in executor.unresolved_requests() if req.operation_kind == "authority_terminal_observe"],
+            )[-1],
+            bool,
+        )
+        for path in (manifest, observation, registration):
+            if path.exists():
+                path.unlink()
+        _until(
+            lambda: (
+                controller.advance_binding_validation([binding], revision),
+                coordinator.advance_all([binding], revision),
+                [req for req in executor.unresolved_requests() if req.operation_kind == "authority_terminal_observe"],
+            )[-1],
+            lambda remaining: not remaining,
+        )
+    finally:
+        coordinator.close()

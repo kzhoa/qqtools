@@ -107,7 +107,18 @@ def test_training_stop_invalidates_interval_even_when_census_returns_idle(
     try:
         assert supervisor.tick(gpu_policy=POLICY)["reason"] == "idle_delay"
         clock[0] = 60
-        _until(supervisor, lambda value: value["state"] == "running")
+
+        def _started(value):
+            if (
+                value["state"] == "waiting"
+                and value["reason"] == "idle_delay"
+                and value.get("last_exit_reason") == "launch_permit_expired"
+            ):
+                clock[0] += 60
+                return False
+            return value["state"] == "running"
+
+        _until(supervisor, _started)
         with pytest.raises(IdleJobAdmissionBlocked):
             reserve(runtime.root, "training", [0])
         with monkeypatch.context() as patch:
