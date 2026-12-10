@@ -180,7 +180,7 @@ project controls, let supervision drain tasks (or explicitly cancel them), stop 
 and suppress automatic restart, then run `check`, `start`, local `attest` on every participant,
 and `resume`. `status` with phase `completed` is the signal to restart agents/clients and restore
 any project binding that the operator disabled. Upgrade does not re-enable bindings, start agents
-or set positive CPU capacity; allocate CPU slots separately with `agent config cpu set`.
+or set positive CPU capacity; allocate CPU slots separately with `qexp cpus`.
 
 1.3.16 removes this temporary command group with the upgrader. Permanent first-open diagnostics
 on legacy/preparing roots direct operators to use 1.3.15 and the same commands to finish conversion;

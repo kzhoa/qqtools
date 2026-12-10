@@ -49,6 +49,7 @@ _LAZY_IMPORTS: dict[str, tuple[str, str | None]] = {
     "load_machine_record": ("..layout", "load_machine_record"),
     "load_machine_registration": ("..layout", "load_machine_registration"),
     "notification_runtime": ("..notifications", "notification_runtime"),
+    "TASK_ID_PATTERN": ("..runtime.records", "TASK_ID_PATTERN"),
     "ObservationError": ("..runtime.observation.api", "ObservationError"),
     "UnsupportedFormatError": ("..runtime.project_format", "UnsupportedFormatError"),
     "format_failure_diagnostic": ("..runtime.ready", "format_failure_diagnostic"),
@@ -58,7 +59,6 @@ _LAZY_IMPORTS: dict[str, tuple[str, str | None]] = {
     "require_project_log_readiness": (".bootstrap", "require_project_log_readiness"),
     "LOCAL_HANDLERS": (".local_handlers", "LOCAL_HANDLERS"),
     "dispatch_local": (".local_handlers", "dispatch_local"),
-    "dispatch_notifications": (".notification_handlers", "dispatch_notifications"),
     "PORCELAIN_LOCAL_HANDLERS": (".porcelain_handlers", "PORCELAIN_LOCAL_HANDLERS"),
     "dispatch_porcelain_local": (".porcelain_handlers", "dispatch_porcelain_local"),
     "dispatch_porcelain_notify": (".porcelain_handlers", "dispatch_porcelain_notify"),
@@ -72,7 +72,6 @@ _LAZY_IMPORTS: dict[str, tuple[str, str | None]] = {
     "dispatch_project": (".project_handlers", "dispatch_project"),
     "SubmissionCommandError": (".submission", "SubmissionCommandError"),
     "SubmissionInputError": (".submission", "SubmissionInputError"),
-    "_prepare_submission_request": (".submission", "_prepare_submission_request"),
     "_submission_error_payload": (".submission", "_submission_error_payload"),
     "_submission_parse_failure_payload": (".submission", "_submission_parse_failure_payload"),
     "_submission_presentation": (".submission", "_submission_presentation"),
@@ -92,7 +91,6 @@ _KNOWN_LOCAL_HANDLERS = frozenset(
         "project_disable",
         "project_drain",
         "project_remove",
-        "resolve",
         "agent_start",
         "agent_run",
         "agent_name",
@@ -105,11 +103,6 @@ _KNOWN_LOCAL_HANDLERS = frozenset(
         "agent_restart",
         "agent_config_show",
         "agent_config_set",
-        "agent_config_gpus_show",
-        "agent_config_gpus_set",
-        "agent_config_gpus_reset",
-        "agent_config_cpu_show",
-        "agent_config_cpu_set",
         "agent_config_idle_job_show",
         "agent_config_idle_job_set",
         "admin_upgrade_status",
@@ -234,31 +227,63 @@ def _emit_user_error(error: CliUsageError | CliOperationalError, output_format: 
 
 
 def _raw_wait_task_id(argv: list[str]) -> str | None:
-    """Recover the wait Task ID for parser errors without running argparse again."""
+    """Recover a single explicit wait Task ID for parser errors without running argparse again."""
     option_values = {
         "--project",
+        "-p",
         "--expect-machine",
         "--runtime-root",
         "--machine-runtime-root",
         "--format",
         "--timeout",
+        "--group",
+        "--interval",
     }
+    positionals: list[str] = []
+    after_separator = False
     cursor = 0
     while cursor < len(argv):
         token = argv[cursor]
-        if token == "--":
-            return None
-        if token in option_values:
-            cursor += 2
-            continue
-        if any(token.startswith(f"{option}=") for option in option_values):
-            cursor += 1
-            continue
-        if token.startswith("-"):
-            cursor += 1
-            continue
-        return token
-    return None
+        if not after_separator:
+            if token == "--":
+                after_separator = True
+                cursor += 1
+                continue
+            if token.startswith("-p") and len(token) > 2:
+                cursor += 1
+                continue
+            if token in option_values:
+                cursor += 2
+                continue
+            if any(token.startswith(f"{option}=") for option in option_values):
+                cursor += 1
+                continue
+            if token.startswith("-"):
+                cursor += 1
+                continue
+        positionals.append(token)
+        cursor += 1
+    if len(positionals) != 1:
+        return None
+    candidate = positionals[0]
+    if _lazy("TASK_ID_PATTERN").fullmatch(candidate) is None:
+        return None
+    return candidate
+
+
+def _wait_error_task_id(args: argparse.Namespace) -> str | None:
+    resolved = getattr(args, "_resolved_wait_task_id", None)
+    if isinstance(resolved, str) and resolved:
+        return resolved
+    if getattr(args, "group", None) is not None:
+        return None
+    targets = list(getattr(args, "targets", ()) or ())
+    if len(targets) != 1:
+        return None
+    candidate = targets[0]
+    if _lazy("TASK_ID_PATTERN").fullmatch(candidate) is None:
+        return None
+    return candidate
 
 
 def _emit_wait_error(
@@ -328,13 +353,11 @@ def _active_mode(args: argparse.Namespace) -> OutputMode:
         return OutputMode.CONTINUOUS if bool(getattr(args, "watch", False)) else OutputMode.FINITE
     if handler == "porcelain_logs":
         return OutputMode.CONTINUOUS if bool(getattr(args, "follow", False)) else OutputMode.RAW
-    if handler in {"submit", "porcelain_run"} and bool(getattr(args, "quiet", False)):
-        return OutputMode.RAW
-    if handler == "task_retry" and bool(getattr(args, "quiet", False)):
+    if handler in {"porcelain_run", "porcelain_retry"} and bool(getattr(args, "quiet", False)):
         return OutputMode.RAW
     if OutputMode.FINITE in spec.modes:
         return OutputMode.FINITE
-    if handler in {"agent_run", "porcelain_top"}:
+    if handler == "agent_run":
         return OutputMode.CONTINUOUS
     if len(spec.modes) == 1:
         return next(iter(spec.modes))
@@ -425,10 +448,10 @@ def _validate_machine_assertion(args: argparse.Namespace) -> None:
         "use",
     }:
         return
-    if args.command_spec.context is not ContextKind.MACHINE:
-        return
-    if handler.startswith("notifications_") and args.scope == "project":
-        # Project-scoped notification commands verify the Project's registration name.
+    is_global_notify = (
+        handler.startswith("porcelain_notify_") and getattr(args, "effective_scope", "global") == "global"
+    )
+    if args.command_spec.context is not ContextKind.MACHINE and not is_global_notify:
         return
     if args.expect_machine is None:
         # QEXP_MACHINE remains an assertion source only on the Project paths
@@ -450,8 +473,6 @@ def _validate_machine_assertion(args: argparse.Namespace) -> None:
 
 def _requires_verified_binding(args: argparse.Namespace) -> bool:
     """Use the leaf's registered context policy as the sole write classification."""
-    if args.command_spec.handler.startswith("notifications_"):
-        return getattr(args, "scope", "global") == "project"
     if args.command_spec.handler.startswith("porcelain_notify_"):
         return getattr(args, "effective_scope", "global") == "project"
     return args.command_spec.context is ContextKind.PROJECT_WRITE
@@ -473,7 +494,7 @@ def _require_binding_matches_machine(machine_runtime: Any, execution_context: An
         )
         repair = "\n".join(name_mismatch_repair_lines(details))
         inspect = format_runtime_action(
-            ("project", "binding", str(binding.shared_root.parent)),
+            ("admin", "binding", str(binding.shared_root.parent)),
             {
                 "machine_runtime_root": str(machine_runtime.root),
                 "default_runtime_root": replayable_default_runtime_root(),
@@ -504,7 +525,7 @@ def _resolve_cfg(
         try:
             execution_context = machine_runtime.verified_execution_context(selection.shared_root)
         except project_binding_required as exc:
-            if args.command_spec.handler in {"submit", "porcelain_run"} and getattr(args, "no_activate", False):
+            if args.command_spec.handler == "porcelain_run" and getattr(args, "no_activate", False):
                 from ..agent.identity import MachineRuntimeUninitializedError
 
                 try:
@@ -523,7 +544,7 @@ def _resolve_cfg(
                     load_mach_rec(cfg)
                     if load_mach_reg(cfg) is None:
                         return cfg, exec_ctx_cls(cfg, machine_runtime)
-            if args.command_spec.handler in {"submit", "porcelain_run"}:
+            if args.command_spec.handler == "porcelain_run":
                 shared_root = selection.shared_root
                 blocker = str(exc).removesuffix(f"; run 'qexp project register {shared_root}'.")
                 command = shlex.join(
@@ -555,8 +576,6 @@ def _resolve_cfg(
                 f"Use '--home-machine {assertion}' to select Task placement."
             )
         if getattr(args, "dry_run", False) or args.command_spec.handler in {
-            "notifications_show",
-            "notifications_test",
             "porcelain_notify_show",
             "porcelain_notify_test",
         }:
@@ -566,7 +585,7 @@ def _resolve_cfg(
             cfg.shared_root,
             machine_runtime.root,
             allow_current_log_incident=args.command_spec.handler
-            in {"submit", "porcelain_run", "task_cancel", "group_cancel", "porcelain_cancel"},
+            in {"porcelain_run", "group_cancel", "porcelain_cancel"},
         )
         return cfg, execution_context
 
@@ -622,7 +641,7 @@ def _resolve_cfg(
 def _defer_project_presentation(args: argparse.Namespace) -> bool:
     """Return whether successful output must carry Project identity itself."""
     return (
-        args.command_spec.handler in {"status", "porcelain_ps", "porcelain_history", "porcelain_top"}
+        args.command_spec.handler in {"status", "porcelain_ps", "porcelain_history"}
         and not getattr(args, "all", False)
         and getattr(args, "format", "human") == "human"
     )
@@ -712,6 +731,13 @@ def dispatch_command(args: argparse.Namespace, raw_argv: list[str]) -> int:
         project_presentation, presentation_deferred = _present_selection(selection, args, invocation_cwd)
 
     try:
+        if handler.startswith("porcelain_notify_"):
+            explicit_project_opt = getattr(args, "project", None) is not None
+            if args.scope == "global" and explicit_project_opt:
+                raise CliUsageError("--scope global cannot be combined with -p/--project.")
+            args.effective_scope = (
+                args.scope if args.scope is not None else ("project" if explicit_project_opt else "global")
+            )
         _validate_machine_assertion(args)
         _validate_task_list_options(args)
         if handler == "task_recover_prelaunch":
@@ -734,22 +760,15 @@ def dispatch_command(args: argparse.Namespace, raw_argv: list[str]) -> int:
             raise CliUsageError("show --watch cannot be combined with --format or --json; it is terminal-only.")
         if explicit_format and handler == "porcelain_ps" and bool(getattr(args, "watch", False)):
             raise CliUsageError("ps --watch cannot be combined with --format or --json; it is terminal-only.")
-        if explicit_format and handler == "porcelain_top":
-            raise CliUsageError("top is a continuous terminal view and does not support --format or --json.")
-        if handler in {"porcelain_show", "porcelain_ps", "porcelain_top", "porcelain_logs"}:
+        if handler in {"porcelain_show", "porcelain_ps", "porcelain_logs"}:
             try:
                 _lazy("_validate_continuous_options")(args)
             except ValueError as exc:
                 raise CliUsageError(str(exc)) from exc
-        if handler == "task_wait":
+        if handler == "porcelain_wait" and getattr(args, "timeout", None) is not None:
             # Invocation validity is independent of Project discovery.  Check
             # it first so a bad duration cannot be mislabeled as an
             # observation failure merely because context is also unavailable.
-            try:
-                _lazy("wait_commands").parse_wait_timeout(args.timeout)
-            except ValueError as exc:
-                raise CliUsageError(str(exc)) from exc
-        if handler == "porcelain_wait" and getattr(args, "timeout", None) is not None:
             try:
                 _lazy("wait_commands").parse_wait_timeout(args.timeout)
             except ValueError as exc:
@@ -761,25 +780,16 @@ def dispatch_command(args: argparse.Namespace, raw_argv: list[str]) -> int:
             return _finalize_outcome(args, _lazy("dispatch_down")(args, invocation_cwd=invocation_cwd))
         if handler == "porcelain_doctor":
             return _finalize_outcome(args, _lazy("dispatch_doctor")(args, invocation_cwd=invocation_cwd))
-        if handler.startswith("porcelain_notify_"):
-            explicit_project_opt = args.project is not None
-            if args.scope == "global" and explicit_project_opt:
-                raise CliUsageError("--scope global cannot be combined with -p/--project.")
-            args.effective_scope = (
-                args.scope if args.scope is not None else ("project" if explicit_project_opt else "global")
-            )
-            if args.effective_scope == "global":
-                if _lazy("is_interactive_session")(args):
-                    _lazy("maybe_bootstrap_for_porcelain")(
-                        explicit_project=None,
-                        runtime_root=getattr(args, "machine_runtime_root", None),
-                        invocation_cwd=invocation_cwd,
-                        interactive=True,
-                        requires_project=False,
-                    )
-                return _finalize_outcome(args, _lazy("dispatch_porcelain_notify")(args))
-        if handler.startswith("notifications_") and args.scope == "global":
-            return _finalize_outcome(args, _lazy("dispatch_notifications")(args))
+        if handler.startswith("porcelain_notify_") and args.effective_scope == "global":
+            if _lazy("is_interactive_session")(args):
+                _lazy("maybe_bootstrap_for_porcelain")(
+                    explicit_project=None,
+                    runtime_root=getattr(args, "machine_runtime_root", None),
+                    invocation_cwd=invocation_cwd,
+                    interactive=True,
+                    requires_project=False,
+                )
+            return _finalize_outcome(args, _lazy("dispatch_porcelain_notify")(args))
         if handler == "use":
             return _finalize_outcome(args, _dispatch_use_fast(args))
         local_handlers = globals().get("LOCAL_HANDLERS", _KNOWN_LOCAL_HANDLERS)
@@ -788,7 +798,7 @@ def dispatch_command(args: argparse.Namespace, raw_argv: list[str]) -> int:
             return _finalize_outcome(args, _lazy("dispatch_local")(handler, args))
         porcelain_local_handlers = globals().get("PORCELAIN_LOCAL_HANDLERS", _KNOWN_PORCELAIN_LOCAL_HANDLERS)
         is_porcelain_local = handler in porcelain_local_handlers or (
-            handler in {"porcelain_ps", "porcelain_top"} and bool(getattr(args, "all", False))
+            handler == "porcelain_ps" and bool(getattr(args, "all", False))
         )
         if is_porcelain_local:
             if _lazy("is_interactive_session")(args):
@@ -803,9 +813,9 @@ def dispatch_command(args: argparse.Namespace, raw_argv: list[str]) -> int:
         if handler in {"admin_check", "admin_repair", "admin_clean"} and args.project is None:
             raise CliUsageError(f"admin {handler.removeprefix('admin_')} requires explicit --project PATH.")
         if handler == "admin_operation_show" and getattr(args, "project", None) is None:
-            raise CliUsageError("admin operation show requires explicit --project PATH.")
+            raise CliUsageError("admin operation requires explicit --project PATH.")
         if handler == "admin_ready_inspect" and getattr(args, "project", None) is None:
-            raise CliUsageError("admin ready inspect requires explicit --project PATH.")
+            raise CliUsageError("admin ready requires explicit --project PATH.")
         if handler.startswith("porcelain_") and _lazy("is_interactive_session")(args):
             requires_proj = not (handler == "porcelain_run" and getattr(args, "manifest_file", None) is not None)
             _lazy("maybe_bootstrap_for_porcelain")(
@@ -816,25 +826,7 @@ def dispatch_command(args: argparse.Namespace, raw_argv: list[str]) -> int:
                 requires_project=requires_proj,
             )
         ctx_commands = _lazy("context_commands")
-        if handler == "submit":
-            sub_input_err = _lazy("SubmissionInputError")
-            sub_cmd_err = _lazy("SubmissionCommandError")
-            try:
-                _lazy("_prepare_submission_request")(
-                    args,
-                    raw_argv,
-                    invocation_cwd=invocation_cwd,
-                    on_project_resolved=present_submission_selection,
-                )
-            except sub_input_err as exc:
-                raise sub_cmd_err(exc) from exc
-            submission_selection = args._submission_request.project
-            selection = ctx_commands.ProjectSelection(
-                submission_selection.control_root,
-                submission_selection.source,
-            )
-            args._resolved_project_selection = selection
-        elif handler == "porcelain_run":
+        if handler == "porcelain_run":
             sub_input_err = _lazy("SubmissionInputError")
             sub_cmd_err = _lazy("SubmissionCommandError")
             try:
@@ -869,29 +861,15 @@ def dispatch_command(args: argparse.Namespace, raw_argv: list[str]) -> int:
                 require_binding=_requires_verified_binding(args),
             )
         except (CliUsageError, unsupported_format) as exc:
-            if handler in {"submit", "porcelain_run"}:
+            if handler == "porcelain_run":
                 raise _lazy("SubmissionCommandError")(_lazy("SubmissionInputError")(str(exc))) from exc
             raise
         resolved_cfg = cfg
         notif_runtime = _lazy("notification_runtime")
-        if handler == "submit":
-            args._submission_cfg_resolved = True
-            with notif_runtime(execution_context.machine_runtime.root):
-                return _finalize_outcome(args, _lazy("dispatch_submission")(args, cfg, execution_context))
         if handler == "porcelain_run":
             args._submission_cfg_resolved = True
             with notif_runtime(execution_context.machine_runtime.root):
                 return _finalize_outcome(args, _lazy("dispatch_porcelain_project")(args, cfg, execution_context))
-        if handler.startswith("notifications_"):
-            with notif_runtime(execution_context.machine_runtime.root):
-                return _finalize_outcome(
-                    args,
-                    _lazy("dispatch_notifications")(
-                        args,
-                        cfg=cfg,
-                        runtime=execution_context.machine_runtime,
-                    ),
-                )
         is_watch = handler == "porcelain_show" and args.watch
         is_implicit = selection.source not in {"explicit", "cli"}
         project_line = (
@@ -927,19 +905,22 @@ def dispatch_command(args: argparse.Namespace, raw_argv: list[str]) -> int:
             return _finalize_outcome(args, outcome, on_presented=on_finite_presented)
     except (CliUsageError, CliOperationalError) as exc:
         _emit_deferred_fallback(project_presentation, is_deferred=presentation_deferred)
-        if handler == "task_wait" and getattr(args, "format", "human") == "json":
+        if handler == "porcelain_wait" and getattr(args, "format", "human") == "json":
+            is_usage = isinstance(exc, CliUsageError)
+            code = "invalid_input" if is_usage else (exc.code or "operational_error")
+            outcome = "invalid_input" if is_usage else (exc.code or "operational_error")
             return _emit_wait_error(
-                task_id=getattr(args, "task_id", None),
+                task_id=_wait_error_task_id(args),
                 project=resolved_cfg.shared_root if resolved_cfg is not None else None,
-                outcome="invalid_input",
-                reason="invalid_input",
-                code="invalid_input",
+                outcome=outcome,
+                reason=outcome,
+                code=code,
                 message=str(exc),
-                exit_code=2,
+                exit_code=2 if is_usage else exc.exit_code,
             )
         return _emit_user_error(exc, getattr(args, "format", "human"))
     except KeyboardInterrupt as exc:
-        if handler in {"submit", "porcelain_run"}:
+        if handler == "porcelain_run":
             payload, _exit_code = _lazy("_submission_error_payload")(args, exc)
             committed = payload["outcome"] == "committed"
             message = (
@@ -960,7 +941,7 @@ def dispatch_command(args: argparse.Namespace, raw_argv: list[str]) -> int:
             else:
                 print(f"qexp: {message}", file=sys.stderr)
             return 130
-        if handler == "porcelain_top" or (handler in {"porcelain_show", "porcelain_ps"} and args.watch):
+        if handler in {"porcelain_show", "porcelain_ps"} and args.watch:
             _emit_deferred_fallback(project_presentation, is_deferred=presentation_deferred)
             return 130
         raise
@@ -969,7 +950,11 @@ def dispatch_command(args: argparse.Namespace, raw_argv: list[str]) -> int:
         if "ObservationError" in globals() or "qqtools.plugins.qexp.runtime.observation.api" in sys.modules:
             obs_err = _lazy("ObservationError")
             if isinstance(exc, obs_err):
-                if handler in {"porcelain_cancel", "porcelain_retry"} and resolved_cfg is not None:
+                if (
+                    handler in {"porcelain_cancel", "porcelain_retry"}
+                    and resolved_cfg is not None
+                    and not getattr(args, "quiet", False)
+                ):
                     from ..layout import project_id
 
                     payload = {
@@ -982,9 +967,9 @@ def dispatch_command(args: argparse.Namespace, raw_argv: list[str]) -> int:
                         "error": {"code": exc.code, "message": exc.message},
                     }
                     return _finalize_outcome(args, CommandOutcome(6, CliOutput(OutputKind.BATCH_MUTATION, payload)))
-                if handler == "task_wait" and getattr(args, "format", "human") == "json":
+                if handler == "porcelain_wait" and getattr(args, "format", "human") == "json":
                     return _emit_wait_error(
-                        task_id=getattr(args, "task_id", None),
+                        task_id=_wait_error_task_id(args),
                         project=resolved_cfg.shared_root if resolved_cfg is not None else None,
                         outcome="observation_failed",
                         reason="observation_failed",
@@ -1019,10 +1004,10 @@ def dispatch_command(args: argparse.Namespace, raw_argv: list[str]) -> int:
                     print(diagnostic_line, file=sys.stderr)
                 return exit_code
         if isinstance(exc, (ValueError, RuntimeError, OSError)):
-            if handler == "task_wait" and getattr(args, "format", "human") == "json":
+            if handler == "porcelain_wait" and getattr(args, "format", "human") == "json":
                 invalid_timeout = isinstance(exc, ValueError) and "timeout" in str(exc).lower()
                 return _emit_wait_error(
-                    task_id=getattr(args, "task_id", None),
+                    task_id=_wait_error_task_id(args),
                     project=resolved_cfg.shared_root if resolved_cfg is not None else None,
                     outcome="invalid_input" if invalid_timeout else "observation_failed",
                     reason="invalid_input" if invalid_timeout else "project_context",

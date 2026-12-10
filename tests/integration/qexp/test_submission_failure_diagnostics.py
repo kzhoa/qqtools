@@ -101,7 +101,7 @@ def test_nonfirst_publication_failure_is_durable_bounded_and_json_visible(
     exit_code = main(
         [
             *_base_args(cfg),
-            "submit",
+            "run",
             "--file",
             str(manifest),
             "--group",
@@ -140,7 +140,7 @@ def test_nonfirst_publication_failure_is_durable_bounded_and_json_visible(
         main(
             [
                 *_base_args(cfg),
-                "submit",
+                "run",
                 "--file",
                 str(manifest),
                 "--group",
@@ -168,7 +168,7 @@ def test_human_and_quiet_failures_keep_stdout_contract_and_render_diagnostic(
         main(
             [
                 *_base_args(cfg),
-                "submit",
+                "run",
                 "--file",
                 str(manifest),
                 "--group",
@@ -219,7 +219,7 @@ def test_abort_write_failure_preserves_in_memory_diagnostic_without_claiming_abo
         main(
             [
                 *_base_args(cfg),
-                "submit",
+                "run",
                 "--file",
                 str(manifest),
                 "--group",
@@ -284,7 +284,7 @@ def test_post_locator_size_failures_keep_distinct_entry_validation_checks(
         main(
             [
                 *_base_args(cfg),
-                "submit",
+                "run",
                 "--file",
                 str(manifest),
                 "--group",
@@ -335,7 +335,7 @@ def test_diagnostic_encoder_failure_keeps_primary_site_in_operation_and_cli(
         main(
             [
                 *_base_args(cfg),
-                "submit",
+                "run",
                 "--file",
                 str(manifest),
                 "--group",
@@ -373,7 +373,7 @@ def test_degradation_persistence_failure_does_not_replace_primary_diagnostic(
         main(
             [
                 *_base_args(cfg),
-                "submit",
+                "run",
                 "--file",
                 str(manifest),
                 "--group",
@@ -413,7 +413,7 @@ def test_cleanup_failure_retains_durable_primary_diagnostic(
         main(
             [
                 *_base_args(cfg),
-                "submit",
+                "run",
                 "--file",
                 str(manifest),
                 "--group",
@@ -478,7 +478,7 @@ def test_every_publication_stage_reaches_all_diagnostic_surfaces(
         main(
             [
                 *_base_args(cfg),
-                "submit",
+                "run",
                 "--file",
                 str(manifest),
                 "--group",

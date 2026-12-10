@@ -402,7 +402,7 @@ def _prelaunch_status_actions(
         "--project",
         str(project),
         "admin",
-        "recover-prelaunch",
+        "unstick",
     ]
     for claim in claims:
         is_owner_available = is_owner_active and claim["runtime_id"] == runtime_id

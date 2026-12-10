@@ -214,53 +214,57 @@ def test_restart_reports_process_replacement_and_pending_readiness() -> None:
 
 
 def test_task_show_selects_the_authoritative_attempt_not_lexicographic_tail() -> None:
-    output = _human(
-        OutputKind.TASK_SHOW,
-        {
-            "task": {
-                "task_id": "task-1",
-                "name": "train",
-                "group_name": None,
-                "depends_on_task_ids": [],
-                "spec": {"command": ["python", "train.py"], "requested_gpus": 1},
-                "placement_policy": {"home_machine": "gpu-1"},
-                "placement_runtime": {"queue_scope": "home"},
-                "state": {"projection": "failed", "reason": "exit_nonzero"},
-                "control": {"cancellation_operation_id": None},
-                "attempt_control": {"current_attempt_id": "attempt-10"},
+    output = render(
+        CliOutput(
+            OutputKind.TASK_SHOW,
+            {
+                "task": {
+                    "task_id": "task-1",
+                    "name": "train",
+                    "group_name": None,
+                    "depends_on_task_ids": [],
+                    "spec": {"command": ["python", "train.py"], "requested_gpus": 1},
+                    "placement_policy": {"home_machine": "gpu-1"},
+                    "placement_runtime": {"queue_scope": "home"},
+                    "state": {"projection": "failed", "reason": "exit_nonzero"},
+                    "control": {"cancellation_operation_id": None},
+                    "attempt_control": {"current_attempt_id": "attempt-10"},
+                },
+                "attempts": [
+                    {"attempt": {"attempt_id": "attempt-1", "attempt_number": 1, "machine_name": "gpu-1"}},
+                    {
+                        "attempt": {
+                            "attempt_id": "attempt-10",
+                            "attempt_number": 10,
+                            "machine_name": "gpu-2",
+                            "phase": "failed",
+                            "exit_code": 10,
+                        }
+                    },
+                    {
+                        "attempt": {
+                            "attempt_id": "attempt-2",
+                            "attempt_number": 2,
+                            "machine_name": "gpu-1",
+                            "phase": "failed",
+                            "exit_code": 2,
+                        }
+                    },
+                ],
+                "dependency_gate": {},
+                "progress": {},
+                "observation": {"tmux_override": "inherit"},
             },
-            "attempts": [
-                {"attempt": {"attempt_id": "attempt-1", "attempt_number": 1, "machine_name": "gpu-1"}},
-                {
-                    "attempt": {
-                        "attempt_id": "attempt-10",
-                        "attempt_number": 10,
-                        "machine_name": "gpu-2",
-                        "phase": "failed",
-                        "exit_code": 10,
-                    }
-                },
-                {
-                    "attempt": {
-                        "attempt_id": "attempt-2",
-                        "attempt_number": 2,
-                        "machine_name": "gpu-1",
-                        "phase": "failed",
-                        "exit_code": 2,
-                    }
-                },
-            ],
-            "dependency_gate": {},
-            "progress": {},
-            "observation": {"tmux_override": "inherit"},
-        },
+            {"details": True},
+        ),
+        "human",
     )
 
     assert "Current Attempt: 10" in output
     assert "Exit code: 10" in output
     assert all(section in output for section in ("Task\n", "Execution\n", "Configuration\n", "Progress\n", "Command\n"))
     assert output.index("State: failed") < output.index("Command\n")
-    assert output.endswith("python train.py")
+    assert "python train.py" in output
 
 
 def test_group_show_highlights_abnormal_state_and_existing_operations() -> None:

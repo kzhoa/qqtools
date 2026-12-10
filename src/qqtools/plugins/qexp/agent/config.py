@@ -141,7 +141,7 @@ def load_agent_config(runtime: Any, *, require_initialized: bool = True) -> Agen
     stored = _stored_config(machine_runtime)
     if stored is not None:
         return stored
-    raise RuntimeError("qexp machine global config is missing; run 'qexp init --machine NAME'.")
+    raise RuntimeError("qexp machine global config is missing; run 'qexp agent init --machine NAME'.")
 
 
 def read_agent_config(runtime: Any, *, require_initialized: bool = True) -> AgentConfig:

@@ -384,9 +384,8 @@ def _attempt_view(
         "show_command": shlex.join(
             [
                 "qexp",
-                "task",
-                "attempt",
-                "show",
+                "admin",
+                "attempts",
                 task.task_id,
                 str(attempt.attempt_number),
                 "--project",
@@ -437,9 +436,8 @@ def _attempt_unavailable_view(
         "show_command": shlex.join(
             [
                 "qexp",
-                "task",
-                "attempt",
-                "show",
+                "admin",
+                "attempts",
                 task.task_id,
                 str(attempt_number),
                 "--project",

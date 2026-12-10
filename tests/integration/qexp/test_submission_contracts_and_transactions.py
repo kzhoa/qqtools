@@ -29,7 +29,7 @@ def _submit_prefix(project: Path, cfg, machine_runtime: MachineRuntime) -> list[
     return [
         "--machine-runtime-root",
         str(machine_runtime.root),
-        "submit",
+        "run",
         "--project",
         str(project),
     ]
@@ -227,8 +227,8 @@ tasks:
 @pytest.mark.parametrize(
     ("arguments", "message"),
     [
-        ([], "exactly one"),
-        (["--file", "runs.yaml", "--", "echo", "ok"], "exactly one"),
+        ([], "either -f MANIFEST or COMMAND"),
+        (["--file", "runs.yaml", "--", "echo", "ok"], "cannot be combined"),
         (["--quiet", "--format", "json", "--", "echo", "ok"], "--quiet"),
         (["--quiet", "--dry-run", "--", "echo", "ok"], "--quiet"),
     ],
@@ -242,23 +242,22 @@ def test_invalid_mode_combinations_fail_before_resolution_or_activation(
 ) -> None:
     activation = _disable_activation(monkeypatch)
 
-    assert main(["submit", *arguments]) == 2
+    assert main(["run", *arguments]) == 2
 
     captured = capsys.readouterr()
     assert message in captured.err
     assert activation == []
 
 
-@pytest.mark.parametrize("command", ["run", "submit"])
-def test_custom_task_id_is_rejected_by_parser(command, capsys):
+def test_custom_task_id_is_rejected_by_parser(capsys):
     with pytest.raises(SystemExit) as rejected:
-        main([command, "--task-id", "custom", "--", "true"])
+        main(["run", "--task-id", "custom", "--", "true"])
     assert rejected.value.code == 2
     assert "--task-id" in capsys.readouterr().err
 
 
 def test_json_parser_failure_uses_complete_result_schema(capsys: pytest.CaptureFixture[str]) -> None:
-    assert main(["submit", "--format", "json", "--gpus", "not-an-int", "--", "echo", "ok"]) == 2
+    assert main(["run", "--format", "json", "--gpus", "not-an-int", "--", "echo", "ok"]) == 2
 
     captured = capsys.readouterr()
     result = json.loads(captured.out)
@@ -271,13 +270,24 @@ def test_json_parser_failure_uses_complete_result_schema(capsys: pytest.CaptureF
     assert "invalid" in captured.err
 
 
-def test_command_mode_requires_literal_separator(capsys: pytest.CaptureFixture[str]) -> None:
-    assert main(["submit", "--format", "json", "echo", "ok"]) == 2
+def test_run_json_bad_flag_and_positional_command_without_separator(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project, cfg, machine_runtime = _project(tmp_path)
+    _disable_activation(monkeypatch)
 
-    result = json.loads(capsys.readouterr().out)
-    assert result["outcome"] == "rejected"
-    assert result["error"]["code"] == "invalid_input"
-    assert "separator" in result["error"]["message"]
+    # `qexp run --json --bad-flag -- python train.py` preserves structured parse-error fields.
+    assert main(["run", "--json", "--bad-flag", "--", "python", "train.py"]) == 2
+    bad_result = json.loads(capsys.readouterr().out)
+    assert bad_result["mode"] == "command"
+    assert bad_result["outcome"] == "rejected"
+    assert bad_result["error"]["code"] == "invalid_input"
+
+    # `qexp run` accepts positional command tokens without `--`.
+    assert main([*_submit_prefix(project, cfg, machine_runtime), "--format", "json", "echo", "ok"]) == 0
+    ok_result = json.loads(capsys.readouterr().out)
+    assert ok_result["outcome"] == "committed"
+    assert len(ok_result["task_ids"]) == 1
 
 
 def test_manifest_ancestry_precedes_cwd_ancestry(
@@ -293,7 +303,7 @@ def test_manifest_ancestry_precedes_cwd_ancestry(
     monkeypatch.setenv("QEXP_MACHINE", cfg.machine_name)
     _disable_activation(monkeypatch)
 
-    assert main(["submit", "--file", str(manifest), "--format", "json"]) == 0
+    assert main(["run", "--file", str(manifest), "--format", "json"]) == 0
 
     result = json.loads(capsys.readouterr().out)
     assert result["project"] == {"path": str(manifest_project.resolve()), "source": "manifest_ancestor"}
@@ -356,24 +366,25 @@ def test_activation_failure_human_states_commit_failure_and_recovery(
 
     output = capsys.readouterr().out
     assert "submitted" in output.splitlines()[0].lower()
-    assert "activation failed" in output.splitlines()[0].lower()
-    assert "Do not submit again." in output
+    assert "did not start" in output.lower()
+    assert "do not resubmit" in output.lower()
     assert "agent unavailable" in output
     assert "agent start" in output
     assert str(machine_runtime.root) in output
-    task_id = next(line.removeprefix("Task ID: ") for line in output.splitlines() if line.startswith("Task ID: "))
+    task_id = output.splitlines()[0].split()[1]
     assert read_json(cfg.shared_root / "tasks" / f"{task_id}.json")["task"]["task_id"] == task_id
-    for label, command_path in (("Show:", ["task", "show"]), ("Logs:", ["logs"])):
-        command = next(line.removeprefix(label).strip() for line in output.splitlines() if line.startswith(label))
-        assert shlex.split(command) == [
-            "qexp",
-            "--machine-runtime-root",
-            str(machine_runtime.root),
-            "--project",
-            str(project),
-            *command_path,
-            task_id,
-        ]
+    next_commands = [
+        shlex.split(line.removeprefix("Next: ")) for line in output.splitlines() if line.startswith("Next: ")
+    ]
+    assert [
+        "qexp",
+        "--machine-runtime-root",
+        str(machine_runtime.root),
+        "show",
+        task_id,
+        "--project",
+        str(project),
+    ] in next_commands
 
 
 @pytest.mark.parametrize("outcome", ["preview", "not_requested", "started", "failed"])
@@ -456,8 +467,8 @@ def test_activation_read_failure_keeps_committed_ids(tmp_path, monkeypatch, caps
             assert result["error"]["code"] == "activation_failed"
             follow_up = result["activation"]["follow_up_command"]
         else:
-            assert "Do not submit again." in captured.out
-            assert f"Task ID: {task_id}" in captured.out
+            assert "do not resubmit" in captured.out.lower()
+            assert task_id in captured.out
             follow_up = next(
                 line.removeprefix("Next: ") for line in captured.out.splitlines() if line.startswith("Next: ")
             )
@@ -467,6 +478,7 @@ def test_activation_read_failure_keeps_committed_ids(tmp_path, monkeypatch, caps
             str(runtime.root),
             "--project",
             str(project),
+            "project",
             "status",
         ]
     assert (cfg.shared_root / "tasks" / f"{task_id}.json").exists()
@@ -500,10 +512,10 @@ def test_activation_handles_registry_loss_after_commit(tmp_path, monkeypatch, ca
     )
     assert main([*_submit_prefix(project, cfg, runtime), "--", "echo", "ok"]) == 1
     captured = capsys.readouterr()
-    assert "Do not submit again." in captured.out
-    assert f"Task ID: {task_id}" in captured.out
+    assert "do not resubmit" in captured.out.lower()
+    assert task_id in captured.out
     assert "machine registry" in captured.out
-    assert "task show" in captured.out
+    assert f"show {task_id}" in captured.out
     assert not runtime.paths["pid"].exists()
 
 
@@ -519,7 +531,7 @@ def test_unexpected_activation_exception_reports_the_commit(
     assert main([*_submit_prefix(project, cfg, machine_runtime), "--", "echo", "ok"]) == 1
     captured = capsys.readouterr()
     assert "programming defect" in captured.out
-    assert "Do not submit again." in captured.out
+    assert "do not resubmit" in captured.out.lower()
     task_id = next((cfg.shared_root / "tasks").glob("*.json")).stem
     assert task_id in captured.out
 
@@ -566,7 +578,7 @@ def test_finalization_failure_preserves_committed_result(
             line.removeprefix("Task ID: ") for line in captured.err.splitlines() if line.startswith("Task ID: ")
         )
         assert (cfg.shared_root / "tasks" / f"{task_id}.json").exists()
-        assert "task show" in captured.err
+        assert f"show {task_id}" in captured.err
         return
     if output_format == "quiet":
         (task_id,) = captured.out.splitlines()
@@ -602,7 +614,7 @@ def test_interruption_after_commit_preserves_verified_ids(
             line.removeprefix("Task ID: ") for line in captured.err.splitlines() if line.startswith("Task ID: ")
         )
         assert (cfg.shared_root / "tasks" / f"{task_id}.json").exists()
-        assert "task show" in captured.err
+        assert f"show {task_id}" in captured.err
         return
     result = json.loads(captured.out)
     assert result["outcome"] == "committed"
@@ -685,10 +697,9 @@ def test_human_follow_up_commands_use_parseable_project_locator(
     assert main([*_submit_prefix(project, cfg, machine_runtime), "--", "echo", "ok"]) == 0
 
     lines = capsys.readouterr().out.splitlines()
-    for label in ("Show: ", "Logs: "):
-        command = next(line.removeprefix(label) for line in lines if line.startswith(label))
-        parsed = build_parser().parse_args(shlex.split(command)[1:])
-        assert parsed.project == str(project)
+    command = next(line.removeprefix("Next: ") for line in lines if line.startswith("Next: ") and " logs " in line)
+    parsed = build_parser().parse_args(shlex.split(command)[1:])
+    assert parsed.project == str(project)
 
 
 @pytest.mark.parametrize("abort", [False, True])

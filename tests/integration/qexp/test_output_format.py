@@ -99,7 +99,7 @@ def test_progress_policy_cli_reports_default_and_configured_value(tmp_path: Path
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
     base = _base_args(cfg)
 
-    assert main([*base, "config", "show", "progress", "--format=json"]) == 0
+    assert main([*base, "project", "config", "show", "progress", "--format=json"]) == 0
     shown = json.loads(capsys.readouterr().out)
     assert shown == {
         "action": "show",
@@ -111,7 +111,7 @@ def test_progress_policy_cli_reports_default_and_configured_value(tmp_path: Path
         "effective_values": {"interval_seconds": 30, "source": "default", "applies_to": "new_launches"},
     }
 
-    assert main([*base, "config", "set", "progress", "--interval", "60", "--format=json"]) == 0
+    assert main([*base, "project", "config", "set", "progress", "--interval", "60", "--format=json"]) == 0
     configured = json.loads(capsys.readouterr().out)
     assert configured["values"] == {
         "interval_seconds": 60,
@@ -119,7 +119,7 @@ def test_progress_policy_cli_reports_default_and_configured_value(tmp_path: Path
         "applies_to": "new_launches",
     }
 
-    assert main([*base, "config", "show", "progress"]) == 0
+    assert main([*base, "project", "config", "show", "progress"]) == 0
     human = capsys.readouterr().out
     assert "Interval seconds: 60.0" in human
     assert "Source: configured" in human
@@ -137,7 +137,7 @@ def test_tmux_policy_cli_reports_project_default_and_configured_value_without_ac
         lambda *_args, **_kwargs: activations.append(True),
     )
 
-    assert main([*base, "config", "show", "tmux", "--format=json"]) == 0
+    assert main([*base, "project", "config", "show", "tmux", "--format=json"]) == 0
     shown = json.loads(capsys.readouterr().out)
     assert shown["values"] == {
         "enabled": False,
@@ -146,14 +146,14 @@ def test_tmux_policy_cli_reports_project_default_and_configured_value_without_ac
     }
     assert not (cfg.shared_root / "tmux-policy.json").exists()
 
-    assert main([*base, "config", "set", "tmux", "--enabled", "--format=json"]) == 0
+    assert main([*base, "project", "config", "set", "tmux", "--enabled", "--format=json"]) == 0
     configured = json.loads(capsys.readouterr().out)
     assert configured["values"] == {
         "enabled": True,
         "source": "configured",
         "applies_to": "new_observer_decisions",
     }
-    assert main([*base, "config", "show", "tmux"]) == 0
+    assert main([*base, "project", "config", "show", "tmux"]) == 0
     human = capsys.readouterr().out.lower()
     assert "enabled" in human
     assert "configured" in human
@@ -168,6 +168,7 @@ def test_progress_policy_cli_accepts_large_finite_interval(tmp_path: Path, capsy
         main(
             [
                 *_base_args(cfg),
+                "project",
                 "config",
                 "set",
                 "progress",
@@ -184,7 +185,7 @@ def test_launch_handoff_policy_cli_reports_default_and_configured_value(tmp_path
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
     base = _base_args(cfg)
 
-    assert main([*base, "config", "show", "launch-handoff", "--format=json"]) == 0
+    assert main([*base, "project", "config", "show", "launch-handoff", "--format=json"]) == 0
     shown = json.loads(capsys.readouterr().out)
     assert shown["values"] == {
         "timeout_seconds": 10,
@@ -196,6 +197,7 @@ def test_launch_handoff_policy_cli_reports_default_and_configured_value(tmp_path
         main(
             [
                 *base,
+                "project",
                 "config",
                 "set",
                 "launch-handoff",
@@ -213,7 +215,7 @@ def test_launch_handoff_policy_cli_reports_default_and_configured_value(tmp_path
         "applies_to": "new_launches",
     }
 
-    assert main([*base, "config", "show", "launch-handoff"]) == 0
+    assert main([*base, "project", "config", "show", "launch-handoff"]) == 0
     human = capsys.readouterr().out
     assert "Timeout seconds: 12.5" in human
     assert "Source: configured" in human
@@ -228,6 +230,7 @@ def test_launch_handoff_policy_cli_rejects_invalid_timeout(tmp_path: Path, capsy
         main(
             [
                 *_base_args(cfg),
+                "project",
                 "config",
                 "set",
                 "launch-handoff",
@@ -252,6 +255,7 @@ def test_progress_policy_cli_rejects_invalid_interval(tmp_path: Path, capsys, va
         main(
             [
                 *_base_args(cfg),
+                "project",
                 "config",
                 "set",
                 "progress",
@@ -314,7 +318,7 @@ def test_submit_preserves_training_format_argument(tmp_path: Path, monkeypatch, 
     received: list[str] = []
 
     monkeypatch.setattr("qqtools.plugins.qexp.cli.submission.ensure_local_agent_active", lambda *args, **kwargs: True)
-    assert main([*_base_args(cfg), "submit", "--quiet", "--", "python", "train.py", "--format=json"]) == 0
+    assert main([*_base_args(cfg), "run", "--quiet", "--", "python", "train.py", "--format=json"]) == 0
     task_id = capsys.readouterr().out.strip()
     task = load_task(cfg, task_id)
     received.extend(task.spec.command)
@@ -440,7 +444,7 @@ def test_batch_json_is_one_document_and_idempotent_retry_is_silent_on_stderr(tmp
     manifest.write_text("tasks:\n  - command: [echo, ok]\n", encoding="utf-8")
     monkeypatch.setattr("qqtools.plugins.qexp.cli.submission.ensure_local_agent_active", lambda *args, **kwargs: True)
 
-    assert main([*_base_args(cfg), "submit", "--file", str(manifest), "--format=json"]) == 0
+    assert main([*_base_args(cfg), "run", "--file", str(manifest), "--format=json"]) == 0
     first_capture = capsys.readouterr()
     first = json.loads(first_capture.out)
     assert first["outcome"] == "committed"
@@ -455,7 +459,7 @@ def test_batch_json_is_one_document_and_idempotent_retry_is_silent_on_stderr(tmp
         main(
             [
                 *_base_args(cfg),
-                "submit",
+                "run",
                 "--file",
                 str(manifest),
                 "--idempotency-key",
@@ -490,7 +494,7 @@ def test_project_list_human_and_json_share_the_registry_result(tmp_path: Path, c
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
     runtime_root = tmp_path / "machine-runtime"
     prefix = ["--machine-runtime-root", str(runtime_root)]
-    assert main([*prefix, "init", "--machine", "gpu-1", "--format=json"]) == 0
+    assert main([*prefix, "agent", "init", "--machine", "gpu-1", "--format=json"]) == 0
     capsys.readouterr()
     assert main([*prefix, "project", "register", str(cfg.shared_root), "--format=json"]) == 0
     binding = json.loads(capsys.readouterr().out)["projects"][0]
@@ -515,7 +519,7 @@ def test_project_list_human_and_json_share_the_registry_result(tmp_path: Path, c
 def test_empty_project_list_human_output_uses_fixed_message(tmp_path: Path, capsys):
     runtime_root = tmp_path / "machine-runtime"
     prefix = ["--machine-runtime-root", str(runtime_root)]
-    assert main([*prefix, "init", "--machine", "gpu-1", "--format=json"]) == 0
+    assert main([*prefix, "agent", "init", "--machine", "gpu-1", "--format=json"]) == 0
     capsys.readouterr()
 
     assert main([*prefix, "project", "list"]) == 0
@@ -527,16 +531,18 @@ def test_empty_project_list_human_output_uses_fixed_message(tmp_path: Path, caps
 
 
 def test_cpu_lane_human_and_json_share_the_policy_result(tmp_path: Path, capsys):
+    from qqtools.plugins.qexp.agent.setup import initialize_machine
+
     runtime_root = tmp_path / "machine-runtime"
-    base = ["--machine-runtime-root", str(runtime_root), "agent", "config", "cpu"]
+    initialize_machine(MachineRuntime(runtime_root), "gpu-1")
+    base = ["--machine-runtime-root", str(runtime_root), "cpus"]
 
-    assert main([*base, "set", "--capacity", "4"]) == 0
+    assert main([*base, "4"]) == 0
     human = capsys.readouterr().out
-    assert "Capacity: 4" in human
-    assert "Revision: 1" in human
-    assert f"MachineRuntime root: {runtime_root}" in human
+    assert "Machine: gpu-1" in human
+    assert "CPU capacity: 4 slots" in human
 
-    assert main([*base, "show", "--format=json"]) == 0
+    assert main([*base, "--format=json"]) == 0
     assert json.loads(capsys.readouterr().out) == {
         "machine_runtime_root": str(runtime_root),
         "cpu_lane": {"capacity": 4, "revision": 1},
@@ -656,11 +662,11 @@ def test_group_and_machine_human_output_do_not_query_task_history_for_presentati
     ("argv", "expected_code", "stderr_expected"),
     [
         (["task", "list", "--page-size", "10", "--format=json", "--unknown"], "invalid_argument", False),
-        (["status", "--format=json", "--unknown"], "invalid_argument", False),
-        (["submit", "--format=json", "--unknown"], "invalid_input", True),
-        (["--format=json", "submit", "--unknown"], "invalid_input", True),
-        (["group", "show", "submit", "--format=json", "--unknown"], "invalid_argument", False),
-        (["--project", "submit", "group", "show", "g", "--format=json", "--unknown"], "invalid_argument", False),
+        (["project", "status", "--format=json", "--unknown"], "invalid_argument", False),
+        (["run", "--format=json", "--unknown"], "invalid_input", True),
+        (["--format=json", "run", "--unknown"], "invalid_input", True),
+        (["group", "show", "run", "--format=json", "--unknown"], "invalid_argument", False),
+        (["--project", "run", "group", "show", "g", "--format=json", "--unknown"], "invalid_argument", False),
     ],
 )
 def test_raw_argv_parse_failures_retain_their_structured_routing(

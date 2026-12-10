@@ -79,7 +79,6 @@ LOCAL_HANDLERS = frozenset(
         "project_disable",
         "project_drain",
         "project_remove",
-        "resolve",
         "agent_start",
         "agent_run",
         "agent_name",
@@ -92,11 +91,6 @@ LOCAL_HANDLERS = frozenset(
         "agent_restart",
         "agent_config_show",
         "agent_config_set",
-        "agent_config_gpus_show",
-        "agent_config_gpus_set",
-        "agent_config_gpus_reset",
-        "agent_config_cpu_show",
-        "agent_config_cpu_set",
         "agent_config_idle_job_show",
         "agent_config_idle_job_set",
         "admin_upgrade_status",
@@ -330,7 +324,7 @@ def _scoped_machine_command(runtime: MachineRuntime, *args: str) -> str:
 def _project_registration_error(runtime: MachineRuntime, error: ProjectRegistrationUnavailable) -> CliOperationalError:
     binding = error.binding
     project_id = binding.project_id
-    inspect = _scoped_machine_command(runtime, "project", "binding", project_id)
+    inspect = _scoped_machine_command(runtime, "admin", "binding", project_id)
     if error.state == "expired":
         enable = _scoped_machine_command(runtime, "project", "enable", project_id, "--yes")
         steps = (RemediationStep("Renew and enable this runtime's expired registration.", enable),)
@@ -356,7 +350,7 @@ def _enable_project(runtime: MachineRuntime, selector: str | Path, args: argpars
         try:
             renew_local_registration(runtime, binding)
         except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
-            command = _scoped_machine_command(runtime, "project", "binding", binding.project_id)
+            command = _scoped_machine_command(runtime, "admin", "binding", binding.project_id)
             raise CliOperationalError(
                 "The Project registration could not be renewed.",
                 cause=str(exc),
@@ -393,7 +387,7 @@ def _machine_operation_error(
         return _scoped_machine_command(runtime, *args)
 
     if isinstance(exc, MachineRuntimeUninitializedError):
-        init = command("init", "--machine", "NAME")
+        init = command("agent", "init", "--machine", "NAME")
         if output_format == "json":
             return CliOperationalError(message, next_action=init)
         return CliOperationalError(
@@ -422,7 +416,7 @@ def _machine_operation_error(
             )
         )
 
-    config_missing = message == "qexp machine global config is missing; run 'qexp init --machine NAME'."
+    config_missing = message == "qexp machine global config is missing; run 'qexp agent init --machine NAME'."
     if config_missing:
         message = "qexp machine global config is missing."
     lines = [message, *scope]
@@ -478,16 +472,6 @@ def dispatch_local(
         except (OSError, RuntimeError, ValueError) as exc:
             raise CliOperationalError(str(exc)) from exc
         return CommandOutcome(exit_code, CliOutput(OutputKind.PROJECT_OPERATION, result))
-    if handler == "resolve":
-        try:
-            result, exit_code = plumbing_commands.resolve_context(
-                explicit_project=getattr(args, "project", None),
-                target=args.target,
-                machine_runtime_root=getattr(args, "machine_runtime_root", None),
-            )
-        except (context_commands.ProjectSelectionError, ValueError) as exc:
-            raise CliUsageError(str(exc)) from exc
-        return CommandOutcome(exit_code, CliOutput(OutputKind.RESOLVE, result))
     if handler == "admin_check" and args.identity:
         from ..agent.identity_diagnosis import diagnose_machine_identity
 
@@ -502,10 +486,10 @@ def dispatch_local(
         return CommandOutcome(exit_code, CliOutput(OutputKind.MACHINE_IDENTITY_DIAGNOSIS, result))
     if handler == "init":
         if args.runtime_root is not None:
-            raise CliUsageError("qexp init does not accept --runtime-root; use --machine-runtime-root instead.")
+            raise CliUsageError("qexp agent init does not accept --runtime-root; use --machine-runtime-root instead.")
         target_name = args.init_machine
         if not target_name:
-            raise CliUsageError("init requires explicit --machine NAME.")
+            raise CliUsageError("agent init requires explicit --machine NAME.")
         runtime = MachineRuntime(args.machine_runtime_root)
         default_root = replayable_default_runtime_root() if args.format != "json" else None
         scope = "" if str(runtime.root) == default_root else _machine_scope(runtime) + "\n"
@@ -543,7 +527,7 @@ def dispatch_local(
                 )
             mode = args.agent_mode or facts.get("current_agent_mode") or "daemon"
             machine = [f"--machine={target_name}"] if target_name.startswith("-") else ["--machine", target_name]
-            confirmation_args = ["init", *machine, "--agent-mode", mode, "--yes"]
+            confirmation_args = ["agent", "init", *machine, "--agent-mode", mode, "--yes"]
             if args.detach_old_runtime:
                 confirmation_args.append("--detach-old-runtime")
             print("Machine identity replacement will create a new runtime ID.", file=sys.stderr)
@@ -712,7 +696,7 @@ def dispatch_local(
                         else (
                             RemediationStep(
                                 "Inspect the local Project binding.",
-                                _scoped_machine_command(runtime, "project", "binding", args.selector),
+                                _scoped_machine_command(runtime, "admin", "binding", args.selector),
                             ),
                         )
                     )
@@ -726,7 +710,7 @@ def dispatch_local(
                         remediation=(
                             RemediationStep(
                                 "Inspect the local Project binding and storage.",
-                                _scoped_machine_command(runtime, "project", "binding", args.selector),
+                                _scoped_machine_command(runtime, "admin", "binding", args.selector),
                             ),
                         ),
                     ) from exc
@@ -765,7 +749,8 @@ def dispatch_local(
                 code="machine_uninitialized",
                 remediation=(
                     RemediationStep(
-                        "Initialize this machine.", _scoped_machine_command(runtime, "init", f"--machine={name}")
+                        "Initialize this machine.",
+                        _scoped_machine_command(runtime, "agent", "init", f"--machine={name}"),
                     ),
                 ),
             ) from exc
@@ -1031,41 +1016,6 @@ def dispatch_local(
                     },
                 ),
             )
-        if handler.startswith("agent_config_gpus_"):
-            runtime.ensure_layout()
-            if handler == "agent_config_gpus_show":
-                result = show_gpu_policy(runtime)
-                action = "shown"
-            elif handler == "agent_config_gpus_reset":
-                result = reset_gpu_policy(runtime, expected_revision=args.expected_revision)
-                action = "reset"
-            else:
-                try:
-                    configured = () if args.none else parse_gpu_id_list(args.visible)
-                except ValueError as exc:
-                    raise CliUsageError(str(exc)) from exc
-                result = set_gpu_policy(runtime, configured, expected_revision=args.expected_revision)
-                action = "updated"
-            result["machine_runtime_root"] = str(runtime.root)
-            result["action"] = action
-            return CommandOutcome(0, CliOutput(OutputKind.GPU_POLICY, result))
-        runtime.ensure_layout()
-        policy = (
-            set_cpu_lane_capacity(runtime.root, capacity=args.capacity)
-            if handler == "agent_config_cpu_set"
-            else get_cpu_lane_policy(runtime.root)
-        )
-        return CommandOutcome(
-            0,
-            CliOutput(
-                OutputKind.CPU_LANE,
-                {
-                    "machine_runtime_root": str(runtime.root),
-                    "cpu_lane": policy.to_dict,
-                    "action": "updated" if handler == "agent_config_cpu_set" else "shown",
-                },
-            ),
-        )
 
     if handler == "admin_migrate":
         from ..migration_inspection import RECORD_ERRORS, MigrationInspection

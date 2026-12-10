@@ -32,7 +32,7 @@ def projects(tmp_path):
 
 
 def status_args(runtime, root):
-    return ["--machine-runtime-root", str(runtime.root), "--project", str(root), "status"]
+    return ["--machine-runtime-root", str(runtime.root), "--project", str(root), "project", "status"]
 
 
 def test_status_observes_exact_local_registration_without_enumerating_peers(projects, capsys, monkeypatch):
@@ -111,7 +111,7 @@ def test_status_uses_persisted_project_id(projects, capsys, tmp_path, monkeypatc
     assert main([*status_args(runtime, root), "--format=json"]) == 0
 
     result = json.loads(capsys.readouterr().out)
-    assert main([*status_args(runtime, root)[:-1], "ps"]) == 0
+    assert main([*status_args(runtime, root)[:-2], "ps"]) == 0
     assert "Machine: g3" in capsys.readouterr().out
     assert result["project"]["project_id"] == "retained project id"
     assert result["local_participation"]["binding"]["machine_name"] == "g3"

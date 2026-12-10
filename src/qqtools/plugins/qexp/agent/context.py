@@ -447,7 +447,7 @@ class MachineRuntime:
         if load_identity_record(self.paths["identity"]) is None:
             require_fresh_runtime(self.root)
             raise MachineRuntimeUninitializedError(
-                f"qexp machine runtime is uninitialized at {self.root}; run 'qexp init --machine NAME'."
+                f"qexp machine runtime is uninitialized at {self.root}; run 'qexp agent init --machine NAME'."
             )
 
     def require_initialized(self) -> None:

@@ -242,7 +242,7 @@ def _inspect(
                     "project_identity_conflict",
                     "The local registry or inventory conflicts with the selected Project.",
                     "Inspect the local binding and preserve both records.",
-                    command(runtime, "project", "binding", project),
+                    command(runtime, "admin", "binding", project),
                 )
             )
             return report, None, None

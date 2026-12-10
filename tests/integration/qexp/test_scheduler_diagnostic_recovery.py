@@ -99,7 +99,7 @@ def test_restart_from_project_recovers_full_store_without_foreground_repair(proj
     restarted = _cli_json(capsys, "agent", "restart")
     assert restarted["pid"] == lab.process.pid
     assert restarted["diagnostic_recovery"]["state"] in {"pending", "progressing", "awaiting_observation"}
-    now = _cli_json(capsys, "status")
+    now = _cli_json(capsys, "project", "status")
     assert now["diagnostic_recovery"]["state"] in {"pending", "progressing", "awaiting_observation", "idle", "verified"}
 
     def background_finished():
@@ -123,7 +123,7 @@ def test_restart_from_project_recovers_full_store_without_foreground_repair(proj
 
     def verified_status():
         nonlocal status
-        status = _cli_json(capsys, "status")
+        status = _cli_json(capsys, "project", "status")
         return status["scheduling_readiness"]["state"] == "observed"
 
     wait_until(
@@ -140,7 +140,7 @@ def test_restart_from_project_recovers_full_store_without_foreground_repair(proj
     assert status["project_snapshot"]["freshness"] == "fresh"
     assert status["local_agent"]["heartbeat"]["freshness"] == "fresh"
     assert status["diagnostic_recovery"]["state"] in {"idle", "verified"}
-    assert main(["status"]) == 0
+    assert main(["project", "status"]) == 0
     human = capsys.readouterr().out
     assert "awaiting observation" not in human.lower()
     assert "superseded" not in human.lower()
@@ -168,11 +168,11 @@ def test_restart_blocker_gives_direct_preview_and_committed_queue_outcome(projec
     _cli_json(capsys, "agent", "restart")
 
     def blocked_status():
-        result = _cli_json(capsys, "status")
+        result = _cli_json(capsys, "project", "status")
         return result["diagnostic_recovery"]["state"] == "blocked"
 
     wait_until("storage blocker published", blocked_status, timeout=10, stage="diagnostic recovery")
-    status = _cli_json(capsys, "status")
+    status = _cli_json(capsys, "project", "status")
     blocker = status["diagnostic_recovery"]
     assert blocker["state"] == "blocked"
     assert blocker["reason"]
@@ -193,7 +193,7 @@ def test_restart_blocker_gives_direct_preview_and_committed_queue_outcome(projec
     assert preview["backup_path"] is None
     assert index.is_dir() and index.with_suffix(".saved").read_bytes() == original
 
-    assert main(["submit", "--format=json", "--no-activate", "--", "echo", "queued"]) == 0
+    assert main(["run", "--format=json", "--no-activate", "--", "echo", "queued"]) == 0
     submitted = json.loads(capsys.readouterr().out)
     assert submitted["outcome"] == "committed"
     assert submitted["activation"]["outcome"] == "not_requested"

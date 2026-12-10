@@ -266,6 +266,7 @@ def execute_guarded_retry(
     frozen_targets: Sequence[FrozenTaskTarget],
     *,
     is_bulk: bool = False,
+    raise_single_historical_error: bool = False,
 ) -> tuple[dict[str, Any], int]:
     """Revalidate each frozen Task under its authority lock and retry eligible Tasks."""
     selected_project_id = project_id(cfg.shared_root)
@@ -320,7 +321,9 @@ def execute_guarded_retry(
             skipped.append({"task_id": target.task_id, "reason": exc.reason})
             continue
         except HistoricalRetryError as exc:
-            skipped.append({"task_id": target.task_id, "reason": f"{exc.code}: {exc}"})
+            if raise_single_historical_error and not is_bulk and len(frozen_targets) == 1:
+                raise
+            skipped.append({"task_id": target.task_id, "reason": f"{exc.reason}: {exc}"})
             continue
         except ValueError as exc:
             skipped.append({"task_id": target.task_id, "reason": str(exc)})

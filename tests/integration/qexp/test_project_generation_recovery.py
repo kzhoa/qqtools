@@ -57,7 +57,7 @@ def recover(runtime, binding, capsys, *options):
             "--machine-runtime-root",
             str(runtime.root),
             "admin",
-            "recover",
+            "rebind",
             binding.project_id,
             *options,
             "--format=json",

@@ -59,7 +59,7 @@ def _select_binding(
             remediation=(
                 RemediationStep(
                     "Inspect the selected local binding.",
-                    lifecycle_command(runtime, "project", "binding", str(root.parent)),
+                    lifecycle_command(runtime, "admin", "binding", str(root.parent)),
                 ),
             ),
         )
@@ -127,7 +127,7 @@ def _assert_still_disabled(
             remediation=(
                 RemediationStep(
                     "Inspect the current Project binding.",
-                    lifecycle_command(runtime, "project", "binding", str(binding.shared_root.parent)),
+                    lifecycle_command(runtime, "admin", "binding", str(binding.shared_root.parent)),
                 ),
             ),
         )

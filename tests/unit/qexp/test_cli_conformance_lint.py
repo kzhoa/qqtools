@@ -11,17 +11,13 @@ from qqtools.plugins.qexp.cli.parser import build_parser
 APPENDIX_A_ALLOWLIST = frozenset(
     {
         "qexp run: -f",
-        "qexp submit: -f",
         "qexp run: -n",
-        "qexp submit: -n",
-        "qexp init: --machine",
+        "qexp agent init: --machine",
         "qexp up: --machine",
-        "qexp admin machine retire: --machine",
+        "qexp admin retire: --machine",
     }
 )
-_PORCELAIN = set(
-    "ps history top run logs attach show why cancel retry wait gpus cpus notify use up down doctor".split()
-)
+_EVERYDAY = set("ps history run logs attach show why cancel retry wait gpus cpus notify use up down doctor".split())
 _TIER3 = re.compile(
     r"\b(fencing|cas|tombstone|generation|writer_floor|journal|reconciliation|machineruntime|schema-6|control-plane|snapshot|activation|lease|idempotency|plumbing)\b",
     re.I,
@@ -38,45 +34,10 @@ _FLAGS = {
     **dict.fromkeys(["-y", "--yes"], "yes"),
     "--no-input": "no_input",
 }
-# Legitimate surface-specific options on commands which share a Task operation.
+# Legitimate command differences between single-Task and Group bulk actions.
 _PAIR_DIFFERENCES = {
-    **{(f"notify {action}", f"notifications {action}"): {"--no-input"} for action in ("setup", "show", "test")},
-    ("run", "submit"): {"--cpu", "--no-input"},
-    ("show", "task show"): {"--watch", "--interval", "--observer-attempt-id", "--no-input"},
     ("cancel", "group cancel"): {"--yes", "--no-input"},
-    ("retry", "group retry"): {"--yes", "--no-input"},
-    ("gpus", "agent config gpus show"): {"--details", "--no-input"},
-    ("gpus", "agent config gpus set"): {"--details", "--no-input", "--none", "--visible", "--expected-revision"},
-    ("gpus", "agent config gpus reset"): {"--details", "--no-input", "--expected-revision"},
-    ("cpus", "agent config cpu show"): {"--details", "--no-input"},
-    ("cpus", "agent config cpu set"): {"--details", "--no-input", "--capacity"},
-    **{
-        (f"notify {verb}", "notifications set"): {
-            "--disabled",
-            "--no-enabled",
-            "--enabled",
-            "--no-input",
-            "--secret-env",
-            "--timeout",
-            "--unsigned",
-            "--webhook-env",
-            "--webhook-stdin",
-        }
-        for verb in ("enable", "disable")
-    },
-    ("cancel", "task cancel"): {"--all", "--yes", "--no-input"},
-    ("retry", "task retry"): {"--quiet", "--supersede-attempt", "--yes", "--no-input"},
-    ("wait", "task wait"): {"--group", "--interval", "--no-input"},
-    ("logs", "task log-read"): {
-        "--follow",
-        "--interval",
-        "--no-input",
-        "--tail",
-        "--offset",
-        "--bytes",
-        "--format",
-        "--json",
-    },
+    ("retry", "group retry"): {"--quiet", "--supersede-attempt", "--yes", "--no-input"},
 }
 
 
@@ -93,14 +54,12 @@ def _violations(parser):
     for node in _tree(parser):
         path = node.prog.split()[1:]
         text = node.format_help()
-        if path and ("(Porcelain)" in text or "(Plumbing)" in text):
+        if path and ("(Porcelain)" in text or "(Plumbing)" in text or "(Admin)" in text):
             findings.add(f"{node.prog}: heading")
-        if path and path[0] in _PORCELAIN:
-            prose = re.sub(r"^Plumbing: [^\n]+$", "", text, flags=re.MULTILINE)
+        if path and path[0] in _EVERYDAY:
+            prose = text.replace("--idempotency-key", "") if path == ["run"] else text
             if _TIER3.search(prose):
                 findings.add(f"{node.prog}: jargon")
-            if node.get_default("command_spec") and "Plumbing: " not in text:
-                findings.add(f"{node.prog}: missing equivalent")
         if path:
             for option in re.findall(r"--(?:expect-machine|runtime-root|machine-runtime-root|machine)(?![-\w])", text):
                 findings.add(f"{node.prog}: {option}")
@@ -115,7 +74,7 @@ def _violations(parser):
                     findings.add(f"{node.prog}: {flag}")
             if re.search(r"-(seconds|days|ms)$", flag):
                 findings.add(f"{node.prog}: {flag}")
-        if path and (path[0] in {"agent", "gpus", "cpus", "init"} or path == ["project", "list"]):
+        if path and (path[0] in {"agent", "gpus", "cpus"} or path == ["project", "list"]):
             if {"-p", "--project"} & node._option_string_actions.keys():
                 findings.add(f"{node.prog}: ignored project")
     return findings
@@ -133,9 +92,9 @@ def _parity_violations(root):
 def test_operation_pairs_have_only_documented_differences():
     root = build_parser()
     assert not _parity_violations(root)
-    cpu = next(node for node in _tree(root) if node.prog == "qexp agent config cpu set")
-    cpu.add_argument("--extra")
-    assert _parity_violations(root) == {("cpus", "agent config cpu set")}
+    retry = next(node for node in _tree(root) if node.prog == "qexp retry")
+    retry.add_argument("--extra")
+    assert _parity_violations(root) == {("retry", "group retry")}
 
 
 def test_lint_detects_regressions_and_obsolete_exceptions():
@@ -160,9 +119,31 @@ def test_lint_detects_regressions_and_obsolete_exceptions():
         ["retry", "--failed"],
         ["run", "--after", "x", "--", "true"],
         ["admin", "clean", "--older-than-days", "30"],
-        ["config", "set", "notifications"],
+        ["project", "config", "set", "notifications"],
         ["ps", "--machine", "old"],
-        ["submit", "--offer-after-seconds", "10", "--", "true"],
+        ["run", "--offer-after-seconds", "10", "--", "true"],
+        ["top"],
+        ["notifications", "show"],
+        ["resolve"],
+        ["init", "--machine", "x"],
+        ["status"],
+        ["config", "show"],
+        ["submit", "--", "true"],
+        ["task", "show", "t1"],
+        ["task", "cancel", "t1"],
+        ["task", "retry", "t1"],
+        ["task", "wait", "t1"],
+        ["task", "log-read", "t1"],
+        ["task", "attempts", "t1"],
+        ["task", "attempt", "show", "t1", "1"],
+        ["project", "binding"],
+        ["admin", "ready", "inspect"],
+        ["admin", "operation", "show", "op1"],
+        ["admin", "machine", "retire", ".", "--machine", "m", "--plan"],
+        ["admin", "recover", "p1"],
+        ["admin", "recover-prelaunch", "t1", "--expected-target", "r.a"],
+        ["agent", "config", "gpus", "show"],
+        ["agent", "config", "cpu", "show"],
     ],
 )
 def test_retired_or_ignored_flags_exit_two(args):
@@ -188,7 +169,9 @@ def test_default_root_help_hides_expert_globals_and_groups_three_tiers(capsys):
     assert "schema-6" not in help_text
     for hidden in ("--runtime-root", "--machine-runtime-root", "--expect-machine"):
         assert hidden not in help_text
-    for heading in ("(Porcelain)", "(Plumbing)", "(Admin)"):
+    for retired in ("(Porcelain)", "(Plumbing)", "(Admin)"):
+        assert retired not in help_text
+    for heading in ("Everyday Commands", "Management Commands", "Admin & Recovery Commands"):
         assert heading in help_text
 
 
@@ -196,8 +179,8 @@ def test_default_root_help_hides_expert_globals_and_groups_three_tiers(capsys):
     ("argv", "dest", "seconds"),
     [
         (["run", "--offer-after", "3m", "--", "true"], "offer_after_seconds", 180),
-        (["config", "set", "lease", "--renew-interval", "1.5"], "renew_interval_seconds", 1.5),
-        (["config", "set", "progress", "--interval", "2h"], "interval_seconds", 7200),
+        (["project", "config", "set", "lease", "--renew-interval", "1.5"], "renew_interval_seconds", 1.5),
+        (["project", "config", "set", "progress", "--interval", "2h"], "interval_seconds", 7200),
         (["agent", "config", "idle-job", "set", "--idle-delay", "1d"], "idle_delay_seconds", 86400),
     ],
 )
@@ -209,11 +192,126 @@ def test_duration_values_reach_handlers_in_seconds(argv, dest, seconds):
     ("command", "flags"),
     [
         (["agent", "config", "idle-job", "set"], ("--no-enabled", "--disable")),
-        (["notifications", "set"], ("--no-enabled", "--disabled")),
-        (["config", "set", "progress"], ("--no-enabled", "--disabled")),
+        (["project", "config", "set", "progress"], ("--no-enabled", "--disabled")),
     ],
 )
 def test_boolean_aliases_preserve_handler_input(command, flags):
     parser = build_parser()
     canonical, legacy = (parser.parse_args([*command, flag]) for flag in flags)
     assert vars(canonical) == vars(legacy)
+
+
+def test_emitted_examples_and_next_hints_parse_cleanly():
+    import shlex
+
+    from qqtools.plugins.qexp.cli.output import CliOutput, OutputKind, render
+
+    parser = build_parser()
+    for node in _tree(parser):
+        if not node.get_default("command_spec"):
+            continue
+        text = node.format_help()
+        match = re.search(r"^Example:\s+(qexp .+)$", text, flags=re.MULTILINE)
+        assert match is not None, f"Missing Example in {node.prog}"
+        argv = shlex.split(match.group(1))[1:]
+        assert parser.parse_args(argv) is not None
+
+    samples = [
+        CliOutput(
+            OutputKind.TASK_SHOW,
+            {
+                "task": {
+                    "task_id": "task_abc",
+                    "name": "train",
+                    "group_name": None,
+                    "depends_on_task_ids": [],
+                    "spec": {"command": ["python", "train.py"], "requested_gpus": 1},
+                    "placement_policy": {"home_machine": "gpu-1"},
+                    "placement_runtime": {"queue_scope": "home"},
+                    "state": {"projection": "failed", "reason": "exit_nonzero"},
+                    "control": {"cancellation_operation_id": None},
+                    "attempt_control": {"current_attempt_id": "att-1"},
+                },
+                "attempts": [{"attempt": {"attempt_id": "att-1", "attempt_number": 1, "machine_name": "gpu-1"}}],
+                "dependency_gate": {},
+                "progress": {},
+                "observation": {"tmux_override": "inherit"},
+            },
+            {"details": False, "project_root": "/tmp/proj"},
+        ),
+        CliOutput(
+            OutputKind.TASK_SHOW,
+            {
+                "task": {
+                    "task_id": "task_abc",
+                    "name": "train",
+                    "group_name": None,
+                    "depends_on_task_ids": [],
+                    "spec": {"command": ["python", "train.py"], "requested_gpus": 1},
+                    "placement_policy": {"home_machine": "gpu-1"},
+                    "placement_runtime": {"queue_scope": "home"},
+                    "state": {"projection": "running", "reason": "running"},
+                    "control": {"cancellation_operation_id": None},
+                    "attempt_control": {"current_attempt_id": "att-1"},
+                },
+                "attempts": [{"attempt": {"attempt_id": "att-1", "attempt_number": 1, "machine_name": "gpu-1"}}],
+                "dependency_gate": {},
+                "progress": {},
+                "observation": {"tmux_override": "inherit"},
+            },
+            {"details": True, "project_root": "/tmp/proj"},
+        ),
+        CliOutput(
+            OutputKind.TASK_ATTEMPTS,
+            {
+                "schema_version": 1,
+                "task_id": "task_abc",
+                "project_root": "/tmp/proj",
+                "next_cursor": None,
+                "total_observed": 1,
+                "truncated": False,
+                "items": [
+                    {
+                        "task_id": "task_abc",
+                        "attempt_number": 1,
+                        "attempt_id": "att-1",
+                        "phase": "failed",
+                        "machine_name": "gpu-1",
+                        "lane": "gpu",
+                        "assigned_gpus": [0],
+                        "reservation_id": "r1",
+                        "authority_mode": "holder_bound",
+                        "current_fencing_token": 1,
+                        "log_path": "/tmp/a.log",
+                        "show_command": "qexp admin attempts task_abc 1 --project /tmp/proj",
+                    }
+                ],
+            },
+        ),
+        CliOutput(
+            OutputKind.PROJECT_BINDING,
+            {
+                "schema_version": 1,
+                "machine_runtime_root": "/tmp/rt",
+                "machine_name": "gpu-1",
+                "runtime_id": "r" * 64,
+                "project_id": "p1",
+                "project_root": "/tmp/proj",
+                "shared_root": "/tmp/proj/.qexp",
+                "local_registry": {"machine_name": "gpu-1", "enabled": True},
+                "local_inventory": {},
+                "shared_registration": {"write_eligibility": "expired"},
+                "convergence": {"status": "expired", "write_eligible": False, "reasons": []},
+            },
+        ),
+    ]
+    for sample in samples:
+        rendered = render(sample, "human")
+        next_lines = re.findall(r"^(?:Next|Continue with):\s+(.+)$", rendered, flags=re.MULTILINE)
+        assert next_lines
+        for line in next_lines:
+            # Handle `Next: qexp ... | qexp ...` or `Next: cmd1, cmd2`
+            for part in re.split(r"\s+(?:or|\|)\s+", line):
+                part = part.strip()
+                if part.startswith("qexp "):
+                    parser.parse_args(shlex.split(part)[1:])

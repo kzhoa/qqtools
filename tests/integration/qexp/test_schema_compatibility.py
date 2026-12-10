@@ -141,8 +141,8 @@ def test_project_commands_leave_unsupported_root_untouched(tmp_path, capsys, ver
     before = contents()
     base = ["--machine-runtime-root", str(runtime.root)]
     for args in (
-        ["--project", str(root), "submit", "--no-activate", "--", "true"],
-        ["--project", str(root), "status"],
+        ["--project", str(root), "run", "--no-activate", "--", "true"],
+        ["--project", str(root), "project", "status"],
         ["--project", str(root), "ps"],
         ["project", "register", str(root)],
     ):

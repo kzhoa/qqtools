@@ -29,6 +29,7 @@ from .primitives import (
     format_runtime_action,
     name_mismatch_repair_lines,
 )
+from .style import style_bold, style_dim, style_error, style_lines, style_state, style_warning
 
 CpuLanePayload = Mapping[str, Any]
 _HEALTH_IDENTIFIER_RE = re.compile(r"[A-Za-z0-9._-]{1,160}")
@@ -423,7 +424,7 @@ def _readiness_card(result: Mapping[str, Any], *, restarting: bool = False) -> t
     if reason == "project_sample_limited" and (path := readiness.get("first_unchecked_project")):
         step = (
             "Inspect the first Project outside this sample.",
-            _machine_command(result, "--project", path, "status"),
+            _machine_command(result, "--project", path, "project", "status"),
         )
         if not affected and not restarting:
             return lines, step
@@ -435,7 +436,7 @@ def _readiness_card(result: Mapping[str, Any], *, restarting: bool = False) -> t
     project = affected[0]
     return lines, (
         "Inspect the affected Project's local agent and scheduling evidence.",
-        _machine_command(result, "--project", project["path"], "status"),
+        _machine_command(result, "--project", project["path"], "project", "status"),
     )
 
 
@@ -499,6 +500,7 @@ def _name_mismatch_lines(result: Mapping[str, Any]) -> list[str]:
 
 def _render_agent_status(result: Mapping[str, Any], _presentation: Mapping[str, object]) -> str:
     details = bool(_presentation.get("details"))
+    color = bool(_presentation.get("color", False))
     projects = result.get("projects") or ()
     names = {
         p["project_id"]: encode_display_text(str(p["shared_root"]).removesuffix("/.qexp") or "/")
@@ -507,7 +509,7 @@ def _render_agent_status(result: Mapping[str, Any], _presentation: Mapping[str, 
     }
     active = result.get("agent_state") == "active"
     name = result.get("agent_name")
-    host = f" on {encode_display_text(name)}" if isinstance(name, str) else ""
+    host = f" on {style_bold(encode_display_text(name), color=color)}" if isinstance(name, str) else ""
     pid = result.get("pid")
     readiness_state = result.get("project_readiness") or {}
     enabled = readiness_state.get("enabled_count")
@@ -515,11 +517,11 @@ def _render_agent_status(result: Mapping[str, Any], _presentation: Mapping[str, 
     if type(enabled) is int:
         summary.append(f"{enabled} {'project' if enabled == 1 else 'projects'} enabled")
     if active:
-        title = f"Agent running{host}"
+        title = f"{style_bold('Agent', color=color)} {style_state('running', color=color)}{host}"
     elif pid is not None:
-        title = f"Agent process state is unverified{host}"
+        title = f"{style_bold('Agent', color=color)} process state is {style_state('unverified', color=color)}{host}"
     else:
-        title = f"Agent stopped{host}"
+        title = f"{style_bold('Agent', color=color)} {style_state('stopped', color=color)}{host}"
     lines = [f"{title} ({' · '.join(summary)})" if summary else f"{title}."]
     lines.extend(_name_mismatch_lines(result))
     scope_lines = _agent_scope_lines(result)
@@ -536,17 +538,19 @@ def _render_agent_status(result: Mapping[str, Any], _presentation: Mapping[str, 
         if binding_name and state != "inventory_only" and project.get("registration_generation"):
             fields.append(f"bound as {encode_display_text(binding_name)}")
         if state in {"disabled", "draining"} or project.get("effective_enabled") is False:
-            fields.append("disabled for new work" + (" (draining)" if state == "draining" else ""))
+            label = "disabled for new work" + (" (draining)" if state == "draining" else "")
+            fields.append(style_warning(label, color=color))
         if eligibility in {"expired", "invalid", "revoked"}:
-            fields.append(f"registration {eligibility}")
+            fields.append(style_error(f"registration {eligibility}", color=color))
         elif state in {"unavailable", "conflicting", "superseded", "retired", "inventory_only"}:
-            fields.append(f"binding {state.replace('_', ' ')}")
+            fields.append(style_warning(f"binding {state.replace('_', ' ')}", color=color))
         elif state == "enabled":
-            fields.append(
+            status_label = (
                 "ready"
                 if active and readiness_state.get("state") == "observed" and project.get("write_eligible") is True
                 else "enabled"
             )
+            fields.append(style_state(status_label, color=color))
         lines.append(f"  {path}" + (f" · {' · '.join(fields)}" if fields else ""))
     gpu = result.get("gpu_policy")
     if isinstance(gpu, Mapping):
@@ -709,7 +713,7 @@ def _render_agent_status(result: Mapping[str, Any], _presentation: Mapping[str, 
     if project_warnings and (path := project_warnings[0].get("shared_root")):
         readiness_step = (
             "Inspect the affected Project's local registration.",
-            _machine_command(result, "--project", path, "status"),
+            _machine_command(result, "--project", path, "project", "status"),
         )
 
     idle_step = None
@@ -764,7 +768,8 @@ def _render_agent_status(result: Mapping[str, Any], _presentation: Mapping[str, 
         )
         label = "Details" if action_shown else "Next"
         lines.append(f"{label}: {command}")
-    return "\n".join(lines)
+    rendered = "\n".join(lines)
+    return style_lines(rendered, color=color)
 
 
 def _render_scheduler_diagnostics(result: Mapping[str, Any], _presentation: Mapping[str, object]) -> str:
@@ -878,7 +883,7 @@ def _render_agent_readiness(result: Mapping[str, Any], presentation: Mapping[str
         elif path:
             step = (
                 "Inspect the affected Project's local agent and scheduling evidence.",
-                _machine_command(result, "--project", path, "status"),
+                _machine_command(result, "--project", path, "project", "status"),
             )
     elif result.get("reason") == "no_enabled_projects":
         step = (
@@ -891,8 +896,10 @@ def _render_agent_readiness(result: Mapping[str, Any], presentation: Mapping[str
 
 def _render_cpu_lane(result: CpuLanePayload, _presentation: Mapping[str, object]) -> str:
     lane = result["cpu_lane"]
+    color = bool(_presentation.get("color", False))
     if _presentation.get("details") is False:
-        return f"Machine: {_presentation.get('machine_name') or '—'}\nCPU capacity: {lane['capacity']} slots"
+        m_name = style_bold(str(_presentation.get("machine_name") or "—"), color=color)
+        return f"{style_bold('Machine:', color=color)} {m_name}\nCPU capacity: {lane['capacity']} slots"
     return _details(
         (
             ("Outcome", str(result.get("action", "shown")).replace("_", " ")),
@@ -923,6 +930,7 @@ def _render_idle_job(result: Mapping[str, Any], _presentation: Mapping[str, obje
 def _render_gpu_policy(result: Mapping[str, Any], _presentation: Mapping[str, object]) -> str:
     warnings = result.get("warnings") or []
     warning_values = [item.get("message", item) if isinstance(item, Mapping) else item for item in warnings]
+    color = bool(_presentation.get("color", False))
     if _presentation.get("details") is False:
 
         def ids(key: str) -> str:
@@ -932,7 +940,9 @@ def _render_gpu_policy(result: Mapping[str, Any], _presentation: Mapping[str, ob
         free = result.get("unreserved_gpu_ids")
         status = result.get("visible_status")
         free_text = (
-            f"{len(free)} free"
+            style_state(f"{len(free)} free", color=color)
+            if free is not None and status in {"available", "empty"} and len(free) == 0
+            else f"{len(free)} {style_state('free', color=color)}"
             if free is not None and status in {"available", "empty"}
             else f"free — ({status or 'unknown'})"
         )
@@ -940,8 +950,10 @@ def _render_gpu_policy(result: Mapping[str, Any], _presentation: Mapping[str, ob
         automatic = result.get("mode") == "auto"
         pending = not running and automatic
         mode = "automatic" if automatic else result.get("mode")
+        m_name = style_bold(str(_presentation.get("machine_name") or "—"), color=color)
+        agent_label = style_state("running" if running else "stopped", color=color)
         lines = [
-            f"Machine: {_presentation.get('machine_name') or '—'} (agent {'running' if running else 'stopped'})",
+            f"{style_bold('Machine:', color=color)} {m_name} (agent {agent_label})",
         ]
         if pending:
             lines.extend(
@@ -964,11 +976,11 @@ def _render_gpu_policy(result: Mapping[str, Any], _presentation: Mapping[str, ob
             ):
                 lines.append(f"Configured: {ids('configured_gpu_ids')}")
         if result.get("draining_gpu_ids"):
-            lines.append(f"Draining: {ids('draining_gpu_ids')}")
-        lines.extend(f"Warning: {message}" for message in warning_values)
+            lines.append(style_warning(f"Draining: {ids('draining_gpu_ids')}", color=color))
+        lines.extend(style_warning(f"Warning: {message}", color=color) for message in warning_values)
         if pending and _presentation.get("can_start_agent"):
             scope = {**_presentation, "machine_runtime_root": result["machine_runtime_root"]}
-            lines.append(f"Next: {format_runtime_action(('agent', 'start'), scope)}")
+            lines.append(style_dim(f"Next: {format_runtime_action(('agent', 'start'), scope)}", color=color))
         return "\n".join(lines)
     return _details(
         (

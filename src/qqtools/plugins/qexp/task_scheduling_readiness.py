@@ -27,7 +27,7 @@ _READ_ERRORS = (AttributeError, KeyError, OSError, RecursionError, RuntimeError,
 
 
 def project_recovery_action(project: str, runtime_root: str, machine_name: str, *, is_recovering: bool) -> str:
-    command = shlex.join(["qexp", "admin", "recover", project, "--machine-runtime-root", runtime_root])
+    command = shlex.join(["qexp", "admin", "rebind", project, "--machine-runtime-root", runtime_root])
     purpose = "see the current recovery step" if is_recovering else "preview recovery"
     return (
         f"Have the Project administrator run `{command}` on Machine {machine_name} to {purpose}. "

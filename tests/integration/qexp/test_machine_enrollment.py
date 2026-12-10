@@ -28,7 +28,7 @@ def test_machine_init_is_project_independent_and_same_name_reset_is_fresh(
 ) -> None:
     runtime_root = tmp_path / "machine"
 
-    assert main(_invoke(runtime_root, "init", "--machine", "g1", "--format=json")) == 0
+    assert main(_invoke(runtime_root, "agent", "init", "--machine", "g1", "--format=json")) == 0
     first = _json(capsys)
     assert first["action"] == "initialized"
     assert first["agent_name"] == "g1"
@@ -37,12 +37,12 @@ def test_machine_init_is_project_independent_and_same_name_reset_is_fresh(
     assert len(first["new_runtime_id"]) == 64
     assert MachineRuntime(runtime_root).load_registry()[1] == []
 
-    assert main(_invoke(runtime_root, "init", "--machine", "g1", "--format=json")) == 1
+    assert main(_invoke(runtime_root, "agent", "init", "--machine", "g1", "--format=json")) == 1
     duplicate = _json(capsys)["error"]
     assert duplicate["code"] == "operational_failure"
     assert "--yes" in duplicate["message"]
 
-    assert main(_invoke(runtime_root, "init", "--machine", "g1", "--yes", "--format=json")) == 0
+    assert main(_invoke(runtime_root, "agent", "init", "--machine", "g1", "--yes", "--format=json")) == 0
     second = _json(capsys)
     assert second["old_runtime_id"] == first["new_runtime_id"]
     assert second["new_runtime_id"] != first["new_runtime_id"]
@@ -54,7 +54,7 @@ def test_project_init_register_inventory_name_and_local_only_removal(
     runtime_root = tmp_path / "machine"
     first_project = tmp_path / "first"
     second_project = tmp_path / "second"
-    assert main(_invoke(runtime_root, "init", "--machine", "g1", "--format=json")) == 0
+    assert main(_invoke(runtime_root, "agent", "init", "--machine", "g1", "--format=json")) == 0
     capsys.readouterr()
 
     for project in (first_project, second_project):
@@ -109,7 +109,7 @@ def test_project_init_register_inventory_name_and_local_only_removal(
     assert _json(capsys)["enabled"] is False
 
     shutil.rmtree(first_project)
-    assert main(_invoke(runtime_root, "init", "--machine", "g2", "--yes", "--format=json")) == 0
+    assert main(_invoke(runtime_root, "agent", "init", "--machine", "g2", "--yes", "--format=json")) == 0
     capsys.readouterr()
     assert main(_invoke(runtime_root, "project", "remove", first_id, "--format=json")) == 0
     removed = _json(capsys)
@@ -140,7 +140,7 @@ def test_interactive_reset_rejects_identity_changed_during_prompt(
 
     runtime_root = tmp_path / "machine"
     runtime = MachineRuntime(runtime_root)
-    assert main(_invoke(runtime_root, "init", "--machine", "source", "--format=json")) == 0
+    assert main(_invoke(runtime_root, "agent", "init", "--machine", "source", "--format=json")) == 0
     first_id = _json(capsys)["new_runtime_id"]
     competing: dict[str, str] = {}
 
@@ -158,7 +158,7 @@ def test_interactive_reset_rejects_identity_changed_during_prompt(
     monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
     monkeypatch.setattr("builtins.input", replace_before_consent)
 
-    assert main(_invoke(runtime_root, "init", "--machine", "requested")) == 1
+    assert main(_invoke(runtime_root, "agent", "init", "--machine", "requested")) == 1
     captured = capsys.readouterr()
     assert first_id in captured.err
     assert "identity changed after confirmation" in captured.err
@@ -170,7 +170,7 @@ def test_registration_uses_the_machine_name_and_pool_inputs_are_exclusive(
 ) -> None:
     runtime_root = tmp_path / "machine"
     project = tmp_path / "project"
-    assert main(_invoke(runtime_root, "init", "--machine", "g1", "--format=json")) == 0
+    assert main(_invoke(runtime_root, "agent", "init", "--machine", "g1", "--format=json")) == 0
     capsys.readouterr()
     assert main(_invoke(runtime_root, "project", "init", str(project), "--format=json")) == 0
     capsys.readouterr()
@@ -210,7 +210,7 @@ def test_expired_registration_requires_explicit_single_project_adoption(
     old_runtime = tmp_path / "old-machine"
     new_runtime = tmp_path / "new-machine"
     project = tmp_path / "project"
-    assert main(_invoke(old_runtime, "init", "--machine", "g8", "--format=json")) == 0
+    assert main(_invoke(old_runtime, "agent", "init", "--machine", "g8", "--format=json")) == 0
     capsys.readouterr()
     assert main(_invoke(old_runtime, "project", "init", str(project), "--format=json")) == 0
     capsys.readouterr()
@@ -219,7 +219,7 @@ def test_expired_registration_requires_explicit_single_project_adoption(
     registration_path = project / ".qexp" / "machines" / "g8" / "registration.json"
 
     # Replacement hardware initializes under the lost machine's name and adopts its registration.
-    assert main(_invoke(new_runtime, "init", "--machine", "g8", "--format=json")) == 0
+    assert main(_invoke(new_runtime, "agent", "init", "--machine", "g8", "--format=json")) == 0
     capsys.readouterr()
     adoption_args = ("project", "register", str(project), "--adopt-existing", "--format=json")
     registration = read_json(registration_path)["registration"]
@@ -247,14 +247,14 @@ def test_explicit_adoption_rejects_active_registration(tmp_path: Path, capsys: p
     old_runtime = tmp_path / "old-machine"
     new_runtime = tmp_path / "new-machine"
     project = tmp_path / "project"
-    assert main(_invoke(old_runtime, "init", "--machine", "g8", "--format=json")) == 0
+    assert main(_invoke(old_runtime, "agent", "init", "--machine", "g8", "--format=json")) == 0
     capsys.readouterr()
     assert main(_invoke(old_runtime, "project", "init", str(project), "--format=json")) == 0
     capsys.readouterr()
     assert main(_invoke(old_runtime, "project", "register", str(project), "--format=json")) == 0
     original = _json(capsys)["projects"][0]
 
-    assert main(_invoke(new_runtime, "init", "--machine", "g8", "--format=json")) == 0
+    assert main(_invoke(new_runtime, "agent", "init", "--machine", "g8", "--format=json")) == 0
     capsys.readouterr()
     assert (
         main(
@@ -308,7 +308,7 @@ def test_detachment_archives_unsettled_evidence_without_shared_mutation(
 ) -> None:
     runtime_root = tmp_path / "machine"
     project = tmp_path / "project"
-    assert main(_invoke(runtime_root, "init", "--machine", "source", "--format=json")) == 0
+    assert main(_invoke(runtime_root, "agent", "init", "--machine", "source", "--format=json")) == 0
     old_runtime_id = _json(capsys)["new_runtime_id"]
     assert main(_invoke(runtime_root, "project", "init", str(project), "--format=json")) == 0
     capsys.readouterr()
@@ -320,7 +320,7 @@ def test_detachment_archives_unsettled_evidence_without_shared_mutation(
     evidence.parent.mkdir(parents=True, exist_ok=True)
     evidence.write_text('{"event": {"pending": true}}', encoding="utf-8")
 
-    assert main(_invoke(runtime_root, "init", "--machine", "clone", "--yes", "--format=json")) == 1
+    assert main(_invoke(runtime_root, "agent", "init", "--machine", "clone", "--yes", "--format=json")) == 1
     unsettled = _json(capsys)["error"]
     assert unsettled["code"] == "operational_failure"
     assert "recovery" in unsettled["message"].lower()
@@ -330,6 +330,7 @@ def test_detachment_archives_unsettled_evidence_without_shared_mutation(
         main(
             _invoke(
                 runtime_root,
+                "agent",
                 "init",
                 "--machine",
                 "clone",
@@ -354,7 +355,7 @@ def test_detachment_rejects_live_runner_evidence(tmp_path: Path, capsys: pytest.
 
     runtime_root = tmp_path / "machine"
     project = tmp_path / "project"
-    assert main(_invoke(runtime_root, "init", "--machine", "source", "--format=json")) == 0
+    assert main(_invoke(runtime_root, "agent", "init", "--machine", "source", "--format=json")) == 0
     capsys.readouterr()
     assert main(_invoke(runtime_root, "project", "init", str(project), "--format=json")) == 0
     capsys.readouterr()
@@ -383,6 +384,7 @@ def test_detachment_rejects_live_runner_evidence(tmp_path: Path, capsys: pytest.
             main(
                 _invoke(
                     runtime_root,
+                    "agent",
                     "init",
                     "--machine",
                     "clone",
@@ -406,7 +408,7 @@ def test_detachment_rejects_malformed_runner_evidence(tmp_path: Path, capsys: py
 
     runtime_root = tmp_path / "machine"
     project = tmp_path / "project"
-    assert main(_invoke(runtime_root, "init", "--machine", "source", "--format=json")) == 0
+    assert main(_invoke(runtime_root, "agent", "init", "--machine", "source", "--format=json")) == 0
     capsys.readouterr()
     assert main(_invoke(runtime_root, "project", "init", str(project), "--format=json")) == 0
     capsys.readouterr()
@@ -419,6 +421,7 @@ def test_detachment_rejects_malformed_runner_evidence(tmp_path: Path, capsys: py
         main(
             _invoke(
                 runtime_root,
+                "agent",
                 "init",
                 "--machine",
                 "clone",

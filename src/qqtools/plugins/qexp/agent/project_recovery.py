@@ -604,7 +604,7 @@ def _base_command(root: Path) -> list[str]:
 
 
 def _recovery_command(root: Path, project_id: str, *options: str) -> str:
-    return shlex.join([*_base_command(root), "admin", "recover", project_id, *options])
+    return shlex.join([*_base_command(root), "admin", "rebind", project_id, *options])
 
 
 def _continue_command(root: Path, operation: RecoveryOperation) -> str:

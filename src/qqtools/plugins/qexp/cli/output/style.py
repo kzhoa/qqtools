@@ -23,9 +23,17 @@ _RICH_STYLE_BY_STATE: dict[str, str] = {
     "healthy": "green",
     "active": "green",
     "ready": "green",
+    "online": "green",
+    "enabled": "green",
+    "free": "green",
+    "converged": "green",
+    "current": "green",
+    "fresh": "green",
+    "ok": "green",
     "running": "cyan",
     "starting": "cyan",
     "claimed": "cyan",
+    "busy": "cyan",
     "queued": "yellow",
     "blocked": "yellow",
     "pending": "yellow",
@@ -35,6 +43,14 @@ _RICH_STYLE_BY_STATE: dict[str, str] = {
     "waiting_ack": "yellow",
     "orphaned": "yellow",
     "stale": "yellow",
+    "disabled": "yellow",
+    "stopped": "yellow",
+    "partial": "yellow",
+    "incomplete": "yellow",
+    "uninitialized": "yellow",
+    "retrying": "yellow",
+    "progressing": "yellow",
+    "skipped": "yellow",
     "failed": "red",
     "degraded": "red",
     "cancelled": "red",
@@ -43,6 +59,16 @@ _RICH_STYLE_BY_STATE: dict[str, str] = {
     "unavailable": "red",
     "inaccessible": "red",
     "rejected": "red",
+    "expired": "red",
+    "conflict": "red",
+    "conflicting": "red",
+    "unverified": "red",
+    "stalled": "red",
+    "exceeded": "red",
+    "revoked": "red",
+    "invalid": "red",
+    "missing": "red",
+    "idle": "dim",
 }
 
 _ANSI_BY_RICH_STYLE: dict[str, str] = {
@@ -54,7 +80,17 @@ _ANSI_BY_RICH_STYLE: dict[str, str] = {
 }
 
 _STATE_LABELS = ("State:", "Attempt phase:", "Phase:")
-_DIM_PREFIXES = ("Next:", "Continue with:", "Details:", "Diagnostics:", "Stop reason:", "Report age:")
+_DIM_PREFIXES = (
+    "Next:",
+    "To retry:",
+    "To enable scheduling:",
+    "More:",
+    "Continue with:",
+    "Details:",
+    "Diagnostics:",
+    "Stop reason:",
+    "Report age:",
+)
 
 
 def should_use_color(
@@ -98,9 +134,29 @@ def style_bold(text: str, *, color: bool) -> str:
     return style_text(text, BOLD, color=color)
 
 
+def style_bold_state(text: str, state: str, *, color: bool) -> str:
+    """Style sanitized heading text with bold + semantic state ANSI color."""
+    if not color or not text:
+        return text
+    ansi_code = state_ansi(state)
+    if ansi_code is None:
+        return style_bold(text, color=True)
+    return f"{BOLD}{ansi_code}{text}{RESET}"
+
+
 def style_state(value: str, *, color: bool) -> str:
     """Style a sanitized state token with its semantic ANSI color."""
     return style_text(value, state_ansi(value), color=color)
+
+
+def style_warning(text: str, *, color: bool) -> str:
+    """Style sanitized warning text with yellow ANSI attributes."""
+    return style_text(text, YELLOW, color=color)
+
+
+def style_error(text: str, *, color: bool) -> str:
+    """Style sanitized error text with red ANSI attributes."""
+    return style_text(text, RED, color=color)
 
 
 def style_dim(text: str, *, color: bool) -> str:
@@ -125,15 +181,23 @@ def split_styled_segments(line: str) -> list[tuple[str, str | None]]:
         return [(line, "dim")]
     stripped = line.lstrip(" ")
     indent = line[: len(line) - len(stripped)]
+    if stripped.startswith("Warning: "):
+        return [(f"{indent}Warning:", "yellow"), (stripped[len("Warning:") :], None)]
     for prefix in _DIM_PREFIXES:
         if stripped == prefix or stripped.startswith(f"{prefix} "):
             return [(line, "dim")]
     for label in _STATE_LABELS:
         if stripped.startswith(f"{label} "):
-            value = stripped[len(label) + 1 :]
-            style_name = state_rich_style(value)
+            rest = stripped[len(label) :]
+            value_stripped = rest.lstrip(" ")
+            gap = rest[: len(rest) - len(value_stripped)]
+            style_name = state_rich_style(value_stripped)
             if style_name is not None:
-                return [(f"{indent}{label} ", None), (value, style_name)]
+                return [(f"{indent}{label}{gap}", None), (value_stripped, style_name)]
+            head, sep, tail = value_stripped.partition(" ")
+            head_style = state_rich_style(head)
+            if head_style is not None and sep:
+                return [(f"{indent}{label}{gap}", None), (head, head_style), (f"{sep}{tail}", None)]
     return [(line, None)]
 
 
@@ -156,9 +220,12 @@ def style_lines(text: str, *, color: bool) -> str:
 
 __all__ = [
     "style_bold",
+    "style_bold_state",
     "style_dim",
+    "style_error",
     "style_lines",
     "style_state",
+    "style_warning",
     "BOLD",
     "CYAN",
     "DIM",

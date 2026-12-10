@@ -29,7 +29,7 @@ def _registered_project(
 ) -> tuple[Path, Path, dict]:
     runtime_root = tmp_path / "machine"
     project_root = tmp_path / "project"
-    assert main(_args(runtime_root, "init", "--machine", "gpu-1", "--format=json")) == 0
+    assert main(_args(runtime_root, "agent", "init", "--machine", "gpu-1", "--format=json")) == 0
     capsys.readouterr()
     assert main(_args(runtime_root, "project", "init", str(project_root), "--format=json")) == 0
     capsys.readouterr()

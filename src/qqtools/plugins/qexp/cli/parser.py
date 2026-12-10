@@ -21,22 +21,16 @@ def _parse_log_size(value: str) -> int:
 
 _ORDINARY_COMMANDS = frozenset(
     {
-        "status",
         "task",
         "group",
         "machine",
         "agent",
-        "notifications",
-        "config",
         "admin",
-        "submit",
-        "resolve",
         "up",
         "down",
         "doctor",
         "ps",
         "history",
-        "top",
         "run",
         "logs",
         "attach",
@@ -50,13 +44,12 @@ _ORDINARY_COMMANDS = frozenset(
         "notify",
     }
 )
-_PORCELAIN_COMMANDS_ORDER = (
+_EVERYDAY_COMMANDS_ORDER = (
     "up",
     "down",
     "doctor",
     "ps",
     "history",
-    "top",
     "run",
     "logs",
     "attach",
@@ -70,18 +63,12 @@ _PORCELAIN_COMMANDS_ORDER = (
     "notify",
     "use",
 )
-_PLUMBING_COMMANDS_ORDER = (
-    "init",
+_MANAGEMENT_COMMANDS_ORDER = (
     "project",
-    "submit",
-    "status",
     "task",
     "group",
     "machine",
     "agent",
-    "notifications",
-    "config",
-    "resolve",
 )
 _ADMIN_COMMANDS_ORDER = ("admin",)
 _EXPERT_GLOBAL_DESTS = frozenset({"expect_machine", "runtime_root", "machine_runtime_root"})
@@ -171,7 +158,7 @@ class _HelpAllAction(argparse.Action):
 
 
 class _RootQexpArgumentParser(_QexpArgumentParser):
-    """Root parser rendering Porcelain, Plumbing, and Admin commands in distinct help sections."""
+    """Root parser rendering Everyday, Management, and Admin commands in distinct help sections."""
 
     def format_help(self, *, include_expert: bool = False) -> str:
         formatter = self._get_formatter()
@@ -193,9 +180,9 @@ class _RootQexpArgumentParser(_QexpArgumentParser):
                 formatter.end_section()
 
         for title, names in (
-            ("Everyday Commands (Porcelain)", _PORCELAIN_COMMANDS_ORDER),
-            ("Setup & Plumbing Commands (Plumbing)", _PLUMBING_COMMANDS_ORDER),
-            ("Admin & Recovery Commands (Admin)", _ADMIN_COMMANDS_ORDER),
+            ("Everyday Commands", _EVERYDAY_COMMANDS_ORDER),
+            ("Management Commands", _MANAGEMENT_COMMANDS_ORDER),
+            ("Admin & Recovery Commands", _ADMIN_COMMANDS_ORDER),
         ):
             rows = [(name, _TOP_LEVEL_HELP[name]) for name in names]
             if not rows:
@@ -312,8 +299,6 @@ def _split_run_argv(argv: list[str]) -> tuple[list[str], list[str]]:
 def _cli_arguments(argv: list[str]) -> list[str]:
     """Exclude the submitted application's argv from qexp option handling."""
     index = _root_command_index(argv)
-    if argv[index : index + 1] == ["submit"] and "--" in argv[index + 1 :]:
-        return argv[: argv.index("--", index + 1)]
     if argv[index : index + 1] == ["run"]:
         prefix, _ = _split_run_argv(argv)
         return prefix
@@ -370,7 +355,7 @@ def _setup_machine_assertion_error(args: argparse.Namespace) -> str | None:
     if handler not in _SETUP_HANDLERS:
         return None
     if handler == "init":
-        return "qexp init accepts --machine NAME as setup naming; identity assertions are not valid here."
+        return "qexp agent init accepts --machine NAME as setup naming; identity assertions are not valid here."
     if handler == "project_register":
         return (
             "qexp project register always uses this machine's name (see `qexp agent name`); identity assertions "
@@ -382,19 +367,16 @@ def _setup_machine_assertion_error(args: argparse.Namespace) -> str | None:
 
 
 def _wait_arguments(argv: list[str]) -> list[str] | None:
-    resource = _root_command_index(argv)
-    if argv[resource : resource + 1] != ["task"]:
-        return None
-    action = _root_command_index(argv, resource + 1)
-    if argv[action : action + 1] == ["wait"]:
-        return argv[action + 1 :]
+    index = _root_command_index(argv)
+    if argv[index : index + 1] == ["wait"]:
+        return argv[index + 1 :]
     return None
 
 
 def _submission_raw_prefix(argv: list[str]) -> list[str]:
-    """Return submit options before the literal command separator."""
+    """Return run options before the literal command separator or command positional."""
     index = _root_command_index(argv)
-    if argv[index : index + 1] != ["submit"]:
+    if argv[index : index + 1] != ["run"]:
         return []
     return _cli_arguments(argv)[index + 1 :]
 
@@ -415,7 +397,7 @@ def parse_error_mode(argv: list[str]) -> Iterator[None]:
     error_type = None
     if _is_json_argv(argv):
         index = _root_command_index(argv)
-        error_type = _SubmissionParseError if argv[index : index + 1] == ["submit"] else _JsonParseError
+        error_type = _SubmissionParseError if argv[index : index + 1] == ["run"] else _JsonParseError
     token = _PARSE_ERROR_TYPE.set(error_type)
     try:
         yield
@@ -483,7 +465,7 @@ def _add_common_options(parser: argparse.ArgumentParser, *, include_format: bool
     # Foreground debugging intentionally has no finite structured result.
     # Keep the option absent even when this recursive helper visits the leaf.
     path = parser.prog.rsplit(" ", 2)[-2:]
-    is_nonfinite_leaf = path in (["agent", "run"], ["qexp", "top"], ["qexp", "logs"], ["qexp", "attach"])
+    is_nonfinite_leaf = path in (["agent", "run"], ["qexp", "logs"], ["qexp", "attach"])
     if include_format and not is_nonfinite_leaf:
         _add_output_format(parser)
     for action in parser._actions:
@@ -551,7 +533,6 @@ _TOP_LEVEL_HELP: dict[str, str] = {
     "doctor": "Diagnose one Project and its local lifecycle.",
     "ps": "Show a one-screen summary of GPUs, CPUs, and active Tasks.",
     "history": "Show completed Tasks in this Project, newest first.",
-    "top": "Live-refresh the machine and Project overview.",
     "run": "Submit a command or manifest with inferred defaults.",
     "logs": "View or stream logs for @last or a target Task.",
     "attach": "Join a Task observer pane read-only without affecting training.",
@@ -564,18 +545,12 @@ _TOP_LEVEL_HELP: dict[str, str] = {
     "cpus": "View or set CPU slot capacity on this machine.",
     "notify": "Configure Feishu notifications (global default or Project scope).",
     "use": "Save or inspect fallback Project context without initialization.",
-    "init": "Initialize or replace the machine runtime.",
-    "project": "Create shared Projects and manage local enrollment.",
-    "submit": "Submit one Task using the verified local identity.",
-    "status": "Show a bounded Project overview and next actions.",
-    "task": "Inspect and operate on Tasks in the selected Project.",
+    "project": "Create shared Projects, inspect status, configure Project policy, and manage enrollment.",
+    "task": "List Tasks and manage dependencies or spillover availability.",
     "group": "Inspect Groups and control admission, dispatch, and workers.",
     "machine": "Inspect declared Project machines.",
-    "agent": "Manage the local machine agent and its global resources.",
-    "notifications": "Set up, inspect, test, and maintain Feishu notifications.",
-    "config": "Inspect or set typed Project configuration.",
-    "resolve": "Resolve the active machine, Project, and optional target.",
-    "admin": "Run bounded Project maintenance and machine upgrade operations.",
+    "agent": "Initialize and manage the local machine agent.",
+    "admin": "Run Project metadata diagnostics, recovery, and upgrade operations.",
 }
 
 
@@ -584,7 +559,7 @@ def _make_root_parser() -> _RootQexpArgumentParser:
         prog="qexp",
         description="Manage and monitor GPU/CPU experiment queues across projects.",
         epilog=(
-            "Quick start: qexp init --machine NAME -> qexp project init PATH -> "
+            "Quick start: qexp agent init --machine NAME -> qexp project init PATH -> "
             "qexp project register PATH -> qexp run -- <command>. "
             "qexp use only saves local CLI context. Run `qexp help options` or `qexp --help-all` for expert global options."
         ),
@@ -597,7 +572,7 @@ def _make_root_parser() -> _RootQexpArgumentParser:
         "--expect-machine",
         metavar="NAME",
         help=(
-            "Verify the local machine as an identity assertion for ordinary commands "
+            "Verify the local identity as an identity assertion for ordinary commands "
             "(use --home-machine for task placement; does not remotely start an agent)."
         ),
     )

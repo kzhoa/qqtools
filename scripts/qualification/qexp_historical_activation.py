@@ -452,7 +452,7 @@ atomic_replace(path, value)
                                 machine,
                                 "--project",
                                 project,
-                                "submit",
+                                "run",
                                 "--no-activate",
                                 "--format=json",
                                 "--",
@@ -470,7 +470,7 @@ atomic_replace(path, value)
                     run(*recover)
                     finish_bridge()
                     result["unavailable_log"] = "rejected_without_project_changes_then_restored"
-                submitted = post_run("submit", "--no-activate", "--", "true")
+                submitted = post_run("run", "--no-activate", "--", "true")
                 assert submitted["outcome"] == "committed", submitted
                 post_status = post_run("admin", "check")
                 repair_history = deque(maxlen=24)
@@ -658,7 +658,7 @@ def exercise_live_rollout(source: Path, candidate: Path, root: Path, *, post_bri
             }
 
         before = project_snapshot()
-        for operation in (["submit", "--no-activate", "--", "true"], ["admin", "upgrade", "advance"]):
+        for operation in (["run", "--no-activate", "--", "true"], ["admin", "upgrade", "advance"]):
             rejected = subprocess.run(
                 [post_bridge, "--machine-runtime-root", machine, "--project", project, "--format=json", *operation],
                 env=env,
@@ -832,7 +832,7 @@ except RuntimeError as exc:
         result = {"source": "1.3.34", "attempt_id": after["attempt_id"], "launches": 1, "phase": after["phase"]}
         if post_bridge is not None:
             post_submit = command(
-                post_bridge, "--project", project, "submit", "--no-activate", "--format=json", "--", "true"
+                post_bridge, "--project", project, "run", "--no-activate", "--format=json", "--", "true"
             )
             assert post_submit["outcome"] == "committed"
             logs = subprocess.run(

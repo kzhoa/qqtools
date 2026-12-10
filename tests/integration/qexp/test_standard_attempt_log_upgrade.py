@@ -161,7 +161,7 @@ def test_current_log_incident_keeps_diagnostics_and_cancel_available_but_freezes
         "--machine-runtime-root",
         str(runtime.root),
     ]
-    assert main([*common, "submit", "--no-activate", "--format=json", "--", "true"]) != 0
+    assert main([*common, "run", "--no-activate", "--format=json", "--", "true"]) != 0
     rejected = json.loads(capsys.readouterr().out)
     assert rejected["task_ids"] == []
     message = rejected["error"]["message"]
@@ -182,9 +182,9 @@ def test_current_log_incident_keeps_diagnostics_and_cancel_available_but_freezes
     assert claim_task(cfg, queued.task_id, [0], reservation_runtime_root=runtime.root) is None
     assert load_task(cfg, queued.task_id).claim_control["active_claim"] is None
 
-    assert main([*common, "task", "cancel", running.task_id, "--format=json"]) == 0
+    assert main([*common, "cancel", "--yes", running.task_id, "--format=json"]) == 0
     cancelled = json.loads(capsys.readouterr().out)
-    assert cancelled["outcome"] == "waiting_ack"
+    assert cancelled["accepted"] == [{"task_id": running.task_id, "reason": "cancellation_requested"}]
     assert load_task(cfg, running.task_id).control["terminate_running"] is True
 
 

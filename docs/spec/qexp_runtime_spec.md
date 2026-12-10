@@ -372,7 +372,7 @@ to allocate a new generation rather than reuse the generation being retired.
 After shared terminal truth commits, the agent consumes the corresponding process,
 registration, observation, launch-intent, and completed termination records. Successful removal
 deletes the binding's disposable project runtime partition before removing the registry entry.
-`qexp init --machine NAME` publishes a new runtime generation only after a versioned replacement
+`qexp agent init --machine NAME` publishes a new runtime generation only after a versioned replacement
 transaction has recorded the reset policy, staged configuration/inventory, old/new IDs, archive,
 and obligation summary. Existing-generation evidence is moved into an immutable archive and never
 supervised by the new generation. The current-generation pointer is the atomic publication boundary;
@@ -1210,7 +1210,7 @@ Required fields include:
 In shared mode, machine identity is explicit:
 
 ```bash
-qexp init --machine gpu2a
+qexp agent init --machine gpu2a
 qexp project register /path/to/project
 ```
 
@@ -2738,7 +2738,7 @@ count rather than emitted once per cycle.
 
 ### 10.1 Common Submission Pipeline
 
-Command and file inputs to `qexp submit` normalize into the same `TaskSpec` plus the separate
+Command and file inputs to `qexp run` normalize into the same `TaskSpec` plus the separate
 durable Task-observation choice owned by their Submission Operation. Both modes use Submission
 Operation commit; command input is an operation containing one Task. This prevents a separate
 single-Task crash protocol from drifting away from file-input correctness.
@@ -3457,7 +3457,7 @@ Task payloads or discarding the last recovery locator.
 
 ### 11.4 Single Task Cancellation
 
-`qexp task cancel <task-id>` acquires Group then Task lock for a grouped Task, or only the
+`qexp cancel <task-id>` acquires Group then Task lock for a grouped Task, or only the
 Task lock for an ungrouped Task.
 
 Behavior:
@@ -4257,7 +4257,7 @@ an obsolete process.
 
 ## 16. Retry Protocol
 
-`qexp task retry <task-id>` is accepted only when no active claim exists and either:
+`qexp retry <task-id>` is accepted only when no active claim exists and either:
 
 - the Task projection and current Attempt are both `failed`; or
 - the Task projection is `blocked` and the current Attempt is `orphaned`.
@@ -4305,7 +4305,7 @@ command requires no additional duplicate-risk acknowledgement flag. The retired
 retry and `qexp group retry` never
 select blocked or orphaned work.
 
-`qexp task retry <task-id> --supersede-attempt <attempt-id>` is the explicit active-owner
+`qexp retry <task-id> --supersede-attempt <attempt-id>` is the explicit active-owner
 transition. Under Group then Task locks it requires the exact current `holder_bound` Attempt in
 `starting` or `running`, no applicable stop/cleanup conflict, and unchanged Task revision, token,
 machine, launch, and reservation identity. One Task replacement records an
@@ -4447,7 +4447,7 @@ not prevent startup: only the discovered intersection is visible, and a durable
 `configured_gpu_ids_not_discovered` warning reports the revision, sets, and repair commands. A
 discovery failure reports validation unavailable without classifying every configured ID as
 missing. Warning emission is deduplicated by policy revision and discovery fingerprint, while
-status and `agent config gpus show` retain the current warning until the mismatch clears.
+status and `gpus` retain the current warning until the mismatch clears.
 
 Initial reconciliation is a monotonic startup barrier for one exact registry revision and binding
 generation. The barrier is published only after the bounded local sweep is complete and its typed

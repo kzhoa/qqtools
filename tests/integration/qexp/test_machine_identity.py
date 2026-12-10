@@ -25,7 +25,7 @@ def _snapshot(root: Path) -> dict[str, bytes | None]:
 
 def test_fresh_runtime_advises_init_without_creating_files(tmp_path: Path) -> None:
     runtime = MachineRuntime(tmp_path / "machine")
-    with pytest.raises(MachineRuntimeUninitializedError, match="qexp init --machine NAME"):
+    with pytest.raises(MachineRuntimeUninitializedError, match="qexp agent init --machine NAME"):
         runtime.require_initialized()
     assert not runtime.root.exists()
     initialize_machine(runtime, "gpu-1")
@@ -43,7 +43,7 @@ def test_init_human_guides_fresh_setup_without_enrolling(tmp_path, monkeypatch, 
         initialize_project(project)
     before = _snapshot(project)
 
-    assert main(["--machine-runtime-root", str(runtime.root), "init", "--machine", "gpu-1"]) == 0
+    assert main(["--machine-runtime-root", str(runtime.root), "agent", "init", "--machine", "gpu-1"]) == 0
 
     output = capsys.readouterr().out
     assert "initialized" in output.splitlines()[0].lower()
@@ -69,7 +69,7 @@ def test_init_refusal_reports_runtime_and_keeps_replacement_explicit(tmp_path, c
     initialize_machine(runtime, "original")
     before = _snapshot(runtime.root)
 
-    assert main(["--machine-runtime-root", str(runtime.root), "init", "--machine", "replacement"]) == 2
+    assert main(["--machine-runtime-root", str(runtime.root), "agent", "init", "--machine", "replacement"]) == 2
 
     captured = capsys.readouterr()
     assert str(runtime.root) in captured.err
@@ -85,7 +85,9 @@ def test_init_reports_scoped_inspection_for_missing_identity_with_residue(tmp_pa
     runtime.paths["identity"].unlink()
     before = _snapshot(runtime.root)
 
-    assert main(["--machine-runtime-root", str(runtime.root), "init", "--machine", "replacement", "--yes"]) == 1
+    assert (
+        main(["--machine-runtime-root", str(runtime.root), "agent", "init", "--machine", "replacement", "--yes"]) == 1
+    )
 
     captured = capsys.readouterr()
     assert "existing runtime data" in captured.err
@@ -150,12 +152,12 @@ def test_missing_identity_with_evidence_blocks_operations_and_initialization(
         runtime.require_initialized()
     with pytest.raises(MachineRuntimeIdentityError, match="existing runtime data"):
         initialize_machine(runtime, "gpu-1", confirmed=True)
-    for command in (["init", "--machine", "gpu-1", "--yes"], ["agent", "name"], ["project", "list"]):
+    for command in (["agent", "init", "--machine", "gpu-1", "--yes"], ["agent", "name"], ["project", "list"]):
         assert main(["--machine-runtime-root", str(runtime.root), *command, "--format=json"]) == 1
         error = json.loads(capsys.readouterr().out)["error"]
         assert "existing runtime data" in error["message"]
         assert "qexp admin check --identity" in error["message"]
-        assert "qexp init" not in error["message"]
+        assert "qexp agent init" not in error["message"]
         assert _snapshot(runtime.root) == before
 
 
@@ -178,7 +180,7 @@ def test_unreadable_identity_reports_access_failure_without_mutation(
         for action in (runtime.require_initialized, lambda: initialize_machine(runtime, "gpu-1", confirmed=True)):
             with pytest.raises(MachineRuntimeIdentityError, match="unreadable") as captured:
                 action()
-            assert "qexp init" not in str(captured.value)
+            assert "qexp agent init" not in str(captured.value)
             assert "access permissions" in str(captured.value)
             assert "qexp admin check --identity" in str(captured.value)
     assert _snapshot(runtime.root) == before
@@ -221,13 +223,13 @@ def test_cli_renders_corrupt_identity_as_operational_error(
     initialize_machine(runtime, "gpu-1")
     runtime.paths["identity"].write_text("{", encoding="utf-8")
     before = _snapshot(runtime.root)
-    for command in (["init", "--machine", "gpu-1"], ["agent", "name"], ["agent", "start"]):
+    for command in (["agent", "init", "--machine", "gpu-1"], ["agent", "name"], ["agent", "start"]):
         assert main(["--machine-runtime-root", str(runtime.root), *command, "--format", output_format]) == 1
         output = capsys.readouterr()
         message = json.loads(output.out)["error"]["message"] if output_format == "json" else output.err
         assert "malformed" in message
         assert str(runtime.paths["identity"]) in message
-        assert "qexp init" not in message
+        assert "qexp agent init" not in message
         assert _snapshot(runtime.root) == before
 
 

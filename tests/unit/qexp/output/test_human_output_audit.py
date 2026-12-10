@@ -55,7 +55,7 @@ def test_binding_summary_and_scoped_guidance(columns, state, eligible, line, act
     assert "bound as g2" in human
     assert line in human
     assert "hidden-" not in human and "offline" not in human
-    assert "Next: qexp project binding '/shared/my project' --json" in human
+    assert "Next: qexp admin binding '/shared/my project' --json" in human
     assert ("Next: qexp up '/shared/my project' --yes" in human) == (action == "up")
     assert ("Next: qexp ps -p '/shared/my project'" in human) == (action == "ps -p")
     if state == "runtime_mismatch":
@@ -206,7 +206,7 @@ def test_resource_views_are_concise_when_redirected(columns, monkeypatch, tmp_pa
     monkeypatch.delenv("QEXP_MACHINE_RUNTIME_ROOT", raising=False)
     monkeypatch.chdir(tmp_path)
     runtime = tmp_path / ".qqtools" / "qexp-machine"
-    assert main(["--machine-runtime-root", str(runtime), "init", "--machine", "g3"]) == 0
+    assert main(["--machine-runtime-root", str(runtime), "agent", "init", "--machine", "g3"]) == 0
     initialized = capsys.readouterr()
     assert "Next: qexp project init ." in initialized.out and "--machine-runtime-root" not in initialized.out
 
@@ -246,10 +246,10 @@ def test_resource_views_are_concise_when_redirected(columns, monkeypatch, tmp_pa
     assert "GPU IDs must be" in capsys.readouterr().err
     assert main(["cpus", "-1"]) == 2
     assert "non-negative integer" in capsys.readouterr().err
-    assert main(["init", "--machine", "new-name"]) == 2
+    assert main(["agent", "init", "--machine", "new-name"]) == 2
     failure = capsys.readouterr()
     assert "requires --yes" in failure.err and "MachineRuntime root:" not in failure.err
-    assert main(["init", "--machine", "new-name", "--json"]) == 1
+    assert main(["agent", "init", "--machine", "new-name", "--json"]) == 1
     failure = capsys.readouterr()
     assert "MachineRuntime root:" in (failure.out + failure.err)
 
@@ -305,7 +305,7 @@ def test_project_repair_guidance_uses_the_slice_outcome(columns, outcome):
     assert human.startswith(f"Repair {outcome} for /shared/proj (2 repair actions")
     assert "hidden" not in human
     if outcome == "complete":
-        assert "Next: qexp status -p /shared/proj" in human
+        assert "Next: qexp project status -p /shared/proj" in human
     elif outcome == "partial":
         assert "remaining work in the next slice" in human
         assert "Next: qexp admin repair --project /shared/proj --max-work-items 1" in human

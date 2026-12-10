@@ -37,7 +37,7 @@ def test_c_retry_after_failed_attempt_loses_log(tmp_path, monkeypatch):
     journey = Journey("run", "ps", "why", "logs", "retry", "history")
     try:
         for args in (
-            ["init", "--machine", "g2"],
+            ["agent", "init", "--machine", "g2"],
             ["project", "init", "."],
             ["project", "register", "."],
             ["cpus", "1"],

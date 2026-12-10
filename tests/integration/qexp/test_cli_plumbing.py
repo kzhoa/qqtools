@@ -116,7 +116,7 @@ def _submit_task(
     group: str | None = None,
 ) -> dict[str, Any]:
     argv = [
-        "submit",
+        "run",
         "--project",
         str(project_root),
         "--no-activate",
@@ -171,45 +171,12 @@ def _write_attempt(
     return attempt
 
 
-def test_resolve_reports_missing_runtime_and_project_context(
+def test_index_tree_prefix_candidates_and_retired_commands(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    workspace = _setup_cli_workspace(tmp_path, monkeypatch, with_project=False)
-
-    code, payload, _ = _run_json(["resolve"], capsys)
-    assert code == 0
-    assert payload["machine_runtime"]["initialized"] is False
-    assert payload["machine_runtime"]["machine_runtime_root"] == str(workspace["runtime_root"])
-    assert payload["project"] is None
-    assert payload["target"] is None
-
-    human_exit_code, human_out, _ = _run_cli(["resolve"], capsys)
-    assert human_exit_code == 0
-    assert "MachineRuntime" in human_out
-    assert "uninitialized" in human_out
-
-    missing_exit_code, missing_payload, _ = _run_json(["resolve", "t_missing"], capsys)
-    assert missing_exit_code == 2
-    assert "Project is required" in missing_payload["error"]["message"]
-
-
-def test_resolve_distinguishes_unique_and_ambiguous_task_selectors(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    workspace = _setup_cli_workspace(tmp_path, monkeypatch, with_project=True)
-    cfg = workspace["cfg"]
-    project_root = workspace["project_root"]
-
-    ids = iter(["aaaaaaaaaaa1", "bbbbbbbbbbb1", "bbbbbbbbbbb2", "ccccccccccc1", *(f"dddd{n:08d}" for n in range(22))])
-    monkeypatch.setattr("qqtools.plugins.qexp.runtime.submission_plan.new_task_id", lambda: next(ids))
-    _submit_task(project_root, capsys, name="train_alpha")
-    _submit_task(project_root, capsys, name="shared_name")
-    _submit_task(project_root, capsys, name="shared_name")
-    _submit_task(project_root, capsys, name="eval_solo")
+    _setup_cli_workspace(tmp_path, monkeypatch, with_project=False)
 
     # Direct subtree pagination proof past max_candidates boundary on IndexTree.
     tree = IndexTree(tmp_path / "pfx-tree")
@@ -220,64 +187,41 @@ def test_resolve_distinguishes_unique_and_ambiguous_task_selectors(
     assert bounded.keys == ("pfx_a_1", "pfx_a_2")
     assert bounded.exhausted is False
 
-    # Populate sibling subtree leaves via CLI resolve truncation (>20 prefix matches).
-    for _ in range(22):
-        _submit_task(project_root, capsys)
-
-    code, payload, _ = _run_json(["resolve", "aaaaaaaaaaa1", "--project", str(project_root)], capsys)
-    assert code == 0
-    assert payload["machine_runtime"]["initialized"] is True
-    assert payload["machine_runtime"]["machine_name"] == "g1"
-    assert payload["project"]["project_id"] == project_id(cfg.shared_root)
-    assert payload["target"] == {
-        "query": "aaaaaaaaaaa1",
-        "status": "resolved",
-        "match_kind": "exact_id",
-        "task_id": "aaaaaaaaaaa1",
-        "candidates": ["aaaaaaaaaaa1"],
-        "complete": True,
-    }
-
-    prefix_exit_code, prefix_result, _ = _run_json(["resolve", "aaaa", "--project", str(project_root)], capsys)
-    assert prefix_exit_code == 0
-    assert prefix_result["target"]["status"] == "resolved"
-    assert prefix_result["target"]["match_kind"] == "unique_prefix"
-    assert prefix_result["target"]["task_id"] == "aaaaaaaaaaa1"
-
-    ambiguous_exit_code, ambiguous_result, _ = _run_json(["resolve", "bbbb", "--project", str(project_root)], capsys)
-    assert ambiguous_exit_code == 2
-    assert ambiguous_result["target"]["status"] == "ambiguous"
-    assert ambiguous_result["target"]["candidates"] == ["bbbbbbbbbbb1", "bbbbbbbbbbb2"]
-    assert ambiguous_result["target"]["complete"] is True
-
-    bulk_exit_code, bulk_payload, _ = _run_json(["resolve", "dddd", "--project", str(project_root)], capsys)
-    assert bulk_exit_code == 2
-    assert bulk_payload["target"]["status"] == "ambiguous"
-    assert len(bulk_payload["target"]["candidates"]) == 20
-    assert bulk_payload["target"]["complete"] is False
-
-    name_exit_code, name_payload, _ = _run_json(["resolve", "eval_solo", "--project", str(project_root)], capsys)
-    assert name_exit_code == 0
-    assert name_payload["target"]["match_kind"] == "exact_name"
-    assert name_payload["target"]["task_id"] == "ccccccccccc1"
-
-    human_exit_code, human_out, _ = _run_cli(["resolve", "eval_solo", "--project", str(project_root)], capsys)
-    assert human_exit_code == 0
-    assert "Target" in human_out
-    assert "ccccccccccc1" in human_out
-
-    missing_exit_code, missing_payload, _ = _run_json(
-        ["resolve", "no_such_task", "--project", str(project_root)], capsys
-    )
-    assert missing_exit_code == 1
-    assert missing_payload["target"]["status"] == "not_found"
+    for retired in (
+        ["resolve"],
+        ["top"],
+        ["notifications", "show"],
+        ["submit", "--", "true"],
+        ["status"],
+        ["config", "show"],
+        ["init", "--machine", "g1"],
+        ["project", "binding"],
+        ["admin", "ready", "inspect"],
+        ["admin", "operation", "show", "op-1"],
+        ["admin", "machine", "retire", "g1"],
+        ["admin", "recover", "project-1"],
+        ["admin", "recover-prelaunch", "task-1"],
+        ["task", "show", "task-1"],
+        ["task", "cancel", "task-1"],
+        ["task", "retry", "task-1"],
+        ["task", "wait", "task-1"],
+        ["task", "log-read", "task-1"],
+        ["task", "attempts", "task-1"],
+        ["task", "attempt", "show", "task-1", "1"],
+        ["agent", "config", "gpus"],
+        ["agent", "config", "cpu"],
+    ):
+        with pytest.raises(SystemExit) as exc:
+            main(retired)
+        assert exc.value.code == 2, retired
+        capsys.readouterr()
 
 
 @pytest.mark.parametrize("task_id", ["..", "not/a/task"])
 def test_attempt_inspection_rejects_path_components(tmp_path, monkeypatch, capsys, task_id):
     workspace = _setup_cli_workspace(tmp_path, monkeypatch)
-    for command in (["attempts", task_id], ["attempt", "show", task_id, "1"], ["log-read", task_id]):
-        code, result, _ = _run_json(["task", *command, "-p", str(workspace["project_root"])], capsys)
+    for command in (["attempts", task_id], ["attempts", task_id, "1"], ["log", task_id]):
+        code, result, _ = _run_json(["admin", *command, "-p", str(workspace["project_root"])], capsys)
         assert code == 2
         assert "task_id" in result["error"]["message"]
 
@@ -302,7 +246,7 @@ def test_attempts_page_in_numeric_order_and_show_reads_only_selected_attempt(
     attempt_path(cfg.shared_root, task_id, 1).write_text("{corrupt-json", encoding="utf-8")
 
     show_exit_code, show_payload, _ = _run_json(
-        ["task", "attempt", "show", task_id, "10", "--project", str(project_root)],
+        ["admin", "attempts", task_id, "10", "--project", str(project_root)],
         capsys,
     )
     assert show_exit_code == 0
@@ -312,7 +256,7 @@ def test_attempts_page_in_numeric_order_and_show_reads_only_selected_attempt(
     assert show_payload["task_id"] == task_id
 
     show_human_exit_code, show_human, _ = _run_cli(
-        ["task", "attempt", "show", task_id, "10", "--project", str(project_root)],
+        ["admin", "attempts", task_id, "10", "--project", str(project_root)],
         capsys,
     )
     assert show_human_exit_code == 0
@@ -331,7 +275,7 @@ def test_attempts_page_in_numeric_order_and_show_reads_only_selected_attempt(
     # Restore valid JSON for #1 and check numeric ordering across #1..#10 plus cursor paging.
     _write_attempt(cfg, task_id, 1)
     first_page_exit_code, first_page, _ = _run_json(
-        ["task", "attempts", task_id, "--limit", "2", "--project", str(project_root)],
+        ["admin", "attempts", task_id, "--limit", "2", "--project", str(project_root)],
         capsys,
     )
     assert first_page_exit_code == 0
@@ -342,7 +286,7 @@ def test_attempts_page_in_numeric_order_and_show_reads_only_selected_attempt(
 
     second_page_exit_code, second_page, _ = _run_json(
         [
-            "task",
+            "admin",
             "attempts",
             task_id,
             "--limit",
@@ -358,12 +302,12 @@ def test_attempts_page_in_numeric_order_and_show_reads_only_selected_attempt(
     assert [item["attempt_number"] for item in second_page["items"]] == [3, 4]
 
     # Collect full list of 10 to verify numeric order (#1 .. #10, not #1, #10, #2).
-    all_exit_code, all_payload, _ = _run_json(["task", "attempts", task_id, "--project", str(project_root)], capsys)
+    all_exit_code, all_payload, _ = _run_json(["admin", "attempts", task_id, "--project", str(project_root)], capsys)
     assert all_exit_code == 0
     assert [item["attempt_number"] for item in all_payload["items"]] == list(range(1, 11))
 
     human_exit_code, attempts_human, _ = _run_cli(
-        ["task", "attempts", task_id, "--limit", "2", "--project", str(project_root)],
+        ["admin", "attempts", task_id, "--limit", "2", "--project", str(project_root)],
         capsys,
     )
     assert human_exit_code == 0
@@ -371,9 +315,9 @@ def test_attempts_page_in_numeric_order_and_show_reads_only_selected_attempt(
     continuation = attempts_human.partition("Continue with:")[2].strip()
     _assert_cli_command_parses(continuation)
     show_cmds = [
-        line[line.index("qexp task attempt show ") :].strip()
+        line[line.index("qexp admin attempts ") :].strip()
         for line in attempts_human.splitlines()
-        if "qexp task attempt show " in line
+        if line.startswith("Next:") and "qexp admin attempts " in line
     ]
     assert len(show_cmds) == 1
     assert f"Next: {show_cmds[0]}" in attempts_human
@@ -381,14 +325,14 @@ def test_attempts_page_in_numeric_order_and_show_reads_only_selected_attempt(
         _assert_cli_command_parses(cmd)
 
     # Usage & missing errors.
-    zero_exit_code, _, _ = _run_json(["task", "attempt", "show", task_id, "0", "--project", str(project_root)], capsys)
+    zero_exit_code, _, _ = _run_json(["admin", "attempts", task_id, "0", "--project", str(project_root)], capsys)
     assert zero_exit_code == 2
     with pytest.raises(SystemExit) as exc_info:
-        main(["task", "attempt", "show", task_id, "abc", "--project", str(project_root)])
+        main(["admin", "attempts", task_id, "abc", "--project", str(project_root)])
     assert exc_info.value.code == 2
 
     missing_exit_code, miss_payload, _ = _run_json(
-        ["task", "attempt", "show", task_id, "99", "--project", str(project_root)],
+        ["admin", "attempts", task_id, "99", "--project", str(project_root)],
         capsys,
     )
     assert missing_exit_code == 1
@@ -530,10 +474,10 @@ def test_ready_inspect_requires_a_project_and_reports_index_health(
     cfg = workspace["cfg"]
     project_root = workspace["project_root"]
 
-    # Even with active `qexp use --project`, admin ready inspect must require explicit `--project PATH`.
+    # Even with active `qexp use --project`, admin ready must require explicit `--project PATH`.
     use_exit_code, _, _ = _run_cli(["use", "--project", str(project_root)], capsys)
     assert use_exit_code == 0
-    missing_exit_code, missing_payload, _ = _run_json(["admin", "ready", "inspect"], capsys)
+    missing_exit_code, missing_payload, _ = _run_json(["admin", "ready"], capsys)
     assert missing_exit_code == 2
     assert "--project PATH" in missing_payload["error"]["message"]
 
@@ -555,7 +499,7 @@ def test_ready_inspect_requires_a_project_and_reports_index_health(
         )
 
     ok_exit_code, payload, _ = _run_json(
-        ["admin", "ready", "inspect", "--project", str(project_root), "--limit", "1"],
+        ["admin", "ready", "--project", str(project_root), "--limit", "1"],
         capsys,
     )
     assert ok_exit_code == 0
@@ -574,13 +518,11 @@ def test_ready_inspect_requires_a_project_and_reports_index_health(
     )
     atomic_replace(proj_path, {**raw_proj, "primary_ready_index": {"state": "degraded", "completed_build_id": None}})
 
-    degraded_exit_code, degraded_index, _ = _run_json(
-        ["admin", "ready", "inspect", "--project", str(project_root)], capsys
-    )
+    degraded_exit_code, degraded_index, _ = _run_json(["admin", "ready", "--project", str(project_root)], capsys)
     assert degraded_exit_code == 0
     assert degraded_index["healthy"] is False
 
-    human_exit_code, human_out, _ = _run_cli(["admin", "ready", "inspect", "--project", str(project_root)], capsys)
+    human_exit_code, human_out, _ = _run_cli(["admin", "ready", "--project", str(project_root)], capsys)
     assert human_exit_code == 0
     assert "Ready Index" in human_out
     assert "Projections" in human_out
@@ -596,14 +538,12 @@ def test_project_binding_reports_registration_convergence(
     project_root = workspace["project_root"]
     runtime = workspace["runtime"]
 
-    converged_exit_code, converged_binding, _ = _run_json(
-        ["project", "binding", "--project", str(project_root)], capsys
-    )
+    converged_exit_code, converged_binding, _ = _run_json(["admin", "binding", "--project", str(project_root)], capsys)
     assert converged_exit_code == 0
     assert converged_binding["convergence"]["status"] == "converged"
     assert converged_binding["convergence"]["write_eligible"] is True
 
-    human_exit_code, human_out, _ = _run_cli(["project", "binding", str(project_root)], capsys)
+    human_exit_code, human_out, _ = _run_cli(["admin", "binding", str(project_root)], capsys)
     assert human_exit_code == 0
     assert "converged" in human_out
 
@@ -614,7 +554,7 @@ def test_project_binding_reports_registration_convergence(
 
     init_shared_root(unreg_proj / ".qexp", "g1", runtime_root=workspace["runtime_root"])
     unregistered_exit_code, unregistered_binding, _ = _run_json(
-        ["project", "binding", "--project", str(unreg_proj)], capsys
+        ["admin", "binding", "--project", str(unreg_proj)], capsys
     )
     assert unregistered_exit_code == 0
     assert unregistered_binding["convergence"]["status"] == "unregistered"
@@ -622,7 +562,7 @@ def test_project_binding_reports_registration_convergence(
 
     # Disabled binding.
     set_project_enablement(runtime, str(project_root), False)
-    disabled_exit_code, disabled_binding, _ = _run_json(["project", "binding", "--project", str(project_root)], capsys)
+    disabled_exit_code, disabled_binding, _ = _run_json(["admin", "binding", "--project", str(project_root)], capsys)
     assert disabled_exit_code == 0
     assert disabled_binding["convergence"]["status"] == "disabled"
     assert disabled_binding["convergence"]["write_eligible"] is False
@@ -634,9 +574,7 @@ def test_project_binding_reports_registration_convergence(
     reg_data = read_json(reg_file)
     reg_data["registration"]["generation"] = "mismatch-gen-999"
     atomic_replace(reg_file, reg_data)
-    mismatch_exit_code, mismatched_binding, _ = _run_json(
-        ["project", "binding", "--project", str(project_root)], capsys
-    )
+    mismatch_exit_code, mismatched_binding, _ = _run_json(["admin", "binding", "--project", str(project_root)], capsys)
     assert mismatch_exit_code == 0
     assert mismatched_binding["convergence"]["status"] == "generation_mismatch"
     assert mismatched_binding["convergence"]["write_eligible"] is False
@@ -663,7 +601,7 @@ def test_project_binding_fails_closed_for_shared_only_or_missing_inventory(
         runtime._save_registry(registry_revision + 1, [])
 
     inventory_only_exit_code, inventory_only, _ = _run_json(
-        ["project", "binding", "--project", str(project_root)], capsys
+        ["admin", "binding", "--project", str(project_root)], capsys
     )
     assert inventory_only_exit_code == 0
     assert inventory_only["local_registry"]["present"] is False
@@ -674,7 +612,7 @@ def test_project_binding_fails_closed_for_shared_only_or_missing_inventory(
     with runtime.inventory_guard():
         save_inventory_locked(runtime, inventory_revision + 1, [])
 
-    shared_only_exit_code, shared_only, _ = _run_json(["project", "binding", "--project", str(project_root)], capsys)
+    shared_only_exit_code, shared_only, _ = _run_json(["admin", "binding", "--project", str(project_root)], capsys)
     assert shared_only_exit_code == 0
     assert shared_only["local_registry"]["present"] is False
     assert shared_only["local_inventory"]["present"] is False
@@ -684,9 +622,7 @@ def test_project_binding_fails_closed_for_shared_only_or_missing_inventory(
     with runtime.registry_guard():
         runtime._save_registry(registry_revision + 2, [binding])
 
-    registry_only_exit_code, registry_only, _ = _run_json(
-        ["project", "binding", "--project", str(project_root)], capsys
-    )
+    registry_only_exit_code, registry_only, _ = _run_json(["admin", "binding", "--project", str(project_root)], capsys)
     assert registry_only_exit_code == 0
     assert registry_only["local_registry"]["present"] is True
     assert registry_only["local_inventory"]["present"] is False
@@ -709,7 +645,7 @@ def test_project_binding_does_not_treat_expired_registration_as_write_eligible(
     registration_document["registration"]["eligibility_expires_at"] = "2000-01-01T00:00:00+00:00"
     atomic_replace(registration_path, registration_document)
 
-    exit_code, payload, _ = _run_json(["project", "binding", "--project", str(project_root)], capsys)
+    exit_code, payload, _ = _run_json(["admin", "binding", "--project", str(project_root)], capsys)
     assert exit_code == 0
     assert payload["shared_registration"]["write_eligibility"] == "expired"
     assert payload["convergence"]["status"] == "expired"
@@ -729,7 +665,7 @@ def test_new_log_commands_require_project_logs(tmp_path, monkeypatch, capsys):
     # Simulate an unsupported historical reference on disk for read-only diagnosis.
     attempt.process["log_references"] = [str(custom_log)]
     attempt_path(cfg.shared_root, task_id, 1).write_text(json.dumps(attempt.to_dict()), encoding="utf-8")
-    code, result, _ = _run_json(["task", "log-read", task_id, "-p", str(project)], capsys)
+    code, result, _ = _run_json(["admin", "log", task_id, "-p", str(project)], capsys)
     assert code == 1
     assert result["error"]["code"] == "invalid_log_reference"
 
@@ -776,7 +712,7 @@ def test_log_read_pages_selected_attempt_bytes_and_reports_missing_logs(
 
     # Bounded read chunk 1 (offset=0, bytes=10 -> non-UTF-8 bytes handled cleanly in JSON).
     first_chunk_exit_code, first_chunk, _ = _run_json(
-        ["task", "log-read", task_id, "--offset", "0", "--bytes", "10", "--project", str(project_root)],
+        ["admin", "log", task_id, "--offset", "0", "--bytes", "10", "--project", str(project_root)],
         capsys,
     )
     assert first_chunk_exit_code == 0
@@ -789,7 +725,7 @@ def test_log_read_pages_selected_attempt_bytes_and_reports_missing_logs(
     assert "\ufffd" in first_chunk["content"]
 
     first_chunk_text_exit_code, first_chunk_text, _ = _run_cli(
-        ["task", "log-read", task_id, "--offset", "0", "--bytes", "10", "--project", str(project_root)],
+        ["admin", "log", task_id, "--offset", "0", "--bytes", "10", "--project", str(project_root)],
         capsys,
     )
     assert first_chunk_text_exit_code == 0
@@ -807,7 +743,7 @@ def test_log_read_pages_selected_attempt_bytes_and_reports_missing_logs(
 
     # Select explicit earlier attempt with `--attempt 1`.
     earlier_attempt_exit_code, earlier_attempt, _ = _run_json(
-        ["task", "log-read", task_id, "--attempt", "1", "--project", str(project_root)],
+        ["admin", "log", task_id, "--attempt", "1", "--project", str(project_root)],
         capsys,
     )
     assert earlier_attempt_exit_code == 0
@@ -817,7 +753,7 @@ def test_log_read_pages_selected_attempt_bytes_and_reports_missing_logs(
     # Missing log exits 1 with parseable Next action.
     earlier_attempt_log.unlink()
     missing_exit_code, miss_payload, _ = _run_json(
-        ["task", "log-read", task_id, "--attempt", "1", "--project", str(project_root)],
+        ["admin", "log", task_id, "--attempt", "1", "--project", str(project_root)],
         capsys,
     )
     assert missing_exit_code == 1
@@ -826,12 +762,12 @@ def test_log_read_pages_selected_attempt_bytes_and_reports_missing_logs(
 
     # Invalid offset / bytes exit 2.
     negative_offset_exit_code, _, _ = _run_json(
-        ["task", "log-read", task_id, "--offset", "-1", "--project", str(project_root)],
+        ["admin", "log", task_id, "--offset", "-1", "--project", str(project_root)],
         capsys,
     )
     assert negative_offset_exit_code == 2
     zero_exit_code, _, _ = _run_json(
-        ["task", "log-read", task_id, "--bytes", "0", "--project", str(project_root)],
+        ["admin", "log", task_id, "--bytes", "0", "--project", str(project_root)],
         capsys,
     )
     assert zero_exit_code == 2

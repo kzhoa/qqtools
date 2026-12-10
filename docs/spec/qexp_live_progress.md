@@ -332,7 +332,7 @@ file/directory fsync. This primitive is intentionally separate from authoritativ
 
 ## Freshness and presentation
 
-`qexp task show TASK_ID` adds Progress status, Stage, Progress, Message,
+`qexp show TASK_ID` adds Progress status, Stage, Progress, Message,
 Progress reported, and Progress advanced. JSON contains a separate top-level
 `progress` object. Its legacy `status` remains `available|unavailable`; additive
 fields are `observation_state` (`pending|no_report|available|unavailable`) and a
@@ -413,8 +413,8 @@ synthetic completion; count alone does not mean its metric aggregation succeeded
 The project-level commands are:
 
 ```bash
-qexp config show progress
-qexp config set progress --interval 30
+qexp project config show progress
+qexp project config set progress --interval 30
 ```
 
 The dedicated `<shared-root>/progress-policy.json` record has version 1 and one
@@ -525,7 +525,7 @@ the normalized presentation; changing fields does not invalidate a cursor.
 New views preserve all selected fields at narrow widths by wrapping or using
 labeled blocks. IDs remain complete and copyable. Names are limited to 32
 display cells, messages and reasons to 48; an ellipsis and a Project-aware
-`task show TASK_ID --details` action expose shortened content. Redirected tables
+`show TASK_ID --details` action expose shortened content. Redirected tables
 are deterministic and unwrapped. Numbered legends distinguish unavailable
 observations from failed Tasks, deduplicate the reason and provide a read-only
 next action. Existing blocked/failed Task reasons need no log reads.
@@ -555,7 +555,7 @@ update(stage="test", current=8, total=10, unit="batch")
 
 Use validation while integrating, rather than on every step. Errors identify
 invalid fields; an empty tuple proves input validity only. Next check launch
-configuration and `task show TASK_ID --details`. `update` returning True means
+configuration and `show TASK_ID --details`. `update` returning True means
 accepted in process, not durable publication. No channel, rejected offers and
 invalid inputs return False. Metric omission remains valid input.
 

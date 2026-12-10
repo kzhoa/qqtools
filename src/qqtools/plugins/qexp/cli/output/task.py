@@ -294,7 +294,7 @@ def _render_task_show(result: Mapping[str, Any], presentation: Mapping[str, obje
     )
     terminal = state.get("projection") in {"succeeded", "failed", "cancelled"}
     progress_observation, progress_version = _task_progress(result)
-    if presentation.get("porcelain") and not presentation.get("details"):
+    if not presentation.get("details"):
         task_id = _sanitize(task.get("task_id"))
         name = _sanitize_optional(task.get("name"))
         header_title = f"{task_id} ({name})" if name else task_id
@@ -338,18 +338,12 @@ def _render_task_show(result: Mapping[str, Any], presentation: Mapping[str, obje
         )
         rendered = f"{rendered}\n\n{hint}"
         return style_lines(rendered, color=color)
-    if presentation.get("details"):
-        progress_fields = format_progress_details(
-            progress_observation,
-            progress_version=progress_version,
-            include_metrics=True,
-        )
-    else:
-        progress_fields = format_progress_compact(
-            progress_observation,
-            progress_version=progress_version,
-        )
-    diagnostics = _progress_diagnostics(result) if presentation.get("details") else ()
+    progress_fields = format_progress_details(
+        progress_observation,
+        progress_version=progress_version,
+        include_metrics=True,
+    )
+    diagnostics = _progress_diagnostics(result)
     sections = [
         _section(
             "Task",
@@ -420,19 +414,18 @@ def _render_task_show(result: Mapping[str, Any], presentation: Mapping[str, obje
                 ),
             ),
         )
-    if presentation.get("porcelain") and presentation.get("details"):
-        task_id = str(task.get("task_id") or "")
-        proj_root = presentation.get("project_root")
-        attempt_num = current_attempt.get("attempt_number") if isinstance(current_attempt, Mapping) else None
-        operand = ("--", task_id) if task_id.startswith("-") else (task_id,)
-        actions = [("task", "attempts", *operand)]
-        if type(attempt_num) is int and attempt_num >= 1:
-            actions.append(("task", "attempt", "show", *operand, str(attempt_num)))
-        sections.append(
-            format_next(
-                actions, current=task_action("show", task_id, "--details"), presentation=presentation, project=proj_root
-            )
+    task_id = str(task.get("task_id") or "")
+    proj_root = presentation.get("project_root")
+    attempt_num = current_attempt.get("attempt_number") if isinstance(current_attempt, Mapping) else None
+    operand = ("--", task_id) if task_id.startswith("-") else (task_id,)
+    actions = [("admin", "attempts", *operand)]
+    if type(attempt_num) is int and attempt_num >= 1:
+        actions.append(("admin", "attempts", *operand, str(attempt_num)))
+    sections.append(
+        format_next(
+            actions, current=task_action("show", task_id, "--details"), presentation=presentation, project=proj_root
         )
+    )
     rendered = "\n\n".join(section for section in sections if section)
     return style_lines(rendered, color=color)
 
@@ -516,40 +509,6 @@ def _render_task_watch(result: Mapping[str, Any], presentation: Mapping[str, obj
     return style_lines(rendered, color=color)
 
 
-def _render_task_operation(result: Mapping[str, Any], _presentation: Mapping[str, object]) -> str:
-    return _operation(
-        result.get("action", "cancel"),
-        result.get("outcome", result.get("operation_state", result.get("task_state"))),
-        (
-            ("Task ID", result.get("task_id")),
-            ("Owning machine", result.get("owning_machine")),
-            ("Queue scope", result.get("queue_scope")),
-            ("Eligible machines", result.get("eligible_machines")),
-            ("Pending acknowledgement", result.get("pending_acknowledgement")),
-            ("Termination acknowledged at", result.get("termination_acknowledged_at")),
-            ("Reason", result.get("reason")),
-            ("Next", result.get("follow_up_command")),
-        ),
-    )
-
-
-def _render_task_retry(result: Mapping[str, Any], _presentation: Mapping[str, object]) -> str:
-    """Render retry status, including the explicit supersession warning."""
-    return _operation(
-        result.get("action", "retry"),
-        result.get("outcome", result.get("operation_state", result.get("task_state"))),
-        (
-            ("Task ID", result.get("task_id")),
-            ("Task state", result.get("task_state")),
-            ("Superseded Attempt", result.get("superseded_attempt_id")),
-            ("Terminate old process", result.get("terminate_old_process")),
-            ("Duplicate execution risk", result.get("duplicate_execution_risk")),
-            ("Warning", result.get("warning")),
-            ("Next", result.get("follow_up_command")),
-        ),
-    )
-
-
 def _render_prelaunch_recovery(result: Mapping[str, Any], _presentation: Mapping[str, object]) -> str:
     return _operation(
         result["action"],
@@ -589,35 +548,17 @@ def _render_availability(result: Mapping[str, Any], _presentation: Mapping[str, 
 
 def _render_task_wait(result: Mapping[str, Any], _presentation: Mapping[str, object]) -> str:
     outcome = result.get("outcome")
-    if _presentation.get("porcelain"):
-        table = _table(
-            ("Task ID", "Outcome", "Reason", "Exit code"),
-            [(result.get("task_id"), outcome, result.get("reason"), result.get("task_exit_code"))],
-            value_formatter=_sanitize,
-        )
-        lines = [f"Wait: 1 {outcome}", table]
-        if outcome in {"timeout", "timed_out"}:
-            lines.append("No mutation made.")
-        if result.get("error"):
-            lines.append(_details((("Error", result["error"]),)))
-        return "\n\n".join(lines)
-    fields: list[tuple[str, Any]] = [("Task ID", result.get("task_id")), ("Outcome", outcome)]
-    reason = result.get("reason")
-    if reason:
-        fields.append(("Reason", reason))
+    table = _table(
+        ("Task ID", "Outcome", "Reason", "Exit code"),
+        [(result.get("task_id"), outcome, result.get("reason"), result.get("task_exit_code"))],
+        value_formatter=_sanitize,
+    )
+    lines = [f"Wait: 1 {outcome}", table]
     if outcome in {"timeout", "timed_out"}:
-        fields.append(("Result", "No mutation made."))
-    else:
-        fields.extend(
-            (
-                ("Selected Attempt number", result.get("selected_attempt_number")),
-                ("Selected Attempt ID", result.get("selected_attempt_id")),
-                ("Task exit code", result.get("task_exit_code")),
-                ("Project", result.get("project")),
-                ("Error", result.get("error")),
-            )
-        )
-    return _details(tuple(fields))
+        lines.append("No mutation made.")
+    if result.get("error"):
+        lines.append(_details((("Error", result["error"]),)))
+    return "\n\n".join(lines)
 
 
 def _validate_task_wait(result: Any) -> None:
@@ -756,32 +697,6 @@ def _validate_task_watch(result: Any) -> None:
             _required(attempt_value, key, "task-watch payload.selected_attempt")
 
 
-def _validate_task_operation(result: Any) -> None:
-    value = _mapping(result, "task-operation payload")
-    _required(value, "task_id", "task-operation payload")
-    _required(value, "action", "task-operation payload")
-    _required(value, "outcome", "task-operation payload")
-    if "operation_state" not in value and "task_state" not in value:
-        raise ValueError("task-operation payload requires 'operation_state' or 'task_state'")
-
-
-def _validate_task_retry(result: Any) -> None:
-    """Validate the finite payload emitted by task retry."""
-    value = _mapping(result, "task-retry payload")
-    for key in ("task_id", "action", "outcome", "task_state", "operation_state"):
-        _required(value, key, "task-retry payload")
-    superseded_attempt_id = _required(value, "superseded_attempt_id", "task-retry payload")
-    if superseded_attempt_id is not None and not isinstance(superseded_attempt_id, str):
-        raise TypeError("task-retry payload.superseded_attempt_id must be a string or null")
-    terminate_old_process = _required(value, "terminate_old_process", "task-retry payload")
-    if terminate_old_process is not None and type(terminate_old_process) is not bool:
-        raise TypeError("task-retry payload.terminate_old_process must be a boolean or null")
-    _required_bool(value, "duplicate_execution_risk", "task-retry payload")
-    warning = _required(value, "warning", "task-retry payload")
-    if warning is not None and not isinstance(warning, str):
-        raise TypeError("task-retry payload.warning must be a string or null")
-
-
 def _validate_prelaunch_recovery(result: Any) -> None:
     value = _mapping(result, "pre-launch recovery payload")
     for key in ("action", "outcome", "task_id", "reason", "project_outcome", "machine_outcome", "expected_target"):
@@ -814,8 +729,6 @@ CONTRACTS = {
     OutputKind.TASK_PAGE: OutputContract(_validate_task_page, _render_task_page),
     OutputKind.TASK_SHOW: OutputContract(_validate_task_show, _render_task_show),
     OutputKind.TASK_WATCH: OutputContract(_validate_task_watch, _render_task_watch),
-    OutputKind.TASK_CANCEL: OutputContract(_validate_task_operation, _render_task_operation),
-    OutputKind.TASK_RETRY: OutputContract(_validate_task_retry, _render_task_retry),
     OutputKind.TASK_RECOVER_PRELAUNCH: OutputContract(_validate_prelaunch_recovery, _render_prelaunch_recovery),
     OutputKind.DEPENDENCIES: OutputContract(_validate_dependencies, _render_dependencies),
     OutputKind.AVAILABILITY: OutputContract(_validate_availability, _render_availability),

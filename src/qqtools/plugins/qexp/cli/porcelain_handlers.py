@@ -18,6 +18,7 @@ from ..agent.config import load_agent_config
 from ..agent.context import ExecutionContext, MachineRuntime
 from ..commands import logs as log_commands
 from ..commands import notifications as notification_commands
+from ..commands import task as task_commands
 from ..commands import wait as wait_commands
 from ..commands import watch as watch_commands
 from ..commands.batch_mutations import (
@@ -43,7 +44,7 @@ from .errors import CliOperationalError, CliUsageError
 from .interaction import ask_yes_no as _prompt_confirm
 from .interaction import is_interactive_session
 from .naming import derive_task_name
-from .notification_handlers import _webhook_input
+from .notification_handlers import _read_webhook_stdin, _webhook_input
 from .outcome import CommandOutcome
 from .output import CliOutput, OutputKind, render
 from .output.primitives import _sanitize, format_action, task_action
@@ -206,6 +207,7 @@ def prepare_porcelain_run_request(
         raise SubmissionInputError(str(exc)) from exc
     explicit_project = getattr(args, "project", None)
     environment_value = os.environ.get("QEXP_SHARED_ROOT")
+    args._submission_resolution_started = True
     try:
         saved_context = load_context() if explicit_project is None and environment_value is None else None
     except (OSError, TypeError, ValueError) as exc:
@@ -220,6 +222,8 @@ def prepare_porcelain_run_request(
         )
     except ValueError as exc:
         raise SubmissionInputError(str(exc)) from exc
+    args._submission_project_selection = selection
+    args._submission_project_resolved = True
     if on_project_resolved is not None:
         on_project_resolved(selection)
 
@@ -332,22 +336,31 @@ def dispatch_porcelain_local(handler: str, args: argparse.Namespace) -> CommandO
         except (ValueError, RuntimeError, OSError) as exc:
             raise CliOperationalError(str(exc)) from exc
     if handler == "porcelain_gpus":
+        expected_revision = getattr(args, "expected_revision", None)
         spec = getattr(args, "spec", None)
         if spec is None:
+            if expected_revision is not None:
+                raise CliUsageError("--expected-revision cannot be combined with read-only GPU inspection.")
             result = show_gpu_policy(runtime)
             action = "shown"
         elif spec == "all":
-            result = reset_gpu_policy(runtime)
+            try:
+                result = reset_gpu_policy(runtime, expected_revision=expected_revision)
+            except ValueError as exc:
+                raise CliUsageError(str(exc)) from exc
             action = "reset"
         elif spec == "none":
-            result = set_gpu_policy(runtime, ())
+            try:
+                result = set_gpu_policy(runtime, (), expected_revision=expected_revision)
+            except ValueError as exc:
+                raise CliUsageError(str(exc)) from exc
             action = "updated"
         else:
             try:
                 configured = parse_gpu_id_list(spec)
+                result = set_gpu_policy(runtime, configured, expected_revision=expected_revision)
             except ValueError as exc:
                 raise CliUsageError(str(exc)) from exc
-            result = set_gpu_policy(runtime, configured)
             action = "updated"
         result["machine_runtime_root"] = str(runtime.root)
         result["action"] = action
@@ -403,9 +416,6 @@ def dispatch_porcelain_local(handler: str, args: argparse.Namespace) -> CommandO
         if continuation_command is not None:
             presentation["continuation_command"] = continuation_command
         return CommandOutcome(0, CliOutput(OutputKind.SUMMARY, payload, presentation))
-
-    if handler == "porcelain_top" and bool(getattr(args, "all", False)):
-        return _watch_ps_loop(args, runtime, None)
 
     raise ValueError(f"unsupported local porcelain handler {handler!r}.")
 
@@ -534,9 +544,6 @@ def dispatch_porcelain_project(
                 cont_cmd, {"machine_runtime_root": getattr(args, "machine_runtime_root", None)}
             )
         return CommandOutcome(0, CliOutput(OutputKind.HISTORY, page, presentation))
-
-    if handler == "porcelain_top":
-        return _watch_ps_loop(args, runtime, cfg, project_line, on_project_presented)
 
     if handler == "porcelain_run":
         return dispatch_submission(args, cfg, execution_context, porcelain_run=True)
@@ -684,12 +691,65 @@ def dispatch_porcelain_project(
         return CommandOutcome(code, CliOutput(OutputKind.BATCH_MUTATION, payload))
 
     if handler == "porcelain_retry":
+        quiet = bool(getattr(args, "quiet", False))
+        yes = bool(getattr(args, "yes", False))
+        no_input = bool(getattr(args, "no_input", False))
+        supersede_attempt = getattr(args, "supersede_attempt", None)
+        if quiet and getattr(args, "format", "human") == "json":
+            raise CliUsageError("--quiet cannot be combined with --format json.")
+        if quiet and not (yes or no_input):
+            raise CliUsageError("--quiet requires --yes or --no-input.")
+        targets = list(args.targets or ())
+        from ..runtime.historical_retry import HistoricalRetryError
+
+        if supersede_attempt is not None:
+            if len(targets) != 1 or targets[0].strip() in PHASE_HANDLES:
+                raise CliUsageError("--supersede-attempt requires exactly one explicit Task target.")
+            task_id = resolve_target(
+                cfg,
+                runtime.root,
+                targets[0],
+                mode="write",
+                allow_interactive=allow_interactive,
+            )
+
+            try:
+                task_value = task_commands.retry(cfg, task_id, supersede_attempt=supersede_attempt)
+            except HistoricalRetryError as exc:
+                raise CliOperationalError(
+                    str(exc),
+                    code=exc.reason,
+                    next_action=shlex.join(["qexp", "show", exc.task_id, "--project", str(cfg.project_root)]),
+                ) from exc
+            except FileNotFoundError as exc:
+                raise CliOperationalError(str(exc), code="task_not_found") from exc
+            except ValueError as exc:
+                raise CliUsageError(str(exc)) from exc
+            ensure_local_agent_active(cfg, reason="retry", machine_runtime=runtime)
+            if quiet:
+                print(task_value.task_id)
+                return CommandOutcome(0)
+            payload = {
+                "schema_version": 1,
+                "project_id": project_id(cfg.shared_root),
+                "action": "retry",
+                "accepted": [{"task_id": task_value.task_id, "reason": "queued_next_attempt"}],
+                "skipped": [],
+                "failed": [],
+                "superseded_attempt_id": supersede_attempt,
+                "terminate_old_process": False,
+                "duplicate_execution_risk": True,
+                "warning": task_commands.SUPERSESSION_WARNING,
+            }
+            return CommandOutcome(0, CliOutput(OutputKind.BATCH_MUTATION, payload))
         frozen_targets, is_bulk = collect_retry_targets(
             cfg,
             runtime.root,
-            args.targets,
+            targets,
         )
         if not frozen_targets:
+            if quiet:
+                return CommandOutcome(0)
             payload = {
                 "schema_version": 1,
                 "project_id": project_id(cfg.shared_root),
@@ -699,17 +759,32 @@ def dispatch_porcelain_project(
                 "failed": [],
             }
             return CommandOutcome(0, CliOutput(OutputKind.BATCH_MUTATION, payload))
-        yes = bool(getattr(args, "yes", False))
-        if is_bulk and not yes and allow_interactive:
+        if not quiet and is_bulk and not yes and allow_interactive:
             sys.stderr.write("Tasks selected for retry:\n")
             for item in frozen_targets:
                 label = f" ({_sanitize(item.name)})" if item.name else ""
                 sys.stderr.write(f"  {_sanitize(item.task_id)}{label} [{_sanitize(item.expected_projection)}]\n")
             if not _prompt_confirm(f"Retry {len(frozen_targets)} tasks? [Y/n] ", default_yes=True):
                 raise CliUsageError("Retry aborted by user.")
-        payload, code = execute_guarded_retry(cfg, frozen_targets, is_bulk=is_bulk)
+        try:
+            payload, code = execute_guarded_retry(
+                cfg,
+                frozen_targets,
+                is_bulk=is_bulk,
+                raise_single_historical_error=True,
+            )
+        except HistoricalRetryError as exc:
+            raise CliOperationalError(
+                str(exc),
+                code=exc.reason,
+                next_action=shlex.join(["qexp", "show", exc.task_id, "--project", str(cfg.project_root)]),
+            ) from exc
         if payload["accepted"]:
             ensure_local_agent_active(cfg, reason="retry", machine_runtime=runtime)
+        if quiet:
+            for item in payload["accepted"]:
+                print(item["task_id"])
+            return CommandOutcome(code)
         return CommandOutcome(code, CliOutput(OutputKind.BATCH_MUTATION, payload))
 
     if handler == "porcelain_wait":
@@ -724,16 +799,22 @@ def dispatch_porcelain_project(
             wait_commands.parse_wait_timeout(args.timeout) if getattr(args, "timeout", None) is not None else None
         )
         poll_interval = _parse_positive_interval(getattr(args, "interval", None))
+        is_json = getattr(args, "format", "human") == "json"
 
         if group_name is None and len(targets) == 1 and targets[0] not in PHASE_HANDLES:
-            task_id = _resolve_read_target(cfg, runtime, targets[0], allow_interactive=allow_interactive)
+            task_id = (
+                resolve_target(cfg, runtime.root, targets[0], mode="plumbing", allow_interactive=False)
+                if is_json
+                else _resolve_read_target(cfg, runtime, targets[0], allow_interactive=allow_interactive)
+            )
+            args._resolved_wait_task_id = task_id
             result, code = wait_commands.wait_for_task(
                 cfg,
                 task_id,
                 timeout_seconds=timeout_seconds,
                 poll_interval_seconds=poll_interval,
             )
-            return CommandOutcome(code, CliOutput(OutputKind.TASK_WAIT, result, {"porcelain": True}))
+            return CommandOutcome(code, CliOutput(OutputKind.TASK_WAIT, result))
 
         resolved_ids: list[str] = []
         if group_name is not None:
@@ -746,7 +827,13 @@ def dispatch_porcelain_project(
                     resolved_ids.extend(_indexed_wait_task_ids(cfg, phase=phase))
                 else:
                     resolved_ids.append(
-                        resolve_target(cfg, runtime.root, token, mode="read", allow_interactive=allow_interactive)
+                        resolve_target(
+                            cfg,
+                            runtime.root,
+                            token,
+                            mode="plumbing" if is_json else "read",
+                            allow_interactive=False if is_json else allow_interactive,
+                        )
                     )
         result, code = wait_commands.wait_for_targets(
             cfg,
@@ -791,6 +878,23 @@ def dispatch_porcelain_notify(
             )
         elif action == "show":
             result = notification_commands.show_notifications(
+                selected_runtime,
+                scope,
+                cfg=cfg if scope == "project" else None,
+            )
+        elif action == "set":
+            result = notification_commands.set_notifications(
+                selected_runtime,
+                scope,
+                cfg=cfg if scope == "project" else None,
+                webhook=_read_webhook_stdin() if args.webhook_stdin else None,
+                webhook_env=args.webhook_env,
+                secret_env=args.secret_env,
+                unsigned=args.unsigned,
+                timeout_seconds=args.timeout_seconds,
+            )
+        elif action == "reset":
+            result = notification_commands.reset_notifications(
                 selected_runtime,
                 scope,
                 cfg=cfg if scope == "project" else None,

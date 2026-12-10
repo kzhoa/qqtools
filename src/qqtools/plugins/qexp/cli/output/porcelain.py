@@ -38,12 +38,15 @@ from .style import (
     CYAN,
     GREEN,
     style_bold,
+    style_bold_state,
     style_dim,
+    style_error,
     style_key_value_line,
     style_lines,
     style_padded_state,
     style_state,
     style_text,
+    style_warning,
 )
 
 
@@ -69,35 +72,98 @@ def _row_elapsed(row: Mapping[str, Any], *, now: datetime | None = None) -> str:
     return _format_duration(delta if delta >= 0 else None)
 
 
-def _gpu_slots_line(slots: Sequence[Mapping[str, Any]], *, color: bool = False) -> str:
+def _style_project_header(header: str, *, color: bool) -> str:
+    if not color:
+        return header
+    if header.startswith("Project: "):
+        return f"{style_bold('Project:', color=True)} {header[len('Project: ') :]}"
+    return style_bold(header, color=True)
+
+
+def _gpu_slot_lines(
+    slots: Sequence[Mapping[str, Any]],
+    *,
+    color: bool = False,
+    width: int = 120,
+) -> list[str]:
     if not slots:
-        return "none"
-    parts = []
+        return [f"  GPUs: {style_dim('none', color=color)}"]
+    total = len(slots)
+    busy_count = sum(1 for slot in slots if _present(slot.get("task_id")))
+    free_count = total - busy_count
+    if free_count > 0:
+        free_text = style_text(f"{free_count} free", GREEN, color=color)
+        summary = f"{busy_count}/{total} in use, {free_text}"
+    else:
+        summary = f"{busy_count}/{total} in use"
+    lines = [f"  GPUs ({summary}):"]
+    id_width = max(_display_width(_sanitize(slot.get("gpu_id"))) for slot in slots)
     for slot in slots:
-        gid = slot.get("gpu_id")
+        gid = _sanitize(slot.get("gpu_id"))
+        gid_col = f"GPU {gid:<{id_width}}"
         tid = slot.get("task_id")
         if _present(tid):
-            chip = format_task_chip(tid)
-            label = style_text(f"busy {chip}", CYAN, color=color)
+            status = style_text("busy", CYAN, color=color)
+            full_tid = _sanitize(tid)
+            prefix_width = 4 + _display_width(gid_col) + 2 + 4 + 2
+            available = width - prefix_width
+            display_tid = (
+                full_tid if available <= 0 or _display_width(full_tid) <= available else format_task_chip(full_tid)
+            )
+            lines.append(f"    {gid_col}  {status}  {display_tid}")
         else:
-            label = style_text("free", GREEN, color=color)
-        parts.append(f"[{gid}: {label}]")
-    return " ".join(parts)
+            status = style_text("free", GREEN, color=color)
+            lines.append(f"    {gid_col}  {status}")
+    return lines
 
 
-def _machine_header_line(machine: Mapping[str, Any], *, color: bool, bound_name: str | None = None) -> str:
+def _machine_header_lines(
+    machine: Mapping[str, Any],
+    *,
+    color: bool,
+    bound_name: str | None = None,
+    width: int = 120,
+) -> list[str]:
     host_name = machine.get("machine_name")
     m_name = _sanitize(bound_name or host_name, empty="uninitialized")
+    name_display = style_bold(m_name, color=color)
     if bound_name and host_name and bound_name != host_name:
-        m_name += f" (local agent {_sanitize(host_name)})"
+        name_display += f" (local agent {_sanitize(host_name)})"
     agent_state = _sanitize(machine.get("agent_state"), empty="unknown")
     styled_agent = style_state(agent_state, color=color)
+    header = f"{style_bold('Machine:', color=color)} {name_display} (agent {styled_agent})"
     if not machine.get("initialized") or machine.get("agent_state") == "unavailable":
-        return f"Machine: {m_name} (agent {styled_agent}) · GPUs {_EM_DASH} · CPUs {_EM_DASH}"
+        return [
+            header,
+            f"  GPUs: {style_dim(_EM_DASH, color=color)}",
+            f"  CPUs: {style_dim(_EM_DASH, color=color)}",
+        ]
     cpu = machine.get("cpu_lane") or {}
-    gpus_text = _gpu_slots_line(machine.get("gpu_slots") or (), color=color)
-    cpus_text = f"{cpu.get('reserved_slots', _EM_DASH)}/{cpu.get('capacity', _EM_DASH)}"
-    return f"Machine: {m_name} (agent {styled_agent}) · GPUs {gpus_text} · CPUs {cpus_text}"
+    reserved = cpu.get("reserved_slots", _EM_DASH)
+    capacity = cpu.get("capacity", _EM_DASH)
+    cpus_text = (
+        f"{reserved}/{capacity} in use" if reserved != _EM_DASH and capacity != _EM_DASH else f"{reserved}/{capacity}"
+    )
+    return [
+        header,
+        *_gpu_slot_lines(machine.get("gpu_slots") or (), color=color, width=width),
+        f"  CPUs: {cpus_text}",
+    ]
+
+
+def _style_task_note(note: str, *, phase: str, task: Mapping[str, Any], color: bool) -> str:
+    if not color or not note:
+        return note
+    if phase == "failed":
+        return style_error(note, color=True)
+    if phase == "queued":
+        if task.get("group_dispatch_paused") is True:
+            return style_warning(note, color=True)
+        if note == "waiting for capacity":
+            return style_dim(note, color=True)
+    if phase == "blocked" and note.startswith("waiting on "):
+        return f"{style_dim('waiting on ', color=True)}{note[len('waiting on ') :]}"
+    return note
 
 
 def _format_task_row(
@@ -107,6 +173,7 @@ def _format_task_row(
     color: bool,
     show_state: bool = False,
     width: int = 120,
+    id_width: int = 0,
 ) -> str:
     tid = _sanitize(task.get("task_id"))
     name = _sanitize(task.get("name"), empty="")
@@ -140,19 +207,44 @@ def _format_task_row(
     cols.append(f"{res:<6}")
     cols.append(f"{elapsed:<7}" if elapsed != _EM_DASH else "       ")
     metadata = "  ".join(cols).rstrip()
-    main_width = _display_width(display_id) + metadata_width + 4
-    main = f"  {display_id}  {metadata}"
+    effective_id_width = max(_display_width(display_id), id_width)
+    padded_id = display_id + (" " * max(0, effective_id_width - _display_width(display_id)))
+    main_width = effective_id_width + metadata_width + 4
+    main = f"  {padded_id}  {metadata}"
     if main_width > width:
-        main = f"  {display_id}\n    {metadata}"
-        main_width = 4 + metadata_width
+        main_unpadded_width = _display_width(display_id) + metadata_width + 4
+        if main_unpadded_width <= width:
+            main = f"  {display_id}  {metadata}"
+            main_width = main_unpadded_width
+        else:
+            main = f"  {display_id}\n    {metadata}"
+            main_width = 4 + metadata_width
     if not note:
         return main
     available = width - main_width - 2
     if phase == "blocked" and task.get("depends_on_task_ids") and available < _display_width(note):
-        return f"{main}\n    {note}"
+        return f"{main}\n    {_style_task_note(note, phase=phase, task=task, color=color)}"
     if available < 10:
-        return f"{main}\n    {_truncate_text(note, width - 4)[0]}"
-    return f"{main}  {_truncate_text(note, available)[0]}"
+        truncated = _truncate_text(note, width - 4)[0]
+        return f"{main}\n    {_style_task_note(truncated, phase=phase, task=task, color=color)}"
+    truncated = _truncate_text(note, available)[0]
+    return f"{main}  {_style_task_note(truncated, phase=phase, task=task, color=color)}"
+
+
+def _aligned_id_width(tasks: Sequence[Mapping[str, Any]], *, show_state: bool, width: int) -> int:
+    if len(tasks) <= 1:
+        return 0
+    max_width = 0
+    for task in tasks:
+        tid = _sanitize(task.get("task_id"))
+        name = _sanitize(task.get("name"), empty="")
+        display_id = tid
+        if name and name != tid and not tid.endswith(name):
+            display_id = f"{tid} ({name})"
+        max_width = max(max_width, _display_width(display_id))
+    reserved = (12 if show_state else 0) + 28
+    cap = max(20, width - reserved)
+    return min(max_width, cap)
 
 
 def _settled_counts_summary(counts: Mapping[str, Any], *, include_failed: bool = True) -> str:
@@ -166,7 +258,7 @@ def _failed_task_hints(
 ) -> tuple[str, str]:
     why = format_action(task_action("why", task_id), presentation, project=project)
     retry = format_action(task_action("retry", task_id), presentation, project=project)
-    return style_dim(f"  Next: {why}", color=color), style_dim(f"  To retry: {retry}", color=color)
+    return style_dim(f"    Next: {why}", color=color), style_dim(f"    To retry: {retry}", color=color)
 
 
 def _validate_summary(result: Any) -> None:
@@ -194,42 +286,50 @@ def _render_project_summary(
     show_machine_header: bool,
     presentation: Mapping[str, object],
 ) -> str:
-    lines: list[str] = []
     width = int(presentation.get("terminal_width") or 120)
     proj_root = _sanitize(proj.get("project_root"))
     project_header = str(presentation.get("project_line") or f"Project: {proj_root}")
-    lines.append(style_bold(project_header, color=color))
+    blocks: list[str] = [_style_project_header(project_header, color=color)]
+
     bound_name = proj.get("bound_machine_name")
     if show_machine_header:
-        lines.append(_machine_header_line(machine, color=color, bound_name=bound_name))
+        blocks.append("\n".join(_machine_header_lines(machine, color=color, bound_name=bound_name, width=width)))
     elif bound_name:
-        lines.append(f"Machine: {_sanitize(bound_name)}")
+        blocks.append(f"{style_bold('Machine:', color=color)} {style_bold(_sanitize(bound_name), color=color)}")
+
+    notices: list[str] = []
     mismatch = proj.get("name_mismatch")
     if isinstance(mismatch, Mapping):
-        lines.append(style_state(f"Blocked: {_sanitize(mismatch.get('message'))}", color=color))
-        lines.extend(style_dim(line, color=color) for line in name_mismatch_repair_lines(mismatch, indent="  "))
+        notices.append(f"{style_error('Blocked:', color=color)} {_sanitize(mismatch.get('message'))}")
+        notices.extend(style_dim(line, color=color) for line in name_mismatch_repair_lines(mismatch, indent="  "))
     binding_state = proj.get("binding_state")
     if binding_state == "draining":
         count = proj["drain_blocker_count"]
         detail = "" if count is None else f" ({count} pending {'item' if count == 1 else 'items'})"
-        lines.append(f"Local binding is draining{detail}.")
+        notices.append(style_warning(f"Local binding is draining{detail}.", color=color))
     elif binding_state and binding_state != "enabled":
-        lines.append(f"Local binding is {binding_state}.")
+        styled_state = style_state(str(binding_state), color=color)
+        notices.append(f"Local binding is {styled_state}.")
     if show_machine_header:
         for lane in machine.get("borrow_blocked_lanes", ()):
-            lines.append(
-                f"{_sanitize(lane).upper()} borrowing was blocked because primary demand could not be verified."
+            notices.append(
+                style_warning(
+                    f"{_sanitize(lane).upper()} borrowing was blocked because primary demand could not be verified.",
+                    color=color,
+                )
             )
 
     status = proj.get("status")
     if status == "unavailable":
-        lines.append(
-            style_state(
+        if notices:
+            blocks.append("\n".join(notices))
+        blocks.append(
+            style_error(
                 f"Unavailable ({_sanitize(proj.get('error'), empty='shared root inaccessible')})",
                 color=color,
             )
         )
-        return "\n".join(lines)
+        return "\n\n".join(blocks)
 
     counts = proj.get("counts") if isinstance(proj.get("counts"), Mapping) else {}
     if counts.get("queued", 0):
@@ -239,33 +339,40 @@ def _render_project_summary(
             if stall["project_id"] == proj["project_id"] and (
                 stall["lane"] == "gpu" and free_gpu or stall["lane"] == "cpu" and free_cpu
             ):
-                lines.append(
-                    f"Ready scan stalled ({_sanitize(stall['lane'])}, {_sanitize(stall['scope'])}, {_sanitize(stall['stage'])})."
+                notices.append(
+                    style_warning(
+                        f"Ready scan stalled ({_sanitize(stall['lane'])}, {_sanitize(stall['scope'])}, {_sanitize(stall['stage'])}).",
+                        color=color,
+                    )
                 )
+    if notices:
+        blocks.append("\n".join(notices))
+
     counts_exact = bool(proj.get("counts_exact", status == "complete"))
     if not counts_exact:
         state = _sanitize(proj.get("observation_state"), empty="unknown")
-        body = [
-            "\n".join(lines),
-            f"Observation partial (index {state}; task counts unavailable).",
+        styled_obs_state = style_state(state, color=color)
+        blocks.append(
+            f"{style_warning('Observation partial', color=color)} (index {styled_obs_state}; task counts unavailable)."
+        )
+        blocks.append(
             style_dim(
                 format_next(
-                    [("ps", "--details"), ("status",)],
+                    [("ps", "--details"), ("project", "status")],
                     current=("ps",),
                     presentation=presentation,
                     project=proj["project_root"],
                 ),
                 color=color,
-            ),
-        ]
-        return "\n\n".join(body)
+            )
+        )
+        return "\n\n".join(blocks)
 
     obs_now = datetime.now(timezone.utc)
     tasks = list(proj.get("tasks") or ())
     active_count = sum(int(counts.get(k, 0)) for k in ("running", "queued", "blocked"))
     total_count = sum(int(v) for v in counts.values() if isinstance(v, int))
     history_cmd = format_action(("history",), presentation, project=proj["project_root"])
-    blocks: list[str] = ["\n".join(lines)]
 
     first_failed = next((task for task in tasks if task.get("phase") == "failed" and task.get("task_id")), None)
     if active_count > 0:
@@ -284,9 +391,10 @@ def _render_project_summary(
             if not items:
                 continue
             count = counts.get(phase, len(items))
-            sec_lines = [style_bold(f"{heading} ({count})", color=color)]
+            sec_lines = [style_bold_state(f"{heading} ({count})", phase, color=color)]
+            id_width = _aligned_id_width(items, show_state=False, width=width)
             for item in items:
-                sec_lines.append(_format_task_row(item, now=obs_now, color=color, width=width))
+                sec_lines.append(_format_task_row(item, now=obs_now, color=color, width=width, id_width=id_width))
                 if item is first_failed and not details:
                     tid = str(item.get("task_id") or "")
                     sec_lines.extend(_failed_task_hints(tid, proj["project_root"], presentation, color=color))
@@ -300,8 +408,11 @@ def _render_project_summary(
         blocks.append(f"Submit your first task with `{run} --` followed by your command.")
     else:
         recent_lines = [style_bold(f"No active tasks. Recent completed ({len(tasks)}):", color=color)]
+        id_width = _aligned_id_width(tasks, show_state=True, width=width)
         for item in tasks:
-            recent_lines.append(_format_task_row(item, now=obs_now, color=color, show_state=True, width=width))
+            recent_lines.append(
+                _format_task_row(item, now=obs_now, color=color, show_state=True, width=width, id_width=id_width)
+            )
             if item is first_failed and not details:
                 recent_lines.extend(
                     _failed_task_hints(item["task_id"], proj["project_root"], presentation, color=color)
@@ -325,7 +436,7 @@ def _render_project_summary(
                         format_next(
                             [
                                 ("agent", "reservations"),
-                                ("admin", "ready", "inspect", "--project", proj["project_root"]),
+                                ("admin", "ready", "--project", proj["project_root"]),
                             ],
                             current=("ps", "--details"),
                             presentation=presentation,
@@ -353,7 +464,7 @@ def _render_history(result: Mapping[str, Any], presentation: Mapping[str, object
     width = int(presentation.get("terminal_width") or 120)
     proj_root = presentation.get("project_root")
     project_header = str(presentation.get("project_line") or f"Project: {_sanitize(proj_root)}")
-    lines = [style_bold(project_header, color=color)]
+    lines = [_style_project_header(project_header, color=color)]
     items = list(result.get("items") or ())
     if not items:
         if presentation.get("continuation_command"):
@@ -370,8 +481,9 @@ def _render_history(result: Mapping[str, Any], presentation: Mapping[str, object
         return "\n".join(lines)
     obs_now = datetime.now(timezone.utc)
     body = [style_bold("Recent completed tasks (newest first):", color=color)]
+    id_width = _aligned_id_width(items, show_state=True, width=width)
     for item in items:
-        body.append(_format_task_row(item, now=obs_now, color=color, show_state=True, width=width))
+        body.append(_format_task_row(item, now=obs_now, color=color, show_state=True, width=width, id_width=id_width))
     blocks = ["\n".join(lines), "\n".join(body)]
     if presentation.get("continuation_command"):
         blocks.append(style_dim(f"More: {presentation['continuation_command']}", color=color))
@@ -398,16 +510,21 @@ def _render_history(result: Mapping[str, Any], presentation: Mapping[str, object
 def _render_summary(result: Mapping[str, Any], presentation: Mapping[str, object]) -> str:
     color = bool(presentation.get("color", False))
     details = bool(presentation.get("details", False))
+    width = int(presentation.get("terminal_width") or 120)
     machine = result["machine"]
     projects = list(result["projects"])
     if not projects:
-        header = [
-            _machine_header_line(machine, color=color),
-            "No registered Projects found.",
-            "To enroll an existing project from its directory:",
-            style_dim(f"Next: {format_action(('project', 'register', '.'), presentation)}", color=color),
+        blocks = [
+            "\n".join(_machine_header_lines(machine, color=color, width=width)),
+            "\n".join(
+                (
+                    "No registered Projects found.",
+                    "To enroll an existing project from its directory:",
+                    style_dim(f"Next: {format_action(('project', 'register', '.'), presentation)}", color=color),
+                )
+            ),
         ]
-        return "\n".join(header)
+        return "\n\n".join(blocks)
 
     rendered = [
         _render_project_summary(
@@ -522,14 +639,14 @@ def _render_task_why(result: Mapping[str, Any], presentation: Mapping[str, objec
     if isinstance(log_tail, Sequence) and not isinstance(log_tail, (str, bytes)):
         if log_tail:
             tail_lines = [
-                f"Last {len(log_tail)} lines of log:",
+                style_bold(f"Last {len(log_tail)} lines of log:", color=color),
                 *(f"  {_sanitize(line, empty='')}" for line in log_tail),
             ]
         else:
-            tail_lines = ["Log is empty."]
+            tail_lines = [style_dim("Log is empty.", color=color)]
         blocks.append("\n".join(tail_lines))
     elif result.get("log_error"):
-        blocks.append(style_key_value_line(f"Log note: {_sanitize(result['log_error'])}", color=color))
+        blocks.append(style_warning(f"Log note: {_sanitize(result['log_error'])}", color=color))
 
     if details:
         res_info = result.get("machine_resources")
@@ -557,7 +674,7 @@ def _render_task_why(result: Mapping[str, Any], presentation: Mapping[str, objec
     show_details = task_action("show", task_id, "--details")
     logs = task_action("logs", task_id, "--tail", "100")
     if phase in {"queued", "blocked"}:
-        actions = [("status",), show_details]
+        actions = [("project", "status"), show_details]
     elif phase == "failed":
         actions = [show_details if result.get("log_error") else logs, task_action("retry", task_id)]
     elif result.get("log_error"):
@@ -591,6 +708,17 @@ def _validate_batch_mutation(result: Any) -> None:
             item = _mapping(entry, f"batch-mutation payload.{key}[{idx}]")
             _required(item, "task_id", f"batch-mutation payload.{key}[{idx}]")
             _required(item, "reason", f"batch-mutation payload.{key}[{idx}]")
+    if "superseded_attempt_id" in value and value["superseded_attempt_id"] is not None:
+        if not isinstance(value["superseded_attempt_id"], str):
+            raise TypeError("batch-mutation payload.superseded_attempt_id must be a string or null")
+    if "terminate_old_process" in value and value["terminate_old_process"] is not None:
+        if type(value["terminate_old_process"]) is not bool:
+            raise TypeError("batch-mutation payload.terminate_old_process must be a boolean or null")
+    if "duplicate_execution_risk" in value and type(value["duplicate_execution_risk"]) is not bool:
+        raise TypeError("batch-mutation payload.duplicate_execution_risk must be a boolean")
+    if "warning" in value and value["warning"] is not None:
+        if not isinstance(value["warning"], str):
+            raise TypeError("batch-mutation payload.warning must be a string or null")
 
 
 _MUTATION_REASON_LABELS = {
@@ -637,7 +765,14 @@ def _render_batch_mutation(result: Mapping[str, Any], presentation: Mapping[str,
         lines.append(f"  {label} {_sanitize(item['task_id'])}   {_human_mutation_reason(item['reason'])}")
     if len(lines) == 1:
         lines.append("  No tasks matched.")
+    if result.get("superseded_attempt_id"):
+        lines.append(f"  Superseded Attempt: {_sanitize(result['superseded_attempt_id'])}")
+    if result.get("duplicate_execution_risk") is True:
+        lines.append("  Duplicate execution risk: yes")
+    if result.get("warning"):
+        lines.append(f"  {style_warning('Warning:', color=color)} {_sanitize(result['warning'])}")
 
+    next_lines: list[str] = []
     changed_ids = [
         str(item["task_id"])
         for item in skipped
@@ -647,11 +782,11 @@ def _render_batch_mutation(result: Mapping[str, Any], presentation: Mapping[str,
         first_id = changed_ids[0]
         show_cmd = format_action(task_action("show", first_id), presentation, project=project)
         cancel_cmd = format_action(task_action("cancel", first_id), presentation, project=project)
-        lines.append(style_dim(f"Next: {show_cmd}", color=color))
-        lines.append(style_dim(f"If you still want to cancel it, run: {cancel_cmd}", color=color))
+        next_lines.append(style_dim(f"Next: {show_cmd}", color=color))
+        next_lines.append(style_dim(f"If you still want to cancel it, run: {cancel_cmd}", color=color))
     elif action == "retry" and accepted:
         first_id = str(accepted[0]["task_id"])
-        lines.append(
+        next_lines.append(
             style_dim(
                 format_next(
                     [task_action("logs", first_id, "-f"), ("ps",)],
@@ -663,12 +798,12 @@ def _render_batch_mutation(result: Mapping[str, Any], presentation: Mapping[str,
             )
         )
     else:
-        lines.append(
+        next_lines.append(
             style_dim(
                 format_next([("ps",)], current=(action,), presentation=presentation, project=project), color=color
             )
         )
-    return "\n".join(lines)
+    return "\n\n".join(("\n".join(lines), "\n".join(next_lines)))
 
 
 def _validate_multi_wait(result: Any) -> None:

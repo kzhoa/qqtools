@@ -34,7 +34,7 @@ the upgraded commands. Fix either case with 1.4.0 first.
 
 A binding that kept an older name after `qexp agent name --set-to` (for example
 registered as `g2` on a machine now named `g3`) stays supervised after the
-upgrade but admits no new Tasks. `qexp project list`, `project binding`,
+upgrade but admits no new Tasks. `qexp project list`, `admin binding`,
 `agent status` and `ps` mark it `name_mismatch`. Repair it in one of two ways:
 
 ```sh
@@ -46,9 +46,9 @@ qexp project register PATH           # registers it as g3
 
 `project register --machine`, `--name-source`, `--replace-current`,
 `--cancel-replacement` and `qexp admin takeover` are removed. Replacement
-hardware initializes as the lost machine (`qexp init --machine g2`) and runs
+hardware initializes as the lost machine (`qexp agent init --machine g2`) and runs
 `qexp project register PATH --adopt-existing`. To serve a lost machine's Tasks
-from a peer, use Group spillover or `qexp admin machine retire`.
+from a peer, use Group spillover or `qexp admin retire`.
 
 ## Offline Task ID migration in 1.4.0
 
@@ -175,9 +175,9 @@ Use `--machine-runtime-root PATH` when diagnosing a selected nondefault root. Th
 result shows that path, how it was selected, each identity evidence check, and a
 next action. `healthy` has exit status 0 and covers identity only; Agent
 configuration and readiness are outside its scope. `blocked` or `failed` has
-exit status 1. A blocked result does not authorize `qexp init` as a recovery
-shortcut: `init` creates a new identity. A pending replacement must resume its
-recorded target through the existing `init` procedure. Automatic identity
+exit status 1. A blocked result does not authorize `qexp agent init` as a recovery
+shortcut: `agent init` creates a new identity. A pending replacement must resume its
+recorded target through the existing `agent init` procedure. Automatic identity
 restoration is unavailable, so the same command without `--dry-run` is a usage
 error and changes nothing.
 
@@ -331,7 +331,7 @@ stops new claims intentionally rather than scheduling potentially wrong work.
    ```
 
    Restart returns after process replacement. If Project readiness is unverified,
-   follow the scoped inspection in the result. Use `qexp status` from the affected
+   follow the scoped inspection in the result. Use `qexp project status` from the affected
    Project to inspect its binding and current scheduling evidence.
 
 `admin repair` regenerates the ready markers, catalog, and reservations. It does not discard
@@ -358,25 +358,25 @@ legacy descriptor as evidence and does not discard Task or Attempt truth.
 | `task attach ID` | `attach ID` |
 | `task share ID [--after D] [--with M]` | `task availability set ID --sharing spillover [--offer-after D] [--fallback-machines M]` |
 | `task unshare ID` / `task offer ID` | `task availability set ID --sharing private` / `task availability set ID --offer-now`. The latter requires a spillover Task. |
-| `task recover-prelaunch`, `project takeover`, `project recover` | `admin recover-prelaunch`, `admin takeover`, `admin recover`. Reuse the original target, operation ID and confirmation options. |
+| `task recover-prelaunch`, `project takeover`, `project recover` | `admin unstick`, `admin takeover`, `admin rebind`. Reuse the original target, operation ID and confirmation options. |
 | `group config show NAME progress` / `group config set NAME progress` | `group show NAME --progress` / `group set NAME --live-progress` or `--no-live-progress` |
 | `group worker add GROUP MACHINE` | `group worker set GROUP MACHINE --add`. Conflicting policy on an existing worker still fails. |
 | `agent config idle-job disable` | `agent config idle-job set --disable` |
 | `config show agent` / `config set agent` | `agent config show` / `agent config set` with the same options. |
-| `config show notifications` / `config set notifications` / `config reset notifications` | `notifications show --scope project` / `notifications set --scope project` / `notifications reset --scope project`. Keep `--scope global` for a global policy. |
+| `config show notifications` / `config set notifications` / `config reset notifications` | `notify show --scope project` / `notify set --scope project` / `notify reset --scope project`. Keep `--scope global` for a global policy. |
 | `admin repair identity --dry-run` | `admin check --identity` on the selected MachineRuntime. |
-| Ordinary `--machine NAME` | `--expect-machine NAME` to check the local identity. Use `--machine NAME` after `init`, `project register`, or `admin takeover` for their naming or target options. |
+| Ordinary `--machine NAME` | `--expect-machine NAME` to check the local identity. Use `--machine NAME` after `agent init`, `project register`, or `admin retire` for their naming or target options. |
 
-For `notifications set`, omit `--provider feishu`, replace `--unset-secret-env` with
+For `notify set`, omit `--provider feishu`, replace `--unset-secret-env` with
 `--unsigned`, and keep the other settings flags. Use `--webhook-stdin` to set a private
 destination from standard input without changing enablement. Project policy commands require
 a local Project registration. Unbound read-only Project commands can omit the identity assertion.
 
 In 1.3.35, `task show --watch` and `task logs --follow` finish at a terminal
-result by default. In 1.4.0 use `show --watch` and `logs --follow` to follow
+result by default. Use `show --watch` and `logs --follow` to follow
 later Attempts. Remove `--follow-retries` and use `--interval` to set the polling
 interval. Both viewers stay open if no retry arrives. For scripts that must
-finish, use `task wait TASK_ID` then `show TASK_ID` or `logs TASK_ID --attempt NUMBER`.
+finish, use `wait TASK_ID` then `show TASK_ID` or `admin attempts` / `admin log`.
 
 ## Historical migration support matrix
 

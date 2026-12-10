@@ -140,7 +140,7 @@ def test_operation_inspection_preserves_timestamps_and_lifecycle_outcome(tmp_pat
     assert result["lifecycle_outcome"] == "blocked"
     assert result["created_at"] == "2026-09-22T10:00:00Z"
     assert result["updated_at"] == "2026-09-22T10:01:00Z"
-    assert result["next_action"] == f"qexp admin operation show {reference} --project {cfg.project_root}"
+    assert result["next_action"] == f"qexp admin operation {reference} --project {cfg.project_root}"
 
 
 def test_operation_reference_rejects_wrong_project_before_record_lookup(tmp_path: Path, monkeypatch) -> None:

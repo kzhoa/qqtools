@@ -5,30 +5,33 @@ import time
 
 
 def test_gpu_policy_cli_is_machine_scoped_and_revisioned(tmp_path, capsys) -> None:
+    from qqtools.plugins.qexp.agent.context import MachineRuntime
+    from qqtools.plugins.qexp.agent.setup import initialize_machine
     from qqtools.plugins.qexp.cli.entrypoint import main
 
     runtime_root = tmp_path / "machine"
-    common = ["--machine-runtime-root", str(runtime_root), "agent", "config", "gpus"]
+    initialize_machine(MachineRuntime(runtime_root), "gpu-1")
+    common = ["--machine-runtime-root", str(runtime_root), "gpus"]
 
-    assert main([*common, "set", "--visible", "2,0", "--expected-revision", "0", "--format", "json"]) == 0
+    assert main([*common, "2,0", "--expected-revision", "0", "--format", "json"]) == 0
     current = json.loads(capsys.readouterr().out)
     assert current["previous_revision"] == 0
     assert current["current_revision"] == 1
     assert current["mode"] == "explicit"
     assert current["configured_gpu_ids"] == [0, 2]
 
-    assert main([*common, "set", "--none", "--expected-revision", "1", "--format", "json"]) == 0
+    assert main([*common, "none", "--expected-revision", "1", "--format", "json"]) == 0
     none = json.loads(capsys.readouterr().out)
     assert none["current_revision"] == 2
     assert none["configured_gpu_ids"] == []
 
-    assert main([*common, "reset", "--expected-revision", "2", "--format", "json"]) == 0
+    assert main([*common, "all", "--expected-revision", "2", "--format", "json"]) == 0
     reset = json.loads(capsys.readouterr().out)
     assert reset["current_revision"] == 3
     assert reset["mode"] == "auto"
     assert reset["source"] == "pending"
 
-    assert main([*common, "show", "--format", "json"]) == 0
+    assert main([*common, "--format", "json"]) == 0
     shown = json.loads(capsys.readouterr().out)
     assert shown["revision"] == 3
     assert shown["source"] == "pending"
@@ -37,37 +40,43 @@ def test_gpu_policy_cli_is_machine_scoped_and_revisioned(tmp_path, capsys) -> No
 
 
 def test_gpu_policy_cli_rejects_invalid_lists_without_replacing_policy(tmp_path, capsys) -> None:
+    from qqtools.plugins.qexp.agent.context import MachineRuntime
+    from qqtools.plugins.qexp.agent.setup import initialize_machine
     from qqtools.plugins.qexp.cli.entrypoint import main
 
     runtime_root = tmp_path / "machine"
-    common = ["--machine-runtime-root", str(runtime_root), "agent", "config", "gpus"]
-    assert main([*common, "set", "--visible", "0,1"]) == 0
+    initialize_machine(MachineRuntime(runtime_root), "gpu-1")
+    common = ["--machine-runtime-root", str(runtime_root), "gpus"]
+    assert main([*common, "0,1"]) == 0
     capsys.readouterr()
 
     for invalid in ("", "0,", "0,0", "+1", "1-2"):
-        assert main([*common, "set", "--visible", invalid]) == 2
+        assert main([*common, invalid]) == 2
         capsys.readouterr()
 
-    assert main([*common, "set", "--visible", "0,0", "--format", "json"]) == 2
+    assert main([*common, "0,0", "--format", "json"]) == 2
     error = json.loads(capsys.readouterr().out)["error"]
     assert error["code"] == "invalid_argument"
 
-    assert main([*common, "show", "--format", "json"]) == 0
+    assert main([*common, "--format", "json"]) == 0
     shown = json.loads(capsys.readouterr().out)
     assert shown["revision"] == 1
     assert shown["configured_gpu_ids"] == [0, 1]
 
 
 def test_explicit_none_does_not_change_cpu_lane(tmp_path, capsys) -> None:
+    from qqtools.plugins.qexp.agent.context import MachineRuntime
+    from qqtools.plugins.qexp.agent.setup import initialize_machine
     from qqtools.plugins.qexp.cli.entrypoint import main
 
     runtime_root = tmp_path / "machine"
-    root = ["--machine-runtime-root", str(runtime_root), "agent"]
-    assert main([*root, "config", "cpu", "set", "--capacity", "2", "--format", "json"]) == 0
+    initialize_machine(MachineRuntime(runtime_root), "gpu-1")
+    root = ["--machine-runtime-root", str(runtime_root)]
+    assert main([*root, "cpus", "2", "--format", "json"]) == 0
     capsys.readouterr()
-    assert main([*root, "config", "gpus", "set", "--none", "--format", "json"]) == 0
+    assert main([*root, "gpus", "none", "--format", "json"]) == 0
     capsys.readouterr()
-    assert main([*root, "config", "cpu", "show", "--format", "json"]) == 0
+    assert main([*root, "cpus", "--format", "json"]) == 0
     lane = json.loads(capsys.readouterr().out)
     assert lane["cpu_lane"] == {"capacity": 2, "revision": 1}
 
@@ -156,7 +165,7 @@ def test_startup_retains_actionable_missing_gpu_warning(tmp_path, monkeypatch) -
         warning = next(item for item in status["warnings"] if item["reason"] == "configured_gpu_ids_not_discovered")
         assert warning["discovered_gpu_ids"] == [0, 1]
         assert warning["undiscovered_configured_gpu_ids"] == [12]
-        assert "--visible 1" in "\n".join(warning["repair_commands"])
+        assert "qexp gpus 1" in "\n".join(warning["repair_commands"])
         shown = show_gpu_policy(runtime)
         shown_warning = next(
             item for item in shown["warnings"] if item["reason"] == "configured_gpu_ids_not_discovered"
@@ -210,3 +219,20 @@ def test_crashed_agent_observation_is_not_treated_as_running(tmp_path, monkeypat
     assert shown["agent_running"] is False
     assert shown["source"] == "pending"
     assert shown["visible_gpu_ids"] is None
+
+
+def test_gpus_readonly_rejects_expected_revision(tmp_path, capsys) -> None:
+    import json
+
+    from qqtools.plugins.qexp.agent.context import MachineRuntime
+    from qqtools.plugins.qexp.agent.setup import initialize_machine
+    from qqtools.plugins.qexp.cli.entrypoint import main
+
+    runtime = MachineRuntime(tmp_path / "machine")
+    initialize_machine(runtime, "gpu-1")
+    capsys.readouterr()
+
+    code = main(["--machine-runtime-root", str(runtime.root), "gpus", "--expected-revision", "1", "--format=json"])
+    assert code == 2
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["error"]["code"] == "invalid_argument"

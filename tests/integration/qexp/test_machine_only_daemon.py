@@ -282,7 +282,7 @@ def test_restart_cli_reports_only_fresh_observations_for_the_replaced_agent(tmp_
     omitted = sorted(bindings, key=lambda binding: binding.project_id)[2].shared_root.parent
     assert main([*prefix[:-1], "status"]) == 0
     commands = [shlex.split(line) for line in capsys.readouterr().out.splitlines() if line.lstrip().startswith("qexp ")]
-    assert ["qexp", *prefix[:2], "--project", str(omitted), "status"] in commands
+    assert ["qexp", *prefix[:2], "--project", str(omitted), "project", "status"] in commands
 
 
 @pytest.mark.parametrize("missing", ["inventory", "registry"])

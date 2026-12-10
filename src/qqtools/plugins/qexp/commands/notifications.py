@@ -184,7 +184,7 @@ def _mutation_result(
     except Exception:
         if committed:
             raise ValueError(
-                "Notification policy was updated, but its status could not be rendered; run 'qexp notifications show'."
+                "Notification policy was updated, but its status could not be rendered; run 'qexp notify show'."
             ) from None
         raise ValueError("Notification policy status could not be rendered; retry show.") from None
     result.update(

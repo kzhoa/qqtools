@@ -69,79 +69,6 @@ def _attempt_elapsed(item: Mapping[str, Any], *, now: datetime | None = None) ->
     return _format_duration(delta if delta >= 0 else None)
 
 
-def _validate_resolve(result: Any) -> None:
-    value = _mapping(result, "resolve payload")
-    if _required_int(value, "schema_version", "resolve payload") != 1:
-        raise ValueError("resolve payload.schema_version must be 1")
-    machine_runtime = _required_mapping(value, "machine_runtime", "resolve payload")
-    for key in ("machine_runtime_root", "initialized", "identity_state"):
-        _required(machine_runtime, key, "resolve payload.machine_runtime")
-    _required_bool(machine_runtime, "initialized", "resolve payload.machine_runtime")
-    if value.get("project") is not None:
-        project = _mapping(value["project"], "resolve payload.project")
-        for key in ("project_root", "shared_root", "project_id", "selection_source"):
-            _required(project, key, "resolve payload.project")
-    else:
-        _required(value, "project", "resolve payload")
-    if value.get("target") is not None:
-        target = _mapping(value["target"], "resolve payload.target")
-        for key in ("query", "status", "match_kind", "task_id", "candidates", "complete"):
-            _required(target, key, "resolve payload.target")
-        _required_bool(target, "complete", "resolve payload.target")
-        _sequence(target["candidates"], "resolve payload.target.candidates")
-    else:
-        _required(value, "target", "resolve payload")
-
-
-def _render_resolve(result: Mapping[str, Any], presentation: Mapping[str, object]) -> str:
-    color = bool(presentation.get("color", False))
-    machine = result["machine_runtime"]
-    sections = [
-        _section(
-            "MachineRuntime",
-            (
-                ("Root", _opt(machine.get("machine_runtime_root"))),
-                ("State", _opt(machine.get("identity_state"))),
-                ("Machine", _opt(machine.get("machine_name"))),
-                ("Runtime ID", _opt(machine.get("runtime_id"))),
-                ("Error", _opt(machine.get("identity_error"))),
-            ),
-        )
-    ]
-    project = result.get("project")
-    if isinstance(project, Mapping):
-        sections.append(
-            _section(
-                "Project",
-                (
-                    ("Root", _opt(project.get("project_root"))),
-                    ("Shared root", _opt(project.get("shared_root"))),
-                    ("Project ID", _opt(project.get("project_id"))),
-                    ("Source", _opt(project.get("selection_source"))),
-                ),
-            )
-        )
-    else:
-        sections.append(_section("Project", (("State", "none"),)))
-    target = result.get("target")
-    if isinstance(target, Mapping):
-        candidates = target.get("candidates") or ()
-        sections.append(
-            _section(
-                "Target",
-                (
-                    ("Query", _opt(target.get("query"))),
-                    ("State", _opt(target.get("status"))),
-                    ("Match kind", _opt(target.get("match_kind"))),
-                    ("Task ID", _opt(target.get("task_id"))),
-                    ("Candidates", _format_bounded_list(candidates, limit=10) if candidates else None),
-                    ("Complete", target.get("complete")),
-                ),
-            )
-        )
-    return style_lines("\n\n".join(section for section in sections if section), color=color)
-
-
 def _validate_attempt_summary(item: Any, label: str) -> Mapping[str, Any]:
     attempt = _mapping(item, label)
     for key in (
@@ -213,8 +140,8 @@ def _render_task_attempts(result: Mapping[str, Any], presentation: Mapping[str, 
         operand = ("--", task_id) if task_id.startswith("-") else (task_id,)
         lines.append(
             format_next(
-                [("task", "attempt", "show", *operand, str(items[0]["attempt_number"]))],
-                current=("task", "attempts", *operand),
+                [("admin", "attempts", *operand, str(items[0]["attempt_number"]))],
+                current=("admin", "attempts", *operand),
                 presentation=presentation,
                 project=result.get("project_root"),
             )
@@ -562,13 +489,12 @@ def _render_project_binding(result: Mapping[str, Any], presentation: Mapping[str
         lines.append("  Verify the registration owner and generation before changing this binding.")
     elif status == "conflict":
         lines.append("  Compare the binding records and resolve the conflict before making changes.")
-    inspect = format_runtime_action(("project", "binding", project, "--json"), scope)
+    inspect = format_runtime_action(("admin", "binding", project, "--json"), scope)
     lines.append(f"Next: {inspect}")
     return "\n".join(lines)
 
 
 CONTRACTS = {
-    OutputKind.RESOLVE: OutputContract(_validate_resolve, _render_resolve),
     OutputKind.TASK_ATTEMPTS: OutputContract(_validate_task_attempts, _render_task_attempts),
     OutputKind.TASK_ATTEMPT_SHOW: OutputContract(_validate_task_attempt_show, _render_task_attempt_show),
     OutputKind.TASK_LOG_READ: OutputContract(_validate_task_log_read, _render_task_log_read),

@@ -71,7 +71,7 @@ def parse_prelaunch_target(value: str) -> tuple[str, str]:
     """Decode an observed target into its exact record locator and identity digest."""
     reservation_id, sep, digest = value.rpartition(".")
     if not sep or not _valid_reservation_id(reservation_id) or re.fullmatch(r"[a-f0-9]{64}", digest) is None:
-        raise ValueError("--expected-target must be the token printed by qexp status.")
+        raise ValueError("--expected-target must be the token printed by qexp project status.")
     return reservation_id, digest
 
 

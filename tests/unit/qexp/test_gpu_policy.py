@@ -101,7 +101,7 @@ def test_policy_precedence_intersection_and_missing_ids(tmp_path) -> None:
     warning = next(item for item in persisted.warnings if item["reason"] == "configured_gpu_ids_not_discovered")
     assert warning["configured_gpu_ids"] == [3, 6, 12, 45, 78]
     assert warning["visible_gpu_ids"] == [3]
-    assert "--visible 3" in "\n".join(warning["repair_commands"])
+    assert "qexp gpus 3" in "\n".join(warning["repair_commands"])
 
 
 def test_discovery_failure_does_not_classify_configured_ids_as_missing(tmp_path) -> None:

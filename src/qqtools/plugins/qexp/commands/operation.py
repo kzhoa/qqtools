@@ -319,7 +319,7 @@ def inspect_operation(cfg: RootConfig, reference: str) -> tuple[dict[str, object
     next_action = None
     if lifecycle_outcome in {"waiting_ack", "blocked", "pending"}:
         next_action = (
-            "qexp admin operation show " + shlex.quote(reference) + " --project " + shlex.quote(str(cfg.project_root))
+            "qexp admin operation " + shlex.quote(reference) + " --project " + shlex.quote(str(cfg.project_root))
         )
     result.update(
         {

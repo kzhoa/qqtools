@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import re
 import shlex
 import subprocess
 import sys
@@ -43,7 +44,7 @@ def _run_cli(argv: list[str], capsys: pytest.CaptureFixture[str]) -> tuple[int, 
 
 
 def _run_json(argv: list[str], capsys: pytest.CaptureFixture[str]) -> tuple[int, dict[str, Any], str]:
-    if argv and argv[0] in {"run", "submit"}:
+    if argv and argv[0] == "run":
         full_argv = [argv[0], "--json", *argv[1:]]
     elif "--" in argv:
         sep = argv.index("--")
@@ -114,7 +115,7 @@ def _submit_task(
     group: str | None = None,
     cmd: list[str] | None = None,
 ) -> dict[str, Any]:
-    argv = ["submit", "-p", str(project_root), "--no-activate", "--json"]
+    argv = ["run", "-p", str(project_root), "--no-activate", "--json"]
     if name:
         argv.extend(["--name", name])
     if group:
@@ -189,7 +190,7 @@ def _mark_task_phase(
     return attempt
 
 
-@pytest.mark.parametrize("command", [["top"], ["ps", "--watch"]])
+@pytest.mark.parametrize("command", [["ps", "--watch"]])
 def test_live_overview_renders_before_interrupt(tmp_path, monkeypatch, capsys, command):
     workspace = _setup_cli_workspace(tmp_path, monkeypatch)
 
@@ -246,11 +247,13 @@ def test_cli_groups_help_and_validates_output_modes(
     # Bare `qexp` prints grouped help and exits 0.
     bare_exit_code, help_out, _ = _run_cli([], capsys)
     assert bare_exit_code == 0
-    assert "Everyday Commands (Porcelain)" in help_out
-    assert "Setup & Plumbing Commands (Plumbing)" in help_out
-    assert "Admin & Recovery Commands (Admin)" in help_out
-    for cmd in ("ps", "top", "run", "resolve", "admin"):
+    assert "Everyday Commands" in help_out
+    assert "Management Commands" in help_out
+    assert "Admin & Recovery Commands" in help_out
+    for cmd in ("ps", "run", "admin"):
         assert cmd in help_out
+    for retired in ("top", "resolve", "notifications", "submit"):
+        assert not re.search(rf"^\s+{re.escape(retired)}\b", help_out, re.MULTILINE)
 
     # Conflicting `--json` + `--format human` and `-p A --project B` fail BEFORE domain work (exit 2).
     format_conflict_exit_code, fmt_payload, _ = _run_cli(["ps", "--json", "--format", "human"], capsys)
@@ -268,8 +271,8 @@ def test_cli_groups_help_and_validates_output_modes(
         ["logs", "missing", "--format", "json"],
         ["show", "missing", "-w", "--json"],
         ["ps", "-w", "--format", "json"],
-        ["top", "--json"],
-        ["--forma=json", "top"],
+        ["ps", "-w", "--json"],
+        ["--forma=json", "ps", "-w"],
     ):
         bad_exit_code, _, err_bad = _run_cli(argv, capsys)
         assert bad_exit_code == 2, (argv, err_bad)
@@ -385,7 +388,7 @@ def test_last_task_pointer_tracks_local_commits_per_project(
 
     # Fresh commit sets `@last`; replay after newer submission keeps newer `@last`; dry-run leaves `@last` alone.
     _submit_k1 = [
-        "submit",
+        "run",
         "-p",
         str(project_root),
         "--no-activate",
@@ -403,7 +406,7 @@ def test_last_task_pointer_tracks_local_commits_per_project(
     t_b = _submit_task(project_root, capsys)["task_ids"][0]
 
     # Dry-run does not update `@last`.
-    assert main(["submit", "-p", str(project_root), "--dry-run", "--", "echo", "dry"]) == 0
+    assert main(["run", "-p", str(project_root), "--dry-run", "--", "echo", "dry"]) == 0
     capsys.readouterr()
     assert read_last_task_id(workspace["runtime_root"], cfg, project_id=project_id(cfg.shared_root)) == t_b
 
@@ -601,12 +604,12 @@ def test_run_resolves_submission_options_before_forwarding_command_arguments(
     assert child_out["preview"]["tasks"][0]["depends_on_task_ids"] == parent_out["task_ids"]
     for selector in ("@last", parent_out["task_ids"][0][:8]):
         code, preview, _ = _run_json(
-            ["submit", "-p", str(project_a), "--depends-on", selector, "--dry-run", "--", "true"], capsys
+            ["run", "-p", str(project_a), "--depends-on", selector, "--dry-run", "--", "true"], capsys
         )
         assert code == 0 and preview["preview"]["tasks"][0]["depends_on_task_ids"] == parent_out["task_ids"]
     for selector in ("*child*", "no-such-human-name"):
         code, rejected, _ = _run_json(
-            ["submit", "-p", str(project_a), "--depends-on", selector, "--dry-run", "--", "true"], capsys
+            ["run", "-p", str(project_a), "--depends-on", selector, "--dry-run", "--", "true"], capsys
         )
         assert code == 2 and rejected["outcome"] == "rejected"
 
@@ -675,7 +678,7 @@ def test_batch_mutations_apply_only_to_eligible_frozen_targets(
     def prompt_and_submit_b(_prompt: str) -> str:
         # While confirmation is waiting, submit Task B (`@last` now points to `task_b`!).
         nonlocal task_b
-        assert main(["submit", "-p", str(project_root), "--no-activate", "--", "echo", "b"]) == 0
+        assert main(["run", "-p", str(project_root), "--no-activate", "--", "echo", "b"]) == 0
         task_b = read_last_task_id(workspace["runtime_root"], cfg, project_id=project_id(cfg.shared_root))
         assert task_b and task_b != task_a
         return "y"
@@ -950,7 +953,7 @@ def test_observation_commands_render_details_and_report_unavailable_projects(
     assert show_plain_json == detailed_show_json
     show_text_exit_code, show_human, _ = _run_cli(["show", t_why_01, "-p", str(project_root), "--details"], capsys)
     assert show_text_exit_code == 0
-    assert f"qexp task attempts {t_why_01}" in show_human
+    assert f"qexp admin attempts {t_why_01}" in show_human
 
     # `ps -a` missing mount reports `unavailable` without failing healthy projects.
     missing_proj = tmp_path / "missing-mount"
@@ -1100,7 +1103,7 @@ def test_concurrent_submission_replay_preserves_newer_last_task(tmp_path, monkey
     workspace = _setup_cli_workspace(tmp_path, monkeypatch)
     project = workspace["project_root"]
     argv = [
-        "submit",
+        "run",
         "-p",
         str(project),
         "--no-activate",
@@ -1230,7 +1233,7 @@ def test_batch_observation_error_preserves_accepted_tasks(tmp_path, monkeypatch,
     assert load_task(workspace["cfg"], second).state["projection"] == "queued"
 
 
-@pytest.mark.parametrize("command", [["ps", "--watch"], ["top"]])
+@pytest.mark.parametrize("command", [["ps", "--watch"]])
 def test_dashboard_project_notice_per_flushed_frame(tmp_path, monkeypatch, capsys, command):
     workspace = _setup_cli_workspace(tmp_path, monkeypatch)
     monkeypatch.setenv("QEXP_SHARED_ROOT", str(workspace["cfg"].shared_root))
@@ -1250,7 +1253,7 @@ def test_dashboard_project_notice_per_flushed_frame(tmp_path, monkeypatch, capsy
     assert capsys.readouterr().err == ""
 
 
-@pytest.mark.parametrize("command", [["ps"], ["ps", "--watch"], ["top"]])
+@pytest.mark.parametrize("command", [["ps"], ["ps", "--watch"]])
 def test_dashboard_failure_before_first_frame(tmp_path, monkeypatch, capsys, command):
     workspace = _setup_cli_workspace(tmp_path, monkeypatch)
     monkeypatch.chdir(workspace["project_root"])
@@ -1294,8 +1297,8 @@ def test_failed_task_copyable_hints_and_json_note(tmp_path, monkeypatch, capsys,
     expected = ["qexp", "why", task_id]
     if selection == "explicit":
         expected += ["--project", str(project)]
-    why = next(line.strip()[6:] for line in output.splitlines() if line.startswith("  Next: "))
-    retry = next(line.strip()[10:] for line in output.splitlines() if line.startswith("  To retry: "))
+    why = next(line.strip()[6:] for line in output.splitlines() if line.startswith("    Next: "))
+    retry = next(line.strip()[10:] for line in output.splitlines() if line.startswith("    To retry: "))
     assert shlex.split(why) == expected
     assert shlex.split(retry) == ["qexp", "retry", *expected[2:]]
     code, payload, _ = _run_json(["ps", *locator], capsys)
@@ -1318,7 +1321,9 @@ def test_failed_task_copyable_hints_and_json_note(tmp_path, monkeypatch, capsys,
             _assert_cli_command_parses(shlex.join(args))
 
 
-@pytest.mark.parametrize("argv", [["gpus"], ["cpus"], ["status"], ["agent", "status"], ["config", "show"]])
+@pytest.mark.parametrize(
+    "argv", [["gpus"], ["cpus"], ["project", "status"], ["agent", "status"], ["project", "config", "show"]]
+)
 def test_details_flag_preserves_json_bytes(tmp_path, monkeypatch, capsys, argv):
     workspace = _setup_cli_workspace(tmp_path, monkeypatch)
     monkeypatch.chdir(workspace["project_root"])
@@ -1420,7 +1425,7 @@ def test_why_without_logs_recommends_available_actions(tmp_path, monkeypatch, ca
     assert "Log note:" in output
     expected = [f"qexp show {task_id} --details"]
     if phase in {"queued", "blocked"}:
-        expected.insert(0, "qexp status")
+        expected.insert(0, "qexp project status")
     else:
         expected.append(f"qexp retry {task_id}")
     assert [line for line in output.splitlines() if line.startswith("Next: ")] == [f"Next: {cmd}" for cmd in expected]

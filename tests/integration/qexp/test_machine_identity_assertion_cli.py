@@ -11,11 +11,14 @@ pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
 
 
 def _gpu_command(runtime_root, *args: str) -> list[str]:
-    return ["--machine-runtime-root", str(runtime_root), "agent", "config", "gpus", *args, "--format", "json"]
+    return ["--machine-runtime-root", str(runtime_root), "gpus", *args, "--format", "json"]
 
 
 def _initialize(runtime_root, capsys) -> None:
-    assert main(["init", "--machine", "gpu-1", "--machine-runtime-root", str(runtime_root), "--format", "json"]) == 0
+    assert (
+        main(["agent", "init", "--machine", "gpu-1", "--machine-runtime-root", str(runtime_root), "--format", "json"])
+        == 0
+    )
     capsys.readouterr()
 
 
@@ -25,14 +28,14 @@ def test_gpu_policy_rejects_machine_as_a_runtime_path(tmp_path, capsys, option, 
     runtime_root = tmp_path / "machine"
     _initialize(runtime_root, capsys)
 
-    assert main([*_gpu_command(runtime_root, "set", "--visible", "0", "--expect-machine", "gpu-1")]) == 0
+    assert main([*_gpu_command(runtime_root, "0", "--expect-machine", "gpu-1")]) == 0
     first = json.loads(capsys.readouterr().out)
     assert first["current_revision"] == 1
 
-    command = _gpu_command(runtime_root, "set", "--visible", "1")
+    command = _gpu_command(runtime_root, "1")
     assert main([*option, *command] if at_root else [*command, *option]) == 2
     capsys.readouterr()
-    assert main(_gpu_command(runtime_root, "show")) == 0
+    assert main(_gpu_command(runtime_root)) == 0
     second = json.loads(capsys.readouterr().out)
     assert second["revision"] == 1
     assert second["configured_gpu_ids"] == [0]
@@ -41,16 +44,16 @@ def test_gpu_policy_rejects_machine_as_a_runtime_path(tmp_path, capsys, option, 
 def test_machine_assertion_mismatch_fails_before_gpu_policy_mutation(tmp_path, capsys) -> None:
     runtime_root = tmp_path / "machine"
     _initialize(runtime_root, capsys)
-    assert main([*_gpu_command(runtime_root, "set", "--visible", "0")]) == 0
+    assert main([*_gpu_command(runtime_root, "0")]) == 0
     capsys.readouterr()
 
-    assert main([*_gpu_command(runtime_root, "set", "--visible", "1", "--expect-machine", "wrong")]) == 2
+    assert main([*_gpu_command(runtime_root, "1", "--expect-machine", "wrong")]) == 2
     mismatch = json.loads(capsys.readouterr().out)["error"]["message"]
     assert "expected 'wrong'" in mismatch
     assert "actual local agent identity is 'gpu-1'" in mismatch
     assert "assertion" in mismatch
 
-    assert main([*_gpu_command(runtime_root, "show", "--format", "json")]) == 0
+    assert main([*_gpu_command(runtime_root, "--format", "json")]) == 0
     shown = json.loads(capsys.readouterr().out)
     assert shown["revision"] == 1
     assert shown["configured_gpu_ids"] == [0]
@@ -65,7 +68,7 @@ def test_machine_assertion_mismatch_fails_before_gpu_policy_mutation(tmp_path, c
 )
 def test_conflicting_machine_assertions_fail_before_dispatch(tmp_path, capsys, assertions) -> None:
     _initialize(tmp_path / "machine", capsys)
-    command = _gpu_command(tmp_path / "machine", "set", "--visible", "0", *assertions)
+    command = _gpu_command(tmp_path / "machine", "0", *assertions)
     assert main(command) == 2
     captured = capsys.readouterr()
     assert "conflicting values" in json.loads(captured.out)["error"]["message"]
@@ -77,7 +80,7 @@ def test_equal_machine_assertions_are_accepted_across_parser_levels(tmp_path, ca
     command = [
         "--expect-machine",
         "gpu-1",
-        *_gpu_command(runtime_root, "set", "--visible", "0"),
+        *_gpu_command(runtime_root, "0"),
         "--expect-machine",
         "gpu-1",
     ]
@@ -90,7 +93,7 @@ def test_qexp_machine_remains_an_assertion_source(tmp_path, monkeypatch, capsys)
     runtime_root = tmp_path / "machine"
     _initialize(runtime_root, capsys)
     monkeypatch.setenv("QEXP_MACHINE", "wrong")
-    assert main([*_gpu_command(runtime_root, "set", "--visible", "0", "--expect-machine", "gpu-1")]) == 2
+    assert main([*_gpu_command(runtime_root, "0", "--expect-machine", "gpu-1")]) == 2
     assert "QEXP_MACHINE" in json.loads(capsys.readouterr().out)["error"]["message"]
 
 
@@ -104,7 +107,7 @@ def test_help_distinguishes_assertion_setup_and_placement(capsys) -> None:
     assert "identity assertion" in root_help
 
     with pytest.raises(SystemExit) as exc_info:
-        main(["init", "--help"])
+        main(["agent", "init", "--help"])
     assert exc_info.value.code == 0
     init_help = " ".join(capsys.readouterr().out.split())
     assert "identity" in init_help
@@ -113,7 +116,7 @@ def test_help_distinguishes_assertion_setup_and_placement(capsys) -> None:
 
 def test_expect_machine_is_not_a_setup_identity_option(tmp_path, capsys) -> None:
     with pytest.raises(SystemExit) as exc_info:
-        main(["init", "--expect-machine", "gpu-1", "--machine-runtime-root", str(tmp_path / "machine")])
+        main(["agent", "init", "--expect-machine", "gpu-1", "--machine-runtime-root", str(tmp_path / "machine")])
     assert exc_info.value.code == 2
     assert "unrecognized arguments" in capsys.readouterr().err
 

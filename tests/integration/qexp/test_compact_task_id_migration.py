@@ -1090,7 +1090,7 @@ def test_replay_renamed_supersession_from_task_and_older_attempt(tmp_path, monke
     before = current.read_bytes()
     machine_root = tmp_path / "replay-machine"
     MachineRuntime(machine_root).ensure_binding(root, cfg.machine_name)
-    monkeypatch.setattr("qqtools.plugins.qexp.cli.project_handlers.ensure_local_agent_active", lambda *a, **kw: True)
+    monkeypatch.setattr("qqtools.plugins.qexp.cli.porcelain_handlers.ensure_local_agent_active", lambda *a, **kw: True)
     for attempt in reversed(history):
         path = attempt_path(root, new, attempt.attempt_number)
         assert read_json(path)["attempt"]["phase"] == historical_phase
@@ -1120,7 +1120,6 @@ def test_replay_renamed_supersession_from_task_and_older_attempt(tmp_path, monke
             str(cfg.runtime_root),
             "--machine-runtime-root",
             str(machine_root),
-            "task",
             "retry",
             new,
             "--supersede-attempt",

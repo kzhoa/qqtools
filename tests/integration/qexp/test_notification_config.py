@@ -25,8 +25,20 @@ def test_secret_env_can_be_cleared_alone_and_with_another_edit(tmp_path, capsys)
         str(cfg.runtime_root),
         "--machine-runtime-root",
         str(runtime_root),
-        "notifications",
+        "notify",
         "set",
+        "--scope",
+        "project",
+    ]
+    enable_command = [
+        "--project",
+        str(cfg.shared_root),
+        "--runtime-root",
+        str(cfg.runtime_root),
+        "--machine-runtime-root",
+        str(runtime_root),
+        "notify",
+        "enable",
         "--scope",
         "project",
     ]
@@ -37,7 +49,8 @@ def test_secret_env_can_be_cleared_alone_and_with_another_edit(tmp_path, capsys)
     assert load_policy(runtime_root, "project", project_id)["override"]["destination"]["signing"] == "unsigned"
 
     assert main(command + ["--secret-env", "FEISHU_SIGNING_SECRET"]) == 0
-    assert main(command + ["--unsigned", "--enabled"]) == 0
+    assert main(command + ["--unsigned"]) == 0
+    assert main(enable_command) == 0
     override = load_policy(runtime_root, "project", project_id)["override"]
     assert override["destination"]["signing"] == "unsigned"
     assert override["enabled"] is True
@@ -60,7 +73,7 @@ def test_project_notification_edit_reads_stdin_without_enabling_delivery(tmp_pat
         cfg.machine_name,
         "--machine-runtime-root",
         str(runtime.root),
-        "notifications",
+        "notify",
         "set",
         "--scope",
         "project",
@@ -83,3 +96,25 @@ def test_project_notification_edit_reads_stdin_without_enabling_delivery(tmp_pat
     assert main(command) == 2
     assert "non-empty first input line" in json.loads(capsys.readouterr().out)["error"]["message"]
     assert load_policy(runtime.root, "project", result["project_id"])["revision"] == result["revision"]
+
+
+def test_notify_set_global_enforces_expect_machine(tmp_path, capsys):
+    runtime = MachineRuntime(tmp_path / "machine-runtime")
+    initialize_machine(runtime, "gpu-1")
+    command = [
+        "--machine-runtime-root",
+        str(runtime.root),
+        "notify",
+        "set",
+        "--scope",
+        "global",
+        "--expect-machine",
+        "wrong-machine",
+        "--timeout",
+        "5s",
+        "--format=json",
+    ]
+    assert main(command) == 2
+    error = json.loads(capsys.readouterr().out)["error"]
+    assert "expected 'wrong-machine'" in error["message"]
+    assert "actual local agent identity is 'gpu-1'" in error["message"]

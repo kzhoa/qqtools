@@ -2,6 +2,35 @@
 
 ## Unreleased
 
+- qexp (compatibility level L0): simplify the CLI into one canonical surface
+  (`Everyday`, `Management`, and `Admin & Recovery`) by removing dual
+  Porcelain/Plumbing mirrors and low-frequency top-level shortcuts. Removed
+  commands exit with status 2 (syntax error). Owner-approved Protected Workflow
+  updates replace `qexp init` with `qexp agent init` and `qexp submit` with
+  `qexp run` (documented in `docs/spec/qexp_product_spec.md`).
+  - Migration table:
+    - `qexp init` -> `qexp agent init`
+    - `qexp submit` -> `qexp run` (`--idempotency-key` now visible under Advanced Options)
+    - `qexp status` -> `qexp project status`
+    - `qexp config <show|set|reset>` -> `qexp project config <show|set|reset>`
+    - `qexp top` -> `qexp ps --watch`
+    - `qexp notifications <setup|show|test|set|reset>` -> `qexp notify <setup|show|test|set|reset>`, and `qexp notifications set --enabled|--disabled` -> `qexp notify enable|disable` (`--expect-machine` enforced on global scope)
+    - `qexp resolve` -> removed
+    - `qexp task show` -> `qexp show`
+    - `qexp task cancel` -> `qexp cancel`
+    - `qexp task retry` -> `qexp retry` (now supports `--supersede-attempt ATTEMPT_ID` and `-q`/`--quiet`)
+    - `qexp task wait` -> `qexp wait`
+    - `qexp agent config gpus <show|set|reset>` -> `qexp gpus [all|none|0,1,...]` (now supports `--expected-revision`)
+    - `qexp agent config cpu <show|set>` -> `qexp cpus [N]`
+    - `qexp project binding` -> `qexp admin binding`
+    - `qexp admin ready inspect` -> `qexp admin ready`
+    - `qexp admin operation show` -> `qexp admin operation`
+    - `qexp task log-read` -> `qexp admin log`
+    - `qexp task attempts TASK [N]` / `qexp task attempt show TASK N` -> `qexp admin attempts TASK [N]`
+    - `qexp admin machine retire` -> `qexp admin retire`
+    - `qexp admin recover` -> `qexp admin rebind`
+    - `qexp admin recover-prelaunch` -> `qexp admin unstick`
+
 ## v1.4.2
 
 - qexp: reduce shared-filesystem metadata and synchronous-write amplification on

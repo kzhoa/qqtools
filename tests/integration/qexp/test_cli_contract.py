@@ -55,7 +55,7 @@ def _mark_legacy_orphaned(cfg, task, attempt) -> None:
 
 
 def test_explicit_cli_validation_errors_are_structured(tmp_path: Path, capsys) -> None:
-    assert main(["init", "--format=json"]) == 2
+    assert main(["agent", "init", "--format=json"]) == 2
     assert json.loads(capsys.readouterr().out)["error"]["code"] == "invalid_argument"
 
     assert (
@@ -76,7 +76,7 @@ def test_explicit_cli_validation_errors_are_structured(tmp_path: Path, capsys) -
 
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
     task = submit(cfg, ["echo", "ok"])
-    assert main([*_base_args(cfg), "task", "retry", task.task_id, "--quiet", "--format=json"]) == 2
+    assert main([*_base_args(cfg), "retry", task.task_id, "--quiet", "--format=json"]) == 2
     assert json.loads(capsys.readouterr().out)["error"]["code"] == "invalid_argument"
 
 
@@ -86,12 +86,10 @@ def test_task_cancel_reports_pending_acknowledgement(tmp_path: Path, capsys):
     attempt = claim_task(cfg, task.task_id, [0])
     assert attempt is not None
     assert authorize_launch(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token)
-    assert main([*_base_args(cfg), "task", "cancel", task.task_id, "--format=json"]) == 0
+    assert main([*_base_args(cfg), "cancel", "--yes", task.task_id, "--format=json"]) == 0
     output = json.loads(capsys.readouterr().out)
-    assert output["owning_machine"] == "gpu-1"
-    assert output["outcome"] == "waiting_ack"
-    assert output["operation_state"] == "waiting_ack"
-    assert output["pending_acknowledgement"] is True
+    assert output["action"] == "cancel"
+    assert output["accepted"] == [{"task_id": task.task_id, "reason": "cancellation_requested"}]
 
 
 def test_prelaunch_cancel_reports_completed_without_pending_acknowledgement(tmp_path: Path, capsys):
@@ -99,11 +97,10 @@ def test_prelaunch_cancel_reports_completed_without_pending_acknowledgement(tmp_
     task = submit(cfg, ["echo", "ok"])
     attempt = claim_task(cfg, task.task_id, [0])
     assert attempt is not None
-    assert main([*_base_args(cfg), "task", "cancel", task.task_id, "--format=json"]) == 0
+    assert main([*_base_args(cfg), "cancel", "--yes", task.task_id, "--format=json"]) == 0
     output = json.loads(capsys.readouterr().out)
-    assert output["task_state"] == "cancelled"
-    assert output["operation_state"] == "completed"
-    assert output["pending_acknowledgement"] is False
+    assert output["accepted"] == [{"task_id": task.task_id, "reason": "cancelled"}]
+    assert load_task(cfg, task.task_id).state["projection"] == "cancelled"
 
 
 def test_blocked_orphan_cancel_reports_blocked_recovery_state(tmp_path: Path, capsys) -> None:
@@ -114,13 +111,11 @@ def test_blocked_orphan_cancel_reports_blocked_recovery_state(tmp_path: Path, ca
     assert authorize_launch(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token)
     _mark_legacy_orphaned(cfg, task, attempt)
 
-    assert main([*_base_args(cfg), "task", "cancel", task.task_id, "--format=json"]) == 1
+    assert main([*_base_args(cfg), "cancel", "--yes", task.task_id, "--format=json"]) == 0
 
     output = json.loads(capsys.readouterr().out)
-    assert output["outcome"] == "blocked"
-    assert output["operation_state"] == "blocked"
-    assert output["reason"]
-    assert output["follow_up_command"]
+    assert output["accepted"] == [{"task_id": task.task_id, "reason": "cancellation_requested"}]
+    assert load_task(cfg, task.task_id).state["projection"] == "blocked"
 
 
 def test_task_retry_accepts_blocked_orphan_without_acknowledgement(tmp_path: Path, monkeypatch, capsys):
@@ -131,14 +126,14 @@ def test_task_retry_accepts_blocked_orphan_without_acknowledgement(tmp_path: Pat
     assert authorize_launch(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token)
     _mark_legacy_orphaned(cfg, task, attempt)
     monkeypatch.setattr(
-        "qqtools.plugins.qexp.cli.project_handlers.ensure_local_agent_active", lambda *_args, **_kwargs: False
+        "qqtools.plugins.qexp.cli.porcelain_handlers.ensure_local_agent_active", lambda *_args, **_kwargs: False
     )
 
-    assert main([*_base_args(cfg), "task", "retry", task.task_id]) == 0
+    assert main([*_base_args(cfg), "retry", "--yes", task.task_id]) == 0
 
     output = capsys.readouterr().out
     assert task.task_id in output
-    assert "accepted" in output.lower()
+    assert "retried" in output.lower()
     assert load_task(cfg, task.task_id).state["projection"] == "queued"
 
 
@@ -150,10 +145,10 @@ def test_task_retry_quiet_preserves_task_id_only_output(tmp_path: Path, monkeypa
     assert authorize_launch(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token)
     _mark_legacy_orphaned(cfg, task, attempt)
     monkeypatch.setattr(
-        "qqtools.plugins.qexp.cli.project_handlers.ensure_local_agent_active", lambda *_args, **_kwargs: False
+        "qqtools.plugins.qexp.cli.porcelain_handlers.ensure_local_agent_active", lambda *_args, **_kwargs: False
     )
 
-    assert main([*_base_args(cfg), "task", "retry", task.task_id, "--quiet"]) == 0
+    assert main([*_base_args(cfg), "retry", task.task_id, "--quiet", "--yes"]) == 0
 
     captured = capsys.readouterr()
     assert captured.out == f"{task.task_id}\n"
@@ -193,12 +188,12 @@ def test_help_explains_existing_project_machine_join_and_context_only_use(capsys
 
     assert exc_info.value.code == 0
     top_level_output = " ".join(capsys.readouterr().out.split())
-    assert "qexp init --machine NAME" in top_level_output
+    assert "qexp agent init --machine NAME" in top_level_output
     assert "qexp project register PATH" in top_level_output
     assert "qexp use only saves local CLI" in top_level_output
 
     with pytest.raises(SystemExit) as exc_info:
-        main(["init", "--help"])
+        main(["agent", "init", "--help"])
 
     assert exc_info.value.code == 0
     init_output = " ".join(capsys.readouterr().out.split())
@@ -348,7 +343,7 @@ def test_unbound_context_allows_reads_but_mutations_explain_join_and_recovery(
     assert main(["use", "--project", str(cfg.shared_root)]) == 0
 
     assert main(["task", "list", "--format=json"]) == 0
-    assert main(["submit", "--no-activate", "--", "echo", "blocked"]) == 2
+    assert main(["run", "--no-activate", "--", "echo", "blocked"]) == 2
     error = capsys.readouterr().err
     command = next(line for line in error.splitlines() if line.startswith("qexp ") and "project register" in line)
     assert shlex.split(command) == [
@@ -375,7 +370,7 @@ def test_submit_requires_explicit_project_registration(tmp_path: Path, capsys):
         str(cfg.runtime_root),
         "--machine-runtime-root",
         str(tmp_path / "machine-runtime"),
-        "submit",
+        "run",
         "--",
         "echo",
         "ok",
@@ -487,7 +482,7 @@ def test_raw_and_continuous_task_commands_reject_format_before_project_reads(
 
 
 def test_init_rejects_project_runtime_root_after_cutover(tmp_path: Path, capsys) -> None:
-    assert main(["--runtime-root", str(tmp_path / "runtime"), "init", "--machine", "gpu-1"]) == 2
+    assert main(["--runtime-root", str(tmp_path / "runtime"), "agent", "init", "--machine", "gpu-1"]) == 2
     captured = capsys.readouterr()
     assert "does not accept --runtime-root" in captured.err
 
@@ -500,7 +495,7 @@ def test_submit_requests_local_agent_activation(tmp_path: Path, monkeypatch):
         lambda cfg, *, reason, **kwargs: reasons.append(reason) or True,
     )
 
-    assert main([*_base_args(cfg), "submit", "--", "echo", "ok"]) == 0
+    assert main([*_base_args(cfg), "run", "--", "echo", "ok"]) == 0
     assert reasons == ["submit"]
 
 
@@ -512,7 +507,7 @@ def test_submit_without_activation_persists_task_and_skips_local_agent(tmp_path:
         lambda cfg, *, reason, **kwargs: reasons.append(reason) or True,
     )
 
-    assert main([*_base_args(cfg), "submit", "--no-activate", "--quiet", "--", "echo", "ok"]) == 0
+    assert main([*_base_args(cfg), "run", "--no-activate", "--quiet", "--", "echo", "ok"]) == 0
     task_id = capsys.readouterr().out.strip()
 
     assert reasons == []
@@ -525,7 +520,7 @@ def test_submit_without_activation_does_not_start_local_agent(tmp_path: Path):
     machine = MachineRuntime(cfg.runtime_root.parent / "machine-runtime")
     initialize_machine(machine, cfg.machine_name)
     assert get_machine_agent_status(machine)["is_running"] is False
-    assert main([*_base_args(cfg), "submit", "--no-activate", "--", "echo", "ok"]) == 0
+    assert main([*_base_args(cfg), "run", "--no-activate", "--", "echo", "ok"]) == 0
     assert get_machine_agent_status(machine)["is_running"] is False
 
 
@@ -540,7 +535,7 @@ def test_batch_submit_requests_local_agent_activation(tmp_path: Path, monkeypatc
         lambda cfg, *, reason, **kwargs: reasons.append(reason) or True,
     )
 
-    assert main([*_base_args(cfg), "submit", "--file", str(manifest), "--group", "demo"]) == 0
+    assert main([*_base_args(cfg), "run", "--file", str(manifest), "--group", "demo"]) == 0
     assert reasons == ["submit"]
 
 
@@ -557,12 +552,12 @@ def test_retry_requests_local_agent_activation(tmp_path: Path, monkeypatch):
     assert fail_attempt(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token, "test_failure")
     reasons: list[str] = []
     monkeypatch.setattr(
-        "qqtools.plugins.qexp.cli.project_handlers.ensure_local_agent_active",
+        "qqtools.plugins.qexp.cli.porcelain_handlers.ensure_local_agent_active",
         lambda cfg, *, reason, **kwargs: reasons.append(reason) or True,
     )
 
-    assert main([*_base_args(cfg), "task", "retry", task.task_id]) == 0
-    assert reasons == ["task-retry"]
+    assert main([*_base_args(cfg), "retry", task.task_id]) == 0
+    assert reasons == ["retry"]
 
 
 def test_retry_can_explicitly_supersede_exact_live_durable_attempt(tmp_path: Path, monkeypatch, capsys):
@@ -592,13 +587,12 @@ def test_retry_can_explicitly_supersede_exact_live_durable_attempt(tmp_path: Pat
     save_task(cfg, running_task)
     original_epoch = running_task.claim_control["fencing_epoch"]
     monkeypatch.setattr(
-        "qqtools.plugins.qexp.cli.project_handlers.ensure_local_agent_active",
+        "qqtools.plugins.qexp.cli.porcelain_handlers.ensure_local_agent_active",
         lambda *_args, **_kwargs: True,
     )
 
     argv = [
         *_base_args(cfg),
-        "task",
         "retry",
         task.task_id,
         "--supersede-attempt",
@@ -793,7 +787,7 @@ def test_project_register_uninitialized_machine_is_operational(tmp_path: Path, c
 
     error = json.loads(capsys.readouterr().out)["error"]
     assert error["code"] == "operational_failure"
-    assert "qexp init --machine NAME" in error["message"]
+    assert "qexp agent init --machine NAME" in error["message"]
 
 
 def test_agent_restart_returns_structured_status(tmp_path: Path, monkeypatch, capsys):
@@ -833,11 +827,12 @@ def test_machine_agent_status_rejects_an_uninitialized_runtime(tmp_path: Path, c
     assert not output.err
     error = json.loads(output.out)["error"]
     assert error["code"] == "operational_failure"
-    assert "qexp init --machine NAME" in error["message"]
+    assert "qexp agent init --machine NAME" in error["message"]
     assert shlex.split(error["next_action"]) == [
         "qexp",
         "--machine-runtime-root",
         str(runtime_root),
+        "agent",
         "init",
         "--machine",
         "NAME",
@@ -927,7 +922,7 @@ def test_explicit_machine_runtime_root_submits_through_global_activation(
                 str(cfg.runtime_root),
                 "--machine-runtime-root",
                 str(runtime.root),
-                "submit",
+                "run",
                 "--",
                 "echo",
                 "ok",
@@ -979,7 +974,7 @@ def test_submit_requires_current_project_log_readiness(tmp_path: Path, capsys, p
     before = {
         path.relative_to(cfg.shared_root): path.read_bytes() for path in cfg.shared_root.rglob("*") if path.is_file()
     }
-    submit_args = [*args, "submit", "--no-activate", "--format=json", "--", "true"]
+    submit_args = [*args, "run", "--no-activate", "--format=json", "--", "true"]
 
     with pytest.raises(RuntimeError, match="Attempt log readiness"):
         submit(cfg, ["true"])
@@ -1002,7 +997,7 @@ def test_submit_cli_replays_committed_operation_during_current_log_incident(tmp_
     args = _base_args(cfg)
     replay_args = [
         *args,
-        "submit",
+        "run",
         "--no-activate",
         "--format=json",
         "--idempotency-key",
@@ -1024,7 +1019,7 @@ def test_submit_cli_replays_committed_operation_during_current_log_incident(tmp_
 
     fresh_args = [
         *args,
-        "submit",
+        "run",
         "--no-activate",
         "--format=json",
         "--idempotency-key",
@@ -1045,7 +1040,7 @@ def test_unregistered_machine_submits_without_activation_then_enrolls(tmp_path, 
     runtime = MachineRuntime(tmp_path / "machine")
     initialize_machine(runtime, "newcomer")
     args = ["--machine-runtime-root", str(runtime.root)]
-    assert main([*args, "--project", str(root), "submit", "--no-activate", "--format=json", "--", "true"]) == 0
+    assert main([*args, "--project", str(root), "run", "--no-activate", "--format=json", "--", "true"]) == 0
     receipt = json.loads(capsys.readouterr().out)
     assert receipt["outcome"] == "committed" and len(receipt["task_ids"]) == 1
     registration = root / ".qexp/machines/newcomer/registration.json"
@@ -1085,3 +1080,47 @@ def test_supersession_replay_repairs_only_missing_evidence(tmp_path, damage):
         with pytest.raises(ValueError, match="conflicting"):
             retry(cfg, task.task_id, supersede_attempt=attempt.attempt_id)
         assert read_json(path) == record
+
+
+def test_retry_supersede_attempt_and_quiet_validation_contracts(tmp_path: Path, monkeypatch, capsys) -> None:
+    cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
+    t1 = submit(cfg, ["echo", "1"])
+    t2 = submit(cfg, ["echo", "2"])
+    attempt = claim_task(cfg, t1.task_id, [0])
+    assert attempt is not None
+    assert authorize_launch(cfg, t1.task_id, attempt.attempt_id, attempt.current_fencing_token)
+    assert fail_attempt(cfg, t1.task_id, attempt.attempt_id, attempt.current_fencing_token, "fail")
+
+    # --supersede-attempt rejects @failed and multi-target selection.
+    assert main([*_base_args(cfg), "retry", "@failed", "--supersede-attempt", attempt.attempt_id, "--format=json"]) == 2
+    assert json.loads(capsys.readouterr().out)["error"]["code"] == "invalid_argument"
+    assert main([*_base_args(cfg), "retry", t1.task_id, t2.task_id, "--supersede-attempt", attempt.attempt_id]) == 2
+    capsys.readouterr()
+
+    # --quiet accepts --no-input and prints accepted IDs one per line.
+    monkeypatch.setattr(
+        "qqtools.plugins.qexp.cli.porcelain_handlers.ensure_local_agent_active",
+        lambda *_args, **_kwargs: False,
+    )
+    assert main([*_base_args(cfg), "retry", t1.task_id, "--quiet", "--no-input"]) == 0
+    captured = capsys.readouterr()
+    assert captured.out == f"{t1.task_id}\n"
+    assert captured.err == ""
+
+
+def test_wait_json_error_envelope_and_exact_resolution(tmp_path: Path, capsys) -> None:
+    cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
+    task = submit(cfg, ["echo", "ok"], name="unique_name")
+
+    # Parser error with `--group g1` does not treat `g1` as `task_id`.
+    assert main([*_base_args(cfg), "wait", "--group", "g1", "--timeout", "bad", "--json"]) == 2
+    err_payload = json.loads(capsys.readouterr().out)
+    assert err_payload["task_id"] is None
+    assert err_payload["error"]["code"] == "invalid_input"
+
+    # `wait --json <name>` uses exact resolution and does not match by name.
+    assert main([*_base_args(cfg), "wait", "unique_name", "--json"]) == 6
+    assert json.loads(capsys.readouterr().out)["error"]["code"] == "task_missing"
+    assert main([*_base_args(cfg), "wait", task.task_id, "--timeout", "0", "--json"]) == 4
+    wait_payload = json.loads(capsys.readouterr().out)
+    assert wait_payload["task_id"] == task.task_id

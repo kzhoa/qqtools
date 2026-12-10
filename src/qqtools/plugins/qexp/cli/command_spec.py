@@ -106,9 +106,6 @@ def _detailed_help(parser: argparse.ArgumentParser, spec: CommandSpec) -> str:
     elif spec.handler.startswith("porcelain_notify_"):
         scope = "Global machine default or one Project, selected by --scope."
         prerequisite = "Initialize this machine first (and register the Project for Project scope)."
-    elif spec.handler.startswith("notifications_"):
-        scope = "One MachineRuntime or one Project within that MachineRuntime, selected by --scope."
-        prerequisite = "Initialize the MachineRuntime and register the selected Project for Project scope."
     elif machine_wide:
         scope = "Machine-wide."
         prerequisite = "Initialize the MachineRuntime first."
@@ -117,18 +114,10 @@ def _detailed_help(parser: argparse.ArgumentParser, spec: CommandSpec) -> str:
         prerequisite = "Pass --project PATH; cwd, environment, and saved-context fallback are not accepted."
     elif spec.handler == "task_recover_prelaunch":
         scope = "One observed Task reservation on the owning local MachineRuntime."
-        prerequisite = "Copy the recovery command from qexp status for the selected Project."
-    elif spec.handler == "resolve":
-        scope = "The selected MachineRuntime, discovered Project, and optional target selector."
-        prerequisite = "No Project or MachineRuntime initialization is required unless resolving a Task target."
+        prerequisite = "Copy the recovery command from qexp project status for the selected Project."
     elif spec.handler == "project_binding":
         scope = "Local MachineRuntime registry, local inventory, and the target Project's shared registration."
         prerequisite = "Initialize the MachineRuntime first."
-    elif spec.handler == "submit":
-        scope = "The selected Project."
-        prerequisite = (
-            "Select a Project with --project, QEXP_SHARED_ROOT,\n              saved context, or cwd discovery."
-        )
     elif spec.context in {ContextKind.PROJECT_READ, ContextKind.PROJECT_WRITE, ContextKind.SECTION}:
         scope = "The selected Project."
         prerequisite = "Select a Project with --project, QEXP_SHARED_ROOT, saved context, or cwd discovery."
@@ -140,13 +129,12 @@ def _detailed_help(parser: argparse.ArgumentParser, spec: CommandSpec) -> str:
         prerequisite = "No implicit Project mutation is performed."
 
     activates = spec.handler in {
-        "task_retry",
         "group_retry",
         "group_resume",
         "group_cancel",
         "group_worker_remove",
     }
-    if spec.handler in {"submit", "porcelain_run"}:
+    if spec.handler == "porcelain_run":
         activation = "Activates the local agent after commit by default.\n--dry-run and --no-activate suppress it."
     elif spec.handler == "project_recover":
         activation = (
@@ -168,8 +156,6 @@ def _detailed_help(parser: argparse.ArgumentParser, spec: CommandSpec) -> str:
         output = "--watch refreshes continuously and rejects --format and --json."
     elif spec.handler == "porcelain_ps":
         output = "--watch refreshes continuously and rejects --format and --json."
-    elif spec.handler == "porcelain_top":
-        output = "Continuous terminal summary stream; --format and --json are rejected."
     elif spec.handler == "porcelain_logs":
         output = "Application logs go to stdout. qexp diagnostics go to stderr."
     elif spec.handler == "agent_run":
@@ -224,17 +210,16 @@ def _detailed_help(parser: argparse.ArgumentParser, spec: CommandSpec) -> str:
                 value = action.metavar or action.dest.upper()
             required_options.append(value)
     example_overrides = {
-        "init": "qexp init --machine NAME",
-        "resolve": "qexp resolve",
+        "init": "qexp agent init --machine NAME",
+        "status": "qexp project status",
         "project_register": "qexp project register PATH",
         "project_drain": "qexp project drain PATH --wait",
-        "project_recover": "qexp admin recover SELECTOR",
-        "project_binding": "qexp project binding",
+        "project_recover": "qexp admin rebind SELECTOR",
+        "project_binding": "qexp admin binding",
+        "project_machine_retire": "qexp admin retire PATH --machine NAME --plan",
         "use": "qexp use --project PATH",
-        "submit": "qexp submit --project PATH -- COMMAND [ARG...]",
         "porcelain_ps": "qexp ps",
         "porcelain_history": "qexp history",
-        "porcelain_top": "qexp top",
         "porcelain_run": "qexp run --gpus 1 -- python train.py",
         "porcelain_logs": "qexp logs @last -n 50",
         "porcelain_show": "qexp show @last",
@@ -246,62 +231,43 @@ def _detailed_help(parser: argparse.ArgumentParser, spec: CommandSpec) -> str:
         "porcelain_cpus": "qexp cpus",
         "porcelain_notify_setup": "qexp notify setup --webhook-stdin",
         "porcelain_notify_show": "qexp notify show",
+        "porcelain_notify_set": "qexp notify set --timeout 5s",
+        "porcelain_notify_reset": "qexp notify reset",
         "porcelain_notify_test": "qexp notify test",
         "porcelain_notify_enable": "qexp notify enable",
         "porcelain_notify_disable": "qexp notify disable",
-        "task_attempt_show": "qexp task attempt show TASK_ID 1",
+        "task_attempts": "qexp admin attempts TASK_ID",
+        "task_log_read": "qexp admin log TASK_ID",
         "task_availability_set": "qexp task availability set TASK_ID --sharing spillover",
         "agent_config_set": "qexp agent config set --agent-mode daemon",
         "group_worker_set": "qexp group worker set GROUP_NAME WORKER_MACHINE --role primary",
-        "config_set": "qexp config set progress --interval 30 --project PATH",
+        "config_show": "qexp project config show",
+        "config_set": "qexp project config set progress --interval 30 --project PATH",
+        "config_reset": "qexp project config reset progress",
         "admin_check": "qexp admin check --identity",
         "admin_migrate": "qexp admin migrate PATH --dry-run",
-        "admin_ready_inspect": "qexp admin ready inspect --project PATH",
+        "admin_operation_show": "qexp admin operation REFERENCE",
+        "admin_ready_inspect": "qexp admin ready",
     }
     example = example_overrides.get(spec.handler, " ".join((parser.prog, *positional, *required_options)))
     if spec.context is ContextKind.REGISTERED_PROJECT or (explicit_project and "--project" not in example):
         example += " --project PATH"
-    plumbing_equivalents = {
-        "use": "none (local preference)",
-        "task_attach": "none (interactive observer pane)",
-        "porcelain_up": "init, project register, project enable, agent start",
-        "porcelain_down": "project disable, project drain, agent stop",
-        "porcelain_doctor": "project binding, agent status, admin upgrade status (and admin check --identity when needed)",
-        "porcelain_ps": "task list, machine list, agent status",
-        "porcelain_history": "task list --order latest",
-        "porcelain_top": "task list, machine list, agent status",
-        "porcelain_run": "submit",
-        "porcelain_logs": "task log-read",
-        "porcelain_show": "task show",
-        "porcelain_why": "task show --details, task log-read",
-        "porcelain_cancel": "task cancel, group cancel",
-        "porcelain_retry": "task retry, group retry",
-        "porcelain_wait": "task wait",
-        "porcelain_gpus": "agent config gpus show/set/reset",
-        "porcelain_cpus": "agent config cpu show/set",
-        "porcelain_notify_setup": "notifications setup",
-        "porcelain_notify_show": "notifications show",
-        "porcelain_notify_test": "notifications test",
-        "porcelain_notify_enable": "notifications set --enabled",
-        "porcelain_notify_disable": "notifications set --no-enabled",
-    }
-    plumbing = plumbing_equivalents.get(spec.handler)
-    if plumbing:
+    is_everyday = spec.handler.startswith("porcelain_") or spec.handler in {"use", "task_attach"}
+    if is_everyday:
         notes = []
         if spec.handler.startswith("porcelain_notify_") or spec.handler in {"porcelain_gpus", "porcelain_cpus"}:
             notes.append(prerequisite)
         if activation:
             notes.append(activation)
-        if spec.handler in {"porcelain_show", "porcelain_ps", "porcelain_top", "porcelain_logs"}:
+        if spec.handler in {"porcelain_show", "porcelain_ps", "porcelain_logs"}:
             notes.append(output)
-        return "\n".join([*notes, f"Plumbing: {plumbing}", f"Example: {example}"])
+        return "\n".join([*notes, f"Example: {example}"])
     return "\n".join(
         (
             f"Scope: {scope}",
             f"Prerequisite: {prerequisite}",
             *((f"Activation: {activation}",) if activation else ()),
             f"Output: {output}",
-            *((f"Plumbing: {plumbing}",) if plumbing else ()),
             f"Example: {example}",
         )
     )

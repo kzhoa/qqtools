@@ -6,9 +6,9 @@ from qqtools.plugins.qexp.cli.parser import build_parser
 def test_submit_tmux_flags_are_nullable_and_application_arguments_stay_after_separator():
     parser = build_parser()
 
-    inherited = parser.parse_args(["submit", "--", "python", "entry.py", "--tmux"])
-    enabled = parser.parse_args(["submit", "--tmux", "--", "python", "entry.py"])
-    disabled = parser.parse_args(["submit", "--no-tmux", "--", "python", "entry.py"])
+    inherited = parser.parse_args(["run", "--", "python", "entry.py", "--tmux"])
+    enabled = parser.parse_args(["run", "--tmux", "--", "python", "entry.py"])
+    disabled = parser.parse_args(["run", "--no-tmux", "--", "python", "entry.py"])
 
     assert inherited.tmux_override is None
     assert inherited.argv == ["--", "python", "entry.py", "--tmux"]
@@ -19,19 +19,19 @@ def test_submit_tmux_flags_are_nullable_and_application_arguments_stay_after_sep
 
 def test_batch_tmux_flags_are_nullable_and_mutually_exclusive():
     parser = build_parser()
-    inherited = parser.parse_args(["submit", "--file", "runs.yaml"])
-    enabled = parser.parse_args(["submit", "--file", "runs.yaml", "--tmux"])
+    inherited = parser.parse_args(["run", "--file", "runs.yaml"])
+    enabled = parser.parse_args(["run", "--file", "runs.yaml", "--tmux"])
 
     assert inherited.tmux_override is None
     assert enabled.tmux_override is True
     with pytest.raises(SystemExit):
-        parser.parse_args(["submit", "--file", "runs.yaml", "--tmux", "--no-tmux"])
+        parser.parse_args(["run", "--file", "runs.yaml", "--tmux", "--no-tmux"])
 
 
 def test_config_tmux_set_rejects_conflicting_values():
     parser = build_parser()
 
-    assert parser.parse_args(["config", "set", "tmux", "--enabled"]).enabled is True
-    assert parser.parse_args(["config", "set", "tmux", "--disabled"]).disabled is True
+    assert parser.parse_args(["project", "config", "set", "tmux", "--enabled"]).enabled is True
+    assert parser.parse_args(["project", "config", "set", "tmux", "--disabled"]).disabled is True
     with pytest.raises(SystemExit):
-        parser.parse_args(["config", "set", "tmux", "--enabled", "--disabled"])
+        parser.parse_args(["project", "config", "set", "tmux", "--enabled", "--disabled"])

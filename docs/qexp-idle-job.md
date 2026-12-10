@@ -153,7 +153,7 @@ MachineRuntime and locally registered Project. For example:
 qexp --machine-runtime-root /srv/qexp/machine admin upgrade status --project lieformer
 ```
 
-`qexp status` independently reports recorded repair for the selected Project,
+`qexp project status` independently reports recorded repair for the selected Project,
 including while its agent is stopped, and explains that migration's effect on new
 training. A healthy selected Project can remain quiet while machine status names
 a different blocking Project. See the [upgrade guide](spec/qexp_upgrade_guide.md)

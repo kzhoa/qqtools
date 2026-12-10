@@ -142,8 +142,8 @@ def test_copyable_status_action_recovers_once_and_cannot_target_successor(machin
     first = claim(machine, task, 1)
     set_deadline(cfg, first, -60)
     prefix = ["--machine-runtime-root", str(runtime.root), "--project", str(cfg.project_root)]
-    result = cli(capsys, [*prefix, "status"])
-    (command,) = [shlex.split(cmd)[1:] for cmd in result["next_actions"] if "recover-prelaunch" in cmd]
+    result = cli(capsys, [*prefix, "project", "status"])
+    (command,) = [shlex.split(cmd)[1:] for cmd in result["next_actions"] if "unstick" in cmd]
     assert result["primary_action"]["command"] in result["next_actions"]
     assert load_task(cfg, task.task_id).claim_control["active_claim"]["attempt_id"] == first.attempt_id
     recovered = cli(capsys, command)
@@ -171,9 +171,9 @@ def test_split_launch_commit_retains_original_reservation_and_replays(machine, c
     task = submit(cfg, ["true"])
     first = claim(machine, task, 1)
     set_deadline(cfg, first, -60)
-    args = ["--machine-runtime-root", str(runtime.root), "--project", str(cfg.project_root), "status"]
+    args = ["--machine-runtime-root", str(runtime.root), "--project", str(cfg.project_root), "project", "status"]
     status = cli(capsys, args)
-    (command,) = [shlex.split(cmd)[1:] for cmd in status["next_actions"] if "recover-prelaunch" in cmd]
+    (command,) = [shlex.split(cmd)[1:] for cmd in status["next_actions"] if "unstick" in cmd]
     path = attempt_path(cfg.shared_root, task.task_id, 1)
     claimed = path.read_bytes()
 
@@ -277,9 +277,9 @@ def test_project_commit_survives_owner_cleanup_interruption(machine, capsys, mon
     task = submit(cfg, ["true"])
     first = claim(machine, task, 1)
     set_deadline(cfg, first, -60)
-    args = ["--machine-runtime-root", str(runtime.root), "--project", str(cfg.project_root), "status"]
+    args = ["--machine-runtime-root", str(runtime.root), "--project", str(cfg.project_root), "project", "status"]
     result = cli(capsys, args)
-    (command,) = [shlex.split(cmd)[1:] for cmd in result["next_actions"] if "recover-prelaunch" in cmd]
+    (command,) = [shlex.split(cmd)[1:] for cmd in result["next_actions"] if "unstick" in cmd]
 
     class OwnerInterrupted(BaseException):
         pass
@@ -297,7 +297,7 @@ def test_project_commit_survives_owner_cleanup_interruption(machine, capsys, mon
     (pending,) = offline["prelaunch_claims"]
     assert pending["task_id"] == task.task_id
     assert pending["machine_outcome"] != "released"
-    assert not any("recover-prelaunch" in cmd for cmd in offline["next_actions"])
+    assert not any("unstick" in cmd for cmd in offline["next_actions"])
     assert [record["gpu_ids"] for record in active_reservations(runtime.root)] == [[1]]
     release = local_paths(runtime.root)["released"] / f"{first.reservation_id}.json"
     assert not release.exists()
@@ -392,7 +392,7 @@ def test_snapshot_warning_explains_age_and_scope_without_recovery_action(machine
             source_revision={"registry_revision": 1},
             details={"consecutive_failures": failures},
         )
-    args = ["--machine-runtime-root", str(runtime.root), "--project", str(cfg.project_root), "status"]
+    args = ["--machine-runtime-root", str(runtime.root), "--project", str(cfg.project_root), "project", "status"]
     assert main(args) == 0
     human = capsys.readouterr().out
     assert "Project snapshot publication overdue" in human
@@ -411,7 +411,7 @@ def test_snapshot_warning_explains_age_and_scope_without_recovery_action(machine
         assert warning["consecutive_failures"] == failures
         assert warning["publication_failure_reason"] == publication["reason_code"]
         assert warning["diagnostics_command"] not in observed["next_actions"]
-        assert not any("recover-prelaunch" in cmd for cmd in observed["next_actions"])
+        assert not any("unstick" in cmd for cmd in observed["next_actions"])
         assert observed["local_agent"]["heartbeat"]["freshness"] == "fresh"
         assert observed["scheduling_readiness"]["state"] == "unknown"
         assert observed["budget"]["read_attempts"] <= 32
@@ -441,7 +441,7 @@ def test_snapshot_warning_explains_age_and_scope_without_recovery_action(machine
     set_deadline(cfg, stranded, -60)
     combined = cli(capsys, args)
     assert combined["project_snapshot_warning"]["diagnostics_command"] not in combined["next_actions"]
-    assert "recover-prelaunch" in combined["primary_action"]["command"]
+    assert "unstick" in combined["primary_action"]["command"]
     assert combined["budget"]["read_attempts"] <= 32
     envelope["snapshot_at"] = datetime.now(timezone.utc).isoformat()
     atomic_replace(receipt, {"snapshot_observation": envelope})
@@ -477,8 +477,8 @@ def test_copied_command_rechecks_current_authority(machine, capsys, state, monke
     first = claim(machine, task, 1)
     set_deadline(cfg, first, -60)
     prefix = ["--machine-runtime-root", str(runtime.root), "--project", str(cfg.project_root)]
-    status = cli(capsys, [*prefix, "status"])
-    (command,) = [shlex.split(cmd)[1:] for cmd in status["next_actions"] if "recover-prelaunch" in cmd]
+    status = cli(capsys, [*prefix, "project", "status"])
+    (command,) = [shlex.split(cmd)[1:] for cmd in status["next_actions"] if "unstick" in cmd]
     if state == "waiting":
         set_deadline(cfg, first, 60)
     elif state == "safety_window":
@@ -523,8 +523,8 @@ def test_copied_command_rechecks_current_authority(machine, capsys, state, monke
     assert load_task(cfg, task.task_id).claim_control["active_claim"]["attempt_id"] == first.attempt_id
     assert [r["reservation_id"] for r in active_reservations(runtime.root)] == [first.reservation_id]
     if state != "reservation_changed":
-        observed = cli(capsys, [*prefix, "status"])
-        assert not any("recover-prelaunch" in cmd for cmd in observed["next_actions"])
+        observed = cli(capsys, [*prefix, "project", "status"])
+        assert not any("unstick" in cmd for cmd in observed["next_actions"])
 
 
 def test_daemon_wins_before_copied_command_and_successor_is_also_overdue(machine, capsys):
@@ -534,8 +534,8 @@ def test_daemon_wins_before_copied_command_and_successor_is_also_overdue(machine
     original = claim(machine, task, 1)
     set_deadline(cfg, original, -60)
     prefix = ["--machine-runtime-root", str(runtime.root), "--project", str(cfg.project_root)]
-    status = cli(capsys, [*prefix, "status"])
-    (command,) = [shlex.split(cmd)[1:] for cmd in status["next_actions"] if "recover-prelaunch" in cmd]
+    status = cli(capsys, [*prefix, "project", "status"])
+    (command,) = [shlex.split(cmd)[1:] for cmd in status["next_actions"] if "unstick" in cmd]
     release_path = local_paths(runtime.root)["released"] / f"{original.reservation_id}.json"
     with attached_project_io_executor(runtime):
         run_isolated_dispatch_until(
@@ -562,13 +562,13 @@ def test_placement_identifies_reserved_gpu_before_launch(machine, capsys):
     task = submit(cfg, ["true"])
     first = claim(machine, task, 1)
     prefix = ["--machine-runtime-root", str(runtime.root), "--project", str(cfg.project_root)]
-    detail = cli(capsys, [*prefix, "task", "show", task.task_id, "--details"])
+    detail = cli(capsys, [*prefix, "show", task.task_id, "--details"])
     data = json.dumps(detail)
     assert first.reservation_id in data
     assert runtime.instance_id in data
     assert "waiting_for_launch" in data
-    for view in (["show", task.task_id, "--details"], ["list", "--view", "placement", "--limit", "1"]):
-        assert main([*prefix, "task", *view]) == 0
+    for view in (["show", task.task_id, "--details"], ["task", "list", "--view", "placement", "--limit", "1"]):
+        assert main([*prefix, *view]) == 0
         text = capsys.readouterr().out
         assert "reserved" in text.lower() and "launch" in text.lower()
         assert "1" in text
@@ -581,8 +581,8 @@ def test_authorization_wins_between_recovery_observation_and_authority_lock(mach
     first = claim(machine, task, 1)
     set_deadline(cfg, first, -60)
     prefix = ["--machine-runtime-root", str(runtime.root), "--project", str(cfg.project_root)]
-    result = cli(capsys, [*prefix, "status"])
-    (command,) = [shlex.split(cmd)[1:] for cmd in result["next_actions"] if "recover-prelaunch" in cmd]
+    result = cli(capsys, [*prefix, "project", "status"])
+    (command,) = [shlex.split(cmd)[1:] for cmd in result["next_actions"] if "unstick" in cmd]
     original_lock = prelaunch_recovery.authority_locks
 
     @contextmanager
@@ -612,7 +612,7 @@ def test_recovery_rechecks_registration_before_project_commit(machine, capsys, m
     first = claim(machine, task, 1)
     set_deadline(cfg, first, -60)
     prefix = ["--machine-runtime-root", str(runtime.root), "--project", str(cfg.project_root)]
-    command = cli(capsys, [*prefix, "status"])["primary_action"]["command"]
+    command = cli(capsys, [*prefix, "project", "status"])["primary_action"]["command"]
     monkeypatch.setattr(MachineRuntime, "binding_write_eligible", lambda *_args, **_kwargs: False)
     report = cli(capsys, shlex.split(command)[1:])
     assert report["outcome"] == "deferred"
@@ -632,7 +632,7 @@ def test_recovery_holds_registration_fence_through_project_commit(machine, capsy
     first = claim(machine, task, 1)
     set_deadline(cfg, first, -60)
     prefix = ["--machine-runtime-root", str(runtime.root), "--project", str(cfg.project_root)]
-    command = cli(capsys, [*prefix, "status"])["primary_action"]["command"]
+    command = cli(capsys, [*prefix, "project", "status"])["primary_action"]["command"]
     commit = prelaunch_recovery._commit_expiry
 
     def check_fence(*args, **kwargs):
@@ -677,7 +677,7 @@ def test_public_recovery_allows_exactly_one_replacement_through_machine_dispatch
         )
         wait_until("automatic discovery paused for original reservation", reached.exists, timeout=30)
         prefix = ["--machine-runtime-root", str(runtime.root), "--project", str(cfg.project_root)]
-        details = cli(capsys, [*prefix, "task", "show", task.task_id, "--details"])
+        details = cli(capsys, [*prefix, "show", task.task_id, "--details"])
         assert details["prelaunch"][0]["attempt_phase"] == "claimed"
         assert details["prelaunch"][0]["gpu_ids"] == [1]
         from qqtools.plugins.qexp.agent.project_io.drivers.common import (
@@ -688,9 +688,9 @@ def test_public_recovery_allows_exactly_one_replacement_through_machine_dispatch
         command = []
 
         def read_recovery_command():
-            assert main([*prefix, "status"]) == 0
+            assert main([*prefix, "project", "status"]) == 0
             for line in capsys.readouterr().out.splitlines():
-                if line.startswith("Next: qexp ") and " recover-prelaunch " in line:
+                if line.startswith("Next: qexp ") and " unstick " in line:
                     command[:] = shlex.split(line.removeprefix("Next: "))[1:]
                     return True
             return False

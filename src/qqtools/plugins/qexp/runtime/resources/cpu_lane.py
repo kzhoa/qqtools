@@ -209,8 +209,7 @@ def initialize_cpu_lane_capacity(runtime_root: Path | Any, *, capacity: int) -> 
             current = _policy(paths)
             if current.capacity != capacity:
                 raise ValueError(
-                    "CPU lane capacity is already configured as "
-                    f"{current.capacity}; use 'qexp agent config cpu set' to change it."
+                    f"CPU lane capacity is already configured as {current.capacity}; use 'qexp cpus' to change it."
                 )
             return current
         policy = CpuLanePolicy(capacity, 1)

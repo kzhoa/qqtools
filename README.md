@@ -222,17 +222,17 @@ It is built around a shared project root, can work on multi-machines with multi-
 Quick start:
 
 ```bash
-qexp init --machine gpu-a
+qexp agent init --machine gpu-a
 qexp project init /mnt/share/myproject
 qexp project register /mnt/share/myproject
 qexp use --project /mnt/share/myproject/.qexp
-qexp submit --name demo1 -- python train.py -c config1.yaml
-qexp submit --name demo2 -- python train.py -c config2.yaml
-qexp submit --name demo3 -- python train.py -c config3.yaml
+qexp run --name demo1 -- python train.py -c config1.yaml
+qexp run --name demo2 -- python train.py -c config2.yaml
+qexp run --name demo3 -- python train.py -c config3.yaml
 # 3 tasks will be queued and run sequentially
 ```
 
-`qexp init` creates the local machine identity and global agent configuration only. `project init`
+`qexp agent init` creates the local machine identity and global agent configuration only. `project init`
 creates shared Project truth, `project register` enrolls it in this machine, and `qexp use
 --project <project/.qexp>` selects the default Project for ordinary commands. Selection neither
 creates nor enrolls a Project. When an ordinary command selects one Project implicitly, qexp prints
@@ -242,7 +242,7 @@ do not add this notice. JSON, quiet Task IDs, and application logs remain unchan
 
 ### Daily CLI shortcuts
 
-The flat Porcelain commands sit alongside the resource/action Plumbing commands for routine work:
+Everyday commands provide concise workflows alongside Management resources:
 
 ```bash
 qexp ps
@@ -260,10 +260,10 @@ qexp notify show
 
 `run` accepts either an inline command or `-f MANIFEST`, derives a Task name when one is not
 provided, and supports dependency shortcuts such as `--depends-on @last`. `ps` is a bounded summary;
-`top` is its continuous terminal view. `logs` writes application bytes to stdout, while qexp
-diagnostics use stderr. Finite commands accept `--format json` or `--json`; raw logs, `top`, and
+`ps --watch` is its continuous terminal view. `logs` writes application bytes to stdout, while qexp
+diagnostics use stderr. Finite commands accept `--format json` or `--json`; raw logs and
 watch modes reject structured output. `show`, `ps`, and `why` accept `--details` for human-readable
-Plumbing evidence and copyable follow-up commands; their finite JSON result is unchanged.
+diagnostic evidence and copyable follow-up commands; their finite JSON result is unchanged.
 
 Read-only targets (`logs`, `show`, `why`, and `wait`) accept `@last`, full IDs, unique ID prefixes,
 and names or globs. An interactive terminal can choose from a numbered picker when a read-only
@@ -271,7 +271,7 @@ target is ambiguous. The guarded `cancel` and `retry` mutations accept full IDs,
 `@last`; `cancel` also supports `@running`/`@queued`, while `retry` supports `@failed`.
 Names, substrings, globs, and incomplete or ambiguous prefixes are rejected even on a TTY.
 
-After a fresh committed `submit` or `run`, qexp records the committed Task as a machine-local
+After a fresh committed `run`, qexp records the committed Task as a machine-local
 `@last` pointer for that Project. Dry-runs, failed submissions, and idempotent replays do not
 replace it. The pointer is keyed by MachineRuntime and Project, so switching either does not change
 another Project's target.
@@ -279,14 +279,13 @@ another Project's target.
 For bounded control-plane diagnostics and machine-local inspection, use:
 
 ```bash
-qexp task attempts TASK_ID
-qexp task attempt show TASK_ID NUMBER
-qexp task log-read TASK_ID --offset 0 --bytes 65536
+qexp admin attempts TASK_ID
+qexp admin attempts TASK_ID NUMBER
+qexp admin log TASK_ID --offset 0 --bytes 65536
 qexp task availability set TASK_ID --sharing spillover
 qexp agent reservations
-qexp admin ready inspect --project PATH
-qexp project binding --project PATH
-qexp resolve TASK_ID
+qexp admin ready --project PATH
+qexp admin binding --project PATH
 ```
 
 Each qexp Machine has one global `qexp agent` process and one resource pool shared by all enrolled
@@ -297,7 +296,7 @@ enabled Project to become ready. `qexp agent run` is a foreground debugging stre
 not signal detached runners that it already launched.
 
 ```bash
-qexp init --machine gpu-a --agent-mode daemon
+qexp agent init --machine gpu-a --agent-mode daemon
 qexp project register /mnt/share/myproject
 qexp agent start
 qexp agent status
@@ -313,7 +312,7 @@ when the archived claim and writer state establish that cleanup is safe.
 
 `agent restart` returns after process replacement and reports the Project evidence available at
 that time. Follow the scoped inspection command if readiness is still unverified. Use
-`qexp status` from a Project to see its verified local binding, snapshot freshness and
+`qexp project status` from a Project to see its verified local binding, snapshot freshness and
 diagnostic coverage. `qexp agent status` shows the machine-level summary and any mode mismatch.
 
 Daemon mode also supports `agent start` before any Project is registered. Optional
@@ -345,14 +344,14 @@ The MachineRuntime also owns one persistent GPU allowlist shared by every regist
 Change it while the agent is running; no restart is required:
 
 ```bash
-qexp agent config gpus show
-qexp agent config gpus set --visible 0,2,3
-qexp agent config gpus set --none
-qexp agent config gpus reset
+qexp gpus
+qexp gpus 0,2,3
+qexp gpus none
+qexp gpus all
 ```
 
-`set --none` intentionally disables new GPU work, while CPU-lane work remains independent.
-`reset` returns to the agent's inherited nonempty `QEXP_VISIBLE_GPUS` value or automatic discovery.
+`qexp gpus none` intentionally disables new GPU work, while CPU-lane work remains independent.
+`all` returns to the agent's inherited nonempty `QEXP_VISIBLE_GPUS` value or automatic discovery.
 Removing a GPU drains existing qexp reservations there instead of terminating their Attempts.
 Configured IDs missing from local discovery stay configured but are not admitted, and status/show
 report an actionable warning. `unreserved` means only “not reserved by qexp”; qexp does not detect
@@ -365,13 +364,13 @@ Use `qexp project list|enable|disable|remove` to manage local enrollment. The sa
 be reconciled after a deliberate fresh identity with `qexp project register --from-pool`. Older
 per-project-agent metadata still uses the distinct `qexp admin migrate agent --project PATH --machine NAME` recovery workflow.
 
-`qexp init` always creates a fresh runtime identity when one already exists, even when the name is
+`qexp agent init` always creates a fresh runtime identity when one already exists, even when the name is
 unchanged. It therefore requires confirmation or `--yes`. Every Project on a machine uses its one
 name; `qexp agent name --set-to NAME` renames only while no Project binding uses another name. Copied images with unfinished evidence require the explicit
 `--detach-old-runtime` decision; do not use it when the copy is the only recovery environment.
 
 If a new runtime must take over an expired Project registration for the same logical machine,
-initialize it with that name (`qexp init --machine NAME`) and register one Project explicitly with
+initialize it with that name (`qexp agent init --machine NAME`) and register one Project explicitly with
 `qexp project register PATH --adopt-existing`.
 An actively eligible registration still blocks takeover. Ordinary `project register` never adopts
 another runtime's registration.
@@ -381,7 +380,7 @@ command runs. Use `--home-machine` to select the Task's placement:
 
 ```bash
 # Run on g3; only the registered g4 Project machine may claim this private Task.
-qexp submit --home-machine g4 -- python train.py -c config1.yaml
+qexp run --home-machine g4 -- python train.py -c config1.yaml
 ```
 
 Omitting `--home-machine` uses the verified local machine. A remote home must have a valid
@@ -405,8 +404,8 @@ registration and exit-observation records. Inspect or change the shared lease po
 while no active claim exists:
 
 ```bash
-qexp config show lease
-qexp config set lease --ttl 180 --renew-interval 10
+qexp project config show lease
+qexp project config set lease --ttl 180 --renew-interval 10
 qexp admin check --project /path/to/project
 ```
 
@@ -435,24 +434,24 @@ explicitly with `--format=json`; raw and continuous commands do not accept a str
 For normal task and cleanup workflows:
 
 ```bash
-qexp submit --group sweep -- python train.py --config a.yaml
-qexp submit --file runs.yaml --group sweep
+qexp run --group sweep -- python train.py --config a.yaml
+qexp run -f runs.yaml --group sweep
 qexp group pause sweep
-qexp task retry TASK_ID
-qexp task wait TASK_ID --timeout 30m
+qexp retry TASK_ID
+qexp wait TASK_ID --timeout 30m
 qexp task list --name demo1 --page-size 50
 qexp logs TASK_ID -n 100
-qexp status
+qexp project status
 qexp admin clean --project /path/to/project --task-id TASK_ID --dry-run
 qexp admin clean --project /path/to/project --older-than 30d --limit 100
 ```
 
-Terminal notifications are disabled by default. After `qexp init --machine NAME` has initialized
+Terminal notifications are disabled by default. After `qexp agent init --machine NAME` has initialized
 the selected MachineRuntime, set up Feishu once without selecting a Project:
 
 ```bash
-qexp notifications setup    # Hidden webhook prompt; enables the global default.
-qexp notifications test     # Optional: send a labeled test from this CLI process.
+qexp notify setup    # Hidden webhook prompt; enables the global default.
+qexp notify test     # Optional: send a labeled test from this CLI process.
 ```
 
 For automation, supply a webhook through standard input. A direct `--webhook URL` argument also
@@ -460,23 +459,22 @@ works, but can be recorded in shell history and process arguments; use it only w
 is acceptable. Missing input without an interactive terminal fails rather than hanging.
 
 ```bash
-qexp notifications setup --webhook-stdin < /path/to/webhook-input
-qexp notifications show
+qexp notify setup --webhook-stdin < /path/to/webhook-input
+qexp notify show
 ```
 
 The default webhook is saved in an owner-private immutable credential under the selected
 MachineRuntime (normally `~/.qqtools/qexp-machine`), not copied into each Project. Its location
 may itself be backed by shared storage; the path is not proof of host isolation. New and existing
 Projects without overrides inherit the global setting. To select a different Project robot, run
-`qexp notifications setup --scope project` inside that Project (or pass `--project PATH`). To
-disable just that Project, run `qexp notifications set --scope project --disabled`; to restore
-inheritance, run `qexp notifications reset --scope project`. Convenience commands default to
-global even when invoked inside a Project; `config show/set/reset notifications` defaults to
-project and supports explicit `--scope global` for low-level configuration.
+`qexp notify setup --scope project` inside that Project (or pass `--project PATH`). To
+disable just that Project, run `qexp notify disable --scope project`; to restore
+inheritance, run `qexp notify reset --scope project`. Notification commands default to
+global even when invoked inside a Project.
 
 For optional Feishu signing, pass `--secret-env NAME` to setup and provide that variable to the
 sending process. Replacing a signed destination requires choosing a new `--secret-env NAME` or
-explicit `--unsigned`. `notifications show` redacts URLs and secret values. A test verifies the
+explicit `--unsigned`. `notify` redacts URLs and secret values. A test verifies the
 invoking CLI's effective policy and environment only; it does not establish another agent's
 environment readiness or verify every Project when testing the global default.
 
@@ -491,13 +489,13 @@ Notification configuration uses only the canonical private MachineRuntime policy
 notification records and mixed-writer conflict states are unsupported. Private credentials removed by
 reset or replacement are retained until eligible for bounded maintenance cleanup (24 hours for never-used
 staging orphans; seven days after a formerly active credential becomes unreferenced). A reset does
-not delete secrets immediately. Check `qexp notifications show` for the selected runtime's state.
+not delete secrets immediately. Check `qexp notify show` for the selected runtime's state.
 
 Feishu notifications are sent as interactive cards with status colour, Markdown field labels, and
 terminal Task metadata. The card's `Notification Machine Time` field is the event's `finished_at` value from the
 machine clock; qexp does not query an external time source or convert it to the recipient's timezone.
 
-`submit --file` manifests may name a Group, set Group workers and nested placement defaults, with per-Task
+`run -f` (`--file`) manifests may name a Group, set Group workers and nested placement defaults, with per-Task
 overrides:
 
 ```yaml
@@ -616,7 +614,7 @@ if __name__ == "__main__":
 Because qpipeline enforces a stable entry contract, it pairs perfectly with qexp for queued execution:
 
 ```bash
-qexp submit -- python entry.py --config configs/train.yaml
+qexp run -- python entry.py --config configs/train.yaml
 ```
 
 When qexp launches a standard qpipeline training script, live progress is connected
@@ -624,14 +622,14 @@ automatically. The script does not need a callback, reporter, progress path, or 
 configuration change. Inspect the existing Task while it runs:
 
 ```bash
-qexp task show TASK_ID
+qexp show TASK_ID
 qexp show TASK_ID --watch
 qexp logs TASK_ID --follow
 ```
 
 For a new Task, enable the independent progress viewer and metric snapshots with
-`qexp submit --live-progress -- python entry.py --config configs/train.yaml`.
-Use `qexp task show TASK_ID --details` for all reported metrics, or add
+`qexp run --live-progress -- python entry.py --config configs/train.yaml`.
+Use `qexp show TASK_ID --details` for all reported metrics, or add
 `--watch` for a refreshing detailed view. To make this the default for future
 submissions to a Group, run `qexp group set GROUP --live-progress`.
 Applications outside qpipeline can report already-computed numeric metrics with
@@ -650,10 +648,10 @@ Progress reporting defaults to one update every 30 seconds. A project with many 
 Tasks can trade freshness for lower local and shared filesystem write pressure:
 
 ```bash
-qexp config show progress
-qexp config set progress --interval 60
-qexp config show tmux
-qexp config set tmux --enabled
+qexp project config show progress
+qexp project config set progress --interval 60
+qexp project config show tmux
+qexp project config set tmux --enabled
 ```
 
 The setting applies to subsequent launches and retries; already-running Attempts keep the
@@ -666,8 +664,8 @@ upgraded agents and viewers can still read progress from outgoing Attempts. Olde
 basic progress from newly launched v3 Attempts until their package is upgraded.
 
 qexp-created tmux windows are optional, read-only Attempt-log observers and are disabled by
-default. Enable the project fallback for future decisions with `qexp config set tmux --enabled`,
-or select one submission with `qexp submit --tmux -- python entry.py`. `--no-tmux` is an explicit
+default. Enable the project fallback for future decisions with `qexp project config set tmux --enabled`,
+or select one submission with `qexp run --tmux -- python entry.py`. `--no-tmux` is an explicit
 Task override. Policy changes do not create or remove windows retroactively, and every owning
 machine must run a supporting agent before project-wide enforcement is complete. Missing tmux or
 libtmux remains an observation-only diagnostic; training continues through the detached runner.
@@ -676,7 +674,7 @@ libtmux remains an observation-only diagnostic; training continues through the d
 Finite `logs` and `logs --follow` preserve raw application bytes on stdout. Diagnostics
 and stream boundaries use stderr. Both `show --watch` and `logs --follow` wait for
 later retries, including when no retry arrives. For scripts that must finish, use
-`task wait TASK_ID` followed by `show TASK_ID` or `logs TASK_ID --attempt NUMBER`.
+`wait TASK_ID` followed by `show TASK_ID` or `logs TASK_ID --attempt NUMBER`.
 The refresh interval changes viewer reads, not the application's progress
 reporting policy. Closing either viewer, or a qexp-created tmux log window, never stops training.
 Buffered application output can still appear late, and finite `qexp logs TASK_ID` remains

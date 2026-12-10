@@ -27,6 +27,7 @@ from .primitives import (
     format_shell_command,
 )
 from .readiness import project_readiness_fields
+from .style import style_bold, style_dim, style_lines, style_padded_state, style_state, style_warning
 
 _STATUS_FINDING_SAMPLE_LIMIT = 16
 _STATUS_WARNING_LIMIT = 16
@@ -75,24 +76,45 @@ def _render_machines(result: Any, presentation: Mapping[str, object]) -> str:
         headers += ("Draining",)
     else:
         rows = [row[:-1] for row in rows]
+    color = bool(presentation.get("color", False))
+    cell_styler = (
+        (lambda col, raw, padded: style_padded_state(raw, _display_width(padded), color=True) if col == 1 else padded)
+        if color
+        else None
+    )
+    divider_styler = (lambda line: style_dim(line, color=True)) if color else None
     table_options = {
         "empty_message": "No Machines.",
         "column_limits": (None, None, 35, None, 12),
         "value_formatter": lambda value: encode_display_text(_value(value)) if value is not None else "—",
+        "cell_styler": cell_styler,
+        "divider_styler": divider_styler,
     }
-    listing = _table(headers, rows, **table_options)
-    if max(map(_display_width, listing.splitlines())) > presentation.get("terminal_width", 120):
+    plain_listing = _table(
+        headers,
+        rows,
+        empty_message="No Machines.",
+        column_limits=(None, None, 35, None, 12),
+        value_formatter=lambda value: encode_display_text(_value(value)) if value is not None else "—",
+    )
+    if max(map(_display_width, plain_listing.splitlines())) > presentation.get("terminal_width", 120):
         listing = _table(headers, rows, card_width=80, **table_options)
+    else:
+        listing = _table(headers, rows, **table_options)
     project = presentation.get("project_path")
-    lines = [f"Project: {encode_display_text(project)}"] if isinstance(project, str) else []
+    lines = (
+        [f"{style_bold('Project:', color=color)} {encode_display_text(project)}", ""]
+        if isinstance(project, str)
+        else []
+    )
     lines.append(listing)
     if attention:
         name, state = attention[0]
         subject = "1 machine needs" if len(attention) == 1 else f"{len(attention)} machines need"
-        lines.extend(("", f"{subject} attention ({encode_display_text(name)} is {state})."))
+        lines.extend(("", style_warning(f"{subject} attention ({encode_display_text(name)} is {state}).", color=color)))
         if isinstance(project, str):
             command = format_runtime_action(("machine", "show", name, "--project", project), presentation)
-            lines.append(f"Next: {command}")
+            lines.append(style_dim(f"Next: {command}", color=color))
     return "\n".join(lines)
 
 
@@ -234,7 +256,23 @@ def _render_snapshot_warning(warning: Mapping[str, Any], presentation: Mapping[s
     return details
 
 
+def _style_status_line(line: str, *, color: bool) -> str:
+    if not color:
+        return line
+    if line.startswith("Project: "):
+        return f"{style_bold('Project:', color=True)} {line[len('Project: ') :]}"
+    for prefix in ("Agent: ", "Task index: ", "Project snapshot: ", "Diagnostic coverage: ", "Local binding: "):
+        if line.startswith(prefix):
+            rest = line[len(prefix) :]
+            head, sep, tail = rest.partition(" ")
+            styled = style_state(head, color=True)
+            if styled != head:
+                return f"{prefix}{styled}{sep}{tail}"
+    return line
+
+
 def _render_status(result: Mapping[str, Any], presentation: Mapping[str, object]) -> str:
+    color = bool(presentation.get("color", False))
     project = result.get("project", {})
     participation = result.get("local_participation", {})
     agent = result.get("local_agent", {})
@@ -529,7 +567,10 @@ def _render_status(result: Mapping[str, Any], presentation: Mapping[str, object]
             if participation_state in {"unregistered", "inventory_only"}:
                 labels[0] = "To run Tasks on this machine"
             sections.append(_section("Next actions", tuple(zip(labels, actions, strict=True))))
-    return "\n\n".join(section for section in sections if section)
+    rendered = "\n\n".join(section for section in sections if section)
+    if not color:
+        return rendered
+    return "\n".join(_style_status_line(line, color=True) for line in style_lines(rendered, color=True).splitlines())
 
 
 def _render_machine_show(result: Mapping[str, Any], _presentation: Mapping[str, object]) -> str:

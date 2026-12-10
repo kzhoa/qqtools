@@ -273,8 +273,8 @@ def test_query_normalizes_optional_payload_fields_and_formatter_keeps_json_canon
         "unit": None,
         "message": None,
     }
-    assert "Progress status: available" in render(CliOutput(OutputKind.TASK_SHOW, view), "human")
     detailed = render(CliOutput(OutputKind.TASK_SHOW, view, {"details": True}), "human")
+    assert "Progress status: available" in detailed
     assert "Metrics: unavailable" in detailed
 
     def fail_if_formatted(*_args, **_kwargs):

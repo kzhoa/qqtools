@@ -10,6 +10,7 @@ from ..project_presentation import encode_display_text
 from .core import OutputContract, OutputKind
 from .primitives import (
     _details,
+    _display_width,
     _mapping,
     _operation,
     _present,
@@ -23,6 +24,7 @@ from .primitives import (
     format_runtime_action,
     name_mismatch_repair_lines,
 )
+from .style import GREEN, style_bold, style_dim, style_state, style_text, style_warning
 
 _RECOVERY_SUMMARIES = {
     "preview": "Review the retired binding before authorizing a replacement.",
@@ -349,8 +351,10 @@ def _render_project_list(result: Mapping[str, Any], _presentation: Mapping[str, 
             _append_name_mismatch(lines, project)
         return "\n".join(lines)
 
+    color = bool(_presentation.get("color", False))
     saved_root = _presentation.get("saved_project_root")
-    lines = [f"Enrolled projects ({len(projects)}):"]
+    lines = [style_bold(f"Enrolled projects ({len(projects)}):", color=color)]
+    row_data: list[tuple[Mapping[str, Any], str, str, str, str, list[str]]] = []
     for project in projects:
         proj_path = str(project.get("shared_root", "")).removesuffix("/.qexp")
         proj_dir = encode_display_text(proj_path)
@@ -383,24 +387,43 @@ def _render_project_list(result: Mapping[str, Any], _presentation: Mapping[str, 
         mismatch = project.get("name_mismatch")
         if isinstance(mismatch, Mapping):
             notes.append(f"name mismatch: this machine is {encode_display_text(str(mismatch.get('machine_name')))}")
-        note_text = f"  ({', '.join(notes)})" if notes else ""
-        lines.append(f"  {marker} {proj_dir}   {machine}   {enabled}{note_text}")
+        row_data.append((project, marker, proj_dir, machine, enabled, notes))
+
+    dir_width = max((_display_width(row[2]) for row in row_data), default=0) if len(row_data) > 1 else 0
+    machine_width = max((_display_width(row[3]) for row in row_data), default=0) if len(row_data) > 1 else 0
+    for project, marker, proj_dir, machine, enabled, notes in row_data:
+        styled_marker = style_text("*", GREEN, color=color) if marker == "*" else " "
+        dir_pad = " " * max(0, dir_width - _display_width(proj_dir))
+        mach_pad = " " * max(0, machine_width - _display_width(machine))
+        styled_state = style_state(enabled, color=color)
+        note_text = style_dim(f"  ({', '.join(notes)})", color=color) if notes else ""
+        lines.append(f"  {styled_marker} {proj_dir}{dir_pad}   {machine}{mach_pad}   {styled_state}{note_text}")
+        mismatch = project.get("name_mismatch")
         if isinstance(mismatch, Mapping):
-            lines.extend(name_mismatch_repair_lines(mismatch, indent="      "))
+            lines.extend(style_dim(line, color=color) for line in name_mismatch_repair_lines(mismatch, indent="      "))
+
+    footer_lines: list[str] = []
     if any(not project.get("inventory_converged", True) for project in projects):
-        lines.append("Warning: registry enablement is effective; some project inventory mirrors are still syncing.")
+        footer_lines.append(
+            style_warning(
+                "Warning: registry enablement is effective; some project inventory mirrors are still syncing.",
+                color=color,
+            )
+        )
     for project in projects:
         path = str(project.get("shared_root") or "").removesuffix("/.qexp")
         if path and project.get("mount_available") is not False and project.get("status") != "name_mismatch":
             command = format_action(("ps", "-p", path), _presentation)
-            lines.append(f"Next: {command}")
+            footer_lines.append(style_dim(f"Next: {command}", color=color))
             break
     for project in projects:
         path = str(project.get("shared_root") or "").removesuffix("/.qexp")
         if path and project.get("status") == "disabled" and project.get("mount_available") is not False:
             command = format_action(("project", "enable", path), _presentation)
-            lines.append(f"To enable scheduling: {command}")
+            footer_lines.append(style_dim(f"To enable scheduling: {command}", color=color))
             break
+    if footer_lines:
+        return "\n\n".join(("\n".join(lines), "\n".join(footer_lines)))
     return "\n".join(lines)
 
 

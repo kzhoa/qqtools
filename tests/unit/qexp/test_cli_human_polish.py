@@ -294,7 +294,7 @@ def test_history_empty_intermediate_page_preserves_continuation_and_plumbing_par
     assert "More: qexp history --group g1 --cursor tok123" in text
 
     parser = build_parser()
-    sub = parser.parse_args(["submit", "-n", "exp1", "--", "true"])
+    sub = parser.parse_args(["run", "-n", "exp1", "--", "true"])
     assert sub.name == "exp1"
     tl = parser.parse_args(["task", "list", "--order", "latest", "--page-size", "10"])
     assert tl.order == "latest"
@@ -336,6 +336,190 @@ def test_run_help_groups_at_terminal_width(width, tty, monkeypatch):
     assert help_result.code == 0
     basic, advanced = help_result.out.split("Basic Options:", 1)[1].split("Advanced Options:", 1)
     assert "--name" in basic and "--gpus" in basic and "--dry-run" in basic
-    assert "--home-machine" in advanced and "--no-tmux" in advanced
-    assert "Plumbing: submit" in " ".join(help_result.out.split())
+    assert "--home-machine" in advanced and "--no-tmux" in advanced and "--idempotency-key" in advanced
+    assert "Example: qexp run --gpus 1 -- python train.py" in " ".join(help_result.out.split())
     assert all(len(line) <= width for line in help_result.out.splitlines())
+
+
+def test_ps_machine_header_indents_one_gpu_per_line_and_highlights_notices() -> None:
+    payload = {
+        "schema_version": 1,
+        "machine": {
+            "initialized": True,
+            "machine_name": "g2",
+            "agent_state": "running",
+            "gpu_slots": [
+                {"gpu_id": 0, "task_id": "lf-run-5p4afpq942"},
+                {"gpu_id": 1, "task_id": "lf-run-5p4afpq942"},
+                {"gpu_id": 2, "task_id": "lf-run-843c3vye2j"},
+                {"gpu_id": 3, "task_id": None},
+            ],
+            "cpu_lane": {"reserved_slots": 0, "capacity": 2},
+        },
+        "projects": [
+            {
+                "project_id": "proj-1",
+                "project_root": "/shared/lieformer",
+                "shared_root": "/shared/lieformer/.qexp",
+                "status": "partial",
+                "counts_exact": False,
+                "observation_state": "degraded",
+                "binding_state": "draining",
+                "drain_blocker_count": None,
+                "observed_total": 0,
+                "tasks": [],
+            }
+        ],
+    }
+    plain = render(CliOutput(OutputKind.SUMMARY, payload, {"color": False, "terminal_width": 120}), "human")
+    assert "\x1b" not in plain
+    lines = plain.splitlines()
+    assert lines[:9] == [
+        "Project: /shared/lieformer",
+        "",
+        "Machine: g2 (agent running)",
+        "  GPUs (3/4 in use, 1 free):",
+        "    GPU 0  busy  lf-run-5p4afpq942",
+        "    GPU 1  busy  lf-run-5p4afpq942",
+        "    GPU 2  busy  lf-run-843c3vye2j",
+        "    GPU 3  free",
+        "  CPUs: 0/2 in use",
+    ]
+    assert "\n\nLocal binding is draining.\n\nObservation partial (index degraded; task counts unavailable)." in plain
+
+    colored = render(CliOutput(OutputKind.SUMMARY, payload, {"color": True, "terminal_width": 120}), "human")
+    assert "\x1b[1mProject:\x1b[0m /shared/lieformer" in colored
+    assert "\x1b[1mMachine:\x1b[0m \x1b[1mg2\x1b[0m (agent \x1b[36mrunning\x1b[0m)" in colored
+    assert "\x1b[36mbusy\x1b[0m  lf-run-5p4afpq942" in colored
+    assert "GPU 3  \x1b[32mfree\x1b[0m" in colored
+    assert "\x1b[33mLocal binding is draining.\x1b[0m" in colored
+    assert "\x1b[33mObservation partial\x1b[0m (index \x1b[31mdegraded\x1b[0m; task counts unavailable)." in colored
+
+
+def test_ps_aligns_task_columns_and_styles_section_headings_and_why_state() -> None:
+    payload = {
+        "schema_version": 1,
+        "machine": _base_machine(),
+        "projects": [
+            {
+                "project_id": "proj-1",
+                "project_root": "/shared/proj",
+                "shared_root": "/shared/proj/.qexp",
+                "status": "complete",
+                "counts_exact": True,
+                "observed_total": 3,
+                "counts": {"running": 2, "queued": 0, "blocked": 0, "failed": 1, "succeeded": 0, "cancelled": 0},
+                "tasks": [
+                    {
+                        "task_id": "t-short",
+                        "name": "short",
+                        "phase": "running",
+                        "lane": "gpu",
+                        "requested_gpus": 1,
+                        "note": "epoch 1/10",
+                    },
+                    {
+                        "task_id": "t-much-longer-id",
+                        "name": "long",
+                        "phase": "running",
+                        "lane": "gpu",
+                        "requested_gpus": 2,
+                        "note": "epoch 2/10",
+                    },
+                    {
+                        "task_id": "t-fail",
+                        "name": "fail",
+                        "phase": "failed",
+                        "lane": "gpu",
+                        "requested_gpus": 1,
+                        "exit_code": 1,
+                        "reason": "OOM",
+                    },
+                ],
+            }
+        ],
+    }
+    plain = render(CliOutput(OutputKind.SUMMARY, payload, {"color": False, "terminal_width": 120}), "human")
+    running_rows = [line for line in plain.splitlines() if "t-short" in line or "t-much-longer-id" in line]
+    assert len(running_rows) == 2
+    assert running_rows[0].index("1 GPU") == running_rows[1].index("2 GPU")
+    assert "    Next: qexp why t-fail" in plain
+    assert "    To retry: qexp retry t-fail" in plain
+
+    colored = render(CliOutput(OutputKind.SUMMARY, payload, {"color": True, "terminal_width": 120}), "human")
+    assert "\x1b[1m\x1b[36mRunning (2)\x1b[0m" in colored
+    assert "\x1b[1m\x1b[31mFailed (1)\x1b[0m" in colored
+    assert "\x1b[31mexit 1: OOM\x1b[0m" in colored
+
+    why_payload = {
+        "schema_version": 1,
+        "project_id": "proj-1",
+        "project_root": "/shared/proj",
+        "shared_root": "/shared/proj/.qexp",
+        "task": {
+            "task_id": "t-fail",
+            "name": "fail",
+            "spec": {"command": ["python", "train.py"]},
+            "state": {"projection": "failed", "reason": "nonzero_exit"},
+            "placement_policy": {"home_machine": "g2"},
+            "attempt_control": {"current_attempt_number": 1},
+            "attempts": [{"attempt": {"attempt_number": 1, "machine_name": "g2", "result": {"exit_code": 1}}}],
+        },
+        "log_tail": ["RuntimeError: CUDA out of memory"],
+        "next_actions": [],
+    }
+    why_colored = render(CliOutput(OutputKind.TASK_WHY, why_payload, {"color": True}), "human")
+    assert "State:    \x1b[31mfailed\x1b[0m (exit code 1 on g2)" in why_colored
+    assert "\x1b[1mLast 1 lines of log:\x1b[0m" in why_colored
+
+
+def test_project_list_aligns_columns_and_colors_states_on_tty() -> None:
+    payload = {
+        "revision": 7,
+        "registry_revision": 7,
+        "inventory_revision": 7,
+        "projects": [
+            {
+                "project_id": "p1",
+                "shared_root": "/shared/a/.qexp",
+                "machine_name": "g2",
+                "status": "active",
+                "enabled": True,
+                "effective_enabled": True,
+                "inventory_enabled": True,
+                "inventory_converged": True,
+                "mount_available": True,
+                "registry_revision": 7,
+                "inventory_revision": 7,
+            },
+            {
+                "project_id": "p2",
+                "shared_root": "/shared/longer-project/.qexp",
+                "machine_name": "gpu-node-12",
+                "status": "active",
+                "binding_state": "draining",
+                "drain_blocker_count": 2,
+                "enabled": False,
+                "effective_enabled": False,
+                "inventory_enabled": False,
+                "inventory_converged": True,
+                "mount_available": True,
+                "registry_revision": 7,
+                "inventory_revision": 7,
+            },
+        ],
+    }
+    plain = render(
+        CliOutput(OutputKind.PROJECT_LIST, payload, {"saved_project_root": "/shared/a", "color": False}), "human"
+    )
+    rows = [line for line in plain.splitlines() if "/shared/" in line and not line.startswith("Next:")]
+    assert len(rows) == 2
+    assert rows[0].index("g2") == rows[1].index("gpu-node-12")
+    assert rows[0].index("enabled") == rows[1].index("draining")
+    assert "\n\nNext: qexp ps -p /shared/a" in plain
+
+    colored = render(
+        CliOutput(OutputKind.PROJECT_LIST, payload, {"saved_project_root": "/shared/a", "color": True}), "human"
+    )
+    assert "\x1b[32menabled\x1b[0m" in colored
+    assert "\x1b[33mdraining\x1b[0m" in colored

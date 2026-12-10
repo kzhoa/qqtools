@@ -60,7 +60,7 @@ def test_every_surface_reports_the_registered_machine_name(enrolled, capsys, mon
     assert "Machine: g2" in capsys.readouterr().out
     assert main(_cli(runtime, "agent", "status")) == 0
     assert "Agent stopped on g2" in capsys.readouterr().out
-    assert main(_cli(runtime, "project", "binding", str(project), "--format=json")) == 0
+    assert main(_cli(runtime, "admin", "binding", str(project), "--format=json")) == 0
     binding = _json(capsys)
     assert binding["machine_name"] == binding["local_registry"]["machine_name"] == "g2"
     assert binding["shared_registration"]["machine_name"] == "g2"
@@ -78,7 +78,7 @@ def test_diverged_binding_is_blocked_with_exact_repair_commands(enrolled, capsys
     error = _json(capsys)["error"]
     assert "registered as 'g2'" in error["message"] and "named 'g3'" in error["message"]
     next_action = error["next_action"]
-    assert shlex.split(next_action) == ["qexp", *_cli(runtime, "project", "binding", str(project))]
+    assert shlex.split(next_action) == ["qexp", *_cli(runtime, "admin", "binding", str(project))]
     assert main(_cli(runtime, "run", "-p", str(project), "--no-activate", "--", "echo")) == 1
     run_error = capsys.readouterr().err
     assert f"Next: {next_action}" in run_error
@@ -90,7 +90,7 @@ def test_diverged_binding_is_blocked_with_exact_repair_commands(enrolled, capsys
     assert listed["machine_name"] == "g2"
     assert listed["name_mismatch"]["machine_name"] == "g3"
 
-    assert main(_cli(runtime, "project", "binding", str(project), "--format=json")) == 0
+    assert main(_cli(runtime, "admin", "binding", str(project), "--format=json")) == 0
     binding = _json(capsys)
     assert binding["machine_name"] == "g3"
     assert binding["convergence"] == {
@@ -118,7 +118,7 @@ def test_diverged_binding_is_blocked_with_exact_repair_commands(enrolled, capsys
     for args in (
         ("agent", "status"),
         ("ps", "-p", str(project)),
-        ("project", "binding", str(project)),
+        ("admin", "binding", str(project)),
         ("project", "list"),
         ("project", "list", "--details"),
     ):

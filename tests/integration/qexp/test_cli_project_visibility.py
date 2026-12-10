@@ -18,18 +18,18 @@ def _runtime_args(tmp_path: Path) -> list[str]:
 
 
 _ORDINARY_PROJECT_LEAVES = [
-    ["submit", "--format=json", "--no-activate", "--", "echo", "ok"],
-    ["status", "--format=json"],
+    ["run", "--format=json", "--no-activate", "--", "echo", "ok"],
+    ["project", "status", "--format=json"],
     ["attach", "task-1"],
-    ["task", "cancel", "task-1", "--format=json"],
-    ["task", "retry", "task-1", "--format=json"],
+    ["cancel", "task-1", "--yes", "--format=json"],
+    ["retry", "task-1", "--format=json"],
     ["task", "availability", "set", "task-1", "--sharing", "spillover", "--format=json"],
     ["task", "availability", "set", "task-1", "--sharing", "private", "--format=json"],
     ["task", "availability", "set", "task-1", "--offer-now", "--format=json"],
     ["task", "list", "--format=json"],
-    ["task", "show", "task-1", "--format=json"],
+    ["show", "task-1", "--format=json"],
     ["logs", "task-1"],
-    ["task", "wait", "task-1", "--format=json"],
+    ["wait", "task-1", "--format=json"],
     ["task", "dependencies", "show", "task-1", "--format=json"],
     ["task", "dependencies", "replace", "task-1", "--depends-on", "task-0", "--format=json"],
     ["task", "dependencies", "add", "task-1", "--depends-on", "task-0", "--format=json"],
@@ -56,14 +56,16 @@ _ORDINARY_PROJECT_LEAVES = [
 
 
 _CONDITIONAL_PROJECT_LEAVES = [
-    ["config", "show", "progress", "--format=json"],
-    ["config", "set", "progress", "--interval", "30", "--format=json"],
-    ["config", "reset", "progress", "--format=json"],
-    ["notifications", "setup", "--scope", "project", "--format=json"],
-    ["notifications", "show", "--scope", "project", "--format=json"],
-    ["notifications", "test", "--scope", "project", "--format=json"],
-    ["notifications", "set", "--scope", "project", "--enabled", "--format=json"],
-    ["notifications", "reset", "--scope", "project", "--format=json"],
+    ["project", "config", "show", "progress", "--format=json"],
+    ["project", "config", "set", "progress", "--interval", "30", "--format=json"],
+    ["project", "config", "reset", "progress", "--format=json"],
+    ["notify", "setup", "--scope", "project", "--format=json"],
+    ["notify", "show", "--scope", "project", "--format=json"],
+    ["notify", "test", "--scope", "project", "--format=json"],
+    ["notify", "set", "--scope", "project", "--timeout", "5s", "--format=json"],
+    ["notify", "reset", "--scope", "project", "--format=json"],
+    ["notify", "enable", "--scope", "project", "--format=json"],
+    ["notify", "disable", "--scope", "project", "--format=json"],
 ]
 
 
@@ -88,7 +90,6 @@ def test_every_implicit_single_project_dispatch_leaf_routes_one_notice(
     monkeypatch.setattr("qqtools.plugins.qexp.cli.dispatch.dispatch_porcelain_project", dispatch)
     monkeypatch.setattr("qqtools.plugins.qexp.cli.dispatch.dispatch_project", dispatch)
     monkeypatch.setattr("qqtools.plugins.qexp.cli.dispatch.dispatch_submission", dispatch)
-    monkeypatch.setattr("qqtools.plugins.qexp.cli.dispatch.dispatch_notifications", dispatch)
     monkeypatch.setattr(
         "qqtools.plugins.qexp.cli.dispatch._finalize_outcome",
         lambda _args, selected_outcome, **_kwargs: selected_outcome.exit_code,
@@ -103,8 +104,9 @@ def test_every_implicit_single_project_dispatch_leaf_routes_one_notice(
 @pytest.mark.parametrize(
     "argv",
     [
-        ["notifications", "show", "--scope", "global", "--format=json"],
-        ["notifications", "set", "--scope", "global", "--enabled", "--format=json"],
+        ["notify", "show", "--scope", "global", "--format=json"],
+        ["notify", "set", "--scope", "global", "--timeout", "5s", "--format=json"],
+        ["notify", "enable", "--scope", "global", "--format=json"],
         ["agent", "config", "show", "--format=json"],
         ["agent", "config", "set", "--agent-mode", "daemon", "--format=json"],
         ["project", "list", "--format=json"],
@@ -122,7 +124,9 @@ def test_global_and_machine_dispatch_alternatives_do_not_present_a_project(
     runtime.ensure_binding(cfg.shared_root, cfg.machine_name)
     monkeypatch.setenv("QEXP_SHARED_ROOT", str(cfg.shared_root))
     outcome = SimpleNamespace(exit_code=0)
-    monkeypatch.setattr("qqtools.plugins.qexp.cli.dispatch.dispatch_notifications", lambda *_args, **_kwargs: outcome)
+    monkeypatch.setattr(
+        "qqtools.plugins.qexp.cli.dispatch.dispatch_porcelain_notify", lambda *_args, **_kwargs: outcome
+    )
     monkeypatch.setattr("qqtools.plugins.qexp.cli.dispatch.dispatch_local", lambda *_args, **_kwargs: outcome)
     monkeypatch.setattr(
         "qqtools.plugins.qexp.cli.dispatch._finalize_outcome",
@@ -212,13 +216,13 @@ def test_human_status_integrates_implicit_source_while_json_uses_stderr(
     nested.mkdir()
     monkeypatch.chdir(nested)
 
-    assert main([*_runtime_args(tmp_path), "status"]) == 0
+    assert main([*_runtime_args(tmp_path), "project", "status"]) == 0
     human = capsys.readouterr()
     assert human.err == ""
     assert human.out.splitlines()[0] == f"Project: {cfg.project_root} (from parent directory)"
     assert "Selection source:" not in human.out
 
-    assert main([*_runtime_args(tmp_path), "status", "--format=json"]) == 0
+    assert main([*_runtime_args(tmp_path), "project", "status", "--format=json"]) == 0
     structured = capsys.readouterr()
     assert json.loads(structured.out)["project"]["path"] == str(cfg.project_root)
     assert structured.err == f"Project: {cfg.project_root} (from parent directory)\n"
@@ -236,7 +240,7 @@ def test_human_status_failure_after_selection_uses_one_stderr_fallback(
     argv = [*_runtime_args(tmp_path)]
     if explicit:
         argv.extend(("--project", str(cfg.project_root)))
-    argv.append("status")
+    argv.extend(("project", "status"))
     monkeypatch.setattr(
         "qqtools.plugins.qexp.cli.dispatch.dispatch_project",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("status render failed")),
@@ -259,7 +263,7 @@ def test_submission_reports_selection_before_later_input_validation_failure(
     cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
     monkeypatch.chdir(cfg.project_root)
 
-    assert main([*_runtime_args(tmp_path), "submit", "--gpus", "-1", "--", "echo", "no"]) != 0
+    assert main([*_runtime_args(tmp_path), "run", "--gpus", "-1", "--", "echo", "no"]) != 0
 
     lines = capsys.readouterr().err.splitlines()
     assert lines[0] == f"Project: {cfg.project_root}"
@@ -293,13 +297,13 @@ def test_file_submission_reports_manifest_ancestor_instead_of_invocation_cwd(
         observed.append(capsys.readouterr().err)
         return outcome
 
-    monkeypatch.setattr("qqtools.plugins.qexp.cli.dispatch.dispatch_submission", dispatch)
+    monkeypatch.setattr("qqtools.plugins.qexp.cli.dispatch.dispatch_porcelain_project", dispatch)
     monkeypatch.setattr(
         "qqtools.plugins.qexp.cli.dispatch._finalize_outcome",
         lambda _args, selected_outcome: selected_outcome.exit_code,
     )
 
-    assert main([*_runtime_args(tmp_path), "submit", "--file", str(manifest), "--no-activate"]) == 0
+    assert main([*_runtime_args(tmp_path), "run", "--file", str(manifest), "--no-activate"]) == 0
 
     assert observed == [f"Project: {manifest_cfg.project_root} (from manifest directory)\n"]
 
@@ -319,7 +323,7 @@ def test_corrupt_saved_context_still_preempts_submission_discovery_but_not_ordin
     ordinary = capsys.readouterr()
     assert ordinary.err == f"Project: {cfg.project_root}\n"
 
-    assert main([*_runtime_args(tmp_path), "submit", "--no-activate", "--", "echo", "no"]) != 0
+    assert main([*_runtime_args(tmp_path), "run", "--no-activate", "--", "echo", "no"]) != 0
     submission = capsys.readouterr()
     assert "Project:" not in submission.err
     assert str(context_path) in submission.err
@@ -339,7 +343,7 @@ def test_empty_environment_retains_distinct_ordinary_and_submission_sources(
     assert main([*_runtime_args(tmp_path), "task", "list", "--format=json"]) == 0
     assert capsys.readouterr().err == f"Project: {cfg.project_root}\n"
 
-    assert main([*_runtime_args(tmp_path), "submit", "--no-activate", "--quiet", "--", "echo", "ok"]) == 0
+    assert main([*_runtime_args(tmp_path), "run", "--no-activate", "--quiet", "--", "echo", "ok"]) == 0
     submitted = capsys.readouterr()
     assert submitted.out.strip()
     assert submitted.out.count("\n") == 1

@@ -35,24 +35,26 @@ def test_committed_submission_reports_activation_failure_and_recovery() -> None:
     assert "task-1" in human
 
 
-def test_task_cancel_renders_owner_acknowledgement_and_follow_up() -> None:
+def test_batch_mutation_retry_supersession_renders_warning_and_risk() -> None:
     payload = {
-        "action": "cancel",
-        "outcome": "waiting",
-        "task_id": "task-1",
-        "task_state": "running",
-        "owning_machine": "gpu one",
-        "operation_state": "waiting_ack",
-        "pending_acknowledgement": True,
-        "termination_acknowledged_at": None,
-        "follow_up_command": "qexp --project /work task show task-1",
+        "schema_version": 1,
+        "project_id": "proj-1",
+        "action": "retry",
+        "accepted": [{"task_id": "task-1", "reason": "queued_next_attempt"}],
+        "skipped": [],
+        "failed": [],
+        "superseded_attempt_id": "att-1",
+        "terminate_old_process": False,
+        "duplicate_execution_risk": True,
+        "warning": "Abandoned qexp ownership without signalling the process; external outputs may duplicate.",
     }
 
-    human = render(CliOutput(OutputKind.TASK_CANCEL, payload), "human")
+    human = render(CliOutput(OutputKind.BATCH_MUTATION, payload), "human")
 
-    assert "gpu one" in human
-    assert "waiting" in human.lower()
-    assert "qexp --project /work task show task-1" in human
+    assert "Retried 1 task:" in human
+    assert "Superseded Attempt: att-1" in human
+    assert "Duplicate execution risk: yes" in human
+    assert "Abandoned qexp ownership" in human
 
 
 def test_group_retry_reports_counts_skips_and_zero_eligible() -> None:

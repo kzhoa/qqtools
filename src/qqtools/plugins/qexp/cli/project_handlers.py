@@ -20,7 +20,6 @@ from ..commands import operation as operation_commands
 from ..commands import plumbing as plumbing_commands
 from ..commands import status as status_commands
 from ..commands import task as task_commands
-from ..commands import wait as wait_commands
 from ..config_types import RootConfig
 from ..doctor import repair_metadata, resolve_verify_exit_code, verify_integrity
 from ..progress_policy import validate_interval_seconds
@@ -57,7 +56,7 @@ def _task_list_presentation(
             terminal_width = 80
         if terminal_width < 1:
             terminal_width = 80
-    details_command = shlex.join(["qexp", "--project", str(cfg.shared_root), "task", "show", "TASK_ID", "--details"])
+    details_command = shlex.join(["qexp", "--project", str(cfg.shared_root), "show", "TASK_ID", "--details"])
     return {
         "fields": fields,
         "terminal_width": terminal_width,
@@ -299,32 +298,6 @@ def dispatch_project(
                     {"task_id": task_value.task_id, "depends_on_task_ids": task_value.depends_on_task_ids},
                 )
             return CommandOutcome(0, output)
-        if handler == "task_cancel":
-            context = get_execution_context()
-            task_value = task_commands.cancel(cfg, args.task_id, reservation_runtime_root=context.reservation_root)
-            claim = task_value.claim_control.get("active_claim") or {}
-            is_pending = bool(
-                task_value.state["projection"] == "running"
-                and task_value.control.get("terminate_running")
-                and not task_value.control.get("termination_acknowledged_at")
-            )
-            is_blocked = task_value.state["projection"] == "blocked"
-            output = CliOutput(
-                OutputKind.TASK_CANCEL,
-                {
-                    "action": "cancel",
-                    "outcome": "waiting_ack" if is_pending else "blocked" if is_blocked else "completed",
-                    "task_id": task_value.task_id,
-                    "task_state": task_value.state["projection"],
-                    "owning_machine": claim.get("machine_name") or task_value.placement_policy["home_machine"],
-                    "operation_state": "waiting_ack" if is_pending else "blocked" if is_blocked else "completed",
-                    "pending_acknowledgement": is_pending,
-                    "termination_acknowledged_at": task_value.control.get("termination_acknowledged_at"),
-                    "reason": task_value.state.get("reason"),
-                    "follow_up_command": f"qexp task show {shlex.quote(task_value.task_id)} --project {shlex.quote(str(cfg.project_root))}",
-                },
-            )
-            return CommandOutcome(1 if is_blocked else 0, output)
         elif handler == "task_recover_prelaunch":
             try:
                 result = task_commands.recover_prelaunch(
@@ -335,47 +308,6 @@ def dispatch_project(
             except (OSError, ValueError, RuntimeError) as exc:
                 raise CliOperationalError(str(exc), code="prelaunch_recovery_unavailable") from exc
             return CommandOutcome(0, CliOutput(OutputKind.TASK_RECOVER_PRELAUNCH, result))
-        elif handler == "task_retry":
-            if args.quiet and args.format == "json":
-                raise CliUsageError("--quiet cannot be combined with --format json.")
-            ensure_local_agent_active(cfg, reason="task-retry", **get_lifecycle_kwargs())
-            supersede_attempt = getattr(args, "supersede_attempt", None)
-            from ..runtime.historical_retry import HistoricalRetryError
-
-            try:
-                task_value = task_commands.retry(cfg, args.task_id, supersede_attempt=supersede_attempt)
-            except HistoricalRetryError as exc:
-                raise CliOperationalError(
-                    str(exc),
-                    code=exc.reason,
-                    next_action=shlex.join(["qexp", "task", "show", exc.task_id, "--project", str(cfg.project_root)]),
-                ) from exc
-            if args.quiet:
-                print(task_value.task_id)
-            else:
-                is_supersession = supersede_attempt is not None
-                return CommandOutcome(
-                    0,
-                    CliOutput(
-                        OutputKind.TASK_RETRY,
-                        {
-                            "action": "retry",
-                            "outcome": "accepted",
-                            "task_id": task_value.task_id,
-                            "task_state": task_value.state["projection"],
-                            "operation_state": "accepted",
-                            "superseded_attempt_id": supersede_attempt,
-                            "terminate_old_process": False if is_supersession else None,
-                            "duplicate_execution_risk": is_supersession,
-                            "warning": task_commands.SUPERSESSION_WARNING if is_supersession else None,
-                            "follow_up_command": (
-                                f"qexp task show {shlex.quote(task_value.task_id)} "
-                                f"--project {shlex.quote(str(cfg.project_root))}"
-                            ),
-                        },
-                    ),
-                )
-            return CommandOutcome(0)
         elif handler == "task_availability_set":
             has_fallback = args.fallback_machines is not None or args.fallback_group
             has_offer = args.offer_after is not None or args.offer_now
@@ -423,11 +355,29 @@ def dispatch_project(
             payload["outcome"] = "no_change" if payload["idempotent"] else "completed"
             return CommandOutcome(0, CliOutput(OutputKind.AVAILABILITY, payload))
         elif handler == "task_attempts":
+            attempt_number = getattr(args, "attempt_number", None)
+            if attempt_number is not None:
+                if getattr(args, "limit", None) is not None or getattr(args, "cursor", None) is not None:
+                    raise CliUsageError("--limit and --cursor cannot be combined with an Attempt number.")
+                try:
+                    result = plumbing_commands.show_task_attempt(cfg, args.task_id, attempt_number)
+                except FileNotFoundError as exc:
+                    raise CliOperationalError(
+                        str(exc),
+                        code="attempt_not_found",
+                        next_action=shlex.join(
+                            ["qexp", "admin", "attempts", args.task_id, "--project", str(cfg.project_root)]
+                        ),
+                    ) from exc
+                except ValueError as exc:
+                    raise CliUsageError(str(exc)) from exc
+                return CommandOutcome(0, CliOutput(OutputKind.TASK_ATTEMPT_SHOW, result))
+            limit = 20 if getattr(args, "limit", None) is None else args.limit
             try:
                 result = plumbing_commands.list_task_attempts(
                     cfg,
                     args.task_id,
-                    limit=args.limit,
+                    limit=limit,
                     cursor=args.cursor,
                 )
             except FileNotFoundError as exc:
@@ -441,30 +391,16 @@ def dispatch_project(
                         "qexp",
                         "--project",
                         str(cfg.shared_root),
-                        "task",
+                        "admin",
                         "attempts",
                         args.task_id,
                         "--limit",
-                        str(args.limit),
+                        str(limit),
                         "--cursor",
                         str(result["next_cursor"]),
                     ]
                 )
             return CommandOutcome(0, CliOutput(OutputKind.TASK_ATTEMPTS, result, presentation))
-        elif handler == "task_attempt_show":
-            try:
-                result = plumbing_commands.show_task_attempt(cfg, args.task_id, args.attempt_number)
-            except FileNotFoundError as exc:
-                raise CliOperationalError(
-                    str(exc),
-                    code="attempt_not_found",
-                    next_action=shlex.join(
-                        ["qexp", "task", "attempts", args.task_id, "--project", str(cfg.project_root)]
-                    ),
-                ) from exc
-            except ValueError as exc:
-                raise CliUsageError(str(exc)) from exc
-            return CommandOutcome(0, CliOutput(OutputKind.TASK_ATTEMPT_SHOW, result))
         elif handler == "task_log_read":
             try:
                 result = plumbing_commands.read_task_log_range(
@@ -479,7 +415,7 @@ def dispatch_project(
                 raise CliOperationalError(
                     str(exc),
                     code=code,
-                    next_action=shlex.join(["qexp", "task", "show", args.task_id, "--project", str(cfg.project_root)]),
+                    next_action=shlex.join(["qexp", "show", args.task_id, "--project", str(cfg.project_root)]),
                 ) from exc
             except ValueError as exc:
                 raise CliUsageError(str(exc)) from exc
@@ -489,8 +425,8 @@ def dispatch_project(
                     "qexp",
                     "--project",
                     str(cfg.shared_root),
-                    "task",
-                    "log-read",
+                    "admin",
+                    "log",
                     args.task_id,
                     "--offset",
                     str(result["next_offset"]),
@@ -580,28 +516,10 @@ def dispatch_project(
                         _task_list_presentation(cfg, args, task_fields) if isinstance(task_fields, tuple) else {},
                     ),
                 )
-        elif handler == "task_show":
-            return CommandOutcome(
-                0,
-                CliOutput(
-                    OutputKind.TASK_SHOW,
-                    observer.inspect_task(
-                        cfg,
-                        args.task_id,
-                        machine_runtime=execution_context.machine_runtime,
-                        binding=execution_context.binding,
-                    ),
-                    {"details": args.details},
-                ),
-            )
         elif handler == "task_attach":
             from ..commands.attach import attach_task
 
             return CommandOutcome(attach_task(cfg, args.task_id))
-        elif handler == "task_wait":
-            timeout = wait_commands.parse_wait_timeout(args.timeout)
-            result, wait_exit = wait_commands.wait_for_task(cfg, args.task_id, timeout_seconds=timeout)
-            return CommandOutcome(wait_exit, CliOutput(OutputKind.TASK_WAIT, result))
         return CommandOutcome(0)
     if handler.startswith("group_"):
         if handler == "group_show" and args.progress:
@@ -727,7 +645,7 @@ def dispatch_project(
                 )
                 result["operation_reference"] = reference
                 result["follow_up_command"] = (
-                    f"qexp admin operation show {reference} --project {shlex.quote(str(cfg.project_root))}"
+                    f"qexp admin operation {reference} --project {shlex.quote(str(cfg.project_root))}"
                 )
         else:
             group_action = handler.removeprefix("group_")
@@ -773,7 +691,7 @@ def dispatch_project(
                     )
                     result["operation_reference"] = reference
                     result["follow_up_command"] = (
-                        f"qexp admin operation show {reference} --project {shlex.quote(str(cfg.project_root))}"
+                        f"qexp admin operation {reference} --project {shlex.quote(str(cfg.project_root))}"
                     )
         return CommandOutcome(0, CliOutput(kind, result))
     if handler == "status":
@@ -826,12 +744,12 @@ def dispatch_project(
         )
     if handler == "admin_operation_show":
         if args.project is None:
-            raise CliUsageError("admin operation show requires explicit --project PATH.")
+            raise CliUsageError("admin operation requires explicit --project PATH.")
         result, operation_exit = operation_commands.inspect_operation(cfg, args.reference)
         return CommandOutcome(operation_exit, CliOutput(OutputKind.OPERATION, result))
     if handler == "admin_ready_inspect":
         if args.project is None:
-            raise CliUsageError("admin ready inspect requires explicit --project PATH.")
+            raise CliUsageError("admin ready requires explicit --project PATH.")
         try:
             result = plumbing_commands.inspect_ready_index(cfg, cursor_limit=args.limit)
         except ValueError as exc:
@@ -861,7 +779,7 @@ def dispatch_project(
                     )
                     operation["operation_reference"] = reference
                     operation["follow_up_command"] = (
-                        f"qexp admin operation show {reference} --project {shlex.quote(str(cfg.project_root))}"
+                        f"qexp admin operation {reference} --project {shlex.quote(str(cfg.project_root))}"
                     )
         age = args.older_than
         age_label = f"{age // 86400}d" if age and age % 86400 == 0 else f"{age}s"

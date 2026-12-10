@@ -95,7 +95,7 @@ def test_selected_third_party_producer_projects_v3_and_details(tmp_path, monkeyp
         assert view["progress_scoped"]["progress"]["overall"]["current"] == 8
         assert "Overall: Training: 80%" in render(CliOutput(OutputKind.TASK_SHOW, view, {"porcelain": True}), "human")
         assert "Training: 80%" in render(CliOutput(OutputKind.TASK_SHOW, view, {"details": True}), "human")
-    assert "Task ID" in render(CliOutput(OutputKind.TASK_SHOW, view), "human")
+    assert "Task ID" in render(CliOutput(OutputKind.TASK_SHOW, view, {"details": True}), "human")
     assert "Metric loss" in render(CliOutput(OutputKind.TASK_SHOW, view, {"details": True}), "human")
 
     path = cfg.shared_root / "progress-v3" / task.task_id / f"{attempt.attempt_id}.json"

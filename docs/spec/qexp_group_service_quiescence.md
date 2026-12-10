@@ -164,8 +164,8 @@ lease renewal, process supervision and local recovery do not publish a Group loc
 also execute a transition already listed above. Lease-only updates remain outside the recheck
 journal.
 
-The supported writer inventory is: submit command and Python submission API, Submission recovery
-and doctor, task retry/cancel/dependency/availability commands, scheduler claim/launch/claim-loss
+The supported writer inventory is: `run` command and Python submission API, Submission recovery
+and doctor, `retry`/`cancel` and `task` dependency/availability commands, scheduler claim/launch/claim-loss
 paths, terminal transition and recovery paths, Group cancellation and Worker changes, cleanup, and
 the discovery/maintenance worker itself. B2 may not activate until tests demonstrate that every
 listed writer either publishes the required locator or is fenced from the activated Project.

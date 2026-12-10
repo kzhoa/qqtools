@@ -37,6 +37,7 @@ def _leaf_spec_map(
             frozenset({OutputKind.TASK_LIST, OutputKind.TASK_PAGE}): "task-list",
             frozenset({OutputKind.TASK_SHOW, OutputKind.TASK_WATCH}): "task-show",
             frozenset({OutputKind.TASK_WAIT, OutputKind.MULTI_WAIT}): "multi-wait",
+            frozenset({OutputKind.TASK_ATTEMPTS, OutputKind.TASK_ATTEMPT_SHOW}): "task-attempts",
             frozenset(
                 {
                     OutputKind.UPGRADE_REGISTRY_STATUS,
@@ -49,8 +50,6 @@ def _leaf_spec_map(
             output = "agent-operation"
         elif spec.handler.startswith("group_") and spec.handler not in {"group_list", "group_show"}:
             output = "group-operation"
-        elif spec.handler in {"task_cancel", "task_retry"}:
-            output = "task-operation"
         elif spec.handler in {"admin_upgrade_pause", "admin_upgrade_resume"}:
             output = "upgrade"
         elif spec.output_kinds in dynamic_outputs:
@@ -77,24 +76,24 @@ def _leaf_parsers(parser: argparse.ArgumentParser) -> list[argparse.ArgumentPars
 
 def test_every_command_leaf_retains_its_frozen_dispatch_contract() -> None:
     expected = {
-        ("init",): ("init", "machine", "machine-init"),
+        ("agent", "init"): ("init", "machine", "machine-init"),
         ("project", "init"): ("project_init", "setup", "project-operation"),
         ("project", "register"): ("project_register", "machine", "project-register"),
         ("project", "list"): ("project_list", "machine", "project-list"),
-        ("project", "binding"): ("project_binding", "machine", "project-binding"),
+        ("project", "status"): ("status", "project-read", "status"),
+        ("project", "config", "show"): ("config_show", "project-read", "config"),
+        ("project", "config", "set"): ("config_set", "project-write", "config"),
+        ("project", "config", "reset"): ("config_reset", "project-write", "config"),
         ("project", "enable"): ("project_enable", "machine", "project-operation"),
-        ("admin", "recover"): ("project_recover", "machine", "project-operation"),
         ("project", "disable"): ("project_disable", "machine", "project-operation"),
         ("project", "drain"): ("project_drain", "machine", "project-operation"),
         ("project", "remove"): ("project_remove", "machine", "project-operation"),
         ("use",): ("use", "none", "context"),
-        ("resolve",): ("resolve", "none", "resolve"),
         ("up",): ("porcelain_up", "setup", "project-up"),
         ("down",): ("porcelain_down", "setup", "project-down"),
         ("doctor",): ("porcelain_doctor", "setup", "project-doctor"),
         ("ps",): ("porcelain_ps", "project-read", "summary"),
         ("history",): ("porcelain_history", "project-read", "history"),
-        ("top",): ("porcelain_top", "project-read", "raw-logs"),
         ("run",): ("porcelain_run", "project-write", "submission"),
         ("logs",): ("porcelain_logs", "project-read", "raw-logs"),
         ("show",): ("porcelain_show", "project-read", "task-show"),
@@ -106,22 +105,14 @@ def test_every_command_leaf_retains_its_frozen_dispatch_contract() -> None:
         ("cpus",): ("porcelain_cpus", "machine", "cpu-lane"),
         ("notify", "setup"): ("porcelain_notify_setup", "section", "config"),
         ("notify", "show"): ("porcelain_notify_show", "section", "config"),
+        ("notify", "set"): ("porcelain_notify_set", "section", "config"),
+        ("notify", "reset"): ("porcelain_notify_reset", "section", "config"),
         ("notify", "test"): ("porcelain_notify_test", "section", "config"),
         ("notify", "enable"): ("porcelain_notify_enable", "section", "config"),
         ("notify", "disable"): ("porcelain_notify_disable", "section", "config"),
-        ("submit",): ("submit", "project-write", "submission"),
-        ("status",): ("status", "project-read", "status"),
-        ("task", "cancel"): ("task_cancel", "project-write", "task-operation"),
         ("attach",): ("task_attach", "project-read", "raw-logs"),
-        ("task", "retry"): ("task_retry", "project-write", "task-operation"),
-        ("admin", "recover-prelaunch"): ("task_recover_prelaunch", "project-write", "task-recover-prelaunch"),
         ("task", "availability", "set"): ("task_availability_set", "project-write", "availability"),
         ("task", "list"): ("task_list", "project-read", "task-list"),
-        ("task", "show"): ("task_show", "project-read", "task-show"),
-        ("task", "attempts"): ("task_attempts", "project-read", "task-attempts"),
-        ("task", "attempt", "show"): ("task_attempt_show", "project-read", "task-attempt-show"),
-        ("task", "log-read"): ("task_log_read", "project-read", "task-log-read"),
-        ("task", "wait"): ("task_wait", "project-read", "task-wait"),
         ("task", "dependencies", "show"): ("task_dependencies_show", "project-read", "dependencies"),
         ("task", "dependencies", "replace"): ("task_dependencies_replace", "project-write", "dependencies"),
         ("task", "dependencies", "add"): ("task_dependencies_add", "project-write", "dependencies"),
@@ -166,28 +157,20 @@ def test_every_command_leaf_retains_its_frozen_dispatch_contract() -> None:
         ("agent", "name"): ("agent_name", "machine", "agent-config"),
         ("agent", "config", "idle-job", "show"): ("agent_config_idle_job_show", "machine", "idle-job"),
         ("agent", "config", "idle-job", "set"): ("agent_config_idle_job_set", "machine", "idle-job"),
-        ("agent", "config", "gpus", "show"): ("agent_config_gpus_show", "machine", "gpu-policy"),
-        ("agent", "config", "gpus", "set"): ("agent_config_gpus_set", "machine", "gpu-policy"),
-        ("agent", "config", "gpus", "reset"): ("agent_config_gpus_reset", "machine", "gpu-policy"),
         ("agent", "config", "show"): ("agent_config_show", "machine", "config"),
         ("agent", "config", "set"): ("agent_config_set", "machine", "config"),
-        ("agent", "config", "cpu", "show"): ("agent_config_cpu_show", "machine", "cpu-lane"),
-        ("agent", "config", "cpu", "set"): ("agent_config_cpu_set", "machine", "cpu-lane"),
-        ("notifications", "setup"): ("notifications_setup", "machine", "config"),
-        ("notifications", "show"): ("notifications_show", "machine", "config"),
-        ("notifications", "test"): ("notifications_test", "machine", "config"),
-        ("notifications", "set"): ("notifications_set", "machine", "config"),
-        ("notifications", "reset"): ("notifications_reset", "machine", "config"),
-        ("config", "show"): ("config_show", "project-read", "config"),
-        ("config", "set"): ("config_set", "project-write", "config"),
-        ("config", "reset"): ("config_reset", "project-write", "config"),
-        ("admin", "machine", "retire"): ("project_machine_retire", "machine", "project-operation"),
+        ("admin", "binding"): ("project_binding", "machine", "project-binding"),
+        ("admin", "rebind"): ("project_recover", "machine", "project-operation"),
+        ("admin", "unstick"): ("task_recover_prelaunch", "project-write", "task-recover-prelaunch"),
+        ("admin", "retire"): ("project_machine_retire", "machine", "project-operation"),
         ("admin", "check"): ("admin_check", "project-read", "doctor-check"),
         ("admin", "repair"): ("admin_repair", "project-write", "doctor-repair"),
         ("admin", "clean"): ("admin_clean", "project-write", "clean"),
-        ("admin", "ready", "inspect"): ("admin_ready_inspect", "project-read", "ready-inspect"),
+        ("admin", "ready"): ("admin_ready_inspect", "project-read", "ready-inspect"),
+        ("admin", "operation"): ("admin_operation_show", "project-read", "operation"),
+        ("admin", "log"): ("task_log_read", "project-read", "task-log-read"),
+        ("admin", "attempts"): ("task_attempts", "project-read", "task-attempts"),
         ("admin", "migrate"): ("admin_migrate", "none", "offline-migration"),
-        ("admin", "operation", "show"): ("admin_operation_show", "project-read", "operation"),
         ("admin", "upgrade", "status"): ("admin_upgrade_status", "machine", "upgrade"),
         ("admin", "upgrade", "advance"): ("admin_upgrade_advance", "machine", "upgrade"),
         ("admin", "upgrade", "pause"): ("admin_upgrade_pause", "registered-project", "upgrade"),
@@ -211,7 +194,7 @@ def test_normalized_leaf_help_matches_the_characterization_baseline() -> None:
     # argparse produces distinct stable normalized forms on Python 3.12 and the
     # standard Python 3.13 toolchain even though the parser definitions match.
     assert hashlib.sha256(text.encode()).hexdigest() in {
-        "efb0567d7f8b654c727ff39519add8727ef5e9634bab10c4e0924c45e29fc57c",
+        "696aaae9d5acb1ea6eea7c0843b7a188dc128471e4b46f8a9168cb96b1a15682",
     }
 
 
@@ -235,7 +218,7 @@ def test_every_non_suppressed_argument_has_help_text() -> None:
 
 def test_project_recover_help_exposes_separate_authorizations(capsys) -> None:
     with pytest.raises(SystemExit) as help_exit:
-        build_parser().parse_args(["admin", "recover", "--help"])
+        build_parser().parse_args(["admin", "rebind", "--help"])
     assert help_exit.value.code == 0
     help_text = capsys.readouterr().out
     for option in ("--authorize-rebind", "--expected", "--confirm-generation", "--operation-id"):
@@ -265,7 +248,7 @@ def test_root_help_has_descriptions_without_suppressed_placeholders(capsys) -> N
     assert result.value.code == 0
     output = capsys.readouterr().out
     assert "==SUPPRESS==" not in output
-    for command in ("status", "task", "group", "machine", "agent", "config", "admin"):
+    for command in ("project", "task", "group", "machine", "agent", "admin"):
         assert command in output
 
 
@@ -336,26 +319,30 @@ def test_parser_leaf_modes_and_output_kinds_are_explicit() -> None:
         for path in [tuple(leaf.prog.split()[1:])]
     }
 
-    assert specs[("task", "show")].modes == frozenset({OutputMode.FINITE})
     assert specs[("show",)].modes == frozenset({OutputMode.FINITE, OutputMode.CONTINUOUS})
-    assert specs[("task", "show")].output_kinds == frozenset({OutputKind.TASK_SHOW})
     assert specs[("show",)].output_kinds == frozenset({OutputKind.TASK_SHOW, OutputKind.TASK_WATCH})
+    assert specs[("retry",)].modes == frozenset({OutputMode.FINITE, OutputMode.RAW})
+    assert specs[("admin", "attempts")].output_kinds == frozenset(
+        {OutputKind.TASK_ATTEMPTS, OutputKind.TASK_ATTEMPT_SHOW}
+    )
     assert specs[("logs",)].modes == frozenset({OutputMode.RAW, OutputMode.CONTINUOUS})
     assert specs[("logs",)].output_kinds == frozenset()
     assert specs[("agent", "run")].modes == frozenset({OutputMode.CONTINUOUS})
     assert specs[("agent", "run")].output_kinds == frozenset()
     assert specs[("agent", "run")].audience is CommandAudience.DEBUG
-    assert specs[("init",)].modes == frozenset({OutputMode.FINITE})
+    assert specs[("agent", "init")].modes == frozenset({OutputMode.FINITE})
     assert specs[("task", "list")].modes == frozenset({OutputMode.FINITE})
     assert specs[("task", "list")].output_kinds == frozenset({OutputKind.TASK_LIST, OutputKind.TASK_PAGE})
 
 
 def test_every_leaf_help_discloses_its_operational_contract() -> None:
+    everyday = set("ps history run logs attach show why cancel retry wait gpus cpus notify use up down doctor".split())
     root = build_parser()
     for parser in _leaf_parsers(root):
         help_text = parser.format_help()
-        if "Plumbing: " in help_text:
-            assert "Scope:" not in help_text and "Prerequisite:" not in help_text
+        path = parser.prog.split()[1:]
+        if path and path[0] in everyday:
+            assert "Scope:" not in help_text and "Plumbing:" not in help_text
         else:
             for heading in ("Scope:", "Prerequisite:", "Output:"):
                 assert heading in help_text, (parser.prog, heading)
@@ -371,20 +358,20 @@ def test_every_leaf_help_discloses_its_operational_contract() -> None:
 def test_leaf_help_discloses_dynamic_scope_and_activation_contracts() -> None:
     parsers = {parser.prog: parser for parser in _leaf_parsers(build_parser())}
 
-    retry_help = parsers["qexp task retry"].format_help()
-    assert "QEXP_SHARED_ROOT" in retry_help
-    assert "QEXP_PROJECT" not in retry_help
+    config_show_help = parsers["qexp project config show"].format_help()
+    assert "QEXP_SHARED_ROOT" in config_show_help
+    assert "QEXP_PROJECT" not in config_show_help
 
-    config_help = parsers["qexp config set"].format_help()
+    config_help = parsers["qexp project config set"].format_help()
     assert "Scope: The selected Project." in config_help
-    assert "selected by --scope" in parsers["qexp notifications set"].format_help()
+    assert "--scope" in parsers["qexp notify set"].format_help()
     assert "Machine-wide" in parsers["qexp agent config set"].format_help()
 
-    submit_help = parsers["qexp submit"].format_help()
-    assert "Activates the local agent after commit by default" in submit_help
-    assert "--dry-run and --no-activate suppress it" in submit_help
+    run_help = parsers["qexp run"].format_help()
+    assert "Activates the local agent after commit by default" in run_help
+    assert "--dry-run and --no-activate suppress it" in run_help
 
-    assert "--visible VISIBLE" in parsers["qexp agent config gpus set"].epilog
+    assert "--machine NAME" in parsers["qexp admin retire"].epilog
     assert "--reason REASON --project PATH" in parsers["qexp admin upgrade pause"].epilog
 
     agent_run_help = parsers["qexp agent run"].format_help()

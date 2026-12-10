@@ -417,7 +417,7 @@ def _render_doctor(result: Mapping[str, Any], presentation: Mapping[str, object]
             next_action = repair
         else:
             lines = [f"Repair complete{target} ({counts})."]
-            next_action = ("status", "-p", project) if locator else ()
+            next_action = ("project", "status", "-p", project) if locator else ()
         if locator and next_action:
             lines.append(f"Next: {format_runtime_action(next_action, presentation)}")
         return "\n".join(lines)

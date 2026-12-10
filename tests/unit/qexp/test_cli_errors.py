@@ -39,7 +39,7 @@ def test_nested_parse_modes_restore_root_and_child_error_contracts():
 
     parser = build_parser()
     with parse_error_mode(["agent", "--format=json"]):
-        with parse_error_mode(["submit", "--format=json"]), pytest.raises(_SubmissionParseError):
+        with parse_error_mode(["run", "--format=json"]), pytest.raises(_SubmissionParseError):
             parser.parse_args(["--unknown-option"])
         with parse_error_mode(["agent"]), pytest.raises(SystemExit) as human:
             parser.parse_args(["agent", "no-such-command"])

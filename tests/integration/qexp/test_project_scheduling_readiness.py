@@ -178,18 +178,18 @@ def test_committed_submission_and_task_and_machine_views_show_the_same_fault(ret
         assert main([*base, *args]) == 0
         return json.loads(capsys.readouterr().out)
 
-    result = query("submit", "--no-activate", "--format=json", "--", "echo", "ready")
+    result = query("run", "--no-activate", "--format=json", "--", "echo", "ready")
     (task_id,) = result["task_ids"]
     assert result["outcome"] == "committed"
     (observation,) = result["scheduling_readiness"]
     assert observation["status"] == "blocked" and observation["task_id"] == task_id
-    assert "admin recover" in observation["next_action"]
-    for args in [("task", "show", task_id, "--details"), ("machine", "show", "g3")]:
+    assert "admin rebind" in observation["next_action"]
+    for args in [("show", task_id, "--details"), ("machine", "show", "g3")]:
         view = query(*args, "--format=json")
         assert fault["last_confirmed_at"] in json.dumps(view)
         assert store.RETIRED_REASON in json.dumps(view)
-    assert main([*base, "task", "show", task_id]) == 0
-    assert "admin recover" in capsys.readouterr().out
+    assert main([*base, "show", task_id, "--details"]) == 0
+    assert "admin rebind" in capsys.readouterr().out
     assert main([*base, "task", "list", "--view", "progress"]) == 0
     assert "recover" in capsys.readouterr().out.lower()
 
@@ -328,7 +328,7 @@ def test_undersized_candidate_preserves_other_machine_action(
     assert result["candidate_count"] == len(result["candidates"]) == 2
     assert result["reason"] == reason and result["responsible_role"] == role
     if role == "Project administrator":
-        assert "g3" in result["next_action"] and "admin recover" in result["next_action"]
+        assert "g3" in result["next_action"] and "admin rebind" in result["next_action"]
         assert "g2" in result["message"]
 
 

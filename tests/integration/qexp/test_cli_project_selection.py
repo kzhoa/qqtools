@@ -21,7 +21,7 @@ def test_explicit_project_normalizes_directory_and_common_options_work_after_pat
     project = tmp_path / "project"
     cfg = init_shared_root(project / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
 
-    result = _status(["status", "--project", str(project)], capsys)
+    result = _status(["project", "status", "--project", str(project)], capsys)
 
     assert result["project"]["path"] == str(project)
     assert result["project"]["selection_source"] == "explicit"
@@ -34,10 +34,10 @@ def test_status_followups_execute_in_selected_machine_runtime(tmp_path: Path, mo
     project = tmp_path / "Project with spaces"
     monkeypatch.setenv("QEXP_MACHINE_RUNTIME_ROOT", str(default))
     for root, name in ((default, "machine-a"), (selected, "machine-b")):
-        _status(["--machine-runtime-root", str(root), "init", "--machine", name], capsys)
+        _status(["--machine-runtime-root", str(root), "agent", "init", "--machine", name], capsys)
     _status(["project", "init", str(project)], capsys)
 
-    args = ["--machine-runtime-root", str(selected), "--project", str(project), "status"]
+    args = ["--machine-runtime-root", str(selected), "--project", str(project), "project", "status"]
     payload = _status(args, capsys)
     actions = payload["next_actions"]
     assert main(args) == 0
@@ -49,7 +49,10 @@ def test_status_followups_execute_in_selected_machine_runtime(tmp_path: Path, mo
     assert register == ["qexp", "--machine-runtime-root", str(selected), "project", "register", str(project)]
     _status(register[1:], capsys)
     assert _status(args, capsys)["local_participation"]["state"] == "registered"
-    assert _status(["--project", str(project), "status"], capsys)["local_participation"]["state"] == "unregistered"
+    assert (
+        _status(["--project", str(project), "project", "status"], capsys)["local_participation"]["state"]
+        == "unregistered"
+    )
 
     diagnostics = next(shlex.split(command) for command in actions if "diagnostics" in shlex.split(command))
     assert diagnostics[-2:] == ["--project-id", payload["project"]["project_id"]]
@@ -72,18 +75,18 @@ def test_project_selection_precedence_is_explicit_environment_cwd_then_saved(
     monkeypatch.chdir(nested)
     monkeypatch.setenv("QEXP_SHARED_ROOT", str(environment.project_root))
 
-    selected = _status(["--project", str(explicit.project_root), "status"], capsys)
+    selected = _status(["--project", str(explicit.project_root), "project", "status"], capsys)
     assert selected["project"]["path"] == str(explicit.project_root)
     assert selected["project"]["selection_source"] == "explicit"
-    environment_selected = _status(["status"], capsys)
+    environment_selected = _status(["project", "status"], capsys)
     assert environment_selected["project"]["path"] == str(environment.project_root)
     assert environment_selected["project"]["selection_source"] == "environment"
     monkeypatch.delenv("QEXP_SHARED_ROOT")
-    cwd_selected = _status(["status"], capsys)
+    cwd_selected = _status(["project", "status"], capsys)
     assert cwd_selected["project"]["path"] == str(cwd.project_root)
     assert cwd_selected["project"]["selection_source"] == "cwd"
     monkeypatch.chdir(tmp_path)
-    saved_selected = _status(["status"], capsys)
+    saved_selected = _status(["project", "status"], capsys)
     assert saved_selected["project"]["path"] == str(saved.project_root)
     assert saved_selected["project"]["selection_source"] == "saved"
 
@@ -95,7 +98,7 @@ def test_malformed_nearest_project_does_not_fall_through_to_ancestor(tmp_path: P
     malformed.mkdir(parents=True)
     monkeypatch.chdir(child)
 
-    assert main(["status", "--format=json"]) != 0
+    assert main(["project", "status", "--format=json"]) != 0
     output = capsys.readouterr()
     error = json.loads(output.out)["error"]
     assert not output.err
@@ -113,6 +116,7 @@ def test_equal_common_duplicates_normalize_and_conflicting_duplicates_fail(tmp_p
             [
                 "--project",
                 str(first.project_root),
+                "project",
                 "status",
                 "--project",
                 str(first.shared_root),
@@ -127,6 +131,7 @@ def test_equal_common_duplicates_normalize_and_conflicting_duplicates_fail(tmp_p
             [
                 "--project",
                 str(first.project_root),
+                "project",
                 "status",
                 "--project",
                 str(second.project_root),
@@ -159,6 +164,7 @@ def test_project_config_mutations_require_verified_binding(
         str(cfg.shared_root),
         "--machine-runtime-root",
         str(machine_runtime),
+        "project",
         "config",
         action,
         section,
@@ -178,7 +184,7 @@ def test_project_config_mutations_require_verified_binding(
 def test_agent_config_reset_rejects_without_resolving_a_project(tmp_path: Path, monkeypatch, capsys) -> None:
     monkeypatch.chdir(tmp_path)
 
-    assert main(["config", "reset", "agent", "--format=json"]) == 2
+    assert main(["project", "config", "reset", "agent", "--format=json"]) == 2
 
     output = capsys.readouterr()
     assert not output.err
@@ -225,9 +231,7 @@ def test_admin_maintenance_requires_explicit_project_even_with_fallback_context(
     assert json.loads(output.out)["error"]["message"] == f"admin {action} requires explicit --project PATH."
 
 
-@pytest.mark.parametrize(
-    "argv", [["task", "wait", "--format=json"], ["task", "wait", "task-1", "--timeout=bad", "--format=json"]]
-)
+@pytest.mark.parametrize("argv", [["wait", "--format=json"], ["wait", "task-1", "--timeout=bad", "--format=json"]])
 def test_task_wait_json_input_errors_keep_fixed_schema(argv: list[str], capsys) -> None:
     assert main(argv) == 2
 
@@ -252,11 +256,11 @@ def test_task_wait_json_input_errors_keep_fixed_schema(argv: list[str], capsys) 
 @pytest.mark.parametrize(
     ("args", "is_wait"),
     [
-        (["group", "show", "task", "wait"], False),
-        (["--project", "task", "group", "show", "wait"], False),
-        (["task", "show", "task", "wait"], False),
-        (["task", "wait", "task-1"], True),
-        (["task", "--project", "task", "wait", "task-1"], True),
+        (["group", "show", "wait"], False),
+        (["--project", "wait", "group", "show", "g"], False),
+        (["show", "wait"], False),
+        (["wait", "task-1"], True),
+        (["--project", "proj", "wait", "task-1"], True),
     ],
 )
 def test_wait_parse_errors_follow_selected_command(args, is_wait, capsys):

@@ -45,7 +45,7 @@ def _submit_remote_task(shared_root: Path, runtime: MachineRuntime, capsys: pyte
             _args(
                 shared_root,
                 runtime,
-                "submit",
+                "run",
                 "--no-activate",
                 "--home-machine",
                 "g4",
@@ -122,7 +122,7 @@ def test_remote_home_requires_a_current_generation_machine_record(
             _args(
                 shared_root,
                 runtime,
-                "submit",
+                "run",
                 "--no-activate",
                 "--home-machine",
                 "g4",
@@ -147,7 +147,7 @@ def test_remote_home_missing_record_has_structured_input_error(
             _args(
                 shared_root,
                 runtime,
-                "submit",
+                "run",
                 "--no-activate",
                 "--home-machine",
                 "g4",
@@ -177,7 +177,7 @@ def test_empty_home_machine_is_rejected_instead_of_defaulting_to_current(
             _args(
                 shared_root,
                 runtime,
-                "submit",
+                "run",
                 "--no-activate",
                 "--home-machine",
                 "",
@@ -212,7 +212,7 @@ def test_remote_home_rejects_inconsistent_machine_record(
             _args(
                 shared_root,
                 runtime,
-                "submit",
+                "run",
                 "--no-activate",
                 "--home-machine",
                 "g4",
@@ -238,7 +238,7 @@ def test_remote_home_does_not_activate_the_target_agent(
         return True
 
     monkeypatch.setattr("qqtools.plugins.qexp.cli.submission.ensure_local_agent_active", activate)
-    assert main(_args(shared_root, runtime, "submit", "--home-machine", "g4", "--", "echo", "ok")) == 0
+    assert main(_args(shared_root, runtime, "run", "--home-machine", "g4", "--", "echo", "ok")) == 0
     capsys.readouterr()
     assert calls == [("g3", runtime.root)]
     assert not (tmp_path / "g4-machine-runtime").exists()
@@ -250,7 +250,7 @@ def test_environment_machine_assertion_must_match_local_binding(
     shared_root, runtime = _setup_project(tmp_path)
     monkeypatch.setenv("QEXP_MACHINE", "g4")
 
-    assert main(_args(shared_root, runtime, "submit", "--no-activate", "--", "echo", "bad")) == 2
+    assert main(_args(shared_root, runtime, "run", "--no-activate", "--", "echo", "bad")) == 2
     assert "Local project binding is 'g3'" in capsys.readouterr().err
     assert not list((shared_root / "tasks").glob("*.json"))
 
@@ -264,7 +264,7 @@ def test_binding_frozen_under_another_name_blocks_submission(
     initialize_machine(runtime, "global-gpu")
     runtime.add_binding(shared_root, "project-gpu")
 
-    args = ("submit", "--expect-machine", "project-gpu", "--no-activate", "--quiet", "--", "echo", "ok")
+    args = ("run", "--expect-machine", "project-gpu", "--no-activate", "--quiet", "--", "echo", "ok")
     assert main(_args(shared_root, runtime, *args)) == 1
     error = capsys.readouterr().err
     assert "registered as 'project-gpu'" in error
@@ -274,7 +274,7 @@ def test_binding_frozen_under_another_name_blocks_submission(
 
 @pytest.mark.parametrize(
     "argv",
-    [["--help-all"], ["submit", "--help"]],
+    [["--help-all"], ["run", "--help"]],
 )
 def test_help_separates_identity_and_home_placement(argv: list[str], capsys: pytest.CaptureFixture[str]) -> None:
     with pytest.raises(SystemExit) as exc_info:
@@ -299,7 +299,7 @@ def test_machine_assertion_conflict_fails_before_mutation_even_without_activatio
                 runtime,
                 "--expect-machine",
                 "g4",
-                "submit",
+                "run",
                 "--no-activate",
                 "--quiet",
                 "--",
@@ -327,7 +327,7 @@ def test_flag_and_environment_machine_assertions_cannot_conflict(
                 runtime,
                 "--expect-machine",
                 "g3",
-                "submit",
+                "run",
                 "--no-activate",
                 "--",
                 "echo",
@@ -364,7 +364,7 @@ def test_saved_machine_and_legacy_runtime_do_not_override_verified_context(
                 str(runtime.root),
                 "--runtime-root",
                 str(tmp_path / "another-wrong-runtime"),
-                "submit",
+                "run",
                 "--no-activate",
                 "--quiet",
                 "--",
@@ -396,7 +396,7 @@ def test_single_submit_rejects_remote_home_not_declared_in_new_group(
             _args(
                 shared_root,
                 runtime,
-                "submit",
+                "run",
                 "--no-activate",
                 "--group",
                 "missing",
@@ -420,7 +420,7 @@ def test_single_submit_rejects_remote_home_not_declared_in_new_group(
             _args(
                 shared_root,
                 runtime,
-                "submit",
+                "run",
                 "--no-activate",
                 "--group",
                 "exp",
@@ -463,7 +463,7 @@ def test_batch_manifest_can_atomically_create_exact_worker_set(
     )
     monkeypatch.setattr("qqtools.plugins.qexp.cli.submission.ensure_local_agent_active", lambda *args, **kwargs: True)
 
-    assert main(_args(shared_root, runtime, "submit", "--file", str(manifest), "--group", "exp", "--format=json")) == 0
+    assert main(_args(shared_root, runtime, "run", "--file", str(manifest), "--group", "exp", "--format=json")) == 0
     result = json.loads(capsys.readouterr().out)
     assert result["outcome"] == "committed"
     assert set(read_json(group_path(shared_root, "exp"))["group"]["worker_set"]) == {"g4"}
@@ -483,6 +483,7 @@ def test_cross_machine_retry_reuses_first_verified_submission_identity(
     second = submit_task(
         g2_runtime.verified_execution_context(shared_root).cfg,
         ["echo", "ok"],
+        name=first_task.name,
         home_machine="g4",
         idempotency_key=read_json(submission_path(shared_root, operation_id))["submission"]["idempotency_key"],
     )

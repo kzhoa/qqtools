@@ -1,8 +1,8 @@
 # qexp CLI Design Specification
 
-Status: Normative (approved 2026-12-07)
+Status: Normative (updated for v1.4.3 single-canonical-command surface)
 Authority: This specification owns *how* the `qexp` command surface is shaped, evaluated, and
-changed—including story-line evaluation, concept tiers, Porcelain/Plumbing/Admin tier rules,
+changed—including story-line evaluation, concept tiers, Everyday/Management/Admin surface rules,
 option and target grammar, human-output rules, help contracts, and conformance tests.
 [qexp_product_spec.md](qexp_product_spec.md) continues to own *what* each command does
 (semantics, state transitions, and safety invariants), and
@@ -17,16 +17,16 @@ reconciled into one contract:
 
 | Pass | Question it answered | Historical location | What it left open |
 | --- | --- | --- | --- |
-| 1. Story lines | "Can a user go from a fresh machine to a running Project?" | Product spec *Protected workflows* (`init -> project init -> project register -> agent start/submit`) and §11 *Typical User Scenarios* | Covered setup and submission only. Observation, diagnosis, recovery, configuration, and scripting had no story lines. Steps listed commands without specifying what the user sees or decides. |
-| 2. Resource/action rule | "How are commands named?" | Product spec §16: *"Create work with `submit`; operate an existing object with resource then action."* | Did not govern option grammar, target selectors, human output, or help formatting. |
-| 3. Porcelain over Plumbing | "How do daily commands stay short?" | Product spec *Dual-surface CLI*: flat `ps/run/logs/show/why/...` alongside Plumbing | Conflicted with §16 without amending it and left Porcelain/Plumbing option parity undefined. |
+| 1. Story lines | "Can a user go from a fresh machine to a running Project?" | Product spec *Protected workflows* (`agent init -> project init -> project register -> agent start/run`) and §11 *Typical User Scenarios* | Covered setup and submission only. Observation, diagnosis, recovery, configuration, and scripting had no story lines. Steps listed commands without specifying what the user sees or decides. |
+| 2. Resource/action rule | "How are commands named?" | Product spec §16: *"Create work with `run`; operate an existing object with resource then action."* | Did not govern option grammar, target selectors, human output, or help formatting. |
+| 3. Single canonical surface | "How do daily and management commands stay cohesive?" | `v1.4.3` surface simplification: flat Everyday verbs (`ps/run/logs/show/why/...`) alongside Management (`project/task/group/machine/agent`) and Admin (`admin`) | Eliminates Porcelain/Plumbing mirrors so each operation has one canonical spelling. |
 
 This specification keeps all three ideas and assigns each a clear role:
 
 - **Story lines** are the primary evaluation method (§2). A command surface is judged by whether
   its story lines are short, guided, and low-concept.
-- **The resource/action rule** governs Plumbing (§4.2).
-- **Porcelain composes Plumbing** (§4.1); it never introduces parallel semantics.
+- **The resource/action rule** governs Management commands (§4.2).
+- **Everyday commands** (§4.1) provide flat daily verbs; **Admin commands** (§4.3) provide single-word maintenance and recovery actions.
 - **One grammar** (§5), **one output contract** (§6), and **one help contract** (§7) apply across
   tiers.
 - **Conformance is enforced by automated tests** (§9), not review memory.
@@ -40,11 +40,12 @@ This specification keeps all three ideas and assigns each a clear role:
 2. **Guided, not memorized.** After every successful or failed step, human output provides one or
    two plausible next commands that are copy-pasteable as printed.
 3. **Small concept budget.** Daily stories use only Tier-1 concepts (§3). Internal concepts
-   appear only in Plumbing/Admin output, `--details`, or JSON.
-4. **One concept, one spelling.** A concept uses the same command word, option name, value
-   syntax, and target syntax across all tiers.
-5. **Porcelain composes, Plumbing defines.** Domain semantics live in Plumbing. Porcelain selects
-   defaults, accepts friendlier targets, and renders for humans.
+   appear only in Management/Admin output, `--details`, or JSON.
+4. **One concept, one spelling.** Every operation has one canonical command spelling. A concept
+   uses the same command word, option name, value syntax, and target syntax across the surface.
+5. **Ergonomics and safety together.** Everyday commands select ergonomic defaults, accept
+   friendlier targets, and render for humans while preserving full scripting, JSON, error-envelope,
+   and safety capabilities.
 6. **Machine contracts are sacred; human output is designed.** JSON payloads, exit codes, and
    raw stdout byte streams are stable contracts. Human output follows §6 and is snapshot-tested,
    while remaining free to improve within those rules.
@@ -103,16 +104,16 @@ Every story line is evaluated against these targets:
 
 ### 2.4 Story Line S1: Fresh Machine to First Observed Task
 
-**Baseline protected workflows:**
-- Plumbing: `qexp init --machine NAME -> qexp project init -> qexp project register -> qexp submit -- <command>` (and `-> qexp agent start`).
-- Porcelain (added 2026-12-07): `qexp init --machine NAME -> qexp project init -> qexp project register -> qexp run -- <command> -> qexp ps / qexp show @last / qexp logs @last`.
+**Protected workflows (updated for v1.4.3):**
+- `qexp agent init --machine NAME -> qexp project init -> qexp project register -> qexp agent start`
+- `qexp agent init --machine NAME -> qexp project init -> qexp project register -> qexp run -- <command> -> qexp ps / qexp show @last / qexp logs @last`.
 
 **Actor and situation:** A researcher on a fresh Linux host `g3` with `qexp` installed and a
 shared directory `/shared/proj` (not yet initialized).
 
 #### Step 1: Initialize the local machine
 - **Intent:** Give this machine a name so `qexp` can schedule on it.
-- **Command:** `qexp init --machine g3`
+- **Command:** `qexp agent init --machine g3`
 - **Target Sees:**
   - Confirmation of machine name `g3` and agent mode (`daemon`).
   - Clear note that no Project is registered and no agent is started yet.
@@ -172,7 +173,7 @@ A researcher on a second machine has the mounted Project at `/shared/proj`.
 
 | Intent | Command | Sees and decides | Failure branch |
 | --- | --- | --- | --- |
-| Identify this machine | `qexp init --machine g4` | The machine name and enrollment guidance. Select the existing Project. | An existing identity requires explicit replacement confirmation. |
+| Identify this machine | `qexp agent init --machine g4` | The machine name and enrollment guidance. Select the existing Project. | An existing identity requires explicit replacement confirmation. |
 | Enroll this machine | `qexp project register /shared/proj` | Registration result and a command to inspect the Project. | A conflicting registration requires a registration decision. |
 | Observe shared work | `qexp ps -p /shared/proj` | Shared phase counts, active Tasks and recent failures. Select a Task by its displayed ID. | An unavailable index reports partial observation. |
 
@@ -245,7 +246,7 @@ or `blocked`.
 - **Target Sees:**
   - Header shows agent state (`agent stopped` or `agent active`) and GPU/CPU usage.
   - Queued/blocked rows show concise reason (`waiting on <full-task-id>`, `ready (waiting for capacity)`, or `agent stopped`).
-- **Decides:** If a specific Task is stuck, run `qexp why <id>`; if the whole Project/agent looks unhealthy, run `qexp status`.
+- **Decides:** If a specific Task is stuck, run `qexp why <id>`; if the whole Project/agent looks unhealthy, run `qexp project status`.
 - **Failure branch:** Project not found from cwd -> prints Project selection error and `Next: qexp use <path>`.
 
 #### Step 2: Diagnose a stuck Task
@@ -253,25 +254,25 @@ or `blocked`.
 - **Command:** `qexp why <id>`
 - **Target Sees:**
   - Full Task ID, state (`queued`/`blocked`), explicit blocking reason, and upstream dependency states (if any).
-  - When the agent or capacity blocks dispatch, print `Next: qexp status` followed on a separate line by `Next: qexp show c5zxbmxv5h0m --details`.
-- **Decides:** Wait for upstream dependency, adjust machine resources (`gpus`/`cpus`), or inspect Project/agent health (`status`).
+  - When the agent or capacity blocks dispatch, print `Next: qexp project status` followed on a separate line by `Next: qexp show c5zxbmxv5h0m --details`.
+- **Decides:** Wait for upstream dependency, adjust machine resources (`gpus`/`cpus`), or inspect Project/agent health (`project status`).
 - **Failure branch:** Target ambiguous -> interactive TTY picker or clear disambiguation list (exit 2).
 
 #### Step 3: Check Project and local agent health
 - **Intent:** See whether the local agent is running, healthy, and seeing this Project.
-- **Command:** `qexp status`
+- **Command:** `qexp project status`
 - **Target Sees:**
   - Single Project header with binding status, agent health (heartbeat + snapshot freshness), and deduplicated numbered findings (no duplicate overdue block and no raw hashes by default).
   - `Next:` tailored to the finding (e.g., `qexp agent start` if stopped, `qexp agent status --details` if snapshot is overdue).
-- **Decides:** Start/restart the agent, or drill into agent diagnostics (`--details` / Plumbing).
-- **Failure branch:** Machine identity missing or damaged -> directs user to `qexp init --machine NAME` (if fresh) or `qexp admin check --identity` (if damaged).
+- **Decides:** Start/restart the agent, or drill into agent diagnostics (`--details` / Management).
+- **Failure branch:** Machine identity missing or damaged -> directs user to `qexp agent init --machine NAME` (if fresh) or `qexp admin check --identity` (if damaged).
 
 #### Step 4: Remediate and verify
 - **Intent:** Restore scheduling and confirm Tasks begin running.
 - **Command:** The `Next:` command from Step 3 (e.g., `qexp agent start` or `qexp gpus 0,1`), followed by `qexp ps`.
 - **Target Sees:**
   - Confirmation that the agent is ready (or GPUs updated), then `qexp ps` shows Tasks moving to `running`.
-- **Decides:** Return to S3 (daily loop), or escalate to `qexp status --details` / `qexp agent diagnostics active` if findings persist.
+- **Decides:** Return to S3 (daily loop), or escalate to `qexp project status --details` / `qexp agent diagnostics active` if findings persist.
 - **Failure branch:** Agent fails to reach readiness within timeout -> non-destructive timeout with per-Project reason and `Next: qexp agent status --details`.
 
 **S8 Metrics (target):** 3–4 steps, 0 unsuggested commands, Tier-3 concepts deferred until `--details` or Plumbing escalation, 0 failing hints.
@@ -309,69 +310,51 @@ Rules:
 
 ---
 
-## 4. Surface Tiers
+## 4. Surface Structure
 
-### 4.1 Porcelain
+### 4.1 Everyday Commands
 
-- **Purpose:** Daily stories (S1, S3, S4, S6, S7, S8, S8b, S8c). Flat verbs: `run`, `ps`, `history`,
-  `top`, `show`, `logs`, `attach`, `why`, `cancel`, `retry`, `wait`, `gpus`, `cpus`, `notify`,
-  `use`, `up`, `down`, `doctor`.
-- **Composition rule:** Each Porcelain command declares its Plumbing equivalent(s) in its help
-  text and in §4.4. Porcelain may:
-  - choose ergonomic defaults (`run` derives a name; `logs` follows retries);
-  - accept the extended target grammar (§5.4);
-  - render human summaries and `Next:` hints.
-
-  Porcelain must not add domain semantics that no Plumbing command can express. A Porcelain-only
-  domain capability is a design defect: add the Plumbing capability first.
-- **Parity rule:** When Porcelain and Plumbing expose the same concept, they use the same option
-  name and value syntax. Porcelain may add a short alias (`-f`, `-n`, `-q`), but must not invent
-  a different long option name for the same concept.
+- **Purpose:** Daily stories (S1, S3, S4, S6, S7, S8, S8b, S8c) and scripting. Flat verbs (17):
+  `ps` (`--watch`), `history`, `run`, `show`, `why`, `logs`, `attach`, `cancel`, `retry`, `wait`,
+  `gpus`, `cpus`, `notify`, `use`, `up`, `down`, `doctor`.
+- **Capabilities:** Each everyday command carries both human-friendly defaults/targets and the full
+  machine-contract options (such as `run --idempotency-key`, `retry --quiet` / `--supersede-attempt`,
+  `wait --json`, `gpus --expected-revision`, and `notify set`/`reset`).
 - **Stability:** Command names, option names, JSON payloads, exit codes, and stdout byte streams
   are stable. Human wording follows §6.
 
-### 4.2 Plumbing
+### 4.2 Management Commands
 
-- **Purpose:** Precise operations, operators, and scripting (S5, S8, S11).
-- **Naming rule (retained from product spec §16):** Create work with `submit`; operate an
-  existing object with `<resource> <action>`.
-- **Targets:** Exact identifiers, plus proven-unique prefixes and `@` handles per §5.4, so every
-  copyable ID or handle printed by Porcelain also works in Plumbing. Plumbing always rejects
-  names and globs.
+- **Purpose:** Resource-scoped setup, inspection, and batch/topology operations (5 resource nouns):
+  - `project`: `init`, `register`, `list`, `status`, `config <show|set|reset>`, `enable`, `disable`, `drain`, `remove`
+  - `agent`: `init`, `start`, `stop`, `restart`, `status`, `run`, `name`, `config <show|set|idle-job>`, `reservations`, `diagnostics <active|history|repair>`
+  - `task`: `list`, `dependencies <show|replace|add|remove>`, `availability set`
+  - `group`: `create`, `list`, `show`, `set`, `pause`, `resume`, `retry`, `cancel`, `worker <...>`
+  - `machine`: `list`, `show`
+- **Naming rule (retained from product spec §16):** Create work with `run`; operate an existing
+  object with `<resource> <action>` (or an Everyday verb).
 - **Human output:** A uniform renderer for result objects (key/value and tables) following §6.
   Bespoke hand-written layouts are reserved for commands in a story line.
 
-### 4.3 Admin
+### 4.3 Admin Commands
 
 - **Purpose:** Recovery, migration, upgrade, repair, and maintenance (S9, S10). Lives under
-  `admin`.
+  `admin` with single-word subcommands (plus multi-action `admin upgrade` and `1.5.0`-scheduled `admin migrate`):
+  - Read-only nouns: `check`, `binding`, `ready`, `operation`, `log`, `attempts`
+  - Write single verbs: `repair`, `clean`, `retire`, `rebind`, `unstick`
+  - Lifecycle/migration groups: `upgrade <...>`, `migrate`
 - Always prints preview, confirmation, and replay information where applicable. Never suggested
-  by Porcelain output except as the `Next:` action of a diagnosed failure.
+  by Everyday output except as the `Next:` action of a diagnosed failure.
 
-### 4.4 Porcelain–Plumbing Registry
+### 4.4 Canonical Operation Pairs
 
-Maintain this table alongside the parser. The parity lint (§9) checks the executable operation pairs
-listed in `tests/unit/qexp/test_cli_conformance_lint.py`.
+The parity lint (§9) checks the retained Task/Group operation pairs listed in
+`tests/unit/qexp/test_cli_conformance_lint.py`:
 
-| Porcelain | Plumbing equivalent | Known parity gaps (allowlisted until resolved) |
+| Task command | Group command | Documented option differences |
 | --- | --- | --- |
-| `run` | `submit` | Both use `--depends-on`; run adds `--cpu` and `--no-input`. Both accept `-n/--name` |
-| `show` | `task show` | Watch, refresh interval, observer attachment and prompt controls are Porcelain-only |
-| `logs` | `task log-read` | Both select an Attempt; Porcelain follows/tails bytes and Plumbing returns a finite byte range |
-| `cancel` | `task cancel`, `group cancel` | Multi-target and phase handles are Porcelain-only; `--all` meanings differ |
-| `retry` | `task retry`, `group retry` | Plumbing has `--quiet`; `--supersede-attempt` is Plumbing-only (acceptable: operator option) |
-| `wait` | `task wait` | Multi-target and Group snapshot are Porcelain-only |
-| `gpus [SPEC]` | `agent config gpus show/set/reset` | Value syntax differs; revision guard is Plumbing-only (acceptable) |
-| `cpus [N]` | `agent config cpu show/set` | Singular vs plural resource word |
-| `notify ...` | `notifications ...` | Porcelain adds `--no-input` and enable/disable verbs; Plumbing provides set/reset |
-| `ps`, `top` | `task list`, `machine list`, `agent status` | Composite view (acceptable) |
-| `history` | `task list --order latest` | Merged terminal newest-first history; `--page-size`/`--cursor` without exact total count |
-| `why` | `task show --details`, `task log-read` | Composite view (acceptable) |
-| `attach` | none (interactive observer pane) | Opens the read-only viewer |
-| `use` | none (local context) | Local CLI preference, not domain semantics (acceptable) |
-| `up` | `init`, `project register`, `project enable`, `agent start` | Composite lifecycle workflow: can renew an expired exact local registration and wait for the selected Project (acceptable) |
-| `down` | `project disable`, `project drain`, `agent stop` | Composite maintenance-drain workflow; agent stop is conditional on verified machine-wide drain (acceptable) |
-| `doctor` | `project binding`, `agent status`, `admin upgrade status` (and `admin check --identity` as a conditional follow-up) | Composite human diagnostics; `--fix` is TTY-only and limited to guarded expired-registration and drain cases (acceptable) |
+| `cancel` | `group cancel` | `--yes`, `--no-input` |
+| `retry` | `group retry` | `--quiet`, `--supersede-attempt`, `--yes`, `--no-input` |
 
 ---
 
@@ -379,15 +362,13 @@ listed in `tests/unit/qexp/test_cli_conformance_lint.py`.
 
 ### 5.1 Commands
 
-- Resource nouns are singular (`task`, `group`, `machine`, `agent`, `project`). Porcelain resource
-  pool commands may be plural (`gpus`, `cpus`); matching Plumbing resources must use the same word
-  (`agent config cpus`, not `cpu`).
+- Resource nouns are singular (`task`, `group`, `machine`, `agent`, `project`). Everyday resource
+  pool commands are plural (`gpus`, `cpus`).
 - Collection reads use `list`; single reads use `show`. Settings use `show`/`set`/`reset`.
   Membership uses `add`/`remove`. Lifecycle uses `start`/`stop`/`restart` (processes),
   `pause`/`resume` (admission), and `enable`/`disable` (participation).
-- Sub-resources that list children use `<singular> list` / `<singular> show` (e.g., prefer
-  `task attempt list TASK` and `task attempt show TASK N` over mixing plural `task attempts` with
-  singular `task attempt show`).
+- Sub-resources that inspect Attempts live under `admin attempts <TASK> [N]` (omitting `N` lists
+  Attempts; passing `N` inspects one numbered Attempt).
 
 ### 5.2 Reserved Options
 
@@ -453,14 +434,14 @@ Rules:
   identifiers, or raw application log bytes.
 - **stderr** carries everything else: implicit Project selection notice, warnings, progress, and
   diagnostics.
-- Finite commands support `--format {human,json}` and `--json`. Continuous/raw commands (`top`,
-  `--watch`, `logs`, `agent run`) reject them before domain work.
+- Finite commands support `--format {human,json}` and `--json`. Continuous/raw commands (`--watch`,
+  `logs`, `agent run`) reject them before domain work.
 - `--details` adds Tier-2/3 evidence to human output and must emit **identical** JSON to
   non-`--details` calls.
 
 ### 6.2 Human Output Rules
 
-1. **Project identity once:** Single-Project human `ps`, `ps --watch` and `top` integrate the
+1. **Project identity once:** Single-Project human `ps` and `ps --watch` integrate the
    selection line and source suffix on stdout, once per visible frame, including redirected output.
    Failures before the first flushed frame use stderr. Finite JSON keeps its stderr notice.
    Raw streams (`logs`, `-q`) never emit `Project:` on stdout.
@@ -517,14 +498,14 @@ precedence and meanings defined in [qexp_product_spec.md](qexp_product_spec.md).
 
 ## 7. Help Contract
 
-- `qexp --help` groups commands into Porcelain, Plumbing, and Admin. Subcommand help must never
-  inherit top-level group headings.
+- `qexp --help` groups commands into Everyday Commands, Management Commands, and Admin & Recovery
+  Commands. Subcommand help must never inherit top-level group headings.
 - Expert global options (`--runtime-root`, `--machine-runtime-root`, `--expect-machine`,
   `--machine`) are hidden from default per-command help and exposed via `qexp help options` or
   `--help-all`.
-- Per-command help contains: a one-line purpose in Tier-1/2 terms, options, one or two examples,
-  and (for Porcelain) its Plumbing equivalent. Repeated boilerplate (such as `Activation:` on
-  every command) is printed only when a command differs from the default.
+- Per-command help contains: a one-line purpose in Tier-1/2 terms, options, and one or two
+  examples. Repeated boilerplate (such as `Activation:` on every command) is printed only when a
+  command differs from the default.
 - A command must not accept an option it silently ignores (e.g., `-p` on machine-wide commands).
 
 ---
@@ -535,10 +516,11 @@ Every proposal that adds or modifies a command, option, target selector, or huma
 include:
 
 1. **Story impact:** Affected story-line steps with before/after rows (§2.1) and metrics (§2.2).
-2. **Tier placement:** Porcelain, Plumbing, or Admin, plus the Plumbing equivalent for Porcelain.
+2. **Surface placement:** Everyday, Management, or Admin.
 3. **Grammar check:** Compliance with §5, or a documented exception.
 4. **Compatibility decision:** Renamed or retired spellings become aliases registered in
-   [compatibility-registry.toml](compatibility-registry.toml) with a removal version.
+   [compatibility-registry.toml](compatibility-registry.toml) with a removal version, or are
+   explicitly hard-removed under an owner-approved release decision.
    Protected-workflow changes follow the compatibility policy in
    [qexp_product_spec.md](qexp_product_spec.md) and require owner approval.
 5. **Conformance:** Updated lint expectations, story-line tests, and output snapshots (§9).
@@ -549,9 +531,9 @@ include:
 
 | Test | Mechanism | Fails when |
 | --- | --- | --- |
-| Parser lint | Walk `build_parser()` | A reserved option has a conflicting meaning; a duration option carries a unit suffix outside registered aliases; a §4.4 Porcelain/Plumbing pair diverges outside the allowlist; a command accepts an ignored option |
-| Help lint | Render every `--help` | Expert globals appear in default help; Porcelain help uses Tier-3 vocabulary; examples are missing; top-level headings leak into subcommands |
-| Story-line tests | Integration tests driving the real CLI in an isolated Project (one per story line) | A step's `Next:` omits the story's next command; a printed hint fails when executed |
+| Parser lint | Walk `build_parser()` | A reserved option has a conflicting meaning; a duration option carries a unit suffix outside registered aliases; an operation pair (§4.4) diverges outside the allowlist; a command accepts an ignored option |
+| Help lint | Render every `--help` | Expert globals appear in default help; Everyday help uses Tier-3 vocabulary (except allowlisted `--idempotency-key` on `run`); examples are missing; top-level headings leak into subcommands |
+| Story-line & hint tests | Integration tests driving the real CLI and parsing emitted `Next:` hints | A step's `Next:` omits the story's next command; a printed hint fails when parsed or executed |
 | Output snapshots | Golden human outputs per command/state at 80 cols, 120 cols, and non-TTY | Unreviewed human-output regression |
 | Contract tests | Existing JSON, exit-code, and stdout-byte tests | Any machine-contract change without a recorded decision |
 
@@ -562,10 +544,9 @@ may only shrink.
 
 ## Appendix A: Retained exceptions
 
-- Submission accepts `-f/--file` and `-n/--name` on both surfaces.
-- Machine naming requires visible `--machine` help on `init`, `up` and `admin machine retire`. `project register` takes no machine name: every Project uses the MachineRuntime's `agent.name`. Ordinary identity assertions use `--expect-machine`.
-- `agent config cpu` names the CPU lane; `cpus` controls its capacity. `task attempts` lists records and `task attempt show` addresses one record.
-- Participation uses enable/disable commands. Existing settings commands retain their documented enable/disable switches.
+- Submission accepts `-f/--file` and `-n/--name` on `run`, plus `--idempotency-key` under Advanced Options.
+- Machine naming requires visible `--machine` help on `agent init`, `up`, and `admin retire`. `project register` takes no machine name: every Project uses the MachineRuntime's `agent.name`. Ordinary identity assertions use `--expect-machine`.
+- Participation uses enable/disable commands (`project enable|disable`, `notify enable|disable`). Existing settings commands retain their documented enable/disable switches.
 - `ps --all` expands Project scope. Task and Group cancellation and worker removal retain their documented scope and confirmation rules.
 - `use -p PATH` selects the saved Project. Project-scoped notification commands also consume the locator.
 
@@ -601,33 +582,33 @@ that have not yet had a dedicated HCI pass.
 | `qexp project enable` / `disable` / `register` / `remove` | Plumbing | Symlink/basename/cwd selection and guided expired-registration remediation. Registration lists compact failure reasons and shows name repairs below the table (`test_binding_porcelain.py`, `test_unified_machine_naming.py`). |
 | `qexp project drain` | Plumbing | Bounded local drain report separating reservation lanes, recovery evidence, cleanup counts, and exit codes (`test_project_io_executor.py`). |
 | `qexp agent status` | Plumbing | Process and Project binding summary with reservation counts, lock waits, heartbeat and renewal diagnostics, process-log details, and repair guidance for legacy naming records and mismatched bindings (`test_human_output_audit.py`, `test_families.py`, `test_unified_machine_naming.py`). |
-| `qexp project binding` | Plumbing | Binding name, convergence, enablement, and write eligibility with scoped renewal, inspection or name-repair hints, and three-source JSON evidence (`test_human_output_audit.py`, `test_binding_porcelain.py`, `test_unified_machine_naming.py`). |
-| `qexp machine list` | Plumbing | Compact peer observations, heartbeat age, stale capacity suppression, and a scoped inspection hint (`test_human_output_audit.py`, `test_resource_views.py`). |
-| `qexp status` | Plumbing | Bounded enrollment and scheduling evidence, verified binding name, and replay-safe runtime hints (`test_human_output_audit.py`, `test_project_status_binding.py`). |
-| `qexp gpus` / `qexp cpus` | Porcelain | Pending scheduling visibility for stopped automatic discovery, scoped daemon startup guidance, draining GPUs, and concise CPU capacity at 80 and 120 columns (`test_human_output_audit.py`). |
+| `qexp admin binding` | Admin | Binding name, convergence, enablement, and write eligibility with scoped renewal, inspection or name-repair hints, and three-source JSON evidence (`test_human_output_audit.py`, `test_binding_porcelain.py`, `test_unified_machine_naming.py`). |
+| `qexp machine list` | Management | Compact peer observations, heartbeat age, stale capacity suppression, and a scoped inspection hint (`test_human_output_audit.py`, `test_resource_views.py`). |
+| `qexp project status` | Management | Bounded enrollment and scheduling evidence, verified binding name, and replay-safe runtime hints (`test_human_output_audit.py`, `test_project_status_binding.py`). |
+| `qexp gpus` / `qexp cpus` | Everyday | Pending scheduling visibility for stopped automatic discovery, scoped daemon startup guidance, draining GPUs, and concise CPU capacity at 80 and 120 columns (`test_human_output_audit.py`). |
 | `qexp admin check` / `repair` | Admin | Project issue codes, bounded repair outcomes, and scoped drill-down or rerun commands. The machine-only identity workflow retains its own diagnostic view (`test_human_output_audit.py`, `test_resumable_index_maintenance.py`). |
 | `qexp admin clean` | Admin | Scoped preview and apply summaries with copyable Task IDs, blocker reasons, pending acknowledgements, and operation follow-up (`test_human_output_audit.py`, `test_admin_output.py`). |
 
 ### 2. Partially Reviewed
 
-| Command | Tier | Remaining Gaps |
+| Command | Surface | Remaining Gaps |
 | --- | --- | --- |
-| `qexp init` | Plumbing | Default runtime locators are omitted from human initialization hints and confirmation errors. Audit remaining setup errors and interactive confirmations, including runtime-root labels. |
-| `qexp project init` | Plumbing | Concise happy-path confirmation and next steps in place; error-path and 80/120-col snapshot audit still pending. |
-| `qexp show` / `qexp top` / `qexp logs` / `qexp wait` | Porcelain | Daily ergonomics in place; audit `show --watch`, `top` live refresh, `logs --follow`, and finite `wait` outcomes plus edge/error summaries at 80/120 cols and non-TTY. |
-| `qexp agent start` / `restart` | Plumbing | Concise lifecycle summaries exist; clarify disabled-project startup and readiness-scope phrasing. |
-| `qexp machine show` | Plumbing | Detailed peer observations exist (`test_resource_views.py`). Review of the default detail view and its remediation remains open. |
-| `qexp submit` / `config show` | Plumbing | Structured receipts and grouped config display exist; audit error remediation and 80/120-col snapshots. |
+| `qexp agent init` | Management | Default runtime locators are omitted from human initialization hints and confirmation errors. Audit remaining setup errors and interactive confirmations, including runtime-root labels. |
+| `qexp project init` | Management | Concise happy-path confirmation and next steps in place; error-path and 80/120-col snapshot audit still pending. |
+| `qexp show` / `qexp logs` / `qexp wait` | Everyday | Daily ergonomics in place; audit `show --watch`, `logs --follow`, and finite `wait` outcomes plus edge/error summaries at 80/120 cols and non-TTY. |
+| `qexp agent start` / `restart` | Management | Concise lifecycle summaries exist; clarify disabled-project startup and readiness-scope phrasing. |
+| `qexp machine show` | Management | Detailed peer observations exist (`test_resource_views.py`). Review of the default detail view and its remediation remains open. |
+| `qexp project config show` | Management | Grouped config display exists; audit error remediation and 80/120-col snapshots. |
 | `qexp admin migrate` | Admin | Accurate phase rendering and advisory warnings (`test_cli_human_polish.py`, `test_compact_task_id_migration.py`); long-running progress and dense blocker summaries can still be clearer. |
 
 ### 3. Not Yet Reviewed
 
-| Command Group | Tier | Notable Current Issues |
+| Command Group | Surface | Notable Current Issues |
 | --- | --- | --- |
-| `qexp attach` | Porcelain | Interactive read-only observer pane; audit entry guidance and failure/unavailable-session error messages. |
-| `qexp notify ...` | Porcelain | Not yet audited against §6 human-voice rules, 80/120-col snapshots, and error remediation. |
-| `qexp agent stop` | Plumbing | Needs clearer active-task drain warnings when work is still running. |
-| `qexp agent run` | Plumbing | Foreground debugging stream; audit startup banner and fatal error phrasing separately from finite commands. |
-| `qexp agent config ...` / `reservations` / `diagnostics` / `name` | Plumbing | Raw key/value and diagnostic struct dumps; not yet audited for human readability. |
-| `qexp task ...` / `qexp group ...` / `qexp config set/reset` / `qexp notifications ...` / `qexp resolve` | Plumbing | Uniform key/value and table renderers; not yet audited for §6 human ergonomics. |
-| `qexp admin upgrade ...` / `recover` / `recover-prelaunch` / `machine retire` / `operation show` / `ready inspect` | Admin | Separate operator renderers and contracts; not yet audited for concise plain-language remediation walkthroughs. |
+| `qexp attach` | Everyday | Interactive read-only observer pane; audit entry guidance and failure/unavailable-session error messages. |
+| `qexp notify ...` | Everyday | Not yet audited against §6 human-voice rules, 80/120-col snapshots, and error remediation. |
+| `qexp agent stop` | Management | Needs clearer active-task drain warnings when work is still running. |
+| `qexp agent run` | Management | Foreground debugging stream; audit startup banner and fatal error phrasing separately from finite commands. |
+| `qexp agent config ...` / `reservations` / `diagnostics` / `name` | Management | Raw key/value and diagnostic struct dumps; not yet audited for human readability. |
+| `qexp task ...` / `qexp group ...` / `qexp project config set/reset` | Management | Uniform key/value and table renderers; not yet audited for §6 human ergonomics. |
+| `qexp admin upgrade ...` / `rebind` / `unstick` / `retire` / `operation` / `ready` / `log` / `attempts` | Admin | Separate operator renderers and contracts; not yet audited for concise plain-language remediation walkthroughs. |

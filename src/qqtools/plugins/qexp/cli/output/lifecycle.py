@@ -15,6 +15,7 @@ from .primitives import (
     _required_sequence,
     _sanitize,
 )
+from .style import GREEN, style_bold, style_dim, style_error, style_state, style_text, style_warning
 
 
 def _validate_up(payload: Any) -> None:
@@ -31,12 +32,15 @@ def _validate_up(payload: Any) -> None:
 
 
 def _render_up(result: Mapping[str, Any], _presentation: Mapping[str, object]) -> str:
+    color = bool(_presentation.get("color", False))
     project = _sanitize(result["project"])
     machine = _sanitize(result["machine_name"])
     if result["status"] == "ready":
-        lines = [f"Project {project} is ready on {machine}."]
+        lines = [
+            f"Project {style_bold(project, color=color)} is {style_text('ready', GREEN, color=color)} on {style_bold(machine, color=color)}."
+        ]
     else:
-        lines = [f"Timed out waiting for Project {project} on {machine}."]
+        lines = [style_warning(f"Timed out waiting for Project {project} on {machine}.", color=color)]
         lines.append(
             "This request started the local agent."
             if result["agent_started"]
@@ -50,9 +54,12 @@ def _render_up(result: Mapping[str, Any], _presentation: Mapping[str, object]) -
         path = _sanitize(row["path"])
         reason = _sanitize(row["reason"]).replace("_", " ")
         lines.append(
-            f"Other Project {path}: {reason}. The Idle Job waits until demand from every enabled Project is known."
+            style_warning(
+                f"Other Project {path}: {reason}. The Idle Job waits until demand from every enabled Project is known.",
+                color=color,
+            )
         )
-    lines.append(f"Next: {result['next_action']}")
+    lines.append(style_dim(f"Next: {result['next_action']}", color=color))
     return "\n".join(lines)
 
 
@@ -118,16 +125,19 @@ def _drain_evidence_lines(drain: Mapping[str, Any]) -> list[str]:
 
 
 def _render_down(result: Mapping[str, Any], _presentation: Mapping[str, object]) -> str:
+    color = bool(_presentation.get("color", False))
     project = _sanitize(result["project"])
     machine = _sanitize(result["machine_name"])
-    lines = [f"Project {project} is disabled on {machine}."]
+    lines = [
+        f"Project {style_bold(project, color=color)} is {style_state('disabled', color=color)} on {style_bold(machine, color=color)}."
+    ]
     status = result["status"]
     if status == "draining":
-        lines.append("Local work is still draining.")
+        lines.append(style_warning("Local work is still draining.", color=color))
     elif status == "timeout":
-        lines.append("Timed out waiting for the local drain.")
+        lines.append(style_warning("Timed out waiting for the local drain.", color=color))
     elif status == "unavailable":
-        lines.append("The local drain could not be verified.")
+        lines.append(style_error("The local drain could not be verified.", color=color))
     if result["reason"]:
         lines.append(_sanitize(result["reason"]))
     if status != "disabled":
@@ -143,9 +153,9 @@ def _render_down(result: Mapping[str, Any], _presentation: Mapping[str, object])
         lines.append("Local agent is already stopped.")
     elif agent_stop["status"] == "blocked":
         reason = _sanitize(agent_stop["reason"]).replace("_", " ")
-        lines.append(f"Local agent stop blocked by {reason}.")
+        lines.append(style_warning(f"Local agent stop blocked by {reason}.", color=color))
         lines.extend(f"  {_sanitize(item)}" for item in agent_stop["blockers"][:5])
-    lines.append(f"Next: {result['next_action']}")
+    lines.append(style_dim(f"Next: {result['next_action']}", color=color))
     return "\n".join(lines)
 
 
@@ -168,33 +178,40 @@ def _validate_doctor(payload: Any) -> None:
 
 
 def _render_doctor(result: Mapping[str, Any], _presentation: Mapping[str, object]) -> str:
+    color = bool(_presentation.get("color", False))
     project = _sanitize(result["project"])
+    styled_project = style_bold(project, color=color)
     heading = {
-        "maintenance": f"Project {project} is in clean maintenance.",
-        "healthy": f"Project {project} is healthy.",
-        "blocked": f"Project {project} needs attention.",
-        "repaired": f"Project {project} repair completed.",
+        "maintenance": f"Project {styled_project} is in clean maintenance.",
+        "healthy": f"Project {styled_project} is {style_text('healthy', GREEN, color=color)}.",
+        "blocked": style_warning(f"Project {project} needs attention.", color=color),
+        "repaired": f"Project {styled_project} repair {style_text('completed', GREEN, color=color)}.",
     }
     lines = [heading[result["status"]]]
     count = result["enabled_project_count"]
     if count is not None:
         lines.append(f"{count} {'Project' if count == 1 else 'Projects'} enabled on this machine.")
     if result["agent_state"] != "unknown":
-        lines.append(f"Local agent is {result['agent_state']}.")
+        lines.append(f"Local agent is {style_state(str(result['agent_state']), color=color)}.")
     drain = result["drain"]
     if drain and (drain["state"] in {"draining", "unavailable"} or result["schema_version"] == 6):
         lines.extend(_drain_evidence_lines(drain))
     for item in result["findings"]:
-        lines.extend((_sanitize(item["message"]), _sanitize(item["disposition"])))
+        lines.extend((style_warning(_sanitize(item["message"]), color=color), _sanitize(item["disposition"])))
         if item["command"]:
-            lines.append(f"Next: {item['command']}")
+            lines.append(style_dim(f"Next: {item['command']}", color=color))
     for item in result["affected_projects"]:
-        lines.append(f"Other Project {_sanitize(item['project'])} is unavailable ({_sanitize(item['reason'])}).")
+        lines.append(
+            style_warning(
+                f"Other Project {_sanitize(item['project'])} is unavailable ({_sanitize(item['reason'])}).",
+                color=color,
+            )
+        )
     repair = result["repair"]
     if repair["status"] == "confirmation_required":
         lines.append("Repair requires confirmation in an interactive human session.")
     elif repair["status"] in {"unavailable", "declined", "failed", "timeout"}:
-        lines.append(f"Repair {_sanitize(repair['status'])}.")
+        lines.append(style_error(f"Repair {_sanitize(repair['status'])}.", color=color))
         if repair.get("reason"):
             lines.append(_sanitize(repair["reason"]))
         if repair.get("cause"):

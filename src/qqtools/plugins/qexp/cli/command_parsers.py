@@ -20,55 +20,13 @@ from .parser import (
 )
 
 
-def _add_init_parser(commands: argparse._SubParsersAction) -> None:
-    init = commands.add_parser(
-        "init",
-        help="Initialize or replace the machine runtime.",
-        description=(
-            "Initialize the local machine identity and global agent policy. Use --machine NAME as the setup name; "
-            "identity assertions apply only to ordinary commands. Project creation and enrollment are separate; "
-            "use qexp project register PATH after creating shared truth."
-        ),
-    )
-    init.add_argument(
-        "--machine",
-        dest="init_machine",
-        metavar="NAME",
-        help="Local machine identity to create or replace during setup.",
-    )
-    init.add_argument(
-        "--agent-mode",
-        choices=("on_demand", "daemon"),
-        help="Default lifecycle mode for the local machine agent.",
-    )
-    init.add_argument(
-        "--detach-old-runtime",
-        action="store_true",
-        help="Detach an existing registered runtime identity when replacing.",
-    )
-    init.add_argument(
-        "-y",
-        "--yes",
-        action="store_true",
-        default=argparse.SUPPRESS,
-        help="Confirm non-interactive initialization or replacement.",
-    )
-    init.add_argument("--no-input", action="store_true", default=argparse.SUPPRESS, help="Disable interactive prompts.")
-    _add_output_format(init)
-    bind_command(
-        init,
-        handler="init",
-        context=ContextKind.MACHINE,
-        modes=OutputMode.FINITE,
-        output_kinds=OutputKind.MACHINE_INIT,
-    )
-
-
 def _add_project_parser(commands: argparse._SubParsersAction) -> None:
+    from .parser import _add_common_options
+
     project = commands.add_parser(
         "project",
-        help="Create shared Projects and manage local enrollment.",
-        description="Project setup owns shared truth and machine enrollment.",
+        help="Create shared Projects, inspect status, configure Project policy, and manage enrollment.",
+        description="Project commands manage shared truth, configuration, status, and machine enrollment.",
     )
     project_sub = project.add_subparsers(dest="project_action", required=True)
     project_init = project_sub.add_parser("init", help="Create shared Project truth without enrollment.")
@@ -153,52 +111,114 @@ def _add_project_parser(commands: argparse._SubParsersAction) -> None:
             modes=OutputMode.FINITE,
             output_kinds=OutputKind.PROJECT_OPERATION,
         )
-    project_binding = project_sub.add_parser(
-        "binding",
-        help="Inspect local registry, local inventory, and shared registration convergence.",
-    )
-    project_binding.add_argument(
-        "selector",
-        nargs="?",
-        default=None,
-        help="Optional Project ID or path (defaults to --project or discovered Project).",
-    )
-    project_binding.add_argument(
-        "-p",
-        "--project",
-        dest="project",
-        default=argparse.SUPPRESS,
-        help="Project directory or its .qexp control directory.",
-    )
-    _add_output_format(project_binding)
+    project_status = project_sub.add_parser("status", help="Show a bounded Project overview and next actions.")
+    project_status.add_argument("--details", action="store_true", help="Show full human-readable evidence.")
+    _add_output_format(project_status)
     bind_command(
-        project_binding,
-        handler="project_binding",
-        context=ContextKind.MACHINE,
+        project_status,
+        handler="status",
+        context=ContextKind.PROJECT_READ,
         modes=OutputMode.FINITE,
-        output_kinds=OutputKind.PROJECT_BINDING,
+        output_kinds=OutputKind.STATUS,
     )
+    _add_common_options(project_status)
 
-
-def _add_resolve_parser(commands: argparse._SubParsersAction) -> None:
-    resolve_parser = commands.add_parser(
-        "resolve",
-        help="Resolve active MachineRuntime, Project, and optional target selector.",
-    )
-    resolve_parser.add_argument(
-        "target",
+    project_config = project_sub.add_parser("config", help="Inspect or set typed Project configuration.")
+    config_sections = _PROJECT_CONFIG_SECTIONS
+    config_sub = project_config.add_subparsers(dest="config_action", required=True)
+    config_show = config_sub.add_parser("show", help="Show all Project sections or one typed section.")
+    config_show.add_argument("--details", action="store_true", help="Show full human-readable evidence.")
+    config_show.add_argument(
+        "section",
         nargs="?",
-        default=None,
-        help="Optional Task ID, prefix, or exact Task name to resolve.",
+        choices=config_sections,
+        help="Configuration section name to inspect.",
     )
-    _add_output_format(resolve_parser)
+    _add_output_format(config_show)
     bind_command(
-        resolve_parser,
-        handler="resolve",
-        context=ContextKind.NONE,
+        config_show,
+        handler="config_show",
+        context=ContextKind.PROJECT_READ,
         modes=OutputMode.FINITE,
-        output_kinds=OutputKind.RESOLVE,
+        output_kinds=OutputKind.CONFIG,
     )
+    config_set = config_sub.add_parser("set", help="Set typed options in one configuration section.")
+    config_set.add_argument(
+        "section",
+        choices=config_sections,
+        help="Configuration section name to update.",
+    )
+    config_boolean = config_set.add_mutually_exclusive_group()
+    config_boolean.add_argument("--enabled", action="store_true", default=None, help="Enable this feature/policy.")
+    config_boolean.add_argument(
+        "--no-enabled", "--disabled", dest="disabled", action="store_true", default=None, help="Disable this policy."
+    )
+    config_set.add_argument(
+        "--interval",
+        dest="interval_seconds",
+        type=_fractional_duration,
+        help="Polling or heartbeat interval in seconds.",
+    )
+    config_set.add_argument(
+        "--timeout", dest="timeout_seconds", type=_fractional_duration, help="Operation or request timeout in seconds."
+    )
+    config_set.add_argument(
+        "--ttl", dest="ttl_seconds", type=_duration_seconds, help="Claim lease time-to-live in seconds."
+    )
+    config_set.add_argument(
+        "--renew-interval",
+        dest="renew_interval_seconds",
+        type=_fractional_duration,
+        help="Lease renewal interval in seconds.",
+    )
+    config_set.add_argument(
+        "--max-clock-skew",
+        dest="max_clock_skew_seconds",
+        type=_fractional_duration,
+        help="Maximum tolerated clock skew in seconds.",
+    )
+    config_set.add_argument(
+        "--clock-observation-max-age",
+        dest="clock_observation_max_age_seconds",
+        type=_fractional_duration,
+        help="Maximum acceptable age of clock observations in seconds.",
+    )
+    config_set.add_argument(
+        "--clock-provider-margin",
+        dest="clock_provider_margin_seconds",
+        type=_fractional_duration,
+        help="Safety margin added to clock provider bounds in seconds.",
+    )
+    config_set.add_argument("--clock-provider-priority", help="Ordered priority list of clock providers.")
+    config_set.add_argument(
+        "--renewal-commit-margin",
+        dest="renewal_commit_margin_seconds",
+        type=_fractional_duration,
+        help="Safety margin before lease expiry to commit renewals in seconds.",
+    )
+    _add_output_format(config_set)
+    bind_command(
+        config_set,
+        handler="config_set",
+        context=ContextKind.PROJECT_WRITE,
+        modes=OutputMode.FINITE,
+        output_kinds=OutputKind.CONFIG,
+    )
+    config_reset = config_sub.add_parser("reset", help="Reset one typed configuration override.")
+    config_reset.add_argument(
+        "section",
+        choices=config_sections,
+        help="Configuration section name to reset.",
+    )
+    _add_output_format(config_reset)
+    bind_command(
+        config_reset,
+        handler="config_reset",
+        context=ContextKind.PROJECT_WRITE,
+        modes=OutputMode.FINITE,
+        output_kinds=OutputKind.CONFIG,
+    )
+    _add_common_options(project_config)
 
 
 def _add_up_parser(commands: argparse._SubParsersAction) -> None:
@@ -318,24 +338,15 @@ def _add_history_parser(commands: argparse._SubParsersAction) -> None:
     )
 
 
-def _add_top_parser(commands: argparse._SubParsersAction) -> None:
-    top_parser = commands.add_parser("top", help="Live-refresh the machine and Project overview.")
-    top_parser.add_argument("-a", "--all", action="store_true", help="Watch all registered Projects on this machine.")
-    top_parser.add_argument("--interval", type=_interval_token, default=None, help="Refresh interval in seconds.")
-    top_parser.add_argument(
-        "--no-input", action="store_true", default=argparse.SUPPRESS, help="Disable interactive TTY bootstrap prompts."
-    )
-    bind_command(
-        top_parser,
-        handler="porcelain_top",
-        context=ContextKind.PROJECT_READ,
-        modes=OutputMode.CONTINUOUS,
-        output_kinds=(),
-    )
-
-
 def _add_run_parser(commands: argparse._SubParsersAction) -> None:
-    run_parser = commands.add_parser("run", help="Submit a command or manifest with inferred defaults.")
+    run_parser = commands.add_parser(
+        "run",
+        help="Submit a command or manifest with inferred defaults.",
+        description=(
+            "Submit a command or manifest using the verified local identity.\n"
+            "qexp does not remotely start a target agent."
+        ),
+    )
     run_basic = run_parser.add_argument_group("Basic Options")
     run_basic.add_argument(
         "-p", "--project", dest="project", default=argparse.SUPPRESS, help="Project directory or .qexp root."
@@ -371,7 +382,7 @@ def _add_run_parser(commands: argparse._SubParsersAction) -> None:
         default=None,
         help="Delay before offering spillover work.",
     )
-    run_advanced.add_argument("--idempotency-key", help=argparse.SUPPRESS)
+    run_advanced.add_argument("--idempotency-key", metavar="KEY", help="Client key to deduplicate retried submissions.")
     run_advanced.add_argument("--no-activate", action="store_true", help="Submit without activating the local agent.")
     run_advanced.add_argument(
         "--no-input", action="store_true", default=argparse.SUPPRESS, help="Disable interactive TTY bootstrap prompts."
@@ -514,6 +525,17 @@ def _add_retry_parser(commands: argparse._SubParsersAction) -> None:
     retry_parser = commands.add_parser("retry", help="Retry failed Tasks with or without a Group.")
     retry_parser.add_argument("targets", nargs="*", help="Task IDs, unique prefixes, @last, or @failed.")
     retry_parser.add_argument(
+        "--supersede-attempt",
+        metavar="ATTEMPT_ID",
+        help=(
+            "Abandon qexp ownership of one active Attempt without stopping a possibly live process; "
+            "this can cause duplicate execution and external output writes."
+        ),
+    )
+    retry_parser.add_argument(
+        "-q", "--quiet", action="store_true", help="Print only accepted Task ID(s) to stdout, one per line."
+    )
+    retry_parser.add_argument(
         "-y", "--yes", action="store_true", default=argparse.SUPPRESS, help="Confirm retry non-interactively."
     )
     retry_parser.add_argument(
@@ -524,7 +546,7 @@ def _add_retry_parser(commands: argparse._SubParsersAction) -> None:
         retry_parser,
         handler="porcelain_retry",
         context=ContextKind.PROJECT_WRITE,
-        modes=OutputMode.FINITE,
+        modes={OutputMode.FINITE, OutputMode.RAW},
         output_kinds=OutputKind.BATCH_MUTATION,
     )
 
@@ -554,6 +576,12 @@ def _add_gpus_parser(commands: argparse._SubParsersAction) -> None:
     gpus_parser = commands.add_parser("gpus", help="View or set visible GPUs on this machine.")
     gpus_parser.add_argument("--details", action="store_true", help="Show full human-readable evidence.")
     gpus_parser.add_argument("spec", nargs="?", default=None, help="GPU list (e.g. 0,1), 'all', or 'none'.")
+    gpus_parser.add_argument(
+        "--expected-revision",
+        type=int,
+        default=None,
+        help="Expected GPU policy revision for compare-and-set edits.",
+    )
     gpus_parser.add_argument(
         "--no-input", action="store_true", default=argparse.SUPPRESS, help="Disable interactive TTY bootstrap prompts."
     )
@@ -594,6 +622,8 @@ def _add_notify_parser(commands: argparse._SubParsersAction) -> None:
     for action_name, action_help in (
         ("setup", "Configure and enable notifications."),
         ("show", "Show current notification settings."),
+        ("set", "Edit notification settings without toggling enablement."),
+        ("reset", "Reset notification settings."),
         ("test", "Send a test notification."),
         ("enable", "Enable notifications."),
         ("disable", "Disable notifications."),
@@ -618,6 +648,20 @@ def _add_notify_parser(commands: argparse._SubParsersAction) -> None:
                 "--secret-env", metavar="NAME", help="Environment variable supplying signing secret."
             )
             sign_group.add_argument("--unsigned", action="store_true", help="Store webhook without a signing secret.")
+        elif action_name == "set":
+            wh_group = sub_p.add_mutually_exclusive_group()
+            wh_group.add_argument("--webhook-env", metavar="NAME", help="Environment variable supplying webhook URL.")
+            wh_group.add_argument("--webhook-stdin", action="store_true", help="Read webhook URL from stdin.")
+            sign_group = sub_p.add_mutually_exclusive_group()
+            sign_group.add_argument(
+                "--secret-env", metavar="NAME", help="Environment variable supplying signing secret."
+            )
+            sign_group.add_argument(
+                "--unsigned", action="store_true", help="Clear signing secret requirement on the destination."
+            )
+            sub_p.add_argument(
+                "--timeout", dest="timeout_seconds", type=_fractional_duration, help="HTTP request timeout in seconds."
+            )
         _add_output_format(sub_p)
         bind_command(
             sub_p,
@@ -660,139 +704,9 @@ def _add_use_parser(commands: argparse._SubParsersAction) -> None:
     )
 
 
-def _add_submit_parser(commands: argparse._SubParsersAction) -> None:
-    submit = commands.add_parser(
-        "submit",
-        help="Submit one Task using the verified local identity.",
-        description=(
-            "Submit one command or a manifest using the verified local identity.\n"
-            "qexp does not remotely start the target agent."
-        ),
-    )
-    _add_output_format(submit)
-    submit.add_argument(
-        "-p",
-        "--project",
-        dest="project",
-        default=argparse.SUPPRESS,
-        help="Project directory or its .qexp control directory.",
-    )
-    submit.add_argument("-f", "--file", dest="manifest_file", help="YAML/JSON batch submission manifest path.")
-    submit.add_argument("-n", "--name", help="Human-readable Task name.")
-    submit.add_argument("--group", help="Group name to attach the submitted Task(s) to.")
-    submit.add_argument("--gpus", type=int, default=None, help="Number of GPUs requested per Task.")
-    submit.add_argument("--cpus", type=int, default=None, help="Number of CPU slots requested (requires --gpus 0).")
-    submit.add_argument("--cwd", help="Working directory for the submitted Task(s).")
-    submit.add_argument("--home-machine", default=None, help="Target home machine name for scheduling.")
-    submit.add_argument(
-        "--sharing",
-        choices=["private", "spillover"],
-        default=None,
-        help="Placement sharing mode (private or spillover).",
-    )
-    submit.add_argument(
-        "--offer-after",
-        dest="offer_after_seconds",
-        type=_duration_seconds,
-        default=None,
-        help="Delay in seconds before offering queued spillover work.",
-    )
-    submit.add_argument("--idempotency-key", help="Client key to deduplicate retried submissions.")
-    submit.add_argument(
-        "--depends-on",
-        action="append",
-        default=None,
-        help="Upstream Task ID, unique prefix, or @last (repeatable).",
-    )
-    submit.add_argument("--no-activate", action="store_true", help="Submit without activating the local agent.")
-    submit.add_argument("--dry-run", action="store_true", help="Validate and preview submission without writing.")
-    submit.add_argument("-q", "--quiet", action="store_true", help="Print only committed Task ID(s) to stdout.")
-    tmux_values = submit.add_mutually_exclusive_group()
-    tmux_values.add_argument(
-        "--tmux",
-        dest="tmux_override",
-        action="store_true",
-        help="Run this Task inside a read-only tmux observer pane.",
-    )
-    tmux_values.add_argument(
-        "--no-tmux",
-        dest="tmux_override",
-        action="store_false",
-        help="Disable tmux observer wrapping for this Task.",
-    )
-    submit.set_defaults(tmux_override=None)
-    live_progress_values = submit.add_mutually_exclusive_group()
-    live_progress_values.add_argument(
-        "--live-progress",
-        dest="live_progress_override",
-        action="store_true",
-        help="Enable live progress reporting for this submission.",
-    )
-    live_progress_values.add_argument(
-        "--no-live-progress",
-        dest="live_progress_override",
-        action="store_false",
-        help="Disable live progress reporting for this submission.",
-    )
-    submit.set_defaults(live_progress_override=None)
-    submit.add_argument("argv", nargs=argparse.REMAINDER, help="Command to execute (prefix with -- when needed).")
-    bind_command(
-        submit,
-        handler="submit",
-        context=ContextKind.PROJECT_WRITE,
-        modes={OutputMode.FINITE, OutputMode.RAW},
-        output_kinds=OutputKind.SUBMISSION,
-    )
-
-
-def _add_status_parser(commands: argparse._SubParsersAction) -> None:
-    status = commands.add_parser("status", help="Show a bounded Project overview and next actions.")
-    status.add_argument("--details", action="store_true", help="Show full human-readable evidence.")
-    _add_output_format(status)
-    bind_command(
-        status,
-        handler="status",
-        context=ContextKind.PROJECT_READ,
-        modes=OutputMode.FINITE,
-        output_kinds=OutputKind.STATUS,
-    )
-
-
 def _add_task_parser(commands: argparse._SubParsersAction) -> None:
-    task = commands.add_parser("task", help="Inspect and operate on Tasks in the selected Project.")
+    task = commands.add_parser("task", help="List Tasks and manage dependencies or spillover availability.")
     task_sub = task.add_subparsers(dest="task_action", required=True)
-    cancel = task_sub.add_parser("cancel", help="Cancel one Task and preserve its lifecycle identity.")
-    cancel.add_argument("task_id", help="Task identifier to cancel.")
-    _add_output_format(cancel)
-    bind_command(
-        cancel,
-        handler="task_cancel",
-        context=ContextKind.PROJECT_WRITE,
-        modes=OutputMode.FINITE,
-        output_kinds=OutputKind.TASK_CANCEL,
-    )
-    retry = task_sub.add_parser(
-        "retry",
-        help="Queue the next Attempt, or explicitly abandon one active Attempt without stopping it.",
-    )
-    retry.add_argument("task_id", help="Task identifier to retry.")
-    retry.add_argument(
-        "--supersede-attempt",
-        metavar="ATTEMPT_ID",
-        help=(
-            "Abandon qexp ownership without stopping a possibly live process; "
-            "this can cause duplicate execution and external output writes."
-        ),
-    )
-    retry.add_argument("--quiet", action="store_true", help="Print only the retained Task ID.")
-    _add_output_format(retry)
-    bind_command(
-        retry,
-        handler="task_retry",
-        context=ContextKind.PROJECT_WRITE,
-        modes={OutputMode.FINITE, OutputMode.RAW},
-        output_kinds=OutputKind.TASK_RETRY,
-    )
     availability = task_sub.add_parser("availability", help="Atomically update Task spillover availability settings.")
     availability_sub = availability.add_subparsers(dest="availability_action", required=True)
     availability_set = availability_sub.add_parser(
@@ -841,73 +755,6 @@ def _add_task_parser(commands: argparse._SubParsersAction) -> None:
         context=ContextKind.PROJECT_WRITE,
         modes=OutputMode.FINITE,
         output_kinds=OutputKind.AVAILABILITY,
-    )
-    attempts = task_sub.add_parser("attempts", help="List bounded Attempt records for a Task.")
-    attempts.add_argument("task_id", help="Task identifier to inspect.")
-    attempts.add_argument(
-        "--limit",
-        type=_positive_int,
-        default=20,
-        help="Maximum Attempts per page (1..100, default: 20).",
-    )
-    attempts.add_argument(
-        "--cursor",
-        default=None,
-        help="Opaque continuation cursor from a previous Attempt page.",
-    )
-    _add_output_format(attempts)
-    bind_command(
-        attempts,
-        handler="task_attempts",
-        context=ContextKind.PROJECT_READ,
-        modes=OutputMode.FINITE,
-        output_kinds=OutputKind.TASK_ATTEMPTS,
-    )
-    attempt = task_sub.add_parser("attempt", help="Inspect one numbered Task Attempt record.")
-    attempt_sub = attempt.add_subparsers(dest="attempt_action", required=True)
-    attempt_show = attempt_sub.add_parser(
-        "show",
-        help="Show one Task Attempt by integer Attempt number (O(1) lookup).",
-    )
-    attempt_show.add_argument("task_id", help="Task identifier.")
-    attempt_show.add_argument(
-        "attempt_number",
-        metavar="NUMBER",
-        type=_positive_int,
-        help="Positive integer Attempt number.",
-    )
-    _add_output_format(attempt_show)
-    bind_command(
-        attempt_show,
-        handler="task_attempt_show",
-        context=ContextKind.PROJECT_READ,
-        modes=OutputMode.FINITE,
-        output_kinds=OutputKind.TASK_ATTEMPT_SHOW,
-    )
-    log_read = task_sub.add_parser("log-read", help="Read a bounded byte range from a Task Attempt log.")
-    log_read.add_argument("task_id", help="Task identifier.")
-    log_read.add_argument("--offset", type=int, default=0, help="Byte offset to start reading from (default: 0).")
-    log_read.add_argument(
-        "--bytes",
-        dest="max_bytes",
-        type=_positive_int,
-        default=65536,
-        help="Maximum bytes to read (default: 65536, max: 1048576).",
-    )
-    log_read.add_argument(
-        "--attempt",
-        dest="attempt_number",
-        type=_positive_int,
-        default=None,
-        help="Optional Attempt number (defaults to current or latest Attempt).",
-    )
-    _add_output_format(log_read)
-    bind_command(
-        log_read,
-        handler="task_log_read",
-        context=ContextKind.PROJECT_READ,
-        modes=OutputMode.FINITE,
-        output_kinds=OutputKind.TASK_LOG_READ,
     )
     listing = task_sub.add_parser(
         "list",
@@ -972,31 +819,6 @@ def _add_task_parser(commands: argparse._SubParsersAction) -> None:
         context=ContextKind.PROJECT_READ,
         modes=OutputMode.FINITE,
         output_kinds={OutputKind.TASK_LIST, OutputKind.TASK_PAGE},
-    )
-    show = task_sub.add_parser(
-        "show",
-        help="Show one Task and its bounded Attempt history.",
-    )
-    show.add_argument("task_id", help="Task identifier to inspect.")
-    show.add_argument("--details", action="store_true", help="Show all available current progress metrics.")
-    _add_output_format(show)
-    bind_command(
-        show,
-        handler="task_show",
-        context=ContextKind.PROJECT_READ,
-        modes=OutputMode.FINITE,
-        output_kinds=OutputKind.TASK_SHOW,
-    )
-    wait = task_sub.add_parser("wait", help="Wait for one selected Task lifecycle without mutating it.")
-    wait.add_argument("task_id", help="Task identifier to wait on.")
-    wait.add_argument("--timeout", default=None, help="Maximum wait duration (e.g. 30s, 5m, 1h).")
-    _add_output_format(wait)
-    bind_command(
-        wait,
-        handler="task_wait",
-        context=ContextKind.PROJECT_READ,
-        modes=OutputMode.FINITE,
-        output_kinds=OutputKind.TASK_WAIT,
     )
     dependencies = task_sub.add_parser("dependencies", help="Inspect or atomically edit Task dependencies.")
     dependencies_sub = dependencies.add_subparsers(dest="dependencies_action", required=True)
@@ -1177,8 +999,51 @@ def _add_machine_parser(commands: argparse._SubParsersAction) -> None:
 
 
 def _add_agent_parser(commands: argparse._SubParsersAction) -> None:
-    agent = commands.add_parser("agent", help="Manage the local machine agent and its global resources.")
+    agent = commands.add_parser("agent", help="Initialize and manage the local machine agent.")
     agent_sub = agent.add_subparsers(dest="agent_action", required=True)
+    agent_init = agent_sub.add_parser(
+        "init",
+        help="Initialize or replace the machine runtime.",
+        description=(
+            "Initialize the local machine identity and global agent policy. Use --machine NAME as the setup name; "
+            "identity assertions apply only to ordinary commands. Project creation and enrollment are separate; "
+            "use qexp project register PATH after creating shared truth."
+        ),
+    )
+    agent_init.add_argument(
+        "--machine",
+        dest="init_machine",
+        metavar="NAME",
+        help="Local machine identity to create or replace during setup.",
+    )
+    agent_init.add_argument(
+        "--agent-mode",
+        choices=("on_demand", "daemon"),
+        help="Default lifecycle mode for the local machine agent.",
+    )
+    agent_init.add_argument(
+        "--detach-old-runtime",
+        action="store_true",
+        help="Detach an existing registered runtime identity when replacing.",
+    )
+    agent_init.add_argument(
+        "-y",
+        "--yes",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Confirm non-interactive initialization or replacement.",
+    )
+    agent_init.add_argument(
+        "--no-input", action="store_true", default=argparse.SUPPRESS, help="Disable interactive prompts."
+    )
+    _add_output_format(agent_init)
+    bind_command(
+        agent_init,
+        handler="init",
+        context=ContextKind.MACHINE,
+        modes=OutputMode.FINITE,
+        output_kinds=OutputKind.MACHINE_INIT,
+    )
     for name in ("start", "run", "restart", "status", "stop"):
         help_text = (
             "Run the machine-wide local agent in the foreground for debugging; use qexp agent start for ordinary use."
@@ -1318,61 +1183,6 @@ def _add_agent_parser(commands: argparse._SubParsersAction) -> None:
         modes=OutputMode.FINITE,
         output_kinds=OutputKind.CONFIG,
     )
-    gpus = agent_config_sub.add_parser("gpus", help="Inspect or change GPU admission policy.")
-    gpus_sub = gpus.add_subparsers(dest="gpu_action", required=True)
-    gpu_show = gpus_sub.add_parser("show", help="Show GPU admission policy.")
-    _add_output_format(gpu_show)
-    bind_command(
-        gpu_show,
-        handler="agent_config_gpus_show",
-        context=ContextKind.MACHINE,
-        modes=OutputMode.FINITE,
-        output_kinds=OutputKind.GPU_POLICY,
-    )
-    gpu_set = gpus_sub.add_parser("set", help="Set visible GPU IDs or disable GPU admission.")
-    gpu_set_values = gpu_set.add_mutually_exclusive_group(required=True)
-    gpu_set_values.add_argument("--visible", help="Comma-separated visible GPU indices (e.g. 0,1).")
-    gpu_set_values.add_argument("--none", action="store_true", help="Disable GPU admission on this machine.")
-    gpu_set.add_argument("--expected-revision", type=int, help="Expected GPU policy revision for compare-and-set.")
-    _add_output_format(gpu_set)
-    bind_command(
-        gpu_set,
-        handler="agent_config_gpus_set",
-        context=ContextKind.MACHINE,
-        modes=OutputMode.FINITE,
-        output_kinds=OutputKind.GPU_POLICY,
-    )
-    gpu_reset = gpus_sub.add_parser("reset", help="Reset GPU admission policy.")
-    gpu_reset.add_argument("--expected-revision", type=int, help="Expected GPU policy revision for compare-and-set.")
-    _add_output_format(gpu_reset)
-    bind_command(
-        gpu_reset,
-        handler="agent_config_gpus_reset",
-        context=ContextKind.MACHINE,
-        modes=OutputMode.FINITE,
-        output_kinds=OutputKind.GPU_POLICY,
-    )
-    cpu = agent_config_sub.add_parser("cpu", help="Inspect or set machine-wide CPU lane capacity.")
-    cpu_sub = cpu.add_subparsers(dest="cpu_action", required=True)
-    cpu_show = cpu_sub.add_parser("show", help="Show CPU lane capacity.")
-    _add_output_format(cpu_show)
-    bind_command(
-        cpu_show,
-        handler="agent_config_cpu_show",
-        context=ContextKind.MACHINE,
-        modes=OutputMode.FINITE,
-        output_kinds=OutputKind.CPU_LANE,
-    )
-    cpu_set = cpu_sub.add_parser("set", help="Set CPU lane capacity.")
-    cpu_set.add_argument("--capacity", type=int, required=True, help="Total CPU task slots available for admission.")
-    _add_output_format(cpu_set)
-    bind_command(
-        cpu_set,
-        handler="agent_config_cpu_set",
-        context=ContextKind.MACHINE,
-        modes=OutputMode.FINITE,
-        output_kinds=OutputKind.CPU_LANE,
-    )
     idle_job = agent_config_sub.add_parser("idle-job", help="Inspect or configure the optional Idle Job.")
     idle_job_sub = idle_job.add_subparsers(dest="idle_job_action", required=True)
     idle_job_show = idle_job_sub.add_parser("show", help="Show the Idle Job configuration.")
@@ -1426,296 +1236,29 @@ def _add_agent_parser(commands: argparse._SubParsersAction) -> None:
     )
 
 
-def _add_notifications_parser(commands: argparse._SubParsersAction) -> None:
-    notifications = commands.add_parser(
-        "notifications",
-        help="Set up, inspect, test, and maintain Feishu notifications.",
-        description=(
-            "Configure Feishu notifications for the selected MachineRuntime. Pass --scope project "
-            "to inspect or change the selected Project's policy."
-        ),
-    )
-    notifications_sub = notifications.add_subparsers(dest="notifications_action", required=True)
-    notification_scope_help = "Policy scope; global applies to the selected MachineRuntime."
-    notification_setup = notifications_sub.add_parser("setup", help="Set up and enable notifications.")
-    notification_setup.add_argument(
-        "--scope",
-        choices=("global", "project"),
-        default="global",
-        help=notification_scope_help,
-    )
-    notification_webhook = notification_setup.add_mutually_exclusive_group()
-    notification_webhook.add_argument("--webhook", type=str, metavar="URL", help="Notification webhook URL.")
-    notification_webhook.add_argument(
-        "--webhook-stdin",
-        action="store_true",
-        help="Read the notification webhook URL from stdin.",
-    )
-    notification_webhook.add_argument(
-        "--webhook-env",
-        metavar="NAME",
-        help="Environment variable name supplying the webhook URL.",
-    )
-    notification_signing = notification_setup.add_mutually_exclusive_group()
-    notification_signing.add_argument(
-        "--secret-env",
-        metavar="NAME",
-        help="Environment variable name supplying the signing secret.",
-    )
-    notification_signing.add_argument(
-        "--unsigned",
-        action="store_true",
-        help="Store webhook destination without a signing secret.",
-    )
-    _add_output_format(notification_setup)
-    bind_command(
-        notification_setup,
-        handler="notifications_setup",
-        context=ContextKind.MACHINE,
-        modes=OutputMode.FINITE,
-        output_kinds=OutputKind.CONFIG,
-    )
-
-    notification_show = notifications_sub.add_parser("show", help="Show notification configuration.")
-    notification_show.add_argument(
-        "--scope",
-        choices=("global", "project"),
-        default="global",
-        help=notification_scope_help,
-    )
-    _add_output_format(notification_show)
-    bind_command(
-        notification_show,
-        handler="notifications_show",
-        context=ContextKind.MACHINE,
-        modes=OutputMode.FINITE,
-        output_kinds=OutputKind.CONFIG,
-    )
-
-    notification_test = notifications_sub.add_parser("test", help="Send a notification test message.")
-    notification_test.add_argument(
-        "--scope",
-        choices=("global", "project"),
-        default="global",
-        help=notification_scope_help,
-    )
-    _add_output_format(notification_test)
-    bind_command(
-        notification_test,
-        handler="notifications_test",
-        context=ContextKind.MACHINE,
-        modes=OutputMode.FINITE,
-        output_kinds=OutputKind.CONFIG,
-    )
-
-    notification_set = notifications_sub.add_parser("set", help="Edit notification settings.")
-    notification_set.add_argument(
-        "--scope",
-        choices=("global", "project"),
-        default="global",
-        help=notification_scope_help,
-    )
-    notification_enabled = notification_set.add_mutually_exclusive_group()
-    notification_enabled.add_argument("--enabled", action="store_true", default=None, help="Enable notifications.")
-    notification_enabled.add_argument(
-        "--no-enabled", "--disabled", dest="disabled", action="store_true", default=None, help="Disable notifications."
-    )
-    notification_set_webhook = notification_set.add_mutually_exclusive_group()
-    notification_set_webhook.add_argument(
-        "--webhook-env",
-        metavar="NAME",
-        help="Environment variable name supplying the webhook URL.",
-    )
-    notification_set_webhook.add_argument(
-        "--webhook-stdin",
-        action="store_true",
-        help="Read the notification webhook URL from stdin.",
-    )
-    notification_set_signing = notification_set.add_mutually_exclusive_group()
-    notification_set_signing.add_argument(
-        "--secret-env",
-        metavar="NAME",
-        help="Environment variable name supplying the signing secret.",
-    )
-    notification_set_signing.add_argument(
-        "--unsigned",
-        action="store_true",
-        help="Clear signing secret requirement on the destination.",
-    )
-    notification_set.add_argument(
-        "--timeout", dest="timeout_seconds", type=_fractional_duration, help="HTTP request timeout in seconds."
-    )
-    _add_output_format(notification_set)
-    bind_command(
-        notification_set,
-        handler="notifications_set",
-        context=ContextKind.MACHINE,
-        modes=OutputMode.FINITE,
-        output_kinds=OutputKind.CONFIG,
-    )
-
-    notification_reset = notifications_sub.add_parser("reset", help="Reset notification settings.")
-    notification_reset.add_argument(
-        "--scope",
-        choices=("global", "project"),
-        default="global",
-        help=notification_scope_help,
-    )
-    _add_output_format(notification_reset)
-    bind_command(
-        notification_reset,
-        handler="notifications_reset",
-        context=ContextKind.MACHINE,
-        modes=OutputMode.FINITE,
-        output_kinds=OutputKind.CONFIG,
-    )
-
-
-def _add_config_parser(commands: argparse._SubParsersAction) -> None:
-    config = commands.add_parser(
-        "config",
-        help="Inspect or set typed Project configuration.",
-    )
-    config_sections = _PROJECT_CONFIG_SECTIONS
-    config_sub = config.add_subparsers(dest="config_action", required=True)
-    config_show = config_sub.add_parser("show", help="Show all Project sections or one typed section.")
-    config_show.add_argument("--details", action="store_true", help="Show full human-readable evidence.")
-    config_show.add_argument(
-        "section",
-        nargs="?",
-        choices=config_sections,
-        help="Configuration section name to inspect.",
-    )
-    config_show.add_argument(
-        "--scope",
-        choices=("global", "project"),
-        default="project",
-        help="Configuration scope (global or project).",
-    )
-    _add_output_format(config_show)
-    bind_command(
-        config_show,
-        handler="config_show",
-        context=ContextKind.PROJECT_READ,
-        modes=OutputMode.FINITE,
-        output_kinds=OutputKind.CONFIG,
-    )
-    config_set = config_sub.add_parser("set", help="Set typed options in one configuration section.")
-    config_set.add_argument(
-        "section",
-        choices=config_sections,
-        help="Configuration section name to update.",
-    )
-    config_set.add_argument(
-        "--scope",
-        choices=("global", "project"),
-        default="project",
-        help="Configuration scope (global or project).",
-    )
-    config_boolean = config_set.add_mutually_exclusive_group()
-    config_boolean.add_argument("--enabled", action="store_true", default=None, help="Enable this feature/policy.")
-    config_boolean.add_argument(
-        "--no-enabled", "--disabled", dest="disabled", action="store_true", default=None, help="Disable this policy."
-    )
-    config_set.add_argument(
-        "--interval",
-        dest="interval_seconds",
-        type=_fractional_duration,
-        help="Polling or heartbeat interval in seconds.",
-    )
-    config_set.add_argument(
-        "--timeout", dest="timeout_seconds", type=_fractional_duration, help="Operation or request timeout in seconds."
-    )
-    config_set.add_argument(
-        "--ttl", dest="ttl_seconds", type=_duration_seconds, help="Claim lease time-to-live in seconds."
-    )
-    config_set.add_argument(
-        "--renew-interval",
-        dest="renew_interval_seconds",
-        type=_fractional_duration,
-        help="Lease renewal interval in seconds.",
-    )
-    config_set.add_argument(
-        "--max-clock-skew",
-        dest="max_clock_skew_seconds",
-        type=_fractional_duration,
-        help="Maximum tolerated clock skew in seconds.",
-    )
-    config_set.add_argument(
-        "--clock-observation-max-age",
-        dest="clock_observation_max_age_seconds",
-        type=_fractional_duration,
-        help="Maximum acceptable age of clock observations in seconds.",
-    )
-    config_set.add_argument(
-        "--clock-provider-margin",
-        dest="clock_provider_margin_seconds",
-        type=_fractional_duration,
-        help="Safety margin added to clock provider bounds in seconds.",
-    )
-    config_set.add_argument("--clock-provider-priority", help="Ordered priority list of clock providers.")
-    config_set.add_argument(
-        "--renewal-commit-margin",
-        dest="renewal_commit_margin_seconds",
-        type=_fractional_duration,
-        help="Safety margin before lease expiry to commit renewals in seconds.",
-    )
-    _add_output_format(config_set)
-    bind_command(
-        config_set,
-        handler="config_set",
-        context=ContextKind.PROJECT_WRITE,
-        modes=OutputMode.FINITE,
-        output_kinds=OutputKind.CONFIG,
-    )
-    config_reset = config_sub.add_parser("reset", help="Reset one typed configuration override.")
-    config_reset.add_argument(
-        "section",
-        choices=config_sections,
-        help="Configuration section name to reset.",
-    )
-    config_reset.add_argument(
-        "--scope",
-        choices=("global", "project"),
-        default="project",
-        help="Configuration scope (global or project).",
-    )
-    _add_output_format(config_reset)
-    bind_command(
-        config_reset,
-        handler="config_reset",
-        context=ContextKind.PROJECT_WRITE,
-        modes=OutputMode.FINITE,
-        output_kinds=OutputKind.CONFIG,
-    )
-
-
 def _add_admin_parser(commands: argparse._SubParsersAction) -> None:
-    admin = commands.add_parser("admin", help="Run bounded Project maintenance and machine upgrade operations.")
+    admin = commands.add_parser("admin", help="Run Project metadata diagnostics, recovery, and upgrade operations.")
     admin_sub = admin.add_subparsers(dest="admin_action", required=True)
-    recover_prelaunch = admin_sub.add_parser(
-        "recover-prelaunch",
+    unstick = admin_sub.add_parser(
+        "unstick",
         help="Recover an exact expired pre-launch claim or finish its reservation cleanup.",
     )
-    recover_prelaunch.add_argument("task_id", metavar="TASK", help="Task identifier with expired pre-launch claim.")
-    recover_prelaunch.add_argument(
+    unstick.add_argument("task_id", metavar="TASK", help="Task identifier with expired pre-launch claim.")
+    unstick.add_argument(
         "--expected-target",
         metavar="TOKEN",
         required=True,
-        help="Copy the observed target from qexp status.",
+        help="Copy the observed target from qexp project status.",
     )
-    _add_output_format(recover_prelaunch)
+    _add_output_format(unstick)
     bind_command(
-        recover_prelaunch,
+        unstick,
         handler="task_recover_prelaunch",
         context=ContextKind.PROJECT_WRITE,
         modes=OutputMode.FINITE,
         output_kinds=OutputKind.TASK_RECOVER_PRELAUNCH,
     )
-    admin_machine = admin_sub.add_parser("machine", help="Manage Project machine registrations.")
-    retire = admin_machine.add_subparsers(dest="machine_action", required=True).add_parser(
-        "retire", help="Retire an expired peer registration."
-    )
+    retire = admin_sub.add_parser("retire", help="Retire an expired peer registration.")
     retire.add_argument("path", metavar="PATH", help="Project directory or .qexp root.")
     retire.add_argument(
         "--machine",
@@ -1735,8 +1278,8 @@ def _add_admin_parser(commands: argparse._SubParsersAction) -> None:
         modes=OutputMode.FINITE,
         output_kinds=OutputKind.PROJECT_OPERATION,
     )
-    project_recover = admin_sub.add_parser(
-        "recover",
+    rebind = admin_sub.add_parser(
+        "rebind",
         help="Recover a retired Project registration on its original MachineRuntime.",
         description=(
             "Preview a retired local Project binding on the affected machine. Use the preview's operation ID and "
@@ -1744,32 +1287,55 @@ def _add_admin_parser(commands: argparse._SubParsersAction) -> None:
             "offline precheck passes, separately confirm the exact replacement generation to enable scheduling."
         ),
     )
-    project_recover.add_argument("selector", help="Registered Project ID or path.")
-    project_recover.add_argument(
-        "--machine-runtime-root", metavar="ROOT", default=argparse.SUPPRESS, help=argparse.SUPPRESS
-    )
-    project_recover.add_argument("--operation-id", metavar="ID", help="Resume or act on this recovery operation.")
-    project_recover.add_argument("--expected", metavar="TOKEN", help="Expected binding token from the preview.")
-    recovery_action = project_recover.add_mutually_exclusive_group()
+    rebind.add_argument("selector", help="Registered Project ID or path.")
+    rebind.add_argument("--machine-runtime-root", metavar="ROOT", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+    rebind.add_argument("--operation-id", metavar="ID", help="Resume or act on this recovery operation.")
+    rebind.add_argument("--expected", metavar="TOKEN", help="Expected binding token from the preview.")
+    recovery_action = rebind.add_mutually_exclusive_group()
     recovery_action.add_argument(
         "--authorize-rebind", action="store_true", help="Authorize rebind using --operation-id and --expected."
     )
     recovery_action.add_argument(
         "--confirm-generation", metavar="GENERATION", help="Enable this prechecked generation using --operation-id."
     )
-    _add_output_format(project_recover)
+    _add_output_format(rebind)
     bind_command(
-        project_recover,
+        rebind,
         handler="project_recover",
         context=ContextKind.MACHINE,
         modes=OutputMode.FINITE,
         output_kinds=OutputKind.PROJECT_OPERATION,
     )
+    binding = admin_sub.add_parser(
+        "binding",
+        help="Inspect local registry, local inventory, and shared registration convergence.",
+    )
+    binding.add_argument(
+        "selector",
+        nargs="?",
+        default=None,
+        help="Optional Project ID or path (defaults to --project or discovered Project).",
+    )
+    binding.add_argument(
+        "-p",
+        "--project",
+        dest="project",
+        default=argparse.SUPPRESS,
+        help="Project directory or its .qexp control directory.",
+    )
+    _add_output_format(binding)
+    bind_command(
+        binding,
+        handler="project_binding",
+        context=ContextKind.MACHINE,
+        modes=OutputMode.FINITE,
+        output_kinds=OutputKind.PROJECT_BINDING,
+    )
     for name in ("check", "repair"):
         action_help = (
-            "Repair bounded Project metadata."
+            "Repair bounded Project shared storage metadata."
             if name == "repair"
-            else "Check Project metadata or diagnose MachineRuntime identity."
+            else "Audit Project shared storage metadata or diagnose MachineRuntime identity."
         )
         action = admin_sub.add_parser(name, help=action_help)
         if name == "check":
@@ -1833,37 +1399,90 @@ def _add_admin_parser(commands: argparse._SubParsersAction) -> None:
         modes=OutputMode.FINITE,
         output_kinds=OutputKind.CLEAN,
     )
-    operation = admin_sub.add_parser("operation", help="Inspect one durable asynchronous operation reference.")
-    operation_sub = operation.add_subparsers(dest="operation_action", required=True)
-    operation_show = operation_sub.add_parser("show", help="Inspect a Group, worker, or cleanup operation reference.")
-    operation_show.add_argument("reference", help="Opaque asynchronous operation reference.")
-    _add_output_format(operation_show)
+    operation = admin_sub.add_parser(
+        "operation",
+        help="Inspect a Group, worker, or cleanup operation reference.",
+    )
+    operation.add_argument("reference", help="Opaque asynchronous operation reference.")
+    _add_output_format(operation)
     bind_command(
-        operation_show,
+        operation,
         handler="admin_operation_show",
         context=ContextKind.PROJECT_READ,
         modes=OutputMode.FINITE,
         output_kinds=OutputKind.OPERATION,
     )
-    ready = admin_sub.add_parser("ready", help="Inspect durable Ready scheduling index diagnostics.")
-    ready_sub = ready.add_subparsers(dest="ready_action", required=True)
-    ready_inspect = ready_sub.add_parser(
-        "inspect",
+    ready = admin_sub.add_parser(
+        "ready",
         help="Inspect Ready index state, projections, and bounded route cursors.",
     )
-    ready_inspect.add_argument(
+    ready.add_argument(
         "--limit",
         type=_positive_int,
         default=50,
         help="Maximum route cursor files to inspect (1..200, default: 50).",
     )
-    _add_output_format(ready_inspect)
+    _add_output_format(ready)
     bind_command(
-        ready_inspect,
+        ready,
         handler="admin_ready_inspect",
         context=ContextKind.PROJECT_READ,
         modes=OutputMode.FINITE,
         output_kinds=OutputKind.READY_INSPECT,
+    )
+    log_read = admin_sub.add_parser("log", help="Read a bounded byte range from a Task Attempt log.")
+    log_read.add_argument("task_id", metavar="TASK", help="Task identifier.")
+    log_read.add_argument("--offset", type=int, default=0, help="Byte offset to start reading from (default: 0).")
+    log_read.add_argument(
+        "--bytes",
+        dest="max_bytes",
+        type=_positive_int,
+        default=65536,
+        help="Maximum bytes to read (default: 65536, max: 1048576).",
+    )
+    log_read.add_argument(
+        "--attempt",
+        dest="attempt_number",
+        type=_positive_int,
+        default=None,
+        help="Optional Attempt number (defaults to current or latest Attempt).",
+    )
+    _add_output_format(log_read)
+    bind_command(
+        log_read,
+        handler="task_log_read",
+        context=ContextKind.PROJECT_READ,
+        modes=OutputMode.FINITE,
+        output_kinds=OutputKind.TASK_LOG_READ,
+    )
+    attempts = admin_sub.add_parser("attempts", help="List bounded Attempt records or show one Attempt.")
+    attempts.add_argument("task_id", metavar="TASK", help="Task identifier to inspect.")
+    attempts.add_argument(
+        "attempt_number",
+        metavar="N",
+        nargs="?",
+        type=_positive_int,
+        default=None,
+        help="Optional positive integer Attempt number for direct O(1) detail lookup.",
+    )
+    attempts.add_argument(
+        "--limit",
+        type=_positive_int,
+        default=None,
+        help="Maximum Attempts per page when listing (1..100, default: 20).",
+    )
+    attempts.add_argument(
+        "--cursor",
+        default=None,
+        help="Opaque continuation cursor from a previous Attempt page.",
+    )
+    _add_output_format(attempts)
+    bind_command(
+        attempts,
+        handler="task_attempts",
+        context=ContextKind.PROJECT_READ,
+        modes=OutputMode.FINITE,
+        output_kinds={OutputKind.TASK_ATTEMPTS, OutputKind.TASK_ATTEMPT_SHOW},
     )
     admin_migrate = admin_sub.add_parser(
         "migrate",
@@ -1954,15 +1573,12 @@ def _add_admin_parser(commands: argparse._SubParsersAction) -> None:
 
 
 _COMMAND_BUILDERS = {
-    "init": _add_init_parser,
     "project": _add_project_parser,
-    "resolve": _add_resolve_parser,
     "up": _add_up_parser,
     "down": _add_down_parser,
     "doctor": _add_doctor_parser,
     "ps": _add_ps_parser,
     "history": _add_history_parser,
-    "top": _add_top_parser,
     "run": _add_run_parser,
     "logs": _add_logs_parser,
     "attach": _add_attach_parser,
@@ -1975,13 +1591,9 @@ _COMMAND_BUILDERS = {
     "cpus": _add_cpus_parser,
     "notify": _add_notify_parser,
     "use": _add_use_parser,
-    "submit": _add_submit_parser,
-    "status": _add_status_parser,
     "task": _add_task_parser,
     "group": _add_group_parser,
     "machine": _add_machine_parser,
     "agent": _add_agent_parser,
-    "notifications": _add_notifications_parser,
-    "config": _add_config_parser,
     "admin": _add_admin_parser,
 }

@@ -21,16 +21,16 @@ def test_cwd_symlink_and_unique_basename_select_same_binding(tmp_path, monkeypat
     alias = tmp_path / "operator path"
     alias.symlink_to(project, target_is_directory=True)
     monkeypatch.chdir(alias)
-    cli = Journey("project", "status", "ps")
+    cli = Journey("project", "admin", "ps")
     assert cli("project", "disable").code == 0
     monkeypatch.chdir(tmp_path)
     assert cli("project", "enable", str(alias)).code == 0
-    result = cli("project", "binding", "experiment", "--json")
+    result = cli("admin", "binding", "experiment", "--json")
     assert result.code == 0 and json.loads(result.out)["project_id"] == runtime.load_registry()[1][0].project_id
-    for command in ("ps", "status"):
-        observed = cli(command, "-p", str(alias))
+    for args in (("ps", "-p", str(alias)), ("project", "status", "-p", str(alias))):
+        observed = cli(*args)
         assert observed.code == 0, observed
-        if command == "ps":
+        if args[0] == "ps":
             assert any(line.startswith("Machine: g2") for line in observed.out.splitlines()), observed
         else:
             assert f"Project: {project} (bound as g2" in observed.out, observed

@@ -42,7 +42,7 @@ from ..submission_contracts import ProjectSelection, SubmissionRequest, submissi
 from ..task_scheduling_readiness import TaskSchedulingObserver
 from .outcome import CommandOutcome
 from .output import CliOutput, OutputKind
-from .parser import _root_command_index, _submission_raw_prefix
+from .parser import _split_run_argv, _submission_raw_prefix
 
 
 class SubmissionCommandError(Exception):
@@ -313,14 +313,9 @@ def _submission_raw_option(raw_argv: list[str], name: str) -> str | None:
 def _submission_parse_failure_payload(raw_argv: list[str], message: str) -> dict[str, Any]:
     """Build the complete result schema when argparse cannot create a Namespace."""
     has_file = _submission_option_supplied(raw_argv, "--file", "-f")
-    has_command_separator = "--" in raw_argv[_root_command_index(raw_argv) + 1 :]
-    mode = (
-        "file"
-        if has_file and not has_command_separator
-        else "command"
-        if has_command_separator and not has_file
-        else None
-    )
+    _, payload = _split_run_argv(raw_argv)
+    has_command = bool(payload)
+    mode = "file" if has_file and not has_command else "command" if has_command and not has_file else None
     group_name = _submission_raw_option(raw_argv, "--group")
     return submission_result_payload(
         mode=mode,
@@ -340,9 +335,9 @@ def _submission_mode_from_args(args: argparse.Namespace) -> tuple[str, list[str]
     has_file = getattr(args, "manifest_file", None) is not None
     has_command = bool(argv)
     if has_file and has_command:
-        raise SubmissionInputError("submit requires exactly one input mode: --file MANIFEST or -- COMMAND....")
+        raise SubmissionInputError("run requires exactly one input mode: -f/--file MANIFEST or COMMAND.")
     if not has_file and not has_command:
-        raise SubmissionInputError("submit requires exactly one input mode: --file MANIFEST or -- COMMAND....")
+        raise SubmissionInputError("run requires exactly one input mode: -f/--file MANIFEST or COMMAND.")
     return ("file", []) if has_file else ("command", argv)
 
 
@@ -353,168 +348,6 @@ def _submission_error_mode(args: argparse.Namespace) -> str | None:
     except ValueError:
         mode = None
     return mode
-
-
-def _prepare_submission_request(
-    args: argparse.Namespace,
-    raw_argv: list[str],
-    *,
-    invocation_cwd: Path | None = None,
-    on_project_resolved: Callable[[ProjectSelection], None] | None = None,
-) -> SubmissionRequest:
-    """Validate modes/options and normalize a submission before cfg resolution."""
-    if args.command_spec.handler != "submit":
-        raise RuntimeError("submission request preparation requires submit command.")
-    invocation_cwd = Path(invocation_cwd or Path.cwd()).expanduser().resolve()
-    try:
-        submission_tail = raw_argv[raw_argv.index("submit") + 1 :]
-    except ValueError:
-        submission_tail = []
-    if getattr(args, "argv", None) and "--" not in submission_tail:
-        raise SubmissionInputError("command mode requires the literal '--' separator before COMMAND.")
-    mode, command = _submission_mode_from_args(args)
-    args._submission_mode = mode
-    command_only = {
-        "--name": "--name is only valid in command mode.",
-        "--depends-on": "--depends-on is only valid in command mode.",
-        "--sharing": "--sharing is only valid in command mode.",
-        "--offer-after": "--offer-after is only valid in command mode.",
-    }
-    if mode == "file":
-        for option, message in command_only.items():
-            if _submission_option_supplied(raw_argv, option):
-                raise SubmissionInputError(message)
-    elif _submission_option_supplied(raw_argv, "--file", "-f"):
-        raise SubmissionInputError("--file is only valid in file mode.")
-    if args.quiet and args.format == "json":
-        raise SubmissionInputError("--quiet cannot be combined with --format json.")
-    if args.quiet and args.dry_run:
-        raise SubmissionInputError("--quiet cannot be combined with --dry-run.")
-
-    manifest_path = None
-    if mode == "file":
-        manifest_path = Path(args.manifest_file).expanduser()
-        if not manifest_path.is_absolute():
-            manifest_path = invocation_cwd / manifest_path
-        manifest_path = manifest_path.resolve()
-    try:
-        document = read_submission_manifest(manifest_path) if manifest_path is not None else None
-    except (OSError, ValueError) as exc:
-        raise SubmissionInputError(str(exc)) from exc
-    explicit_project = args.project if args.project is not None else getattr(args, "shared_root", None)
-    environment_value = os.environ.get("QEXP_SHARED_ROOT")
-    args._submission_resolution_started = True
-    try:
-        saved_context = load_context() if explicit_project is None and environment_value is None else None
-    except (OSError, TypeError, ValueError) as exc:
-        raise SubmissionInputError(str(exc)) from exc
-    try:
-        selection = resolve_submission_project(
-            explicit_project=explicit_project,
-            manifest_path=manifest_path,
-            invocation_cwd=invocation_cwd,
-            environment_value=environment_value,
-            saved_context=saved_context,
-        )
-    except ValueError as exc:
-        raise SubmissionInputError(str(exc)) from exc
-    args._submission_project_selection = selection
-    args._submission_project_resolved = True
-    if on_project_resolved is not None:
-        on_project_resolved(selection)
-    if mode == "command":
-        try:
-            item, field_sources = normalize_command_submission(
-                command,
-                requested_gpus=1 if args.gpus is None else args.gpus,
-                requested_cpus=args.cpus,
-                name=args.name,
-                group=args.group,
-                working_directory=args.cwd,
-                home_machine="current" if args.home_machine is None else args.home_machine,
-                sharing_mode="private" if args.sharing is None else args.sharing,
-                offer_after_seconds=args.offer_after_seconds,
-                depends_on_task_ids=resolve_submission_dependencies(
-                    selection, args.machine_runtime_root, args.depends_on
-                ),
-                tmux_override=args.tmux_override,
-                live_progress_override=args.live_progress_override,
-                invocation_cwd=invocation_cwd,
-                project_directory=selection.path,
-            )
-        except ValueError as exc:
-            raise SubmissionInputError(str(exc)) from exc
-        group_name = args.group
-        group_source = "cli" if group_name is not None else "none"
-        workers: dict[str, dict[str, Any]] = {}
-        workers_declared = False
-        specs = (item,)
-        command_sources = dict(field_sources)
-        if args.gpus is None:
-            command_sources["requested_gpus"] = "builtin"
-        if args.home_machine is None:
-            command_sources["home_machine"] = "builtin"
-        if args.sharing is None:
-            command_sources["sharing_mode"] = "builtin"
-        field_sources = (command_sources,)
-    else:
-        try:
-            result = parse_submission_manifest(
-                manifest_path,
-                document=document,
-                group_name=args.group if args.group is not None else UNSET,
-                tmux_override=(
-                    args.tmux_override if _submission_option_supplied(raw_argv, "--tmux", "--no-tmux") else UNSET
-                ),
-                live_progress_override=(
-                    args.live_progress_override
-                    if _submission_option_supplied(
-                        raw_argv,
-                        "--live-progress",
-                        "--no-live-progress",
-                    )
-                    else UNSET
-                ),
-                requested_gpus=args.gpus if _submission_option_supplied(raw_argv, "--gpus") else UNSET,
-                requested_cpus=args.cpus if _submission_option_supplied(raw_argv, "--cpus") else UNSET,
-                home_machine=args.home_machine if _submission_option_supplied(raw_argv, "--home-machine") else UNSET,
-                working_directory=args.cwd if _submission_option_supplied(raw_argv, "--cwd") else UNSET,
-                project_directory=selection.path,
-                invocation_cwd=invocation_cwd,
-            )
-        except (OSError, ValueError) as exc:
-            raise SubmissionInputError(str(exc)) from exc
-        group_name = result.group_name
-        group_source = result.group_source
-        workers = result.workers
-        workers_declared = result.workers_declared
-        specs = result.specs
-        field_sources = result.field_sources
-        args.manifest_file = str(result.manifest_path)
-    request = SubmissionRequest(
-        mode=mode,
-        specs=tuple(specs),
-        group_name=group_name,
-        group_source=group_source,
-        workers=workers,
-        workers_declared=workers_declared,
-        project=selection,
-        invocation_cwd=invocation_cwd,
-        manifest_path=manifest_path,
-        idempotency_key=args.idempotency_key,
-        no_activate=args.no_activate,
-        dry_run=args.dry_run,
-        output_format=args.format,
-        quiet=args.quiet,
-        field_sources=tuple(field_sources),
-        group_existed=(
-            (selection.control_root / "groups" / f"{group_name}.json").exists() if group_name is not None else None
-        ),
-    )
-    args._submission_project = selection.control_root
-    args._submission_mode = mode
-    args._submission_request = request
-    return request
 
 
 def _submission_presentation(args: argparse.Namespace, runtime_root: Path) -> dict[str, object]:
@@ -618,7 +451,7 @@ def dispatch_submission(
                 elif isinstance(activation_error, MachineRuntimeIdentityError):
                     follow_up = shlex.join([*prefix, "admin", "check", "--identity"])
                 else:
-                    follow_up = shlex.join([*prefix, "--project", str(request.project.path), "status"])
+                    follow_up = shlex.join([*prefix, "--project", str(request.project.path), "project", "status"])
                 payload["activation"] = {"outcome": "failed", "follow_up_command": follow_up}
             else:
                 outcome = "started" if started is True else "already_running" if started is False else "requested"

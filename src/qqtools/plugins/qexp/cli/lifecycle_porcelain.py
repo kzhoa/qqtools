@@ -265,7 +265,7 @@ def inspect_up_plan(
             cause=str(exc),
             remediation=(
                 RemediationStep(
-                    "Inspect the Project binding.", lifecycle_command(runtime, "project", "binding", str(root.parent))
+                    "Inspect the Project binding.", lifecycle_command(runtime, "admin", "binding", str(root.parent))
                 ),
             ),
         ) from exc

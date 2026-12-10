@@ -479,12 +479,10 @@ def build_task_why(
     attempt_number = task["attempt_control"].get("current_attempt_number")
     if attempt_number is not None:
         next_actions.append(
-            shlex.join(
-                ["qexp", "task", "attempt", "show", task_id, str(attempt_number), "--project", str(cfg.project_root)]
-            )
+            shlex.join(["qexp", "admin", "attempts", task_id, str(attempt_number), "--project", str(cfg.project_root)])
         )
     else:
-        next_actions.append(shlex.join(["qexp", "task", "attempts", task_id, "--project", str(cfg.project_root)]))
+        next_actions.append(shlex.join(["qexp", "admin", "attempts", task_id, "--project", str(cfg.project_root)]))
 
     return {
         "schema_version": 1,

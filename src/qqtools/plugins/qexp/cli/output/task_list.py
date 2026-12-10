@@ -86,7 +86,7 @@ class _RenderContext:
     @property
     def details_command(self) -> str:
         command = self.presentation.get("details_command")
-        return _sanitize(command) if isinstance(command, str) and command else "qexp task show TASK_ID --details"
+        return _sanitize(command) if isinstance(command, str) and command else "qexp show TASK_ID --details"
 
 
 @dataclass(frozen=True)

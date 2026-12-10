@@ -201,7 +201,7 @@ def diagnose_machine_identity(
             affected_file=str(identity_path),
             evidence_sources=evidence_sources,
             checks=[_check("identity_record", "blocked", "No identity or other durable runtime data was found.")],
-            next_action="Run qexp init --machine NAME to initialize this genuinely fresh machine runtime.",
+            next_action="Run qexp agent init --machine NAME to initialize this genuinely fresh machine runtime.",
         )
 
     identity_snapshot = dict(identity)
@@ -568,7 +568,7 @@ def _failed_access(
 
 def _replacement_resume_action(transaction: dict[str, Any]) -> str:
     target = shlex.quote(str(transaction.get("target_name", "NAME")))
-    command = ["qexp", "init", "--machine", target]
+    command = ["qexp", "agent", "init", "--machine", target]
     policy = transaction.get("policy")
     if isinstance(policy, str) and policy:
         command.extend(("--agent-mode", shlex.quote(policy)))

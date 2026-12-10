@@ -22,6 +22,7 @@ from .primitives import (
     task_action,
 )
 from .readiness import task_confirmation_fields, task_readiness_fields
+from .style import GREEN, style_bold, style_dim, style_text, style_warning
 
 _DIAGNOSTIC_FIELDS = {
     "version",
@@ -125,6 +126,7 @@ def _format_failure_diagnostic(value: object) -> str:
 
 def _render_submission(result: Mapping[str, Any], presentation: Mapping[str, object]) -> str:
     """Render the submission result without implying a Batch resource."""
+    color = bool(presentation.get("color", False))
     outcome = result["outcome"]
     mode = result.get("mode")
     project = result.get("project") or {}
@@ -141,7 +143,7 @@ def _render_submission(result: Mapping[str, Any], presentation: Mapping[str, obj
             if proj_display
             else f"Dry run — {len(tasks)} {unit} would be submitted (nothing written):"
         )
-        lines = [header]
+        lines = [style_bold(header, color=color)]
         group_action = preview.get("group_action") if isinstance(preview, Mapping) else None
         if group_action and group_action != "none":
             lines.append(f"  group action: {group_action}")
@@ -160,9 +162,9 @@ def _render_submission(result: Mapping[str, Any], presentation: Mapping[str, obj
             cpus = task.get("requested_cpus")
             res = f"{cpus} CPU" if (cpus and not gpus) else f"{gpus or 0} GPU"
             home = _value(task.get("home_machine"))
-            lines.append(f"  {index}. {_value(task.get('name'))}  ({res} · home {home})")
-            lines.append(f"     cmd: {command_text}")
-            lines.append(f"     cwd: {_value(task.get('working_directory'))}")
+            lines.append(f"  {index}. {style_bold(_value(task.get('name')), color=color)}  ({res} · home {home})")
+            lines.append(f"     {style_dim('cmd:', color=color)} {command_text}")
+            lines.append(f"     {style_dim('cwd:', color=color)} {_value(task.get('working_directory'))}")
             if task.get("key") or task.get("depends_on_keys"):
                 lines.append(f"     key: {_value(task.get('key'))}  depends_on: {_value(task.get('depends_on_keys'))}")
             sources = task.get("sources")
@@ -170,7 +172,7 @@ def _render_submission(result: Mapping[str, Any], presentation: Mapping[str, obj
                 lines.append(f"     sources: {_value(sources)}")
         gaps = preview.get("evidence_gaps", ()) if isinstance(preview, Mapping) else ()
         for gap in gaps:
-            lines.append(encode_display_text(f"Warning: {str(gap).rstrip('.')}."))
+            lines.append(style_warning(encode_display_text(f"Warning: {str(gap).rstrip('.')}."), color=color))
         if gaps:
             lines.append(
                 "  Restore the home machine's Project registration or use --home-machine current before submitting."
@@ -194,9 +196,10 @@ def _render_submission(result: Mapping[str, Any], presentation: Mapping[str, obj
             name = _value(task.get("name")) if isinstance(task, Mapping) else tid
             res_text = _value(presentation.get("resource_summary"))
             machine = _value(presentation.get("machine_name"))
-            lines = [encode_display_text(f"Submitted {tid} ({name}) · {res_text} · {machine}")]
+            submitted_label = style_text("Submitted", GREEN, color=color)
+            lines = [f"{submitted_label} {encode_display_text(f'{tid} ({name}) · {res_text} · {machine}')}"]
             if presentation.get("pointer_warning"):
-                lines.append(str(presentation["pointer_warning"]))
+                lines.append(style_warning(str(presentation["pointer_warning"]), color=color))
             home_blocked = next(
                 (
                     scheduling
@@ -206,11 +209,16 @@ def _render_submission(result: Mapping[str, Any], presentation: Mapping[str, obj
                 None,
             )
             if home_blocked is not None:
-                lines.append(encode_display_text(f"Warning: {home_blocked['message']}"))
-                lines.append(encode_display_text(f"  {home_blocked['next_action']}"))
+                lines.append(style_warning(encode_display_text(f"Warning: {home_blocked['message']}"), color=color))
+                lines.append(style_dim(encode_display_text(f"  {home_blocked['next_action']}"), color=color))
             if activation_outcome == "failed":
                 reason = encode_display_text(str(error.get("message") or "agent failed to start")).rstrip(".")
-                lines.append(f"Warning: Task is saved (do not resubmit), but the local agent did not start: {reason}.")
+                lines.append(
+                    style_warning(
+                        f"Warning: Task is saved (do not resubmit), but the local agent did not start: {reason}.",
+                        color=color,
+                    )
+                )
                 follow_up = activation.get("follow_up_command")
                 start = format_action(("agent", "start"), presentation)
                 if isinstance(follow_up, str) and follow_up:
@@ -223,16 +231,19 @@ def _render_submission(result: Mapping[str, Any], presentation: Mapping[str, obj
                 locator = presentation.get("machine_runtime_root")
                 prefix = ("--machine-runtime-root", locator) if isinstance(locator, str) else ()
                 show = format_action((*prefix, *task_action("show", tid)), presentation, project=project_path)
-                lines.extend((f"Next: {start}", f"Next: {show}"))
+                lines.extend((style_dim(f"Next: {start}", color=color), style_dim(f"Next: {show}", color=color)))
             else:
                 lines.append(
-                    format_next(
-                        [task_action("show", tid)]
-                        if home_blocked is not None
-                        else [task_action("logs", tid, "-f"), ("ps",)],
-                        current=("run",),
-                        presentation=presentation,
-                        project=project_path,
+                    style_dim(
+                        format_next(
+                            [task_action("show", tid)]
+                            if home_blocked is not None
+                            else [task_action("logs", tid, "-f"), ("ps",)],
+                            current=("run",),
+                            presentation=presentation,
+                            project=project_path,
+                        ),
+                        color=color,
                     )
                 )
             return "\n".join(lines)
@@ -315,11 +326,11 @@ def _render_submission(result: Mapping[str, Any], presentation: Mapping[str, obj
                     instruction = "Start the local agent with the command below."
                 case ["project", "register", *_]:
                     instruction = "Register this Project on the local machine runtime with the command below."
-                case ["init", *_]:
+                case ["agent", "init", *_]:
                     instruction = "Resume the pending machine replacement with the command below."
                 case ["admin", "check", "--identity", *_]:
                     instruction = "Inspect the runtime identity and any remaining local evidence."
-                case ["--project", _, "status"]:
+                case ["--project", _, "project", "status"]:
                     instruction = "Inspect this Project's local binding and agent evidence."
                 case _:
                     instruction = "Address the local activation failure with the command below."
@@ -331,7 +342,7 @@ def _render_submission(result: Mapping[str, Any], presentation: Mapping[str, obj
                 task_operand = ["--", task_id] if task_id.startswith("-") else [task_id]
                 lines.extend(
                     (
-                        f"Show: {format_action([*locator, 'task', 'show', *task_operand], presentation)}",
+                        f"Show: {format_action([*locator, 'show', *task_operand], presentation)}",
                         f"Logs: {format_action([*locator, 'logs', *task_operand], presentation)}",
                     )
                 )
@@ -342,7 +353,7 @@ def _render_submission(result: Mapping[str, Any], presentation: Mapping[str, obj
             elif task_ids and activation_outcome != "failed":
                 first = task_ids[0]
                 task_operand = ["--", first] if first.startswith("-") else [first]
-                lines.append(f"Next: {format_action([*locator, 'task', 'show', *task_operand], presentation)}")
+                lines.append(f"Next: {format_action([*locator, 'show', *task_operand], presentation)}")
 
         recovery = result.get("diagnostic_recovery")
         if (

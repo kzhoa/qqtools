@@ -86,7 +86,7 @@ def test_cli_rejection_names_attempt_and_inspection_command(tmp_path: Path, monk
     cfg, task, path = _cancelled_case(tmp_path)
     machine_root = tmp_path / "machine-runtime"
     MachineRuntime(machine_root).ensure_binding(cfg.shared_root, cfg.machine_name)
-    monkeypatch.setattr("qqtools.plugins.qexp.cli.project_handlers.ensure_local_agent_active", lambda *a, **k: False)
+    monkeypatch.setattr("qqtools.plugins.qexp.cli.porcelain_handlers.ensure_local_agent_active", lambda *a, **k: False)
     before = path.read_bytes()
     assert (
         main(
@@ -97,7 +97,6 @@ def test_cli_rejection_names_attempt_and_inspection_command(tmp_path: Path, monk
                 str(cfg.runtime_root),
                 "--machine-runtime-root",
                 str(machine_root),
-                "task",
                 "retry",
                 task.task_id,
                 "--format",
@@ -112,11 +111,11 @@ def test_cli_rejection_names_attempt_and_inspection_command(tmp_path: Path, monk
         error = json.loads(captured.out)["error"]
         assert error["code"] == "unsupported_evidence"
         assert attempt_id in error["message"]
-        assert "task show" in error["next_action"]
+        assert "show" in error["next_action"]
         assert captured.err == ""
     else:
         assert attempt_id in captured.err
-        assert "task show" in captured.err
+        assert "show" in captured.err
         assert "Traceback" not in captured.err
     assert path.read_bytes() == before
     assert load_task(cfg, task.task_id).state["projection"] == "cancelled"

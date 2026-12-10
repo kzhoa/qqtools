@@ -28,7 +28,7 @@ def cli(tmp_path, monkeypatch, capsys):
             rc = main(list(argv))
             captured = capsys.readouterr()
             if (
-                current.command_spec.handler != "task_show"
+                current.command_spec.handler != "porcelain_show"
                 or rc != 1
                 or "Task observation publication is in progress." not in captured.err
                 or time.monotonic() >= deadline
@@ -56,7 +56,7 @@ def cli(tmp_path, monkeypatch, capsys):
                 hints.append(args)
         return captured.out, hints
 
-    _, init_hints = invoke("init", "--machine", "story")
+    _, init_hints = invoke("agent", "init", "--machine", "story")
     initialize = next(h for h in init_hints if parser.parse_args(h).command_spec.handler == "project_init")
     _, reg_hints = invoke(*initialize)
     register = next(h for h in reg_hints if parser.parse_args(h).command_spec.handler == "project_register")
@@ -84,7 +84,7 @@ def test_first_task_from_fresh_machine(cli):
     logs, _ = cli("logs", "@last")
     assert "first task output" in logs
     for selector in ("@last", task_id[:8]):
-        shown, _ = cli("task", "show", selector)
+        shown, _ = cli("show", selector)
         assert task_id in shown
 
 
@@ -121,10 +121,10 @@ def test_stopped_agent_diagnostic_action(cli):
     store = SchedulerDiagnosticStore(runtime)
     for _ in range(2):
         store.observe_finding(identity=identity, severity="fault", source_revision={"registry_revision": 1})
-    output, hints = cli("status")
+    output, hints = cli("project", "status")
     assert hints and len(hints) == len({tuple(hint) for hint in hints})
     assert not re.search(r"\b(fencing|generation|journal)\b", output, re.I)
-    expanded, _ = cli("status", "--details")
+    expanded, _ = cli("project", "status", "--details")
     assert output.count("Finding 1:") == 1 and "Finding 2:" not in output
     assert f"Project {binding.project_id}" not in output
     assert f"Project {binding.project_id}" in expanded

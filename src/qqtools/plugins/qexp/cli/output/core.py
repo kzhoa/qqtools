@@ -17,8 +17,6 @@ class OutputKind(str, Enum):
     TASK_PAGE = "task-page"
     TASK_SHOW = "task-show"
     TASK_WATCH = "task-watch"
-    TASK_CANCEL = "task-cancel"
-    TASK_RETRY = "task-retry"
     TASK_RECOVER_PRELAUNCH = "task-recover-prelaunch"
     DEPENDENCIES = "dependencies"
     AVAILABILITY = "availability"
@@ -59,7 +57,6 @@ class OutputKind(str, Enum):
     STATUS = "status"
     MACHINE_SHOW = "machine-show"
     OPERATION = "operation"
-    RESOLVE = "resolve"
     TASK_ATTEMPTS = "task-attempts"
     TASK_ATTEMPT_SHOW = "task-attempt-show"
     TASK_LOG_READ = "task-log-read"
@@ -144,8 +141,6 @@ _KIND_TO_MODULE: dict[OutputKind, str] = {
     OutputKind.TASK_PAGE: "task",
     OutputKind.TASK_SHOW: "task",
     OutputKind.TASK_WATCH: "task",
-    OutputKind.TASK_CANCEL: "task",
-    OutputKind.TASK_RETRY: "task",
     OutputKind.TASK_RECOVER_PRELAUNCH: "task",
     OutputKind.DEPENDENCIES: "task",
     OutputKind.AVAILABILITY: "task",
@@ -186,7 +181,6 @@ _KIND_TO_MODULE: dict[OutputKind, str] = {
     OutputKind.CLEAN: "admin",
     OutputKind.OPERATION: "admin",
     OutputKind.SUBMISSION: "submission",
-    OutputKind.RESOLVE: "plumbing",
     OutputKind.TASK_ATTEMPTS: "plumbing",
     OutputKind.TASK_ATTEMPT_SHOW: "plumbing",
     OutputKind.TASK_LOG_READ: "plumbing",
