@@ -11,13 +11,15 @@
 - qexp: decompose core agent, Project I/O worker/controller, supervision
   coordinator, and scheduling modules around unified execution primitives
   (`MutationFence`, `OperationSpec`, `OperationLedger`, and write-through turn
-  tracking), retire unused in-process agent dispatch paths, and enforce clean
-  infrastructure/runtime/domain layering.
+  tracking), retire unused in-process agent dispatch paths, enforce clean
+  infrastructure/runtime/domain layering, and wait for active writer-capture
+  enrollment completion before stopping a drained machine agent.
 - Developer tooling and CI: relocate the default local tox workdir to
   `~/.local/share/qqtools/tox` (respecting `XDG_DATA_HOME` and
   `QQTOOLS_TOX_WORK_DIR`), parallelize static test-lane and compatibility
-  registry checks, and add container-aware adaptive `pytest-xdist` worker
-  sizing for preflight and `qexp` integration gates.
+  registry checks, add container-aware adaptive `pytest-xdist` worker sizing
+  for preflight and `qexp` integration gates, and document optional `/dev/shm`
+  `TMPDIR` acceleration.
 
 ## v1.4.1
 
