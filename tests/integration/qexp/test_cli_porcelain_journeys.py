@@ -27,7 +27,7 @@ def _observe(journey, command, pattern):
         if result.code == 0 and re.search(pattern, result.out, re.IGNORECASE):
             return result.out
         assert time.monotonic() < deadline, result
-        time.sleep(0.2)
+        time.sleep(0.05)
 
 
 def test_c_retry_after_failed_attempt_loses_log(tmp_path, monkeypatch):

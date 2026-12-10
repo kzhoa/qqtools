@@ -90,7 +90,7 @@ def test_non_313_runner_fails_before_commands(monkeypatch, capsys):
         minor = 12
 
     monkeypatch.setattr(run_preflight, "sys", SimpleNamespace(version_info=Version((3, 12)), stderr=sys.stderr))
-    monkeypatch.setattr(run_preflight, "COMMANDS", (("must-not-run",),))
+    monkeypatch.setattr(run_preflight, "_commands", lambda *_args: (("must-not-run",),))
     assert run_preflight.main([]) == 1
     assert "./scripts/dev preflight" in capsys.readouterr().err
 

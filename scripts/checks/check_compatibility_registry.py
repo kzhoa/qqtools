@@ -4,10 +4,12 @@
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import subprocess
 import sys
 import tomllib
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
@@ -368,7 +370,7 @@ def _candidate_marker_paths(repo_root: Path) -> tuple[Path, ...]:
         if result.returncode != 0:
             details = result.stderr.strip()
             raise RegistryError(f"could not list compatibility marker files: {details}")
-        return tuple(Path(line) for line in result.stdout.splitlines() if line and (repo_root / line).is_file())
+        return tuple(Path(line) for line in result.stdout.splitlines() if line)
     paths = []
     for relative_root in MARKER_ROOTS:
         root = repo_root / relative_root
@@ -379,14 +381,26 @@ def _candidate_marker_paths(repo_root: Path) -> tuple[Path, ...]:
 
 def _marker_files(repo_root: Path, markers: Iterable[str]) -> dict[str, tuple[Path, ...]]:
     marker_bytes = {marker: marker.encode("utf-8") for marker in markers}
+    if not marker_bytes:
+        return {}
+    candidate_paths = _candidate_marker_paths(repo_root)
     matches: dict[str, list[Path]] = {marker: [] for marker in marker_bytes}
-    for relative_path in _candidate_marker_paths(repo_root):
+    if not candidate_paths:
+        return {marker: () for marker in marker_bytes}
+
+    def _scan(relative_path: Path) -> list[str]:
         try:
             content = (repo_root / relative_path).read_bytes()
+        except (FileNotFoundError, IsADirectoryError):
+            return []
         except OSError as exc:
             raise RegistryError(f"could not inspect compatibility markers in {relative_path}: {exc}") from exc
-        for marker, encoded_marker in marker_bytes.items():
-            if encoded_marker in content:
+        return [marker for marker, encoded_marker in marker_bytes.items() if encoded_marker in content]
+
+    max_workers = min(max(1, os.cpu_count() or 1), 8)
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        for relative_path, matched_markers in zip(candidate_paths, executor.map(_scan, candidate_paths), strict=True):
+            for marker in matched_markers:
                 matches[marker].append(relative_path)
     return {marker: tuple(sorted(paths)) for marker, paths in matches.items()}
 

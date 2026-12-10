@@ -112,29 +112,39 @@ def test_authority_workload(tmp_path, monkeypatch, request):
             task = submit(cfg, command, working_dir=root)
             cases.append((cfg, task, marker, finish))
     repo = Path(__file__).resolve().parents[3]
-    sources = sorted((repo / "src" / "qqtools" / "plugins" / "qexp").rglob("*.py"))
-    sources.append(repo / "src" / "qqtools" / "__init__.py")
+    output = request.config.getoption("--authority-workload-output", default=None)
     report = {
         "profile": profile,
-        "source_sha": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip(),
-        "source_fingerprints": {
-            str(path.relative_to(repo)): hashlib.sha256(path.read_bytes()).hexdigest() for path in sources
-        },
         "python": platform.python_version(),
         "kernel": platform.release(),
         "storage": "isolated local test temporary filesystem; fsync enabled",
-        "instrumentation_sha256": hashlib.sha256(
-            (repo / "tests/helpers/qexp/authority_measurement.py").read_bytes()
-        ).hexdigest(),
-        "workload_test_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
-        "startup_profiler_sha256": hashlib.sha256(
-            (repo / "tests/helpers/qexp/startup_profile.py").read_bytes()
-        ).hexdigest(),
         "task_count": len(cases),
         "poll_interval_seconds": 0.01,
         "stage_seen_seconds": {},
         "outcome": "incomplete",
     }
+    if output:
+        from concurrent.futures import ThreadPoolExecutor
+
+        sources = sorted((repo / "src" / "qqtools" / "plugins" / "qexp").rglob("*.py"))
+        sources.append(repo / "src" / "qqtools" / "__init__.py")
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            digests = list(pool.map(lambda path: hashlib.sha256(path.read_bytes()).hexdigest(), sources))
+        report.update(
+            {
+                "source_sha": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip(),
+                "source_fingerprints": {
+                    str(path.relative_to(repo)): digest for path, digest in zip(sources, digests, strict=True)
+                },
+                "instrumentation_sha256": hashlib.sha256(
+                    (repo / "tests/helpers/qexp/authority_measurement.py").read_bytes()
+                ).hexdigest(),
+                "workload_test_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+                "startup_profiler_sha256": hashlib.sha256(
+                    (repo / "tests/helpers/qexp/startup_profile.py").read_bytes()
+                ).hexdigest(),
+            }
+        )
     measurements = tmp_path / "agent-measurements.json"
     startup_profiles = tmp_path / "startup-profiles"
     should_profile_startup = request.config.getoption("--authority-profile-startup", default=False)
@@ -275,7 +285,6 @@ def test_authority_workload(tmp_path, monkeypatch, request):
             snapshot = runtime.root / "authority_control_plane.json"
             if snapshot.exists():
                 report["control_plane_snapshot"] = read_json(snapshot)
-            output = request.config.getoption("--authority-workload-output", default=None)
             if output:
                 Path(output).write_text(json.dumps(report, indent=2), encoding="utf-8")
             assert not has_invalid_profile, "runner escaped the profiled checkout or isolated HOME"

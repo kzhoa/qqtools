@@ -14,6 +14,12 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pathlib import Path
 
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from scripts.ci.test_workers import resolve_worker_count, xdist_args  # noqa: E402
+
 DEFAULT_BUDGET_SECONDS = 600.0
 DEFAULT_HARD_TIMEOUT_SECONDS = 1200.0
 REPORT_ENV = "QEXP_GATE_REPORT_DIR"
@@ -130,6 +136,8 @@ def _terminate_process_group(process: subprocess.Popen[str]) -> None:
 
 
 def _phase_commands(extra: list[str], report_dir: Path) -> list[tuple[str, list[str]]]:
+    ordinary_workers = resolve_worker_count(cap=8)
+    lifecycle_workers = resolve_worker_count(cap=4)
     ordinary = [
         sys.executable,
         "-m",
@@ -137,10 +145,7 @@ def _phase_commands(extra: list[str], report_dir: Path) -> list[tuple[str, list[
         "tests/integration/qexp",
         "-q",
         "--ignore=tests/integration/qexp/test_agent_lifecycle_independence.py",
-        "-n",
-        "4",
-        "--dist",
-        "load",
+        *xdist_args(ordinary_workers, dist="load"),
         f"--junitxml={report_dir / 'ordinary-junit.xml'}",
         f"--qexp-collection-manifest={report_dir / 'ordinary-collection.txt'}",
         f"--qexp-timing-json={report_dir / 'ordinary-timing.json'}",
@@ -152,10 +157,7 @@ def _phase_commands(extra: list[str], report_dir: Path) -> list[tuple[str, list[
         "pytest",
         "--lifecycle-gate=full",
         "tests/integration/qexp/test_agent_lifecycle_independence.py",
-        "-n",
-        "4",
-        "--dist",
-        "load",
+        *xdist_args(lifecycle_workers, dist="load"),
         "-q",
         f"--junitxml={report_dir / 'lifecycle-junit.xml'}",
         f"--qexp-collection-manifest={report_dir / 'lifecycle-collection.txt'}",

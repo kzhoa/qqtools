@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import ast
+import os
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).parents[3]
@@ -74,19 +76,26 @@ def test_registration_modules_do_not_import_runtime_composition_or_dispatch() ->
         assert not imports & forbidden, f"{name} imports runtime composition or dispatch: {sorted(imports & forbidden)}"
 
 
+def _scan_primary_probe_mutations(path: Path) -> list[str]:
+    source = path.read_text(encoding="utf-8")
+    if not any(field in source for field in OLD_PRIMARY_PROBE_FIELDS):
+        return []
+    tree = ast.parse(source, filename=str(path))
+    return [
+        f"{path.relative_to(PROJECT_ROOT)}:{node.lineno}:{node.attr}"
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Attribute) and node.attr in OLD_PRIMARY_PROBE_FIELDS
+    ]
+
+
 def test_primary_probe_state_is_only_mutated_by_its_owner() -> None:
     production_root = PROJECT_ROOT / "src/qqtools/plugins/qexp"
+    paths = sorted(path for path in production_root.rglob("*.py") if path.name != "dispatch_probe.py")
+    max_workers = min(max(1, os.cpu_count() or 1), 8)
     offenders: list[str] = []
-    for path in production_root.rglob("*.py"):
-        if path.name == "dispatch_probe.py":
-            continue
-        source = path.read_text(encoding="utf-8")
-        if not any(field in source for field in OLD_PRIMARY_PROBE_FIELDS):
-            continue
-        tree = ast.parse(source, filename=str(path))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Attribute) and node.attr in OLD_PRIMARY_PROBE_FIELDS:
-                offenders.append(f"{path.relative_to(PROJECT_ROOT)}:{node.lineno}:{node.attr}")
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        for file_offenders in executor.map(_scan_primary_probe_mutations, paths):
+            offenders.extend(file_offenders)
 
     assert offenders == []
 

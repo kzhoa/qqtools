@@ -202,7 +202,11 @@ def test_run_phase_hard_timeout_kills_sigterm_ignoring_descendant(tmp_path: Path
     deadline = time.monotonic() + 2
     while time.monotonic() < deadline:
         stat_path = Path(f"/proc/{child_pid}/stat")
-        if not stat_path.exists() or stat_path.read_text(encoding="utf-8").split()[2] == "Z":
+        try:
+            stat_text = stat_path.read_text(encoding="utf-8")
+        except (FileNotFoundError, ProcessLookupError):
+            break
+        if stat_text.split()[2] == "Z":
             break
         time.sleep(0.01)
     else:

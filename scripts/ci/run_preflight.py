@@ -14,13 +14,25 @@ thread state from the rest of the unit suite.
 from __future__ import annotations
 
 import argparse
+import os
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from scripts.ci.test_workers import resolve_worker_count, xdist_args  # noqa: E402
+
 PYTHON = sys.executable
+THREAD_BOUNDED_ENV = {
+    "OMP_NUM_THREADS": "1",
+    "MKL_NUM_THREADS": "1",
+    "OPENBLAS_NUM_THREADS": "1",
+    "NUMEXPR_NUM_THREADS": "1",
+}
 RELEASE_SLOW_INTEGRATION_NODES = (
     "tests/integration/torch/test_qdataset_process_boundaries.py::test_dataloader_and_file_lock_process_boundaries",
     "tests/integration/functional/test_qpipeline/test_qexp_live_progress.py::"
@@ -38,47 +50,62 @@ RELEASE_SLOW_INTEGRATION_NODES = (
 )
 
 
-COMMANDS: tuple[tuple[str, ...], ...] = (
-    (PYTHON, "-m", "ruff", "check", "src", "tests", "scripts"),
-    (PYTHON, "-m", "ruff", "format", "--check", "src", "tests", "scripts"),
-    (PYTHON, "scripts/checks/check_repository_governance.py"),
-    (PYTHON, "scripts/checks/check_test_lanes.py"),
-    (PYTHON, "scripts/checks/check_contract_matrix.py"),
-    (PYTHON, "-m", "pytest", "tests/unit", "--ignore=tests/unit/torch", "-q"),
-    (PYTHON, "-m", "pytest", "tests/unit/torch", "-q"),
-    (
-        PYTHON,
-        "-m",
-        "pytest",
-        "tests/integration",
-        "--ignore=tests/integration/qexp",
-        "-m",
-        "not slow and not gpu and not ddp",
-        "-q",
-        "--durations=20",
-    ),
-    (
-        PYTHON,
-        "-m",
-        "pytest",
-        "tests/integration/qexp/test_resource_isolation.py",
-        "tests/integration/qexp/test_store_crash_boundaries.py",
-        "tests/integration/qexp/test_machine_lab.py",
-        "-q",
-    ),
-    (
-        PYTHON,
-        "-m",
-        "pytest",
-        "--lifecycle-gate=representative",
-        "tests/integration/qexp/test_agent_lifecycle_independence.py",
-        "-k",
-        "li01 or li02 or li04",
-        "-q",
-    ),
-)
+def _common_commands() -> tuple[tuple[str, ...], ...]:
+    unit_workers = resolve_worker_count(cap=8)
+    integration_workers = resolve_worker_count(cap=6)
+    return (
+        (PYTHON, "-m", "ruff", "check", "src", "tests", "scripts"),
+        (PYTHON, "-m", "ruff", "format", "--check", "src", "tests", "scripts"),
+        (PYTHON, "scripts/checks/check_repository_governance.py"),
+        (PYTHON, "scripts/checks/check_test_lanes.py"),
+        (PYTHON, "scripts/checks/check_contract_matrix.py"),
+        (
+            PYTHON,
+            "-m",
+            "pytest",
+            "tests/unit",
+            "--ignore=tests/unit/torch",
+            *xdist_args(unit_workers, dist="loadscope"),
+            "-q",
+        ),
+        (PYTHON, "-m", "pytest", "tests/unit/torch", "-q"),
+        (
+            PYTHON,
+            "-m",
+            "pytest",
+            "tests/integration",
+            "--ignore=tests/integration/qexp",
+            "-m",
+            "not slow and not gpu and not ddp",
+            *xdist_args(integration_workers, dist="loadfile"),
+            "-q",
+            "--durations=20",
+        ),
+    )
 
-COMMON_COMMANDS: tuple[tuple[str, ...], ...] = COMMANDS[:-2]
+
+def _feature_tail_commands() -> tuple[tuple[str, ...], ...]:
+    return (
+        (
+            PYTHON,
+            "-m",
+            "pytest",
+            "tests/integration/qexp/test_resource_isolation.py",
+            "tests/integration/qexp/test_store_crash_boundaries.py",
+            "tests/integration/qexp/test_machine_lab.py",
+            "-q",
+        ),
+        (
+            PYTHON,
+            "-m",
+            "pytest",
+            "--lifecycle-gate=representative",
+            "tests/integration/qexp/test_agent_lifecycle_independence.py",
+            "-k",
+            "li01 or li02 or li04",
+            "-q",
+        ),
+    )
 
 
 def check_prerequisites() -> str | None:
@@ -115,9 +142,10 @@ def _commands(
     release_actor: str | None,
 ) -> tuple[tuple[str, ...], ...]:
     if profile == "feature":
-        return COMMANDS
+        return (*_common_commands(), *_feature_tail_commands())
     if not all((release_base, release_head, release_actor)):
         _parser().error("--profile release requires --release-base, --release-head, and --release-actor")
+    slow_workers = resolve_worker_count(cap=6)
     source_commands = (
         (
             PYTHON,
@@ -130,8 +158,16 @@ def _commands(
             "--actor",
             release_actor,
         ),
-        *COMMON_COMMANDS,
-        (PYTHON, "-m", "pytest", *RELEASE_SLOW_INTEGRATION_NODES, "-q", "--durations=20"),
+        *_common_commands(),
+        (
+            PYTHON,
+            "-m",
+            "pytest",
+            *RELEASE_SLOW_INTEGRATION_NODES,
+            *xdist_args(slow_workers, dist="load"),
+            "-q",
+            "--durations=20",
+        ),
     )
     if profile == "release-source":
         return source_commands
@@ -153,9 +189,10 @@ def main(argv: list[str] | None = None) -> int:
     if error:
         print(error, file=sys.stderr)
         return 1
+    env = {**os.environ, **THREAD_BOUNDED_ENV}
     for command in commands:
         print(f"+ {' '.join(command)}", flush=True)
-        completed = subprocess.run(command, cwd=REPO_ROOT, check=False)
+        completed = subprocess.run(command, cwd=REPO_ROOT, env=env, check=False)
         if completed.returncode != 0:
             return completed.returncode
     return 0

@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import ast
+import os
+from concurrent.futures import ThreadPoolExecutor
 from configparser import ConfigParser
 from configparser import Error as ConfigError
 from pathlib import Path
@@ -15,6 +17,14 @@ RETIRED_TOX_LANES = (
     "testenv:qexp-stress",
 )
 SHARED_PREFLIGHT_RUNNER = Path("scripts/ci/run_preflight.py")
+UNIT_FORBIDDEN_MARKERS = (
+    "integration",
+    "qexp_fast_io",
+    "qexp_integration",
+    "host_exclusive",
+    "machine_lab",
+)
+UNIT_FORBIDDEN_MARKER_SET = frozenset(UNIT_FORBIDDEN_MARKERS)
 REAL_PROCESS_CALLS = frozenset(
     {
         "multiprocessing.Process",
@@ -42,20 +52,34 @@ def _pytest_aliases(module: ast.Module) -> tuple[set[str], set[str]]:
     return pytest_aliases, mark_aliases
 
 
+def _matched_pytest_marker(
+    node: ast.AST,
+    pytest_aliases: set[str],
+    mark_aliases: set[str],
+    markers: frozenset[str],
+) -> str | None:
+    if not isinstance(node, ast.Attribute) or node.attr not in markers:
+        return None
+    owner = node.value
+    if isinstance(owner, ast.Name) and owner.id in mark_aliases:
+        return node.attr
+    if (
+        isinstance(owner, ast.Attribute)
+        and owner.attr == "mark"
+        and isinstance(owner.value, ast.Name)
+        and owner.value.id in pytest_aliases
+    ):
+        return node.attr
+    return None
+
+
 def _uses_pytest_marker(path: Path, marker: str) -> bool:
     module = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
     pytest_aliases, mark_aliases = _pytest_aliases(module)
-    for node in ast.walk(module):
-        if not isinstance(node, ast.Attribute) or node.attr != marker:
-            continue
-        owner = node.value
-        if isinstance(owner, ast.Name) and owner.id in mark_aliases:
-            return True
-        if not isinstance(owner, ast.Attribute) or owner.attr != "mark":
-            continue
-        if isinstance(owner.value, ast.Name) and owner.value.id in pytest_aliases:
-            return True
-    return False
+    target = frozenset({marker})
+    return any(
+        _matched_pytest_marker(node, pytest_aliases, mark_aliases, target) is not None for node in ast.walk(module)
+    )
 
 
 def _import_aliases(module: ast.Module) -> dict[str, str]:
@@ -95,23 +119,44 @@ def _real_process_calls(path: Path) -> list[tuple[int, str]]:
     return sorted(calls)
 
 
+def _scan_unit_file(path: Path, repo_root: Path) -> list[str]:
+    module = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    pytest_aliases, mark_aliases = _pytest_aliases(module)
+    aliases = _import_aliases(module)
+    found_markers: set[str] = set()
+    calls: list[tuple[int, str]] = []
+    for node in ast.walk(module):
+        marker = _matched_pytest_marker(node, pytest_aliases, mark_aliases, UNIT_FORBIDDEN_MARKER_SET)
+        if marker is not None:
+            found_markers.add(marker)
+        elif isinstance(node, ast.Call):
+            name = _call_name(node, aliases)
+            if name in REAL_PROCESS_CALLS:
+                calls.append((node.lineno, name))
+    relative = path.relative_to(repo_root)
+    errors = [f"Unit may not use {marker}: {relative}" for marker in UNIT_FORBIDDEN_MARKERS if marker in found_markers]
+    errors.extend(f"Unit may not start real processes: {relative}:{line} uses {call}" for line, call in sorted(calls))
+    return errors
+
+
+def _scan_integration_file(path: Path, repo_root: Path) -> list[str]:
+    if _uses_pytest_marker(path, "host_exclusive"):
+        return [f"Integration may not use host_exclusive: {path.relative_to(repo_root)}"]
+    return []
+
+
 def _check_marker_boundaries(repo_root: Path) -> list[str]:
+    unit_paths = sorted((repo_root / "tests/unit").rglob("test_*.py"))
+    integration_paths = sorted((repo_root / "tests/integration").rglob("test_*.py"))
+    max_workers = min(max(1, os.cpu_count() or 1), 8)
     errors: list[str] = []
-    for path in (repo_root / "tests/unit").rglob("test_*.py"):
-        for marker in (
-            "integration",
-            "qexp_fast_io",
-            "qexp_integration",
-            "host_exclusive",
-            "machine_lab",
-        ):
-            if _uses_pytest_marker(path, marker):
-                errors.append(f"Unit may not use {marker}: {path.relative_to(repo_root)}")
-        for line, call in _real_process_calls(path):
-            errors.append(f"Unit may not start real processes: {path.relative_to(repo_root)}:{line} uses {call}")
-    for path in (repo_root / "tests/integration").rglob("test_*.py"):
-        if _uses_pytest_marker(path, "host_exclusive"):
-            errors.append(f"Integration may not use host_exclusive: {path.relative_to(repo_root)}")
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        unit_futures = [executor.submit(_scan_unit_file, path, repo_root) for path in unit_paths]
+        integration_futures = [executor.submit(_scan_integration_file, path, repo_root) for path in integration_paths]
+        for future in unit_futures:
+            errors.extend(future.result())
+        for future in integration_futures:
+            errors.extend(future.result())
     return errors
 
 
