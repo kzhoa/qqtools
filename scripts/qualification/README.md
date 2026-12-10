@@ -98,8 +98,8 @@ the release SHA, probe hash, imported source path, errors and Task mutation outc
 each case also retains stdout/stderr and its isolated fixture.
 
 The `live_namespace_upgrade` and `paused_namespace_upgrade` cases run actual
-released machine agents and a released runner, then restart with current source.
-They require a short output path for tmux sockets, for example:
+released machine agents and a released runner, then restart with current source,
+for example:
 
 ```bash
 PYTHONPATH=src ~/.local/share/qqtools/tox/unit/bin/python -m scripts.qualification.probe_qexp_writer_fences \
@@ -115,8 +115,7 @@ retains a second released participant across multiple target enrollment passes
 before upgrading it. Each logical participant uses its own temporary namespace
 for the host-global scheduler lock. This qualifies same-host multi-process
 ordering, not cross-host filesystem semantics or installed-wheel delivery. No production
-machine runtime is used. Cleanup releases the test workload, stops owned agents,
-and removes only tmux servers under the probe's isolated socket directory.
+machine runtime is used. Cleanup releases the test workload and stops owned agents.
 
 ## Historical upgrade bridge
 

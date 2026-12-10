@@ -28,7 +28,6 @@ from .runtime.paths import shared_paths
 from .runtime.records import TaskRecord, validate_identifier
 from .runtime.registration_protocol import reservation_path
 from .runtime.store import atomic_replace, read_json
-from .task_observation import decode_task_observation
 
 TASK_ID_MIGRATION_FENCE = "task_id_v140_migrating"
 STANDARD_ATTEMPT_LOGS_CAPABILITY = "standard-attempt-logs-v1"
@@ -169,7 +168,6 @@ def _cleanup_witness(path: Path, document: dict, *, apply: bool = False) -> Task
 def _inventory(
     cfg,
     *,
-    validate_submission_observation: bool = False,
     convert_attempts: bool = False,
     original_ids=None,
     report=None,
@@ -257,11 +255,6 @@ def _inventory(
             if source["state"] == "committed":
                 committed.add(path.stem)
                 ids = source["resolved_context"]["task_ids"]
-                if validate_submission_observation and "task_observation" in document:
-                    try:
-                        decode_task_observation(document["task_observation"], ids)
-                    except (ValueError, TypeError) as exc:
-                        raise ValueError(f"Invalid task_observation at {path}: {exc}") from exc
                 sequences = source["commit_plan"]["group_membership_sequences"]
                 if source["target_group"] is not None and len(ids) != len(sequences):
                     raise ValueError(f"Incomplete Group sequence plan at {path}")

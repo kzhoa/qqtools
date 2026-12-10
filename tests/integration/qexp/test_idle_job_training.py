@@ -75,7 +75,6 @@ def test_later_registered_projects_preempt_idle_job_through_dispatch(tmp_path, l
             requested_gpus=1 if lane == "gpu" else 0,
             requested_cpus=1 if lane == "cpu" else None,
             working_dir=tmp_path,
-            tmux_override=False,
         )
         deadline = time.monotonic() + 30
         while not marker.exists() and time.monotonic() < deadline:

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- qexp (compatibility level L1; clean cut with zero compatibility shims):
+  - Remove `libtmux` dependency, system `tmux` prerequisite, and all tmux observer support (`qexp attach`, `qexp run --tmux`/`--no-tmux`, manifest `defaults.tmux`/`tasks[].tmux`, `qexp project config {show,set,reset} tmux`, `qexp show --observer-attempt-id`, and `show` `observation.tmux_override` / `admin attempts` `tmux_reference` / `run --dry-run` `tmux_override` output fields). Use `qexp logs -f` and `qexp show -w` for continuous observation; `TMUX`/`TMUX_PANE` remain excluded from auto-captured task environments.
+  - Legacy 1.4.x `.qexp/tmux-policy.json`, `AttemptRecord.process["tmux_reference"]`, and `operations/submissions/<op>.json["task_observation"]` remain read-tolerant (L1-safe). Documented CLI boundary: `--idempotency-key` request digests do not span 1.4.x -> 1.5.0 CLI upgrades.
+
 - qexp / qpipeline (compatibility level L0):
   - Implement Pull-First Log Tail + Push SDK Coalescing (Option D): gate `qexp_progress_factory` on `QEXP_PROGRESS_DETAIL=1` so non-opted `qpipeline` runs incur zero Push writes; add an unlocked `time.monotonic()` coalescing fast-path in `qqtools.qexp.progress.update()` / `_offer_managed_progress()` (immediate first-tick flush, bypassing on `stage` transitions, `current == total`, `flush()`, and close); add bounded (`<= 64 KiB`, `O_NOFOLLOW`, per-row/batch timeout) on-demand log-tail parsing in `progress_pull.py` (ordered `qpipeline` rank-0 non-TTY lines then `tqdm` bars) wired into `task_list_observation.py` under strict `Accepted Push > On-Demand Pull > No report yet` precedence for active `running` Tasks only; surface `Progress source: sdk|log` and pulled ETA in `qexp show --details` / `qexp show -w --details`.
 - qexp (compatibility level L1 for per-Task environment; L0 for Stage 2A / Stage 2C):

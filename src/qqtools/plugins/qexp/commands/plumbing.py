@@ -368,7 +368,6 @@ def _attempt_view(
         "token_history": list(attempt.token_history),
         "wrapper_pid": process.get("wrapper_pid"),
         "process_group_id": process.get("process_group_id"),
-        "tmux_reference": process.get("tmux_reference"),
         "exit_code": result.get("exit_code"),
         "signal": result.get("signal"),
         "result_category": result.get("category"),

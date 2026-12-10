@@ -314,8 +314,8 @@ Rules:
 
 ### 4.1 Everyday Commands
 
-- **Purpose:** Daily stories (S1, S3, S4, S6, S7, S8, S8b, S8c) and scripting. Flat verbs (18):
-  `ps` (`--watch`), `history`, `run`, `show`, `why`, `logs`, `attach`, `cancel`, `retry`, `wait`,
+- **Purpose:** Daily stories (S1, S3, S4, S6, S7, S8, S8b, S8c) and scripting. Flat verbs (17):
+  `ps` (`--watch`), `history`, `run`, `show`, `why`, `logs`, `cancel`, `retry`, `wait`,
   `gpus`, `cpus`, `notify`, `use`, `completion`, `up`, `down`, `doctor`. (`__complete` is a hidden `OutputMode.RAW`, `CommandAudience.DEBUG` leaf backing shell tab completion.)
 - **Capabilities:** Each everyday command carries both human-friendly defaults/targets and the full
   machine-contract options (such as `run --idempotency-key`, `retry --quiet` / `--supersede-attempt`,
@@ -398,7 +398,7 @@ other meanings.
   `--idle-delay`, `--older-than`) accepting `90`, `90s`, `5m`, `2h`, `1d`; bare numbers mean
   seconds. Cleanup defaults to `30d`. The 1.4.0 CLI accepts only the unsuffixed names.
 - **Boolean settings:** `--X` / `--no-X` pairs (`--live-progress/--no-live-progress`,
-  `--tmux/--no-tmux`, `--enabled/--no-enabled`). Existing `--enabled/--disabled` and
+  `--enabled/--no-enabled`). Existing `--enabled/--disabled` and
   `--enable/--disable` spellings are migrated via compatibility aliases.
 - **Participation state** (Project, notification channel, worker) uses `enable`/`disable`
   subcommands.
@@ -609,7 +609,6 @@ that have not yet had a dedicated HCI pass.
 
 | Command Group | Surface | Notable Current Issues |
 | --- | --- | --- |
-| `qexp attach` | Everyday | Interactive read-only observer pane; audit entry guidance and failure/unavailable-session error messages. |
 | `qexp notify ...` | Everyday | Not yet audited against §6 human-voice rules, 80/120-col snapshots, and error remediation. |
 | `qexp agent stop` | Management | Needs clearer active-task drain warnings when work is still running. |
 | `qexp agent run` | Management | Foreground debugging stream; audit startup banner and fatal error phrasing separately from finite commands. |

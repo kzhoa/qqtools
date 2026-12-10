@@ -37,7 +37,7 @@ def qualify(bridge, target, root):
     for name in machines:
         scratch = root / f"tmp-{name}"
         scratch.mkdir()
-        environments[name] = {**os.environ, "TMPDIR": str(scratch), "TMUX_TMPDIR": str(scratch)}
+        environments[name] = {**os.environ, "TMPDIR": str(scratch)}
 
     def command(binary, name, *args, expected=0):
         result = subprocess.run(
@@ -105,7 +105,6 @@ print('original runner finished',flush=True)
                 "--project",
                 project,
                 "submit",
-                "--no-tmux",
                 "--no-activate",
                 "--json",
                 "--",

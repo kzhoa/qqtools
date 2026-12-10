@@ -79,16 +79,6 @@ def admission_baseline(document: dict, mapping: dict[str, str], retained_ids: se
         }
     )
     result = {"meta": document["meta"], "submission": baseline}
-    if "task_observation" in document:
-        observation = document["task_observation"]
-        result["task_observation"] = {
-            **observation,
-            "tasks": [
-                {**item, "task_id": mapping.get(item["task_id"], item["task_id"])}
-                for item in observation["tasks"]
-                if item["task_id"] in retained_ids
-            ],
-        }
     if indices and "live_progress_selection" in document:
         group = source["target_group"]
         new_ids = baseline["resolved_context"]["task_ids"]

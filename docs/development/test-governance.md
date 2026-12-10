@@ -103,7 +103,7 @@ be used to omit a configured candidate gate.
 ## Integration, CI, and release gates
 
 `./scripts/dev preflight` runs the complete shared source gate and accepts no
-extra arguments. It requires Python 3.13, Linux, and system tmux. Missing
+extra arguments. It requires Python 3.13 and Linux. Missing
 prerequisites must fail explicitly; do not skip real lifecycle coverage.
 
 Before requesting feature promotion, run repository governance,
@@ -290,10 +290,10 @@ Task's state before cleanup. The 30-second startup, 15-second terminal/accountin
 identity, single-launch, and resource assertions are unchanged.
 
 Every qexp Integration test must own isolated temporary roots, HOME/XDG,
-runtime roots, tmux resources, and ledger-based cleanup checks. Never use the
-production default authority, default tmux socket, or resources that can collide
-with a developer's real qexp agents. Leaked participants, process groups, cleanup
-diagnostics, or test-owned tmux sockets must fail the owning test.
+runtime roots, and ledger-based cleanup checks. Never use the
+production default authority or resources that can collide
+with a developer's real qexp agents. Leaked participants, process groups, or cleanup
+diagnostics must fail the owning test.
 
 `machine_lab` belongs only to Integration. `qexp_fast_io` changes fixture I/O behavior.
 

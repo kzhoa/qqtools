@@ -178,7 +178,7 @@ jobs:
           python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
           python -m pip install -e ".[ci-preflight]"
           python -c "import torch; assert torch.version.cuda is None, f'GitHub preflight must use CPU-only torch, got CUDA {torch.version.cuda}'"
-          python -c "import libtmux, lmdb, prompt_toolkit, sklearn; print('required preflight dependencies available')"
+          python -c "import lmdb, prompt_toolkit, sklearn; print('required preflight dependencies available')"
 
       - name: Run shared preflight gates in CI tox shell
         env:
@@ -223,8 +223,6 @@ jobs:
           cache-dependency-path: pyproject.toml
       - name: Install qexp test dependencies
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y tmux
           python -m pip install tox==4.61.5
       - name: Run complete phase shard
         env:

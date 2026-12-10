@@ -17,7 +17,7 @@ APPENDIX_A_ALLOWLIST = frozenset(
         "qexp admin retire: --machine",
     }
 )
-_EVERYDAY = set("ps history run logs attach show why cancel retry wait gpus cpus notify use up down doctor".split())
+_EVERYDAY = set("ps history run logs show why cancel retry wait gpus cpus notify use up down doctor".split())
 _TIER3 = re.compile(
     r"\b(fencing|cas|tombstone|generation|writer_floor|journal|reconciliation|machineruntime|schema-6|control-plane|snapshot|activation|lease|idempotency|plumbing)\b",
     re.I,
@@ -192,7 +192,6 @@ def test_duration_values_reach_handlers_in_seconds(argv, dest, seconds):
     ("command", "flags"),
     [
         (["agent", "config", "idle-job", "set"], ("--no-enabled", "--disable")),
-        (["project", "config", "set", "progress"], ("--no-enabled", "--disabled")),
     ],
 )
 def test_boolean_aliases_preserve_handler_input(command, flags):
@@ -235,7 +234,6 @@ def test_emitted_examples_and_next_hints_parse_cleanly():
                 "attempts": [{"attempt": {"attempt_id": "att-1", "attempt_number": 1, "machine_name": "gpu-1"}}],
                 "dependency_gate": {},
                 "progress": {},
-                "observation": {"tmux_override": "inherit"},
             },
             {"details": False, "project_root": "/tmp/proj"},
         ),
@@ -257,7 +255,6 @@ def test_emitted_examples_and_next_hints_parse_cleanly():
                 "attempts": [{"attempt": {"attempt_id": "att-1", "attempt_number": 1, "machine_name": "gpu-1"}}],
                 "dependency_gate": {},
                 "progress": {},
-                "observation": {"tmux_override": "inherit"},
             },
             {"details": True, "project_root": "/tmp/proj"},
         ),

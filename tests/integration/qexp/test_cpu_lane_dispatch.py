@@ -25,7 +25,7 @@ pytestmark = pytest.mark.integration
 
 class _RecordingExecutor(Executor):
     def __init__(self) -> None:
-        super().__init__(tmux_available=lambda: False)
+        super().__init__()
         self.launched: list[tuple[str, list[int]]] = []
 
     def initiate_authorized_attempt(self, cfg, *, claim_identity, launch_id, launch_handoff_timeout_seconds=None):

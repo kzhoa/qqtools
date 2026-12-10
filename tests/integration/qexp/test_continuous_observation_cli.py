@@ -31,7 +31,6 @@ def _base_args(cfg) -> list[str]:
     [
         (["show", "task-1", "--interval", "2"], "requires --watch"),
         (["show", "task-1", "--follow-retries"], "requires --watch"),
-        (["show", "task-1", "--watch", "--observer-attempt-id", "att-1", "--follow-retries"], "cannot be combined"),
         (["show", "task-1", "--watch", "--format=json"], "cannot be combined"),
         (["logs", "task-1", "--interval", "2"], "requires --follow"),
         (["logs", "task-1", "--follow-retries"], "requires --follow"),
@@ -72,14 +71,12 @@ def test_continuous_cli_routes_defaults_and_explicit_values(tmp_path: Path, monk
         interval_seconds,
         follow_retries,
         details,
-        observer_attempt_id,
         project_line,
         on_first_frame_rendered,
         stdout,
     ):
         assert stdout is terminal
         assert details is False
-        assert observer_attempt_id is None
         assert project_line == f"Project: {cfg.project_root}"
         on_first_frame_rendered()
         calls.append((task_id, interval_seconds, follow_retries))

@@ -18,7 +18,6 @@ SRC_ROOT = PROJECT_ROOT / "src"
 SYSTEM_TEST_TMP_ROOT = Path(os.environ.get("TMPDIR") or "/tmp").resolve()
 FALLBACK_TEST_TMP_ROOT = PROJECT_ROOT / "tmp"
 PRESERVE_TEST_ARTIFACTS_ENV = "QQTOOLS_PRESERVE_TEST_ARTIFACTS"
-TEST_TMUX_BASE_ENV = "QQTOOLS_TEST_TMUX_BASE"
 TEST_SOURCE_ROOT_ENV = "QQTOOLS_TEST_SOURCE_ROOT"
 
 
@@ -412,9 +411,7 @@ def _configure_temp_root_for_session(request):
     )
 
     previous_tempdir = tempfile.tempdir
-    previous_env = {
-        key: os.environ.get(key) for key in ("TMPDIR", "TMP", "TEMP", TEST_TMUX_BASE_ENV, TEST_SOURCE_ROOT_ENV)
-    }
+    previous_env = {key: os.environ.get(key) for key in ("TMPDIR", "TMP", "TEMP", TEST_SOURCE_ROOT_ENV)}
     original_mkdtemp = tempfile.mkdtemp
     original_temporary_directory = tempfile.TemporaryDirectory
     tmp_root_str = str(TMP_ROOT)
@@ -424,7 +421,6 @@ def _configure_temp_root_for_session(request):
     os.environ["TMPDIR"] = tmp_root_str
     os.environ["TMP"] = tmp_root_str
     os.environ["TEMP"] = tmp_root_str
-    os.environ[TEST_TMUX_BASE_ENV] = str(TEST_TMP_BASE)
     os.environ[TEST_SOURCE_ROOT_ENV] = str(SRC_ROOT)
     tempfile.mkdtemp = _workspace_mkdtemp
     tempfile.TemporaryDirectory = _WorkspaceTemporaryDirectory

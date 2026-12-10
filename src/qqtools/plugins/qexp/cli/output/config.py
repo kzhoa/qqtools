@@ -10,7 +10,7 @@ from .primitives import _details, _mapping, _operation, _present, _section, _val
 
 
 def _label(key: object) -> str:
-    acronyms = {"gpu": "GPU", "id": "ID", "ids": "IDs", "tmux": "TMUX", "ttl": "TTL"}
+    acronyms = {"gpu": "GPU", "id": "ID", "ids": "IDs", "ttl": "TTL"}
     words = [acronyms.get(word, word) for word in str(key).split("_")]
     if words and words[0] not in acronyms.values():
         words[0] = words[0].capitalize()

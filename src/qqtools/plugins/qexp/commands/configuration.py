@@ -33,9 +33,8 @@ from ..progress_policy import (
 from ..runtime.lease import LeasePolicy, lease_policy_path, load_lease_policy, reset_lease_policy, save_lease_policy
 from ..runtime.paths import shared_paths
 from ..runtime.store import iter_json, read_json
-from ..tmux_policy import reset_tmux_policy, set_tmux_policy, show_tmux_policy, validate_tmux_policy_enabled
 
-PROJECT_CONFIG_SECTIONS = ("lease", "notifications", "progress", "tmux", "launch-handoff")
+PROJECT_CONFIG_SECTIONS = ("lease", "notifications", "progress", "launch-handoff")
 CONFIG_SECTIONS = PROJECT_CONFIG_SECTIONS + ("agent",)
 
 _LEASE_FIELDS = frozenset(field.name for field in fields(LeasePolicy))
@@ -193,7 +192,6 @@ def _reset_changed_fields(
     candidates = {
         "lease": _LEASE_FIELDS,
         "progress": {"interval_seconds"},
-        "tmux": {"enabled"},
         "launch-handoff": {"timeout_seconds"},
     }.get(section, set())
     return [
@@ -221,8 +219,6 @@ def _show_project(section: str, cfg: RootConfig) -> dict[str, Any]:
         return _show_lease(cfg)
     if section == "progress":
         return show_progress_policy(cfg)
-    if section == "tmux":
-        return show_tmux_policy(cfg)
     if section == "launch-handoff":
         return show_launch_handoff_policy(cfg)
     raise ValueError(f"unknown project config section {section!r}")
@@ -401,10 +397,6 @@ def _validate_set_options(
         _validate_keys(options, frozenset({"interval_seconds"}), "progress")
         validate_interval_seconds(options.get("interval_seconds"))
         return
-    if section == "tmux":
-        _validate_keys(options, frozenset({"enabled"}), "tmux")
-        validate_tmux_policy_enabled(options.get("enabled"))
-        return
     if section == "launch-handoff":
         _validate_keys(options, frozenset({"timeout_seconds"}), "launch-handoff")
         validate_launch_handoff_timeout_seconds(options.get("timeout_seconds"))
@@ -461,11 +453,6 @@ def set_config(
             raise ValueError("provider is not supported for progress")
         _validate_keys(options, frozenset({"interval_seconds"}), "progress")
         result = set_progress_policy(project_cfg, options["interval_seconds"])
-    elif name == "tmux":
-        if provider is not None:
-            raise ValueError("provider is not supported for tmux")
-        _validate_keys(options, frozenset({"enabled"}), "tmux")
-        result = set_tmux_policy(project_cfg, _validate_bool(options["enabled"], "tmux.enabled"))
     elif name == "launch-handoff":
         if provider is not None:
             raise ValueError("provider is not supported for launch-handoff")
@@ -506,10 +493,6 @@ def reset_config(
         if provider is not None:
             raise ValueError("provider is not supported for progress")
         result = reset_progress_policy(project_cfg)
-    elif name == "tmux":
-        if provider is not None:
-            raise ValueError("provider is not supported for tmux")
-        result = reset_tmux_policy(project_cfg)
     elif name == "launch-handoff":
         if provider is not None:
             raise ValueError("provider is not supported for launch-handoff")

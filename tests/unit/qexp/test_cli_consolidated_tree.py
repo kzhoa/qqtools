@@ -112,7 +112,6 @@ def test_every_command_leaf_retains_its_frozen_dispatch_contract() -> None:
         ("notify", "test"): ("porcelain_notify_test", "section", "config"),
         ("notify", "enable"): ("porcelain_notify_enable", "section", "config"),
         ("notify", "disable"): ("porcelain_notify_disable", "section", "config"),
-        ("attach",): ("task_attach", "project-read", "raw-logs"),
         ("task", "availability", "set"): ("task_availability_set", "project-write", "availability"),
         ("task", "list"): ("task_list", "project-read", "task-list"),
         ("task", "dependencies", "show"): ("task_dependencies_show", "project-read", "dependencies"),
@@ -196,7 +195,7 @@ def test_normalized_leaf_help_matches_the_characterization_baseline() -> None:
     # argparse produces distinct stable normalized forms on Python 3.12 and the
     # standard Python 3.13 toolchain even though the parser definitions match.
     assert hashlib.sha256(text.encode()).hexdigest() in {
-        "486a23a47ae00e64aca0dfe2864290f7d8553140657de141f9191d8ad13b6dc9",
+        "e0018300d4a9e633567237cac1569323814ec57a2d777bc75473d479bc19f181",
     }
 
 
@@ -338,7 +337,7 @@ def test_parser_leaf_modes_and_output_kinds_are_explicit() -> None:
 
 
 def test_every_leaf_help_discloses_its_operational_contract() -> None:
-    everyday = set("ps history run logs attach show why cancel retry wait gpus cpus notify use up down doctor".split())
+    everyday = set("ps history run logs show why cancel retry wait gpus cpus notify use up down doctor".split())
     root = build_parser()
     for parser in _leaf_parsers(root):
         help_text = parser.format_help()

@@ -391,7 +391,6 @@ def prepare_porcelain_run_request(
                 sharing_mode="private" if args.sharing is None else args.sharing,
                 offer_after_seconds=args.offer_after_seconds,
                 depends_on_task_ids=resolve_submission_dependencies(selection, runtime_root, args.depends_on),
-                tmux_override=args.tmux_override,
                 live_progress_override=args.live_progress_override,
                 env=merged_command_env,
                 inherit_env=inherit_env,
@@ -418,7 +417,6 @@ def prepare_porcelain_run_request(
                 manifest_path,
                 document=document,
                 group_name=args.group if args.group is not None else UNSET,
-                tmux_override=args.tmux_override if args.tmux_override is not None else UNSET,
                 live_progress_override=args.live_progress_override
                 if args.live_progress_override is not None
                 else UNSET,
@@ -756,12 +754,7 @@ def dispatch_porcelain_project(
             ) from exc
 
     if handler == "porcelain_show":
-        observer_attempt_id = args.observer_attempt_id
-        task_id = (
-            args.target
-            if observer_attempt_id is not None
-            else _resolve_read_target(cfg, runtime, args.target, allow_interactive=allow_interactive)
-        )
+        task_id = _resolve_read_target(cfg, runtime, args.target, allow_interactive=allow_interactive)
         if args.watch:
             interval = _parse_positive_interval(args.interval)
             try:
@@ -770,9 +763,8 @@ def dispatch_porcelain_project(
                         cfg,
                         task_id,
                         interval_seconds=interval,
-                        follow_retries=bool(getattr(args, "follow_retries", False)) and observer_attempt_id is None,
+                        follow_retries=bool(getattr(args, "follow_retries", False)),
                         details=args.details,
-                        observer_attempt_id=observer_attempt_id,
                         project_line=project_line,
                         on_first_frame_rendered=on_project_presented,
                         stdout=sys.stdout,

@@ -19,7 +19,6 @@ from yaml.nodes import MappingNode
 
 from .runtime.records import validate_gpu_limit, validate_group_name, validate_identifier
 from .runtime.task_env import _check_env_wrapper_smuggling, validate_explicit_env, validate_inherit_mode
-from .task_observation import validate_tmux_override
 
 _ROOT_KEYS = {"group", "defaults", "tasks"}
 _GROUP_KEYS = {"name", "workers"}
@@ -28,7 +27,6 @@ _DEFAULTS_KEYS = {
     "requested_cpus",
     "working_directory",
     "placement",
-    "tmux",
     "live_progress",
     "env",
 }
@@ -45,7 +43,6 @@ _TASK_KEYS = {
     "fallback_machines",
     "offer_after_seconds",
     "depends_on_task_ids",
-    "tmux",
     "live_progress",
     "env",
 }
@@ -173,11 +170,6 @@ def _offer_after(value: Any, path: str) -> int | None:
     if not isinstance(value, int) or isinstance(value, bool) or value < 0:
         raise ValueError(f"{path} must be a non-negative integer or null.")
     return value
-
-
-def _tmux(value: Any, path: str) -> bool | None:
-    """Validate a manifest tmux value without accepting YAML number/string coercion."""
-    return validate_tmux_override(value, path)
 
 
 def _live_progress(value: Any, path: str) -> bool | None:
@@ -514,7 +506,6 @@ def parse_submission_manifest(
     *,
     document: dict[str, Any] | None = None,
     group_name: str | None | object = UNSET,
-    tmux_override: bool | None | object = UNSET,
     live_progress_override: bool | None | object = UNSET,
     requested_gpus: int | None | object = UNSET,
     requested_cpus: int | None | object = UNSET,
@@ -540,7 +531,6 @@ def parse_submission_manifest(
     if not manifest_path.is_absolute():
         manifest_path = invocation_cwd / manifest_path
     manifest_path = manifest_path.resolve()
-    tmux_value = validate_tmux_override(None if tmux_override is UNSET else tmux_override, "tmux_override")
     live_progress_value = _live_progress(
         None if live_progress_override is UNSET else live_progress_override,
         "live_progress_override",
@@ -599,7 +589,6 @@ def parse_submission_manifest(
         defaults, _placement(defaults.get("placement"), "defaults.placement"), "defaults"
     )
     _validate_group_placement(default_placement, "defaults.placement")
-    default_tmux = _tmux(defaults.get("tmux"), "defaults.tmux") if "tmux" in defaults else None
     default_live_progress = None
     if "live_progress" in defaults:
         default_live_progress = _live_progress(defaults["live_progress"], "defaults.live_progress")
@@ -636,20 +625,11 @@ def parse_submission_manifest(
         )
         _validate_group_placement(task_placement, task_path)
         placement = _merge_placement(default_placement, task_placement)
-        task_tmux = _tmux(entry.get("tmux"), f"{task_path}.tmux") if "tmux" in entry else None
         task_live_progress = (
             _live_progress(entry.get("live_progress"), f"{task_path}.live_progress")
             if "live_progress" in entry
             else None
         )
-        if tmux_override is not UNSET:
-            effective_tmux, tmux_source = tmux_value, "cli"
-        elif task_tmux is not None:
-            effective_tmux, tmux_source = task_tmux, "task"
-        elif default_tmux is not None:
-            effective_tmux, tmux_source = default_tmux, "defaults"
-        else:
-            effective_tmux, tmux_source = None, "project_policy"
         if live_progress_value is not None:
             effective_live_progress, live_progress_source = live_progress_value, "cli"
         elif task_live_progress is not None:
@@ -730,7 +710,6 @@ def parse_submission_manifest(
             "requested_cpus": effective_cpus,
             "working_directory": effective_cwd,
             "depends_on_task_ids": dependencies,
-            "tmux_override": effective_tmux,
             "home_machine": effective_home,
             "sharing_mode": placement.get("sharing_mode", "private"),
             "fallback_machines": placement.get("fallback_machines", "group"),
@@ -805,7 +784,6 @@ def parse_submission_manifest(
                 if "offer_after_seconds" in default_placement
                 else "builtin",
                 "depends_on_task_ids": "task" if "depends_on_task_ids" in entry else "builtin",
-                "tmux_override": tmux_source,
                 "live_progress": live_progress_source,
                 "env": env_source,
                 "inherit_env": inherit_source,
@@ -840,7 +818,6 @@ def normalize_command_submission(
     fallback_machines: str | list[str] = "group",
     offer_after_seconds: int | None = None,
     depends_on_task_ids: list[str] | None = None,
-    tmux_override: bool | None = None,
     live_progress_override: bool | None = None,
     env: Mapping[str, str] | None = None,
     inherit_env: str = "auto",
@@ -876,7 +853,6 @@ def normalize_command_submission(
         "fallback_machines": _fallback(fallback_machines, "fallback_machines"),
         "offer_after_seconds": _offer_after(offer_after_seconds, "offer_after_seconds"),
         "depends_on_task_ids": _depends_on(depends_on_task_ids or [], "depends_on_task_ids"),
-        "tmux_override": _tmux(tmux_override, "tmux_override"),
     }
     if live_progress_value is not None:
         item["live_progress"] = live_progress_value
@@ -898,7 +874,6 @@ def normalize_command_submission(
         "fallback_machines": "builtin",
         "offer_after_seconds": "cli" if offer_after_seconds is not None else "builtin",
         "depends_on_task_ids": "cli" if depends_on_task_ids else "builtin",
-        "tmux_override": "cli" if tmux_override is not None else "project_policy",
         "live_progress": "cli" if live_progress_value is not None else "group",
         "env": "cli" if validated_env else "builtin",
         "inherit_env": "cli" if validated_inherit != "auto" else "builtin",
@@ -906,12 +881,11 @@ def normalize_command_submission(
 
 
 def parse_batch_manifest(
-    path: Path, *, group_name: str | None = None, tmux_override: bool | None = None
+    path: Path, *, group_name: str | None = None
 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
     """Compatibility wrapper retaining the programmatic batch-submit API."""
     result = parse_submission_manifest(
         Path(path),
         group_name=group_name if group_name is not None else UNSET,
-        tmux_override=tmux_override if tmux_override is not None else UNSET,
     )
     return list(result.specs), result.workers

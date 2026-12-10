@@ -20,7 +20,6 @@ from qqtools.plugins.qexp.agent.setup import initialize_machine
 from qqtools.plugins.qexp.progress_policy import set_progress_policy
 from qqtools.plugins.qexp.runtime.progress_v3 import _shared_path
 from qqtools.plugins.qexp.runtime.tasks import load_task
-from tests.helpers.qexp.resources import _has_active_unix_socket
 
 pytestmark = [pytest.mark.integration, pytest.mark.machine_lab]
 
@@ -85,7 +84,6 @@ def test_independent_viewers_do_not_control_training_and_exit_on_terminal_by_def
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     checkout_subprocess_env,
-    qexp_resource_scope,
 ) -> None:
     monkeypatch.setenv("QEXP_VISIBLE_GPUS", "0")
     project_root = tmp_path / "project"
@@ -250,16 +248,3 @@ def test_independent_viewers_do_not_control_training_and_exit_on_terminal_by_def
             if agent.poll() is None:
                 agent.kill()
             agent.wait(timeout=5)
-            for socket_path in qexp_resource_scope.tmux_root.rglob("*"):
-                if socket_path.is_socket():
-                    subprocess.run(
-                        ["tmux", "-S", str(socket_path), "kill-server"],
-                        capture_output=True,
-                        timeout=5,
-                        check=False,
-                    )
-            _wait_for(
-                lambda: not _has_active_unix_socket(qexp_resource_scope.tmux_root),
-                "tmux cleanup",
-                timeout=5,
-            )

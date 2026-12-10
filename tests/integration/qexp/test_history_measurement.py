@@ -63,7 +63,6 @@ def test_retained_fixture_preserves_idempotency_and_complete_observation(tmp_pat
         operation = operation_record["submission"]
         context = operation["resolved_context"]
         assert list(plan.task_ids) == context["task_ids"]
-        assert list(plan.tmux_overrides) == [None] * len(context["task_ids"])
         assert (
             operation["resolved_context_digest"]
             == hashlib.sha256(json.dumps(context, sort_keys=True).encode()).hexdigest()

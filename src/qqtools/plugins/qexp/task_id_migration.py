@@ -601,7 +601,7 @@ def migrate(
                 _require_drained_group_mutations(root)
             with report.inspect("maintenance"):
                 list(_terminal_maintenance(cfg, report=report))
-            task_ids, cleanup_ids, retained = _inventory(cfg, validate_submission_observation=True, report=report)
+            task_ids, cleanup_ids, retained = _inventory(cfg, report=report)
             inspect_claims_and_progress(root, report)
             report.require_passed()
             mapping = allocate_rename_map(task_ids, cleanup_ids, retained)
@@ -623,7 +623,7 @@ def migrate(
             if journal.exists() or source.exists():
                 raise ValueError("Interrupted migration is missing its durable rename map")
             if mapping is None:
-                task_ids, cleanup_ids, retained = _inventory(cfg, validate_submission_observation=True)
+                task_ids, cleanup_ids, retained = _inventory(cfg)
                 mapping = allocate_rename_map(task_ids, cleanup_ids, retained)
             atomic_replace(map_path, mapping)
             fsync_directory(work.parent)

@@ -246,34 +246,6 @@ def test_interrupted_cutover_preserves_edges_and_retires_replay_keys(tmp_path, m
         submit(cfg, ["true"], task_id="preview-0")
 
 
-@pytest.mark.parametrize("damage", ["missing_tasks", "wrong_task_id"])
-def test_invalid_submission_observation_rejected_before_capture(tmp_path, monkeypatch, damage):
-    cfg, task, _ = _legacy(tmp_path, monkeypatch)
-    path = submission_path(cfg.shared_root, task.submission_operation_id)
-    operation = read_json(path)
-    metadata = operation["task_observation"]
-    if damage == "missing_tasks":
-        del metadata["tasks"]
-    else:
-        metadata["tasks"][0]["task_id"] = "other"
-    atomic_replace(path, operation)
-    schema = cfg.shared_root / "schema/version.json"
-    original_schema = schema.read_bytes()
-    for dry_run in (True, False):
-        with pytest.raises(ValueError, match="Invalid task_observation") as failure:
-            migration.migrate(
-                cfg.project_root,
-                dry_run=dry_run,
-                exclusive_storage=True,
-                machines_drained=True,
-                machine_runtime_root=cfg.project_root / "local-machine",
-            )
-        assert str(path) in str(failure.value)
-        assert schema.read_bytes() == original_schema
-        assert not (cfg.shared_root / "upgrades/task-id-v140").exists()
-        assert read_json(path) == operation
-
-
 @pytest.mark.parametrize("damage", ["digest", "missing_tasks"])
 def test_resume_rebuild_keeps_invalid_live_progress_disabled(tmp_path, monkeypatch, damage):
     cfg, first, _ = _legacy(tmp_path, monkeypatch)

@@ -252,7 +252,7 @@ def _detailed_help(parser: argparse.ArgumentParser, spec: CommandSpec) -> str:
     example = example_overrides.get(spec.handler, " ".join((parser.prog, *positional, *required_options)))
     if spec.context is ContextKind.REGISTERED_PROJECT or (explicit_project and "--project" not in example):
         example += " --project PATH"
-    is_everyday = spec.handler.startswith("porcelain_") or spec.handler in {"use", "task_attach"}
+    is_everyday = spec.handler.startswith("porcelain_") or spec.handler == "use"
     if is_everyday:
         notes = []
         if spec.handler.startswith("porcelain_notify_") or spec.handler in {"porcelain_gpus", "porcelain_cpus"}:

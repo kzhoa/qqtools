@@ -5,7 +5,6 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 EXPECTED_CI_PREFLIGHT = {
-    "libtmux>=0.62.0",
     "lmdb",
     "prompt_toolkit",
     "pytest",
@@ -34,4 +33,4 @@ def test_dev_preflight_uses_cpu_only_focused_profile() -> None:
     assert 'pip install -e ".[ci-preflight]"' in workflow
     assert 'pip install -e ".[full]"' not in workflow
     assert "pytest-xdist" not in workflow
-    assert "import libtmux, lmdb, prompt_toolkit, sklearn" in workflow
+    assert "import lmdb, prompt_toolkit, sklearn" in workflow

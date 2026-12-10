@@ -15,10 +15,9 @@ CI's initial pip bootstrap still uses pip's own configuration.
 
 The executable entry point uses `env -S` on Linux/macOS. Where shebang execution
 is unavailable, use `uv run --script scripts/dev test` (and likewise for other
-commands). Full preflight requires Linux and the system `tmux` executable, checked
-before tox installs project dependencies. Python `libtmux` is installed through
-the project extras; it does not install tmux. Other platforms may use `test` and
-`env` subject to the dependencies and selected tests supporting their platform.
+commands). Full preflight requires Linux, checked before tox installs project
+dependencies. Other platforms may use `test` and `env` subject to the
+dependencies and selected tests supporting their platform.
 
 ### Clock health for qexp lifecycle tests
 
@@ -114,7 +113,7 @@ in the IDE. IDE dependencies do not control either tox gate.
 ## Shared validation and versions
 
 Local `preflight` and CI `preflight-ci` run `scripts/ci/run_preflight.py`, the sole
-gate manifest. The runner rejects non-3.13 Python and missing Linux/tmux before
+gate manifest. The runner rejects non-3.13 Python and non-Linux hosts before
 running checks. The local entry point also checks prerequisites before tox setup.
 No filtering or skip arguments are accepted by `preflight`.
 

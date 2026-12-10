@@ -220,7 +220,6 @@ def _launch_result(
                 "wrapper_start_time_ticks",
                 "process_group_id",
                 "process_group_start_time_ticks",
-                "tmux_reference",
             )
         )
         or attempt.process.get("local_process_manifest")

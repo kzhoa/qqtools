@@ -23,7 +23,6 @@ PERMITTED_FOR_RUNTIME = frozenset(
         "offline_records",
         "task_list_observation",
         "task_live_progress",
-        "task_observation",
         "upgrade_progress",
     }
 )

@@ -116,9 +116,6 @@ def main() -> None:
             stop_machine_agent(runtime)
         for process in agents:
             process.wait(timeout=5)
-        for path in scope.tmux_root.rglob("*"):
-            if path.is_socket():
-                subprocess.run(["tmux", "-S", str(path), "kill-server"], capture_output=True, timeout=5)
 
 
 if __name__ == "__main__":

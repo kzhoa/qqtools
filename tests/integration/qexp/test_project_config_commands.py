@@ -51,9 +51,9 @@ def test_config_mutation_distinguishes_changed_from_no_change(tmp_path: Path) ->
 
 def test_config_no_op_detection_never_bypasses_type_validation(tmp_path: Path) -> None:
     cfg = _cfg(tmp_path)
-    set_config("tmux", cfg=cfg, runtime=object(), values={"enabled": True})
+    set_config("progress", cfg=cfg, runtime=object(), values={"interval_seconds": 45})
 
-    with pytest.raises(ValueError, match="boolean"):
-        set_config("tmux", cfg=cfg, runtime=object(), values={"enabled": 1})
+    with pytest.raises(ValueError, match="int or float"):
+        set_config("progress", cfg=cfg, runtime=object(), values={"interval_seconds": True})
     with pytest.raises(ValueError, match="integer"):
         set_config("lease", cfg=cfg, runtime=object(), values={"ttl_seconds": 120.0})

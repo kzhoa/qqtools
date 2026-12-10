@@ -4,7 +4,6 @@ import json
 import os
 import select
 import signal
-import socket
 import subprocess
 import sys
 import time
@@ -35,18 +34,6 @@ def test_integration_fixture_does_not_inherit_a_tmux_server():
     assert "TMUX_PANE" not in os.environ
 
 
-def test_resource_scope_derives_tmux_root_from_selected_test_base(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    selected_base = tmp_path / "fallback-test-base"
-    monkeypatch.setenv("QQTOOLS_TEST_TMUX_BASE", str(selected_base))
-
-    scope = TestResourceScope.create(tmp_path / "resources", "tmux-fallback")
-
-    assert scope.tmux_root.parent == selected_base
-
-
 def test_resource_scope_records_test_owned_resources_and_cleanup_diagnostics(
     qexp_resource_scope: TestResourceScope,
 ) -> None:
@@ -75,21 +62,6 @@ def test_resource_scope_ignores_runtime_diagnostics(
     runtime_diagnostic.write_text('{"scheduler_diagnostic": {}}', encoding="utf-8")
 
     assert TestResourceScope.cleanup_violations(qexp_resource_scope.root) == []
-
-
-def test_resource_scope_reports_an_active_test_owned_tmux_socket(
-    qexp_resource_scope: TestResourceScope,
-) -> None:
-    server = socket.socket(socket.AF_UNIX)
-    try:
-        server.bind(str(qexp_resource_scope.tmux_socket))
-        server.listen()
-        assert any(
-            "tmux socket remains active" in violation
-            for violation in TestResourceScope.cleanup_violations(qexp_resource_scope.root)
-        )
-    finally:
-        server.close()
 
 
 def test_machine_participants_use_distinct_frozen_authority_roots(tmp_path: Path) -> None:

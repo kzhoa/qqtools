@@ -178,7 +178,6 @@ def test_task_show_renders_elapsed_and_task_watch_renders_state() -> None:
         ],
         "dependency_gate": {},
         "progress": {},
-        "observation": {"tmux_override": "inherit"},
     }
     show_text = render(CliOutput(OutputKind.TASK_SHOW, finished_payload), "human")
     assert "Elapsed: 4m 10s" in show_text

@@ -168,7 +168,6 @@ def exercise(
     environment = {
         **os.environ,
         "TMPDIR": str(root),
-        "TMUX_TMPDIR": str(root),
         "QEXP_LOG_PUBLICATION_ROOT": str(root / "grants"),
     }
     project = root / "project"
@@ -358,15 +357,13 @@ sys.exit(main(sys.argv[1:]))
             }
             if post_bridge is not None:
                 post_tmp = root / "post-bridge-tmp"
-                post_tmux = root / "post-bridge-tmux"
                 post_home = root / "post-bridge-home"
                 post_xdg = root / "post-bridge-xdg"
-                for directory in (post_tmp, post_tmux, post_home, post_xdg):
+                for directory in (post_tmp, post_home, post_xdg):
                     directory.mkdir(mode=0o700)
                 post_environment = {
                     **environment,
                     "TMPDIR": str(post_tmp),
-                    "TMUX_TMPDIR": str(post_tmux),
                     "HOME": str(post_home),
                     "XDG_CACHE_HOME": str(post_xdg / "cache"),
                     "XDG_CONFIG_HOME": str(post_xdg / "config"),
@@ -595,7 +592,7 @@ def exercise_live_rollout(source: Path, candidate: Path, root: Path, *, post_bri
     """Preserve the source runner, child and Attempt across a real machine-agent restart."""
     machine = root / "machine"
     project = root / "project"
-    env = {**os.environ, "TMPDIR": str(root), "TMUX_TMPDIR": str(root)}
+    env = {**os.environ, "TMPDIR": str(root)}
     if post_bridge is not None:
         env.pop("PYTHONHOME", None)
         env.pop("PYTHONPATH", None)
@@ -606,7 +603,7 @@ def exercise_live_rollout(source: Path, candidate: Path, root: Path, *, post_bri
     peer = root / "peer"
     peer_temp = root / "peer-tmp"
     peer_temp.mkdir()
-    peer_env = {**env, "TMPDIR": str(peer_temp), "TMUX_TMPDIR": str(peer_temp)}
+    peer_env = {**env, "TMPDIR": str(peer_temp)}
 
     def command(binary, *args, runtime=machine):
         result = subprocess.run(
@@ -689,7 +686,6 @@ print('legacy runner finished', flush=True)
             "submit",
             "--gpus",
             "1",
-            "--no-tmux",
             "--no-activate",
             "--format=json",
             "--",

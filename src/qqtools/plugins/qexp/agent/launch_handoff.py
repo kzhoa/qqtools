@@ -1,4 +1,4 @@
-"""Machine-local runner launch handoff polling and observer provisioning."""
+"""Machine-local runner launch handoff polling."""
 
 from __future__ import annotations
 
@@ -19,7 +19,6 @@ from ..executor import (
     launch_failure_handle,
 )
 from ..launch_policy import validate_launch_handoff_timeout_seconds
-from ..observer_provisioning import submit_observer_job
 from ..runtime.paths import local_paths
 from ..runtime.resources.reservations import ReservationIdentity, reservation_snapshot
 from ..runtime.work_budget import diagnostic_increment, diagnostic_span
@@ -65,74 +64,6 @@ def _launch_intent_exists(path: Path) -> bool:
     except FileNotFoundError:
         return False
     return True
-
-
-def _queue_observer_provisioning(
-    executor: Executor,
-    pending: _PendingLaunchHandoff,
-) -> bool:
-    """Queue observer creation while keeping dispatch poll non-blocking."""
-    handle = pending.handle
-    if handle is None:
-        return False
-    provision = getattr(executor, "provision_observer", None)
-    if callable(provision):
-        try:
-            provision(pending.cfg, pending.task_id, pending.attempt_id, handle)
-        except Exception as exc:
-            append_launch_failure_diagnostic(pending.cfg, pending.task_id, pending.attempt_id, exc)
-        return True
-
-    attach = getattr(executor, "attach_observer", None)
-    if not callable(attach):
-        return False
-    key = (str(pending.cfg.shared_root), pending.task_id, pending.attempt_id)
-
-    def attach_later() -> None:
-        try:
-            attach(pending.cfg, pending.task_id, pending.attempt_id, handle)
-        except Exception as exc:
-            append_launch_failure_diagnostic(pending.cfg, pending.task_id, pending.attempt_id, exc)
-
-    try:
-        accepted = submit_observer_job(key, attach_later)
-    except Exception as exc:
-        append_launch_failure_diagnostic(pending.cfg, pending.task_id, pending.attempt_id, exc)
-        return False
-    if not accepted:
-        append_launch_failure_diagnostic(
-            pending.cfg,
-            pending.task_id,
-            pending.attempt_id,
-            RuntimeError("bounded observer provisioning worker is occupied"),
-        )
-    return accepted
-
-
-def _queue_isolated_observer_provisioning(executor: Executor, pending: _PendingLaunchHandoff) -> bool:
-    """Queue observer work without any controller-side Project diagnostics."""
-    handle = pending.handle
-    attach = getattr(executor, "attach_observer", None)
-    if handle is None or not callable(attach):
-        return False
-    key = (str(pending.cfg.shared_root), pending.task_id, pending.attempt_id)
-
-    def attach_later() -> None:
-        try:
-            attach(pending.cfg, pending.task_id, pending.attempt_id, handle)
-        except Exception:
-            # Observer creation is optional. Its Project-side diagnostics must
-            # never fall back into the machine controller thread.
-            pass
-
-    try:
-        accepted = submit_observer_job(key, attach_later)
-    except Exception:
-        diagnostic_increment("scheduler.isolated.observer_queue_unavailable")
-        return False
-    if not accepted:
-        diagnostic_increment("scheduler.isolated.observer_queue_busy")
-    return accepted
 
 
 class _LaunchHandoffBatch:
@@ -345,7 +276,6 @@ class _LaunchHandoffBatch:
                     self._defer_retry(pending, now)
                     continue
                 if is_published:
-                    _queue_isolated_observer_provisioning(self._executor, pending)
                     self._remove(pending)
                     continue
                 if now < pending.deadline:
@@ -371,7 +301,6 @@ class _LaunchHandoffBatch:
                         self._defer_retry(pending, now)
                         continue
                     if is_published:
-                        _queue_isolated_observer_provisioning(self._executor, pending)
                         self._remove(pending)
                         continue
                     if self._retry_isolated_launch_after_exit(pending):
@@ -406,7 +335,6 @@ class _LaunchHandoffBatch:
                 self._defer_retry(pending, now)
                 continue
             if published:
-                _queue_observer_provisioning(self._executor, pending)
                 self._remove(pending)
                 continue
 

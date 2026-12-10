@@ -428,11 +428,9 @@ It is local-first:
   Attempt stdout/stderr logs are shared for cross-machine inspection
 
 qexp launches each runner directly from the local agent with an explicit working directory and
-the agent's current environment. A project may optionally create a non-authoritative `tmux`
-Attempt-log observer after the runner accepts the durable handoff; this observation policy is
-disabled by default. Execution does not depend on `tmux` or interactive-shell readiness. The
-runner, shared log, `show --watch`, and `logs --follow` retain the same lifecycle
-semantics when windows are disabled or unavailable.
+the agent's current environment. Execution does not depend on interactive-shell readiness;
+`show --watch` and `logs --follow` provide continuous read-only observation over shared truth
+and Attempt logs.
 
 It may optionally cooperate across machines:
 
@@ -647,7 +645,7 @@ Attempt owns:
 - assigned machine and GPU IDs
 - claim and fencing token
 - lease timestamps
-- PID, process group, optional tmux reference, and log references
+- PID, process group, and log references
 - start and finish timestamps
 - exit code, signal, and terminal reason
 
@@ -685,7 +683,7 @@ It owns:
 - machine identity
 - local agent lifecycle
 - local qexp GPU reservations
-- local process namespace and optional tmux-managed interactive sessions
+- local process namespace
 - machine heartbeat and snapshots
 
 A Machine may be the home machine for one Task and a fallback worker for another Task. For a
@@ -712,7 +710,7 @@ It persists both:
 ### 6.6 MachineRuntime and Machine Agent
 
 `MachineRuntime` is the disposable, machine-local resource authority for one qexp Machine.
-It owns the unified visible GPU reservation set, process and tmux supervision, local recovery
+It owns the unified visible GPU reservation set, process supervision, local recovery
 evidence, machine scheduler lock, project registry, and cross-project scheduling cursor. It is
 not a project control plane: each bound project's `.qexp` remains authoritative for its Tasks,
 Groups, Attempts, claims, leases, fencing tokens, logs, and terminal transitions.
@@ -1624,7 +1622,7 @@ The submission-owned option matrix is:
 | `--only KEY_GLOB`, `--deps fail\|include\|ignore` | Rejected | Supported (`--deps` requires `--only`, default `fail`) |
 | `--gpus N`, `--cpus N`, `--home-machine NAME`, `--cwd PATH` | Task values | Override every Task |
 | `--sharing`, `--offer-after` | Supported | Rejected; use manifest placement |
-| `--tmux`, `--no-tmux`, `--no-activate`, `--dry-run` | Supported | Supported |
+| `--no-activate`, `--dry-run` | Supported | Supported |
 | `--format human|json`, `--quiet` | Supported | Supported |
 
 `--quiet --format json` and `--quiet --dry-run` are invalid. Unknown options, unknown manifest
@@ -1637,7 +1635,7 @@ compare a supplied key but never reserves it.
 `submit --file` adds list input, manifest-default inheritance, whole-input validation, and atomic
 multi-Task commit. It does not create a different Task type or lifecycle. `group.name` supplies a
 manifest Group selector and explicit `--group` takes precedence. Supported file-wide overrides are
-`--gpus`, `--cpus`, `--home-machine`, `--cwd`, and `--tmux|--no-tmux`; each applies to every Task.
+`--gpus`, `--cpus`, `--home-machine`, and `--cwd`; each applies to every Task.
 The field precedence is explicit CLI, Task, manifest defaults, applicable Project policy, then the
 built-in default. An omitted CLI value never overwrites a manifest value.
 
@@ -1654,11 +1652,6 @@ submission allocates new ones. Both CLI commands reject `--task-id` and manifest
 Rules:
 
 - a one-Task manifest has the same transactional guarantees as command input
-- manifest `tasks[].tmux` and `defaults.tmux` accept only booleans or null; an explicit invocation
-  `--tmux`/`--no-tmux` wins every Task, then a Task boolean, then the manifest default; null or
-  omission continues to the next level
-- the normalized choice is stored as a durable per-Task override; it does not update Group
-  defaults, existing Tasks, or later independent submissions to the same Group
 - the command validates the complete input before commit
 - dependency validation overlays the complete submitted Task set on current truth and follows the
   dependency graph reachable from those candidates by exact Task ID; candidate references retain
@@ -1735,7 +1728,7 @@ and avoid a duplicate submission, then supplies the scoped follow-up. With
 Manifest omission is distinct from explicit null. Null optional mappings (`group`, `defaults`,
 `placement`, `placement.sharing`, and `placement.sharing.offer`) behave as omitted mappings.
 `group.name`, `group.workers`, and `name` use their documented unspecified behavior;
-`tmux` inherits; `requested_cpus` clears an inherited CPU request; and
+`requested_cpus` clears an inherited CPU request; and
 `placement.sharing.offer.after_seconds` clears an inherited delay. Null command, GPU count,
 working directory, home, sharing mode, fallback list, dependency list, or `tasks` is invalid.
 An explicitly empty worker declaration is not omission and must still satisfy placement.
@@ -1930,9 +1923,6 @@ Human output distinguishes pending execution, no accepted report, an available s
 and an evidenced unavailable observation. Available timestamps show both absolute UTC time
 and relative age. JSON preserves the legacy `available|unavailable` status while adding the
 richer observation state and bounded reason. Retry never displays an older Attempt's report.
-The same response reports the stored tmux observer override as `enabled`, `disabled`, or
-`inherit`. This is a prospective choice for later observer decisions, not evidence that a window
-exists; Attempt references remain the source of live window evidence.
 
 Finite structured commands collect one canonical result before selecting JSON or human
 presentation. JSON serializes that result without presentation wrappers. Human rendering may
@@ -1960,11 +1950,6 @@ Attempt changes and replaced or truncated log files are announced as stream boun
 lost before a viewer can read them are not recoverable. `logs --follow --tail N` applies the
 tail limit to every new Attempt or file generation, while finite `logs` remains the complete
 read available after publication has settled.
-
-Tmux observer reuse is identified by authoritative stable Project ID, Task ID, and Attempt ID.
-An untagged legacy window or a window from another Project is ineligible for reuse and remains
-untouched. Newly created live-progress and log-only windows retain their canonical Project directory
-in a viewer-local persistent title; qexp does not change session-global tmux status settings.
 
 A selected nonterminal Attempt may wait for its log to appear. Permission failures, malformed
 references, and non-file targets stop the viewer with an observation error. Other temporary
@@ -2046,15 +2031,11 @@ block only on new data or a Task/observation-state transition. Finite redirected
 human output and JSON contain no cursor controls. Frames are bounded to the
 viewport, sanitize producer text, disclose omitted rows, handle resize, and
 restore terminal styling on exit. A renderer failure ends or degrades only the
-viewer. `qexp attach TASK` creates or joins a tmux viewer read-only without
-detaching other clients. Multiple authorized SSH clients share one pane and do
-not create extra collectors or accelerate publication. Different Unix accounts
-need separately configured tmux authorization.
+viewer.
 
 Acceptance requires command and manifest precedence, idempotent frozen choices,
 Group set/read races, unavailable policy fallback, finite/detail/watch and JSON
-parity, no-Rich and no-cursor rendering, truthful stale/terminal states, two
-concurrent tmux clients, viewer kill/stop/recreation, and unchanged training
+parity, no-Rich and no-cursor rendering, truthful stale/terminal states, and unchanged training
 identity, outcome, and FDs under observer faults. A selected observer may lose
 snapshots but must never hold training waiting for its reader or renderer.
 
@@ -2291,14 +2272,12 @@ registration starts a long-lived process.
 Only the owning machine agent may:
 
 - start or signal its processes
-- operate its local launch backend, including tmux sessions when present
+- operate its local launch backend
 - manage its local GPU reservations
 - confirm local process termination
 
-Detached runner execution is the execution path. Project-controlled `tmux` windows are optional,
-read-only log observers and are disabled by default. Disabling or closing one does not change the
-runner, process group, reservation, or Task lifecycle. The continuous Task and log commands are
-the ordinary observation path when no window is requested.
+Detached runner execution is the execution path. The continuous Task and log commands are
+the ordinary observation path.
 
 Cross-machine commands write shared intent and wait for acknowledgements. They do not
 directly operate remote PIDs.
@@ -2477,16 +2456,6 @@ Runner launch resolves `task_env` synchronously after launch intent (failing clo
 exit `78`), resolves `argv[0]` against the resolved child `PATH` (exiting `127` if missing), and
 injects read-only `QEXP_TASK_ID`, `QEXP_GROUP_NAME` (`""` if ungrouped), and `QEXP_ATTEMPT_NUMBER`.
 
-The project tmux policy defaults to disabled and applies only to future observer decisions.
-`run --tmux|--no-tmux` supplies a Task override. For file mode, the invocation switch wins
-every Task, then a per-Task manifest value, then `defaults.tmux`, then project policy,
-then the built-in disabled value. Explicit overrides survive retries; inherited Tasks sample the
-then-current project policy for each new observer decision. Policy changes never remove existing
-windows or create one for already-running work. Participating agents must be upgraded before the
-policy is enforced across every owning machine; a config write alone is not fleet rollout proof.
-An enabled decision still treats missing `tmux`/`libtmux` or window-creation failure as an
-observation diagnostic and never as a training failure.
-
 The launch-handoff policy defaults to 10 seconds and accepts finite values from 1 through
 300 seconds. It applies to subsequent launch and retry Attempts and is frozen when the local
 runner is initiated. The budget covers durable publication of the runner's launch intent; it
@@ -2496,7 +2465,7 @@ retains the reservation for recovery. Machine-agent scheduling remains available
 while handoffs are pending; pending Attempts keep their reservations until confirmation or fenced
 compensation.
 
-`project config show`, `project config set`, and `project config reset` accept the `lease`, `progress`, `tmux`, and
+`project config show`, `project config set`, and `project config reset` accept the `lease`, `progress`, and
 `launch-handoff` sections. Unqualified `project config show` reports those sections and the Project's
 notification policy independently. One malformed section makes the aggregate incomplete.
 `agent config show` and `agent config set` operate on the MachineRuntime. Notifications have one
@@ -2530,7 +2499,6 @@ they never rewrite policies frozen into existing Attempts.
 - `qexp admin attempts TASK_ID [--limit N] [--cursor TOKEN]`
 - `qexp admin attempts TASK_ID NUMBER`
 - `qexp admin log TASK_ID [--offset N] [--bytes N] [--attempt NUMBER]`
-- `qexp attach TASK_ID`
 - `qexp task dependencies show TASK_ID`
 - `qexp task dependencies add TASK_ID --depends-on TASK_ID...`
 - `qexp task dependencies remove TASK_ID --depends-on TASK_ID...`
@@ -2540,9 +2508,7 @@ they never rewrite policies frozen into existing Attempts.
 `logs --follow` are raw application-byte streams: stdout is reserved for application bytes,
 while qexp diagnostics and stream boundaries use stderr. They do not provide JSON wrapping.
 Implicit Project selection is reported once on stderr before log reading or following begins;
-Attempt changes, retry following, and file replacement do not repeat it. `attach` reports the
-caller's implicit source before tmux entry, while the shared viewer retains Project identity without
-inheriting caller-specific provenance.
+Attempt changes, retry following, and file replacement do not repeat it.
 
 `qexp task list --format=json` returns stable Task summary records. In addition to identity,
 placement, phase, claim, and GPU fields, each record includes `depends_on_task_ids`,
@@ -2776,9 +2742,8 @@ validation-failed and admission-blocked states retain precedence and next action
 - [ ] Machine runtime loss cannot assert process termination or cause automatic retry.
 - [ ] Elapsed time never revokes a launch-authorized Attempt, authorizes a signal, or releases its
       reservation; returning supervision retains the same Attempt and fencing token.
-- [ ] Agent stop/crash leaves an authorized runner and guardian process group alive, and leaves
-  any existing optional tmux observer untouched; restart reconciles the same Attempt and never
-  launches a successor or replays an observer attachment decision.
+- [ ] Agent stop/crash leaves an authorized runner and guardian process group alive;
+  restart reconciles the same Attempt and never launches a successor.
 - [ ] Offline runner exit evidence records Task and Attempt identity and converges on restart
   within the declared 15-second healthy-host budget; mismatched evidence is retained and diagnosed.
 - [ ] Terminal evidence is retained until claim archival and reservation accounting are durable,
@@ -2809,8 +2774,7 @@ validation-failed and admission-blocked states retain precedence and next action
   structured single-resource observation verb, `logs` is the specialized application-log byte
   stream, and there is no parallel `inspect` spelling.
 - [ ] The read-only top-level watch and log viewers exit cleanly on terminal state by default
-      and support `--follow-retries` to wait for later retries. An Attempt-bound tmux viewer ends
-      when its selected Attempt changes.
+      and support `--follow-retries` to wait for later retries.
 - [ ] Attempt and Submission Operation remain diagnostic internals without top-level daily CLI
       resource trees; bounded Task-scoped Attempt reads expose the supported inspection surface.
 - [ ] Every CLI leaf is classified as finite, raw, continuous, or compatibility diagnostic;
@@ -3107,7 +3071,7 @@ rebind, resume, confirmation and agent startup commands.
 Surface rules, target/option grammar, and human-output contracts
 are governed by [`qexp_cli_design.md`](qexp_cli_design.md).
 
-`qexp` exposes one canonical command tree organized into Everyday commands (`ps`, `history`, `run`, `show`, `why`, `logs`, `attach`, `cancel`, `retry`, `wait`, `gpus`, `cpus`, `notify`, `use`, `up`, `down`, `doctor`), Management resources (`project`, `agent`, `task`, `group`, `machine`), and single-word `admin` diagnostics/recovery commands (`check`, `repair`, `clean`, `binding`, `ready`, `operation`, `log`, `attempts`, `retire`, `rebind`, `unstick`, `upgrade`, `migrate`). Bare `qexp` prints grouped help split across Everyday, Management, and Admin & Recovery commands without side effects. Common aliases are command-local: `--json` is equivalent to `--format json`, `-p` aliases `--project`, `-q` aliases `--quiet` where submission or `retry` supports quiet IDs, `-y` aliases `--yes` on confirming mutations and initialization, and `-w` aliases `--watch` on `ps` and `show`. Raw/continuous commands (`logs`, `show --watch`, `ps --watch`, `agent run`) reject both `--format` and `--json` before performing domain work, while redirected log output preserves application bytes verbatim including non-UTF-8 sequences.
+`qexp` exposes one canonical command tree organized into Everyday commands (`ps`, `history`, `run`, `show`, `why`, `logs`, `cancel`, `retry`, `wait`, `gpus`, `cpus`, `notify`, `use`, `up`, `down`, `doctor`), Management resources (`project`, `agent`, `task`, `group`, `machine`), and single-word `admin` diagnostics/recovery commands (`check`, `repair`, `clean`, `binding`, `ready`, `operation`, `log`, `attempts`, `retire`, `rebind`, `unstick`, `upgrade`, `migrate`). Bare `qexp` prints grouped help split across Everyday, Management, and Admin & Recovery commands without side effects. Common aliases are command-local: `--json` is equivalent to `--format json`, `-p` aliases `--project`, `-q` aliases `--quiet` where submission or `retry` supports quiet IDs, `-y` aliases `--yes` on confirming mutations and initialization, and `-w` aliases `--watch` on `ps` and `show`. Raw/continuous commands (`logs`, `show --watch`, `ps --watch`, `agent run`) reject both `--format` and `--json` before performing domain work, while redirected log output preserves application bytes verbatim including non-UTF-8 sequences.
 
 After a freshly committed `run` (never on `--dry-run`, failed
 submissions, or idempotent key replays), `qexp` serializes and atomically records

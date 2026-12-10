@@ -8,7 +8,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from ..task_observation import validate_tmux_override
 from .attempt_logs import require_log_admission, submission_log_admission
 from .availability import remove_deadline_index, sync_deadline_index
 from .dependencies import resolve_affected_dependency_locks, validate_group_dependencies
@@ -66,7 +65,6 @@ from .submission_plan import (
     _validate_placement_against_workers,
     decode_submission_plan,
     encode_submission_plan,
-    legacy_submission_request_digest,
     normalize_submission_request,
     prepare_submission_plan,
     semantic_digest,
@@ -295,13 +293,11 @@ def preview_specs(
                 submission = operation["submission"]
                 existing_digest = submission["raw_request_digest"]
                 if existing_digest != request.raw_request_digest:
-                    legacy = legacy_submission_request_digest(request)
-                    if existing_digest != legacy:
-                        raise IdempotencyConflict(
-                            "idempotency key was already used with different semantic input.",
-                            operation_id=operation_id,
-                            idempotency_key=idempotency_key,
-                        )
+                    raise IdempotencyConflict(
+                        "idempotency key was already used with different semantic input.",
+                        operation_id=operation_id,
+                        idempotency_key=idempotency_key,
+                    )
                 frozen_plan = decode_submission_plan(operation)
                 operation_state = submission.get("state")
             except IdempotencyConflict:
@@ -340,7 +336,6 @@ def preview_specs(
             item["depends_on_keys"] = list(raw["depends_on_keys"])
             item["depends_on_task_ids"] = list(raw.get("depends_on_task_ids", ()))
         item["input_index"] = index
-        item["tmux_override"] = plan.tmux_overrides[index]
         raw_env = raw.get("env")
         if isinstance(raw_env, Mapping) and raw_env:
             item["env_keys"] = sorted(raw_env)
@@ -1457,26 +1452,13 @@ def submit_specs(
                 raise RuntimeError("persisted idempotency_key does not match requested key.")
             if "raw_request_digest" not in submission:
                 raise RuntimeError("persisted submission raw_request_digest is missing.")
-            requested_overrides = tuple(validate_tmux_override(item.get("tmux_override")) for item in request.specs)
-            digest_matches = submission["raw_request_digest"] == raw_digest
-            legacy_inherit_replay = (
-                "task_observation" not in operation
-                and all(item is None for item in requested_overrides)
-                and submission["raw_request_digest"] == legacy_submission_request_digest(request)
-            )
-            if not digest_matches and not legacy_inherit_replay:
+            if submission["raw_request_digest"] != raw_digest:
                 raise IdempotencyConflict(
                     "idempotency key was already used with different semantic input.",
                     operation_id=mapped_operation_id,
                     idempotency_key=key,
                 )
             plan = decode_submission_plan(operation)
-            if requested_overrides != plan.tmux_overrides:
-                raise IdempotencyConflict(
-                    "submission task observation metadata does not match the requested override.",
-                    operation_id=mapped_operation_id,
-                    idempotency_key=key,
-                )
             if submission.get("state") not in {"committed", "aborted"}:
                 if plan.target_group:
                     require_activity_writer(cfg.shared_root)

@@ -9,14 +9,10 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
-import socket
-import stat
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
-TEST_TMUX_BASE_ENV = "QQTOOLS_TEST_TMUX_BASE"
 TEST_SOURCE_ROOT_ENV = "QQTOOLS_TEST_SOURCE_ROOT"
 
 
@@ -40,8 +36,6 @@ class TestResourceScope:
     authority_root: Path
     home_root: Path
     xdg_root: Path
-    tmux_root: Path
-    tmux_socket: Path
     resource_ledger_root: Path
     diagnostics_root: Path
 
@@ -55,9 +49,6 @@ class TestResourceScope:
         authority_root = local_temp_root / "authority"
         home_root = root / "home"
         xdg_root = root / "xdg"
-        tmux_base = Path(os.environ.get(TEST_TMUX_BASE_ENV, base_root))
-        tmux_root = tmux_base / f"qqtools-tmux-{uuid.uuid4().hex[:12]}"
-        tmux_socket = tmux_root / "server.sock"
         resource_ledger_root = root / "resource-ledger"
         diagnostics_root = root / "diagnostics"
         for path in (
@@ -67,12 +58,11 @@ class TestResourceScope:
             authority_root,
             home_root,
             xdg_root,
-            tmux_root,
             resource_ledger_root,
             diagnostics_root,
         ):
             path.mkdir(parents=True, exist_ok=True)
-        scope = cls(
+        return cls(
             run_id=run_id,
             root=root,
             runtime_root=runtime_root,
@@ -81,19 +71,13 @@ class TestResourceScope:
             authority_root=authority_root,
             home_root=home_root,
             xdg_root=xdg_root,
-            tmux_root=tmux_root,
-            tmux_socket=tmux_socket,
             resource_ledger_root=resource_ledger_root,
             diagnostics_root=diagnostics_root,
         )
-        scope.record_resource("tmux-root", {"path": str(tmux_root)})
-        return scope
 
     def child_environment(self, base: dict[str, str] | None = None) -> dict[str, str]:
         """Build an environment frozen before a participant imports qexp."""
         environment = dict(os.environ if base is None else base)
-        # tmux prefers an inherited server socket over TMUX_TMPDIR. A participant
-        # must never attach to the developer's server or inherit its environment.
         environment.pop("TMUX", None)
         environment.pop("TMUX_PANE", None)
         source_root = environment.get(TEST_SOURCE_ROOT_ENV)
@@ -109,7 +93,6 @@ class TestResourceScope:
                 "XDG_CACHE_HOME": str(self.xdg_root / "cache"),
                 "XDG_CONFIG_HOME": str(self.xdg_root / "config"),
                 "XDG_DATA_HOME": str(self.xdg_root / "data"),
-                "TMUX_TMPDIR": str(self.tmux_socket.parent),
                 "QEXP_MACHINE_RUNTIME_ROOT": str(self.runtime_root),
             }
         )
@@ -161,14 +144,6 @@ class TestResourceScope:
                 violations.append(f"invalid resource ledger {ledger_path}: {exc}")
                 continue
             if kind != "participant":
-                if kind == "tmux-root":
-                    tmux_root = identity.get("path") if isinstance(identity, dict) else None
-                    if not isinstance(tmux_root, str):
-                        violations.append(f"tmux root ledger has invalid path: {ledger_path}")
-                    elif _has_active_unix_socket(Path(tmux_root)):
-                        violations.append(f"test-owned tmux socket remains active: {tmux_root}")
-                    else:
-                        shutil.rmtree(tmux_root, ignore_errors=True)
                 continue
             pid = identity.get("pid") if isinstance(identity, dict) else None
             pgid = identity.get("process_group_id") if isinstance(identity, dict) else None
@@ -211,20 +186,3 @@ def _is_process_group_alive(process_group_id: int) -> bool:
     except PermissionError:
         return True
     return True
-
-
-def _has_active_unix_socket(root: Path) -> bool:
-    for path in root.rglob("*"):
-        try:
-            if not stat.S_ISSOCK(path.stat().st_mode):
-                continue
-        except FileNotFoundError:
-            continue
-        with socket.socket(socket.AF_UNIX) as client:
-            client.settimeout(0.1)
-            try:
-                client.connect(str(path))
-            except OSError:
-                continue
-        return True
-    return False

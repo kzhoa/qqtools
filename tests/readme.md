@@ -48,7 +48,7 @@ python -m tests.helpers.qexp.authority_reports /tmp/qexp-startup.json
 ```
 
 Profiling lives in `tests/helpers/qexp/`; production entrypoints have no profiling
-switches. It observes agent imports, tmux window creation and command sending,
+switches. It observes agent imports,
 shell/Python entry, runner imports, authority-lock acquisition, and intent publication.
 The startup wrapper invokes the real runner with unchanged arguments and deadlines.
 Agent file-write observations include nested fsync counts and elapsed time. They do

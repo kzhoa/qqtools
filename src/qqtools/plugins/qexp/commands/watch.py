@@ -29,7 +29,6 @@ def watch_task(
     interval_seconds: int | float = 2,
     details: bool = False,
     follow_retries: bool = False,
-    observer_attempt_id: str | None = None,
     project_line: str | None = None,
     on_first_frame_rendered: Callable[[], None] | None = None,
     stdout: TextIO = sys.stdout,
@@ -41,7 +40,6 @@ def watch_task(
         return 0
     active_stderr = sys.stderr if stderr is None else stderr
     renderer = WatchRenderer(stdout=stdout, stderr=active_stderr)
-    seen_observer_attempt = False
     has_rendered_frame = False
     observation_failures = 0
     wait_notice_key: tuple[Any, ...] | None = None
@@ -73,14 +71,6 @@ def watch_task(
     try:
         while True:
             payload = inspect_watch_task()
-            if observer_attempt_id is not None:
-                selected = payload.get("selected_attempt")
-                selected_id = selected.get("attempt_id") if isinstance(selected, dict) else None
-                if selected_id is not None and selected_id != observer_attempt_id:
-                    return 0
-                if selected_id is None and seen_observer_attempt:
-                    return 0
-                seen_observer_attempt |= selected_id == observer_attempt_id
             presentation: dict[str, object] = {"details": details} if details else {}
             if project_line is not None:
                 presentation["project_line"] = project_line

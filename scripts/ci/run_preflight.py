@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import argparse
 import os
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -116,8 +115,6 @@ def check_prerequisites() -> str | None:
         )
     if sys.platform != "linux":
         return "Preflight requires Linux for the real-process lifecycle gate. Use a Linux development host."
-    if shutil.which("tmux") is None:
-        return "Preflight requires tmux. Install tmux with your system package manager, then rerun ./scripts/dev preflight."
     return None
 
 

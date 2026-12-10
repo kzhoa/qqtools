@@ -149,7 +149,6 @@ def test_equal_common_duplicates_normalize_and_conflicting_duplicates_fail(tmp_p
     [
         ("lease", ["--ttl", "90"]),
         ("progress", ["--interval", "45"]),
-        ("tmux", ["--enabled"]),
         ("launch-handoff", ["--timeout", "20"]),
     ],
 )

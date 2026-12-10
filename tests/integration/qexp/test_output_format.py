@@ -126,42 +126,6 @@ def test_progress_policy_cli_reports_default_and_configured_value(tmp_path: Path
     assert "Applies to: new_launches" in human
 
 
-def test_tmux_policy_cli_reports_project_default_and_configured_value_without_activation(
-    tmp_path: Path, monkeypatch, capsys
-):
-    cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
-    base = _base_args(cfg)
-    activations = []
-    monkeypatch.setattr(
-        "qqtools.plugins.qexp.cli.project_handlers.ensure_local_agent_active",
-        lambda *_args, **_kwargs: activations.append(True),
-    )
-
-    assert main([*base, "project", "config", "show", "tmux", "--format=json"]) == 0
-    shown = json.loads(capsys.readouterr().out)
-    assert shown["values"] == {
-        "enabled": False,
-        "source": "default",
-        "applies_to": "new_observer_decisions",
-    }
-    assert not (cfg.shared_root / "tmux-policy.json").exists()
-
-    assert main([*base, "project", "config", "set", "tmux", "--enabled", "--format=json"]) == 0
-    configured = json.loads(capsys.readouterr().out)
-    assert configured["values"] == {
-        "enabled": True,
-        "source": "configured",
-        "applies_to": "new_observer_decisions",
-    }
-    assert main([*base, "project", "config", "show", "tmux"]) == 0
-    human = capsys.readouterr().out.lower()
-    assert "enabled" in human
-    assert "configured" in human
-    assert "project" in human
-    assert "new_observer_decisions" in human
-    assert activations == []
-
-
 def test_progress_policy_cli_accepts_large_finite_interval(tmp_path: Path, capsys):
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
     assert (

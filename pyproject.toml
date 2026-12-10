@@ -19,7 +19,7 @@ data = ["matplotlib", "pandas"]
 # optionally required by standard distribution
 std = ["lmdb", "tqdm", "requests"]
 plugins = ["rich", "scikit-learn", "prompt_toolkit"]
-exp = ["libtmux>=0.62.0", "psutil", "nvidia-ml-py"]
+exp = ["psutil", "nvidia-ml-py"]
 # The Warp plugin is opt-in even for a full general-purpose installation.
 qneighbor = ["warp-lang"]
 qneighbor-triton = ["triton>=3.4"]
@@ -34,7 +34,6 @@ ci-preflight = [
     "tqdm",
     "scikit-learn",
     "prompt_toolkit",
-    "libtmux>=0.62.0",
     "tox==4.61.5",
     "tox-uv==1.36.0",
     "uv==0.12.16",

@@ -16,7 +16,7 @@ def test_import_mypackage():
             "-c",
             "import sys; import qqtools; "
             "assert qqtools.__version__; "
-            "assert not {'libtmux', 'psutil', 'pynvml'}.intersection(sys.modules)",
+            "assert not {'psutil', 'pynvml'}.intersection(sys.modules)",
         ],
         env={**os.environ, "PYTHONPATH": str(source_root)},
         capture_output=True,

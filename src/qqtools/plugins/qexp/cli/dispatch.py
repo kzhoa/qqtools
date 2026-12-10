@@ -838,8 +838,6 @@ def dispatch_command(args: argparse.Namespace, raw_argv: list[str]) -> int:
             except ValueError as exc:
                 raise CliUsageError(str(exc)) from exc
         explicit_format = args.explicit_format
-        if explicit_format and handler == "task_attach":
-            raise CliUsageError("attach opens a tmux viewer and does not support --format or --json.")
         if explicit_format and handler == "agent_run":
             raise CliUsageError("agent run is foreground debugging and does not support --format or --json.")
         if explicit_format and handler == "porcelain_logs":

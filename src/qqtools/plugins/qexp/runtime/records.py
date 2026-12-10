@@ -407,7 +407,6 @@ class AttemptRecord:
                 "wrapper_start_time_ticks": None,
                 "process_group_id": None,
                 "process_group_start_time_ticks": None,
-                "tmux_reference": None,
                 "local_process_manifest": "",
                 "log_references": [],
                 "standard_log_layout": "shared-task-attempt-v1",

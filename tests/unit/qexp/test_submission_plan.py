@@ -87,7 +87,6 @@ def test_request_digest_is_compatible_and_nested_input_is_snapshotted() -> None:
                 "command": ["echo", "before"],
                 "fallback_machines": ["g2"],
                 "home_machine": "current",
-                "tmux_override": None,
             }
         ],
         "worker_set": {"g2": {"gpu_limit_gpus": 2, "scheduling_role": "borrow"}},

@@ -186,13 +186,5 @@ def probe_live_namespace_upgrade(cfg, root: Path, module: Path, workload: str, *
                 if peer_runtime is not None:
                     _target_agent(peer_runtime.root, "stop", target_source, root)
             finally:
-                try:
-                    if process is not None:
-                        process.wait(timeout=5)
-                finally:
-                    # Every socket is under this probe's isolated TMUX_TMPDIR.
-                    for path in Path(os.environ["TMUX_TMPDIR"]).rglob("*"):
-                        if path.is_socket():
-                            subprocess.run(
-                                ["tmux", "-S", str(path), "kill-server"], capture_output=True, timeout=5, check=False
-                            )
+                if process is not None:
+                    process.wait(timeout=5)

@@ -474,8 +474,6 @@ def test_agent_run_rejects_format_before_runtime_reads(
 @pytest.mark.parametrize(
     "argv",
     [
-        ["attach", "task-1", "--format=json"],
-        ["--json", "attach", "task-1"],
         ["logs", "task-1", "--format=json"],
         ["--format=human", "logs", "task-1"],
         ["show", "task-1", "--watch", "--format=human"],

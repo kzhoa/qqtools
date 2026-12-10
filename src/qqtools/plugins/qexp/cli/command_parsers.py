@@ -158,11 +158,6 @@ def _add_project_parser(commands: argparse._SubParsersAction) -> None:
         choices=config_sections,
         help="Configuration section name to update.",
     )
-    config_boolean = config_set.add_mutually_exclusive_group()
-    config_boolean.add_argument("--enabled", action="store_true", default=None, help="Enable this feature/policy.")
-    config_boolean.add_argument(
-        "--no-enabled", "--disabled", dest="disabled", action="store_true", default=None, help="Disable this policy."
-    )
     config_set.add_argument(
         "--interval",
         dest="interval_seconds",
@@ -432,12 +427,6 @@ def _add_run_parser(commands: argparse._SubParsersAction) -> None:
     run_advanced.add_argument(
         "--no-input", action="store_true", default=argparse.SUPPRESS, help="Disable interactive TTY bootstrap prompts."
     )
-    run_tmux = run_advanced.add_mutually_exclusive_group()
-    run_tmux.add_argument("--tmux", dest="tmux_override", action="store_true", help="Run in a read-only tmux pane.")
-    run_tmux.add_argument(
-        "--no-tmux", dest="tmux_override", action="store_false", help="Disable tmux observer wrapping."
-    )
-    run_parser.set_defaults(tmux_override=None)
     run_prog = run_advanced.add_mutually_exclusive_group()
     run_prog.add_argument(
         "--live-progress", dest="live_progress_override", action="store_true", help="Enable live progress."
@@ -509,20 +498,6 @@ def _add_logs_parser(commands: argparse._SubParsersAction) -> None:
     )
 
 
-def _add_attach_parser(commands: argparse._SubParsersAction) -> None:
-    attach_parser = commands.add_parser(
-        "attach", help="Join a Task observer pane read-only without affecting training."
-    )
-    attach_parser.add_argument("task_id", metavar="TASK_ID", help="Task identifier to attach to.")
-    bind_command(
-        attach_parser,
-        handler="task_attach",
-        context=ContextKind.PROJECT_READ,
-        modes=OutputMode.CONTINUOUS,
-        output_kinds=(),
-    )
-
-
 def _add_show_parser(commands: argparse._SubParsersAction) -> None:
     show_parser = commands.add_parser("show", help="Inspect one Task summary (--details for full evidence).")
     show_parser.add_argument(
@@ -543,7 +518,6 @@ def _add_show_parser(commands: argparse._SubParsersAction) -> None:
     show_parser.add_argument(
         "--interval", type=_interval_token, default=None, help="Polling interval in seconds when --watch is set."
     )
-    show_parser.add_argument("--observer-attempt-id", default=None, help=argparse.SUPPRESS)
     show_parser.add_argument(
         "--no-input",
         action="store_true",
@@ -1787,7 +1761,6 @@ _COMMAND_BUILDERS = {
     "history": _add_history_parser,
     "run": _add_run_parser,
     "logs": _add_logs_parser,
-    "attach": _add_attach_parser,
     "show": _add_show_parser,
     "why": _add_why_parser,
     "cancel": _add_cancel_parser,

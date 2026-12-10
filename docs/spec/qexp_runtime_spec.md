@@ -255,11 +255,9 @@ The primary deployment assumes:
 - machine identities are registered explicitly and are administratively trusted
 - processes, PIDs, local launch backend state, GPU reservations, and wrapper state remain local
 
-The agent launches runners directly with its current environment. After durable runner handoff,
-the Task override and project policy may request a non-authoritative `tmux` log observer; the
-built-in policy is disabled. Execution, fencing, and recovery do not depend on `tmux` availability,
-policy, or shell initialization. Continuous Task and log commands observe the same shared truth
-without a window.
+The agent launches runners directly with its current environment. Execution, fencing, and
+recovery do not depend on interactive-shell readiness. Continuous Task and log commands observe
+shared truth and Attempt logs directly.
 
 qexp does not snapshot source code. A Task executes the files visible on its execution
 machine at launch time.
@@ -969,7 +967,6 @@ attempt:
     wrapper_start_time_ticks: int | null
     process_group_id: int | null
     process_group_start_time_ticks: int | null
-    tmux_reference: str | null
     local_process_manifest: str
     log_references: list[str]
   termination:
@@ -1049,11 +1046,6 @@ It is an internal diagnostic object, not a daily CLI resource.
 Required logical shape:
 
 ```yaml
-task_observation: # absent only on historical operations
-  version: 1
-  tasks:
-    - task_id: str
-      tmux_override: bool | null
 task_env: # L1 additive top-level namespace; absent on historical operations -> legacy environment
   version: 1
   submitting_runtime_id: str | null # 64-hex runtime_instance_id when available
@@ -1125,14 +1117,9 @@ Submission rules:
 
 - the canonical raw request covers normalized semantic manifest content and
   submission-affecting CLI arguments
-- every new request normalizes a Task tmux override to `true`, `false`, or null before hashing;
-  omitted and explicit null are equivalent, while changing an explicit value conflicts under the
-  same idempotency key
-- `task_observation` is published with the preparing operation before Task visibility, uses the
-  exact resolved Task order and identities, and remains outside `TaskSpec` so older whole-Task
-  writers cannot discard it; older operation readers ignore and retain the additive top-level key
-- missing historical `task_observation` means inherit. Present malformed metadata is not
-  reinterpreted as inheritance and disables attachment with a bounded diagnostic
+- legacy 1.4.x `task_observation` metadata on historical operations is ignored by 1.5.0 readers
+  without compatibility shims (L1 read-tolerant); similarly legacy `AttemptRecord.process["tmux_reference"]`
+  and `<project>/.qexp/tmux-policy.json` are tolerated without crashing
 - `task_env` (L1) is stored at top level outside `resolved_context` and `TaskSpec`:
   - absent on historical operations -> launch resolves the legacy environment path
   - present but malformed (invalid version, digest mismatch, missing task entry, reserved key, or invalid mode) -> runner launch fails closed with exit `78` (`EX_CONFIG`), never `launch_unverifiable`
@@ -1464,13 +1451,8 @@ Programs that explicitly leave the guardian process group (`setsid()` / `setpgid
 this guarantee and require cgroup-level containment to govern.
 
 The agent directly creates the runner with its current environment and the configured project
-working directory, without routing runner startup through a shell or the tmux server environment.
-Runner bootstrap output is appended to the Attempt log. After durable handoff, the owner resolves
-the Task's explicit tmux override without reading project policy when that boolean is present.
-Otherwise it samples `tmux-policy.json`, whose missing-file default is disabled. A disabled decision
-returns before any tmux/libtmux probe or command construction. An enabled decision may create one
-non-authoritative log-observer window; policy, capability, ownership, or creation failure cannot
-revoke an accepted runner and produces no false window reference. The project launch-handoff policy supplies a
+working directory, without routing runner startup through a shell.
+Runner bootstrap output is appended to the Attempt log. The project launch-handoff policy supplies a
 finite 1-to-300-second observation budget, defaulting to 10 seconds, which is frozen for each
 initiated runner. The machine agent retains each unconfirmed handoff in process-local state and
 polls it across bounded dispatch cycles; it never sleeps for this budget while holding scheduler
@@ -1482,22 +1464,6 @@ local evidence under the launch authority fence.
 It may commit an unstarted failure, release capacity, and clean the exact launch container only
 when no launch intent, process registration, process manifest, or exit observation exists. If
 evidence exists or cannot be verified, recovery retains authority and capacity for that Attempt.
-
-The tmux observer is bound to that one launched Attempt and follows its shared log from the
-beginning. It never hosts the runner or training process. Closing the pane therefore terminates
-only the log reader, and application buffering still controls when output becomes visible. The
-Task-scoped `show --watch` and `logs --follow` commands independently reselect the
-current Attempt through Task truth, so a retry can move those viewers to a new Attempt without
-repurposing an existing Attempt-bound tmux window. All viewer paths remain outside execution
-authority and perform no Task, Attempt, claim, lease, process, or reservation writes.
-Tmux observer discovery and reuse require window-local tags for the authoritative stable Project
-ID, Task ID, and Attempt ID. Windows missing any tag or carrying another Project ID are not reused,
-retagged, inferred from titles, or destroyed. New log-only and live-progress windows also retain a
-viewer-local Project title without changing session-global tmux status.
-Observer policy is resolved once for each new post-handoff decision and is not polled by heartbeat,
-lease renewal, or recurring supervision. Retry retains the Task's explicit override; inheritance
-uses the then-current project policy. Agent restart does not replay a completed attachment boundary,
-and policy changes do not alter existing windows.
 
 Reconciliation distinguishes three outcomes:
 
@@ -1512,7 +1478,7 @@ by stable project ID. Its authoritative local association is the composite
 `(project_id, task_id, attempt_id)` and also records canonical shared root and project-local
 machine name for validation and diagnostics. Project-local `task_id` or `attempt_id` alone must
 never identify a machine-managed reservation, process manifest, launch intent, registration,
-observation, wrapper, termination decision, tmux reference, or recovery operation.
+observation, wrapper, termination decision, or recovery operation.
 
 The machine scheduler lock is independent of project ID and is held continuously from local
 recovery through claim scanning, supervision, and final resource writes. Lock contention fails
@@ -2791,7 +2757,7 @@ within the compact-ID protocol. Existing cursors derive the order from their fro
 
 Submission executes:
 
-1. parse and normalize the complete raw request, including nullable Task tmux overrides, resolved
+1. parse and normalize the complete raw request, including resolved
    working directories, Project path/source, effective Group source, and explicit overrides
 2. derive the raw-request digest
 3. exclusively create or load the idempotency mapping
@@ -2800,7 +2766,7 @@ Submission executes:
 6. resolve Task IDs, homes, placement, and explicit Worker Set additions against the planned
    claimable Worker Set; either mode may plan a missing Group, defaulting a declaration-absent new
    Group to the verified submitting machine
-7. persist the Submission Operation and its matching `task_observation` metadata in `preparing`
+7. persist the Submission Operation in `preparing`
 8. release the Group lock
 
 Before the group-ready-members projection is active, all of this work remains under the legacy
@@ -4359,7 +4325,7 @@ and successor dispatch must use independent capacity until the old holder proves
 ### 17.0 Lifecycle independence invariant
 
 Stopping or losing only the machine agent does not signal, detach, or relaunch an already
-authorized runner, guardian, process group, or existing optional tmux observer window. The runner writes an immutable exit
+authorized runner, guardian, or process group. The runner writes an immutable exit
 observation containing the Attempt and Task identity. On the next agent start, startup
 reconciliation validates that identity, then either performs the recovery CAS for a verified live
 legacy orphan, restores supervision of the same durable owner without token rotation, or publishes
@@ -4383,7 +4349,7 @@ Machine-runtime reservations require an exact non-null project identity; project
 reservations remain eligible only in standalone operation with the same evidence
 and reservation root.
 
-The declared convergence budget for a healthy Linux/tmux host is 15 seconds from agent return
+The declared convergence budget for a healthy Linux host is 15 seconds from agent return
 to terminal Task projection and reservation reconciliation for at most 4 active or unreconciled
 Attempts, with the default 120-second bounded lease. Four-Attempt offline completion was measured
 against an isolated baseline and candidate using the tracked probe. Candidate runs must report the
@@ -4918,8 +4884,7 @@ read sees one complete atomic revision. Policy commit order and submission
 commit order need not coincide. Dry-run previews only and reserves no revision.
 
 The first `preparing` Submission Operation atomically stores a top-level
-`live_progress_selection` object alongside the strict `task_observation`
-namespace. Version 1 has exactly `version`, `selection_digest`, and `tasks`.
+`live_progress_selection` object. Version 1 has exactly `version`, `selection_digest`, and `tasks`.
 Each ordered Task entry has exactly `task_id`, nullable `requested`, boolean
 `enabled`, `source` (`explicit`, `group`, `default`, or `unavailable`), and nullable
 `group_policy`. The latter is non-null only for `group` and contains exact
@@ -4931,8 +4896,8 @@ sorted keys, compact separators, `ensure_ascii=False`, and no nonfinite values.
 The namespace is immutable after preparation and follows Operation retention.
 Unknown fields/versions, bad types, mismatched identities, or a bad digest turn
 only this advisory selection off with a bounded diagnostic. Historical missing
-metadata is off and is never resampled from today's Group default. Task truth,
-the strict resolved-context digest, and tmux metadata formats remain unchanged.
+metadata is off and is never resampled from today's Group default. Task truth and
+the strict resolved-context digest remain unchanged.
 
 Canonical raw submission input contains each non-null explicit
 `live_progress` request after CLI/manifest precedence and omits null. Group

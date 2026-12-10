@@ -34,7 +34,7 @@ pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
 
 class RecordingExecutor(Executor):
     def __init__(self):
-        super().__init__(tmux_available=lambda: False, spawn_runner=lambda *args, **kwargs: None)
+        super().__init__(spawn_runner=lambda *args, **kwargs: None)
         self.launched = []
 
     def initiate_authorized_attempt(self, cfg, *, claim_identity, launch_id, launch_handoff_timeout_seconds=None):

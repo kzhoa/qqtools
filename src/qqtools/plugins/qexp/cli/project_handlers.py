@@ -181,13 +181,8 @@ def _validate_continuous_options(args: argparse.Namespace) -> None:
     """Validate continuous-only flags before resolving a project or reading Task truth."""
     handler = args.command_spec.handler
     if handler == "porcelain_show":
-        if args.observer_attempt_id is not None and (not args.watch or args.target is None):
-            raise ValueError("--observer-attempt-id requires an explicit Task ID and --watch.")
-        if getattr(args, "follow_retries", False):
-            if not args.watch:
-                raise ValueError("--follow-retries requires --watch.")
-            if args.observer_attempt_id is not None:
-                raise ValueError("--follow-retries cannot be combined with --observer-attempt-id.")
+        if getattr(args, "follow_retries", False) and not args.watch:
+            raise ValueError("--follow-retries requires --watch.")
         if args.watch:
             isatty = getattr(sys.stdout, "isatty", None)
             if not callable(isatty) or not isatty():
@@ -246,7 +241,6 @@ def dispatch_project(
             values = {
                 key: value
                 for key, value in {
-                    "enabled": True if args.enabled else False if args.disabled else None,
                     "interval_seconds": args.interval_seconds,
                     "timeout_seconds": args.timeout_seconds,
                     "ttl_seconds": args.ttl_seconds,
@@ -523,10 +517,6 @@ def dispatch_project(
                         _task_list_presentation(cfg, args, task_fields) if isinstance(task_fields, tuple) else {},
                     ),
                 )
-        elif handler == "task_attach":
-            from ..commands.attach import attach_task
-
-            return CommandOutcome(attach_task(cfg, args.task_id))
         return CommandOutcome(0)
     if handler.startswith("group_"):
         if handler == "group_show" and args.progress:

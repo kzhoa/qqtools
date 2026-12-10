@@ -422,7 +422,6 @@ def _render_task_show(result: Mapping[str, Any], presentation: Mapping[str, obje
                 (f"{resource_unit}s", spec[resource_key]),
                 ("Dependencies", deps_text),
                 ("Dependency gate", result.get("dependency_gate")),
-                ("TMUX observer override", result.get("observation", {}).get("tmux_override")),
             ),
         ),
         _section("Progress", progress_fields),
@@ -700,10 +699,6 @@ def _validate_task_show(result: Any) -> None:
         raise ValueError("task-show payload.selected_progress_protocol_version must be 1, 2, 3, or null")
     if "reporting_policy" in value:
         _mapping(value["reporting_policy"], "task-show payload.reporting_policy")
-    observation = _required_mapping(value, "observation", "task-show payload")
-    override = _required(observation, "tmux_override", "task-show payload.observation")
-    if override not in {"enabled", "disabled", "inherit"}:
-        raise ValueError("task-show payload.observation.tmux_override is invalid")
     attempts = _required_sequence(value, "attempts", "task-show payload")
     for index, item in enumerate(attempts):
         attempt = _mapping(item, f"task-show payload.attempts[{index}]")

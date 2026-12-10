@@ -78,7 +78,7 @@ def test_gate_and_env_reject_extra_arguments(entry, command):
 
 
 def test_prerequisite_failure_prevents_tox_setup(entry, monkeypatch):
-    monkeypatch.setattr(entry, "check_prerequisites", lambda: "missing tmux")
+    monkeypatch.setattr(entry, "check_prerequisites", lambda: "missing prerequisite")
     monkeypatch.setattr(entry, "run", lambda _: pytest.fail("tox must not start"))
     assert entry.main(["preflight"]) == 1
 
@@ -95,11 +95,14 @@ def test_non_313_runner_fails_before_commands(monkeypatch, capsys):
     assert "./scripts/dev preflight" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("platform,tmux,expected", [("darwin", "/bin/tmux", "Linux"), ("linux", None, "tmux")])
-def test_platform_prerequisites(monkeypatch, platform, tmux, expected):
+@pytest.mark.parametrize("platform,expected", [("darwin", "Linux"), ("linux", None)])
+def test_platform_prerequisites(monkeypatch, platform, expected):
     monkeypatch.setattr(run_preflight, "sys", SimpleNamespace(version_info=(3, 13), platform=platform))
-    monkeypatch.setattr(run_preflight.shutil, "which", lambda _: tmux)
-    assert expected in run_preflight.check_prerequisites()
+    result = run_preflight.check_prerequisites()
+    if expected is None:
+        assert result is None
+    else:
+        assert expected in result
 
 
 def test_release_profile_uses_exact_release_validator_and_full_qexp_gate(monkeypatch):

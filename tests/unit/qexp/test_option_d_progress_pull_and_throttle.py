@@ -433,7 +433,6 @@ def test_precedence_and_scope_and_details_provenance(tmp_path, monkeypatch):
         **running_task.to_dict(),
         "attempts": [running_attempt.to_dict()],
         "dependency_gate": {"blocked": False, "blocking_task_ids": []},
-        "observation": {"tmux_override": "inherit"},
         **pulled_rows[0],
     }
     details_rendered = render(

@@ -20,7 +20,6 @@ def _runtime_args(tmp_path: Path) -> list[str]:
 _ORDINARY_PROJECT_LEAVES = [
     ["run", "--format=json", "--no-activate", "--", "echo", "ok"],
     ["project", "status", "--format=json"],
-    ["attach", "task-1"],
     ["cancel", "task-1", "--yes", "--format=json"],
     ["retry", "task-1", "--format=json"],
     ["task", "availability", "set", "task-1", "--sharing", "spillover", "--format=json"],

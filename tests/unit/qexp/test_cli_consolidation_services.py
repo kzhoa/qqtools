@@ -21,7 +21,6 @@ from qqtools.plugins.qexp.launch_policy import (
 from qqtools.plugins.qexp.progress_policy import progress_policy_path, reset_progress_policy, set_progress_policy
 from qqtools.plugins.qexp.runtime.operation_store import active_operation_path, archive_operation
 from qqtools.plugins.qexp.runtime.store import atomic_replace
-from qqtools.plugins.qexp.tmux_policy import reset_tmux_policy, set_tmux_policy, tmux_policy_path
 
 
 def _cfg(tmp_path: Path) -> RootConfig:
@@ -34,7 +33,6 @@ def _cfg(tmp_path: Path) -> RootConfig:
     ("setter", "resetter", "path_getter", "value", "default_key", "default_value"),
     [
         (set_progress_policy, reset_progress_policy, progress_policy_path, 7, "interval_seconds", 30),
-        (set_tmux_policy, reset_tmux_policy, tmux_policy_path, True, "enabled", False),
         (
             set_launch_handoff_policy,
             reset_launch_handoff_policy,
@@ -79,7 +77,7 @@ def test_aggregate_config_show_reports_each_malformed_section(tmp_path: Path) ->
 
     assert result["complete"] is False
     assert result["sections"]["progress"]["status"] == "error"
-    assert result["sections"]["tmux"]["status"] == "ok"
+    assert "tmux" not in result["sections"]
     assert "agent" not in result["sections"]
 
 

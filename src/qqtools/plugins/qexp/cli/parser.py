@@ -10,7 +10,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 
-_PROJECT_CONFIG_SECTIONS: tuple[str, ...] = ("lease", "progress", "tmux", "launch-handoff")
+_PROJECT_CONFIG_SECTIONS: tuple[str, ...] = ("lease", "progress", "launch-handoff")
 
 
 def _parse_log_size(value: str) -> int:
@@ -33,7 +33,6 @@ _ORDINARY_COMMANDS = frozenset(
         "history",
         "run",
         "logs",
-        "attach",
         "show",
         "why",
         "cancel",
@@ -52,7 +51,6 @@ _EVERYDAY_COMMANDS_ORDER = (
     "history",
     "run",
     "logs",
-    "attach",
     "show",
     "why",
     "cancel",
@@ -234,8 +232,6 @@ _RUN_BOOL_FLAGS = _INTERACTION_FLAGS | frozenset(
         "--dry-run",
         "-q",
         "--quiet",
-        "--tmux",
-        "--no-tmux",
         "--live-progress",
         "--no-live-progress",
         "--no-inherit-env",
@@ -479,7 +475,6 @@ def _add_common_options(parser: argparse.ArgumentParser, *, include_format: bool
     is_nonfinite_leaf = path in (
         ["agent", "run"],
         ["qexp", "logs"],
-        ["qexp", "attach"],
         ["qexp", "completion"],
         ["qexp", "__complete"],
     )
@@ -552,7 +547,6 @@ _TOP_LEVEL_HELP: dict[str, str] = {
     "history": "Show completed Tasks in this Project, newest first.",
     "run": "Submit a command or manifest with inferred defaults.",
     "logs": "View or stream logs for @last or a target Task.",
-    "attach": "Join a Task observer pane read-only without affecting training.",
     "show": "Inspect one Task summary (--details for full evidence).",
     "why": "Diagnose why a Task is waiting, blocked, or failed.",
     "cancel": "Cancel one or more Tasks safely.",

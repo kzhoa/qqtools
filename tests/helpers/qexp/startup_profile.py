@@ -117,7 +117,7 @@ def main() -> int:
 
 
 def install_launch_observer(output: Path) -> list[dict[str, object]]:
-    """Wrap only the test agent's tmux commands, preserving runner arguments."""
+    """Wrap only the test agent's runner launch, preserving runner arguments."""
     import hashlib
     import shlex
 
@@ -129,7 +129,7 @@ def install_launch_observer(output: Path) -> list[dict[str, object]]:
     original_initiate = Executor.initiate_attempt
 
     def initiate(self, cfg, task_id, attempt, *args, **kwargs):
-        create, send = self.create_window, self.send_command
+        spawn = self.spawn_runner
 
         def measure(function, stage):
             def measured(*args, **kwargs):
@@ -141,12 +141,11 @@ def install_launch_observer(output: Path) -> list[dict[str, object]]:
 
             return measured
 
-        self.create_window = measure(create, "tmux_create_window")
-        self.send_command = measure(send, "tmux_send_command")
+        self.spawn_runner = measure(spawn, "spawn_runner")
         try:
             return original_initiate(self, cfg, task_id, attempt, *args, **kwargs)
         finally:
-            self.create_window, self.send_command = create, send
+            self.spawn_runner = spawn
 
     def command(self, cfg, task_id, attempt_id, fencing_token, launch_id):
         argv = shlex.split(original(self, cfg, task_id, attempt_id, fencing_token, launch_id))

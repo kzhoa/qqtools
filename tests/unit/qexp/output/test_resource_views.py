@@ -253,7 +253,6 @@ def test_task_show_selects_the_authoritative_attempt_not_lexicographic_tail() ->
                 ],
                 "dependency_gate": {},
                 "progress": {},
-                "observation": {"tmux_override": "inherit"},
             },
             {"details": True},
         ),

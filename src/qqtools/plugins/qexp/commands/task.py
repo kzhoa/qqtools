@@ -47,7 +47,6 @@ from ..runtime.supersession import (
 )
 from ..runtime.tasks import load_task, save_task
 from ..submission_contracts import SubmissionRequest
-from ..task_observation import validate_tmux_override
 
 if TYPE_CHECKING:
     from ..agent.context import ExecutionContext
@@ -73,10 +72,8 @@ def submit(
     offer_after_seconds: int | None = None,
     depends_on_task_ids: list[str] | None = None,
     idempotency_key: str | None = None,
-    tmux_override: bool | None = None,
     on_prepared: Callable[[str, str], None] | None = None,
 ) -> TaskRecord:
-    validate_tmux_override(tmux_override)
     validate_root_contract(cfg)
     ensure_shared_layout(cfg)
     ensure_machine_layout(cfg)
@@ -92,7 +89,6 @@ def submit(
         "fallback_machines": fallback_machines,
         "offer_after_seconds": offer_after_seconds,
         "depends_on_task_ids": depends_on_task_ids or [],
-        "tmux_override": tmux_override,
     }
     return submit_specs(cfg, [item], group_name=validate_group_name(group), idempotency_key=idempotency_key)[0]
 
@@ -140,15 +136,12 @@ def batch_submit(
     *,
     group: str | None = None,
     idempotency_key: str | None = None,
-    tmux_override: bool | None = None,
     on_prepared: Callable[[str, str], None] | None = None,
 ) -> RuntimeSubmissionResult:
-    validate_tmux_override(tmux_override)
     group_name = validate_group_name(group)
     manifest = parse_submission_manifest(
         Path(manifest_path),
         group_name=group_name if group_name is not None else UNSET,
-        tmux_override=tmux_override if tmux_override is not None else UNSET,
     )
     validate_root_contract(cfg)
     return submit_specs(

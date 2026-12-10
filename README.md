@@ -503,7 +503,6 @@ group:
   name: sweep
   workers: [g1, g2]
 defaults:
-  tmux: false
   placement:
     home_machine: current
     sharing:
@@ -512,7 +511,6 @@ defaults:
 tasks:
   - key: train
     command: [python, train.py]
-    tmux: true
   - depends_on_keys: [train]
     placement:
       sharing:
@@ -545,11 +543,9 @@ Operation summaries use `accepted` or `waiting_ack` while durable convergence re
 when operator action is required, and `completed` only after the command's convergence boundary.
 Pending results include an operation reference and exact follow-up command when one exists.
 
-File mode is only a bulk-input mode and does not create a public Batch identity. Explicit
-`submit --tmux|--no-tmux` overrides every Task, followed by Task and `defaults.tmux` values; null
-or omission inherits the next level. The normalized override is retained across retries without
-becoming a Group-wide default. Use `submit --dry-run` for a read-only normalized preview and
-`submit --quiet` for committed Task IDs only.
+File mode is only a bulk-input mode and does not create a public Batch identity. Use
+`run --dry-run` for a read-only normalized preview and `run --quiet` for committed Task IDs
+only.
 
 Python API:
 
@@ -650,8 +646,6 @@ Tasks can trade freshness for lower local and shared filesystem write pressure:
 ```bash
 qexp project config show progress
 qexp project config set progress --interval 60
-qexp project config show tmux
-qexp project config set tmux --enabled
 ```
 
 The setting applies to subsequent launches and retries; already-running Attempts keep the
@@ -663,27 +657,19 @@ atomically replace the injected `QEXP_PROGRESS_V3_PATH` mailbox using the v3 wir
 upgraded agents and viewers can still read progress from outgoing Attempts. Older viewers may omit
 basic progress from newly launched v3 Attempts until their package is upgraded.
 
-qexp-created tmux windows are optional, read-only Attempt-log observers and are disabled by
-default. Enable the project fallback for future decisions with `qexp project config set tmux --enabled`,
-or select one submission with `qexp run --tmux -- python entry.py`. `--no-tmux` is an explicit
-Task override. Policy changes do not create or remove windows retroactively, and every owning
-machine must run a supporting agent before project-wide enforcement is complete. Missing tmux or
-libtmux remains an observation-only diagnostic; training continues through the detached runner.
-
 `qexp show --watch` refreshes a compact terminal-only view every two seconds and rejects `--format`.
 Finite `logs` and `logs --follow` preserve raw application bytes on stdout. Diagnostics
 and stream boundaries use stderr. Both `show --watch` and `logs --follow` wait for
 later retries, including when no retry arrives. For scripts that must finish, use
 `wait TASK_ID` followed by `show TASK_ID` or `logs TASK_ID --attempt NUMBER`.
 The refresh interval changes viewer reads, not the application's progress
-reporting policy. Closing either viewer, or a qexp-created tmux log window, never stops training.
+reporting policy. Closing either viewer never stops training.
 Buffered application output can still appear late, and finite `qexp logs TASK_ID` remains
 available for a later complete read.
 
 The watch frame always includes its canonical Project directory. A direct implicit watch also
 shows the selection source; an explicitly bound viewer shows Project identity without claiming a
-caller's source. qexp-created tmux windows include the Project in their persistent window title,
-and viewer reuse is keyed by stable Project, Task, and Attempt identity.
+caller's source.
 
 For one-off runtime config edits, `qpipeline` also supports dotted CLI overrides after normal
 parser handling:
@@ -716,7 +702,7 @@ manages Python and test tools. No environment activation is needed.
 ./scripts/dev test
 ./scripts/dev test tests/unit/qexp -q
 
-# Complete integration gate (requires Linux and system tmux)
+# Complete integration gate (requires Linux)
 ./scripts/dev preflight
 
 # Optional: prepare .venv for your IDE; rerun when dependencies change

@@ -169,7 +169,6 @@ def qualify(output: Path, ref: str, scenario: str = "rollout") -> None:
         "TMPDIR": "tmp",
         "TMP": "tmp",
         "TEMP": "tmp",
-        "TMUX_TMPDIR": "tmux",
         "QEXP_MACHINE_RUNTIME_ROOT": "machine",
     }.items():
         directory = output / relative
@@ -378,9 +377,6 @@ def qualify(output: Path, ref: str, scenario: str = "rollout") -> None:
         for directory in output.glob("submit-*"):
             (directory / "release").touch()
         call("new", "stop")
-        for path in (output / "tmux").rglob("*"):
-            if path.is_socket():
-                subprocess.run(["tmux", "-S", str(path), "kill-server"], capture_output=True, timeout=5, check=False)
 
 
 if __name__ == "__main__":

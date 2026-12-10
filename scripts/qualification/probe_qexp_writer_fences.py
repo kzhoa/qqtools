@@ -973,7 +973,7 @@ def run(output: Path, refs: list[str], cases: tuple[str, ...] = CASES) -> None:
             root = output / f"probe-{index}-{case}"
             root.mkdir()
             environment = dict(os.environ)
-            for key in ("TMUX", "TMUX_PANE", "QQTOOLS_TEST_SOURCE_ROOT"):
+            for key in ("QQTOOLS_TEST_SOURCE_ROOT",):
                 environment.pop(key, None)
             for key, relative in {
                 "HOME": "home",
@@ -983,7 +983,6 @@ def run(output: Path, refs: list[str], cases: tuple[str, ...] = CASES) -> None:
                 "TMPDIR": "tmp",
                 "TMP": "tmp",
                 "TEMP": "tmp",
-                "TMUX_TMPDIR": "tmux",
                 "QEXP_MACHINE_RUNTIME_ROOT": "machine",
             }.items():
                 directory = root / relative

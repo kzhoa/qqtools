@@ -27,7 +27,6 @@ from .runtime.resources.reservations import reservation_snapshot
 from .runtime.store import iter_json, read_json
 from .runtime.tasks import load_task
 from .task_list_observation import enrich_task_rows
-from .task_observation import task_tmux_observation_label
 from .task_scheduling_readiness import TaskSchedulingObserver
 
 _TERMINAL_PHASES = frozenset({"succeeded", "failed", "cancelled"})
@@ -532,7 +531,6 @@ def inspect_task(
 ) -> dict[str, Any]:
     task = load_task(cfg, task_id)
     result = task.to_dict()
-    result["observation"] = {"tmux_override": task_tmux_observation_label(cfg, task_id)}
     (
         progress,
         progress_extended,

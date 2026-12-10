@@ -417,7 +417,6 @@ def test_human_4g_formatting_vs_raw_json_floats() -> None:
             "attempt_control": {},
         },
         "dependency_gate": {"satisfied": True, "blocking_task_ids": []},
-        "observation": {"tmux_override": "inherit"},
         "attempts": [],
         "selected_attempt": {"attempt_id": "a1", "attempt_number": 1, "phase": "running", "machine_name": "gpu-1"},
         "selected_progress_version": 2,

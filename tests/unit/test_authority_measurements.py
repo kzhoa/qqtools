@@ -166,7 +166,7 @@ def test_startup_summary_preserves_missing_profiles_and_excludes_later_writes():
         "agent_requested_monotonic": 100,
         "all_running_seconds": 3,
         "agent": {
-            "launch_calls": [{"stage": "tmux_create_window", "started": 10, "finished": 10.4}],
+            "launch_calls": [{"stage": "spawn_runner", "started": 10, "finished": 10.4}],
             "write_observations": [
                 dict(path="/a/agent.json", finished_monotonic=at, total_ns=100, fsync_calls=2, fsync_ns=50)
                 for at in (101, 102, 104)
@@ -177,7 +177,7 @@ def test_startup_summary_preserves_missing_profiles_and_excludes_later_writes():
     assert result["incomplete_launch_profiles"] == ["missing"]
     assert result["phases"]["command_requested_to_shell_entered"]["median_seconds"] == 0.5
     assert result["phases"]["import_started_to_import_finished"]["median_seconds"] == pytest.approx(0.2)
-    assert result["phases"]["tmux_create_window"]["median_seconds"] == pytest.approx(0.4)
+    assert result["phases"]["spawn_runner"]["median_seconds"] == pytest.approx(0.4)
     assert result["agent_writes_by_filename"]["agent.json"] == {
         "calls": 2,
         "total_ns": 200,

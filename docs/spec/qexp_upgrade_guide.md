@@ -355,7 +355,7 @@ legacy descriptor as evidence and does not discard Task or Attempt truth.
 | `admin clean --older-than-days N` | `admin clean --older-than Nd`. The default remains 30 days. |
 | Machine-wide commands with `-p PATH` | Remove the Project selector from the invocation, including global options before the command. |
 | `task logs ID` | `logs ID` |
-| `task attach ID` | `attach ID` |
+| `task attach ID` | Removed in 1.5.0 (use `logs -f ID` or `show -w ID`) |
 | `task share ID [--after D] [--with M]` | `task availability set ID --sharing spillover [--offer-after D] [--fallback-machines M]` |
 | `task unshare ID` / `task offer ID` | `task availability set ID --sharing private` / `task availability set ID --offer-now`. The latter requires a spillover Task. |
 | `task recover-prelaunch`, `project takeover`, `project recover` | `admin unstick`, `admin takeover`, `admin rebind`. Reuse the original target, operation ID and confirmation options. |
@@ -385,6 +385,15 @@ enrolling them into a fresh 1.5.0+ Project or running
 `qexp admin upgrade advance --project PATH --enable-task-env-writers`: enabling `task_env_v1` is a
 one-way switch that does not verify offline peer versions, and an un-upgraded 1.4.x runner will
 ignore `-e`/`--env` and launch with the legacy environment.
+
+## Removal of `libtmux` and tmux observers in 1.5.0 (L1)
+
+In 1.5.0, `qexp attach`, `qexp run --tmux/--no-tmux`, manifest `defaults.tmux`/`tasks[].tmux`,
+`qexp project config tmux`, and `qexp show --observer-attempt-id` are removed (use `qexp logs -f`
+and `qexp show -w` for continuous observation). Legacy 1.4.x `<project>/.qexp/tmux-policy.json`,
+`AttemptRecord.process["tmux_reference"]`, and `operations/submissions/<op>.json["task_observation"]`
+remain read-tolerant without compatibility shims. `--idempotency-key` request digests do not span
+1.4.x -> 1.5.0 CLI upgrades.
 
 ## Historical migration support matrix
 

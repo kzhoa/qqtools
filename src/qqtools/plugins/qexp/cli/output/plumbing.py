@@ -195,7 +195,6 @@ def _render_task_attempt_show(result: Mapping[str, Any], presentation: Mapping[s
             (
                 ("Wrapper PID", result.get("wrapper_pid")),
                 ("Process group", result.get("process_group_id")),
-                ("TMUX reference", _opt(result.get("tmux_reference"))),
                 ("Log path", _opt(result.get("log_path"))),
             ),
         ),

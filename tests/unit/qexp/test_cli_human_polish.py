@@ -336,7 +336,7 @@ def test_run_help_groups_at_terminal_width(width, tty, monkeypatch):
     assert help_result.code == 0
     basic, advanced = help_result.out.split("Basic Options:", 1)[1].split("Advanced Options:", 1)
     assert "--name" in basic and "--gpus" in basic and "--dry-run" in basic
-    assert "--home-machine" in advanced and "--no-tmux" in advanced and "--idempotency-key" in advanced
+    assert "--home-machine" in advanced and "--no-live-progress" in advanced and "--idempotency-key" in advanced
     assert "Example: qexp run --gpus 1 -- python train.py" in " ".join(help_result.out.split())
     assert all(len(line) <= width for line in help_result.out.splitlines())
 

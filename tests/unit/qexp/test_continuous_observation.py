@@ -327,30 +327,6 @@ def test_watch_preserves_project_header_and_marks_only_the_first_render(
     assert presented == ["first"]
 
 
-def test_attempt_pinned_viewer_exits_before_showing_retry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    base = _follow_payload(tmp_path / "task.log", terminal=False)
-    newer = _follow_payload(tmp_path / "task.log", terminal=False, attempt=2)
-    frames = iter((base, newer))
-    monkeypatch.setattr(observer, "inspect_current_task", lambda *_args: next(frames))
-    output = StringIO()
-    sleeps: list[float] = []
-
-    assert (
-        watch_task(
-            _cfg(tmp_path),
-            "task-1",
-            observer_attempt_id="attempt-1",
-            stdout=output,
-            sleep=sleeps.append,
-        )
-        == 0
-    )
-
-    assert sleeps == [2]
-    assert "Attempt ID: attempt-1" in output.getvalue()
-    assert "attempt-2" not in output.getvalue()
-
-
 @pytest.mark.parametrize(
     ("content", "lines", "expected"),
     [

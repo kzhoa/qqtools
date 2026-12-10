@@ -113,7 +113,6 @@ group:
 defaults:
   requested_gpus: 2
   working_directory: work
-  tmux: true
 tasks:
   - name: one
     command: [python, train.py]
@@ -134,7 +133,6 @@ tasks:
                 "0",
                 "--cpus",
                 "3",
-                "--no-tmux",
                 "--format",
                 "json",
             ]
@@ -150,7 +148,7 @@ tasks:
     assert task["spec"]["requested_cpus"] == 3
     assert task["spec"]["working_directory"] == str((manifests / "work").resolve())
     operation = read_json(submission_path(cfg.shared_root, result["operation"]["id"]))
-    assert operation["task_observation"]["tasks"][0]["tmux_override"] is False
+    assert "task_observation" not in operation
     group = read_json(group_path(cfg.shared_root, "from-cli"))["group"]
     assert group["creation_operation_id"] == result["operation"]["id"]
 

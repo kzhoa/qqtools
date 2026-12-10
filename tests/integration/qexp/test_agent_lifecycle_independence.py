@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import signal
 import subprocess
 import sys
@@ -33,7 +32,6 @@ from qqtools.plugins.qexp.runtime.resources.reservations import active_reservati
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
 from qqtools.plugins.qexp.runtime.tasks import load_task
 from qqtools.plugins.qexp.scheduling.offline_authority import expire_claim
-from qqtools.plugins.qexp.tmux import is_libtmux_available
 from tests.fixtures.qexp_legacy_ownership import persist_legacy_orphan
 from tests.helpers.qexp.lifecycle import LifecycleBranch, LifecycleDeadline, LifecycleLab, wait_all
 from tests.helpers.qexp.resources import TestResourceScope
@@ -66,28 +64,9 @@ def _isolated_visible_gpu(monkeypatch: pytest.MonkeyPatch, checkout_subprocess_e
 
 @pytest.fixture(autouse=True)
 def _require_real_process_prerequisites() -> None:
-    """Fail the lifecycle gate explicitly when its Linux/tmux boundary is unavailable."""
+    """Fail the lifecycle gate explicitly when its Linux boundary is unavailable."""
     if sys.platform != "linux":
         pytest.fail("LI-01..LI-08 unverified: qexp lifecycle requires a supported Linux host")
-    if shutil.which("tmux") is None or not is_libtmux_available():
-        pytest.fail("LI-01..LI-08 unverified: tmux and libtmux are required by the real-process gate")
-
-
-@pytest.fixture(autouse=True)
-def _cleanup_owned_tmux(qexp_resource_scope):
-    """Close only servers inside this test's recorded tmux namespace."""
-    from tests.helpers.qexp.resources import _has_active_unix_socket
-
-    yield
-    for socket_path in qexp_resource_scope.tmux_root.rglob("*"):
-        if socket_path.is_socket():
-            subprocess.run(
-                ["tmux", "-S", str(socket_path), "kill-server"],
-                check=False,
-                capture_output=True,
-                timeout=5,
-            )
-    _wait_for(lambda: not _has_active_unix_socket(qexp_resource_scope.tmux_root), timeout=5)
 
 
 def _wait_for(
@@ -191,27 +170,8 @@ def _wait_running(cfg, task_id: str, marker: Path | None = None, *, on_timeout=N
             task = load_task(cfg, task_id)
             number = task.attempt_control.get("current_attempt_number")
             path = attempt_path(cfg.shared_root, task_id, number) if number is not None else None
-            panes = subprocess.run(
-                ["tmux", "list-panes", "-a", "-F", "#{pane_id} #{window_name} #{pane_current_command}"],
-                capture_output=True,
-                text=True,
-                timeout=2,
-                check=False,
-            )
-            pane_output = {}
-            for line in panes.stdout.splitlines()[:8]:
-                pane_id, _, _ = line.partition(" ")
-                captured = subprocess.run(
-                    ["tmux", "capture-pane", "-p", "-t", pane_id, "-S", "-20"],
-                    capture_output=True,
-                    text=True,
-                    timeout=2,
-                    check=False,
-                )
-                pane_output[line] = captured.stdout[-4000:]
             return {
                 "agent_diagnostics": on_timeout() if on_timeout is not None else None,
-                "tmux_panes": pane_output,
                 "task_state": task.state,
                 "claim": task.claim_control,
                 "attempt_control": task.attempt_control,
@@ -757,7 +717,6 @@ def test_stopped_home_task_is_offered_and_executed_by_only_helper_agent(
                 "XDG_CACHE_HOME",
                 "XDG_CONFIG_HOME",
                 "XDG_DATA_HOME",
-                "TMUX_TMPDIR",
                 "QEXP_MACHINE_RUNTIME_ROOT",
             ):
                 patch.setenv(name, environment[name])
@@ -847,10 +806,6 @@ def test_stopped_home_task_is_offered_and_executed_by_only_helper_agent(
             helper_lab.close()
         finally:
             home_lab.close()
-            for scope in (helper_scope, home_scope):
-                for socket in scope.tmux_root.rglob("*"):
-                    if socket.is_socket():
-                        subprocess.run(["tmux", "-S", str(socket), "kill-server"], capture_output=True, timeout=5)
             assert TestResourceScope.cleanup_violations(tmp_path) == []
 
 

@@ -44,7 +44,6 @@ def _qexp_integration_prerequisites(
         "XDG_CACHE_HOME",
         "XDG_CONFIG_HOME",
         "XDG_DATA_HOME",
-        "TMUX_TMPDIR",
         "QEXP_MACHINE_RUNTIME_ROOT",
     ):
         monkeypatch.setenv(name, environment[name])

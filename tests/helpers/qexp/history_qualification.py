@@ -24,7 +24,6 @@ from qqtools.plugins.qexp.runtime.submission_control import publish_submission
 from qqtools.plugins.qexp.runtime.task_env import build_operation_task_env
 from qqtools.plugins.qexp.scheduling.offline_authority import cancel_task
 from qqtools.plugins.qexp.task_live_progress import disabled_live_progress_selection
-from qqtools.plugins.qexp.task_observation import build_task_observation
 from tests.helpers.qexp import observation_scale
 from tests.helpers.qexp.observation_scale import build_observation
 
@@ -161,7 +160,6 @@ def _write_operation(cfg, operation, operation_id, key, identifiers):
     submission["raw_request_digest"] = request.raw_request_digest
     submission["resolved_context_digest"] = hashlib.sha256(json.dumps(context, sort_keys=True).encode()).hexdigest()
     submission["staged_task_count"] = len(identifiers)
-    operation["task_observation"] = build_task_observation(identifiers, [None] * len(identifiers))
     if isinstance(operation.get("task_env"), dict):
         old_env = operation["task_env"]
         template_entry = old_env["tasks"][0]

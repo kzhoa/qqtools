@@ -21,7 +21,6 @@ from ..task_live_progress import (
     warn_invalid_live_progress_selection,
     warn_live_progress_policy_unavailable,
 )
-from ..task_observation import build_task_observation, decode_task_observation, validate_tmux_override
 from .dependencies import normalize_dependency_ids, validate_external_dependencies
 from .group_namespace import read_group, read_group_raw
 from .group_observation_policy import group_identity
@@ -161,7 +160,6 @@ def _canonical_specs(specs: list[Mapping[str, Any]]) -> tuple[Mapping[str, Any],
             raise ValueError("each submission task specification must be a mapping.")
         item = dict(raw)
         item["home_machine"] = item.get("home_machine", "current")
-        item["tmux_override"] = validate_tmux_override(item.get("tmux_override"))
         live_progress = validate_live_progress_request(item.get("live_progress"))
         if live_progress is None:
             item.pop("live_progress", None)
@@ -262,14 +260,6 @@ def normalize_submission_request(
     )
 
 
-def legacy_submission_request_digest(request: SubmissionPlanInput) -> str:
-    """Return the pre-tmux-policy digest for historical operation replay."""
-    raw_request = request.raw_request
-    for task in raw_request["tasks"]:
-        task.pop("tmux_override", None)
-    return semantic_digest(raw_request)
-
-
 def _resolved_home(value: str | None, submitting_machine: str) -> str:
     home = "current" if value is None else value
     if home == "current":
@@ -340,7 +330,6 @@ def _resolved_specs(
                 "fallback_machines": raw.get("fallback_machines", "group"),
                 "offer_after_seconds": raw.get("offer_after_seconds"),
                 "depends_on_task_ids": normalize_dependency_ids(raw.get("depends_on_task_ids")),
-                "tmux_override": validate_tmux_override(raw.get("tmux_override")),
             }
         )
     key_ids = {raw["key"]: item["task_id"] for raw, item in zip(specs, result, strict=True) if "key" in raw}
@@ -530,7 +519,6 @@ class SubmissionPlan:
     task_ids: tuple[str, ...]
     task_specs: tuple[Mapping[str, Any], ...]
     staging_order: tuple[int, ...]
-    tmux_overrides: tuple[bool | None, ...]
     create_group: bool
     group_precondition: Mapping[str, Any]
     planned_worker_set: tuple[str, ...]
@@ -542,10 +530,6 @@ class SubmissionPlan:
     def __post_init__(self) -> None:
         object.__setattr__(self, "task_ids", tuple(self.task_ids))
         object.__setattr__(self, "task_specs", tuple(_freeze(item) for item in self.task_specs))
-        overrides = tuple(validate_tmux_override(item) for item in self.tmux_overrides)
-        if len(overrides) != len(self.task_ids):
-            raise ValueError("submission tmux overrides must match task IDs.")
-        object.__setattr__(self, "tmux_overrides", overrides)
         object.__setattr__(self, "group_precondition", _freeze(self.group_precondition))
         object.__setattr__(self, "planned_worker_set", tuple(self.planned_worker_set))
         object.__setattr__(self, "worker_set_additions", _freeze(self.worker_set_additions))
@@ -628,7 +612,6 @@ def _resolve_submission_plan(
     )
     for item in resolved:
         _task_spec(item, is_canonical=is_canonical)
-    tmux_overrides = tuple(validate_tmux_override(item.pop("tmux_override", None)) for item in resolved)
     staging_order = task_staging_order(resolved) if allocate_task_ids else ()
     for machine in sorted({item["home_machine"] for item in resolved if item["home_machine"] != submitting_machine}):
         _validate_target_machine_record(cfg, machine)
@@ -800,7 +783,6 @@ def _resolve_submission_plan(
         task_ids=tuple(item["task_id"] for item in resolved),
         task_specs=tuple(resolved),
         staging_order=staging_order,
-        tmux_overrides=tmux_overrides,
         create_group=bool(request.group_name and not group_precondition["exists"]),
         group_precondition=group_precondition,
         planned_worker_set=tuple(sorted(planned_workers)),
@@ -821,7 +803,6 @@ def _resolve_submission_plan(
         task_ids=plan.task_ids,
         task_specs=plan.task_specs,
         staging_order=plan.staging_order,
-        tmux_overrides=plan.tmux_overrides,
         create_group=plan.create_group,
         group_precondition=plan.group_precondition,
         planned_worker_set=plan.planned_worker_set,
@@ -872,7 +853,6 @@ def encode_submission_plan(plan: SubmissionPlan) -> dict[str, Any]:
     )
     if operation["submission"]["resolved_context_digest"] != plan.resolved_context_digest:
         raise RuntimeError("encoded submission plan resolved context digest is inconsistent.")
-    operation["task_observation"] = build_task_observation(plan.task_ids, plan.tmux_overrides)
     operation["live_progress_selection"] = _thaw(plan.live_progress_selection)
     if plan.task_env is not None:
         operation["task_env"] = _thaw(plan.task_env)
@@ -1089,15 +1069,6 @@ def decode_submission_plan(operation: Mapping[str, Any]) -> SubmissionPlan:
             raise RuntimeError("submission task_specs and task_ids disagree.")
         canonical_specs.append(item)
     staging_order = task_staging_order(canonical_specs)
-    if "task_observation" not in operation:
-        tmux_overrides = tuple(None for _ in task_ids)
-    else:
-        metadata = operation["task_observation"]
-        try:
-            decoded_metadata = decode_task_observation(metadata, task_ids)
-        except (TypeError, ValueError) as exc:
-            raise RuntimeError("submission task_observation metadata is invalid.") from exc
-        tmux_overrides = tuple(item["tmux_override"] for item in decoded_metadata["tasks"])
 
     if "live_progress_selection" not in operation:
         live_progress_selection = disabled_live_progress_selection(task_ids)
@@ -1190,7 +1161,6 @@ def decode_submission_plan(operation: Mapping[str, Any]) -> SubmissionPlan:
         task_ids=tuple(task_ids),
         task_specs=tuple(canonical_specs),
         staging_order=staging_order,
-        tmux_overrides=tmux_overrides,
         create_group=create_group,
         group_precondition=dict(precondition),
         planned_worker_set=tuple(planned_workers),

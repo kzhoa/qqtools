@@ -92,7 +92,7 @@ dispatch commands and owner-credential promotion of workflow changes.
 Use `./scripts/dev test [pytest arguments]` for selected tests (Unit by default),
 `./scripts/dev preflight` for the complete gate, and `./scripts/dev env` for the
 optional IDE environment. Standard tooling uses Python 3.13; full preflight
-requires Linux and system tmux. Missing prerequisites must fail, not skip coverage.
+requires Linux. Missing prerequisites must fail, not skip coverage.
 
 During development, run checks appropriate to the changed behavior and report
 actual results. Add or update effective regression coverage for executable

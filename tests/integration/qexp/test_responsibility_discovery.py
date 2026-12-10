@@ -52,7 +52,7 @@ def test_executor_publishes_durable_membership_before_runner_creation(tmp_path):
         spawned.append(argv)
         return SimpleNamespace(pid=4321, wait=lambda: 0)
 
-    executor = Executor(tmux_available=lambda: False, spawn_runner=spawn)
+    executor = Executor(spawn_runner=spawn)
     reference, handoff = executor.initiate_attempt(cfg, task.task_id, attempt)
     assert reference == "pid:4321"
     assert handoff.attempt_id == attempt.attempt_id
@@ -73,7 +73,7 @@ def test_executor_reaps_direct_runner_child(tmp_path):
         intent.touch()
         return process
 
-    Executor(tmux_available=lambda: False, spawn_runner=spawn).launch_attempt(cfg, task.task_id, attempt)
+    Executor(spawn_runner=spawn).launch_attempt(cfg, task.task_id, attempt)
 
     deadline = time.monotonic() + 2
     while children[0].returncode is None and time.monotonic() < deadline:
@@ -81,8 +81,7 @@ def test_executor_reaps_direct_runner_child(tmp_path):
     assert children[0].returncode == 0
 
 
-@pytest.mark.parametrize("has_tmux", [False, True])
-def test_unavailable_projection_prevents_executor_creation(tmp_path, has_tmux):
+def test_unavailable_projection_prevents_executor_creation(tmp_path):
     cfg, task, attempt = prepared(tmp_path)
     root = responsibility_root(cfg.runtime_root)
     root.mkdir()
@@ -92,12 +91,10 @@ def test_unavailable_projection_prevents_executor_creation(tmp_path, has_tmux):
 
     def create(*args, **kwargs):
         spawned.append(args)
-        raise AssertionError("unpublished launch reached process/window creation")
+        raise AssertionError("unpublished launch reached process creation")
 
     with pytest.raises(RuntimeError, match="responsibility"):
-        Executor(tmux_available=lambda: has_tmux, spawn_runner=create, create_window=create).initiate_attempt(
-            cfg, task.task_id, attempt
-        )
+        Executor(spawn_runner=create).initiate_attempt(cfg, task.task_id, attempt)
     assert not spawned
     assert (root / "marker").read_text() == "broken"
 
@@ -132,7 +129,6 @@ def test_runner_rechecks_publication_without_writes_or_shared_lock_and_can_finis
 
     cfg, task, attempt = prepared(tmp_path)
     Executor(
-        tmux_available=lambda: False,
         spawn_runner=lambda *_args, **_kwargs: SimpleNamespace(pid=4321, wait=lambda: 0),
     ).initiate_attempt(cfg, task.task_id, attempt)
     original = Ledger.publish
@@ -209,7 +205,6 @@ def test_publication_failure_reconciles_attempt_without_launch_and_preserves_exp
             return handle, LaunchHandoff(attempt_id, intent, 0.0, handle)
 
     executor = RecordingExecutor(
-        tmux_available=lambda: False,
         spawn_runner=lambda *args, **kwargs: SimpleNamespace(pid=4321, wait=lambda: 0),
     )
     attempt = claim_task(cfg, task.task_id, [0], project_id=binding.project_id, reservation_runtime_root=runtime.root)

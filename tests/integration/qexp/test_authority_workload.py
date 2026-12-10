@@ -14,7 +14,6 @@ from __future__ import annotations
 import hashlib
 import json
 import platform
-import shutil
 import subprocess
 import sys
 import time
@@ -31,9 +30,7 @@ from qqtools.plugins.qexp.runtime.resources.reservations import active_reservati
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
 from qqtools.plugins.qexp.runtime.tasks import load_task
 from qqtools.plugins.qexp.scheduling.offline_authority import cancel_task
-from qqtools.plugins.qexp.tmux import is_libtmux_available
 from tests.helpers.qexp.lifecycle import wait_all, wait_until
-from tests.helpers.qexp.resources import _has_active_unix_socket
 from tests.helpers.qexp.startup_profile import collect_startup_profiles
 
 pytestmark = [pytest.mark.integration, pytest.mark.machine_lab]
@@ -53,17 +50,8 @@ def _inherited_profile_environment(tmp_path, monkeypatch):
     assert not inherited.exists(), "workload reused an inherited profile destination"
 
 
-@pytest.fixture(autouse=True)
-def _owned_tmux_cleanup(qexp_resource_scope):
-    yield
-    for path in qexp_resource_scope.tmux_root.rglob("*"):
-        if path.is_socket():
-            subprocess.run(["tmux", "-S", str(path), "kill-server"], capture_output=True, timeout=5, check=False)
-    wait_until("tmux closed", lambda: not _has_active_unix_socket(qexp_resource_scope.tmux_root))
-
-
 def test_authority_workload(tmp_path, monkeypatch, request):
-    assert sys.platform == "linux" and shutil.which("tmux") and is_libtmux_available()
+    assert sys.platform == "linux"
     profile = {"bindings": 4, "attempts_per_binding": 1, "local_history": 0, "shared_history": 0, "hold_seconds": 0}
     overrides = json.loads(request.config.getoption("--authority-workload-profile", default="{}"))
     assert isinstance(overrides, dict) and overrides.keys() <= profile.keys()

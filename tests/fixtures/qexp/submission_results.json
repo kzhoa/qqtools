@@ -107,7 +107,6 @@
           "fallback_machines": "group",
           "offer_after_seconds": null,
           "depends_on_task_ids": [],
-          "tmux_override": null,
           "sources": {"requested_gpus": "builtin"}
         }
       ],

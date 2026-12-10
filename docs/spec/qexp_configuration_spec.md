@@ -97,7 +97,7 @@ Every configurable field in `qexp` MUST bind to exactly one primary scope accord
 
 ### 3.6 Project Shared Configuration Policies (`Project`)
 
-- **CLI:** `qexp project config {show,set,reset} <section>` (`lease`, `progress`, `launch-handoff`, `tmux`).
+- **CLI:** `qexp project config {show,set,reset} <section>` (`lease`, `progress`, `launch-handoff`).
 
 #### Section `lease` (`<project>/.qexp/project/lease-policy.json`, `applies_to: "new_claims"`)
 
@@ -117,13 +117,12 @@ Every configurable field in `qexp` MUST bind to exactly one primary scope accord
 | `retry_jitter_ratio` | `float` in `[0, 1]` | `0.20` | *(Python API / JSON only)* |
 | `lease_loss_action` | `"isolate"` only | `"isolate"` | *(Python API / JSON only)* |
 
-#### Sections `progress`, `launch-handoff`, and `tmux`
+#### Sections `progress` and `launch-handoff`
 
 | Section / Field | Storage | Type & Allowed Values | Default | Effect & Timing | View / Modify / Reset |
 | --- | --- | --- | --- | --- | --- |
 | `progress.interval_seconds` | `<project>/.qexp/progress-policy.json` | `int \| float`, finite `>= 1` | `30` | Reporting cadence frozen into `QEXP_PROGRESS_INTERVAL_SECONDS` at launch (`new_launches`). | `qexp project config {show,set,reset} progress [--interval SECONDS]` |
 | `launch-handoff.timeout_seconds` | `<project>/.qexp/launch-handoff-policy.json` | `int \| float`, finite in `[1, 300]` | `10` | Runner launch handoff timeout (`new_launches`). | `qexp project config {show,set,reset} launch-handoff [--timeout SECONDS]` |
-| `tmux.enabled` *(planned for removal — §4.2)* | `<project>/.qexp/tmux-policy.json` | `bool` | `false` | Default for read-only tmux observer panes (`new_observer_decisions`). Overridable via `run --tmux/--no-tmux` or manifest `tmux`. | `qexp project config {show,set,reset} tmux [--enabled\|--no-enabled\|--disabled]` |
 | `task_env_v1` | `<project>/.qexp/project/writer-capabilities.json` | `bool` | `true` on fresh Projects (`false` when absent on 1.4.x Projects) | One-way L1 submit-side gate for per-Task `env` (`-e/--env`, `KEY=VAL`, manifest `env:`) and `--no-inherit-env`/`--inherit-local-env`. | `qexp admin upgrade advance --project PATH --enable-task-env-writers` |
 
 ### 3.7 Group-Scoped Configuration (`Group`)
@@ -186,9 +185,7 @@ The following changes are approved in design pitches and will move into §3 upon
 
 ### 4.2 Planned Removals
 
-| Field | Scope | Disposition |
-| --- | --- | --- |
-| `tmux.enabled` (`<project>/.qexp/tmux-policy.json`) | **Project** | Scheduled for removal alongside `libtmux`, `qexp attach`, and `--observer-attempt-id` (`v1.5.0`). Legacy persisted `tmux` files/fields remain read-tolerant (L1-safe). |
+None currently planned (`tmux.enabled` and `<project>/.qexp/tmux-policy.json` were removed in `v1.5.0` alongside `libtmux`, `qexp attach`, and `--observer-attempt-id`; legacy persisted 1.4.x `tmux` files/fields remain read-tolerant at L1).
 
 ### 4.3 Planned Fixed Spec Constants (Explicitly Non-Configurable)
 

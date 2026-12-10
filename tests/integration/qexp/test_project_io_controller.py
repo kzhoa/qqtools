@@ -1173,7 +1173,6 @@ def test_isolated_dispatch_launches_healthy_peer_without_legacy_project_io(
     launch_attempts = 0
 
     exited = False
-    completions = []
     reauthorized = []
     original_retry = controller.retry_scheduler_launch_authorization
 
@@ -1184,9 +1183,6 @@ def test_isolated_dispatch_launches_healthy_peer_without_legacy_project_io(
     monkeypatch.setattr(controller, "retry_scheduler_launch_authorization", retry)
 
     class TicketExecutor:
-        def attach_observer(self, cfg, task_id, attempt_id, handle):
-            completions.append((task_id, attempt_id))
-
         def cleanup_launch(self, _handle):
             pytest.fail("an isolated timeout must retain its runner")
 
@@ -1279,21 +1275,19 @@ def test_isolated_dispatch_launches_healthy_peer_without_legacy_project_io(
     assert any(
         record["reservation_id"] == claim["reservation_id"] for record in reservation_snapshot(runtime.root).active
     )
-    assert not completions
     reauthorized.clear()  # The initial failure occurred before a runner was created.
     exited = True
     deadline = time.monotonic() + 5
-    while not (completions or reauthorized) and time.monotonic() < deadline:
+    while (key in runtime.pending_launch_handoffs and not reauthorized) and time.monotonic() < deadline:
         cycle()
         time.sleep(0.01)
     if late_intent:
-        assert completions == [(healthy_task.task_id, claim["attempt_id"])]
+        assert key not in runtime.pending_launch_handoffs
         assert not reauthorized
     else:
         assert [(identity.attempt_id, identity.reservation_id) for identity in reauthorized] == [
             (claim["attempt_id"], claim["reservation_id"])
         ]
-        assert not completions
     assert key not in runtime.pending_launch_handoffs
     project_io_executor.shutdown()
 

@@ -962,7 +962,6 @@ def test_keyless_manifest_replays_persisted_pre_compact_request(tmp_path, monkey
         requested_cpus=None,
         working_directory=str(tmp_path),
         depends_on_task_ids=[],
-        tmux_override=None,
         home_machine="current",
         sharing_mode="private",
         fallback_machines="group",
