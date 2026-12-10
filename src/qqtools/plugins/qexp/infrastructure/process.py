@@ -5,6 +5,7 @@ import os
 import signal
 import sys
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -207,3 +208,32 @@ def terminate_process_group(process_group_id: int, *, grace_seconds: float = 5.0
             return True
         time.sleep(0.05)
     return not is_process_group_alive(process_group_id)
+
+
+_AGENT_MANAGED_ENV_VARS = ("PYTHONPATH", "PYTHONFAULTHANDLER")
+_AGENT_ORIGINAL_ENV_PREFIX = "QEXP_AGENT_ORIGINAL_"
+AGENT_ORIGINAL_ENV_UNSET = "unset"
+
+
+def record_agent_original_env(environment: dict[str, str]) -> None:
+    """Snapshot pre-agent values for agent-managed env vars before overriding them."""
+    for name in _AGENT_MANAGED_ENV_VARS:
+        marker = f"{_AGENT_ORIGINAL_ENV_PREFIX}{name}"
+        if marker not in environment:
+            original = environment.get(name)
+            environment[marker] = AGENT_ORIGINAL_ENV_UNSET if original is None else original
+
+
+def restore_agent_original_env(environment: Mapping[str, str]) -> dict[str, str]:
+    """Return a child environment with agent overrides restored and internal markers popped."""
+    restored = dict(environment)
+    for name in _AGENT_MANAGED_ENV_VARS:
+        marker = f"{_AGENT_ORIGINAL_ENV_PREFIX}{name}"
+        original = restored.pop(marker, None)
+        if original is None:
+            continue
+        if original == AGENT_ORIGINAL_ENV_UNSET:
+            restored.pop(name, None)
+        else:
+            restored[name] = original
+    return restored

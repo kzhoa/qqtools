@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import stat
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -227,3 +227,37 @@ def attempt_log_write_guard(path: Path, value: dict) -> Iterator[None]:
                 ]
             atomic_replace(root / "schema/attempt-log-generation.json", generation)
         yield
+
+
+def extract_traceback_or_tail(lines: Sequence[str], limit: int) -> tuple[list[str], bool]:
+    """Return the last bounded Python traceback block from ``lines``, or the last ``limit`` lines."""
+    if limit <= 0 or not lines:
+        return [], False
+    tb_index: int | None = None
+    for idx in range(len(lines) - 1, -1, -1):
+        if lines[idx].lstrip().startswith("Traceback (most recent call last):"):
+            tb_index = idx
+            break
+    if tb_index is None:
+        return list(lines[-limit:]), False
+
+    block = [lines[tb_index]]
+    saw_frame = False
+    for line in lines[tb_index + 1 :]:
+        stripped = line.lstrip()
+        if line.startswith((" ", "\t")) or stripped.startswith(("File ", "^", "~")):
+            block.append(line)
+            saw_frame = True
+        elif not line.strip() and not saw_frame:
+            block.append(line)
+        elif line.strip():
+            block.append(line)
+            break
+        else:
+            break
+
+    if len(block) <= limit:
+        return block, True
+    if limit >= 4:
+        return [block[0], "... (traceback truncated)", *block[-(limit - 2) :]], True
+    return block[-limit:], True

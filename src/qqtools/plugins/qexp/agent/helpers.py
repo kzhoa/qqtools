@@ -410,6 +410,15 @@ def _publish_project_snapshot(
             if isinstance(gpu_policy, GpuPolicyView)
             else dict(gpu_policy or {})
         )
+        if "external_vram" not in policy_value:
+            from .external_vram import load_cached_external_vram, snapshot_external_vram_summary
+
+            machine_root = (
+                cfg.runtime_root.parent.parent if cfg.runtime_root.parent.name == "projects" else cfg.runtime_root
+            )
+            ext_summary = snapshot_external_vram_summary(load_cached_external_vram(machine_root))
+            if ext_summary is not None:
+                policy_value["external_vram"] = ext_summary
         publish_machine_snapshots(
             cfg,
             instance_id=instance_id,

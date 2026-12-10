@@ -52,10 +52,16 @@ class _Snapshot:
         return selected
 
 
-def _read_phase(cache: LocalObservationCache, phase: str, size: int) -> tuple[_Candidate, ...]:
+def _read_phase(
+    cache: LocalObservationCache,
+    phase: str,
+    size: int,
+    *,
+    group: str | None = None,
+) -> tuple[_Candidate, ...]:
     if not size:
         return ()
-    rows, _exhausted = cache.query_recency_candidates((phase,), limit=size)
+    rows, _exhausted = cache.query_recency_candidates((phase,), group=group, limit=size)
     candidates = []
     for task_id, row_phase, phase_changed_at in rows:
         key = projection._recency_key(task_id, phase_changed_at)
@@ -63,24 +69,59 @@ def _read_phase(cache: LocalObservationCache, phase: str, size: int) -> tuple[_C
     return tuple(candidates)
 
 
+def _allocate_active_phase_budgets(counts: dict[str, int], active_budget: int) -> dict[str, int]:
+    """Reserve fair per-phase minimums within active_budget so running cannot starve queued/blocked."""
+    alloc = dict.fromkeys(_ACTIVE_PHASES, 0)
+    non_empty = [phase for phase in _ACTIVE_PHASES if counts.get(phase, 0) > 0]
+    if not non_empty or active_budget <= 0:
+        return alloc
+    base, rem = divmod(active_budget, len(non_empty))
+    for idx, phase in enumerate(non_empty):
+        target = base + (1 if idx < rem else 0)
+        alloc[phase] = min(counts[phase], target)
+    leftover = active_budget - sum(alloc.values())
+    if leftover > 0:
+        for phase in non_empty:
+            room = counts[phase] - alloc[phase]
+            if room <= 0:
+                continue
+            add = min(room, leftover)
+            alloc[phase] += add
+            leftover -= add
+            if not leftover:
+                break
+    return alloc
+
+
 def _read_samples(
     cache: LocalObservationCache,
     counts: dict[str, int],
     reads_left: int,
     limits: _SampleSizes,
+    *,
+    group: str | None = None,
 ) -> tuple[tuple[_Candidate, ...], tuple[_Candidate, ...], tuple[_Candidate, ...]]:
+    has_active = any(counts.get(phase, 0) > 0 for phase in _ACTIVE_PHASES)
+    failed_reserve = 0
+    if has_active and counts.get(PHASE_FAILED, 0) > 0 and limits.failed > 0 and reads_left >= 2:
+        failed_reserve = min(counts[PHASE_FAILED], limits.failed, max(1, reads_left // 5))
+    active_budget = min(limits.active, max(0, reads_left - failed_reserve))
+    phase_budgets = _allocate_active_phase_budgets(counts, active_budget)
+
     active: list[_Candidate] = []
     for phase in _ACTIVE_PHASES:
-        size = min(counts[phase], min(reads_left, limits.active) - len(active))
-        candidates = _read_phase(cache, phase, size)
+        size = min(counts[phase], phase_budgets[phase], reads_left - len(active))
+        if size <= 0:
+            continue
+        candidates = _read_phase(cache, phase, size, group=group)
         active.extend(candidates)
-        if len(candidates) < size:
-            break
 
     reads_left -= len(active)
     failed_size = min(counts[PHASE_FAILED], reads_left, limits.failed)
     terminal_size = min(reads_left, limits.terminal)
-    failed_keys = _read_phase(cache, PHASE_FAILED, min(counts[PHASE_FAILED], max(failed_size, terminal_size)))
+    failed_keys = _read_phase(
+        cache, PHASE_FAILED, min(counts[PHASE_FAILED], max(failed_size, terminal_size)), group=group
+    )
     # With no active work, the dashboard shows the newest terminal Tasks.
     # Reserve their reads before filling the independent failed sample.
     failed = failed_keys[:failed_size] if active else ()
@@ -90,7 +131,7 @@ def _read_samples(
     terminal_partitions = []
     for phase in TERMINAL_PHASES:
         size = min(counts[phase], terminal_size)
-        candidates = failed_keys[:size] if phase == PHASE_FAILED else _read_phase(cache, phase, size)
+        candidates = failed_keys[:size] if phase == PHASE_FAILED else _read_phase(cache, phase, size, group=group)
         terminal_partitions.append(candidates)
 
     terminal = []
@@ -117,6 +158,8 @@ def _read_snapshot(
     cfg: RootConfig,
     reads_left: int,
     limits: _SampleSizes,
+    *,
+    group: str | None = None,
 ) -> tuple[_Snapshot, dict[str, _Candidate]]:
     state = None
     try:
@@ -133,8 +176,8 @@ def _read_snapshot(
             return _Snapshot("degraded", generation, state["revision"]), {}
         with LocalObservationCache(cfg) as cache:
             watermark = cache.sync(generation)
-            counts = cache.phase_counts()
-            active, failed, terminal = _read_samples(cache, counts, reads_left, limits)
+            counts = cache.phase_counts(group=group)
+            active, failed, terminal = _read_samples(cache, counts, reads_left, limits, group=group)
         snapshot = _Snapshot("active", generation, watermark, counts, active, failed, terminal)
         return snapshot, snapshot.candidates()
     except _INDEX_READ_ERRORS:
@@ -253,6 +296,7 @@ def read_dashboard_summary(
     active_limit: int = 50,
     recent_failed_limit: int = 10,
     recent_terminal_limit: int = 5,
+    group: str | None = None,
 ) -> dict[str, Any]:
     """Read counts and sample identities at one revision with a shared Task read budget."""
     from .api import ObservationError
@@ -269,7 +313,7 @@ def read_dashboard_summary(
     limits = _SampleSizes(active_limit, recent_failed_limit, recent_terminal_limit)
     reads_left = total_limit
     for _ in range(2):
-        snapshot, candidates = _read_snapshot(cfg, reads_left, limits)
+        snapshot, candidates = _read_snapshot(cfg, reads_left, limits, group=group)
         hydrated = _hydrate(cfg, candidates) if candidates else {}
         reads_left -= len(candidates)
         changed = bool(candidates) and not _same_revision(cfg, snapshot)

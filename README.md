@@ -222,19 +222,19 @@ It is built around a shared project root, can work on multi-machines with multi-
 Quick start:
 
 ```bash
-qexp agent init --machine gpu-a
-qexp project init /mnt/share/myproject
-qexp project register /mnt/share/myproject
-qexp use --project /mnt/share/myproject/.qexp
+cd /mnt/share/myproject
+qexp up --init                 # create .qexp, register this machine, and start the agent
 qexp run --name demo1 -- python train.py -c config1.yaml
 qexp run --name demo2 -- python train.py -c config2.yaml
 qexp run --name demo3 -- python train.py -c config3.yaml
 # 3 tasks will be queued and run sequentially
 ```
 
-`qexp agent init` creates the local machine identity and global agent configuration only. `project init`
-creates shared Project truth, `project register` enrolls it in this machine, and `qexp use
---project <project/.qexp>` selects the default Project for ordinary commands. Selection neither
+`qexp up` is the recommended one-step onboarding command: pass `--init` for a brand-new Project,
+or run `qexp up /mnt/share/myproject` on another machine to register an existing Project and ensure the
+local agent is running. You can also manage each setup step explicitly with `qexp agent init --machine gpu-a`,
+`qexp project init /mnt/share/myproject`, `qexp project register /mnt/share/myproject`, and
+`qexp use --project /mnt/share/myproject/.qexp`. Selection neither
 creates nor enrolls a Project. When an ordinary command selects one Project implicitly, qexp prints
 the canonical Project directory and its source to stderr before work begins, for example
 `Project: /mnt/share/myproject (from ~/.qqtools/qexp-context.json)`. Explicit `--project` commands

@@ -1621,6 +1621,7 @@ The submission-owned option matrix is:
 | `-f, --file MANIFEST` | Rejected | Required exactly once |
 | `--project PATH`, `--group NAME`, `--idempotency-key KEY` | Supported | Supported |
 | `--name NAME`, `--depends-on TASK_ID` | Supported | Rejected; use Task fields |
+| `--only KEY_GLOB`, `--deps fail\|include\|ignore` | Rejected | Supported (`--deps` requires `--only`, default `fail`) |
 | `--gpus N`, `--cpus N`, `--home-machine NAME`, `--cwd PATH` | Task values | Override every Task |
 | `--sharing`, `--offer-after` | Supported | Rejected; use manifest placement |
 | `--tmux`, `--no-tmux`, `--no-activate`, `--dry-run` | Supported | Supported |
@@ -1640,10 +1641,11 @@ manifest Group selector and explicit `--group` takes precedence. Supported file-
 The field precedence is explicit CLI, Task, manifest defaults, applicable Project policy, then the
 built-in default. An omitted CLI value never overwrites a manifest value.
 
-A manifest entry may declare a unique `key` of 1–64 ASCII letters, digits, dots, underscores,
+A manifest entry's `command` may be a non-empty list of strings or a POSIX-quoted string parsed client-side via `shlex.split()` (explicitly non-shell; malformed quotes or empty commands are rejected). Each manifest entry may also declare a unique `key` of 1–64 ASCII letters, digits, dots, underscores,
 or hyphens. Use `depends_on_keys` for prerequisites in the same file, including later entries.
 Unknown keys, self-references and cycles are input errors. Use `depends_on_task_ids` for existing
 Tasks in the Project. The submission plan merges both lists into sorted, unique Task IDs.
+With `--only KEY_GLOB` (repeatable or comma-separated), only Tasks whose `key` matches at least one glob are selected; if an excluded upstream `depends_on_keys` entry is encountered, `--deps fail` (the default) fails closed, `--deps include` pulls in transitive upstream dependencies in manifest order, and `--deps ignore` drops excluded `depends_on_keys` references. Because subset selection changes the normalized Task list submitted, using `--only` with `--idempotency-key` produces a distinct canonical `raw_request_digest` from the full manifest (and from other `--only` subsets).
 Dry-run displays the keys and references. The bounded human receipt pairs each displayed ID
 with its key in input order. The JSON receipt returns the complete ordered ID list. Reusing the idempotency key replays those IDs, while a fresh
 submission allocates new ones. Both CLI commands reject `--task-id` and manifests reject
@@ -1950,9 +1952,10 @@ diagnostics to stderr; redirected stdout is supported. Both commands poll shared
 therefore cannot force application buffers to flush or promise a visibility deadline.
 
 Continuous observation is read-only. Closing or interrupting a viewer does not signal a runner,
-cancel work, start an agent, or change shared authority. Both top-level viewers wait for later retries after rendering or draining the terminal result.
-They remain open if no retry arrives. For a finite script, wait for the Task and then use
-`show TASK_ID` or `logs TASK_ID --attempt NUMBER`.
+cancel work, start an agent, or change shared authority. By default, both top-level viewers render or
+drain the terminal result, print a concise status summary to stderr, and exit 0 (while continuing to wait
+if a retry Attempt is already queued during the terminal transition). Pass `--follow-retries` to keep
+either viewer open waiting for later retry Attempts after a terminal result.
 Attempt changes and replaced or truncated log files are announced as stream boundaries; bytes
 lost before a viewer can read them are not recoverable. `logs --follow --tail N` applies the
 tail limit to every new Attempt or file generation, while finite `logs` remains the complete
@@ -2461,6 +2464,19 @@ the policy frozen at launch. A larger interval reduces progress-related local an
 filesystem writes at the cost of freshness; it is not a visibility deadline or a quota on
 arbitrary application I/O.
 
+Per-Task environment overrides (`qexp run -e KEY=VALUE` / `--env`, leading `KEY=VALUE`, manifest
+`defaults.env` and `tasks[i].env` where `null` unsets a default, `--no-inherit-env`, and
+`--inherit-local-env`) are stored in an immutable top-level `operation["task_env"]` namespace on the
+Submission Operation (not on `TaskRecord`), alongside the 15-key curated `resolve_task_env()`
+capture allowlist and 64-hex `submitting_runtime_id`. Reserved keys (`CUDA_VISIBLE_DEVICES`,
+`NVIDIA_VISIBLE_DEVICES`, `QEXP_*`, including `env` wrapper smuggling) are rejected while
+`PYTHONPATH` is permitted; previews redact values to `env_keys` only; non-empty explicit `env` or
+non-default inheritance requires `task_env_v1` in `<project>/.qexp/project/writer-capabilities.json`
+(enabled on fresh Projects or via `qexp admin upgrade advance --project PATH --enable-task-env-writers`).
+Runner launch resolves `task_env` synchronously after launch intent (failing closed with guardian
+exit `78`), resolves `argv[0]` against the resolved child `PATH` (exiting `127` if missing), and
+injects read-only `QEXP_TASK_ID`, `QEXP_GROUP_NAME` (`""` if ungrouped), and `QEXP_ATTEMPT_NUMBER`.
+
 The project tmux policy defaults to disabled and applies only to future observer decisions.
 `run --tmux|--no-tmux` supplies a Task override. For file mode, the invocation switch wins
 every Task, then a per-Task manifest value, then `defaults.tmux`, then project policy,
@@ -2779,10 +2795,12 @@ validation-failed and admission-blocked states retain precedence and next action
 - [ ] Placement authorization and runtime queue scope are separate validated Task domains.
 - [ ] Agents cannot turn a private Task into spillover or produce `private + shared`.
 - [ ] Home machine receives first refusal without receiving a premature claim.
-- [ ] First release offers Tasks only through `qexp task availability set TASK_ID --offer-now` or persisted
-  `after_seconds`.
+- [ ] New spillover submissions without `offer.after_seconds` / `--offer-after` enter `queued_shared`
+      immediately at submit time (no clock proof required); delayed spillover uses `after_seconds`
+      or manual `qexp task availability set TASK_ID --offer-now`.
 - [ ] `--group` overrides manifest `group.name`; omission of both permits ungrouped private work.
-- [ ] Submission never implicitly adds its origin machine to a Group Worker Set.
+- [ ] Submission never implicitly adds its origin machine to a Group Worker Set; `qexp run --workers`
+      rejects mismatched Worker Sets on existing Groups and enforces `private` for ungrouped Tasks.
 - [ ] `group create --workers` uses an exact explicit Worker Set and defaults to `{current}` only
       when the option is omitted.
 - [ ] Both submission input modes may transactionally create a missing named Group without exposing
@@ -2790,8 +2808,9 @@ validation-failed and admission-blocked states retain precedence and next action
 - [ ] Existing Task and Group operations use resource-first command namespaces; `show` is the
   structured single-resource observation verb, `logs` is the specialized application-log byte
   stream, and there is no parallel `inspect` spelling.
-- [ ] The read-only top-level watch and log viewers follow later retries after a terminal
-      result. An Attempt-bound tmux viewer ends when its selected Attempt changes.
+- [ ] The read-only top-level watch and log viewers exit cleanly on terminal state by default
+      and support `--follow-retries` to wait for later retries. An Attempt-bound tmux viewer ends
+      when its selected Attempt changes.
 - [ ] Attempt and Submission Operation remain diagnostic internals without top-level daily CLI
       resource trees; bounded Task-scoped Attempt reads expose the supported inspection surface.
 - [ ] Every CLI leaf is classified as finite, raw, continuous, or compatibility diagnostic;
@@ -2945,13 +2964,24 @@ Counters show nearest whole percentage first, comma-grouped numbers, and
 `<100%` when rounding incomplete work would reach 100. Unknown/zero totals
 have no percentage. Report age is time since agent acceptance, not a heartbeat;
 future times show Clock difference. No report and unavailable evidence differ.
-Frozen disabled policy yields Not enabled; a report lacking overall yields
-Not provided. Unknown policy never implies disabled.
+Frozen disabled policy yields Not enabled for Overall (and gates off `qpipeline`
+Push SDK writes so default runs stay zero-overhead); a report lacking overall
+yields Not provided. Unknown policy never implies disabled. For active
+`running` Tasks whose current Attempt has `no_report`, readers enforce
+**Accepted Push > On-Demand Pull > No report yet** precedence using a bounded
+(`<= 64 KiB` tail, symlink-safe `O_NOFOLLOW`) on-demand log-tail parser over
+ordered `qpipeline` rank-0 non-TTY and `tqdm` outputs without ever merging
+Push and Pull or pulling terminal/queued/unavailable Tasks; `show --details`
+and `show -w --details` display `Progress source: sdk` or `Progress source: log`.
 
 `qqtools.qexp.progress.Counter` is an immutable keyword-only container with
 required current/unit and optional total/label. `update(..., overall=None)`
 replaces the complete report, retaining existing activity arguments and bool
-acceptance semantics. Counts are exact nonnegative int64; current cannot exceed
+acceptance semantics while coalescing throttled in-window intermediate calls on
+an unlocked `time.monotonic()` fast-path before metric capture, normalization,
+or lock acquisition (flushing first ticks immediately and bypassing on `stage`
+changes or `current == total`). Counts are exact nonnegative int64; current
+cannot exceed
 total. Unit is nonempty at most 32 UTF-8 bytes; optional nonempty label is at
 most 64 bytes. Invalid arguments return False without channel writes.
 `validate_update` accepts the same arguments and returns field-qualified errors

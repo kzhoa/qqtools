@@ -12,6 +12,7 @@ from ..task_live_progress import (
     warn_invalid_live_progress_selection,
 )
 from .records import COMPACT_TASK_ID_PATTERN, TaskRecord, new_task_id, validate_identifier
+from .task_env import build_operation_task_env, validate_operation_task_env
 
 
 def allocate_rename_map(task_ids: set[str], cleanup_ids: set[str], retained_cleanup_ids: set[str]) -> dict[str, str]:
@@ -102,5 +103,19 @@ def admission_baseline(document: dict, mapping: dict[str, str], retained_ids: se
             result["live_progress_selection"] = build_live_progress_selection(
                 [{**selection["tasks"][i], "task_id": new} for i, new in zip(indices, new_ids, strict=True)],
                 group_name=group,
+            )
+    if indices and "task_env" in document:
+        new_ids = baseline["resolved_context"]["task_ids"]
+        try:
+            task_env = validate_operation_task_env(document["task_env"], task_ids)
+        except (TypeError, ValueError, RuntimeError):
+            # Preserve malformed task_env untouched so runner launch still fails closed.
+            result["task_env"] = document["task_env"]
+        else:
+            result["task_env"] = build_operation_task_env(
+                [{**task_env["tasks"][i], "task_id": new} for i, new in zip(indices, new_ids, strict=True)],
+                submitting_runtime_id=task_env["submitting_runtime_id"],
+                captured_present=task_env["captured_present"],
+                captured_unset=task_env["captured_unset"],
             )
     return result

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import math
 import re
+import sys
+import warnings
 from itertools import islice
 from pathlib import Path
 from typing import Any
@@ -31,6 +33,97 @@ _COMPLETENESS_FIELDS = frozenset(("complete", "omitted_metrics", "reasons"))
 _METRIC_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.:/-]{0,63}\Z")
 _IDENTIFIER = re.compile(r"[A-Za-z0-9._-]{1,128}\Z")
 _REASONS = frozenset(("invalid_metrics", "metric_limit", "size_limit"))
+_INT64_MIN = -(2**63)
+_INT64_MAX = 2**63 - 1
+_warned_non_cpu_tensor = False
+
+
+def _warn_non_cpu_tensor() -> None:
+    global _warned_non_cpu_tensor
+    if not _warned_non_cpu_tensor:
+        _warned_non_cpu_tensor = True
+        warnings.warn(
+            "qexp progress ignores non-CPU/CUDA PyTorch tensors in metrics to avoid GPU synchronization; "
+            "pass metric.item() explicitly.",
+            RuntimeWarning,
+            stacklevel=4,
+        )
+
+
+def _valid_int64(value: int) -> bool:
+    return _INT64_MIN <= value <= _INT64_MAX
+
+
+def _coerce_scalar_metric(metric: object) -> int | float | None:
+    """Coerce built-in, NumPy, and CPU-only 0-d PyTorch scalar metrics safely."""
+    if type(metric) is int:
+        return metric if _valid_int64(metric) else None
+    if type(metric) is float:
+        return metric if math.isfinite(metric) else None
+
+    np_mod = sys.modules.get("numpy")
+    if np_mod is not None:
+        np_bool = getattr(np_mod, "bool_", None)
+        if np_bool is not None and isinstance(metric, np_bool):
+            return None
+        np_int = getattr(np_mod, "integer", None)
+        if np_int is not None and isinstance(metric, np_int):
+            coerced_int = int(metric)
+            return coerced_int if _valid_int64(coerced_int) else None
+        np_float = getattr(np_mod, "floating", None)
+        if np_float is not None and isinstance(metric, np_float):
+            coerced_float = float(metric)
+            return coerced_float if math.isfinite(coerced_float) else None
+        np_ndarray = getattr(np_mod, "ndarray", None)
+        if np_ndarray is not None and isinstance(metric, np_ndarray):
+            if getattr(metric, "ndim", None) != 0:
+                return None
+            kind = getattr(getattr(metric, "dtype", None), "kind", None)
+            if kind in {"i", "u"}:
+                coerced_int = int(metric.item())
+                return coerced_int if _valid_int64(coerced_int) else None
+            if kind == "f":
+                coerced_float = float(metric.item())
+                return coerced_float if math.isfinite(coerced_float) else None
+            return None
+
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is not None:
+        torch_tensor = getattr(torch_mod, "Tensor", None)
+        if torch_tensor is not None and isinstance(metric, torch_tensor):
+            if getattr(metric, "ndim", None) != 0:
+                return None
+            device_type = getattr(getattr(metric, "device", None), "type", None)
+            if device_type != "cpu":
+                _warn_non_cpu_tensor()
+                return None
+            dtype = getattr(metric, "dtype", None)
+            if dtype == getattr(torch_mod, "bool", None):
+                return None
+            is_complex = getattr(metric, "is_complex", None)
+            if callable(is_complex) and is_complex():
+                return None
+            is_floating = getattr(metric, "is_floating_point", None)
+            try:
+                if callable(is_floating) and is_floating():
+                    coerced_float = float(metric.item())
+                    return coerced_float if math.isfinite(coerced_float) else None
+                int_dtypes = tuple(
+                    dt
+                    for dt in (
+                        getattr(torch_mod, attr, None)
+                        for attr in ("int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64")
+                    )
+                    if dt is not None
+                )
+                if dtype in int_dtypes:
+                    coerced_int = int(metric.item())
+                    return coerced_int if _valid_int64(coerced_int) else None
+            except Exception:
+                return None
+            return None
+
+    return None
 
 
 def _exact_dict_keys(value: dict[str, Any], expected: frozenset[str]) -> bool:
@@ -177,18 +270,11 @@ def capture_metrics(metrics: object) -> tuple[dict[str, int | float], dict[str, 
             if type(name) is not str or len(name) > 64 or _METRIC_NAME.fullmatch(name) is None:
                 invalid_metrics = True
                 continue
-            if type(metric) is int:
-                if metric.bit_length() > 64 or metric < -(2**63) or metric > 2**63 - 1:
-                    invalid_metrics = True
-                    continue
-            elif type(metric) is float:
-                if not math.isfinite(metric):
-                    invalid_metrics = True
-                    continue
-            else:
+            coerced = _coerce_scalar_metric(metric)
+            if coerced is None:
                 invalid_metrics = True
                 continue
-            captured[name] = metric
+            captured[name] = coerced
         if dict.__len__(metrics) != initial_size:
             raise RuntimeError("metrics dict changed size during capture")
     except RuntimeError as exc:

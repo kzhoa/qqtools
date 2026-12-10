@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import os
 import re
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
 from ..project_presentation import encode_display_text
@@ -42,6 +44,18 @@ _RECOVERY_SUMMARIES = {
 def _display_project_dir(shared_root: object) -> str:
     text = encode_display_text(str(shared_root))
     return text.removesuffix("/.qexp")
+
+
+def _normalize_project_root_for_compare(value: object) -> str | None:
+    if not isinstance(value, str) or not value:
+        return None
+    path = Path(value).expanduser()
+    if path.name == ".qexp":
+        path = path.parent
+    try:
+        return str(path.resolve())
+    except OSError:
+        return os.path.normpath(str(path))
 
 
 def _render_machine_init(result: Mapping[str, Any], presentation: Mapping[str, object]) -> str:
@@ -352,13 +366,14 @@ def _render_project_list(result: Mapping[str, Any], _presentation: Mapping[str, 
         return "\n".join(lines)
 
     color = bool(_presentation.get("color", False))
-    saved_root = _presentation.get("saved_project_root")
+    saved_root = _normalize_project_root_for_compare(_presentation.get("saved_project_root"))
     lines = [style_bold(f"Enrolled projects ({len(projects)}):", color=color)]
     row_data: list[tuple[Mapping[str, Any], str, str, str, str, list[str]]] = []
     for project in projects:
         proj_path = str(project.get("shared_root", "")).removesuffix("/.qexp")
         proj_dir = encode_display_text(proj_path)
-        marker = "*" if saved_root and proj_path == saved_root else " "
+        is_default = saved_root is not None and _normalize_project_root_for_compare(proj_path) == saved_root
+        marker = "*" if is_default else " "
         machine = encode_display_text(str(project.get("machine_name") or ""))
         effective = project.get("effective_enabled")
         enabled = (
@@ -377,7 +392,7 @@ def _render_project_list(result: Mapping[str, Any], _presentation: Mapping[str, 
         if binding_state == "draining":
             count = project["drain_blocker_count"]
             notes.append(f"{count} pending {'item' if count == 1 else 'items'}")
-        if saved_root and proj_path == saved_root:
+        if is_default:
             notes.append("default context")
         if project.get("mount_available") is False:
             notes.append("mount unavailable")

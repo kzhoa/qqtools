@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import re
+import shlex
 import warnings
+from collections import deque
 from collections.abc import Hashable, Mapping, Sequence
 from dataclasses import dataclass
+from fnmatch import fnmatchcase
 from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 from typing import Any
@@ -15,6 +18,7 @@ from yaml.constructor import ConstructorError
 from yaml.nodes import MappingNode
 
 from .runtime.records import validate_gpu_limit, validate_group_name, validate_identifier
+from .runtime.task_env import _check_env_wrapper_smuggling, validate_explicit_env, validate_inherit_mode
 from .task_observation import validate_tmux_override
 
 _ROOT_KEYS = {"group", "defaults", "tasks"}
@@ -26,6 +30,7 @@ _DEFAULTS_KEYS = {
     "placement",
     "tmux",
     "live_progress",
+    "env",
 }
 _TASK_KEYS = {
     "key",
@@ -42,6 +47,7 @@ _TASK_KEYS = {
     "depends_on_task_ids",
     "tmux",
     "live_progress",
+    "env",
 }
 _PLACEMENT_KEYS = {"home_machine", "sharing"}
 _SHARING_KEYS = {"mode", "fallback_machines", "offer"}
@@ -99,8 +105,16 @@ def _reject_unknown(value: dict[str, Any], allowed: set[str], path: str) -> None
 
 
 def _command(value: Any, path: str) -> list[str]:
+    if isinstance(value, str):
+        try:
+            parsed = shlex.split(value)
+        except ValueError as exc:
+            raise ValueError(f"{path} has invalid shell-quoted command syntax: {exc}") from exc
+        if not parsed:
+            raise ValueError(f"{path} must parse to a non-empty command.")
+        return parsed
     if not isinstance(value, list) or not value or any(not isinstance(item, str) for item in value):
-        raise ValueError(f"{path} must be a non-empty list of strings.")
+        raise ValueError(f"{path} must be a non-empty list of strings or a POSIX-quoted command string.")
     return list(value)
 
 
@@ -411,6 +425,90 @@ def _validate_effective_placement(placement: dict[str, Any], path: str) -> None:
         raise ValueError(f"{path} declares private sharing with fallback or offer.")
 
 
+def _normalize_only_patterns(only: Sequence[str]) -> tuple[str, ...]:
+    patterns: list[str] = []
+    for raw in only:
+        if not isinstance(raw, str):
+            raise ValueError("--only patterns must be strings.")
+        for item in raw.split(","):
+            if not item:
+                raise ValueError("--only patterns must not be empty.")
+            patterns.append(item)
+    if not patterns:
+        raise ValueError("--only requires at least one key pattern.")
+    return tuple(patterns)
+
+
+def _filter_manifest_entries(
+    entries: list[dict[str, Any]],
+    *,
+    only: Sequence[str],
+    deps_mode: str,
+) -> list[dict[str, Any]]:
+    if deps_mode not in {"fail", "include", "ignore"}:
+        raise ValueError("--deps must be one of 'fail', 'include', or 'ignore'.")
+    validate_manifest_keys(entries)
+    patterns = _normalize_only_patterns(only)
+
+    key_to_index: dict[str, int] = {}
+    for index, entry in enumerate(entries):
+        key = entry.get("key")
+        if isinstance(key, str):
+            key_to_index[key] = index
+
+    matched_indices = [
+        index
+        for index, entry in enumerate(entries)
+        if isinstance(entry.get("key"), str) and any(fnmatchcase(entry["key"], pattern) for pattern in patterns)
+    ]
+    if not matched_indices:
+        raise ValueError(f"no manifest tasks matched --only patterns: {', '.join(patterns)}.")
+
+    selected_set = set(matched_indices)
+    selected_keys = {entries[index]["key"] for index in selected_set}
+
+    if deps_mode == "fail":
+        missing_upstream: set[str] = set()
+        dependent_keys: list[str] = []
+        for index in matched_indices:
+            refs = entries[index].get("depends_on_keys", ())
+            omitted = [ref for ref in refs if ref not in selected_keys]
+            if omitted:
+                missing_upstream.update(omitted)
+                dependent_keys.append(str(entries[index]["key"]))
+        if missing_upstream:
+            raise ValueError(
+                f"manifest --only selection omits upstream depends_on_keys ({', '.join(sorted(missing_upstream))}) "
+                f"required by {', '.join(dependent_keys)}; pass --deps include to include them or "
+                "--deps ignore to drop those dependencies."
+            )
+        selected_indices = matched_indices
+    elif deps_mode == "include":
+        queue = deque(matched_indices)
+        while queue:
+            current = queue.popleft()
+            for ref in entries[current].get("depends_on_keys", ()):
+                dep_index = key_to_index[ref]
+                if dep_index not in selected_set:
+                    selected_set.add(dep_index)
+                    queue.append(dep_index)
+        selected_indices = [index for index in range(len(entries)) if index in selected_set]
+    else:
+        selected_indices = matched_indices
+
+    filtered: list[dict[str, Any]] = []
+    for index in selected_indices:
+        entry = dict(entries[index])
+        if deps_mode == "ignore" and "depends_on_keys" in entry:
+            kept_refs = [ref for ref in entry.get("depends_on_keys", ()) if ref in selected_keys]
+            if kept_refs:
+                entry["depends_on_keys"] = kept_refs
+            else:
+                entry.pop("depends_on_keys", None)
+        filtered.append(entry)
+    return filtered
+
+
 def parse_submission_manifest(
     path: Path,
     *,
@@ -422,6 +520,10 @@ def parse_submission_manifest(
     requested_cpus: int | None | object = UNSET,
     home_machine: str | None | object = UNSET,
     working_directory: str | Path | None | object = UNSET,
+    env_override: Mapping[str, str] | None | object = UNSET,
+    inherit_env: str | object = UNSET,
+    only: Sequence[str] | None = None,
+    deps_mode: str = "fail",
     project_directory: Path | None = None,
     invocation_cwd: Path | None = None,
 ) -> ManifestNormalization:
@@ -443,6 +545,12 @@ def parse_submission_manifest(
         None if live_progress_override is UNSET else live_progress_override,
         "live_progress_override",
     )
+    cli_env = (
+        {}
+        if env_override is UNSET or env_override is None
+        else validate_explicit_env(env_override, "env override", allow_none=False)
+    )
+    inherit_env_value = "auto" if inherit_env is UNSET else validate_inherit_mode(inherit_env, "inherit_env override")
     for label, value in (("requested_gpus", requested_gpus), ("requested_cpus", requested_cpus)):
         if value is not UNSET and value is not None and (type(value) is not int or value < 0):
             if label == "requested_cpus" and type(value) is int and value >= 1:
@@ -500,6 +608,9 @@ def parse_submission_manifest(
     else:
         default_gpus = 1
     default_cpus = _requested_cpus(defaults.get("requested_cpus"), "defaults.requested_cpus")
+    default_env = (
+        validate_explicit_env(defaults.get("env"), "defaults.env", allow_none=False) if "env" in defaults else {}
+    )
     default_cwd = defaults.get("working_directory")
     if default_cwd is not None:
         default_cwd = _resolve_working_directory(
@@ -508,6 +619,8 @@ def parse_submission_manifest(
     tasks = root.get("tasks")
     if not isinstance(tasks, list) or not tasks:
         raise ValueError("tasks must be a non-empty list.")
+    if only is not None:
+        tasks = _filter_manifest_entries(tasks, only=only, deps_mode=deps_mode)
 
     normalized: list[dict[str, Any]] = []
     sources: list[dict[str, str]] = []
@@ -606,11 +719,13 @@ def parse_submission_manifest(
 
         # Placement fields use task > defaults > built-in.  A task CPU/GPU lane
         # is checked after every supported bulk override has been applied.
+        task_command = _command(entry["command"], f"{task_path}.command")
+        _check_env_wrapper_smuggling(task_command)
         item = {
             **({"key": key} if key is not None else {}),
             **({"depends_on_keys": sorted(set(refs))} if refs else {}),
             "name": name,
-            "command": _command(entry["command"], f"{task_path}.command"),
+            "command": task_command,
             "requested_gpus": effective_gpus,
             "requested_cpus": effective_cpus,
             "working_directory": effective_cwd,
@@ -626,6 +741,25 @@ def parse_submission_manifest(
             item["task_id"] = None
         if effective_live_progress is not None:
             item["live_progress"] = effective_live_progress
+        merged_env: dict[str, str] = dict(default_env)
+        task_env_keys: set[str] = set()
+        if "env" in entry:
+            task_env = validate_explicit_env(entry.get("env"), f"{task_path}.env", allow_none=True)
+            for env_key, env_val in task_env.items():
+                if env_val is None:
+                    merged_env.pop(env_key, None)
+                else:
+                    merged_env[env_key] = env_val
+                task_env_keys.add(env_key)
+        if cli_env:
+            merged_env.update(cli_env)
+        merged_env = validate_explicit_env(merged_env, f"{task_path}.env", allow_none=False)
+        if merged_env:
+            item["env"] = merged_env
+        if inherit_env_value != "auto":
+            item["inherit_env"] = inherit_env_value
+        env_source = "cli" if cli_env else "task" if task_env_keys else "defaults" if default_env else "builtin"
+        inherit_source = "cli" if inherit_env_value != "auto" else "builtin"
         if "sharing_mode" not in item or item["sharing_mode"] is None:
             raise ValueError(f"{task_path}.placement.sharing.mode cannot be null.")
         _sharing_mode(item["sharing_mode"], f"{task_path}.sharing.mode")
@@ -673,6 +807,8 @@ def parse_submission_manifest(
                 "depends_on_task_ids": "task" if "depends_on_task_ids" in entry else "builtin",
                 "tmux_override": tmux_source,
                 "live_progress": live_progress_source,
+                "env": env_source,
+                "inherit_env": inherit_source,
             }
         )
     return ManifestNormalization(
@@ -706,12 +842,17 @@ def normalize_command_submission(
     depends_on_task_ids: list[str] | None = None,
     tmux_override: bool | None = None,
     live_progress_override: bool | None = None,
+    env: Mapping[str, str] | None = None,
+    inherit_env: str = "auto",
     invocation_cwd: Path | None = None,
     project_directory: Path | None = None,
 ) -> tuple[dict[str, Any], dict[str, str]]:
     """Normalize command mode using the same runtime-facing Task keys."""
     if not command or any(not isinstance(item, str) for item in command):
         raise ValueError("submit requires a non-empty command argv.")
+    _check_env_wrapper_smuggling(command)
+    validated_env = validate_explicit_env(env, "env", allow_none=False)
+    validated_inherit = validate_inherit_mode(inherit_env, "inherit_env")
     cwd = Path(invocation_cwd or Path.cwd()).expanduser().resolve()
     directory = Path(working_directory or cwd)
     if not directory.is_absolute():
@@ -739,6 +880,10 @@ def normalize_command_submission(
     }
     if live_progress_value is not None:
         item["live_progress"] = live_progress_value
+    if validated_env:
+        item["env"] = validated_env
+    if validated_inherit != "auto":
+        item["inherit_env"] = validated_inherit
     _validate_effective_placement(item, "command placement")
     _validate_lane(item, 0)
     return item, {
@@ -755,6 +900,8 @@ def normalize_command_submission(
         "depends_on_task_ids": "cli" if depends_on_task_ids else "builtin",
         "tmux_override": "cli" if tmux_override is not None else "project_policy",
         "live_progress": "cli" if live_progress_value is not None else "group",
+        "env": "cli" if validated_env else "builtin",
+        "inherit_env": "cli" if validated_inherit != "auto" else "builtin",
     }
 
 

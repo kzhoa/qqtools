@@ -72,11 +72,21 @@ def test_broken_isatty_is_noninteractive(monkeypatch):
     assert render_mode.resolve_render_mode("auto", True, True)[0] == "plain"
 
 
-def _observer(monkeypatch, *, rank=0, max_steps=15000, max_epochs=10):
+def _observer(monkeypatch, *, rank=0, max_steps=15000, max_epochs=10, detail="1"):
     monkeypatch.setenv("QEXP_PROGRESS_V3_PATH", "/unused")
+    if detail is None:
+        monkeypatch.delenv("QEXP_PROGRESS_DETAIL", raising=False)
+    else:
+        monkeypatch.setenv("QEXP_PROGRESS_DETAIL", detail)
     return qexp_progress.qexp_progress_factory(
         ObservationContext(rank=rank, max_steps=max_steps, max_epochs=max_epochs)
     )
+
+
+def test_adapter_absent_without_live_progress_opt_in(monkeypatch):
+    # Explicit "0" opts out of Push writes; unset QEXP_PROGRESS_DETAIL retains L1 older-runner Push compatibility.
+    assert _observer(monkeypatch, rank=0, detail="0") is None
+    assert _observer(monkeypatch, rank=0, detail=None) is not None
 
 
 @pytest.mark.parametrize("rank", [1, 2, 7])

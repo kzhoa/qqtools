@@ -14,6 +14,8 @@ _DEFAULTS: dict[str, Any] = {
     "enabled": False,
     "destination": None,
     "timeout_seconds": 5,
+    "events": "all",
+    "include_failure_tail": False,
 }
 
 

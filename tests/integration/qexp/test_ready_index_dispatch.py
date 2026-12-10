@@ -709,10 +709,10 @@ def test_regular_dispatch_reports_borrow_admission_requirement(tmp_path: Path) -
     )
 
 
-def test_primary_projection_cursor_uses_lexicographic_catalog_order(tmp_path: Path) -> None:
+def test_primary_projection_cursor_uses_stored_slot_order(tmp_path: Path) -> None:
     cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
-    # Insert in the reverse lexical order to ensure directory enumeration
-    # cannot define cursor progression.
+    # Insert in reverse lexical order; durable slot order (FIFO), not directory
+    # enumeration or lexical sorting, defines cursor progression.
     submit(cfg, ["echo", "z"], task_id="ztask199f000")
     submit(cfg, ["echo", "a"], task_id="atask3126000")
     _activate_ready(cfg)
@@ -721,8 +721,8 @@ def test_primary_projection_cursor_uses_lexicographic_catalog_order(tmp_path: Pa
     first = peek_primary_ready_marker(cfg, "probe", "home", None, budget)
     second = peek_primary_ready_marker(cfg, "probe", "home", first.cursor, budget)
 
-    assert first.reference is not None and first.reference.task_id == "atask3126000"
-    assert second.reference is not None and second.reference.task_id == "ztask199f000"
+    assert first.reference is not None and first.reference.task_id == "ztask199f000"
+    assert second.reference is not None and second.reference.task_id == "atask3126000"
 
 
 def test_group_role_sync_closes_every_affected_primary_route(
@@ -1900,3 +1900,189 @@ def test_machine_dispatch_keeps_unconfirmed_handoff_pending(tmp_path: Path) -> N
         read_json(shared_paths(cfg.shared_root)["tasks"] / f"{task.task_id}.json")["task"]["state"]["projection"]
         == "running"
     )
+
+
+def test_ready_traversal_follows_submission_order_within_64_slot_partition(tmp_path: Path) -> None:
+    from qqtools.plugins.qexp.runtime.ready.traversal import ReadyCursor, peek_primary_ready_marker, peek_ready_marker
+
+    cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
+    # Submit 64 tasks with descending task IDs so lexical order is the exact reverse of submission order.
+    submitted_ids = [f"t{99 - idx:02d}000000000" for idx in range(64)]
+    for tid in submitted_ids:
+        submit(cfg, ["echo", tid], task_id=tid)
+    _activate_ready(cfg)
+
+    # 1. ReadyTraversalBatch traverses all 64 slots in exact submission order and wraps at end.
+    batch = ReadyTraversalBatch(cfg, "standalone", "home")
+    observed_batch: list[str] = []
+    for _ in range(64):
+        step = batch.next()
+        assert step.reference is not None
+        observed_batch.append(step.reference.task_id)
+        assert step.wrapped is False
+    wrap_step = batch.next()
+    assert wrap_step.reference is None
+    assert wrap_step.wrapped is True
+    assert observed_batch == submitted_ids
+
+    # 2. peek_ready_marker traverses in the same 64-slot submission order.
+    cursor: ReadyCursor | None = None
+    observed_peek: list[str] = []
+    for _ in range(64):
+        peek = peek_ready_marker(
+            cfg,
+            "standalone",
+            "home",
+            cursor,
+            SliceBudget(WorkBudgetPolicy(soft_deadline_ms=60_000)),
+        )
+        assert peek.reference is not None
+        observed_peek.append(peek.reference.task_id)
+        cursor = peek.cursor
+    assert observed_peek == submitted_ids
+
+    # 3. peek_primary_ready_marker traverses in the same 64-slot submission order.
+    primary_cursor: ReadyCursor | None = None
+    observed_primary: list[str] = []
+    for _ in range(64):
+        peek = peek_primary_ready_marker(
+            cfg,
+            "standalone",
+            "home",
+            primary_cursor,
+            SliceBudget(WorkBudgetPolicy(soft_deadline_ms=60_000)),
+        )
+        assert peek.reference is not None
+        observed_primary.append(peek.reference.task_id)
+        primary_cursor = peek.cursor
+    assert observed_primary == submitted_ids
+
+
+def test_ready_traversal_legacy_absent_after_name_falls_back_to_slot_zero(tmp_path: Path) -> None:
+    from qqtools.plugins.qexp.runtime.ready.traversal import ReadyCursor, peek_primary_ready_marker, peek_ready_marker
+
+    cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
+    ordered_ids = ["z00000000001", "a00000000002", "m00000000003"]
+    for tid in ordered_ids:
+        submit(cfg, ["echo", tid], task_id=tid)
+    _activate_ready(cfg)
+
+    from qqtools.plugins.qexp.runtime.ready import routes
+
+    partition = read_json(routes.partition_record_path(cfg.shared_root, "home", cfg.machine_name, "0000000000000001"))[
+        "ready_partition"
+    ]
+    assert partition["slots"] == [f"{tid}.1.json" for tid in ordered_ids]
+
+    absent_cursor = ReadyCursor("standalone", cfg.machine_name, "home", 0, "0000000000000001", "legacy999999.1.json", 1)
+    assert (
+        peek_ready_marker(
+            cfg,
+            "standalone",
+            "home",
+            absent_cursor,
+            SliceBudget(WorkBudgetPolicy(soft_deadline_ms=60_000)),
+        ).reference.task_id
+        == "z00000000001"
+    )
+    assert (
+        peek_primary_ready_marker(
+            cfg,
+            "standalone",
+            "home",
+            absent_cursor,
+            SliceBudget(WorkBudgetPolicy(soft_deadline_ms=60_000)),
+        ).reference.task_id
+        == "z00000000001"
+    )
+
+    present_cursor = ReadyCursor(
+        "standalone", cfg.machine_name, "home", 0, "0000000000000001", "a00000000002.1.json", 1
+    )
+    assert (
+        peek_ready_marker(
+            cfg,
+            "standalone",
+            "home",
+            present_cursor,
+            SliceBudget(WorkBudgetPolicy(soft_deadline_ms=60_000)),
+        ).reference.task_id
+        == "m00000000003"
+    )
+    assert (
+        peek_primary_ready_marker(
+            cfg,
+            "standalone",
+            "home",
+            present_cursor,
+            SliceBudget(WorkBudgetPolicy(soft_deadline_ms=60_000)),
+        ).reference.task_id
+        == "m00000000003"
+    )
+
+
+def test_ready_traversal_fifo_preserves_anti_pinning_and_backfill(tmp_path: Path) -> None:
+    work = tmp_path / "work"
+    work.mkdir()
+    cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
+    create_group(cfg, "paused")
+    # Submit paused task first (highest ID), then two runnable tasks in submission order.
+    paused = submit(cfg, ["echo", "paused"], task_id="z00000000001", group="paused", working_dir=work)
+    first_ready = submit(cfg, ["echo", "r1"], task_id="m00000000002", working_dir=work)
+    second_ready = submit(cfg, ["echo", "r2"], task_id="a00000000003", working_dir=work)
+    group_file = group_namespace.group_directory(cfg.shared_root) / "paused.json"
+    group = read_json(group_file)
+    group["group"]["dispatch_state"] = "paused"
+    atomic_replace(group_file, group)
+    _activate_ready(cfg)
+
+    runtime = MachineRuntime(tmp_path / "machine-runtime")
+    runtime.add_binding(cfg.shared_root, cfg.machine_name)
+    executor = _BatchedRecordingExecutor()
+    with attached_project_io_executor(runtime):
+        run_isolated_dispatch_until(
+            runtime,
+            lambda _items: len(executor.launched) == 2,
+            available_gpus=[0, 1],
+            executor=executor,
+        )
+
+    assert executor.launched == [first_ready.task_id, second_ready.task_id]
+    assert paused.task_id not in executor.launched
+
+
+def test_rebuild_primary_ready_index_sorts_by_submission_timestamps_with_task_id_tiebreak(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from qqtools.plugins.qexp.runtime.ready import primary_candidates, rebuild
+
+    cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
+    tasks_info = [
+        ("z00000000001", "2026-12-01T00:00:01Z", "2026-12-01T00:00:01Z"),
+        ("b00000000002", "2026-12-01T00:00:02Z", "2026-12-01T00:00:02Z"),
+        ("a00000000003", "2026-12-01T00:00:02Z", "2026-12-01T00:00:02Z"),
+        ("c00000000004", None, "2026-12-01T00:00:03Z"),
+    ]
+    paths: list[Path] = []
+    for tid, queued_at, created_at in tasks_info:
+        submit(cfg, ["echo", tid], task_id=tid)
+        tpath = shared_paths(cfg.shared_root)["tasks"] / f"{tid}.json"
+        doc = read_json(tpath)
+        doc["task"]["placement_runtime"]["queued_home_at"] = queued_at
+        doc["meta"]["created_at"] = created_at
+        atomic_replace(tpath, doc)
+        paths.append(tpath)
+
+    # Yield task paths in deliberately scrambled directory order.
+    monkeypatch.setattr(rebuild, "iter_json", lambda _dir: iter([paths[3], paths[1], paths[0], paths[2]]))
+    synced: list[str] = []
+    original_sync = primary_candidates.sync_task_candidate_under_lock
+
+    def record_sync(c, task, ref, **kwargs):
+        synced.append(task.task_id)
+        return original_sync(c, task, ref, **kwargs)
+
+    monkeypatch.setattr(primary_candidates, "sync_task_candidate_under_lock", record_sync)
+    rebuild_primary_ready_index(cfg)
+
+    assert synced == ["z00000000001", "a00000000003", "b00000000002", "c00000000004"]

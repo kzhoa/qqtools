@@ -20,6 +20,23 @@ from .machine_naming import machine_command_prefix
 AGENT_CONFIG_VERSION = 1
 AGENT_MODES = frozenset({AGENT_MODE_DAEMON, AGENT_MODE_ON_DEMAND})
 DEFAULT_AGENT_MODE = AGENT_MODE_DAEMON
+DEFAULT_EXTERNAL_VRAM_THRESHOLD_MIB = 1024
+DEFAULT_EXTERNAL_VRAM_POLICY = "prefer-clean"
+EXTERNAL_VRAM_POLICIES = frozenset({"prefer-clean", "skip-busy", "ignore"})
+
+
+def validate_external_vram_threshold_mib(value: Any) -> int:
+    """Validate non-negative integer MiB threshold for external GPU VRAM checks."""
+    if type(value) is not int or value < 0:
+        raise ValueError("external_vram_threshold_mib must be a non-negative integer.")
+    return value
+
+
+def validate_external_vram_policy(value: Any) -> str:
+    """Validate external GPU VRAM scheduling policy."""
+    if not isinstance(value, str) or value not in EXTERNAL_VRAM_POLICIES:
+        raise ValueError("external_vram_policy must be one of: prefer-clean, skip-busy, ignore.")
+    return value
 
 
 def validate_agent_name(name: str) -> str:
@@ -52,11 +69,19 @@ class AgentConfig:
     revision: int = 0
     provenance: str = "default"
     log_max_bytes: int = DEFAULT_LOG_MAX_BYTES
+    external_vram_threshold_mib: int = DEFAULT_EXTERNAL_VRAM_THRESHOLD_MIB
+    external_vram_policy: str = DEFAULT_EXTERNAL_VRAM_POLICY
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "name", validate_agent_name(self.name))
         object.__setattr__(self, "agent_mode", validate_agent_mode(self.agent_mode))
         object.__setattr__(self, "log_max_bytes", parse_log_size(self.log_max_bytes))
+        object.__setattr__(
+            self,
+            "external_vram_threshold_mib",
+            validate_external_vram_threshold_mib(self.external_vram_threshold_mib),
+        )
+        object.__setattr__(self, "external_vram_policy", validate_external_vram_policy(self.external_vram_policy))
         if type(self.revision) is not int or self.revision < 0:
             raise ValueError("agent config revision must be a non-negative integer.")
         if not isinstance(self.provenance, str) or not self.provenance:
@@ -72,6 +97,8 @@ class AgentConfig:
             "name": self.name,
             "agent_mode": self.agent_mode,
             "log_max_bytes": self.log_max_bytes,
+            "external_vram_threshold_mib": self.external_vram_threshold_mib,
+            "external_vram_policy": self.external_vram_policy,
             "revision": self.revision,
             "provenance": self.provenance,
         }
@@ -88,6 +115,10 @@ class AgentConfig:
                 name=value["name"],
                 agent_mode=value.get("agent_mode", DEFAULT_AGENT_MODE),
                 log_max_bytes=value.get("log_max_bytes", DEFAULT_LOG_MAX_BYTES),
+                external_vram_threshold_mib=value.get(
+                    "external_vram_threshold_mib", DEFAULT_EXTERNAL_VRAM_THRESHOLD_MIB
+                ),
+                external_vram_policy=value.get("external_vram_policy", DEFAULT_EXTERNAL_VRAM_POLICY),
                 revision=value.get("revision", 0),
                 provenance=value.get("provenance", "default"),
             )
@@ -170,6 +201,12 @@ def initialize_agent_config(runtime: Any, name: str, *, agent_mode: str | None =
             validated_name,
             selected_mode,
             log_max_bytes=previous.log_max_bytes if previous is not None else DEFAULT_LOG_MAX_BYTES,
+            external_vram_threshold_mib=(
+                previous.external_vram_threshold_mib if previous is not None else DEFAULT_EXTERNAL_VRAM_THRESHOLD_MIB
+            ),
+            external_vram_policy=(
+                previous.external_vram_policy if previous is not None else DEFAULT_EXTERNAL_VRAM_POLICY
+            ),
             revision=revision,
             provenance=provenance,
         )
@@ -208,12 +245,23 @@ def set_agent_config(
     name: str | None = None,
     agent_mode: str | None = None,
     log_max_bytes: str | int | None = None,
+    external_vram_threshold_mib: int | None = None,
+    external_vram_policy: str | None = None,
 ) -> AgentConfig:
     """Publish a revisioned global agent configuration update."""
     machine_runtime = _as_runtime(runtime)
     machine_runtime.require_initialized()
-    if name is None and agent_mode is None and log_max_bytes is None:
-        raise ValueError("set_agent_config requires name, agent_mode, or log_max_bytes.")
+    if (
+        name is None
+        and agent_mode is None
+        and log_max_bytes is None
+        and external_vram_threshold_mib is None
+        and external_vram_policy is None
+    ):
+        raise ValueError(
+            "set_agent_config requires name, agent_mode, log_max_bytes, "
+            "external_vram_threshold_mib, or external_vram_policy."
+        )
     with machine_runtime.config_guard():
         current = _stored_config(machine_runtime)
         if current is None:
@@ -223,7 +271,15 @@ def set_agent_config(
         with machine_runtime.registry_guard() if renaming else nullcontext():
             if renaming:
                 _require_rename_allowed(machine_runtime, validate_agent_name(name))
-            return _publish_update(machine_runtime, current, name, agent_mode, log_max_bytes)
+            return _publish_update(
+                machine_runtime,
+                current,
+                name,
+                agent_mode,
+                log_max_bytes,
+                external_vram_threshold_mib=external_vram_threshold_mib,
+                external_vram_policy=external_vram_policy,
+            )
 
 
 def _publish_update(
@@ -232,11 +288,24 @@ def _publish_update(
     name: str | None,
     agent_mode: str | None,
     log_max_bytes: str | int | None,
+    *,
+    external_vram_threshold_mib: int | None = None,
+    external_vram_policy: str | None = None,
 ) -> AgentConfig:
     updated = AgentConfig(
         validate_agent_name(name) if name is not None else current.name,
         validate_agent_mode(agent_mode) if agent_mode is not None else current.agent_mode,
         log_max_bytes=parse_log_size(log_max_bytes) if log_max_bytes is not None else current.log_max_bytes,
+        external_vram_threshold_mib=(
+            validate_external_vram_threshold_mib(external_vram_threshold_mib)
+            if external_vram_threshold_mib is not None
+            else current.external_vram_threshold_mib
+        ),
+        external_vram_policy=(
+            validate_external_vram_policy(external_vram_policy)
+            if external_vram_policy is not None
+            else current.external_vram_policy
+        ),
         revision=current.revision + 1,
         provenance="configured",
     )
@@ -256,6 +325,8 @@ def agent_config_payload(runtime: Any) -> dict[str, Any]:
         "agent_mode": config.agent_mode,
         "log_max_bytes": config.log_max_bytes,
         "log_max_size": format_log_size(config.log_max_bytes),
+        "external_vram_threshold_mib": config.external_vram_threshold_mib,
+        "external_vram_policy": config.external_vram_policy,
         "revision": config.revision,
         "provenance": config.provenance,
         "runtime_id": machine_runtime.instance_id,
@@ -266,6 +337,9 @@ __all__ = [
     "AGENT_CONFIG_VERSION",
     "AGENT_MODES",
     "AgentConfig",
+    "DEFAULT_EXTERNAL_VRAM_POLICY",
+    "DEFAULT_EXTERNAL_VRAM_THRESHOLD_MIB",
+    "EXTERNAL_VRAM_POLICIES",
     "GlobalAgentConfig",
     "MachineRenameBlocked",
     "agent_config_payload",
@@ -275,4 +349,6 @@ __all__ = [
     "set_agent_config",
     "validate_agent_mode",
     "validate_agent_name",
+    "validate_external_vram_policy",
+    "validate_external_vram_threshold_mib",
 ]

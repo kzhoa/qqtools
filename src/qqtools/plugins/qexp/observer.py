@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import math
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -101,6 +102,7 @@ def _unavailable_current_view(task: TaskRecord, reason: str) -> dict[str, Any]:
         "selected_progress_version": None,
         "selected_progress_protocol_version": None,
         "reporting_policy": {"state": "unknown", "reason": "policy_not_collected"},
+        "exit_code": None,
     }
 
 
@@ -254,7 +256,7 @@ def _read_current_attempt(cfg: RootConfig, task: TaskRecord) -> tuple[AttemptRec
         if (
             current_id is None
             or attempt.attempt_id != current_id
-            or attempt.phase not in {"starting", "running"}
+            or attempt.phase not in {"claimed", "starting", "running"}
             or claim.get("attempt_id") != attempt.attempt_id
             or claim.get("attempt_number") != attempt.attempt_number
             or claim.get("fencing_token") != attempt.current_fencing_token
@@ -377,6 +379,7 @@ def inspect_current_task(cfg: RootConfig, task_id: str) -> dict[str, Any]:
             "selected_progress_version": legacy_version,
             "selected_progress_protocol_version": selected_version,
             "reporting_policy": policy,
+            "exit_code": None,
         }
         if selection_reason != "identity_mismatch":
             scheduling = TaskSchedulingObserver(cfg).inspect(latest_task)
@@ -419,6 +422,7 @@ def inspect_current_task(cfg: RootConfig, task_id: str) -> dict[str, Any]:
         "selected_progress_version": legacy_version,
         "selected_progress_protocol_version": selected_version,
         "reporting_policy": policy,
+        "exit_code": attempt.result.get("exit_code") if isinstance(attempt.result, Mapping) else None,
     }
 
 

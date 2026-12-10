@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import shlex
 import socket
 import uuid
 from dataclasses import dataclass, replace
@@ -20,10 +21,12 @@ from ..agent.inventory import (
     inventory_selection_error,
     observe_live_bindings,
 )
+from ..agent.lifecycle import get_machine_agent_status
 from ..agent.project_recovery import assert_binding_mutation_allowed
 from ..agent.setup import (
     _load_project_identity,
     initialize_machine,
+    initialize_project,
     register_projects,
     renew_local_registration,
     set_project_enablement,
@@ -33,6 +36,7 @@ from ..layout import load_machine_registration, load_root_config
 from ..runtime.registration_authority import RegistrationIdentity, registration_state
 from ..runtime.registration_protocol import assert_name_unreserved
 from ..saved_context import normalize_project_path
+from .bootstrap import _has_legacy_project_markers
 from .errors import CliOperationalError, CliUsageError, RemediationStep
 from .interaction import ask_yes_no, is_interactive_session
 from .output.primitives import format_action
@@ -56,6 +60,7 @@ class UpPlan:
     entry: ProjectInventoryEntry | None
     registration_state: str
     foreign_owner: RegistrationIdentity | None = None
+    needs_init: bool = False
 
     @property
     def foreign_generation(self) -> str | None:
@@ -70,6 +75,8 @@ class UpPlan:
         steps = []
         if self.runtime_id is None:
             steps.append(f"Initialize this machine as {self.machine_name}")
+        if self.needs_init:
+            steps.append(f"Initialize new Project at {self.project_directory}")
         if self.binding is None:
             action = "Adopt the inactive registration" if self.foreign_generation else "Register this Project"
             steps.append(f"{action} as {self.machine_name}")
@@ -99,8 +106,51 @@ def _up_command(plan: UpPlan, *, machine_name: str | None = None, adopt: bool = 
     name = machine_name or plan.requested_machine
     if plan.runtime_id is None or adopt:
         name = name or plan.machine_name
+    init_flag = ["--init"] if plan.needs_init else []
     adoption = ["--adopt-existing"] if adopt else []
-    return lifecycle_command(plan.runtime, "up", str(plan.project_directory), "--yes", *_machine_args(name), *adoption)
+    return lifecycle_command(
+        plan.runtime, "up", str(plan.project_directory), *init_flag, "--yes", *_machine_args(name), *adoption
+    )
+
+
+def _init_target_shared_root(
+    selector: str | Path | None,
+    *,
+    entries: tuple[ProjectInventoryEntry, ...],
+    cwd: Path,
+) -> Path | None:
+    """Return a missing shared_root to initialize when `qexp up --init` is requested."""
+    if selector is not None:
+        if find_inventory_entries(entries, selector, cwd=cwd):
+            return None
+        candidate = normalize_project_path(cwd / Path(selector).expanduser())
+        if candidate.exists() or candidate.is_symlink():
+            return None
+        if _has_legacy_project_markers(candidate.parent):
+            raise CliOperationalError(
+                f"Existing legacy metadata in {candidate.parent} cannot be initialized automatically.",
+                code="damaged_or_legacy_project",
+                next_action=shlex.join(["qexp", "admin", "check", "--project", str(candidate.parent)]),
+            )
+        return candidate
+    try:
+        selection = resolve_project(invocation_cwd=cwd, validate_contract=True)
+    except ProjectSelectionError as exc:
+        if not str(exc).startswith("Project is required;"):
+            return None
+    else:
+        if selection.source != "saved":
+            return None
+    candidate = normalize_project_path(cwd)
+    if candidate.exists() or candidate.is_symlink():
+        return None
+    if _has_legacy_project_markers(candidate.parent):
+        raise CliOperationalError(
+            f"Existing legacy metadata in {candidate.parent} cannot be initialized automatically.",
+            code="damaged_or_legacy_project",
+            next_action=shlex.join(["qexp", "admin", "check", "--project", str(candidate.parent)]),
+        )
+    return candidate
 
 
 def _project_root(
@@ -187,8 +237,9 @@ def inspect_up_plan(
     *,
     cwd: Path,
     machine_name: str | None = None,
+    allow_init: bool = False,
 ) -> UpPlan:
-    """Inspect one existing Project and the local identity without creating runtime state."""
+    """Inspect one existing Project (or planned `--init` target) and local identity without writing state."""
     runtime_id = None
     entries = ()
     bindings = ()
@@ -221,6 +272,23 @@ def inspect_up_plan(
                 ),
             ),
         ) from exc
+
+    if allow_init:
+        init_root = _init_target_shared_root(selector, entries=entries, cwd=cwd)
+        if init_root is not None:
+            chosen_name = _proposed_name(machine_name, None, initialized=runtime_id is not None, default=default_name)
+            return UpPlan(
+                runtime,
+                runtime_id,
+                "",
+                init_root,
+                chosen_name,
+                machine_name,
+                None,
+                None,
+                "unregistered",
+                needs_init=True,
+            )
 
     root, stable_id, entry = _read_project(runtime, selector, entries=entries, cwd=cwd)
     exact_entry = entry or ProjectInventoryEntry(stable_id, root, _canonical_paths=True)
@@ -316,9 +384,11 @@ def _verify_confirmed_plan(plan: UpPlan) -> UpPlan:
         plan.shared_root,
         cwd=plan.project_directory,
         machine_name=plan.requested_machine,
+        allow_init=plan.needs_init,
     )
     if (
         current.runtime_id != plan.runtime_id
+        or current.needs_init != plan.needs_init
         or current.project_id != plan.project_id
         or current.machine_name != plan.machine_name
         or current.binding != plan.binding
@@ -386,6 +456,11 @@ def apply_up_plan(plan: UpPlan, *, adopt_existing: bool = False) -> dict[str, An
     plan = _verify_confirmed_plan(plan)
     runtime = plan.runtime
     try:
+        if plan.needs_init:
+            initialize_project(plan.shared_root)
+            stable_id = _load_project_identity(plan.shared_root)
+            load_root_config(plan.shared_root, "unbound", require_initialized=True)
+            plan = replace(plan, project_id=stable_id, needs_init=False)
         if plan.runtime_id is None:
             # A plan can authorize first initialization only.
             initialize_machine(runtime, plan.machine_name, confirmed=False)
@@ -459,7 +534,13 @@ def dispatch_up(args: argparse.Namespace, *, invocation_cwd: Path) -> CommandOut
             "The local machine path is invalid.", code="machine_unavailable", cause=str(exc)
         ) from exc
     selector = args.path if args.path is not None else args.project
-    plan = inspect_up_plan(runtime, selector, cwd=invocation_cwd, machine_name=args.up_machine)
+    plan = inspect_up_plan(
+        runtime,
+        selector,
+        cwd=invocation_cwd,
+        machine_name=args.up_machine,
+        allow_init=bool(getattr(args, "init", False)),
+    )
     if args.expect_machine and args.expect_machine != plan.machine_name:
         raise CliUsageError(
             f"Expected this Project's machine to be {args.expect_machine!r}, found {plan.machine_name!r}."
@@ -468,7 +549,20 @@ def dispatch_up(args: argparse.Namespace, *, invocation_cwd: Path) -> CommandOut
     adopt = args.adopt_existing
     if plan.foreign_generation and (plan.registration_state == "eligible" or not (adopt or interactive)):
         raise _adoption_required(plan)
-    if not args.yes:
+    agent_running = False
+    if (
+        not plan.needs_init
+        and plan.runtime_id is not None
+        and plan.binding is not None
+        and plan.binding.enabled
+        and plan.registration_state == "eligible"
+        and plan.foreign_generation is None
+    ):
+        try:
+            agent_running = bool(get_machine_agent_status(runtime, inspect_projects=False).get("is_running"))
+        except _OBSERVATION_ERRORS:
+            agent_running = False
+    if not args.yes and not agent_running:
         if not interactive:
             raise CliOperationalError(
                 "Confirmation is required to bring this Project up.",

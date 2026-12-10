@@ -116,6 +116,14 @@ def _has_legacy_project_markers(project_dir: Path) -> bool:
     )
 
 
+def _enclosing_git_root(directory: Path) -> Path | None:
+    """Return the nearest ancestor directory containing `.git`, if any."""
+    for parent in directory.parents:
+        if (parent / ".git").exists():
+            return parent
+    return None
+
+
 def require_project_log_readiness(
     shared_root: Path, runtime_root: Path, *, allow_current_log_incident: bool = False
 ) -> None:
@@ -186,27 +194,36 @@ def maybe_bootstrap_for_porcelain(
         msg = str(exc)
         if not msg.startswith("Project is required;"):
             raise CliUsageError(msg) from exc
-        marker = invocation_cwd / _PROJECT_MARKER
-        if marker.exists() or marker.is_symlink() or _has_legacy_project_markers(invocation_cwd):
-            raise CliOperationalError(
-                f"Existing qexp or legacy metadata in {invocation_cwd} cannot be opened automatically.",
-                code="damaged_or_legacy_project",
-                next_action=shlex.join(["qexp", "admin", "check", "--project", str(invocation_cwd)]),
-            ) from exc
+        git_root = _enclosing_git_root(invocation_cwd)
+        target_dir = git_root or invocation_cwd
+        for probe_dir in (invocation_cwd, target_dir) if git_root is not None else (invocation_cwd,):
+            marker = probe_dir / _PROJECT_MARKER
+            if marker.exists() or marker.is_symlink() or _has_legacy_project_markers(probe_dir):
+                raise CliOperationalError(
+                    f"Existing qexp or legacy metadata in {probe_dir} cannot be opened automatically.",
+                    code="damaged_or_legacy_project",
+                    next_action=shlex.join(["qexp", "admin", "check", "--project", str(probe_dir)]),
+                ) from exc
         if not interactive:
             raise CliUsageError(msg) from exc
+        prompt = (
+            f"No qexp project found in {invocation_cwd} (enclosing git root: {git_root}). "
+            f"Initialize and register {git_root} on {machine_name}? [y/N] "
+            if git_root is not None
+            else f"No qexp project found in {invocation_cwd}. Initialize and register it on {machine_name}? [y/N] "
+        )
         confirmed = ask_yes_no(
-            f"No qexp project found in {invocation_cwd}. Initialize and register it on {machine_name}? [Y/n] ",
-            default_yes=True,
+            prompt,
+            default_yes=False,
             prompt_fn=prompt_fn,
             stderr=stderr,
         )
         if not confirmed:
-            command = shlex.join(["qexp", "project", "init", str(invocation_cwd)])
+            command = shlex.join(["qexp", "up", "--init", str(target_dir)])
             raise CliUsageError(f"Aborted. Initialize the project with {command}.") from exc
         try:
-            initialize_project(invocation_cwd)
-            register_projects(runtime, [invocation_cwd])
+            initialize_project(target_dir)
+            register_projects(runtime, [target_dir])
         except SetupUsageError as setup_exc:
             raise CliUsageError(str(setup_exc)) from setup_exc
         except SetupOperationalError as setup_exc:

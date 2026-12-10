@@ -60,7 +60,7 @@ def _render_machines(result: Any, presentation: Mapping[str, object]) -> str:
                 observed = "resource observation is not current"
         if freshness in {"stale", "stopped"}:
             attention.append((name, state))
-        gpus, draining = "—", None
+        gpus, draining, ext_vram = "—", None, None
         if freshness == "fresh":
             gpu_record = observation.get("gpu", {})
             gpu = gpu_record.get("gpu", gpu_record)
@@ -70,12 +70,32 @@ def _render_machines(result: Any, presentation: Mapping[str, object]) -> str:
             if free is not None:
                 capacity = f"{len(free)}/{len(visible)}" if visible is not None else str(len(free))
                 gpus = f"{capacity} unreserved"
-        rows.append((name, state, observed, gpus, draining))
+            ext = gpu.get("external_vram")
+            if not isinstance(ext, Mapping):
+                ext = gpu.get("gpu_policy", {}).get("external_vram")
+            if isinstance(ext, Mapping):
+                policy = ext.get("policy") or "prefer-clean"
+                threshold = ext.get("threshold_mib")
+                busy = ext.get("busy_gpu_ids") or ()
+                if busy:
+                    thr_text = f" (>={threshold} MiB)" if threshold is not None else ""
+                    ext_vram = f"{len(busy)} busy{thr_text} · {policy}"
+                elif ext.get("status") == "available":
+                    ext_vram = f"clean · {policy}"
+                else:
+                    ext_vram = f"unavailable · {policy}"
+        rows.append((name, state, observed, gpus, draining, ext_vram))
     headers = ("Machine", "State", "Freshness", "GPUs")
-    if any(row[-1] for row in rows):
+    col_limits: tuple[int | None, ...] = (None, None, 35, None)
+    has_draining = any(row[4] for row in rows)
+    has_ext = any(row[5] is not None for row in rows)
+    if has_draining:
         headers += ("Draining",)
-    else:
-        rows = [row[:-1] for row in rows]
+        col_limits += (12,)
+    if has_ext:
+        headers += ("External VRAM",)
+        col_limits += (38,)
+    rows = [row[:4] + ((row[4],) if has_draining else ()) + ((row[5],) if has_ext else ()) for row in rows]
     color = bool(presentation.get("color", False))
     cell_styler = (
         (lambda col, raw, padded: style_padded_state(raw, _display_width(padded), color=True) if col == 1 else padded)
@@ -85,7 +105,7 @@ def _render_machines(result: Any, presentation: Mapping[str, object]) -> str:
     divider_styler = (lambda line: style_dim(line, color=True)) if color else None
     table_options = {
         "empty_message": "No Machines.",
-        "column_limits": (None, None, 35, None, 12),
+        "column_limits": col_limits,
         "value_formatter": lambda value: encode_display_text(_value(value)) if value is not None else "—",
         "cell_styler": cell_styler,
         "divider_styler": divider_styler,
@@ -94,7 +114,7 @@ def _render_machines(result: Any, presentation: Mapping[str, object]) -> str:
         headers,
         rows,
         empty_message="No Machines.",
-        column_limits=(None, None, 35, None, 12),
+        column_limits=col_limits,
         value_formatter=lambda value: encode_display_text(_value(value)) if value is not None else "—",
     )
     if max(map(_display_width, plain_listing.splitlines())) > presentation.get("terminal_width", 120):

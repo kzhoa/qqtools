@@ -23,8 +23,10 @@ from ..agent.setup import _load_project_identity
 from ..config_types import RootConfig
 from ..layout import load_root_config, project_id, validate_root_contract
 from ..progress_format import format_progress_compact
+from ..runtime.attempt_logs import extract_traceback_or_tail
 from ..runtime.group_namespace import group_directory, group_visibility
 from ..runtime.observation.api import ObservationError
+from ..runtime.paths import shared_paths
 from ..runtime.records import validate_group_name
 from ..runtime.store import read_json_limited
 from .logs import LogUnavailableError
@@ -142,9 +144,21 @@ def _machine_header(runtime: MachineRuntime) -> dict[str, Any]:
                 if isinstance(gpu_id, int):
                     gpu_to_task[gpu_id] = str(reservation["task_id"])
 
-    visible_gpus = reservations.get("gpu_policy", {}).get("visible_gpu_ids")
+    gpu_policy = reservations.get("gpu_policy", {})
+    visible_gpus = gpu_policy.get("visible_gpu_ids")
+    ext_vram = gpu_policy.get("external_vram") if isinstance(gpu_policy.get("external_vram"), Mapping) else None
+    ext_gpus = ext_vram.get("gpus") if ext_vram and isinstance(ext_vram.get("gpus"), Mapping) else {}
     gpu_ids: list[int] = sorted({*(visible_gpus or ()), *gpu_to_task.keys()})
-    gpu_slots = [{"gpu_id": gpu_id, "task_id": gpu_to_task.get(gpu_id)} for gpu_id in gpu_ids]
+    gpu_slots = []
+    for gpu_id in gpu_ids:
+        slot: dict[str, Any] = {"gpu_id": gpu_id, "task_id": gpu_to_task.get(gpu_id)}
+        ext_entry = ext_gpus.get(str(gpu_id))
+        if isinstance(ext_entry, Mapping):
+            slot["external_vram_mib"] = ext_entry.get("external_vram_mib")
+            slot["external_vram_busy"] = bool(ext_entry.get("busy"))
+            if ext_entry.get("excluded_reason") is not None:
+                slot["external_vram_excluded_reason"] = ext_entry.get("excluded_reason")
+        gpu_slots.append(slot)
     borrow_blocked = _observed_borrow_blocks(agent_diag) if agent_running else []
     return {
         "initialized": True,
@@ -156,6 +170,7 @@ def _machine_header(runtime: MachineRuntime) -> dict[str, Any]:
         "_binding_snapshot": agent_diag.get("projects", []),
         "ready_scan_stalls": agent_diag.get("ready_scan_stalls", []) if agent_running else [],
         "cpu_lane": reservations["cpu_lane"],
+        **({"external_vram": ext_vram} if ext_vram is not None else {}),
         **({"borrow_blocked_lanes": borrow_blocked} if borrow_blocked else {}),
     }
 
@@ -231,11 +246,52 @@ def _paused_sample_groups(cfg: RootConfig, items: list[dict[str, Any]]) -> set[s
     return paused
 
 
+def _collect_project_external_vram(cfg: RootConfig) -> list[dict[str, Any]]:
+    """Read bounded per-machine GPU external VRAM snapshots published in the Project."""
+    machines_dir = shared_paths(cfg.shared_root)["machines"]
+    if not machines_dir.is_dir():
+        return []
+    summaries: list[dict[str, Any]] = []
+    try:
+        entries = sorted(machines_dir.iterdir(), key=lambda item: item.name)[:_DEFAULT_PROJECT_LIMIT]
+    except OSError:
+        return []
+    for entry in entries:
+        gpu_path = entry / "state" / "gpu.json"
+        if not gpu_path.is_file():
+            continue
+        try:
+            gpu = read_json_limited(gpu_path, max_bytes=_MAX_GROUP_BYTES).get("gpu")
+        except (OSError, ValueError, TypeError, KeyError):
+            continue
+        if not isinstance(gpu, Mapping):
+            continue
+        ext = gpu.get("external_vram")
+        if not isinstance(ext, Mapping):
+            ext = (gpu.get("gpu_policy") or {}).get("external_vram")
+        if not isinstance(ext, Mapping):
+            continue
+        summaries.append(
+            {
+                "machine_name": str(gpu.get("machine_name") or entry.name),
+                "policy": ext.get("policy"),
+                "threshold_mib": ext.get("threshold_mib"),
+                "status": ext.get("status"),
+                "busy_gpu_ids": list(ext.get("busy_gpu_ids") or ()),
+                "blocked_gpu_ids": list(ext.get("blocked_gpu_ids") or ()),
+                "free_gpu_ids": list(gpu.get("free_gpu_ids") or ()),
+                "gpus": dict(ext.get("gpus") or {}),
+            }
+        )
+    return summaries
+
+
 def _summarize_project_tasks(
     cfg: RootConfig,
     *,
     selected_project_id: str,
     task_limit: int,
+    group: str | None = None,
 ) -> dict[str, Any]:
     dashboard = observer.read_dashboard_summary(
         cfg,
@@ -243,6 +299,7 @@ def _summarize_project_tasks(
         active_limit=task_limit,
         recent_failed_limit=min(5, task_limit),
         recent_terminal_limit=min(5, task_limit),
+        group=group,
     )
     active = dashboard["active_samples"]
     items = active + dashboard["recent_failed_samples"] if active else dashboard["recent_terminal_samples"]
@@ -253,12 +310,15 @@ def _summarize_project_tasks(
         if not isinstance(raw, dict):
             continue
         phase = str(raw.get("phase") or "unknown")
-        group = raw.get("group")
-        group_paused = phase == "queued" and isinstance(group, str) and group in paused_groups
+        raw_group = raw.get("group")
+        group_paused = phase == "queued" and isinstance(raw_group, str) and raw_group in paused_groups
         rows.append(
             {
                 "task_id": str(raw.get("task_id") or ""),
                 "name": raw.get("name"),
+                "group": raw_group,
+                "home_machine": raw.get("home_machine"),
+                "claim_machine": raw.get("claim_machine"),
                 "phase": phase,
                 "lane": raw.get("lane"),
                 "requested_gpus": raw.get("requested_gpus"),
@@ -273,6 +333,10 @@ def _summarize_project_tasks(
             }
         )
 
+    cont_cmd = ["qexp", "task", "list", "--project", str(cfg.project_root)]
+    if group is not None:
+        cont_cmd.extend(["--group", group])
+    machine_ext = _collect_project_external_vram(cfg)
     return {
         "project_id": selected_project_id,
         "project_root": str(cfg.project_root),
@@ -287,10 +351,10 @@ def _summarize_project_tasks(
         "completeness": dashboard["completeness"],
         "observed_total": len(rows),
         "tasks": rows,
+        **({"group_filter": group} if group is not None else {}),
+        **({"machine_external_vram": machine_ext} if machine_ext else {}),
         "error": None,
-        "continuation_command": shlex.join(["qexp", "task", "list", "--project", str(cfg.project_root)])
-        if sum(counts.values()) > len(rows)
-        else None,
+        "continuation_command": shlex.join(cont_cmd) if sum(counts.values()) > len(rows) else None,
     }
 
 
@@ -315,6 +379,7 @@ def build_ps_summary(
     cursor: str | None = None,
     task_limit: int = _DEFAULT_TASK_LIMIT,
     max_total_candidates: int = _DEFAULT_TOTAL_BUDGET,
+    group: str | None = None,
 ) -> dict[str, Any]:
     """Build bounded finite summary for `qexp ps` / `qexp ps -a`."""
     if type(limit) is not int or not 1 <= limit <= _DEFAULT_PROJECT_LIMIT:
@@ -349,7 +414,9 @@ def build_ps_summary(
         if cfg is None:
             raise ValueError("Project configuration is required when --all is not set.")
         selected_project_id = _load_project_identity(cfg.shared_root)
-        summary = _summarize_project_tasks(cfg, selected_project_id=selected_project_id, task_limit=task_limit)
+        summary = _summarize_project_tasks(
+            cfg, selected_project_id=selected_project_id, task_limit=task_limit, group=group
+        )
         if runtime_id is not None:
             try:
                 _, bindings = runtime.load_registry_uncached()
@@ -419,7 +486,7 @@ def build_ps_summary(
                 consumed += 1
                 continue
             summary = _summarize_project_tasks(
-                project_config, selected_project_id=selected_project_id, task_limit=per_project
+                project_config, selected_project_id=selected_project_id, task_limit=per_project, group=group
             )
             summary.update(presentation)
             projects.append(_annotate_name_mismatch(summary, runtime, machine, machine_name))
@@ -455,7 +522,10 @@ def build_task_why(
     except (OSError, ValueError, RuntimeError, ObservationError):
         ready_info = None
 
+    if type(log_tail_lines) is not int or log_tail_lines < 1:
+        raise ValueError("log_tail_lines must be a positive integer.")
     log_tail: list[str] | None = None
+    log_tail_is_traceback = False
     log_error: str | None = None
     try:
         log_chunk = read_task_log_range(cfg, task_id, offset=0, max_bytes=32768)
@@ -463,7 +533,7 @@ def build_task_why(
         if file_size > 32768:
             log_chunk = read_task_log_range(cfg, task_id, offset=max(0, file_size - 32768), max_bytes=32768)
         lines = str(log_chunk["content"]).splitlines()
-        log_tail = lines[-log_tail_lines:] if lines else []
+        log_tail, log_tail_is_traceback = extract_traceback_or_tail(lines, log_tail_lines)
     except (LogUnavailableError, FileNotFoundError) as exc:
         log_error = str(exc)
 
@@ -484,6 +554,53 @@ def build_task_why(
     else:
         next_actions.append(shlex.join(["qexp", "admin", "attempts", task_id, "--project", str(cfg.project_root)]))
 
+    external_vram_holds: list[dict[str, Any]] = []
+    if phase == "queued" and task.get("spec", {}).get("lane") == "gpu":
+        requested_gpus = int(task.get("spec", {}).get("requested_gpus") or 1)
+        seen_machines: set[str] = set()
+        if isinstance(reservations, Mapping):
+            m_name = reservations.get("machine_name")
+            gpu_policy = reservations.get("gpu_policy") or {}
+            ext = gpu_policy.get("external_vram") if isinstance(gpu_policy, Mapping) else None
+            unreserved = list(gpu_policy.get("unreserved_gpu_ids") or ())
+            if isinstance(m_name, str) and isinstance(ext, Mapping) and ext.get("policy") == "skip-busy":
+                blocked = set(ext.get("blocked_gpu_ids") or ext.get("busy_gpu_ids") or ())
+                usable = [gid for gid in unreserved if gid not in blocked]
+                if blocked and len(usable) < requested_gpus:
+                    seen_machines.add(m_name)
+                    gpus_map = ext.get("gpus") if isinstance(ext.get("gpus"), Mapping) else {}
+                    external_vram_holds.append(
+                        {
+                            "machine_name": m_name,
+                            "policy": "skip-busy",
+                            "threshold_mib": ext.get("threshold_mib"),
+                            "blocked_gpu_ids": sorted(blocked),
+                            "gpu_vram_mib": {
+                                gid: (gpus_map.get(str(gid)) or {}).get("external_vram_mib") for gid in sorted(blocked)
+                            },
+                        }
+                    )
+        for item in _collect_project_external_vram(cfg):
+            m_name = item["machine_name"]
+            if m_name in seen_machines or item.get("policy") != "skip-busy":
+                continue
+            blocked = set(item.get("blocked_gpu_ids") or item.get("busy_gpu_ids") or ())
+            free = list(item.get("free_gpu_ids") or ())
+            usable = [gid for gid in free if gid not in blocked]
+            if blocked and len(usable) < requested_gpus:
+                gpus_map = item.get("gpus") if isinstance(item.get("gpus"), Mapping) else {}
+                external_vram_holds.append(
+                    {
+                        "machine_name": m_name,
+                        "policy": "skip-busy",
+                        "threshold_mib": item.get("threshold_mib"),
+                        "blocked_gpu_ids": sorted(blocked),
+                        "gpu_vram_mib": {
+                            gid: (gpus_map.get(str(gid)) or {}).get("external_vram_mib") for gid in sorted(blocked)
+                        },
+                    }
+                )
+
     return {
         "schema_version": 1,
         "project_root": str(cfg.project_root),
@@ -494,6 +611,8 @@ def build_task_why(
         "ready_index": ready_info,
         "log_tail": log_tail,
         "log_error": log_error,
+        **({"log_tail_kind": "traceback"} if log_tail_is_traceback else {}),
+        **({"external_vram_holds": external_vram_holds} if external_vram_holds else {}),
         "next_actions": next_actions,
     }
 

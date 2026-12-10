@@ -30,8 +30,11 @@ def _base_args(cfg) -> list[str]:
     ("argv", "message"),
     [
         (["show", "task-1", "--interval", "2"], "requires --watch"),
+        (["show", "task-1", "--follow-retries"], "requires --watch"),
+        (["show", "task-1", "--watch", "--observer-attempt-id", "att-1", "--follow-retries"], "cannot be combined"),
         (["show", "task-1", "--watch", "--format=json"], "cannot be combined"),
         (["logs", "task-1", "--interval", "2"], "requires --follow"),
+        (["logs", "task-1", "--follow-retries"], "requires --follow"),
         (["logs", "task-1", "--follow", "--tail", "-1"], "non-negative"),
         (["logs", "task-1", "--follow", "--tail", "1.5"], "base-10 integer"),
         (["logs", "task-1", "--follow", "--interval", "nan"], "finite number"),
@@ -107,7 +110,30 @@ def test_continuous_cli_routes_defaults_and_explicit_values(tmp_path: Path, monk
         == 0
     )
 
-    assert calls == [(task.task_id, 2, True), (task.task_id, (7, 2.5), True)]
+    assert cli_entrypoint.main([*base, "show", task.task_id, "--watch", "--follow-retries"]) == 0
+    assert (
+        cli_entrypoint.main(
+            [
+                *base,
+                "logs",
+                task.task_id,
+                "--follow",
+                "--follow-retries",
+                "--tail",
+                "7",
+                "--interval",
+                "2.5",
+            ]
+        )
+        == 0
+    )
+
+    assert calls == [
+        (task.task_id, 2, False),
+        (task.task_id, (7, 2.5), False),
+        (task.task_id, 2, True),
+        (task.task_id, (7, 2.5), True),
+    ]
 
 
 def test_continuous_cli_translates_interruptions_without_traceback(
@@ -146,10 +172,10 @@ def test_continuous_help_explains_refresh_tail_and_retry_contract(capsys) -> Non
         cli_entrypoint.main(["show", "--help"])
     assert show_exit.value.code == 0
     show_help = " ".join(capsys.readouterr().out.split())
-    assert "--interval" in show_help and "retry Attempts" in show_help
+    assert "--interval" in show_help and "--follow-retries" in show_help and "retry Attempts" in show_help
 
     with pytest.raises(SystemExit) as logs_exit:
         cli_entrypoint.main(["logs", "--help"])
     assert logs_exit.value.code == 0
     logs_help = " ".join(capsys.readouterr().out.split())
-    assert "--tail" in logs_help and "retry Attempts" in logs_help
+    assert "--tail" in logs_help and "--follow-retries" in logs_help and "retry Attempts" in logs_help

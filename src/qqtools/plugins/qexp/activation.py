@@ -56,8 +56,7 @@ def _registration_error(cfg: RootConfig, runtime: MachineRuntime) -> AgentActiva
 
     load_machine_record(cfg)
     prefix = ["qexp", "--machine-runtime-root", str(runtime.root)]
-    machine = [f"--machine={cfg.machine_name}"] if cfg.machine_name.startswith("-") else ["--machine", cfg.machine_name]
-    command = shlex.join([*prefix, "project", "register", *machine, str(cfg.project_root)])
+    command = shlex.join([*prefix, "project", "register", str(cfg.project_root)])
     return AgentActivationError(f"project is not registered; run '{command}'.", next_action=command)
 
 

@@ -183,3 +183,41 @@ def test_reason_limit_emits_fixed_event_without_persisting_an_extra_reason(caplo
 
     assert len(record["degraded_reasons"]) == MAX_REASONS
     assert "reason_limit_reached omitted_count=1" in caplog.messages[-1]
+
+
+def test_peek_primary_ready_marker_handles_unallocated_initial_catalog(tmp_path) -> None:
+    from types import SimpleNamespace
+
+    from qqtools.plugins.qexp.runtime.ready import primary_candidates, routes, state, traversal
+    from qqtools.plugins.qexp.runtime.store import atomic_replace
+    from qqtools.plugins.qexp.runtime.work_budget import SliceBudget
+
+    shared_root = tmp_path / ".qexp"
+    cfg = SimpleNamespace(shared_root=shared_root, machine_name="gpu-1")
+    state.ensure_ready_layout(cfg)
+    proj_path = primary_candidates.projection_state_path(cfg)
+    proj_path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_replace(
+        proj_path,
+        {
+            "primary_ready_index": {
+                "schema_version": primary_candidates.PRIMARY_READY_PROTOCOL_VERSION,
+                "state": "active",
+            }
+        },
+    )
+    route_key = routes.route_key("home", "gpu-1")
+    alloc_path, alloc = routes.load_or_create_allocator_under_lock(shared_root, route_key)
+    atomic_replace(alloc_path, alloc)
+
+    # Unallocated route page 0 (current_partition=None, next_partition=1) is cleanly empty.
+    peek_empty = traversal.peek_primary_ready_marker(cfg, "proj-1", "home", None, SliceBudget())
+    assert peek_empty.reference is None
+    assert peek_empty.unresolved is False
+
+    # Missing catalog page 0 after a partition WAS allocated stays unresolved.
+    alloc["ready_allocator"]["next_partition"] = 2
+    atomic_replace(alloc_path, alloc)
+    peek_missing = traversal.peek_primary_ready_marker(cfg, "proj-1", "home", None, SliceBudget())
+    assert peek_missing.reference is None
+    assert peek_missing.unresolved is True

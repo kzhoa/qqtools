@@ -221,6 +221,51 @@ def _task_progress(result: Mapping[str, Any]) -> tuple[Mapping[str, Any] | None,
     )
 
 
+resolve_task_progress = _task_progress
+
+
+def _human_progress_fields(fields: tuple[tuple[str, object], ...]) -> tuple[tuple[str, object], ...]:
+    return tuple(
+        (label, f"{value:.4g}" if label.startswith("Metric ") and type(value) is float else value)
+        for label, value in fields
+    )
+
+
+def _resolve_progress_eta_seconds(
+    progress_observation: Mapping[str, Any] | None,
+    presentation: Mapping[str, object],
+) -> float | None:
+    raw_eta = presentation.get("eta_seconds")
+    if isinstance(raw_eta, (int, float)) and not isinstance(raw_eta, bool):
+        return float(raw_eta)
+    if isinstance(progress_observation, Mapping):
+        obs_eta = progress_observation.get("eta_seconds")
+        if isinstance(obs_eta, (int, float)) and not isinstance(obs_eta, bool):
+            return float(obs_eta)
+    return None
+
+
+def _detailed_progress_fields(
+    progress_observation: Mapping[str, Any] | None,
+    *,
+    progress_version: int | None,
+    eta_seconds: float | None,
+) -> tuple[tuple[str, object], ...]:
+    fields = _human_progress_fields(
+        format_progress_details(
+            progress_observation,
+            progress_version=progress_version,
+            include_metrics=True,
+            eta_seconds=eta_seconds,
+        )
+    )
+    if isinstance(progress_observation, Mapping) and progress_observation.get("status") == "available":
+        source = progress_observation.get("source")
+        source_label = source if isinstance(source, str) and source in {"sdk", "log"} else "sdk"
+        fields = fields + (("Progress source", source_label),)
+    return fields
+
+
 def _progress_diagnostics(result: Mapping[str, Any]) -> tuple[tuple[str, object], ...]:
     """Return frozen policy and bounded per-channel reasons for details output."""
     fields: list[tuple[str, object]] = []
@@ -338,10 +383,11 @@ def _render_task_show(result: Mapping[str, Any], presentation: Mapping[str, obje
         )
         rendered = f"{rendered}\n\n{hint}"
         return style_lines(rendered, color=color)
-    progress_fields = format_progress_details(
+    eta_seconds = _resolve_progress_eta_seconds(progress_observation, presentation)
+    progress_fields = _detailed_progress_fields(
         progress_observation,
         progress_version=progress_version,
-        include_metrics=True,
+        eta_seconds=eta_seconds,
     )
     diagnostics = _progress_diagnostics(result)
     sections = [
@@ -463,16 +509,18 @@ def _render_task_watch(result: Mapping[str, Any], presentation: Mapping[str, obj
         else None
     )
     progress_observation, progress_version = _task_progress(result)
+    eta_seconds = _resolve_progress_eta_seconds(progress_observation, presentation)
     if presentation.get("details"):
-        progress_fields = format_progress_details(
+        progress_fields = _detailed_progress_fields(
             progress_observation,
             progress_version=progress_version,
-            include_metrics=True,
+            eta_seconds=eta_seconds,
         )
     else:
         progress_fields = format_progress_compact(
             progress_observation,
             progress_version=progress_version,
+            eta_seconds=eta_seconds,
         )
     diagnostics = _progress_diagnostics(result) if presentation.get("details") else ()
     project_line = presentation.get("project_line")

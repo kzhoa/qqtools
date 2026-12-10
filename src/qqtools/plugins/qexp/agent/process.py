@@ -13,6 +13,7 @@ import time
 import uuid
 from pathlib import Path
 
+from ..infrastructure.process import record_agent_original_env
 from ..runtime.records import utc_now
 from .config import load_agent_config
 from .context import MachineRuntime
@@ -157,6 +158,7 @@ def spawn_machine_agent_process(
     if loop_interval is not None:
         command.extend(("--loop-interval", str(loop_interval)))
     environment = os.environ.copy()
+    record_agent_original_env(environment)
     source_root = str(Path(__file__).resolve().parents[4])
     existing_pythonpath = environment.get("PYTHONPATH")
     environment["PYTHONPATH"] = (

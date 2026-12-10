@@ -377,6 +377,33 @@ def _notice(stderr: TextIO, message: str) -> None:
     stderr.flush()
 
 
+def _terminal_notice_key(payload: Mapping[str, Any]) -> tuple[Any, ...]:
+    selected = payload.get("selected_attempt")
+    attempt_id = selected.get("attempt_id") if isinstance(selected, Mapping) else None
+    exit_code = payload.get("exit_code")
+    if exit_code is None and isinstance(selected, Mapping):
+        exit_code = selected.get("exit_code")
+    return (payload.get("task_id"), payload.get("phase"), attempt_id, exit_code)
+
+
+def _terminal_status_text(payload: Mapping[str, Any]) -> str:
+    phase = payload.get("phase") or "terminal"
+    exit_code = payload.get("exit_code")
+    if exit_code is None and isinstance(payload.get("selected_attempt"), Mapping):
+        exit_code = payload["selected_attempt"].get("exit_code")
+    return f"{phase} (exit {exit_code})" if exit_code is not None else str(phase)
+
+
+def _terminal_exit_notice(payload: Mapping[str, Any]) -> str:
+    task_id = payload.get("task_id")
+    return f"Task {task_id} {_terminal_status_text(payload)}."
+
+
+def _terminal_follow_notice(payload: Mapping[str, Any]) -> str:
+    task_id = payload.get("task_id")
+    return f"Task {task_id} {_terminal_status_text(payload)}; still following for retries — Ctrl-C to exit"
+
+
 def _ensure_regular(path: Path, mode: int) -> None:
     if not stat.S_ISREG(mode):
         raise _NonRegularLog(f"log target {path} is not a regular file.")
@@ -555,6 +582,7 @@ def follow_logs(
     wait_notice_key: tuple[Any, ...] | None = None
     transient_error_key: tuple[Any, ...] | None = None
     terminal_failure_key: tuple[str, int, str] | None = None
+    terminal_notice_key: tuple[Any, ...] | None = None
 
     def accept_descriptor(descriptor: _LogDescriptor | None) -> None:
         nonlocal attachment, observed, wait_notice_key, transient_error_key, terminal_failure_key
@@ -671,9 +699,12 @@ def follow_logs(
             descriptor = selected_descriptor(payload)
             accept_descriptor(descriptor)
             terminal = bool(payload.get("terminal"))
+            is_transition = payload.get("observation_reason") == "concurrent_transition"
+            if not terminal and not is_transition:
+                terminal_notice_key = None
 
             if descriptor is None:
-                if payload.get("observation_reason") == "concurrent_transition":
+                if is_transition:
                     report_wait(
                         ("concurrent-transition", payload.get("revision")),
                         f"Task {task_id!r} changed during observation; retrying selection.",
@@ -681,12 +712,13 @@ def follow_logs(
                     sleep(interval_seconds)
                     continue
                 if terminal and not follow_retries:
+                    _notice(stderr, _terminal_exit_notice(payload))
                     return 0
                 if terminal:
-                    report_wait(
-                        ("terminal-retry", payload.get("phase"), payload.get("reason")),
-                        f"Task {task_id!r} is terminal; waiting for a later retry.",
-                    )
+                    key = _terminal_notice_key(payload)
+                    if terminal_notice_key != key:
+                        _notice(stderr, _terminal_follow_notice(payload))
+                        terminal_notice_key = key
                 else:
                     report_wait(
                         ("queued", payload.get("phase"), payload.get("reason")),
@@ -807,9 +839,17 @@ def follow_logs(
             except _OutputClosed:
                 return 0
             latest_terminal = bool(latest_payload.get("terminal"))
+            latest_transition = latest_payload.get("observation_reason") == "concurrent_transition"
             if after_read == "grown" or len(data) >= chunk_size:
                 continue
-            if not latest_terminal or follow_retries:
+            if not latest_terminal or latest_transition or follow_retries:
+                if latest_terminal and not latest_transition and follow_retries:
+                    key = _terminal_notice_key(latest_payload)
+                    if terminal_notice_key != key:
+                        _notice(stderr, _terminal_follow_notice(latest_payload))
+                        terminal_notice_key = key
+                elif not latest_terminal and not latest_transition:
+                    terminal_notice_key = None
                 pending_payload = None
                 sleep(interval_seconds)
                 continue
@@ -817,6 +857,7 @@ def follow_logs(
                 _finish_attachment(attachment, stdout)
             except _OutputClosed:
                 return 0
+            _notice(stderr, _terminal_exit_notice(latest_payload))
             return 0
     finally:
         _close_attachment(attachment)

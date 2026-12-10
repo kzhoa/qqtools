@@ -21,7 +21,8 @@ _MAX_POLICY_BYTES = 65_536
 _PROJECT_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", re.ASCII)
 _ENV_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*", re.ASCII)
 _POLICY_FIELDS = frozenset({"schema_version", "revision", "override"})
-_OVERRIDE_FIELDS = frozenset({"enabled", "timeout_seconds", "destination"})
+_OVERRIDE_FIELDS = frozenset({"enabled", "timeout_seconds", "destination", "events", "include_failure_tail"})
+_VALID_EVENT_SCOPES = frozenset({"all", "failed", "group"})
 _DESTINATION_COMMON_FIELDS = frozenset({"provider", "source", "signing"})
 _PRIVATE_DESTINATION_FIELDS = _DESTINATION_COMMON_FIELDS | {"credential_id"}
 _ENV_DESTINATION_FIELDS = _DESTINATION_COMMON_FIELDS | {"webhook_env"}
@@ -113,6 +114,15 @@ def validate_override(override: dict) -> dict:
         result["timeout_seconds"] = timeout
     if "destination" in override:
         result["destination"] = _validate_destination(override["destination"])
+    if "events" in override:
+        events = override["events"]
+        if not isinstance(events, str) or events not in _VALID_EVENT_SCOPES:
+            raise ValueError("notification override.events must be one of: all, failed, group.")
+        result["events"] = events
+    if "include_failure_tail" in override:
+        if type(override["include_failure_tail"]) is not bool:
+            raise ValueError("notification override.include_failure_tail must be boolean.")
+        result["include_failure_tail"] = override["include_failure_tail"]
     return result
 
 

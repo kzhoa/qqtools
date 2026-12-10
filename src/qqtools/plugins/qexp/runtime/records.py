@@ -237,6 +237,7 @@ class TaskRecord:
         if offer_after_seconds is not None and sharing_mode != "spillover":
             raise ValueError("offer_after_seconds requires spillover placement.")
         now = utc_now()
+        immediate_share = sharing_mode == "spillover" and offer_after_seconds is None
         if offer_after_seconds is not None:
             if not isinstance(offer_after_seconds, int) or offer_after_seconds < 0:
                 raise ValueError("offer_after_seconds must be a non-negative integer or null.")
@@ -260,13 +261,13 @@ class TaskRecord:
                 "offer_after_seconds": offer_after_seconds,
             },
             placement_runtime={
-                "queue_scope": "home",
+                "queue_scope": "shared" if immediate_share else "home",
                 "queued_home_at": now,
                 "offer_eligible_at": offer_eligible_at,
                 "offer_clock_evidence": offer_clock_evidence,
-                "offered_at": None,
-                "offer_reason": None,
-                "offered_by": None,
+                "offered_at": now if immediate_share else None,
+                "offer_reason": "submit" if immediate_share else None,
+                "offered_by": machine if immediate_share else None,
             },
             state={"projection": "queued", "reason": None, "phase_changed_at": now},
             control={

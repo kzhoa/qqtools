@@ -523,3 +523,10 @@ def test_project_list_aligns_columns_and_colors_states_on_tty() -> None:
     )
     assert "\x1b[32menabled\x1b[0m" in colored
     assert "\x1b[33mdraining\x1b[0m" in colored
+
+    normalized = render(
+        CliOutput(OutputKind.PROJECT_LIST, payload, {"saved_project_root": "/shared/a/.qexp/", "color": False}),
+        "human",
+    )
+    assert "* /shared/a" in normalized
+    assert "default context" in normalized

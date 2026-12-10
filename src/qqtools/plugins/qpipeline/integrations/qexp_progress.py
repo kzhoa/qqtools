@@ -384,8 +384,13 @@ class QexpProgressObserver:
 
 
 def qexp_progress_factory(context: ObservationContext) -> QexpProgressObserver | None:
-    """Create the connector only for a configured primary-rank progress channel."""
-    if not os.environ.get("QEXP_PROGRESS_V3_PATH") or type(context.rank) is not int or context.rank != 0:
+    """Create the connector only for an opted-in primary-rank progress channel."""
+    if (
+        not os.environ.get("QEXP_PROGRESS_V3_PATH")
+        or not _detail_enabled()
+        or type(context.rank) is not int
+        or context.rank != 0
+    ):
         return None
     from qqtools.qexp import progress as progress_api
 

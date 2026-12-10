@@ -168,7 +168,7 @@ def _dispatch_use_fast(args: argparse.Namespace) -> CommandOutcome:
     if not use_project:
         raise CliUsageError("use requires a non-empty --project.")
     previous = saved_context.load_context()
-    normalized = saved_context.normalize_project_path(use_project)
+    normalized = _resolve_use_target(use_project, saved_context=saved_context)
     try:
         saved_context.save_context(normalized)
     except OSError as exc:
@@ -186,6 +186,94 @@ def _dispatch_use_fast(args: argparse.Namespace) -> CommandOutcome:
             {"action": "selected", "shared_root": selected_root, "changed": previous_root != selected_root},
         ),
     )
+
+
+def _is_initialized_project_dir(shared_root: Path) -> bool:
+    identity_path = shared_root / "project" / "identity.json"
+    if not shared_root.is_dir() or not identity_path.is_file():
+        return False
+    try:
+        data = json.loads(identity_path.read_text(encoding="utf-8"))
+        project = data.get("project")
+        return (
+            isinstance(project, dict)
+            and isinstance(project.get("project_id"), str)
+            and bool(project["project_id"])
+            and isinstance(project.get("shared_root"), str)
+            and bool(project["shared_root"])
+        )
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+
+
+def _fast_inventory_entries() -> list[tuple[str, Path]]:
+    runtime_env = os.environ.get("QEXP_MACHINE_RUNTIME_ROOT")
+    runtime_root = (
+        Path(runtime_env).expanduser().resolve()
+        if runtime_env
+        else (Path.home() / ".qqtools" / "qexp-machine").resolve()
+    )
+    inventory_path = runtime_root / "inventory.json"
+    if not inventory_path.is_file():
+        return []
+    try:
+        data = json.loads(inventory_path.read_text(encoding="utf-8"))
+        raw_entries = (data.get("inventory") or {}).get("entries")
+        if not isinstance(raw_entries, list):
+            return []
+        entries: list[tuple[str, Path]] = []
+        for item in raw_entries:
+            if not isinstance(item, dict):
+                continue
+            pid = item.get("project_id")
+            raw_root = item.get("shared_root")
+            if isinstance(pid, str) and pid and isinstance(raw_root, str) and raw_root:
+                entries.append((pid, Path(raw_root).expanduser().resolve()))
+        return entries
+    except (OSError, ValueError, TypeError, AttributeError):
+        return []
+
+
+def _resolve_use_target(selector: str, *, saved_context: Any) -> Path:
+    normalized = saved_context.normalize_project_path(selector)
+    if _is_initialized_project_dir(normalized):
+        return normalized
+    entries = _fast_inventory_entries()
+    matches: list[tuple[str, Path]] = []
+    if entries:
+        by_id = [item for item in entries if item[0] == selector]
+        if by_id:
+            matches = by_id
+        else:
+            by_path = [item for item in entries if item[1] == normalized]
+            if by_path:
+                matches = by_path
+            elif (
+                selector not in {"", ".", "..", ".qexp"}
+                and "/" not in selector
+                and "\\" not in selector
+                and not selector.startswith("~")
+            ):
+                matches = [item for item in entries if item[1].parent.name == selector]
+        if len(matches) > 1:
+            shown = sorted(matches, key=lambda item: (str(item[1]), item[0]))[:5]
+            choices = ", ".join(f"{pid} ({str(root.parent)!r})" for pid, root in shown)
+            remaining = len(matches) - len(shown)
+            if remaining:
+                choices += f", and {remaining} more"
+            raise CliUsageError(
+                f"machine Project inventory selector {selector!r} is ambiguous. "
+                f"Select a Project by ID or full path. Candidates: {choices}."
+            )
+        if len(matches) == 1:
+            normalized = matches[0][1]
+    if not _is_initialized_project_dir(normalized):
+        raise CliOperationalError(
+            f"{normalized.parent} is not an initialized qexp Project.",
+            code="project_not_initialized",
+            next_action=shlex.join(["qexp", "project", "init", str(normalized.parent)]),
+        )
+    return normalized
 
 
 _ACTIVE_COMMAND_SPEC: contextvars.ContextVar[CommandSpec | None] = contextvars.ContextVar(
@@ -756,6 +844,8 @@ def dispatch_command(args: argparse.Namespace, raw_argv: list[str]) -> int:
             raise CliUsageError("agent run is foreground debugging and does not support --format or --json.")
         if explicit_format and handler == "porcelain_logs":
             raise CliUsageError("logs writes raw application bytes and does not support --format or --json.")
+        if explicit_format and handler in {"completion", "__complete"}:
+            raise CliUsageError(f"{handler} writes raw output and does not support --format or --json.")
         if explicit_format and handler == "porcelain_show" and args.watch:
             raise CliUsageError("show --watch cannot be combined with --format or --json; it is terminal-only.")
         if explicit_format and handler == "porcelain_ps" and bool(getattr(args, "watch", False)):
@@ -792,6 +882,14 @@ def dispatch_command(args: argparse.Namespace, raw_argv: list[str]) -> int:
             return _finalize_outcome(args, _lazy("dispatch_porcelain_notify")(args))
         if handler == "use":
             return _finalize_outcome(args, _dispatch_use_fast(args))
+        if handler == "completion":
+            from .completion import run_completion
+
+            return _finalize_outcome(args, CommandOutcome(run_completion(args.shell), None))
+        if handler == "__complete":
+            from .completion import run_complete_helper
+
+            return _finalize_outcome(args, CommandOutcome(run_complete_helper(args), None))
         local_handlers = globals().get("LOCAL_HANDLERS", _KNOWN_LOCAL_HANDLERS)
         is_local = handler in local_handlers and (handler != "admin_check" or args.identity)
         if is_local:

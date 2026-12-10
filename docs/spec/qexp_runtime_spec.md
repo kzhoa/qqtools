@@ -674,6 +674,18 @@ preserves and rejects unknown future writer revisions.
 Every local runtime root is namespaced by that project ID so two projects using the same
 machine name cannot share reservations or process manifests.
 
+`project/writer-capabilities.json` (L1) records the Project-wide one-way writer capability ledger:
+
+```yaml
+version: 1
+task_env_v1: bool # fresh v1.5.0+ Projects initialize true; upgraded older Projects require explicit advance
+```
+
+When `task_env_v1` is `false` or absent, submitters reject explicit `-e`/`--env` or non-`auto`
+environment inheritance before mutating Project state; advancing it to `true` via
+`qexp admin upgrade advance --project PATH --enable-task-env-writers` is a one-way switch once
+participating machines have upgraded.
+
 ### 8.2 Group Truth
 
 Group truth lives at:
@@ -1042,6 +1054,16 @@ task_observation: # absent only on historical operations
   tasks:
     - task_id: str
       tmux_override: bool | null
+task_env: # L1 additive top-level namespace; absent on historical operations -> legacy environment
+  version: 1
+  submitting_runtime_id: str | null # 64-hex runtime_instance_id when available
+  captured_present: dict[str, str] # allowlisted submitting environment entries (keys/values bounded, never on TaskRecord)
+  captured_unset: list[str] # allowlisted keys explicitly unset at submit time
+  tasks:
+    - task_id: str
+      inherit_mode: auto | inherit | none
+      explicit_env: dict[str, str | null] # null unsets inherited key
+  env_digest: str # SHA-256 over canonical task_env body (version..tasks)
 submission:
   operation_id: str
   kind: single | bulk
@@ -1111,6 +1133,11 @@ Submission rules:
   writers cannot discard it; older operation readers ignore and retain the additive top-level key
 - missing historical `task_observation` means inherit. Present malformed metadata is not
   reinterpreted as inheritance and disables attachment with a bounded diagnostic
+- `task_env` (L1) is stored at top level outside `resolved_context` and `TaskSpec`:
+  - absent on historical operations -> launch resolves the legacy environment path
+  - present but malformed (invalid version, digest mismatch, missing task entry, reserved key, or invalid mode) -> runner launch fails closed with exit `78` (`EX_CONFIG`), never `launch_unverifiable`
+  - older 1.4.x operation readers ignore and preserve the additive top-level key
+  - compaction preserves `task_env` (including malformed `task_env` records rather than silently dropping them) so fail-closed launch semantics remain intact
 - YAML formatting, key order, and manifest path are not semantic input
 - explicit `--group` overrides manifest `group.name`; omission of both selects no Group
 - `--expect-machine` and `QEXP_MACHINE` assert the verified local binding. Conflicting flag or
@@ -1231,6 +1258,12 @@ It contains:
 claim, prove physical GPU idleness, or override local reservation truth. The agent refreshes
 the snapshots with its heartbeat; observers may mark a machine stale without treating that as
 proof that a local process stopped.
+
+When agent-side NVML external VRAM probing is active, the machine GPU snapshot includes an
+additive advisory `external_vram` section under `gpu_policy` (`status`, `reason`, `threshold_mib`,
+`policy`, `busy_gpu_ids`, `blocked_gpu_ids`, and per-GPU `gpus.<id>.{gpu_id, external_vram_mib,
+busy, excluded_reason}`). Older readers ignore this additive field cleanly, and it never replaces
+`gpu-reservations.lock` truth.
 
 ### 8.9 Cross-Record Ordering
 
@@ -3535,9 +3568,13 @@ The first release supports exactly:
 The manifest does not accept `on_overload`, `min_local_wait_seconds`,
 `max_offer_per_cycle`, or `cooldown_seconds` in the first release.
 
-`after_seconds` is either `null` or a non-negative integer. `null` disables elapsed-time
-offering while retaining manual offer capability; zero permits elapsed-offer evaluation
-after commit, subject to conservative clock proof and authoritative checks.
+`after_seconds` is either `null` or a non-negative integer. On new submissions, bare `spillover`
+(`offer.after_seconds` omitted or `null`, or CLI `--sharing spillover` without `--offer-after`)
+enters `queue_scope = "shared"` immediately at submit time without requiring clock proof;
+zero (`after_seconds: 0`) queues on home and permits elapsed-offer evaluation after commit,
+subject to conservative clock proof and authoritative checks. Existing persisted tasks that
+previously queued in `home` with `after_seconds = null` retain manual `--offer-now` behavior
+and are never re-interpreted retroactively.
 
 Task commit persists:
 
@@ -3669,7 +3706,9 @@ cursor:
 ```
 
 Catalog pages and partitions rotate from the durable successor links. Within a partition, markers
-sort lexically by full filename and resume strictly after `after_name`; reaching the end clears
+are traversed in their durable append-only slot order (yielding a submission-order preference among
+admissible tasks) and resume strictly after `after_name` (falling back to slot `0` if `after_name`
+is absent, such as from a legacy cursor); reaching the end clears
 `after_name` and advances the partition. The cursor advances for every inspected marker,
 including stale, corrupt, temporarily ineligible, and claim-race records. This prevents one bad
 candidate from pinning progress. Cursor writes are advisory and may repeat work after a crash;

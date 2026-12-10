@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import time
 from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path
@@ -56,9 +57,22 @@ def _observe_gpu_policy(
         injected = tuple(sorted(set(available_gpus)))
         discovery = GpuDiscovery(injected, "empty" if not injected else "available", "injected")
     else:
-        from ..gpu_policy import discover_gpu_inventory
+        from .. import gpu_policy as gpu_policy_module
 
-        discovery = discover_gpu_inventory()
+        discover_fn = gpu_policy_module.discover_gpu_inventory
+        discovery_key = (discover_fn, os.environ.get("PATH"))
+        now = time.monotonic()
+        cached_discovery = getattr(runtime, "_gpu_discovery_cache_state", None)
+        if (
+            isinstance(cached_discovery, tuple)
+            and len(cached_discovery) == 3
+            and cached_discovery[0] == discovery_key
+            and now < cached_discovery[1]
+        ):
+            discovery = cached_discovery[2]
+        else:
+            discovery = discover_fn()
+            runtime._gpu_discovery_cache_state = (discovery_key, now + 2.0, discovery)
     environment_gpu_ids, environment_status = parse_environment_gpu_ids()
     reservation_policy = GpuReservationPolicy(discovery, environment_gpu_ids, environment_status)
     policy_view = resolve_gpu_policy(
@@ -78,6 +92,39 @@ def _observe_gpu_policy(
     except (OSError, RuntimeError, ValueError, TypeError):
         diagnostic_increment("gpu_policy.observation_unavailable")
     runtime.cycle_gpu_observation = (reservation_policy, policy_view)
+    try:
+        from .config import load_agent_config
+        from .external_vram import observe_external_vram
+
+        visible_key = tuple(policy_view.visible_gpu_ids or ())
+        reserved_key = tuple(sorted(reserved_gpu_ids))
+        agent_cfg = load_agent_config(runtime.root, require_initialized=False)
+        cache_key = (
+            visible_key,
+            reserved_key,
+            agent_cfg.revision,
+            agent_cfg.external_vram_policy,
+            agent_cfg.external_vram_threshold_mib,
+        )
+        now = time.monotonic()
+        cached_state = getattr(runtime, "_external_vram_cache_state", None)
+        if not (
+            isinstance(cached_state, tuple)
+            and len(cached_state) == 2
+            and cached_state[0] == cache_key
+            and now < cached_state[1]
+            and runtime.cycle_external_vram_observation is not None
+        ):
+            runtime.cycle_external_vram_observation = observe_external_vram(
+                runtime,
+                visible_key,
+                reserved_gpu_ids=reserved_gpu_ids,
+                threshold_mib=agent_cfg.external_vram_threshold_mib,
+                policy=agent_cfg.external_vram_policy,
+            )
+            runtime._external_vram_cache_state = (cache_key, now + 2.0)
+    except (OSError, RuntimeError, ValueError, TypeError):
+        runtime.cycle_external_vram_observation = None
     return reservation_policy, policy_view
 
 
@@ -741,7 +788,13 @@ def _dispatch_isolated_machine_cycle(
             reserved_gpu_ids=snapshot.reserved_gpu_ids,
         )
         visible = list(policy_view.visible_gpu_ids or ())
-        free_gpu_ids = [gpu_id for gpu_id in visible if gpu_id not in snapshot.reserved_gpu_ids]
+        raw_free_gpu_ids = [gpu_id for gpu_id in visible if gpu_id not in snapshot.reserved_gpu_ids]
+        from .external_vram import order_free_gpus_by_external_vram
+
+        free_gpu_ids, _skipped_busy_gpu_ids = order_free_gpus_by_external_vram(
+            raw_free_gpu_ids,
+            getattr(runtime, "cycle_external_vram_observation", None),
+        )
         # CPU occupancy can change while GPU policy is observed outside the lane locks.
         cpu_policy, cpu_reservations = cpu_reservation_snapshot(runtime.root)
         if policy_view.visible_gpu_ids is not None and policy_view.visible_status not in {

@@ -372,11 +372,19 @@ For `notify set`, omit `--provider feishu`, replace `--unset-secret-env` with
 destination from standard input without changing enablement. Project policy commands require
 a local Project registration. Unbound read-only Project commands can omit the identity assertion.
 
-In 1.3.35, `task show --watch` and `task logs --follow` finish at a terminal
-result by default. Use `show --watch` and `logs --follow` to follow
-later Attempts. Remove `--follow-retries` and use `--interval` to set the polling
-interval. Both viewers stay open if no retry arrives. For scripts that must
-finish, use `wait TASK_ID` then `show TASK_ID` or `admin attempts` / `admin log`.
+By default, `show --watch` and `logs --follow` emit a concise terminal status summary
+to stderr and exit `0` when the Task reaches a terminal state (unless a retry is already
+queued in transition). Pass `--follow-retries` to stay open and follow later retry Attempts,
+and use `--interval` to set the polling interval.
+
+## Per-Task Environment Capability (`task_env_v1`, L1)
+
+Fresh Projects initialized with 1.5.0+ start with `<project>/.qexp/project/writer-capabilities.json`
+(`{"version": 1, "task_env_v1": true}`). Upgrade all participating 1.4.x machines before
+enrolling them into a fresh 1.5.0+ Project or running
+`qexp admin upgrade advance --project PATH --enable-task-env-writers`: enabling `task_env_v1` is a
+one-way switch that does not verify offline peer versions, and an un-upgraded 1.4.x runner will
+ignore `-e`/`--env` and launch with the legacy environment.
 
 ## Historical migration support matrix
 

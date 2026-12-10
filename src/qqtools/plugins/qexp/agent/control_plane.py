@@ -700,6 +700,13 @@ class _MachineControlPlane:
         try:
             gpu_policy = self._gpu_policy_view(reserved_gpu_ids)
             gpu_policy_payload = gpu_policy.to_dict()
+            ext_obs = getattr(self._runtime, "cycle_external_vram_observation", None)
+            if ext_obs is not None:
+                from .external_vram import snapshot_external_vram_summary
+
+                ext_summary = snapshot_external_vram_summary(ext_obs)
+                if ext_summary is not None:
+                    gpu_policy_payload["external_vram"] = ext_summary
         except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError):
             return "gpu_policy_unavailable"
         self._runtime.publish_machine_snapshot_intent(

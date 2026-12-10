@@ -56,6 +56,7 @@ def ensure_shared_layout(cfg: RootConfig) -> None:
             continue
         if name in {
             "lease_policy",
+            "writer_capabilities",
             "notifications",
             "offer_deadlines_migration",
             "upgrade_journal",
@@ -150,7 +151,9 @@ def initialize_shared_root(cfg: RootConfig) -> None:
 
             initialize_submission_control_empty(cfg)
             from .runtime.responsibility_store import DurableIO
+            from .runtime.writer_capabilities import write_writer_capabilities
 
+            write_writer_capabilities(cfg.shared_root, task_env_v1=True)
             _initialization_path(cfg).unlink()
             DurableIO().sync_directory(cfg.shared_root, "project_initialized")
     policy_path = shared_paths(cfg.shared_root)["lease_policy"]

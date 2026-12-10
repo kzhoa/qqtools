@@ -110,7 +110,11 @@ def _format_scoped_counter(counter: Mapping[str, object], *, label: bool = False
 
 
 def _available_details(
-    observation: Mapping[str, object], now: datetime, *, progress_version: int | None
+    observation: Mapping[str, object],
+    now: datetime,
+    *,
+    progress_version: int | None,
+    eta_seconds: float | None = None,
 ) -> tuple[tuple[str, object], ...]:
     payload = observation.get("progress")
     if not isinstance(payload, Mapping):
@@ -137,6 +141,9 @@ def _available_details(
     has_activity_counter = any(activity.get(key) is not None for key in ("current", "total"))
     if not is_scoped or has_activity_counter:
         fields.append(("Progress", count))
+    eta_text = format_progress_eta(eta_seconds)
+    if eta_text is not None:
+        fields.append(("ETA", eta_text))
     fields.append(("Message", activity.get("message")))
     if is_scoped:
         overall = payload.get("overall")
@@ -152,6 +159,114 @@ def _available_details(
     return tuple(fields)
 
 
+def _format_metric_value(value: object) -> object:
+    if type(value) is float:
+        return f"{value:.4g}"
+    return value
+
+
+def format_progress_eta(seconds: float | None) -> str | None:
+    """Format a nonnegative finite ETA in compact human units."""
+    if not isinstance(seconds, (int, float)) or isinstance(seconds, bool):
+        return None
+    if not (seconds >= 0) or seconds == float("inf"):
+        return None
+    total = int(round(seconds))
+    if total < 60:
+        return f"{total}s"
+    if total < 3600:
+        minutes, secs = divmod(total, 60)
+        return f"{minutes}m {secs:02d}s"
+    if total < 86400:
+        hours, rem = divmod(total, 3600)
+        return f"{hours}h {rem // 60:02d}m"
+    days, rem = divmod(total, 86400)
+    return f"{days}d {rem // 3600:02d}h"
+
+
+def _extract_eta_sample(
+    observation: Mapping[str, object] | None, *, progress_version: int | None = None
+) -> tuple[str | None, int, int, datetime] | None:
+    if not isinstance(observation, Mapping) or observation.get("status") != "available":
+        return None
+    payload = observation.get("progress")
+    if not isinstance(payload, Mapping):
+        return None
+    is_scoped = progress_version == 3 or isinstance(payload.get("activity"), Mapping)
+    activity = payload.get("activity") if is_scoped else payload
+    if not isinstance(activity, Mapping):
+        return None
+    current = activity.get("current")
+    total = activity.get("total")
+    if type(current) is not int or type(total) is not int or total <= 0:
+        return None
+    sample_ts = _parse_timestamp(observation.get("advanced_at")) or _parse_timestamp(observation.get("reported_at"))
+    if sample_ts is None:
+        return None
+    stage = activity.get("stage")
+    return (stage if isinstance(stage, str) else None, current, total, sample_ts)
+
+
+def compute_progress_eta_seconds(
+    observation: Mapping[str, object] | None,
+    *,
+    baseline_ts: datetime,
+    baseline_current: int,
+    progress_version: int | None = None,
+) -> float | None:
+    """Estimate remaining seconds strictly from the first observed progress sample."""
+    sample = _extract_eta_sample(observation, progress_version=progress_version)
+    if sample is None:
+        return None
+    _, current, total, sample_ts = sample
+    if current >= total:
+        return 0.0 if sample_ts >= baseline_ts else None
+    delta_work = current - baseline_current
+    delta_seconds = (sample_ts - baseline_ts).total_seconds()
+    if delta_work <= 0 or delta_seconds <= 0:
+        return None
+    rate = delta_work / delta_seconds
+    return (total - current) / rate
+
+
+class ProgressEtaTracker:
+    """Observer-side ETA tracker anchored on the first seen sample of a stage."""
+
+    def __init__(self) -> None:
+        self._key: tuple[str | None, str | None, int] | None = None
+        self._baseline_ts: datetime | None = None
+        self._baseline_current: int | None = None
+
+    def update(
+        self,
+        observation: Mapping[str, object] | None,
+        *,
+        progress_version: int | None = None,
+        attempt_id: str | None = None,
+    ) -> float | None:
+        sample = _extract_eta_sample(observation, progress_version=progress_version)
+        if sample is None:
+            return None
+        stage, current, total, sample_ts = sample
+        key = (attempt_id, stage, total)
+        if (
+            self._key != key
+            or self._baseline_ts is None
+            or self._baseline_current is None
+            or current < self._baseline_current
+        ):
+            self._key = key
+            self._baseline_ts = sample_ts
+            self._baseline_current = current
+            return 0.0 if current >= total else None
+        return compute_progress_eta_seconds(
+            observation,
+            baseline_ts=self._baseline_ts,
+            baseline_current=self._baseline_current,
+            progress_version=progress_version,
+        )
+
+
 def _metric_summary(observation: Mapping[str, object], progress_version: int | None) -> str:
     if progress_version not in {2, 3}:
         return "unavailable (v1 progress selected)" if progress_version == 1 else "unavailable"
@@ -163,7 +278,7 @@ def _metric_summary(observation: Mapping[str, object], progress_version: int | N
         return "unavailable"
 
     names = sorted(name for name in metrics if isinstance(name, str))
-    summary = [f"{name}={metrics[name]}" for name in names[:3]]
+    summary = [f"{name}={_format_metric_value(metrics[name])}" for name in names[:3]]
     if not summary:
         summary.append("none reported")
     remaining = len(names) - 3
@@ -229,6 +344,7 @@ def format_progress_details(
     progress_version: int | None = None,
     include_metrics: bool = False,
     now: datetime | None = None,
+    eta_seconds: float | None = None,
 ) -> tuple[tuple[str, object], ...]:
     """Format one progress observation without querying or mutating qexp state."""
     if now is None:
@@ -242,7 +358,12 @@ def format_progress_details(
     elif observation.get("status") != "available":
         fields = _unavailable_details(observation)
     else:
-        fields = _available_details(observation, captured_now, progress_version=progress_version)
+        fields = _available_details(
+            observation,
+            captured_now,
+            progress_version=progress_version,
+            eta_seconds=eta_seconds,
+        )
     if include_metrics:
         fields += (
             _metric_details(observation, progress_version) if observation is not None else (("Metrics", "unavailable"),)
@@ -255,9 +376,15 @@ def format_progress_compact(
     *,
     progress_version: int | None = None,
     now: datetime | None = None,
+    eta_seconds: float | None = None,
 ) -> tuple[tuple[str, object], ...]:
     """Format the finite compact progress summary without probing a terminal."""
-    fields = format_progress_details(observation, progress_version=progress_version, now=now)
+    fields = format_progress_details(
+        observation,
+        progress_version=progress_version,
+        now=now,
+        eta_seconds=eta_seconds,
+    )
     if observation is None or observation.get("status") != "available":
         return fields + (("Metrics", "unavailable"),)
     return fields + (("Metrics", _metric_summary(observation, progress_version)),)

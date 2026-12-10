@@ -718,7 +718,17 @@ def _render_agent_status(result: Mapping[str, Any], _presentation: Mapping[str, 
 
     idle_step = None
     idle_job = result.get("idle_job")
-    if isinstance(idle_job, Mapping) and idle_job.get("state") in {"waiting", "blocked", "failed", "stopping"}:
+    if isinstance(idle_job, Mapping) and idle_job.get("state") == "running":
+        info_parts: list[str] = []
+        proc = idle_job.get("process")
+        if isinstance(proc, Mapping) and proc.get("pid") is not None:
+            info_parts.append(f"PID {proc['pid']}")
+        gpus = idle_job.get("resolved_gpu_ids")
+        if isinstance(gpus, Sequence) and not isinstance(gpus, (str, bytes)) and gpus:
+            info_parts.append(f"GPUs {','.join(str(gpu) for gpu in gpus)}")
+        suffix = f" ({' · '.join(info_parts)})" if info_parts else ""
+        lines.append(f"Idle Job: {style_state('running', color=color)}{suffix}")
+    elif isinstance(idle_job, Mapping) and idle_job.get("state") in {"waiting", "blocked", "backoff", "stopping"}:
         for line in _render_idle_job_status(
             idle_job,
             details=bool(_presentation.get("details")),
@@ -838,12 +848,15 @@ def _render_scheduler_diagnostics(result: Mapping[str, Any], _presentation: Mapp
 
 
 def _render_agent_config(result: Mapping[str, Any], _presentation: Mapping[str, object]) -> str:
+    threshold = result.get("external_vram_threshold_mib")
     return _details(
         (
             ("Outcome", str(result.get("action", "shown")).replace("_", " ")),
             ("Agent name", result.get("agent_name")),
             ("Agent mode", result.get("agent_mode")),
             ("Log rotation trigger", result.get("log_max_size", result.get("log_max_bytes"))),
+            ("External VRAM threshold", f"{threshold} MiB" if threshold is not None else None),
+            ("External VRAM policy", result.get("external_vram_policy")),
         )
     )
 
@@ -977,11 +990,46 @@ def _render_gpu_policy(result: Mapping[str, Any], _presentation: Mapping[str, ob
                 lines.append(f"Configured: {ids('configured_gpu_ids')}")
         if result.get("draining_gpu_ids"):
             lines.append(style_warning(f"Draining: {ids('draining_gpu_ids')}", color=color))
+        ext = result.get("external_vram")
+        if isinstance(ext, Mapping):
+            ext_policy = ext.get("policy")
+            ext_thresh = ext.get("threshold_mib")
+            if ext_policy is not None and ext_thresh is not None:
+                lines.append(f"External VRAM policy: {ext_policy} (threshold {ext_thresh} MiB)")
+            ext_gpus = ext.get("gpus") if isinstance(ext.get("gpus"), Mapping) else {}
+            gpu_parts: list[str] = []
+            for key in sorted(ext_gpus, key=lambda item: int(item) if str(item).isdigit() else 0):
+                entry = ext_gpus[key]
+                if not isinstance(entry, Mapping):
+                    continue
+                mib = entry.get("external_vram_mib")
+                if mib is None:
+                    continue
+                label = f"GPU {entry.get('gpu_id', key)}: {mib} MiB"
+                if entry.get("busy"):
+                    label += " [busy]"
+                gpu_parts.append(label)
+            if gpu_parts:
+                lines.append(f"External VRAM: {', '.join(gpu_parts)}")
         lines.extend(style_warning(f"Warning: {message}", color=color) for message in warning_values)
         if pending and _presentation.get("can_start_agent"):
             scope = {**_presentation, "machine_runtime_root": result["machine_runtime_root"]}
             lines.append(style_dim(f"Next: {format_runtime_action(('agent', 'start'), scope)}", color=color))
         return "\n".join(lines)
+    ext = result.get("external_vram") if isinstance(result.get("external_vram"), Mapping) else None
+    ext_gpus = ext.get("gpus") if ext and isinstance(ext.get("gpus"), Mapping) else {}
+    ext_detail = ", ".join(
+        f"GPU {entry.get('gpu_id', key)}: "
+        + (
+            f"excluded ({entry['excluded_reason']})"
+            if entry.get("excluded_reason")
+            else f"{entry['external_vram_mib']} MiB" + (" [busy]" if entry.get("busy") else "")
+            if entry.get("external_vram_mib") is not None
+            else "unavailable"
+        )
+        for key, entry in sorted(ext_gpus.items(), key=lambda pair: int(pair[0]) if str(pair[0]).isdigit() else 0)
+        if isinstance(entry, Mapping)
+    )
     return _details(
         (
             ("Outcome", str(result.get("action", "shown")).replace("_", " ")),
@@ -998,6 +1046,14 @@ def _render_gpu_policy(result: Mapping[str, Any], _presentation: Mapping[str, ob
             ("Unreserved GPUs", result.get("unreserved_gpu_ids")),
             ("Draining GPUs", result.get("draining_gpu_ids")),
             ("Entered draining GPUs", result.get("entered_draining_gpu_ids")),
+            ("External VRAM policy", ext.get("policy") if ext else None),
+            (
+                "External VRAM threshold",
+                f"{ext['threshold_mib']} MiB" if ext and ext.get("threshold_mib") is not None else None,
+            ),
+            ("External VRAM status", ext.get("status") if ext else None),
+            ("External busy GPUs", ext.get("busy_gpu_ids") if ext else None),
+            ("External VRAM", ext_detail or None),
             ("Discovery status", result.get("discovery_status")),
             ("Visible status", result.get("visible_status")),
             ("Warnings", warning_values),
@@ -1065,6 +1121,13 @@ def _validate_agent_config(result: Any) -> None:
         raise TypeError("agent-config payload.log_max_bytes must be a positive integer")
     if not isinstance(value["log_max_size"], str):
         raise TypeError("agent-config payload.log_max_size must be a string")
+    if "external_vram_threshold_mib" in value:
+        threshold = value["external_vram_threshold_mib"]
+        if type(threshold) is not int or threshold < 0:
+            raise TypeError("agent-config payload.external_vram_threshold_mib must be a non-negative integer")
+    if "external_vram_policy" in value:
+        if value["external_vram_policy"] not in {"prefer-clean", "skip-busy", "ignore"}:
+            raise ValueError("agent-config payload.external_vram_policy is invalid")
 
 
 def _validate_agent_readiness(result: Any) -> None:

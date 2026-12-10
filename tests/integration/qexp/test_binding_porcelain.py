@@ -81,3 +81,30 @@ def test_expired_enable_remediation_replays_without_input(tmp_path):
     assert command == "project" and confirm == "--yes"
     assert cli(command, action, selector, confirm, globals=tuple(scope)).code == 0
     assert runtime.registration_status(runtime.load_registry()[1][0])["write_eligible"]
+
+
+def test_project_list_marks_saved_default_context_and_ignores_corrupt_context(tmp_path, monkeypatch):
+    from qqtools.plugins.qexp import saved_context
+
+    monkeypatch.setattr(saved_context, "_CONTEXT_PATH", tmp_path / "qexp-context.json")
+    runtime = MachineRuntime()
+    initialize_machine(runtime, "g2")
+    proj_a = tmp_path / "proj-a"
+    proj_b = tmp_path / "proj-b"
+    initialize_project(proj_a)
+    initialize_project(proj_b)
+    register_projects(runtime, [proj_a, proj_b])
+
+    cli = Journey("project", "use")
+    assert cli("use", str(proj_b)).code == 0
+    listed = cli("project", "list")
+    assert listed.code == 0, listed
+    assert f"* {proj_b}" in listed.out
+    assert "default context" in listed.out
+    assert f"* {proj_a}" not in listed.out
+
+    # Best-effort context load: malformed context file must not break `project list`.
+    saved_context._CONTEXT_PATH.write_text("{corrupt", encoding="utf-8")
+    listed_corrupt = cli("project", "list")
+    assert listed_corrupt.code == 0, listed_corrupt
+    assert "default context" not in listed_corrupt.out

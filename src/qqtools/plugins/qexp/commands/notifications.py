@@ -16,7 +16,7 @@ from ..notifications.feishu import FeishuNotifier, NotificationTransportError
 from ..runtime.store import CASConflict
 
 _VALID_SCOPES = frozenset({"global", "project"})
-_OVERRIDE_FIELDS = ("enabled", "destination", "timeout_seconds")
+_OVERRIDE_FIELDS = ("enabled", "destination", "timeout_seconds", "events", "include_failure_tail")
 _PLACEHOLDER_CREDENTIAL_ID = "0" * 32
 _TRANSPORT_REASONS = frozenset({"timeout", "http_error", "network_error", "invalid_response", "business_error"})
 
@@ -139,6 +139,8 @@ def _render(
             "enabled": effective["enabled"],
             "destination": _redacted_destination(effective["destination"]),
             "timeout_seconds": effective["timeout_seconds"],
+            "events": effective.get("events", "all"),
+            "include_failure_tail": effective.get("include_failure_tail", False),
         },
         "runtime_root": str(runtime_root),
         "revision": revision,
@@ -230,6 +232,8 @@ def setup_notifications(
     webhook_env: str | None = None,
     secret_env: str | None = None,
     unsigned: bool = False,
+    events: str | None = None,
+    include_failure_tail: bool | None = None,
 ) -> dict[str, Any]:
     """Configure a destination and enable notifications for the selected scope."""
     runtime_root, project_id, _ = _target(runtime, scope, cfg)
@@ -257,6 +261,10 @@ def setup_notifications(
             "signing": signing,
         }
     candidate = {**before, "enabled": True, "destination": destination}
+    if events is not None:
+        candidate["events"] = events
+    if include_failure_tail is not None:
+        candidate["include_failure_tail"] = include_failure_tail
     _validate_override(candidate)
 
     if webhook is not None:
@@ -292,6 +300,8 @@ def set_notifications(
     secret_env: str | None = None,
     unsigned: bool = False,
     timeout_seconds: float | None = None,
+    events: str | None = None,
+    include_failure_tail: bool | None = None,
 ) -> dict[str, Any]:
     """Update explicit sparse notification fields without replacing other fields."""
     runtime_root, project_id, _ = _target(runtime, scope, cfg)
@@ -301,7 +311,13 @@ def set_notifications(
         raise ValueError("Choose either secret_env or unsigned=True, not both.")
     if webhook is not None and webhook_env is not None:
         raise ValueError("Provide either webhook or webhook_env, not both.")
-    if all(value is None for value in (enabled, webhook, webhook_env, secret_env, timeout_seconds)) and not unsigned:
+    if (
+        all(
+            value is None
+            for value in (enabled, webhook, webhook_env, secret_env, timeout_seconds, events, include_failure_tail)
+        )
+        and not unsigned
+    ):
         raise ValueError("set requires at least one value.")
 
     record = _load_policy(runtime_root, scope, project_id)
@@ -311,6 +327,10 @@ def set_notifications(
         candidate["enabled"] = enabled
     if timeout_seconds is not None:
         candidate["timeout_seconds"] = timeout_seconds
+    if events is not None:
+        candidate["events"] = events
+    if include_failure_tail is not None:
+        candidate["include_failure_tail"] = include_failure_tail
 
     if webhook is not None or webhook_env is not None:
         effective_before = _resolve_policy(runtime_root, project_id)

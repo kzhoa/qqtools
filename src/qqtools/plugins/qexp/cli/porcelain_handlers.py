@@ -34,11 +34,18 @@ from ..gpu_policy import parse_gpu_id_list, reset_gpu_policy, set_gpu_policy, sh
 from ..layout import load_context, project_id
 from ..manifest import UNSET, normalize_command_submission, parse_submission_manifest, read_submission_manifest
 from ..project_resolution import resolve_submission_project
+from ..runtime.group_namespace import GroupRecordNotFound, read_group
 from ..runtime.observation.api import ObservationError
-from ..runtime.paths import shared_paths
-from ..runtime.records import TaskRecord
+from ..runtime.paths import group_path, shared_paths
+from ..runtime.records import TaskRecord, normalize_group_record, validate_identifier
 from ..runtime.resources.cpu_lane import get_cpu_lane_policy, set_cpu_lane_capacity
 from ..runtime.store import bounded_json_files, read_json
+from ..runtime.task_env import (
+    extract_leading_env_and_command,
+    parse_cli_env_assignment,
+    validate_explicit_env,
+    validate_inherit_mode,
+)
 from ..submission_contracts import ProjectSelection, SubmissionRequest
 from .errors import CliOperationalError, CliUsageError
 from .interaction import ask_yes_no as _prompt_confirm
@@ -72,6 +79,8 @@ def _ps_continuation(args: argparse.Namespace, next_cursor: str | None) -> str |
     if not next_cursor:
         return None
     cmd = ["ps", "-a"]
+    if getattr(args, "group", None):
+        cmd.extend(["--group", str(args.group)])
     if getattr(args, "limit", None) is not None:
         cmd.extend(["--limit", str(args.limit)])
     cmd.extend(["--cursor", next_cursor])
@@ -101,6 +110,7 @@ def _watch_ps_loop(
             all_projects=all_projects,
             limit=limit,
             cursor=cursor,
+            group=getattr(args, "group", None),
         )
         continuation_command = _ps_continuation(args, payload.get("next_cursor"))
         presentation: dict[str, object] = {
@@ -146,6 +156,103 @@ def _watch_ps_loop(
         return CommandOutcome(130)
 
 
+def _registered_project_machines(shared_root: Path) -> list[str]:
+    try:
+        identity = read_json(shared_root / "project" / "identity.json")["project"]
+        stable_id = identity["project_id"]
+        identity_root = Path(identity["shared_root"]).expanduser().resolve()
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        raise SubmissionInputError(f"cannot read Project identity for --workers @all: {exc}") from exc
+    if not isinstance(stable_id, str) or not stable_id or identity_root != shared_root:
+        raise SubmissionInputError("Project identity does not match the canonical shared root.")
+
+    machines_dir = shared_paths(shared_root)["machines"]
+    if not machines_dir.is_dir():
+        return []
+    names: list[str] = []
+    for path in sorted(machines_dir.glob("*/machine.json")):
+        try:
+            record = read_json(path)
+            machine = record.get("machine")
+        except (OSError, TypeError, ValueError):
+            continue
+        if (
+            isinstance(machine, dict)
+            and machine.get("machine_name") == path.parent.name
+            and machine.get("project_id") == stable_id
+            and machine.get("shared_root") == str(shared_root)
+            and machine.get("agent_runtime") == "machine"
+        ):
+            names.append(path.parent.name)
+    return names
+
+
+def _resolve_run_workers(
+    raw_workers: str,
+    *,
+    shared_root: Path,
+    group_name: str | None,
+) -> tuple[dict[str, dict[str, Any]], bool]:
+    if group_name is None:
+        raise SubmissionInputError("--workers requires --group (ungrouped Tasks must remain private).")
+    token = raw_workers.strip()
+    if not token:
+        raise SubmissionInputError("--workers requires at least one machine name or @all.")
+    if token == "@all":
+        worker_names = _registered_project_machines(shared_root)
+        if not worker_names:
+            raise SubmissionInputError("no registered machines found in this Project for --workers @all.")
+    else:
+        parts = [part.strip() for part in token.split(",")]
+        if any(not part for part in parts):
+            raise SubmissionInputError("--workers must be a comma-separated list of machine names or @all.")
+        worker_names = []
+        seen: set[str] = set()
+        for name in parts:
+            try:
+                validate_identifier(name, "workers")
+            except ValueError as exc:
+                raise SubmissionInputError(str(exc)) from exc
+            if name in seen:
+                raise SubmissionInputError(f"--workers must not contain duplicate machine {name!r}.")
+            seen.add(name)
+            worker_names.append(name)
+
+    group_file = group_path(shared_root, group_name)
+    if group_file.exists():
+        try:
+            group = read_group(shared_root, group_name)
+            normalize_group_record(group)
+        except (GroupRecordNotFound, OSError, TypeError, ValueError) as exc:
+            raise SubmissionInputError(str(exc)) from exc
+        active_workers = {
+            machine: worker
+            for machine, worker in group["group"]["worker_set"].items()
+            if worker.get("state") == "active"
+        }
+        requested = set(worker_names)
+        existing = set(active_workers)
+        if requested != existing:
+            raise SubmissionInputError(
+                f"Group {group_name!r} already exists with Worker Set {sorted(existing)}, "
+                f"which does not match --workers {sorted(requested)}."
+            )
+        return (
+            {
+                machine: {
+                    "scheduling_role": active_workers[machine].get("scheduling_role", "primary"),
+                    "gpu_limit_gpus": active_workers[machine].get("gpu_limit_gpus"),
+                }
+                for machine in sorted(active_workers)
+            },
+            True,
+        )
+    return (
+        {machine: {"scheduling_role": "primary", "gpu_limit_gpus": None} for machine in sorted(worker_names)},
+        True,
+    )
+
+
 def prepare_porcelain_run_request(
     args: argparse.Namespace,
     *,
@@ -159,12 +266,18 @@ def prepare_porcelain_run_request(
     if getattr(args, "manifest_file", None):
         mode = "file"
         command: list[str] = []
+        if getattr(args, "deps", None) is not None and not getattr(args, "only", None):
+            raise SubmissionInputError("--deps requires --only.")
     else:
         raw_cmd = list(getattr(args, "argv", None) or ())
         if raw_cmd and raw_cmd[0] == "--":
             raw_cmd = raw_cmd[1:]
         if not raw_cmd:
             raise SubmissionInputError("qexp run requires either -f MANIFEST or COMMAND.")
+        if getattr(args, "only", None) is not None:
+            raise SubmissionInputError("--only is only valid in manifest file mode (-f/--file).")
+        if getattr(args, "deps", None) is not None:
+            raise SubmissionInputError("--deps is only valid in manifest file mode (-f/--file) with --only.")
         mode = "command"
         command = raw_cmd
 
@@ -235,15 +348,44 @@ def prepare_porcelain_run_request(
     if runtime_root is None:
         runtime_root = MachineRuntime(None).root
 
+    raw_workers = getattr(args, "workers", None)
+    raw_env_assignments = list(getattr(args, "env_assignments", None) or ())
+    try:
+        cli_env_pairs = [parse_cli_env_assignment(raw) for raw in raw_env_assignments]
+        inherit_env = validate_inherit_mode(getattr(args, "inherit_env", "auto"), "inherit_env")
+    except ValueError as exc:
+        raise SubmissionInputError(str(exc)) from exc
+    cli_env: dict[str, str] = {}
+    for env_key, env_val in cli_env_pairs:
+        cli_env[env_key] = env_val
+
     if mode == "command":
+        if args.group is None and args.sharing == "spillover":
+            raise SubmissionInputError("ungrouped tasks must use private placement; pass --group to use spillover.")
+        try:
+            leading_env, command = extract_leading_env_and_command(command)
+            merged_command_env = validate_explicit_env({**leading_env, **cli_env}, "env", allow_none=False)
+        except ValueError as exc:
+            raise SubmissionInputError(str(exc)) from exc
         effective_name = args.name if args.name is not None else derive_task_name(command)
+        group_name = args.group
+        group_source = "cli" if group_name is not None else "none"
+        if raw_workers is not None:
+            workers, workers_declared = _resolve_run_workers(
+                raw_workers,
+                shared_root=selection.control_root,
+                group_name=group_name,
+            )
+        else:
+            workers = {}
+            workers_declared = False
         try:
             item, field_sources = normalize_command_submission(
                 command,
                 requested_gpus=1 if requested_gpus is None else requested_gpus,
                 requested_cpus=requested_cpus,
                 name=effective_name,
-                group=args.group,
+                group=group_name,
                 working_directory=args.cwd,
                 home_machine="current" if args.home_machine is None else args.home_machine,
                 sharing_mode="private" if args.sharing is None else args.sharing,
@@ -251,15 +393,13 @@ def prepare_porcelain_run_request(
                 depends_on_task_ids=resolve_submission_dependencies(selection, runtime_root, args.depends_on),
                 tmux_override=args.tmux_override,
                 live_progress_override=args.live_progress_override,
+                env=merged_command_env,
+                inherit_env=inherit_env,
                 invocation_cwd=invocation_cwd,
                 project_directory=selection.path,
             )
         except ValueError as exc:
             raise SubmissionInputError(str(exc)) from exc
-        group_name = args.group
-        group_source = "cli" if group_name is not None else "none"
-        workers: dict[str, dict[str, Any]] = {}
-        workers_declared = False
         specs = (item,)
         command_sources = dict(field_sources)
         if requested_gpus is None:
@@ -273,6 +413,7 @@ def prepare_porcelain_run_request(
         field_sources = (command_sources,)
     else:
         try:
+            validated_cli_env = validate_explicit_env(cli_env, "-e/--env", allow_none=False)
             result = parse_submission_manifest(
                 manifest_path,
                 document=document,
@@ -285,6 +426,10 @@ def prepare_porcelain_run_request(
                 requested_cpus=requested_cpus if requested_cpus is not None else UNSET,
                 home_machine=args.home_machine if args.home_machine is not None else UNSET,
                 working_directory=args.cwd if args.cwd is not None else UNSET,
+                env_override=validated_cli_env if validated_cli_env else UNSET,
+                inherit_env=inherit_env if inherit_env != "auto" else UNSET,
+                only=getattr(args, "only", None),
+                deps_mode=getattr(args, "deps", None) or "fail",
                 project_directory=selection.path,
                 invocation_cwd=invocation_cwd,
             )
@@ -294,6 +439,14 @@ def prepare_porcelain_run_request(
         group_source = result.group_source
         workers = result.workers
         workers_declared = result.workers_declared
+        if raw_workers is not None:
+            if workers_declared:
+                raise SubmissionInputError("--workers cannot be combined with manifest group.workers.")
+            workers, workers_declared = _resolve_run_workers(
+                raw_workers,
+                shared_root=selection.control_root,
+                group_name=group_name,
+            )
         specs = result.specs
         field_sources = result.field_sources
         args.manifest_file = (
@@ -408,6 +561,7 @@ def dispatch_porcelain_local(handler: str, args: argparse.Namespace) -> CommandO
                 all_projects=True,
                 limit=limit,
                 cursor=getattr(args, "cursor", None),
+                group=getattr(args, "group", None),
             )
         except ValueError as exc:
             raise CliUsageError(str(exc)) from exc
@@ -501,7 +655,12 @@ def dispatch_porcelain_project(
         if getattr(args, "watch", False):
             return _watch_ps_loop(args, runtime, cfg, project_line, on_project_presented)
         try:
-            payload = build_ps_summary(runtime, cfg=cfg, all_projects=False)
+            payload = build_ps_summary(
+                runtime,
+                cfg=cfg,
+                all_projects=False,
+                group=getattr(args, "group", None),
+            )
         except ValueError as exc:
             raise CliUsageError(str(exc)) from exc
         return CommandOutcome(
@@ -564,7 +723,7 @@ def dispatch_porcelain_project(
                         task_id,
                         tail_lines=tail if tail is not None else 20,
                         interval_seconds=interval,
-                        follow_retries=True,
+                        follow_retries=bool(getattr(args, "follow_retries", False)),
                         confine_reference=True,
                     )
                 )
@@ -611,7 +770,7 @@ def dispatch_porcelain_project(
                         cfg,
                         task_id,
                         interval_seconds=interval,
-                        follow_retries=observer_attempt_id is None,
+                        follow_retries=bool(getattr(args, "follow_retries", False)) and observer_attempt_id is None,
                         details=args.details,
                         observer_attempt_id=observer_attempt_id,
                         project_line=project_line,
@@ -649,7 +808,8 @@ def dispatch_porcelain_project(
 
     if handler == "porcelain_why":
         task_id = _resolve_read_target(cfg, runtime, args.target, allow_interactive=allow_interactive)
-        result = build_task_why(cfg, runtime, task_id)
+        tail = int(args.tail) if getattr(args, "tail", None) is not None else 10
+        result = build_task_why(cfg, runtime, task_id, log_tail_lines=tail)
         return CommandOutcome(
             0,
             CliOutput(OutputKind.TASK_WHY, result, {"details": bool(getattr(args, "details", False))}),
@@ -661,6 +821,7 @@ def dispatch_porcelain_project(
             runtime.root,
             args.targets,
             all_active=bool(args.all),
+            group=getattr(args, "group", None),
         )
         if not frozen_targets:
             payload = {
@@ -703,6 +864,8 @@ def dispatch_porcelain_project(
         from ..runtime.historical_retry import HistoricalRetryError
 
         if supersede_attempt is not None:
+            if getattr(args, "group", None) is not None:
+                raise CliUsageError("--group cannot be combined with --supersede-attempt.")
             if len(targets) != 1 or targets[0].strip() in PHASE_HANDLES:
                 raise CliUsageError("--supersede-attempt requires exactly one explicit Task target.")
             task_id = resolve_target(
@@ -746,6 +909,7 @@ def dispatch_porcelain_project(
             cfg,
             runtime.root,
             targets,
+            group=getattr(args, "group", None),
         )
         if not frozen_targets:
             if quiet:
@@ -875,6 +1039,8 @@ def dispatch_porcelain_notify(
                 webhook_env=args.webhook_env,
                 secret_env=args.secret_env,
                 unsigned=args.unsigned,
+                events=getattr(args, "events", None),
+                include_failure_tail=getattr(args, "include_failure_tail", None),
             )
         elif action == "show":
             result = notification_commands.show_notifications(
@@ -892,6 +1058,8 @@ def dispatch_porcelain_notify(
                 secret_env=args.secret_env,
                 unsigned=args.unsigned,
                 timeout_seconds=args.timeout_seconds,
+                events=getattr(args, "events", None),
+                include_failure_tail=getattr(args, "include_failure_tail", None),
             )
         elif action == "reset":
             result = notification_commands.reset_notifications(

@@ -165,6 +165,11 @@ def _render_submission(result: Mapping[str, Any], presentation: Mapping[str, obj
             lines.append(f"  {index}. {style_bold(_value(task.get('name')), color=color)}  ({res} · home {home})")
             lines.append(f"     {style_dim('cmd:', color=color)} {command_text}")
             lines.append(f"     {style_dim('cwd:', color=color)} {_value(task.get('working_directory'))}")
+            if task.get("env_keys"):
+                env_keys_text = ", ".join(str(item) for item in task["env_keys"])
+                lines.append(f"     {style_dim('env keys:', color=color)} {encode_display_text(env_keys_text)}")
+            if task.get("inherit_env") and task.get("inherit_env") != "auto":
+                lines.append(f"     {style_dim('inherit env:', color=color)} {_value(task.get('inherit_env'))}")
             if task.get("key") or task.get("depends_on_keys"):
                 lines.append(f"     key: {_value(task.get('key'))}  depends_on: {_value(task.get('depends_on_keys'))}")
             sources = task.get("sources")

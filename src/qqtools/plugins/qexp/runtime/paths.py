@@ -16,6 +16,7 @@ def _shared_paths(root: Path) -> dict[str, Path]:
         "schema": root / "schema",
         "project": root / "project",
         "lease_policy": root / "project" / "lease-policy.json",
+        "writer_capabilities": root / "project" / "writer-capabilities.json",
         "clock_observations": root / "clock-observations",
         "groups": root / "groups-v2",
         "tasks": root / "tasks",

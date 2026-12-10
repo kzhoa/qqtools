@@ -727,7 +727,47 @@ def show_gpu_policy(runtime: Any, *, read_only: bool = False) -> dict[str, Any]:
             warnings=tuple(view.warnings)
             + (_warning("reservation_observation_unavailable", message="GPU reservations are unavailable."),),
         )
-    return view.with_reservations(reserved).to_dict()
+    result = view.with_reservations(reserved).to_dict()
+    try:
+        from .agent.config import DEFAULT_EXTERNAL_VRAM_POLICY, DEFAULT_EXTERNAL_VRAM_THRESHOLD_MIB, load_agent_config
+        from .agent.external_vram import (
+            load_cached_external_vram,
+            observe_external_vram,
+            snapshot_external_vram_summary,
+        )
+
+        try:
+            agent_cfg = load_agent_config(root, require_initialized=False)
+            threshold_mib = agent_cfg.external_vram_threshold_mib
+            ext_policy = agent_cfg.external_vram_policy
+        except (OSError, RuntimeError, ValueError, TypeError):
+            threshold_mib = DEFAULT_EXTERNAL_VRAM_THRESHOLD_MIB
+            ext_policy = DEFAULT_EXTERNAL_VRAM_POLICY
+
+        cached_ext = load_cached_external_vram(root) if read_only else None
+        if cached_ext is not None and not running:
+            cached_ext = None
+        if cached_ext is None:
+            observed_ext = observe_external_vram(
+                root,
+                view.visible_gpu_ids or (),
+                reserved_gpu_ids=reserved,
+                threshold_mib=threshold_mib,
+                policy=ext_policy,
+                persist=False,
+            )
+            result["external_vram"] = snapshot_external_vram_summary(observed_ext)
+        else:
+            cached_ext = snapshot_external_vram_summary(cached_ext) or {}
+            cached_ext["threshold_mib"] = threshold_mib
+            cached_ext["policy"] = ext_policy
+            cached_ext["blocked_gpu_ids"] = (
+                list(cached_ext.get("busy_gpu_ids") or ()) if ext_policy == "skip-busy" else []
+            )
+            result["external_vram"] = cached_ext
+    except (OSError, RuntimeError, ValueError, TypeError):
+        pass
+    return result
 
 
 def _mutation_context(root: Path) -> tuple[GpuDiscovery, tuple[int, ...] | None, str, bool]:

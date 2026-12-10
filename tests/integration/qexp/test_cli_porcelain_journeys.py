@@ -587,3 +587,31 @@ def test_down_replays_interrupted_terminal_ledger_handoff(machine, tmp_path, mon
     result = Journey("down")("down", str(project), "--wait", "--stop-agent")
     assert result.code == 0, result.out + result.err
     assert not list(ledger.root.glob("*/pending")) and not ledger.has_members()
+
+
+def test_up_init_previews_before_confirm_and_healthy_up_skips_redundant_prompt(machine, tmp_path):
+    project = tmp_path / "fresh_up_proj"
+    project.mkdir()
+    journey = Journey("up", "down")
+
+    # Preview-before-confirm: declining or omitting --yes in non-interactive mode must not create .qexp.
+    denied = journey("up", str(project), "--init", "--no-input")
+    assert denied.code != 0
+    assert not (project / ".qexp").exists()
+
+    declined = journey("up", str(project), "--init", tty=True, answers="n\n")
+    assert declined.code != 0
+    assert not (project / ".qexp").exists()
+
+    # Confirming initializes .qexp, initializes machine if needed, registers project, and starts agent.
+    created = journey("up", str(project), "--init", tty=True, answers="y\n")
+    assert created.code == 0, created.out + created.err
+    assert (project / ".qexp").is_dir()
+
+    # Subsequent `qexp up` when already registered, enabled, and agent healthy skips prompt even without --yes.
+    healthy_again = journey("up", str(project), "--no-input")
+    assert healthy_again.code == 0, healthy_again.out + healthy_again.err
+    assert "ready" in healthy_again.out
+
+    stopped = journey("down", str(project), "--wait", "--stop-agent")
+    assert stopped.code == 0, stopped.out + stopped.err

@@ -655,6 +655,7 @@ def test_target_picker_is_available_only_for_read_commands(
     monkeypatch.setattr(sys, "stdin", _FakeTty("2\n"))
     tty_out = _FakeTty()
     monkeypatch.setattr(sys, "stdout", tty_out)
+    monkeypatch.setattr(sys, "stderr", _FakeTty())
     pick_exit_code = main(["show", "-p", str(project_root), "shared_train"])
     assert pick_exit_code == 0
     assert pfx_dup_02 in tty_out.getvalue()
@@ -685,15 +686,18 @@ def test_batch_mutations_apply_only_to_eligible_frozen_targets(
 
     orig_stdin = sys.stdin
     orig_stdout = sys.stdout
+    orig_stderr = sys.stderr
     monkeypatch.setattr(sys, "stdin", _FakeTty())
     tty_out = _FakeTty()
     monkeypatch.setattr(sys, "stdout", tty_out)
+    monkeypatch.setattr(sys, "stderr", _FakeTty())
     monkeypatch.setattr(
         "qqtools.plugins.qexp.cli.porcelain_handlers._prompt_confirm", lambda p, **kw: prompt_and_submit_b(p) == "y"
     )
     race_exit_code = main(["cancel", "@last", "-p", str(project_root)])
     monkeypatch.setattr(sys, "stdin", orig_stdin)
     monkeypatch.setattr(sys, "stdout", orig_stdout)
+    monkeypatch.setattr(sys, "stderr", orig_stderr)
     capsys.readouterr()
     assert race_exit_code == 0
     assert load_task(cfg, task_a).control.get("cancellation_requested_at") is not None
@@ -1060,6 +1064,47 @@ def test_interactive_setup_initializes_fresh_state_and_rejects_damaged_state(
             prompt_fn=lambda _p: "y",
         )
     assert res_exc.value.code == "residual_machine_runtime"
+
+
+def test_interactive_setup_defaults_no_and_detects_enclosing_git_root(tmp_path: Path) -> None:
+    runtime_root = tmp_path / "rt"
+    initialize_machine(runtime_root, "node-99", agent_mode="on_demand")
+
+    # Empty Enter defaults to No ([y/N]) and does not create .qexp.
+    plain_dir = tmp_path / "plain_dir"
+    plain_dir.mkdir()
+    seen_plain: list[str] = []
+    with pytest.raises(CliUsageError, match="Aborted"):
+        maybe_bootstrap_for_porcelain(
+            explicit_project=None,
+            runtime_root=runtime_root,
+            invocation_cwd=plain_dir,
+            interactive=True,
+            prompt_fn=lambda p: seen_plain.append(p) or "",
+        )
+    assert len(seen_plain) == 1 and "[y/N]" in seen_plain[0]
+    assert not (plain_dir / ".qexp").exists()
+
+    # Inside a git repo subdirectory, bootstrap detects the enclosing .git root.
+    repo = tmp_path / "repo"
+    subdir = repo / "experiments"
+    subdir.mkdir(parents=True)
+    (repo / ".git").mkdir()
+    seen_git: list[str] = []
+    assert (
+        maybe_bootstrap_for_porcelain(
+            explicit_project=None,
+            runtime_root=runtime_root,
+            invocation_cwd=subdir,
+            interactive=True,
+            prompt_fn=lambda p: seen_git.append(p) or "y",
+        )
+        is True
+    )
+    assert len(seen_git) == 1
+    assert "enclosing git root" in seen_git[0] and "[y/N]" in seen_git[0]
+    assert (repo / ".qexp").is_dir()
+    assert not (subdir / ".qexp").exists()
 
 
 @pytest.mark.parametrize("argv", [["cpus"], ["cpus", "0"], ["gpus"], ["gpus", "all"]])

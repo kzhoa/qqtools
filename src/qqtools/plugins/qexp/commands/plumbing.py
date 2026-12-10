@@ -699,6 +699,7 @@ def inspect_agent_reservations(
             "reserved_gpu_ids": gpu_policy.get("reserved_gpu_ids"),
             "unreserved_gpu_ids": gpu_policy.get("unreserved_gpu_ids"),
             "draining_gpu_ids": gpu_policy.get("draining_gpu_ids"),
+            **({"external_vram": gpu_policy["external_vram"]} if "external_vram" in gpu_policy else {}),
         },
         "cpu_lane": {
             "capacity": cpu_policy.capacity,

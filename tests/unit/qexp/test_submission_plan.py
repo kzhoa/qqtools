@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from pathlib import Path
 
 import pytest
 
@@ -223,3 +224,70 @@ def test_submission_rejects_unknown_worker_quota_field():
             kind="submit",
             worker_set={"gpu-1": {"scheduling_role": "borrow", "gpu_limits_gpus": 2}},
         )
+
+
+def test_timed_offer_unhealthy_clock_names_availability_set_command_and_parses(tmp_path, monkeypatch):
+    from qqtools.plugins.qexp import init_shared_root
+    from qqtools.plugins.qexp.cli.parser import build_parser
+    from qqtools.plugins.qexp.infrastructure.clock import ClockCapability
+    from qqtools.plugins.qexp.runtime import submission_plan
+
+    cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
+    monkeypatch.setattr(
+        submission_plan,
+        "clock_capability",
+        lambda _cfg: ClockCapability("unavailable", "no_chrony", None, ()),
+    )
+    request = normalize_submission_request(
+        [{"command": ["true"], "sharing_mode": "spillover", "offer_after_seconds": 30}],
+        group_name="training",
+        kind="submit",
+        worker_set=None,
+    )
+    with pytest.raises(ValueError, match=r"qexp task availability set <TASK_ID> --offer-now"):
+        submission_plan.prepare_submission_plan(cfg, request, idempotency_key="key-1")
+
+    parsed = build_parser().parse_args(["task", "availability", "set", "task-1", "--offer-now"])
+    assert parsed.command_spec.handler == "task_availability_set"
+    assert parsed.task_id == "task-1"
+    assert parsed.offer_now is True
+
+
+def test_bare_spillover_preserves_idempotency_digest_and_creates_shared_task_without_clock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from qqtools.plugins.qexp import init_shared_root
+    from qqtools.plugins.qexp.infrastructure.clock import ClockCapability
+    from qqtools.plugins.qexp.runtime import submission_plan
+    from qqtools.plugins.qexp.runtime.records import TaskRecord, TaskSpec
+
+    cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
+    monkeypatch.setattr(
+        submission_plan,
+        "clock_capability",
+        lambda _cfg: ClockCapability("unavailable", "no_chrony", None, ()),
+    )
+    request = normalize_submission_request(
+        [{"command": ["true"], "sharing_mode": "spillover", "offer_after_seconds": None}],
+        group_name="training",
+        kind="submit",
+        worker_set=None,
+    )
+    # Historical digest must keep offer_after_seconds=None unchanged.
+    assert request.specs[0]["offer_after_seconds"] is None
+    plan = submission_plan.prepare_submission_plan(cfg, request, idempotency_key="bare-spillover")
+    assert plan.task_specs[0]["offer_after_seconds"] is None
+
+    task = TaskRecord.new(
+        task_id="000000000001",
+        machine="gpu-1",
+        spec=TaskSpec(["true"], str(tmp_path), 1, None, "gpu"),
+        group_name="training",
+        sharing_mode="spillover",
+        offer_after_seconds=None,
+    )
+    assert task.placement_policy["offer_after_seconds"] is None
+    assert task.placement_runtime["queue_scope"] == "shared"
+    assert task.placement_runtime["offer_reason"] == "submit"
+    assert task.placement_runtime["offered_by"] == "gpu-1"
+    assert task.placement_runtime["offered_at"] is not None

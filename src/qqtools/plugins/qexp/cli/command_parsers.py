@@ -20,6 +20,16 @@ from .parser import (
 )
 
 
+def _nonnegative_int(raw: str) -> int:
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid non-negative integer value: {raw!r}") from exc
+    if value < 0:
+        raise argparse.ArgumentTypeError("value must be >= 0")
+    return value
+
+
 def _add_project_parser(commands: argparse._SubParsersAction) -> None:
     from .parser import _add_common_options
 
@@ -222,8 +232,13 @@ def _add_project_parser(commands: argparse._SubParsersAction) -> None:
 
 
 def _add_up_parser(commands: argparse._SubParsersAction) -> None:
-    up = commands.add_parser("up", help="Bring an existing Project up on this machine.")
+    up = commands.add_parser("up", help="Bring a Project up on this machine (pass --init to create one).")
     up.add_argument("path", metavar="PATH", nargs="?", help="Project path, ID, or unique local Project name.")
+    up.add_argument(
+        "--init",
+        action="store_true",
+        help="Initialize shared Project truth if no .qexp directory exists yet.",
+    )
     up.add_argument("--machine", dest="up_machine", metavar="NAME", help="Choose the Project registration name.")
     up.add_argument(
         "-y", "--yes", action="store_true", default=argparse.SUPPRESS, help="Confirm bringing this Project up."
@@ -289,6 +304,7 @@ def _add_ps_parser(commands: argparse._SubParsersAction) -> None:
     )
     ps_parser.add_argument("-w", "--watch", action="store_true", help="Continuously refresh the terminal overview.")
     ps_parser.add_argument("--details", action="store_true", help="Include project metadata and extra diagnostics.")
+    ps_parser.add_argument("--group", type=_group_name, default=None, help="Filter summary by Group name.")
     ps_parser.add_argument(
         "--limit", type=_positive_int, default=None, help="Projects per page when --all is set (1-16)."
     )
@@ -352,8 +368,37 @@ def _add_run_parser(commands: argparse._SubParsersAction) -> None:
         "-p", "--project", dest="project", default=argparse.SUPPRESS, help="Project directory or .qexp root."
     )
     run_basic.add_argument("-f", "--file", dest="manifest_file", help="YAML/JSON batch submission manifest path.")
+    run_basic.add_argument(
+        "--only",
+        dest="only",
+        action="append",
+        default=None,
+        metavar="KEY_GLOB",
+        help="Filter manifest Tasks by key glob (repeatable or comma-separated; manifest mode only).",
+    )
+    run_basic.add_argument(
+        "--deps",
+        dest="deps",
+        choices=("fail", "include", "ignore"),
+        default=None,
+        help="Handle excluded upstream depends_on_keys with --only (fail, include, or ignore).",
+    )
     run_basic.add_argument("-n", "--name", help="Human-readable Task name (derived from CMD if omitted).")
+    run_basic.add_argument(
+        "-e",
+        "--env",
+        dest="env_assignments",
+        action="append",
+        default=None,
+        metavar="KEY=VALUE",
+        help="Environment variable for the Task (repeatable).",
+    )
     run_basic.add_argument("--group", help="Group name to attach the submitted Task(s) to.")
+    run_basic.add_argument(
+        "--workers",
+        default=None,
+        help="Group Worker Set (<m1,m2> or @all).",
+    )
     run_basic.add_argument("--gpus", type=int, default=None, help="Number of GPUs requested per Task.")
     run_basic.add_argument("--cpus", type=int, default=None, help="Number of CPU slots requested.")
     run_basic.add_argument("--cpu", action="store_true", help="Run on the CPU lane with 1 CPU slot and 0 GPUs.")
@@ -401,6 +446,22 @@ def _add_run_parser(commands: argparse._SubParsersAction) -> None:
         "--no-live-progress", dest="live_progress_override", action="store_false", help="Disable live progress."
     )
     run_parser.set_defaults(live_progress_override=None)
+    run_env_inherit = run_advanced.add_mutually_exclusive_group()
+    run_env_inherit.add_argument(
+        "--no-inherit-env",
+        dest="inherit_env",
+        action="store_const",
+        const="none",
+        help="Do not inherit curated submission shell variables.",
+    )
+    run_env_inherit.add_argument(
+        "--inherit-local-env",
+        dest="inherit_env",
+        action="store_const",
+        const="local",
+        help="Apply curated local toolchain variables on remote hosts.",
+    )
+    run_parser.set_defaults(inherit_env="auto")
     run_parser.add_argument("argv", nargs=argparse.REMAINDER, help="Command to execute (with or without --).")
     _add_output_format(run_parser)
     bind_command(
@@ -417,7 +478,17 @@ def _add_logs_parser(commands: argparse._SubParsersAction) -> None:
     logs_parser.add_argument(
         "target", nargs="?", default=None, help="Task selector (@last, ID, prefix, or name; defaults to @last)."
     )
-    logs_parser.add_argument("-f", "--follow", action="store_true", help="Stream logs across retry Attempts.")
+    logs_parser.add_argument(
+        "-f",
+        "--follow",
+        action="store_true",
+        help="Stream logs until terminal state (add --follow-retries to keep waiting for retries).",
+    )
+    logs_parser.add_argument(
+        "--follow-retries",
+        action="store_true",
+        help="Keep waiting for later retry Attempts after a terminal result.",
+    )
     logs_parser.add_argument("-n", "--tail", default=None, help="Number of trailing lines to display.")
     logs_parser.add_argument("--attempt", type=_positive_int, default=None, help="Specific Attempt number (1-based).")
     logs_parser.add_argument(
@@ -458,7 +529,17 @@ def _add_show_parser(commands: argparse._SubParsersAction) -> None:
         "target", nargs="?", default=None, help="Task selector (@last, ID, prefix, or name; defaults to @last)."
     )
     show_parser.add_argument("--details", action="store_true", help="Show full task details and diagnostics.")
-    show_parser.add_argument("-w", "--watch", action="store_true", help="Watch this Task across retry Attempts.")
+    show_parser.add_argument(
+        "-w",
+        "--watch",
+        action="store_true",
+        help="Watch this Task until terminal state (add --follow-retries to keep waiting for retries).",
+    )
+    show_parser.add_argument(
+        "--follow-retries",
+        action="store_true",
+        help="Keep watching for later retry Attempts after a terminal result.",
+    )
     show_parser.add_argument(
         "--interval", type=_interval_token, default=None, help="Polling interval in seconds when --watch is set."
     )
@@ -486,6 +567,13 @@ def _add_why_parser(commands: argparse._SubParsersAction) -> None:
     )
     why_parser.add_argument("--details", action="store_true", help="Include Attempt and scheduling diagnostics.")
     why_parser.add_argument(
+        "-n",
+        "--tail",
+        type=_positive_int,
+        default=None,
+        help="Maximum number of log lines to show (default: 10).",
+    )
+    why_parser.add_argument(
         "--no-input",
         action="store_true",
         default=argparse.SUPPRESS,
@@ -503,7 +591,10 @@ def _add_why_parser(commands: argparse._SubParsersAction) -> None:
 
 def _add_cancel_parser(commands: argparse._SubParsersAction) -> None:
     cancel_parser = commands.add_parser("cancel", help="Cancel one or more Tasks safely.")
-    cancel_parser.add_argument("targets", nargs="*", help="Task IDs, unique prefixes, @last, @running, or @queued.")
+    cancel_parser.add_argument(
+        "targets", nargs="*", help="Task IDs, unique prefixes, @last, @running, @queued, or @blocked."
+    )
+    cancel_parser.add_argument("--group", type=_group_name, default=None, help="Filter cancellation by Group name.")
     cancel_parser.add_argument("--all", action="store_true", help="Select all queued, running, and blocked Tasks.")
     cancel_parser.add_argument(
         "-y", "--yes", action="store_true", default=argparse.SUPPRESS, help="Confirm cancellation non-interactively."
@@ -524,6 +615,7 @@ def _add_cancel_parser(commands: argparse._SubParsersAction) -> None:
 def _add_retry_parser(commands: argparse._SubParsersAction) -> None:
     retry_parser = commands.add_parser("retry", help="Retry failed Tasks with or without a Group.")
     retry_parser.add_argument("targets", nargs="*", help="Task IDs, unique prefixes, @last, or @failed.")
+    retry_parser.add_argument("--group", type=_group_name, default=None, help="Filter retry by Group name.")
     retry_parser.add_argument(
         "--supersede-attempt",
         metavar="ATTEMPT_ID",
@@ -648,6 +740,28 @@ def _add_notify_parser(commands: argparse._SubParsersAction) -> None:
                 "--secret-env", metavar="NAME", help="Environment variable supplying signing secret."
             )
             sign_group.add_argument("--unsigned", action="store_true", help="Store webhook without a signing secret.")
+            sub_p.add_argument(
+                "--on",
+                dest="events",
+                choices=("all", "failed", "group"),
+                default=None,
+                help="Which lifecycle events to notify on (default: all).",
+            )
+            tail_group = sub_p.add_mutually_exclusive_group()
+            tail_group.add_argument(
+                "--include-failure-tail",
+                dest="include_failure_tail",
+                action="store_true",
+                default=None,
+                help="Attach a bounded sanitized failure Traceback/log snippet on failures.",
+            )
+            tail_group.add_argument(
+                "--no-include-failure-tail",
+                dest="include_failure_tail",
+                action="store_false",
+                default=None,
+                help="Do not attach failure log snippets on failure notifications.",
+            )
         elif action_name == "set":
             wh_group = sub_p.add_mutually_exclusive_group()
             wh_group.add_argument("--webhook-env", metavar="NAME", help="Environment variable supplying webhook URL.")
@@ -661,6 +775,28 @@ def _add_notify_parser(commands: argparse._SubParsersAction) -> None:
             )
             sub_p.add_argument(
                 "--timeout", dest="timeout_seconds", type=_fractional_duration, help="HTTP request timeout in seconds."
+            )
+            sub_p.add_argument(
+                "--on",
+                dest="events",
+                choices=("all", "failed", "group"),
+                default=None,
+                help="Which lifecycle events to notify on (default: all).",
+            )
+            tail_group = sub_p.add_mutually_exclusive_group()
+            tail_group.add_argument(
+                "--include-failure-tail",
+                dest="include_failure_tail",
+                action="store_true",
+                default=None,
+                help="Attach a bounded sanitized failure Traceback/log snippet on failures.",
+            )
+            tail_group.add_argument(
+                "--no-include-failure-tail",
+                dest="include_failure_tail",
+                action="store_false",
+                default=None,
+                help="Do not attach failure log snippets on failure notifications.",
             )
         _add_output_format(sub_p)
         bind_command(
@@ -701,6 +837,59 @@ def _add_use_parser(commands: argparse._SubParsersAction) -> None:
         context=ContextKind.NONE,
         modes={OutputMode.FINITE, OutputMode.RAW},
         output_kinds=OutputKind.CONTEXT,
+    )
+
+
+def _add_completion_parser(commands: argparse._SubParsersAction) -> None:
+    comp_parser = commands.add_parser(
+        "completion",
+        help="Print shell tab-completion script for bash, zsh, or fish.",
+        description="Print a zero-dependency shell tab-completion script for bash, zsh, or fish.",
+    )
+    comp_parser.add_argument(
+        "shell",
+        choices=("bash", "zsh", "fish"),
+        help="Target shell (bash, zsh, or fish).",
+    )
+    bind_command(
+        comp_parser,
+        handler="completion",
+        context=ContextKind.NONE,
+        modes=OutputMode.RAW,
+        output_kinds=(),
+    )
+
+
+def _add__complete_parser(commands: argparse._SubParsersAction) -> None:
+    comp_parser = commands.add_parser(
+        "__complete",
+        help="Emit shell completion candidates for the current command line.",
+        description="Hidden shell tab-completion helper for qexp.",
+    )
+    comp_parser.add_argument(
+        "--shell",
+        choices=("bash", "zsh", "fish"),
+        default="bash",
+        help="Target shell format (bash, zsh, or fish).",
+    )
+    comp_parser.add_argument(
+        "--cword",
+        type=int,
+        default=-1,
+        help="Zero-based index of the active word being completed.",
+    )
+    comp_parser.add_argument(
+        "words",
+        nargs=argparse.REMAINDER,
+        help="Command-line words to complete.",
+    )
+    bind_command(
+        comp_parser,
+        handler="__complete",
+        context=ContextKind.NONE,
+        modes=OutputMode.RAW,
+        output_kinds=(),
+        audience=CommandAudience.DEBUG,
     )
 
 
@@ -1175,6 +1364,18 @@ def _add_agent_parser(commands: argparse._SubParsersAction) -> None:
         type=_parse_log_size,
         help="Set the next agent instance's log rotation trigger. Output may exceed this threshold.",
     )
+    agent_config_set.add_argument(
+        "--external-vram-threshold-mib",
+        type=_nonnegative_int,
+        default=None,
+        help="External GPU VRAM busy threshold in MiB on this machine (default: 1024).",
+    )
+    agent_config_set.add_argument(
+        "--external-vram-policy",
+        choices=("prefer-clean", "skip-busy", "ignore"),
+        default=None,
+        help="How scheduling treats unreserved GPUs above the external VRAM threshold (default: prefer-clean).",
+    )
     _add_output_format(agent_config_set)
     bind_command(
         agent_config_set,
@@ -1522,6 +1723,11 @@ def _add_admin_parser(commands: argparse._SubParsersAction) -> None:
                 action="store_true",
                 help="Require activation-aware writers after all writers for the selected Project are upgraded.",
             )
+            action.add_argument(
+                "--enable-task-env-writers",
+                action="store_true",
+                help="Enable task_env_v1 per-Task environment support after bound machines are upgraded.",
+            )
         _add_output_format(action)
         bind_command(
             action,
@@ -1591,6 +1797,8 @@ _COMMAND_BUILDERS = {
     "cpus": _add_cpus_parser,
     "notify": _add_notify_parser,
     "use": _add_use_parser,
+    "completion": _add_completion_parser,
+    "__complete": _add__complete_parser,
     "task": _add_task_parser,
     "group": _add_group_parser,
     "machine": _add_machine_parser,

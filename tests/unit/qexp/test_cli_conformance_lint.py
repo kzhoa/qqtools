@@ -36,8 +36,8 @@ _FLAGS = {
 }
 # Legitimate command differences between single-Task and Group bulk actions.
 _PAIR_DIFFERENCES = {
-    ("cancel", "group cancel"): {"--yes", "--no-input"},
-    ("retry", "group retry"): {"--quiet", "--supersede-attempt", "--yes", "--no-input"},
+    ("cancel", "group cancel"): {"--group", "--yes", "--no-input"},
+    ("retry", "group retry"): {"--group", "--quiet", "--supersede-attempt", "--yes", "--no-input"},
 }
 
 

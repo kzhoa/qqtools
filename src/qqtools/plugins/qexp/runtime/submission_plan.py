@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 from contextlib import nullcontext
 from dataclasses import dataclass
 from graphlib import CycleError, TopologicalSorter
@@ -39,6 +40,14 @@ from .records import (
     validate_identifier,
 )
 from .store import read_json
+from .task_env import (
+    build_operation_task_env,
+    capture_submission_env,
+    validate_explicit_env,
+    validate_inherit_mode,
+    validate_operation_task_env,
+)
+from .writer_capabilities import is_task_env_writer_enabled
 
 _SUBMISSION_STATES = frozenset({"preparing", "committing", "committed", "aborted", "blocked"})
 
@@ -70,6 +79,37 @@ def _thaw(value: Any) -> Any:
 def semantic_digest(request: Mapping[str, Any]) -> str:
     """Return the compact semantic digest used by submission idempotency."""
     return hashlib.sha256(json.dumps(_thaw(request), sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _resolve_submitting_runtime_id(cfg: Any) -> str | None:
+    """Return the submitting machine's 64-hex runtime_instance_id when available."""
+    from .registration_protocol import read_registration_document
+
+    try:
+        registration = read_registration_document(cfg)
+    except (OSError, TypeError, ValueError, RuntimeError):
+        registration = None
+    if isinstance(registration, Mapping):
+        reg_section = registration.get("registration")
+        if isinstance(reg_section, Mapping):
+            value = reg_section.get("runtime_instance_id")
+            if isinstance(value, str) and len(value) == 64:
+                return value
+    runtime_root = getattr(cfg, "runtime_root", None)
+    if runtime_root is not None:
+        identity_path = Path(runtime_root) / "identity.json"
+        if identity_path.exists():
+            try:
+                doc = read_json(identity_path)
+            except (OSError, TypeError, ValueError):
+                doc = None
+            if isinstance(doc, Mapping):
+                runtime_section = doc.get("machine_runtime")
+                if isinstance(runtime_section, Mapping):
+                    value = runtime_section.get("runtime_id")
+                    if isinstance(value, str) and len(value) == 64:
+                        return value
+    return None
 
 
 def _resolved_context_digest(context: Mapping[str, Any]) -> str:
@@ -127,6 +167,16 @@ def _canonical_specs(specs: list[Mapping[str, Any]]) -> tuple[Mapping[str, Any],
             item.pop("live_progress", None)
         else:
             item["live_progress"] = live_progress
+        raw_env = item.pop("env", None)
+        if raw_env is not None:
+            validated_env = validate_explicit_env(raw_env, "env", allow_none=False)
+            if validated_env:
+                item["env"] = validated_env
+        raw_inherit = item.pop("inherit_env", None)
+        if raw_inherit is not None:
+            inherit_mode = validate_inherit_mode(raw_inherit, "inherit_env")
+            if inherit_mode != "auto":
+                item["inherit_env"] = inherit_mode
         canonical.append(_freeze(item))
     if any("key" in item or "depends_on_keys" in item for item in specs):
         from ..manifest import validate_manifest_keys
@@ -247,6 +297,7 @@ def _resolved_specs(
     *,
     cfg: Any = None,
     allocate_task_ids: bool = True,
+    kind: str = "",
 ) -> list[dict[str, Any]]:
     if working_directory is None:
         working_directory = str(Path.cwd())
@@ -267,10 +318,19 @@ def _resolved_specs(
             raise ValueError(f"duplicate task_id {task_id!r} in submission.")
         seen.add(task_id)
         home_machine = _resolved_home(raw.get("home_machine"), submitting_machine)
+        name = raw.get("name")
+        if name is None and kind == "manifest":
+            key = raw.get("key")
+            if isinstance(key, str) and key:
+                name = key
+            else:
+                from .task_naming import derive_task_name
+
+                name = derive_task_name(command)
         result.append(
             {
                 "task_id": task_id,
-                "name": raw.get("name"),
+                "name": name,
                 "home_machine": home_machine,
                 "command": list(command),
                 "working_directory": raw.get("working_directory", working_directory),
@@ -477,6 +537,7 @@ class SubmissionPlan:
     worker_set_additions: Mapping[str, Mapping[str, Any]]
     worker_set_declared: bool = False
     live_progress_selection: Mapping[str, Any] | None = None
+    task_env: Mapping[str, Any] | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "task_ids", tuple(self.task_ids))
@@ -495,6 +556,9 @@ class SubmissionPlan:
         else:
             selection = validate_live_progress_selection(_thaw(selection), self.task_ids, group_name=self.target_group)
         object.__setattr__(self, "live_progress_selection", _freeze(selection))
+        if self.task_env is not None:
+            validated_env = validate_operation_task_env(_thaw(self.task_env), self.task_ids)
+            object.__setattr__(self, "task_env", _freeze(validated_env))
 
     @property
     def idempotency_key(self) -> str:
@@ -560,6 +624,7 @@ def _resolve_submission_plan(
         working_directory,
         cfg=cfg,
         allocate_task_ids=allocate_task_ids,
+        kind=request.kind,
     )
     for item in resolved:
         _task_spec(item, is_canonical=is_canonical)
@@ -680,10 +745,42 @@ def _resolve_submission_plan(
         warn_live_progress_policy_unavailable(policy_diagnostic)
     live_progress_selection = build_live_progress_selection(live_progress_entries, group_name=request.group_name)
 
+    task_env_entries: list[dict[str, Any]] = []
+    requires_task_env_gate = False
+    for item, raw_spec in zip(resolved, request.specs, strict=True):
+        explicit_env = validate_explicit_env(raw_spec.get("env"), "env", allow_none=False)
+        inherit_mode = validate_inherit_mode(raw_spec.get("inherit_env"), "inherit_env")
+        if explicit_env or inherit_mode != "auto":
+            requires_task_env_gate = True
+        task_env_entries.append(
+            {
+                "task_id": item["task_id"],
+                "inherit_mode": inherit_mode,
+                "explicit_env": explicit_env,
+            }
+        )
+    if requires_task_env_gate and not is_task_env_writer_enabled(cfg.shared_root):
+        raise SubmissionTargetInvalid(
+            "per-Task env requires task_env_v1 writer capability on this Project; run "
+            f"'qexp admin upgrade advance --project {cfg.project_root} --enable-task-env-writers' "
+            "after upgrading bound machines."
+        )
+    submitting_runtime_id = _resolve_submitting_runtime_id(cfg)
+    captured_present, captured_unset = capture_submission_env(os.environ)
+    task_env = build_operation_task_env(
+        task_env_entries,
+        submitting_runtime_id=submitting_runtime_id,
+        captured_present=captured_present,
+        captured_unset=captured_unset,
+    )
+
     if any(item["offer_after_seconds"] is not None for item in resolved):
         capability = clock_capability(cfg)
         if not capability.is_healthy or capability.observation is None:
-            raise ValueError("timed offer requires a healthy clock capability; use an immediate share instead.")
+            raise ValueError(
+                "timed offer requires a healthy clock capability; omit --offer-after to share immediately "
+                "at submit time, or run 'qexp task availability set <TASK_ID> --offer-now' after submitting."
+            )
         if persist_clock_evidence:
             persist_clock_observation(cfg, capability.observation)
         for item in resolved:
@@ -710,6 +807,7 @@ def _resolve_submission_plan(
         worker_set_additions=worker_additions,
         worker_set_declared=request.worker_set_declared,
         live_progress_selection=live_progress_selection,
+        task_env=task_env,
     )
     context = _resolved_context(plan)
     return SubmissionPlan(
@@ -730,6 +828,7 @@ def _resolve_submission_plan(
         worker_set_additions=plan.worker_set_additions,
         worker_set_declared=plan.worker_set_declared,
         live_progress_selection=plan.live_progress_selection,
+        task_env=plan.task_env,
     )
 
 
@@ -775,6 +874,8 @@ def encode_submission_plan(plan: SubmissionPlan) -> dict[str, Any]:
         raise RuntimeError("encoded submission plan resolved context digest is inconsistent.")
     operation["task_observation"] = build_task_observation(plan.task_ids, plan.tmux_overrides)
     operation["live_progress_selection"] = _thaw(plan.live_progress_selection)
+    if plan.task_env is not None:
+        operation["task_env"] = _thaw(plan.task_env)
     return _thaw(operation)
 
 
@@ -1009,6 +1110,13 @@ def decode_submission_plan(operation: Mapping[str, Any]) -> SubmissionPlan:
             warn_invalid_live_progress_selection(exc)
             live_progress_selection = disabled_live_progress_selection(task_ids)
 
+    task_env = None
+    if "task_env" in operation:
+        try:
+            task_env = validate_operation_task_env(operation["task_env"], task_ids)
+        except Exception as exc:
+            raise RuntimeError("submission task_env metadata is invalid.") from exc
+
     create_group = context["create_group"]
     if type(create_group) is not bool:
         raise ValueError("submission create_group must be a boolean.")
@@ -1089,4 +1197,5 @@ def decode_submission_plan(operation: Mapping[str, Any]) -> SubmissionPlan:
         worker_set_additions=additions,
         worker_set_declared=worker_set_declared,
         live_progress_selection=live_progress_selection,
+        task_env=task_env,
     )

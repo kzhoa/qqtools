@@ -4061,7 +4061,7 @@ def test_dependency_scan_advances_dispatch_and_keeps_incomplete_probes_open(tmp_
     first = worker._scheduler_observe(request, runtime.root)
     assert first["reason"] == "slice_exhausted"
     positions = first["cursor"]["routes"]["home"]
-    assert positions["next"] == positions["observed"]
+    assert positions["next"]["after_name"] == f"{parents[-1].task_id}.{parents[-1].ready_generation}.json"
     sample = first.pop("_scan_yield")
     assert sample.dependency_offset == 1
     encoded = ProjectIOResult(request, "completed", None, utc_now(), first, scan_yield=sample).to_dict()
@@ -4076,10 +4076,10 @@ def test_dependency_scan_advances_dispatch_and_keeps_incomplete_probes_open(tmp_
     compare_and_commit_ready_cursor(cfg, namespace, "home", observed, advanced, mutation_guard=lambda: None)
     resumed = worker._scheduler_observe(request, runtime.root)
     assert resumed["candidate"]["task_id"] == child.task_id
-    advanced = worker._cursor_from_position(
+    next_cursor = worker._cursor_from_position(
         namespace, cfg.machine_name, "home", resumed["cursor"]["routes"]["home"]["next"]
     )
-    compare_and_commit_ready_cursor(cfg, namespace, "home", observed, advanced, mutation_guard=lambda: None)
+    compare_and_commit_ready_cursor(cfg, namespace, "home", advanced, next_cursor, mutation_guard=lambda: None)
     assert worker._scheduler_observe(request, runtime.root)["candidate"]["task_id"] == other.task_id
 
     # Probe continuations are independent of the dispatch prefix and cannot close

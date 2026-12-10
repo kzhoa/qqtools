@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Iterable, Iterator
+from typing import Any, Callable
 
 from ..task_observation import validate_tmux_override
 from .attempt_logs import require_log_admission, submission_log_admission
@@ -340,6 +341,11 @@ def preview_specs(
             item["depends_on_task_ids"] = list(raw.get("depends_on_task_ids", ()))
         item["input_index"] = index
         item["tmux_override"] = plan.tmux_overrides[index]
+        raw_env = raw.get("env")
+        if isinstance(raw_env, Mapping) and raw_env:
+            item["env_keys"] = sorted(raw_env)
+        if raw.get("inherit_env") and raw.get("inherit_env") != "auto":
+            item["inherit_env"] = raw["inherit_env"]
         tasks.append(item)
     if plan.target_group is None:
         group_action = "none"

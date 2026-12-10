@@ -5,10 +5,10 @@ from __future__ import annotations
 import logging
 import os
 import time
-from bisect import bisect_right
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Callable, Literal
+from typing import Literal
 
 from ..locks import exclusive
 from ..paths import shared_paths
@@ -251,6 +251,16 @@ def _read_and_validate_partition(
             mismatch_fields=mismatch_fields,
         )
     return slots
+
+
+def _next_slot_index(slots: Sequence[str], after_name: str | None) -> int:
+    """Return the next slot index after ``after_name``, falling back to ``0``."""
+    if after_name is None:
+        return 0
+    try:
+        return slots.index(after_name) + 1
+    except ValueError:
+        return 0
 
 
 def _partition_diagnostic(
@@ -627,7 +637,7 @@ class ReadyTraversalBatch:
             names = self._partition_names(page_path, page_number, partition_name)
             if names is None:
                 return ReadyPeek(None, cursor)
-            slot_index = 0 if after_name is None else bisect_right(names, after_name)
+            slot_index = _next_slot_index(names, after_name)
             if slot_index < len(names):
                 return self._examine_slot(cursor, page_number, partition_name, names[slot_index], excluded_identities)
             if partition_index + 1 < len(partitions):
@@ -656,7 +666,7 @@ class ReadyTraversalBatch:
             cfg.shared_root, self._queue_scope, cfg.machine_name, partition_name
         )
         try:
-            names = sorted(_read_and_validate_partition(partition_path, self._route_key, page_number, partition_name))
+            names = _read_and_validate_partition(partition_path, self._route_key, page_number, partition_name)
         except FileNotFoundError as exc:
             if not _is_partition_referenced_under_route_lock(
                 cfg, self._route_key, page_path, page_number, partition_name
@@ -814,7 +824,7 @@ def peek_ready_marker(
                 return ReadyPeek(None, progress_cursor, exhausted=True)
             budget.consume_operation()
             try:
-                names = sorted(_read_and_validate_partition(partition_path, route_key, page_number, partition_name))
+                names = _read_and_validate_partition(partition_path, route_key, page_number, partition_name)
             except FileNotFoundError as exc:
                 if read_only:
                     return ReadyPeek(None, current, unresolved=True)
@@ -838,9 +848,7 @@ def peek_ready_marker(
                 if not read_only:
                     state.mark_ready_index_degraded(cfg, _partition_diagnostic(route_key, partition_name, exc))
                 return ReadyPeek(None, current, unresolved=True)
-            for marker_name in names:
-                if after_name is not None and marker_name <= after_name:
-                    continue
+            for marker_name in names[_next_slot_index(names, after_name) :]:
                 if not budget.can_start_operation(check_deadline=not resumable):
                     return ReadyPeek(None, progress_cursor, exhausted=True)
                 budget.consume_operation()
@@ -912,6 +920,24 @@ def peek_ready_marker(
         )
 
 
+def _initial_primary_catalog_unallocated(shared_root: Path, route_key: str) -> bool:
+    """Return whether route page 0 has never allocated a partition or catalog page."""
+    alloc_path = routes.allocator_path(shared_root, route_key)
+    try:
+        control = read_json(alloc_path)["ready_allocator"]
+    except FileNotFoundError:
+        return True
+    except (OSError, KeyError, TypeError, ValueError):
+        return False
+    return (
+        isinstance(control, dict)
+        and control.get("current_catalog_page") == 0
+        and control.get("current_partition") is None
+        and control.get("next_partition") == 1
+        and control.get("primary_state", "active") == "active"
+    )
+
+
 def peek_primary_ready_marker(
     cfg: object,
     project_id: str,
@@ -941,7 +967,7 @@ def peek_primary_ready_marker(
             if not isinstance(partitions, list) or not all(isinstance(item, str) for item in partitions):
                 raise ValueError("primary catalog is invalid.")
         except FileNotFoundError:
-            if page_number == 0 and not routes.allocator_path(cfg.shared_root, route_key).exists():
+            if page_number == 0 and _initial_primary_catalog_unallocated(cfg.shared_root, route_key):
                 return ReadyPeek(None, current)
             return ReadyPeek(None, current, unresolved=True)
         except (KeyError, TypeError, ValueError):
@@ -962,9 +988,7 @@ def peek_primary_ready_marker(
                     raise ValueError("primary partition is invalid.")
             except (FileNotFoundError, KeyError, TypeError, ValueError):
                 return ReadyPeek(None, current, unresolved=True)
-            for marker_name in sorted(slots):
-                if after_name is not None and marker_name <= after_name:
-                    continue
+            for marker_name in slots[_next_slot_index(slots, after_name) :]:
                 if not budget.can_start_operation(check_deadline=False):
                     return ReadyPeek(None, progress_cursor, exhausted=True)
                 slot_cursor = ReadyCursor(
@@ -1091,7 +1115,7 @@ def iter_ready_marker_refs(cfg: object, queue_scope: ReadyScope) -> list[ReadyMa
                 cfg.shared_root, queue_scope, cfg.machine_name, partition_name
             )
             partition = read_json(partition_path)["ready_partition"]
-            for marker_name in sorted(partition["slots"]):
+            for marker_name in partition["slots"]:
                 reference, _diagnostic = _reference_from_slot(
                     cfg, queue_scope, page_number, partition_name, marker_name
                 )

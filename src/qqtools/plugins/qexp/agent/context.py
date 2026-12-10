@@ -206,6 +206,7 @@ class MachineRuntime:
         self.primary_probe = PrimaryProbeSession()
         # Set by the most recent bounded dispatch cycle for on-demand idle exit.
         self.cycle_gpu_observation = None
+        self.cycle_external_vram_observation: dict[str, Any] | None = None
         self.last_cycle_had_demand = True
         # Set when the current process validates and consumes a current binding.
         self.last_cycle_consumed_binding = False

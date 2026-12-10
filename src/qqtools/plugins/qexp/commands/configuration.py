@@ -7,7 +7,14 @@ from collections.abc import Mapping, Sequence
 from dataclasses import asdict, fields
 from typing import Any
 
-from ..agent.config import agent_config_payload, set_agent_config, validate_agent_mode, validate_agent_name
+from ..agent.config import (
+    agent_config_payload,
+    set_agent_config,
+    validate_agent_mode,
+    validate_agent_name,
+    validate_external_vram_policy,
+    validate_external_vram_threshold_mib,
+)
 from ..agent.context import MachineRuntime
 from ..agent.diagnostics import parse_log_size
 from ..config_types import RootConfig
@@ -46,7 +53,9 @@ _LEASE_NUMERIC_FIELDS = frozenset(
     }
 )
 _LEASE_STRING_FIELDS = frozenset({"lease_loss_action"})
-_AGENT_FIELDS = frozenset({"name", "agent_mode", "log_max_bytes"})
+_AGENT_FIELDS = frozenset(
+    {"name", "agent_mode", "log_max_bytes", "external_vram_threshold_mib", "external_vram_policy"}
+)
 
 
 def _require_section(section: str) -> str:
@@ -262,7 +271,7 @@ def show_config(
     if name == "agent":
         values = agent_config_payload(runtime)
         values["source"] = "default" if values.get("provenance") == "default" else "configured"
-        values["applies_to"] = "new_agent_processes"
+        values["applies_to"] = f"machine {values['agent_name']} only"
         return _result("show", name, "global", values)
     if name == "notifications":
         from .notifications import show_notifications
@@ -337,11 +346,21 @@ def _set_agent(runtime: MachineRuntime, values: Mapping[str, object]) -> dict[st
     if "agent_mode" in values and not isinstance(values["agent_mode"], str):
         raise ValueError("agent agent_mode must be a string")
     log_max_bytes = parse_log_size(values["log_max_bytes"]) if "log_max_bytes" in values else None
+    threshold_mib = (
+        validate_external_vram_threshold_mib(values["external_vram_threshold_mib"])
+        if "external_vram_threshold_mib" in values
+        else None
+    )
+    vram_policy = (
+        validate_external_vram_policy(values["external_vram_policy"]) if "external_vram_policy" in values else None
+    )
     set_agent_config(
         runtime,
         name=values.get("name"),
         agent_mode=values.get("agent_mode"),
         log_max_bytes=log_max_bytes,
+        external_vram_threshold_mib=threshold_mib,
+        external_vram_policy=vram_policy,
     )
     return agent_config_payload(runtime)
 
@@ -362,6 +381,10 @@ def _validate_set_options(
             validate_agent_mode(options["agent_mode"])  # type: ignore[arg-type]
         if "log_max_bytes" in options:
             parse_log_size(options["log_max_bytes"])
+        if "external_vram_threshold_mib" in options:
+            validate_external_vram_threshold_mib(options["external_vram_threshold_mib"])
+        if "external_vram_policy" in options:
+            validate_external_vram_policy(options["external_vram_policy"])
         return
     if section == "lease":
         _validate_keys(options, _LEASE_FIELDS, "lease")
@@ -411,14 +434,14 @@ def set_config(
             raise ValueError("provider is not supported for agent")
         before = agent_config_payload(runtime)
         before["source"] = "default" if before.get("provenance") == "default" else "configured"
-        before["applies_to"] = "new_agent_processes"
+        before["applies_to"] = f"machine {before['agent_name']} only"
         # Do not advance the global configuration revision for an explicit
         # no-op.  The command still returns the complete effective payload.
         changed_fields = _requested_changed_fields(name, before, options, None)
         after = before if not changed_fields else _set_agent(runtime, options)
         if changed_fields:
             after["source"] = "default" if after.get("provenance") == "default" else "configured"
-            after["applies_to"] = "new_agent_processes"
+            after["applies_to"] = f"machine {after['agent_name']} only"
         return _mutation_result("set", name, "global", before, after, options, None)
 
     project_cfg = _require_project_cfg(cfg)

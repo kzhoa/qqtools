@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import stat
+import time
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
@@ -17,6 +18,7 @@ from typing import Any
 
 from qqtools.qexp._progress_protocol import read_advisory_snapshot
 
+from .progress_pull import DEFAULT_PULL_TIMEOUT_SECONDS, pull_progress_from_attempt_log
 from .progress_selection import select_progress_protocol, selected_progress_observation
 from .runtime.paths import attempt_path, submission_path
 from .runtime.progress import _running_registration_generation, _validate_projection, shared_progress_path
@@ -378,6 +380,20 @@ def _summary_fields(
     return result
 
 
+def read_attempt_summary_fields(cfg: Any, task: TaskRecord) -> dict[str, Any]:
+    """Return bounded, revision-fenced Attempt timing and exit_code fields for one Task."""
+    signature = _task_signature(task)
+    attempt, _selection_reason = _read_attempt(cfg, task)
+    summary = _summary_fields(task, attempt)
+    try:
+        current = load_task(cfg, task.task_id)
+    except (FileNotFoundError, OSError, ValueError, TypeError, KeyError):
+        return {**summary, "started_at": None, "finished_at": None, "exit_code": None}
+    if _task_signature(current) != signature:
+        return {**summary, "started_at": None, "finished_at": None, "exit_code": None}
+    return summary
+
+
 def _channel_result(
     cfg: Any,
     path: Path,
@@ -572,6 +588,30 @@ class _ProgressRegistrations:
                     _mark_progress_unavailable(row, reason or "identity_mismatch")
 
 
+def _should_pull_progress_from_log(
+    *,
+    task: TaskRecord,
+    attempt: AttemptRecord | None,
+    selection_reason: str | None,
+    progress: Mapping[str, Any],
+    progress_extended: Mapping[str, Any],
+    progress_scoped: Mapping[str, Any],
+    pull_deadline: float | None,
+) -> bool:
+    if pull_deadline is not None and time.monotonic() >= pull_deadline:
+        return False
+    if task.state.get("projection") != "running":
+        return False
+    if attempt is None or selection_reason is not None or attempt.phase not in {"starting", "running"}:
+        return False
+    if progress_scoped.get("observation_state") != "no_report":
+        return False
+    return not any(
+        isinstance(obs, Mapping) and obs.get("status") == "available"
+        for obs in (progress, progress_extended, progress_scoped)
+    )
+
+
 def _enrich_one(
     cfg: Any,
     task: TaskRecord,
@@ -580,6 +620,8 @@ def _enrich_one(
     policy: dict[str, Any] | None,
     scheduling_observer: TaskSchedulingObserver | None,
     registrations: _ProgressRegistrations,
+    *,
+    pull_deadline: float | None = None,
 ) -> dict[str, Any]:
     if not fields & _ENRICHED_FIELDS:
         return row
@@ -595,6 +637,24 @@ def _enrich_one(
         progress, progress_extended, progress_scoped, selected_version = _progress_observations(
             cfg, task, attempt, selection_reason, effective_policy, registrations, row
         )
+        if _should_pull_progress_from_log(
+            task=task,
+            attempt=attempt,
+            selection_reason=selection_reason,
+            progress=progress,
+            progress_extended=progress_extended,
+            progress_scoped=progress_scoped,
+            pull_deadline=pull_deadline,
+        ):
+            timeout_budget = (
+                min(DEFAULT_PULL_TIMEOUT_SECONDS, max(0.0, pull_deadline - time.monotonic()))
+                if pull_deadline is not None
+                else DEFAULT_PULL_TIMEOUT_SECONDS
+            )
+            pulled = pull_progress_from_attempt_log(cfg, task, attempt, timeout_seconds=timeout_budget)
+            if pulled is not None:
+                progress_scoped = pulled
+                selected_version = 3
         row["progress"] = progress
         row["progress_extended"] = progress_extended
         row["progress_scoped"] = progress_scoped
@@ -631,11 +691,23 @@ def _enrich_rows(
 ) -> list[dict[str, Any]]:
     policies = observe_reporting_policies(cfg, tasks) if fields & (_PROGRESS_FIELDS | _SUMMARY_FIELDS) else {}
     registrations = _ProgressRegistrations(cfg)
+    pull_deadline = (
+        time.monotonic() + min(0.5, DEFAULT_PULL_TIMEOUT_SECONDS * len(tasks))
+        if tasks and (fields & (_PROGRESS_FIELDS | _SUMMARY_FIELDS))
+        else None
+    )
     enriched = []
     for task, row in zip(tasks, rows, strict=True):
         try:
             view = _enrich_one(
-                cfg, task, dict(row), fields, policies.get(task.task_id), scheduling_observer, registrations
+                cfg,
+                task,
+                dict(row),
+                fields,
+                policies.get(task.task_id),
+                scheduling_observer,
+                registrations,
+                pull_deadline=pull_deadline,
             )
         except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
             if not best_effort:

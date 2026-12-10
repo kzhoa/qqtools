@@ -314,9 +314,9 @@ Rules:
 
 ### 4.1 Everyday Commands
 
-- **Purpose:** Daily stories (S1, S3, S4, S6, S7, S8, S8b, S8c) and scripting. Flat verbs (17):
+- **Purpose:** Daily stories (S1, S3, S4, S6, S7, S8, S8b, S8c) and scripting. Flat verbs (18):
   `ps` (`--watch`), `history`, `run`, `show`, `why`, `logs`, `attach`, `cancel`, `retry`, `wait`,
-  `gpus`, `cpus`, `notify`, `use`, `up`, `down`, `doctor`.
+  `gpus`, `cpus`, `notify`, `use`, `completion`, `up`, `down`, `doctor`. (`__complete` is a hidden `OutputMode.RAW`, `CommandAudience.DEBUG` leaf backing shell tab completion.)
 - **Capabilities:** Each everyday command carries both human-friendly defaults/targets and the full
   machine-contract options (such as `run --idempotency-key`, `retry --quiet` / `--supersede-attempt`,
   `wait --json`, `gpus --expected-revision`, and `notify set`/`reset`).
@@ -414,12 +414,16 @@ One selector grammar governs every command that takes a Task target:
 | Full ID | `lf-stab-01-mix-c-s233` | yes | yes | yes |
 | Proven-unique prefix (unique within a complete scan) | `0bebed43` | yes | yes | yes |
 | Last submission | `@last` | yes | yes | yes |
-| Phase handle | `@queued`, `@running`, `@failed` | where meaningful | yes (bulk with confirmation) | where meaningful |
+| Phase handle | `@queued`, `@running`, `@blocked`, `@failed` | where meaningful | `cancel` (`@queued`, `@running`, `@blocked`), `retry` (`@failed` only) | where meaningful |
 | Name or glob | `"MIX-C*"` | yes (with TTY picker) | no | no |
 
 Rules:
-- Phase handles (`@queued`, `@running`, `@failed`) are the canonical bulk phase selectors.
-  Use `cancel @queued` and `retry @failed`.
+- Phase handles (`@queued`, `@running`, `@blocked`, `@failed`) are the canonical bulk phase selectors.
+  Use `cancel @queued` / `cancel @blocked` / `cancel @running`, `wait @blocked`, and `retry @failed` (`@blocked` is rejected on ordinary `retry`).
+- Proven-unique prefixes keep highest precedence across both read-only and mutating commands so
+  `qexp show <prefix>` and `qexp cancel <prefix>` never resolve to different Tasks. In read-only
+  mode only, if a prefix scan is ambiguous or incomplete, resolution tries an exact unique Task
+  name match before opening a prefix picker or failing on ambiguity.
 - Every ID rendered as copyable (in tables, diagnostics, or `Next:` hints) must be printed as the
   full Task ID so it resolves unambiguously under the *mutating* column without depending on an
   observation prefix proof.

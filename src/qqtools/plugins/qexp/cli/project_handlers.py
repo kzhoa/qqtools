@@ -183,6 +183,11 @@ def _validate_continuous_options(args: argparse.Namespace) -> None:
     if handler == "porcelain_show":
         if args.observer_attempt_id is not None and (not args.watch or args.target is None):
             raise ValueError("--observer-attempt-id requires an explicit Task ID and --watch.")
+        if getattr(args, "follow_retries", False):
+            if not args.watch:
+                raise ValueError("--follow-retries requires --watch.")
+            if args.observer_attempt_id is not None:
+                raise ValueError("--follow-retries cannot be combined with --observer-attempt-id.")
         if args.watch:
             isatty = getattr(sys.stdout, "isatty", None)
             if not callable(isatty) or not isatty():
@@ -195,6 +200,8 @@ def _validate_continuous_options(args: argparse.Namespace) -> None:
     if handler in {"porcelain_ps", "porcelain_show"} and args.interval is not None and not args.watch:
         raise ValueError("--interval requires --watch.")
     if handler == "porcelain_logs":
+        if getattr(args, "follow_retries", False) and not args.follow:
+            raise ValueError("--follow-retries requires --follow.")
         if args.tail is not None:
             args.tail = _parse_follow_tail_argument(args.tail)
         if args.interval is not None:

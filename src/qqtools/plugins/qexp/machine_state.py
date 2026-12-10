@@ -205,6 +205,7 @@ def _write_machine_snapshots_locked(
             "visible_status": policy.get("visible_status"),
             "draining_gpu_ids": policy.get("draining_gpu_ids", []),
             "warnings": list(policy.get("warnings", [])),
+            **({"external_vram": policy["external_vram"]} if isinstance(policy.get("external_vram"), Mapping) else {}),
         }
     }
     summary = {
@@ -238,6 +239,7 @@ def _write_machine_snapshots_locked(
                 for item in reservations
             ],
             "gpu_policy": policy,
+            **({"external_vram": policy["external_vram"]} if isinstance(policy.get("external_vram"), Mapping) else {}),
             "warnings": list(policy.get("warnings", [])),
         }
     }

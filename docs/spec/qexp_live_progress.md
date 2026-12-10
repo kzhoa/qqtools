@@ -553,6 +553,8 @@ update(stage="validation", current=184, total=256, unit="batch", overall=trainin
 update(stage="test", current=8, total=10, unit="batch")
 ```
 
+Jobs running in a foreign virtual environment or container that import `qqtools.qexp.progress` must have `qqtools` installed in that job environment (or explicitly configured on `PYTHONPATH`); the machine agent no longer propagates its own `PYTHONPATH` or `PYTHONFAULTHANDLER` into launched user processes.
+
 Use validation while integrating, rather than on every step. Errors identify
 invalid fields; an empty tuple proves input validity only. Next check launch
 configuration and `show TASK_ID --details`. `update` returning True means
@@ -574,11 +576,29 @@ validation and a running Task. No counter controls Task outcome.
 Report age uses agent acceptance time, never refresh/publication time or
 producer time. It is not a heartbeat or stall detector. Future timestamps
 show Clock difference. A selected v1/v2 or activity-only v3 report shows
-Not provided for Overall. A validated frozen opt-out shows Not enabled; missing
-legacy policy means unknown, with a diagnostic rather than an opt-out claim.
-Queued Tasks show Not started, active Attempts No report yet, and terminal
-Tasks without reports No report recorded. Existing processes cannot gain a
+Not provided for Overall. A validated frozen opt-out shows Not enabled for
+Overall; without `--live-progress`, `qpipeline` skips Push SDK registration
+and zero-overhead Push writes, and `qqtools.qexp.progress.update()` coalesces
+in-window intermediate ticks in an unlocked `time.monotonic()` fast-path
+(flushing first ticks immediately and auto-bypassing on `stage` transitions or
+`current == total`). Missing legacy policy means unknown, with a diagnostic
+rather than an opt-out claim. Queued Tasks show Not started, active Attempts
+No report yet when neither Push nor Pull finds progress, and terminal Tasks
+without reports No report recorded. Existing processes cannot gain a Push
 channel by changing policy or restarting an agent.
+
+### Pull-first log-tail fallback and precedence
+
+Readers (`ps`, `task list`, `show`, `show -w`) enforce strict **Accepted Push >
+On-Demand Pull > No report yet** precedence without mixing sources. Any
+accepted Push report always wins (never merged with Pull), and any Push
+`unavailable` failure (`identity_mismatch`, `invalid_snapshot`, `read_failed`,
+`cleanup`) is never masked by Pull. Only when an active `running` Task's current
+Attempt (`starting`/`running`) has `no_report` does the reader perform a
+bounded, read-only, symlink-safe (`O_NOFOLLOW`, `<= 64 KiB` tail, bounded
+wall-clock budget) on-demand log-tail parse over ordered `(1) qpipeline`
+rank-0 non-TTY lines and `(2) tqdm` bars. Detailed views (`show --details`,
+`show -w --details`) report `Progress source: sdk` or `Progress source: log`.
 
 ### V3 storage and whole-report selection
 

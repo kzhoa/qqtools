@@ -81,7 +81,7 @@ def _start_watch(command: list[str], env: dict[str, str]) -> tuple[subprocess.Po
     return process, master
 
 
-def test_independent_viewers_do_not_control_training_and_default_viewers_follow_retries_after_terminal(
+def test_independent_viewers_do_not_control_training_and_exit_on_terminal_by_default(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     checkout_subprocess_env,
@@ -192,9 +192,48 @@ def test_independent_viewers_do_not_control_training_and_default_viewers_follow_
         assert b"log-before-viewers" in terminal_logs
         assert task.task_id.encode() in terminal_watch
         for viewer in (log_viewer, watch_viewer):
-            assert viewer.poll() is None
-            viewer.send_signal(signal.SIGINT)
-            assert viewer.wait(timeout=5) == 130
+            assert viewer.wait(timeout=5) == 0
+            viewer_err = viewer.stderr.read() if viewer.stderr is not None else b""
+            assert b"succeeded (exit 0)" in viewer_err
+
+        log_retry_viewer = subprocess.Popen(
+            _viewer_command(cfg, runtime, "logs", task.task_id, "--follow", "--follow-retries", "--interval", "1"),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+            start_new_session=True,
+        )
+        assert log_retry_viewer.stdout is not None and log_retry_viewer.stderr is not None
+        os.set_blocking(log_retry_viewer.stdout.fileno(), False)
+        os.set_blocking(log_retry_viewer.stderr.fileno(), False)
+        watch_retry_viewer, retry_watch_fd = _start_watch(
+            _viewer_command(cfg, runtime, "show", task.task_id, "--watch", "--follow-retries", "--interval", "1"),
+            env,
+        )
+        assert watch_retry_viewer.stderr is not None
+        os.set_blocking(watch_retry_viewer.stderr.fileno(), False)
+        retry_logs_err = bytearray()
+        retry_watch_err = bytearray()
+
+        def retry_notice_observed():
+            retry_logs_err.extend(_read_available(log_retry_viewer.stderr.fileno()))
+            retry_watch_err.extend(_read_available(watch_retry_viewer.stderr.fileno()))
+            return (
+                b"still following for retries" in retry_logs_err and b"still following for retries" in retry_watch_err
+            )
+
+        try:
+            _wait_for(retry_notice_observed, "follow-retries terminal notice")
+            for viewer in (log_retry_viewer, watch_retry_viewer):
+                assert viewer.poll() is None
+                viewer.send_signal(signal.SIGINT)
+                assert viewer.wait(timeout=5) == 130
+        finally:
+            for viewer in (log_retry_viewer, watch_retry_viewer):
+                if viewer.poll() is None:
+                    viewer.kill()
+                    viewer.wait(timeout=5)
+            os.close(retry_watch_fd)
     finally:
         finish.touch()
         for viewer in (log_viewer, watch_viewer):

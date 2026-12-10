@@ -392,7 +392,7 @@ def test_follow_terminal_log_tails_and_decodes_split_utf8(tmp_path: Path, monkey
     )
 
     assert stdout.getvalue() == "keep-α\nlast-β"
-    assert stderr.getvalue() == ""
+    assert stderr.getvalue() == "qexp: Task task-1 succeeded.\n"
 
 
 def test_follow_discards_chunk_when_attempt_changes_before_emit(
@@ -862,3 +862,159 @@ def test_follow_preserves_invalid_utf8_for_binary_stdout(tmp_path: Path, monkeyp
 
     assert follow_logs(_cfg(tmp_path), "task-1", stdout=stdout, stderr=StringIO(), chunk_size=2) == 0
     assert stdout.getvalue() == payload
+
+
+def test_current_observation_accepts_claimed_attempt_under_running_projection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    task, attempt = _records(tmp_path)
+    attempt.phase = "claimed"
+    monkeypatch.setattr(observer, "load_task", lambda *_args: task)
+    monkeypatch.setattr(observer, "read_json", lambda *_args: attempt.to_dict())
+    monkeypatch.setattr(observer, "_inspect_progress_candidates", lambda *_args, **_kwargs: _progress_candidates())
+
+    view = observer.inspect_current_task(_cfg(tmp_path), task.task_id)
+
+    assert view["phase"] == "running"
+    assert view["selected_attempt"]["attempt_id"] == attempt.attempt_id
+    assert view["selected_attempt"]["phase"] == "claimed"
+
+
+def test_watch_retries_transient_inconsistent_observation_and_rejects_persistent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stable = _follow_payload(tmp_path / "task.log", terminal=True)
+    frames = iter((observer.CurrentObservationError("claim race"), stable))
+
+    def inspect_once(*_args):
+        item = next(frames)
+        if isinstance(item, BaseException):
+            raise item
+        return item
+
+    monkeypatch.setattr(observer, "inspect_current_task", inspect_once)
+    stdout, stderr = StringIO(), StringIO()
+    sleeps: list[float] = []
+
+    assert watch_task(_cfg(tmp_path), "task-1", stdout=stdout, stderr=stderr, sleep=sleeps.append) == 0
+    assert sleeps == [2]
+    assert "temporarily inconsistent; retrying selection" in stderr.getvalue()
+
+    monkeypatch.setattr(
+        observer,
+        "inspect_current_task",
+        lambda *_args: (_ for _ in ()).throw(observer.CurrentObservationError("stable corruption")),
+    )
+    persistent_sleeps: list[float] = []
+    persistent_stderr = StringIO()
+    with pytest.raises(observer.CurrentObservationError, match="stable corruption"):
+        watch_task(
+            _cfg(tmp_path), "task-1", stdout=StringIO(), stderr=persistent_stderr, sleep=persistent_sleeps.append
+        )
+    assert persistent_sleeps == [2, 2, 2]
+    assert persistent_stderr.getvalue().count("temporarily inconsistent; retrying selection") == 1
+
+
+def test_follow_and_watch_emit_terminal_notice_once_when_following_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log_path = tmp_path / "attempt.log"
+    log_path.write_text("line 1\n")
+    failed_payload = {
+        **_follow_payload(log_path, terminal=True, attempt=1),
+        "phase": "failed",
+        "exit_code": 1,
+    }
+    running_retry = {
+        **_follow_payload(log_path, terminal=False, attempt=2),
+        "phase": "running",
+        "exit_code": None,
+    }
+    succeeded_retry = {
+        **_follow_payload(log_path, terminal=True, attempt=2),
+        "phase": "succeeded",
+        "exit_code": 0,
+    }
+
+    class StopLoop(Exception):
+        pass
+
+    # 1. follow_logs emits once per terminal entry (no spam across ticks), re-emits after retry.
+    follow_seq = [failed_payload, failed_payload, failed_payload, running_retry, succeeded_retry, succeeded_retry]
+    follow_idx = {"i": 0}
+
+    def follow_inspect(*_args):
+        return follow_seq[min(follow_idx["i"], len(follow_seq) - 1)]
+
+    def follow_sleep(_seconds: float) -> None:
+        follow_idx["i"] += 1
+        if follow_idx["i"] >= len(follow_seq):
+            raise StopLoop
+
+    monkeypatch.setattr(observer, "inspect_current_task", follow_inspect)
+    f_out, f_err = StringIO(), StringIO()
+    with pytest.raises(StopLoop):
+        follow_logs(_cfg(tmp_path), "task-1", follow_retries=True, stdout=f_out, stderr=f_err, sleep=follow_sleep)
+    assert f_err.getvalue().count("Task task-1 failed (exit 1); still following for retries — Ctrl-C to exit") == 1
+    assert f_err.getvalue().count("Task task-1 succeeded (exit 0); still following for retries — Ctrl-C to exit") == 1
+
+    # 2. watch_task emits once across multiple terminal poll ticks without spamming.
+    watch_seq = [failed_payload, failed_payload, failed_payload]
+    watch_idx = {"i": 0}
+
+    def watch_inspect(*_args):
+        return watch_seq[min(watch_idx["i"], len(watch_seq) - 1)]
+
+    def watch_sleep(_seconds: float) -> None:
+        watch_idx["i"] += 1
+        if watch_idx["i"] >= len(watch_seq):
+            raise StopLoop
+
+    monkeypatch.setattr(observer, "inspect_current_task", watch_inspect)
+    w_out, w_err = StringIO(), StringIO()
+    with pytest.raises(StopLoop):
+        watch_task(_cfg(tmp_path), "task-1", follow_retries=True, stdout=w_out, stderr=w_err, sleep=watch_sleep)
+    assert w_err.getvalue().count("Task task-1 failed (exit 1); still following for retries — Ctrl-C to exit") == 1
+
+    # 3. Default follow_logs and watch_task exit 0 with concise terminal summary,
+    #    unless observation_reason == "concurrent_transition" indicates a retry transition.
+    transition_payload = {
+        **failed_payload,
+        "observation_reason": "concurrent_transition",
+    }
+    t_follow_seq = [transition_payload, running_retry, succeeded_retry]
+    t_follow_idx = {"i": 0}
+    monkeypatch.setattr(
+        observer, "inspect_current_task", lambda *_args: t_follow_seq[min(t_follow_idx["i"], len(t_follow_seq) - 1)]
+    )
+    tf_out, tf_err = StringIO(), StringIO()
+    assert (
+        follow_logs(
+            _cfg(tmp_path),
+            "task-1",
+            stdout=tf_out,
+            stderr=tf_err,
+            sleep=lambda _s: t_follow_idx.__setitem__("i", t_follow_idx["i"] + 1),
+        )
+        == 0
+    )
+    assert "Attempt boundary:" in tf_err.getvalue()
+    assert tf_err.getvalue().endswith("qexp: Task task-1 succeeded (exit 0).\n")
+
+    t_watch_seq = [transition_payload, succeeded_retry]
+    t_watch_idx = {"i": 0}
+    monkeypatch.setattr(
+        observer, "inspect_current_task", lambda *_args: t_watch_seq[min(t_watch_idx["i"], len(t_watch_seq) - 1)]
+    )
+    tw_out, tw_err = StringIO(), StringIO()
+    assert (
+        watch_task(
+            _cfg(tmp_path),
+            "task-1",
+            stdout=tw_out,
+            stderr=tw_err,
+            sleep=lambda _s: t_watch_idx.__setitem__("i", t_watch_idx["i"] + 1),
+        )
+        == 0
+    )
+    assert tw_err.getvalue() == "qexp: Task task-1 succeeded (exit 0).\n"

@@ -55,10 +55,11 @@ from ..commands import configuration as configuration_commands
 from ..commands import context as context_commands
 from ..commands import plumbing as plumbing_commands
 from ..gpu_policy import parse_gpu_id_list, reset_gpu_policy, set_gpu_policy, show_gpu_policy
-from ..layout import enable_idle_job_activation_writers, save_context
+from ..layout import enable_idle_job_activation_writers, load_context, save_context
 from ..runtime.attempt_logs import log_readiness
 from ..runtime.resources.cpu_lane import get_cpu_lane_policy, set_cpu_lane_capacity
 from ..runtime.upgrade.framework import UpgradeCoordinator
+from ..runtime.writer_capabilities import enable_task_env_writers
 from .errors import CliOperationalError, CliUsageError, RemediationStep
 from .interaction import ask_yes_no, is_interactive_session
 from .outcome import CommandOutcome
@@ -104,6 +105,23 @@ LOCAL_HANDLERS = frozenset(
         "admin_migrate",
     }
 )
+
+
+def _saved_default_project_root() -> str | None:
+    try:
+        context = load_context()
+    except (OSError, ValueError):
+        return None
+    if not isinstance(context, dict):
+        return None
+    shared_root = context.get("shared_root")
+    if not isinstance(shared_root, str) or not shared_root:
+        return None
+    try:
+        normalized = context_commands.normalize_project_path(shared_root)
+    except (OSError, ValueError):
+        return None
+    return str(normalized.parent)
 
 
 def _try_save_context(shared_root: str) -> None:
@@ -660,7 +678,11 @@ def dispatch_local(
                     raise CliOperationalError(str(exc)) from exc
                 return CommandOutcome(0, CliOutput(OutputKind.PROJECT_BINDING, result))
             if handler == "project_list":
-                return CommandOutcome(0, CliOutput(OutputKind.PROJECT_LIST, list_projects(runtime)))
+                presentation: dict[str, object] = {}
+                saved_root = _saved_default_project_root()
+                if saved_root is not None:
+                    presentation["saved_project_root"] = saved_root
+                return CommandOutcome(0, CliOutput(OutputKind.PROJECT_LIST, list_projects(runtime), presentation))
             if handler == "project_remove":
                 try:
                     result = remove_project(runtime, args.selector)
@@ -956,6 +978,8 @@ def dispatch_local(
                     "name": args.name,
                     "agent_mode": args.agent_mode,
                     "log_max_bytes": args.log_max_size,
+                    "external_vram_threshold_mib": getattr(args, "external_vram_threshold_mib", None),
+                    "external_vram_policy": getattr(args, "external_vram_policy", None),
                 }.items()
                 if value is not None
             }
@@ -1099,20 +1123,32 @@ def dispatch_local(
         runtime = MachineRuntime(args.machine_runtime_root)
         action = handler.removeprefix("admin_upgrade_")
         project = getattr(args, "project", None)
-        if getattr(args, "enable_idle_job_activation_writers", False):
+        enable_idle = bool(getattr(args, "enable_idle_job_activation_writers", False))
+        enable_env = bool(getattr(args, "enable_task_env_writers", False))
+        if enable_idle or enable_env:
             if project is None:
-                raise CliUsageError("--enable-idle-job-activation-writers requires an explicit --project.")
+                flag = "--enable-idle-job-activation-writers" if enable_idle else "--enable-task-env-writers"
+                raise CliUsageError(f"{flag} requires an explicit --project.")
             binding = _upgrade_project_binding(runtime, project)
             try:
                 selected = binding.root_config()
-                enable_idle_job_activation_writers(selected, expected_project_id=binding.project_id)
+                if enable_idle:
+                    enable_idle_job_activation_writers(selected, expected_project_id=binding.project_id)
+                if enable_env:
+                    enable_task_env_writers(selected, expected_project_id=binding.project_id)
             except (OSError, RuntimeError, ValueError) as exc:
                 raise CliOperationalError(str(exc)) from exc
             result = UpgradeCoordinator(selected).status()
+            reasons = []
+            if enable_idle:
+                reasons.append("Idle Job activation writer capability enabled.")
+                result["idle_job_activation_writers"] = True
+            if enable_env:
+                reasons.append("Per-Task environment writer capability (task_env_v1) enabled.")
+                result["task_env_writers"] = True
             result.update(
                 outcome="completed",
-                reason="Idle Job activation writer capability enabled.",
-                idle_job_activation_writers=True,
+                reason=" ".join(reasons),
             )
             result = _upgrade_payload(result, action, project_root=selected.shared_root)
             return CommandOutcome(0, CliOutput(OutputKind.UPGRADE_PROJECT, result))

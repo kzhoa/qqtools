@@ -459,3 +459,51 @@ def test_standalone_gpu_policy_still_requires_runtime_root() -> None:
 
     payload = {"action": "shown", "machine_runtime_root": "/machine-runtime", **_gpu_policy_view()}
     assert json.loads(render(CliOutput(OutputKind.GPU_POLICY, payload), "json")) == payload
+
+
+def test_agent_status_renders_idle_job_backoff_attention_and_running_info() -> None:
+    base = {
+        "action": "status",
+        "machine_runtime_root": "/machine-runtime",
+        "agent_state": "active",
+        "pid": 17,
+        "registry_revision": 0,
+        "projects": [],
+        "upgrade": {"projects": []},
+    }
+
+    backoff = render(
+        CliOutput(
+            OutputKind.AGENT_STATUS,
+            {
+                **base,
+                "idle_job": {
+                    "state": "backoff",
+                    "reason": "ownership_released",
+                    "failure_count": 2,
+                    "next_retry_at": 12345.0,
+                },
+            },
+        ),
+        "human",
+    )
+    assert "Idle Job: backoff" in backoff
+
+    running = render(
+        CliOutput(
+            OutputKind.AGENT_STATUS,
+            {
+                **base,
+                "idle_job": {
+                    "state": "running",
+                    "reason": "running",
+                    "process": {"pid": 4242},
+                    "resolved_gpu_ids": [0, 1],
+                },
+            },
+        ),
+        "human",
+    )
+    assert "Idle Job: running (PID 4242 · GPUs 0,1)" in running
+    assert "Next retry at" not in running
+    assert "Failure count" not in running

@@ -11,9 +11,11 @@ import atexit
 import hashlib
 import math
 import os
+import sys
 import threading
 import time
 import uuid
+from collections.abc import Iterable, Iterator, Mapping
 from pathlib import Path
 from types import FunctionType
 from typing import Any, Callable
@@ -23,7 +25,7 @@ from ._progress_protocol import replace_advisory_snapshot
 from ._progress_protocol_v2 import MAX_METRICS, capture_metrics
 from ._progress_protocol_v3 import MAX_PAYLOAD_V3_BYTES, fit_payload_v3, semantic_key_v3
 
-__all__ = ["Counter", "flush", "update", "validate_update"]
+__all__ = ["Counter", "flush", "tqdm", "update", "validate_update"]
 
 DEFAULT_PROGRESS_INTERVAL_SECONDS = 30
 _INITIAL_RETRY_DELAY_SECONDS = 1.0
@@ -118,6 +120,30 @@ def _next_deadline(deadline: float, now: float, interval: float) -> float:
     return max(candidate, target)
 
 
+_NON_CPU_METRIC_SENTINEL = object()
+_INVALID_METRICS_SENTINEL = object()
+
+
+def _snapshot_coalesced_metrics(metrics: object) -> object:
+    """Copy up to bounded scalar entries without retaining mutable dicts or non-CPU tensors."""
+    if metrics is None:
+        return None
+    if not isinstance(metrics, Mapping):
+        return _INVALID_METRICS_SENTINEL
+    torch_mod = sys.modules.get("torch")
+    torch_tensor = getattr(torch_mod, "Tensor", None) if torch_mod is not None else None
+    snapshot: dict[Any, Any] = {}
+    for index, (key, value) in enumerate(metrics.items()):
+        if index > MAX_METRICS:
+            break
+        if torch_tensor is not None and isinstance(value, torch_tensor):
+            if getattr(getattr(value, "device", None), "type", None) != "cpu":
+                snapshot[key] = _NON_CPU_METRIC_SENTINEL
+                continue
+        snapshot[key] = value
+    return snapshot
+
+
 def _is_primary() -> bool:
     for name in ("RANK", "SLURM_PROCID", "OMPI_COMM_WORLD_RANK"):
         value = os.environ.get(name)
@@ -159,6 +185,87 @@ class _Reporter:
         self._closing_failures = 0
         self._thread: threading.Thread | None = None
         self._managed = False
+        self._next_offer_monotonic = 0.0
+        self._last_offered_stage: str | None = None
+        self._coalesced_offer: tuple[Any, ...] | None = None
+
+    def _can_coalesce_fast_path(
+        self,
+        *,
+        stage: object,
+        current: object,
+        total: object,
+    ) -> bool:
+        """Return whether an offer is inside the active throttle window and can be coalesced."""
+        if self._next_offer_monotonic == 0.0:
+            return False
+        if not isinstance(stage, str) or str.__str__(stage) != self._last_offered_stage:
+            return False
+        if (
+            current is not None
+            and total is not None
+            and type(current) is int
+            and type(total) is int
+            and current == total
+        ):
+            return False
+        return time.monotonic() < self._next_offer_monotonic
+
+    def _record_offer_throttle(self, *, stage: object) -> None:
+        normalized_stage = str.__str__(stage) if isinstance(stage, str) else None
+        self._last_offered_stage = normalized_stage
+        self._next_offer_monotonic = time.monotonic() + self._interval
+        self._coalesced_offer = None
+
+    def _reset_offer_throttle(self) -> None:
+        self._next_offer_monotonic = 0.0
+        self._last_offered_stage = None
+        self._coalesced_offer = None
+
+    def _flush_coalesced_offer(self) -> None:
+        offer = self._coalesced_offer
+        self._coalesced_offer = None
+        if offer is None or self._close_requested.is_set():
+            return
+        if os.getpid() != self._pid or not _is_primary():
+            return
+        (
+            managed,
+            stage,
+            current,
+            total,
+            unit,
+            message,
+            metrics,
+            overall,
+            metrics_source_count,
+            message_parts,
+            render_message,
+        ) = offer
+        if managed:
+            accepted = self.update(
+                stage=stage,
+                current=current,
+                total=total,
+                unit=unit,
+                metrics=metrics,
+                overall=overall,
+                _metrics_source_count=metrics_source_count,
+                _message_parts=message_parts,
+                _render_message=render_message,
+            )
+            if accepted:
+                self._managed = True
+        else:
+            self.update(
+                stage=stage,
+                current=current,
+                total=total,
+                unit=unit,
+                message=message,
+                metrics=metrics,
+                overall=overall,
+            )
 
     def update(
         self,
@@ -446,9 +553,24 @@ def update(
         ):
             return False
         reporter = _get_reporter()
-        if reporter is None:
+        if reporter is None or reporter._close_requested.is_set():
             return False
-        return reporter.update(
+        if reporter._can_coalesce_fast_path(stage=stage, current=current, total=total):
+            reporter._coalesced_offer = (
+                False,
+                stage,
+                current,
+                total,
+                unit,
+                message,
+                _snapshot_coalesced_metrics(metrics),
+                overall,
+                None,
+                None,
+                None,
+            )
+            return True
+        accepted = reporter.update(
             stage=stage,
             current=current,
             total=total,
@@ -457,6 +579,9 @@ def update(
             metrics=metrics,
             overall=overall,
         )
+        if accepted:
+            reporter._record_offer_throttle(stage=stage)
+        return accepted
     except Exception:
         return False
 
@@ -487,8 +612,23 @@ def _offer_managed_progress(
         ):
             return False
         reporter = _get_reporter()
-        if reporter is None:
+        if reporter is None or reporter._close_requested.is_set():
             return False
+        if reporter._can_coalesce_fast_path(stage=stage, current=current, total=total):
+            reporter._coalesced_offer = (
+                True,
+                stage,
+                current,
+                total,
+                unit,
+                None,
+                _snapshot_coalesced_metrics(metrics),
+                overall,
+                _metrics_source_count,
+                message_parts,
+                render_message,
+            )
+            return True
         accepted = reporter.update(
             stage=stage,
             current=current,
@@ -502,6 +642,7 @@ def _offer_managed_progress(
         )
         if accepted:
             reporter._managed = True
+            reporter._record_offer_throttle(stage=stage)
         return accepted
     except Exception:
         return False
@@ -527,6 +668,8 @@ def flush(*, timeout: float = 0.1) -> None:
     try:
         reporter = _reporter
         if reporter is not None:
+            reporter._flush_coalesced_offer()
+            reporter._reset_offer_throttle()
             reporter.close(timeout=max(0.0, deadline - time.monotonic()))
             # A writer blocked in the filesystem remains the singleton sentinel.
             # The independent close-request Event guarantees it eventually exits.
@@ -540,12 +683,123 @@ def _close_managed_progress() -> None:
     """Request automatic managed shutdown without waiting on either reporter lock."""
     reporter = _reporter
     if reporter is not None and reporter._managed:
+        reporter._flush_coalesced_offer()
+        reporter._reset_offer_throttle()
         reporter.request_managed_close()
+
+
+class tqdm:
+    """Lightweight iterable and manual progress wrapper backed by :func:`update`."""
+
+    def __init__(
+        self,
+        iterable: Iterable[Any] | None = None,
+        desc: str | None = None,
+        total: int | None = None,
+        unit: str | None = "it",
+        *,
+        stage: str = "progress",
+        metrics: Mapping[str, object] | None = None,
+        overall: Counter | None = None,
+        initial: int = 0,
+        disable: bool = False,
+        **_: Any,
+    ) -> None:
+        self._iterable = iterable
+        self._desc = desc
+        if total is None and iterable is not None:
+            try:
+                total = len(iterable)  # type: ignore[arg-type]
+            except TypeError:
+                total = None
+        self.total = total if type(total) is int and total >= 0 else None
+        self.n = initial if type(initial) is int and initial >= 0 else 0
+        self._unit = unit
+        self._stage = stage
+        self._metrics: dict[str, object] | None = dict(metrics) if isinstance(metrics, Mapping) else None
+        self._overall = overall
+        self._disable = bool(disable)
+        self._closed = False
+
+    def _emit(self) -> bool:
+        if self._disable or self._closed:
+            return False
+        current = self.n
+        total = self.total
+        if total is not None and current > total:
+            current = total
+        return update(
+            stage=self._stage,
+            current=current,
+            total=total,
+            unit=self._unit,
+            message=self._desc,
+            metrics=self._metrics,
+            overall=self._overall,
+        )
+
+    def __iter__(self) -> Iterator[Any]:
+        if self._iterable is None:
+            raise TypeError("'NoneType' object is not iterable")
+        try:
+            for item in self._iterable:
+                yield item
+                self.update(1)
+        finally:
+            self.close()
+
+    def __enter__(self) -> tqdm:
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        del exc_type, exc, tb
+        self.close()
+
+    def update(self, n: int = 1) -> bool:
+        """Advance progress by ``n`` steps and offer an update."""
+        if self._disable or self._closed:
+            return False
+        if type(n) is int and n >= 0:
+            self.n += n
+        return self._emit()
+
+    def set_description(self, desc: str | None = None, refresh: bool = True) -> None:
+        """Update the current message/description."""
+        self._desc = desc
+        if refresh:
+            self._emit()
+
+    def set_postfix(
+        self,
+        ordered_dict: Mapping[str, object] | None = None,
+        refresh: bool = True,
+        **kwargs: object,
+    ) -> None:
+        """Update reported scalar metrics from ``ordered_dict`` and keyword arguments."""
+        merged: dict[str, object] = dict(self._metrics) if self._metrics is not None else {}
+        if isinstance(ordered_dict, Mapping):
+            merged.update(ordered_dict)
+        if kwargs:
+            merged.update(kwargs)
+        self._metrics = merged
+        if refresh:
+            self._emit()
+
+    def close(self) -> None:
+        """Emit final state and flush if not already closed."""
+        if self._closed:
+            return
+        if not self._disable:
+            self._emit()
+            flush()
+        self._closed = True
 
 
 def _close_at_exit() -> None:
     reporter = _reporter
     if reporter is not None and reporter._managed:
+        reporter._flush_coalesced_offer()
+        reporter._reset_offer_throttle()
         reporter.request_managed_close()
     else:
         flush()

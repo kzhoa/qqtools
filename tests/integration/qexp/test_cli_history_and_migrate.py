@@ -90,6 +90,102 @@ def test_history_cross_page_mixed_terminal_monotonic_order(tmp_path: Path, capsy
     assert created_ids[0] not in out
 
 
+def test_history_populates_attempt_duration_exit_code_and_handles_no_attempt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    from qqtools.plugins.qexp.runtime.observation import api as obs_api
+    from qqtools.plugins.qexp.runtime.paths import attempt_path
+    from qqtools.plugins.qexp.runtime.records import AttemptRecord
+
+    cfg = init_shared_root(tmp_path / ".qexp", "host", runtime_root=tmp_path / "rt")
+    t_failed = submit(cfg, ["false"], name="fail-job")
+    t_ok = submit(cfg, ["true"], name="ok-job")
+    t_cancelled = submit(cfg, ["true"], name="cancelled-queued")
+
+    def _write_terminal(task_id: str, phase: str, changed_at: str, *, attempt_num: int | None, exit_code: int | None):
+        tpath = task_path(cfg.shared_root, task_id)
+        doc = read_json(tpath)
+        doc["task"]["state"]["projection"] = phase
+        doc["task"]["state"]["phase_changed_at"] = changed_at
+        doc["meta"]["updated_at"] = changed_at
+        if attempt_num is not None:
+            doc["task"]["attempt_control"]["current_attempt_number"] = attempt_num
+            doc["task"]["attempt_control"]["next_attempt_number"] = attempt_num + 1
+        atomic_replace(tpath, doc)
+        if attempt_num is not None:
+            from qqtools.plugins.qexp.runtime.tasks import load_task
+
+            task_rec = load_task(cfg, task_id)
+            attempt = AttemptRecord.claimed(
+                task_rec,
+                "host",
+                [0],
+                "res-1",
+                1,
+                authority_mode="holder_bound",
+                clock_evidence=None,
+                attempt_id=f"attempt-{task_id}",
+            )
+            attempt.attempt_number = attempt_num
+            attempt.phase = phase
+            attempt.timestamps["process_created_at"] = "2026-12-07T01:00:00Z"
+            attempt.timestamps["running_at"] = "2026-12-07T01:00:02Z"
+            attempt.timestamps["finished_at"] = "2026-12-07T01:01:30Z"
+            attempt.result["exit_code"] = exit_code
+            apath = attempt_path(cfg.shared_root, task_id, attempt_num)
+            apath.parent.mkdir(parents=True, exist_ok=True)
+            atomic_replace(apath, attempt.to_dict())
+
+    _write_terminal(t_failed.task_id, "failed", "2026-12-07T03:00:00Z", attempt_num=1, exit_code=2)
+    _write_terminal(t_ok.task_id, "succeeded", "2026-12-07T02:00:00Z", attempt_num=1, exit_code=0)
+    _write_terminal(t_cancelled.task_id, "cancelled", "2026-12-07T01:00:00Z", attempt_num=None, exit_code=None)
+    _rebuild_observation(cfg)
+
+    # Full page includes started_at, finished_at, exit_code for Attempt rows and null for no-Attempt row.
+    assert entrypoint.main(["--project", str(cfg.project_root), "history", "--json"]) == 0
+    page = json.loads(capsys.readouterr().out)
+    by_id = {item["task_id"]: item for item in page["items"]}
+    assert by_id[t_failed.task_id]["started_at"] == "2026-12-07T01:00:00Z"
+    assert by_id[t_failed.task_id]["finished_at"] == "2026-12-07T01:01:30Z"
+    assert by_id[t_failed.task_id]["exit_code"] == 2
+    assert by_id[t_ok.task_id]["exit_code"] == 0
+    assert by_id[t_cancelled.task_id]["started_at"] is None
+    assert by_id[t_cancelled.task_id]["finished_at"] is None
+    assert by_id[t_cancelled.task_id]["exit_code"] is None
+
+    # Human output displays formatted elapsed duration and exit code.
+    assert entrypoint.main(["--project", str(cfg.project_root), "history"]) == 0
+    human = capsys.readouterr().out
+    assert "1m 30s" in human
+    assert "exit 2" in human
+
+    # Attempt reads are bounded strictly to page_size accepted rows (even when filtering).
+    from qqtools.plugins.qexp import task_list_observation
+
+    attempt_reads: list[str] = []
+    original_summary = task_list_observation.read_attempt_summary_fields
+
+    def counted_summary(c, task):
+        attempt_reads.append(task.task_id)
+        return original_summary(c, task)
+
+    monkeypatch.setattr(task_list_observation, "read_attempt_summary_fields", counted_summary)
+    bounded_page = obs_api.list_history_page(cfg, page_size=1)
+    assert len(bounded_page["items"]) == 1
+    assert len(attempt_reads) == 1
+
+    # check_read revision window still detects concurrent mutation after Attempt reads.
+    from qqtools.plugins.qexp.runtime.observation import projection
+
+    monkeypatch.setattr(
+        projection,
+        "check_read",
+        lambda *_args: (_ for _ in ()).throw(obs_api.ObservationError("index_unavailable", "changed")),
+    )
+    with pytest.raises(obs_api.ObservationError, match="changed"):
+        obs_api.list_history_page(cfg, page_size=2)
+
+
 def test_admin_migrate_bypasses_format7_handles_blocker_apply_and_interrupted_resume(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
 ) -> None:

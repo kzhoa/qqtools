@@ -23,7 +23,7 @@ from ..runtime.tasks import load_task
 from .errors import CliOperationalError, CliUsageError
 from .output.primitives import _EM_DASH, _format_duration, _parse_iso_timestamp, _sanitize
 
-PHASE_HANDLES = frozenset({"@running", "@failed", "@queued"})
+PHASE_HANDLES = frozenset({"@running", "@failed", "@queued", "@blocked"})
 _FALLBACK_SCAN_LIMIT = 200
 _PICKER_LIMIT = 20
 
@@ -59,10 +59,12 @@ def _bounded_fallback_prefix(cfg: RootConfig, prefix: str, *, limit: int = 21) -
     return matches, not truncated and not corrupt
 
 
-def _bounded_fallback_scan(cfg: RootConfig, *, limit: int = _FALLBACK_SCAN_LIMIT) -> tuple[list[TaskRecord], bool]:
+def _bounded_fallback_scan_with_status(
+    cfg: RootConfig, *, limit: int = _FALLBACK_SCAN_LIMIT
+) -> tuple[list[TaskRecord], bool, bool]:
     tasks_dir = shared_paths(cfg.shared_root)["tasks"]
     if not tasks_dir.is_dir():
-        return [], True
+        return [], True, False
     records: list[TaskRecord] = []
     files, truncated = bounded_json_files(tasks_dir, limit)
     corrupt = False
@@ -75,7 +77,12 @@ def _bounded_fallback_scan(cfg: RootConfig, *, limit: int = _FALLBACK_SCAN_LIMIT
             records.append(record)
         except (OSError, AttributeError, TypeError, ValueError, KeyError):
             corrupt = True
-    return records, not truncated and not corrupt
+    return records, not truncated and not corrupt, corrupt
+
+
+def _bounded_fallback_scan(cfg: RootConfig, *, limit: int = _FALLBACK_SCAN_LIMIT) -> tuple[list[TaskRecord], bool]:
+    records, complete, _corrupt = _bounded_fallback_scan_with_status(cfg, limit=limit)
+    return records, complete
 
 
 def _load_candidate_rows(cfg: RootConfig, task_ids: list[str]) -> list[dict[str, Any]]:
@@ -140,6 +147,22 @@ def _prompt_candidate_picker(
     return str(rows[choice - 1]["task_id"])
 
 
+def _lookup_exact_name_matches(cfg: RootConfig, target: str) -> tuple[list[str], bool, bool, str]:
+    exact_corrupt = False
+    exact_scope_note = "searched first 21 matching entries"
+    try:
+        exact_page = observer.list_tasks_page(cfg, name=target, page_size=21)
+        exact_matches = [str(item["task_id"]) for item in exact_page.get("items", ()) if isinstance(item, dict)]
+        exact_complete = exact_page.get("next_cursor") is None
+    except ObservationError as exc:
+        if exc.code != "index_not_ready":
+            raise
+        records, exact_complete, exact_corrupt = _bounded_fallback_scan_with_status(cfg)
+        exact_matches = [rec.task_id for rec in records if rec.name == target]
+        exact_scope_note = f"searched first {_FALLBACK_SCAN_LIMIT} entries"
+    return exact_matches, exact_complete, exact_corrupt, exact_scope_note
+
+
 def resolve_target(
     cfg: RootConfig,
     runtime_root: Path,
@@ -184,6 +207,15 @@ def resolve_target(
         if len(matches) == 1 and complete:
             return matches[0]
         if matches or not complete:
+            if mode == "read":
+                exact_matches, exact_complete, exact_corrupt, exact_scope_note = _lookup_exact_name_matches(cfg, target)
+                if len(exact_matches) == 1 and not exact_corrupt:
+                    if not exact_complete:
+                        err_stream = sys.stderr if stderr is None else stderr
+                        err_stream.write(
+                            f"Note: resolved {target!r} to Task {exact_matches[0]} ({exact_scope_note}).\n"
+                        )
+                    return exact_matches[0]
             if mode == "write" or not allow_interactive or not matches:
                 raise CliUsageError(
                     f"Target {target!r} is ambiguous across full IDs: {_candidate_list_hint(matches, complete=complete)}"
@@ -209,19 +241,14 @@ def resolve_target(
             "mutations accept only exact Task IDs, unique prefixes, or @last (not names or globs)."
         )
 
-    try:
-        exact_page = observer.list_tasks_page(cfg, name=target, page_size=21)
-        exact_matches = [str(item["task_id"]) for item in exact_page.get("items", ()) if isinstance(item, dict)]
-        exact_complete = exact_page.get("next_cursor") is None
-    except ObservationError as exc:
-        if exc.code != "index_not_ready":
-            raise
-        records, exact_complete = _bounded_fallback_scan(cfg)
-        exact_matches = [rec.task_id for rec in records if rec.name == target]
+    exact_matches, exact_complete, exact_corrupt, exact_scope_note = _lookup_exact_name_matches(cfg, target)
 
-    if len(exact_matches) == 1 and exact_complete:
+    if len(exact_matches) == 1 and not exact_corrupt:
+        if not exact_complete:
+            err_stream = sys.stderr if stderr is None else stderr
+            err_stream.write(f"Note: resolved {target!r} to Task {exact_matches[0]} ({exact_scope_note}).\n")
         return exact_matches[0]
-    if exact_matches or not exact_complete:
+    if exact_matches or (exact_corrupt and not exact_complete):
         if not allow_interactive or not exact_matches:
             raise CliUsageError(
                 f"Task name {target!r} matched multiple Tasks: {_candidate_list_hint(exact_matches, complete=exact_complete)}"
@@ -231,6 +258,8 @@ def resolve_target(
 
     # Glob (*, ?, [) or case-insensitive substring over recent bounded page.
     is_glob = any(ch in target for ch in ("*", "?", "["))
+    scan_corrupt = False
+    scan_scope_note = "searched 50 most recent"
     try:
         recent_page = observer.list_tasks_page(cfg, page_size=50)
         recent_items = list(recent_page.get("items", ()))
@@ -238,7 +267,8 @@ def resolve_target(
     except ObservationError as exc:
         if exc.code != "index_not_ready":
             raise
-        records, scan_complete = _bounded_fallback_scan(cfg)
+        records, scan_complete, scan_corrupt = _bounded_fallback_scan_with_status(cfg)
+        scan_scope_note = f"searched first {_FALLBACK_SCAN_LIMIT} entries"
         recent_items = [
             {
                 "task_id": rec.task_id,
@@ -268,8 +298,12 @@ def resolve_target(
                 }
             )
 
-    if len(matched_rows) == 1 and scan_complete:
-        return str(matched_rows[0]["task_id"])
+    if len(matched_rows) == 1 and not scan_corrupt:
+        resolved_id = str(matched_rows[0]["task_id"])
+        if not scan_complete:
+            err_stream = sys.stderr if stderr is None else stderr
+            err_stream.write(f"Note: resolved {target!r} to Task {resolved_id} ({scan_scope_note}).\n")
+        return resolved_id
     if matched_rows:
         if not allow_interactive:
             ids = [str(row["task_id"]) for row in matched_rows]

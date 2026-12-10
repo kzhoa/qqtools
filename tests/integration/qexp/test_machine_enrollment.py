@@ -156,6 +156,7 @@ def test_interactive_reset_rejects_identity_changed_during_prompt(
 
     monkeypatch.setattr(sys, "stdin", InteractiveInput())
     monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    monkeypatch.setattr(sys.stderr, "isatty", lambda: True)
     monkeypatch.setattr("builtins.input", replace_before_consent)
 
     assert main(_invoke(runtime_root, "agent", "init", "--machine", "requested")) == 1

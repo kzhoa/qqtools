@@ -14,7 +14,7 @@ def is_interactive_session(args: argparse.Namespace) -> bool:
     """Return whether the command may ask a question on this terminal."""
     return (
         sys.stdin.isatty()
-        and sys.stdout.isatty()
+        and sys.stderr.isatty()
         and not getattr(args, "no_input", False)
         and not getattr(args, "yes", False)
         and getattr(args, "format", "human") == "human"

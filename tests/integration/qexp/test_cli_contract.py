@@ -213,12 +213,19 @@ def test_help_explains_existing_project_machine_join_and_context_only_use(capsys
 def test_use_context_save_failure_is_bounded_and_format_independent(
     tmp_path: Path, monkeypatch, capsys, output_format: str
 ) -> None:
+    shared_root = tmp_path / ".qexp"
+    (shared_root / "project").mkdir(parents=True, exist_ok=True)
+    (shared_root / "project" / "identity.json").write_text(
+        json.dumps({"project": {"project_id": "proj-save-fail", "shared_root": str(shared_root)}}),
+        encoding="utf-8",
+    )
+
     def fail_save_context(*args, **kwargs):
         raise OSError(30, "Read-only file system", "/readonly/.qqtools/qexp-context.json")
 
     monkeypatch.setattr("qqtools.plugins.qexp.saved_context.save_context", fail_save_context)
 
-    assert main(["use", "--project", str(tmp_path / ".qexp"), "--format", output_format]) == 1
+    assert main(["use", "--project", str(shared_root), "--format", output_format]) == 1
 
     captured = capsys.readouterr()
     if output_format == "json":
@@ -259,6 +266,11 @@ def test_use_saves_only_a_stable_shared_root_and_show_has_a_fixed_contract(tmp_p
     context_path = tmp_path / "context.json"
     monkeypatch.setattr("qqtools.plugins.qexp.saved_context._CONTEXT_PATH", context_path)
     project = tmp_path / "project" / ".qexp"
+    (project / "project").mkdir(parents=True, exist_ok=True)
+    (project / "project" / "identity.json").write_text(
+        json.dumps({"project": {"project_id": "proj-contract", "shared_root": str(project)}}),
+        encoding="utf-8",
+    )
     other_directory = tmp_path / "other"
     other_directory.mkdir()
     monkeypatch.chdir(tmp_path)

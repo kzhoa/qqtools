@@ -211,3 +211,102 @@ def test_detached_launcher_passes_degraded_reconciliation_to_child(tmp_path: Pat
     command = captured["command"]
     assert "--initial-reconciliation-degraded" in command
     assert command[command.index("--initial-capture-error") + 1] == "reconciliation_unavailable"
+
+
+@pytest.mark.parametrize(
+    ("initial_pythonpath", "initial_faulthandler", "expected_pythonpath", "expected_faulthandler"),
+    [
+        (None, None, "unset", "unset"),
+        ("src", "0", "src", "0"),
+    ],
+)
+def test_agent_process_records_and_guardian_restores_env_markers(
+    tmp_path: Path,
+    monkeypatch,
+    initial_pythonpath: str | None,
+    initial_faulthandler: str | None,
+    expected_pythonpath: str,
+    expected_faulthandler: str,
+) -> None:
+    from qqtools.plugins.qexp import runner
+
+    runtime = MachineRuntime(tmp_path / "machine-runtime")
+    initialize_machine(runtime, "gpu-1")
+    captured_agent_env: dict[str, str] = {}
+
+    if initial_pythonpath is None:
+        monkeypatch.delenv("PYTHONPATH", raising=False)
+    else:
+        monkeypatch.setenv("PYTHONPATH", initial_pythonpath)
+    if initial_faulthandler is None:
+        monkeypatch.delenv("PYTHONFAULTHANDLER", raising=False)
+    else:
+        monkeypatch.setenv("PYTHONFAULTHANDLER", initial_faulthandler)
+    monkeypatch.delenv("QEXP_AGENT_ORIGINAL_PYTHONPATH", raising=False)
+    monkeypatch.delenv("QEXP_AGENT_ORIGINAL_PYTHONFAULTHANDLER", raising=False)
+
+    class FakeAgentProcess:
+        pid = 123
+
+        def poll(self) -> None:
+            return None
+
+    def start_agent(command, **kwargs) -> FakeAgentProcess:
+        captured_agent_env.update(kwargs["env"])
+        instance_id = command[command.index("--instance-id") + 1]
+        status_path = runtime.paths["agent"] / "status.json"
+        status_path.parent.mkdir(parents=True, exist_ok=True)
+        status_path.write_text(
+            json.dumps({"machine_agent": {"state": "active", "pid": FakeAgentProcess.pid, "instance_id": instance_id}}),
+            encoding="utf-8",
+        )
+        return FakeAgentProcess()
+
+    monkeypatch.setattr("qqtools.plugins.qexp.agent.process.subprocess.Popen", start_agent)
+    spawn_machine_agent_process(runtime)
+
+    assert captured_agent_env["QEXP_AGENT_ORIGINAL_PYTHONPATH"] == expected_pythonpath
+    assert captured_agent_env["QEXP_AGENT_ORIGINAL_PYTHONFAULTHANDLER"] == expected_faulthandler
+    assert captured_agent_env["PYTHONFAULTHANDLER"] == "1"
+    assert str(Path(__file__).resolve().parents[3] / "src") in captured_agent_env["PYTHONPATH"]
+
+    captured_child: dict[str, object] = {}
+
+    class FakeChild:
+        def wait(self) -> int:
+            return 0
+
+    def fake_child_popen(command, **kwargs) -> FakeChild:
+        captured_child["command"] = command
+        captured_child["env"] = kwargs["env"]
+        return FakeChild()
+
+    monkeypatch.setattr(runner, "_configure_process_group_guardian", lambda _ppid: None)
+    monkeypatch.setattr(runner.subprocess, "Popen", fake_child_popen)
+    monkeypatch.setattr(runner.os, "environ", dict(captured_agent_env))
+
+    assert runner._run_guardian(["python", "train.py"], 999) == 0
+    child_env = captured_child["env"]
+    assert "QEXP_AGENT_ORIGINAL_PYTHONPATH" not in child_env
+    assert "QEXP_AGENT_ORIGINAL_PYTHONFAULTHANDLER" not in child_env
+    assert child_env.get("PYTHONPATH") == initial_pythonpath
+    assert child_env.get("PYTHONFAULTHANDLER") == initial_faulthandler
+
+
+def test_guardian_keeps_source_tree_env_when_markers_absent() -> None:
+    from qqtools.plugins.qexp import runner
+
+    # Without markers, source-tree PYTHONPATH=src is preserved untouched.
+    preserved = runner.restore_agent_original_env({"PYTHONPATH": "src", "PYTHONFAULTHANDLER": "1"})
+    assert preserved == {"PYTHONPATH": "src", "PYTHONFAULTHANDLER": "1"}
+
+    # With markers, pre-agent PYTHONPATH and unset PYTHONFAULTHANDLER are restored.
+    restored = runner.restore_agent_original_env(
+        {
+            "PYTHONPATH": "/agent/src:src",
+            "PYTHONFAULTHANDLER": "1",
+            "QEXP_AGENT_ORIGINAL_PYTHONPATH": "src",
+            "QEXP_AGENT_ORIGINAL_PYTHONFAULTHANDLER": "unset",
+        }
+    )
+    assert restored == {"PYTHONPATH": "src"}

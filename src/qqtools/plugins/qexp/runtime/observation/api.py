@@ -471,6 +471,7 @@ def list_history_page(
     is omitted, or queries a single terminal phase. Cross-page cursors preserve
     strict newest-transition-first ordering (tie-broken by ascending Task ID).
     """
+    from ... import task_list_observation
     from ...models import TERMINAL_PHASES
     from ..tasks import load_task
     from . import event_log, projection
@@ -547,6 +548,7 @@ def list_history_page(
     merged = [(projection._recency_key(tid, ts), tid, part_phase, ts) for tid, part_phase, ts in rows]
 
     items: list[dict[str, Any]] = []
+    tasks: list[Any] = []
     last_inspected = after
     previous_key = after
     stop_reason: str | None = None
@@ -577,6 +579,7 @@ def list_history_page(
             view["requested_cpus"] = task.spec.requested_cpus
             view["phase_changed_at"] = task.state.get("phase_changed_at") or phase_changed_at
             items.append(view)
+            tasks.append(task)
         except (OSError, KeyError, TypeError, ValueError) as exc:
             raise _index_unavailable(f"Task truth for candidate {task_id!r} is unreadable.", exc) from exc
         if len(items) >= page_size:
@@ -597,6 +600,12 @@ def list_history_page(
         raise
     except (OSError, KeyError, TypeError, ValueError) as exc:
         raise _index_unavailable("Task index changed while history was being read.", exc) from exc
+
+    for task, view in zip(tasks, items, strict=True):
+        summary = task_list_observation.read_attempt_summary_fields(cfg, task)
+        view["started_at"] = summary["started_at"]
+        view["finished_at"] = summary["finished_at"]
+        view["exit_code"] = summary["exit_code"]
 
     next_cursor = None
     if stop_reason != "exhausted":

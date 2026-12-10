@@ -306,6 +306,19 @@ def begin_ready_index_build(
             return record
 
 
+def _rebuild_candidate_sort_key(task: TaskRecord) -> tuple[str, str]:
+    queued_at = task.placement_runtime.get("queued_home_at")
+    created_at = task.meta.get("created_at")
+    timestamp = (
+        queued_at
+        if isinstance(queued_at, str) and queued_at
+        else created_at
+        if isinstance(created_at, str) and created_at
+        else ""
+    )
+    return (timestamp, task.task_id)
+
+
 def rebuild_primary_ready_index(cfg: object) -> None:
     """Rebuild primary candidates from authoritative queued Task records."""
     state.ensure_ready_layout(cfg)
@@ -336,10 +349,13 @@ def rebuild_primary_ready_index(cfg: object) -> None:
                 }
             },
         )
+        candidates: list[TaskRecord] = []
         for path in iter_json(shared_paths(cfg.shared_root)["tasks"]):
             task = TaskRecord.from_dict(read_json(path))
-            if not task_should_have_ready_marker(task):
-                continue
+            if task_should_have_ready_marker(task):
+                candidates.append(task)
+        candidates.sort(key=_rebuild_candidate_sort_key)
+        for task in candidates:
             reference = routes.reference_for_generation(cfg, task.task_id, task.ready_generation)
             if reference is not None:
                 primary_candidates.sync_task_candidate_under_lock(cfg, task, reference, should_require_active=False)

@@ -543,9 +543,16 @@ class LocalObservationCache:
                 raise
             return watermark
 
-    def phase_counts(self) -> dict[str, int]:
+    def phase_counts(self, *, group: str | None = None) -> dict[str, int]:
         counts = dict.fromkeys(TASK_PHASES, 0)
-        for phase, count in self._conn.execute("SELECT phase, COUNT(*) FROM task_obs WHERE deleted = 0 GROUP BY phase"):
+        if group is None:
+            rows = self._conn.execute("SELECT phase, COUNT(*) FROM task_obs WHERE deleted = 0 GROUP BY phase")
+        else:
+            rows = self._conn.execute(
+                "SELECT phase, COUNT(*) FROM task_obs WHERE deleted = 0 AND group_name = ? GROUP BY phase",
+                (group,),
+            )
+        for phase, count in rows:
             if phase in counts:
                 counts[phase] = int(count)
         return counts

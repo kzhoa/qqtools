@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import shlex
+import shutil
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -38,6 +39,7 @@ from ..runtime.submission import (
     SubmissionUnknown,
 )
 from ..runtime.submission_plan import SubmissionTargetInvalid, semantic_digest
+from ..runtime.task_env import secret_like_env_keys
 from ..submission_contracts import ProjectSelection, SubmissionRequest, submission_result_payload
 from ..task_scheduling_readiness import TaskSchedulingObserver
 from .outcome import CommandOutcome
@@ -93,7 +95,13 @@ def _submission_preview(request: SubmissionRequest, value: object) -> dict[str, 
     normalized_tasks = []
     for index, spec in enumerate(request.normalized_specs):
         runtime_task = dict(tasks[index]) if index < len(tasks) and isinstance(tasks[index], dict) else {}
+        resolved_name = runtime_task.get("name")
         runtime_task.update(spec)
+        if runtime_task.get("name") is None and resolved_name is not None:
+            runtime_task["name"] = resolved_name
+        raw_env = runtime_task.pop("env", None)
+        if isinstance(raw_env, dict) and raw_env:
+            runtime_task["env_keys"] = sorted(raw_env)
         runtime_task["input_index"] = index
         runtime_task["task_id"] = spec.get("task_id")
         runtime_task["sources"] = dict(request.field_sources[index])
@@ -350,6 +358,39 @@ def _submission_error_mode(args: argparse.Namespace) -> str | None:
     return mode
 
 
+def _missing_cwd_script_hint(request: SubmissionRequest) -> str | None:
+    if request.mode != "command" or not request.normalized_specs:
+        return None
+    spec = request.normalized_specs[0]
+    try:
+        effective_cwd = Path(spec["working_directory"]).resolve()
+        project_root = request.project.path.resolve()
+    except (OSError, ValueError):
+        return None
+    if effective_cwd == project_root:
+        return None
+    for index, token in enumerate(spec.get("command") or ()):
+        if not isinstance(token, str) or not token or token.startswith("-") or "://" in token:
+            continue
+        try:
+            candidate = Path(token)
+            if candidate.is_absolute():
+                continue
+            if index == 0 and "/" not in token and shutil.which(token) is not None:
+                continue
+            missing_in_cwd = not (effective_cwd / candidate).exists()
+            exists_in_project = (project_root / candidate).exists()
+        except (OSError, ValueError):
+            continue
+        if missing_in_cwd and exists_in_project:
+            return (
+                f"qexp: Note: relative path {token!r} was not found in cwd ({effective_cwd}), "
+                f"though it exists under project root ({project_root}). "
+                f"Working directory remains {effective_cwd}; pass --cwd {project_root} if unintended."
+            )
+    return None
+
+
 def _submission_presentation(args: argparse.Namespace, runtime_root: Path) -> dict[str, object]:
     request = args._submission_request
     presentation: dict[str, object] = {"task": {"name": request.normalized_specs[0].get("name")}}
@@ -482,6 +523,30 @@ def dispatch_submission(
                 "reason": recovery.get("reason"),
                 "next_action": recovery.get("next_action") or diagnostics_repair_command(runtime),
             }
+
+    if not request.quiet and request.output_format != "json" and (request.dry_run or payload["outcome"] == "committed"):
+        if any(
+            spec.get("sharing_mode") == "spillover" and spec.get("offer_after_seconds") is None
+            for spec in request.normalized_specs
+        ):
+            print(
+                "qexp: bare spillover shares immediately at submit time "
+                "(use --offer-after DURATION to wait on home first).",
+                file=sys.stderr,
+            )
+        cwd_hint = _missing_cwd_script_hint(request)
+        if cwd_hint is not None:
+            print(cwd_hint, file=sys.stderr)
+    if not request.quiet and (request.dry_run or payload["outcome"] == "committed"):
+        all_env_keys = {
+            key for spec in request.normalized_specs if isinstance(spec.get("env"), dict) for key in spec["env"]
+        }
+        if warn_keys := secret_like_env_keys(all_env_keys):
+            print(
+                f"qexp: Warning: Task env includes secret-like key(s) ({', '.join(warn_keys)}); "
+                "shared .qexp storage is not for secrets.",
+                file=sys.stderr,
+            )
 
     presentation["manifest_keys"] = [item.get("key") for item in request.normalized_specs]
     output = None if request.quiet else CliOutput(OutputKind.SUBMISSION, payload, presentation)

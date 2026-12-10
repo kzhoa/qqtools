@@ -491,3 +491,179 @@ def test_cross_machine_retry_reuses_first_verified_submission_identity(
     operation = read_json(submission_path(shared_root, operation_id))["submission"]
     assert operation["original_submitting_machine"] == "g3"
     assert second.placement_policy["home_machine"] == "g4"
+
+
+def test_bare_spillover_immediate_share_and_workers_on_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from qqtools.plugins.qexp.infrastructure import clock as clock_mod
+    from qqtools.plugins.qexp.runtime import submission_plan
+
+    shared_root, runtime = _setup_project(tmp_path, machines=("g3", "g4"))
+    cfg = runtime.verified_execution_context(shared_root).cfg
+    monkeypatch.setattr(
+        submission_plan,
+        "clock_capability",
+        lambda _cfg: clock_mod.ClockCapability("unavailable", "no_chrony", None, ()),
+    )
+
+    # 1. Ungrouped spillover and ungrouped --workers are rejected.
+    assert main(_args(shared_root, runtime, "run", "--no-activate", "--sharing", "spillover", "--", "echo", "bad")) == 2
+    assert "private" in capsys.readouterr().err
+    assert main(_args(shared_root, runtime, "run", "--no-activate", "--workers", "g3", "--", "echo", "bad")) == 2
+    assert "--workers requires --group" in capsys.readouterr().err
+
+    # 2. CLI --sharing spillover without --offer-after shares immediately + emits stderr notice.
+    assert (
+        main(
+            _args(
+                shared_root,
+                runtime,
+                "run",
+                "--no-activate",
+                "--group",
+                "spill-cli",
+                "--workers",
+                "g3,g4",
+                "--sharing",
+                "spillover",
+                "--",
+                "echo",
+                "ok",
+            )
+        )
+        == 0
+    )
+    captured = capsys.readouterr()
+    assert "bare spillover shares immediately at submit time" in captured.err
+    assert set(read_json(group_path(shared_root, "spill-cli"))["group"]["worker_set"]) == {"g3", "g4"}
+    from qqtools.plugins.qexp.commands.last_pointer import read_last_task_id
+    from qqtools.plugins.qexp.layout import project_id
+
+    task_id = read_last_task_id(runtime.root, cfg, project_id=project_id(shared_root))
+    task = load_task(cfg, task_id)
+    assert task.placement_runtime["queue_scope"] == "shared"
+    assert task.placement_policy["offer_after_seconds"] is None
+    assert list((shared_root / "indexes" / "ready" / "shared").rglob(f"{task_id}.*.json"))
+
+    # 3. Mismatched --workers on existing Group is rejected cleanly.
+    assert (
+        main(
+            _args(
+                shared_root,
+                runtime,
+                "run",
+                "--no-activate",
+                "--group",
+                "spill-cli",
+                "--workers",
+                "g3",
+                "--",
+                "echo",
+                "mismatch",
+            )
+        )
+        == 2
+    )
+    assert "does not match --workers" in capsys.readouterr().err
+
+    # 4. --workers @all creates a Group from all registered Project machines.
+    assert (
+        main(
+            _args(
+                shared_root,
+                runtime,
+                "run",
+                "--no-activate",
+                "--quiet",
+                "--group",
+                "spill-all",
+                "--workers",
+                "@all",
+                "--sharing",
+                "spillover",
+                "--",
+                "echo",
+                "all",
+            )
+        )
+        == 0
+    )
+    quiet_out = capsys.readouterr()
+    assert "bare spillover" not in quiet_out.err
+    assert "relative path" not in quiet_out.err
+    all_tid = quiet_out.out.strip()
+    assert set(read_json(group_path(shared_root, "spill-all"))["group"]["worker_set"]) == {"g3", "g4"}
+    assert load_task(cfg, all_tid).placement_runtime["queue_scope"] == "shared"
+
+    # 5. Manifest spillover without offer.after_seconds enters shared immediately,
+    #    and persisted queued_home tasks are never retroactively re-interpreted.
+    manifest = tmp_path / "spill.yaml"
+    manifest.write_text(
+        "group:\n  name: spill-yaml\ntasks:\n  - placement:\n      sharing:\n        mode: spillover\n"
+        "    command: [echo, manifest]\n",
+        encoding="utf-8",
+    )
+    assert main(_args(shared_root, runtime, "run", "--no-activate", "--file", str(manifest), "--format=json")) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["outcome"] == "committed"
+    manifest_tid = payload["task_ids"][0]
+    assert load_task(cfg, manifest_tid).placement_runtime["queue_scope"] == "shared"
+
+    # Simulate historical persisted queued_home spillover task on disk -> remains home on load/inspect.
+    from qqtools.plugins.qexp.runtime.store import atomic_replace
+    from qqtools.plugins.qexp.runtime.tasks import task_path
+
+    hist_doc = read_json(task_path(shared_root, manifest_tid))
+    hist_doc["task"]["placement_runtime"]["queue_scope"] = "home"
+    hist_doc["task"]["placement_runtime"]["offered_at"] = None
+    hist_doc["task"]["placement_runtime"]["offer_reason"] = None
+    hist_doc["task"]["placement_runtime"]["offered_by"] = None
+    atomic_replace(task_path(shared_root, manifest_tid), hist_doc)
+    assert load_task(cfg, manifest_tid).placement_runtime["queue_scope"] == "home"
+    assert inspect_task(cfg, manifest_tid)["task"]["placement_runtime"]["queue_scope"] == "home"
+
+
+def test_run_emits_cwd_hint_when_relative_script_exists_under_project_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    proj = tmp_path / "proj"
+    subdir = proj / "subdir"
+    subdir.mkdir(parents=True)
+    (proj / "train.py").write_text("print('ok')\n", encoding="utf-8")
+    shared_root = proj / ".qexp"
+    init_shared_root(shared_root, "g3", runtime_root=tmp_path / "g3-legacy")
+    runtime = MachineRuntime(tmp_path / "g3-rt")
+    runtime.add_binding(shared_root, "g3")
+
+    monkeypatch.chdir(subdir)
+    assert main(["--machine-runtime-root", str(runtime.root), "run", "--no-activate", "--", "python", "train.py"]) == 0
+    err = capsys.readouterr().err
+    assert "relative path 'train.py' was not found in cwd" in err
+    assert "--cwd" in err
+
+    task_id = read_json(
+        shared_root
+        / "tasks"
+        / f"{load_task(runtime.verified_execution_context(shared_root).cfg, sorted((shared_root / 'tasks').glob('*.json'))[0].stem).task_id}.json"
+    )["task"]["task_id"]
+    assert load_task(runtime.verified_execution_context(shared_root).cfg, task_id).spec.working_directory == str(subdir)
+
+    # Inline script tokens exceeding PATH/NAME_MAX (>255 bytes) must not raise ENAMETOOLONG.
+    long_inline = "print(" + "+".join(["1"] * 150) + ")"
+    assert (
+        main(
+            [
+                "--machine-runtime-root",
+                str(runtime.root),
+                "run",
+                "--no-activate",
+                "--",
+                "python",
+                "-c",
+                long_inline,
+            ]
+        )
+        == 0
+    )
+    assert "relative path" not in capsys.readouterr().err

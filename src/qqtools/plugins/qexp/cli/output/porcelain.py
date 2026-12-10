@@ -102,6 +102,13 @@ def _gpu_slot_lines(
         gid = _sanitize(slot.get("gpu_id"))
         gid_col = f"GPU {gid:<{id_width}}"
         tid = slot.get("task_id")
+        ext_mib = slot.get("external_vram_mib")
+        ext_busy = bool(slot.get("external_vram_busy"))
+        ext_tag = ""
+        if ext_busy and ext_mib is not None:
+            ext_tag = f"  {style_warning(f'(external VRAM {ext_mib} MiB)', color=color)}"
+        elif ext_mib is not None and isinstance(ext_mib, int) and ext_mib > 0:
+            ext_tag = f"  {style_dim(f'(external VRAM {ext_mib} MiB)', color=color)}"
         if _present(tid):
             status = style_text("busy", CYAN, color=color)
             full_tid = _sanitize(tid)
@@ -113,7 +120,7 @@ def _gpu_slot_lines(
             lines.append(f"    {gid_col}  {status}  {display_tid}")
         else:
             status = style_text("free", GREEN, color=color)
-            lines.append(f"    {gid_col}  {status}")
+            lines.append(f"    {gid_col}  {status}{ext_tag}")
     return lines
 
 
@@ -144,11 +151,18 @@ def _machine_header_lines(
     cpus_text = (
         f"{reserved}/{capacity} in use" if reserved != _EM_DASH and capacity != _EM_DASH else f"{reserved}/{capacity}"
     )
-    return [
+    lines = [
         header,
         *_gpu_slot_lines(machine.get("gpu_slots") or (), color=color, width=width),
         f"  CPUs: {cpus_text}",
     ]
+    ext = machine.get("external_vram")
+    if isinstance(ext, Mapping):
+        ext_policy = ext.get("policy")
+        ext_thresh = ext.get("threshold_mib")
+        if ext_policy and (ext_policy != "prefer-clean" or (ext_thresh is not None and ext_thresh != 1024)):
+            lines.append(f"  External VRAM policy: {ext_policy} (threshold {ext_thresh} MiB)")
+    return lines
 
 
 def _style_task_note(note: str, *, phase: str, task: Mapping[str, Any], color: bool) -> str:
@@ -192,10 +206,15 @@ def _format_task_row(
         note = "group dispatch paused"
     elif phase == "queued" and not note:
         note = "waiting for capacity"
+    machine_label = _sanitize(task.get("claim_machine") or task.get("home_machine"), empty="")
+    group_label = f"[{_sanitize(task.get('group'))}]" if _present(task.get("group")) else ""
     state_width = max(10, _display_width(phase)) + 2 if show_state else 0
-    metadata_width = state_width + _display_width(res)
+    extra_cols_width = (_display_width(machine_label) + 2 if machine_label else 0) + (
+        _display_width(group_label) + 2 if group_label else 0
+    )
+    metadata_width = state_width + _display_width(res) + extra_cols_width
     if elapsed != _EM_DASH:
-        metadata_width = state_width + max(6, _display_width(res)) + _display_width(elapsed) + 2
+        metadata_width = state_width + max(6, _display_width(res)) + _display_width(elapsed) + 2 + extra_cols_width
     note_budget = min(25, _display_width(note) + 2) if note else 0
     name_budget = width - _display_width(tid) - metadata_width - note_budget - 5
     display_id = tid
@@ -205,6 +224,10 @@ def _format_task_row(
     if show_state:
         cols.append(style_padded_state(phase, 10, color=color))
     cols.append(f"{res:<6}")
+    if machine_label:
+        cols.append(machine_label)
+    if group_label:
+        cols.append(group_label)
     cols.append(f"{elapsed:<7}" if elapsed != _EM_DASH else "       ")
     metadata = "  ".join(cols).rstrip()
     effective_id_width = max(_display_width(display_id), id_width)
@@ -296,6 +319,31 @@ def _render_project_summary(
         blocks.append("\n".join(_machine_header_lines(machine, color=color, bound_name=bound_name, width=width)))
     elif bound_name:
         blocks.append(f"{style_bold('Machine:', color=color)} {style_bold(_sanitize(bound_name), color=color)}")
+    if _present(proj.get("group_filter")):
+        blocks.append(f"{style_bold('Group:', color=color)} {_sanitize(proj.get('group_filter'))}")
+    local_machine_name = machine.get("machine_name")
+    remote_ext_lines: list[str] = []
+    for item in proj.get("machine_external_vram") or ():
+        if not isinstance(item, Mapping):
+            continue
+        m_name = item.get("machine_name")
+        if m_name == local_machine_name and show_machine_header:
+            continue
+        busy = item.get("busy_gpu_ids") or ()
+        pol = item.get("policy")
+        thr = item.get("threshold_mib")
+        if not busy and pol == "prefer-clean":
+            continue
+        gpus_map = item.get("gpus") if isinstance(item.get("gpus"), Mapping) else {}
+        readings = ", ".join(
+            f"GPU {gid}: {(gpus_map.get(str(gid)) or {}).get('external_vram_mib')} MiB" for gid in busy
+        )
+        detail = readings if readings else "clean"
+        remote_ext_lines.append(
+            f"  {_sanitize(m_name)}: {detail} (policy {pol or 'prefer-clean'}, threshold {thr} MiB)"
+        )
+    if remote_ext_lines:
+        blocks.append("\n".join([style_bold("Other machines external VRAM:", color=color), *remote_ext_lines]))
 
     notices: list[str] = []
     mismatch = proj.get("name_mismatch")
@@ -632,14 +680,31 @@ def _render_task_why(result: Mapping[str, Any], presentation: Mapping[str, objec
             ]
             if candidate_reasons:
                 lines.append(f"Intake:   {_format_bounded_list(candidate_reasons, limit=5)}")
+    for hold in result.get("external_vram_holds") or ():
+        if not isinstance(hold, Mapping):
+            continue
+        m_name = _sanitize(hold.get("machine_name"))
+        policy = _sanitize(hold.get("policy"), empty="skip-busy")
+        thr = hold.get("threshold_mib")
+        vram_map = hold.get("gpu_vram_mib") if isinstance(hold.get("gpu_vram_mib"), Mapping) else {}
+        gpu_desc = ", ".join(
+            f"GPU {gid}={vram_map.get(gid)} MiB" if vram_map.get(gid) is not None else f"GPU {gid}"
+            for gid in (hold.get("blocked_gpu_ids") or ())
+        )
+        lines.append(f"VRAM Hold: machine {m_name} policy {policy} skipped {gpu_desc} (threshold {thr} MiB)")
 
     blocks = [style_lines("\n".join(lines), color=color)]
 
     log_tail = result.get("log_tail")
     if isinstance(log_tail, Sequence) and not isinstance(log_tail, (str, bytes)):
         if log_tail:
+            heading = (
+                f"Last Traceback ({len(log_tail)} lines):"
+                if result.get("log_tail_kind") == "traceback"
+                else f"Last {len(log_tail)} lines of log:"
+            )
             tail_lines = [
-                style_bold(f"Last {len(log_tail)} lines of log:", color=color),
+                style_bold(heading, color=color),
                 *(f"  {_sanitize(line, empty='')}" for line in log_tail),
             ]
         else:

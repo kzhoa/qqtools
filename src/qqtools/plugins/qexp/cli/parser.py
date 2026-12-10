@@ -62,6 +62,7 @@ _EVERYDAY_COMMANDS_ORDER = (
     "cpus",
     "notify",
     "use",
+    "completion",
 )
 _MANAGEMENT_COMMANDS_ORDER = (
     "project",
@@ -206,9 +207,14 @@ _RUN_VALUE_OPTIONS = _COMMON_VALUE_OPTIONS | frozenset(
     {
         "-f",
         "--file",
+        "--only",
+        "--deps",
+        "-e",
+        "--env",
         "-n",
         "--name",
         "--group",
+        "--workers",
         "--gpus",
         "--cpus",
         "--cwd",
@@ -232,6 +238,8 @@ _RUN_BOOL_FLAGS = _INTERACTION_FLAGS | frozenset(
         "--no-tmux",
         "--live-progress",
         "--no-live-progress",
+        "--no-inherit-env",
+        "--inherit-local-env",
         "-h",
         "--help",
     }
@@ -285,6 +293,9 @@ def _split_run_argv(argv: list[str]) -> tuple[list[str], list[str]]:
             return argv[:cur], argv[cur:]
         if not tok.startswith("-") or tok == "-":
             return argv[:cur], argv[cur:]
+        if tok.startswith("-e") and tok != "-e":
+            cur += 1
+            continue
         head, eq, _ = tok.partition("=")
         if head in _RUN_BOOL_FLAGS:
             cur += 1
@@ -465,7 +476,13 @@ def _add_common_options(parser: argparse.ArgumentParser, *, include_format: bool
     # Foreground debugging intentionally has no finite structured result.
     # Keep the option absent even when this recursive helper visits the leaf.
     path = parser.prog.rsplit(" ", 2)[-2:]
-    is_nonfinite_leaf = path in (["agent", "run"], ["qexp", "logs"], ["qexp", "attach"])
+    is_nonfinite_leaf = path in (
+        ["agent", "run"],
+        ["qexp", "logs"],
+        ["qexp", "attach"],
+        ["qexp", "completion"],
+        ["qexp", "__complete"],
+    )
     if include_format and not is_nonfinite_leaf:
         _add_output_format(parser)
     for action in parser._actions:
@@ -545,6 +562,7 @@ _TOP_LEVEL_HELP: dict[str, str] = {
     "cpus": "View or set CPU slot capacity on this machine.",
     "notify": "Configure Feishu notifications (global default or Project scope).",
     "use": "Save or inspect fallback Project context without initialization.",
+    "completion": "Print shell tab-completion script for bash, zsh, or fish.",
     "project": "Create shared Projects, inspect status, configure Project policy, and manage enrollment.",
     "task": "List Tasks and manage dependencies or spillover availability.",
     "group": "Inspect Groups and control admission, dispatch, and workers.",
@@ -596,7 +614,13 @@ def build_parser(command: str | None = None) -> argparse.ArgumentParser:
     from .command_parsers import _COMMAND_BUILDERS
 
     parser = _make_root_parser()
-    commands = parser.add_subparsers(dest="command", required=True, parser_class=_QexpArgumentParser)
+    visible_commands = ",".join(name for name in _COMMAND_BUILDERS if name != "__complete")
+    commands = parser.add_subparsers(
+        dest="command",
+        required=True,
+        metavar=f"{{{visible_commands}}}",
+        parser_class=_QexpArgumentParser,
+    )
     for name, build in _COMMAND_BUILDERS.items():
         if command is None or name == command:
             build(commands)
@@ -608,7 +632,7 @@ def build_parser(command: str | None = None) -> argparse.ArgumentParser:
 
 def build_fast_parser(raw_argv: list[str]) -> argparse.ArgumentParser:
     index = _root_command_index(raw_argv)
-    if index < len(raw_argv) and raw_argv[index] in _TOP_LEVEL_HELP:
+    if index < len(raw_argv) and (raw_argv[index] in _TOP_LEVEL_HELP or raw_argv[index] == "__complete"):
         return build_parser(raw_argv[index])
     if len(raw_argv) > 1 and raw_argv != ["help", "options"]:
         return build_parser()
