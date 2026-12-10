@@ -5,7 +5,7 @@ import os
 
 import pytest
 
-from qqtools.plugins.qexp import scheduler, submit
+from qqtools.plugins.qexp import submit
 from qqtools.plugins.qexp.commands.task import share
 from qqtools.plugins.qexp.runtime.authority_lock import authority_locks
 from qqtools.plugins.qexp.runtime.availability import transitions
@@ -15,7 +15,9 @@ from qqtools.plugins.qexp.runtime.paths import attempt_path
 from qqtools.plugins.qexp.runtime.ready.routes import reference_for_generation
 from qqtools.plugins.qexp.runtime.store import read_json
 from qqtools.plugins.qexp.runtime.tasks import load_task
+from qqtools.plugins.qexp.scheduling import offline_authority, project_io_transitions
 from tests.fixtures.qexp_legacy_ownership import persist_legacy_orphan
+from tests.helpers.qexp import scheduling as test_scheduling
 from tests.helpers.qexp_discovery import isolated_group
 
 pytestmark = pytest.mark.integration
@@ -39,15 +41,15 @@ def kill_at_transition(cfg, task_id, transition, cut):
         symbol = "prepare_ready_transition" if cut == "before_task" else "save_task"
         action = lambda: share(cfg, task_id, helper_machines=["g2"])
     elif transition == "claim":
-        module = scheduler
+        module = test_scheduling
         symbol = "save_task" if cut == "after_task" else "atomic_replace"
-        action = lambda: scheduler.claim_task(cfg, task_id, [0])
+        action = lambda: test_scheduling.claim_task(cfg, task_id, [0])
     else:
-        module = scheduler
+        module = project_io_transitions
         symbol = "save_task" if cut == "after_task" else "atomic_replace"
         task = load_task(cfg, task_id)
         claim = task.claim_control["active_claim"]
-        action = lambda: scheduler.authorize_launch(cfg, task_id, claim["attempt_id"], claim["fencing_token"])
+        action = lambda: test_scheduling.authorize_launch(cfg, task_id, claim["attempt_id"], claim["fencing_token"])
     original = getattr(module, symbol)
 
     def crash(*args, **kwargs):
@@ -123,7 +125,7 @@ def test_claim_obligation_requires_materialized_matching_attempt(tmp_path, cut):
 @pytest.mark.parametrize("cut", ["after_task", "after_attempt"])
 def test_launch_obligation_never_invents_authorization(tmp_path, cut):
     cfg, task, journal = prepare(tmp_path)
-    attempt = scheduler.claim_task(cfg, task.task_id, [0])
+    attempt = test_scheduling.claim_task(cfg, task.task_id, [0])
     assert attempt is not None
     before_tail = journal.snapshot().tail
     run_crash(cfg, task.task_id, "launch", cut)
@@ -133,7 +135,7 @@ def test_launch_obligation_never_invents_authorization(tmp_path, cut):
     if cut == "after_task":
         assert settle(cfg, event) == (False, [])
         # The existing launch owner, not the discovery consumer, can repair this partial write.
-        assert scheduler.resume_starting_attempt(cfg, task.task_id) is not None
+        assert offline_authority.resume_starting_attempt(cfg, task.task_id) is not None
     assert settle(cfg, event) == (True, [])
     assert journal.read(journal.snapshot(), before_tail + 1)["state"] == "committed"
 
@@ -159,7 +161,7 @@ def test_availability_uncertain_task_save_preserves_authoritative_ready_generati
 
 def test_queued_cancel_publishes_a_removal_recheck(tmp_path):
     cfg, task, journal = prepare(tmp_path)
-    scheduler.cancel_task(cfg, task.task_id)
+    offline_authority.cancel_task(cfg, task.task_id)
     position = journal.snapshot()
     events = [journal.read(position, sequence) for sequence in range(1, position.tail + 1)]
     assert any(event["owner"] == "task_cancel" and event["state"] == "committed" for event in events)
@@ -171,7 +173,7 @@ def test_missing_attempt_claim_can_settle_after_existing_prelaunch_cancellation(
     run_crash(cfg, task.task_id, "claim", "after_task")
     event = journal.read(journal.snapshot(), 1)
     assert settle(cfg, event) == (False, [])
-    scheduler.cancel_task(cfg, task.task_id)
+    offline_authority.cancel_task(cfg, task.task_id)
     current = load_task(cfg, task.task_id)
     assert current.state["projection"] == "cancelled"
     assert current.claim_control["active_claim"] is None
@@ -184,7 +186,7 @@ def test_interrupted_launch_obligation_accepts_fenced_recovery_successor(tmp_pat
     from qqtools.plugins.qexp.runtime.store import atomic_replace
 
     cfg, task, journal = prepare(tmp_path)
-    attempt = scheduler.claim_task(cfg, task.task_id, [0])
+    attempt = test_scheduling.claim_task(cfg, task.task_id, [0])
     before_tail = journal.snapshot().tail
     run_crash(cfg, task.task_id, "launch", "after_attempt")
     event = journal.read(journal.snapshot(), before_tail + 1)
@@ -212,7 +214,7 @@ def test_interrupted_launch_obligation_accepts_fenced_recovery_successor(tmp_pat
 
 def test_claim_materialization_failure_does_not_leave_permanent_obligation(tmp_path, monkeypatch):
     cfg, task, journal = prepare(tmp_path)
-    original = scheduler.atomic_replace
+    original = test_scheduling.atomic_replace
 
     def fail_attempt_write(path, value):
         if path == attempt_path(cfg.shared_root, task.task_id, 1):
@@ -220,9 +222,9 @@ def test_claim_materialization_failure_does_not_leave_permanent_obligation(tmp_p
         return original(path, value)
 
     with monkeypatch.context() as patch:
-        patch.setattr(scheduler, "atomic_replace", fail_attempt_write)
+        patch.setattr(test_scheduling, "atomic_replace", fail_attempt_write)
         with pytest.raises(OSError, match="materialization failed"):
-            scheduler.claim_task(cfg, task.task_id, [0])
+            test_scheduling.claim_task(cfg, task.task_id, [0])
     current = load_task(cfg, task.task_id)
     assert current.state["projection"] == "queued"
     assert current.claim_control["active_claim"] is None
@@ -231,7 +233,7 @@ def test_claim_materialization_failure_does_not_leave_permanent_obligation(tmp_p
     assert event["state"] == "in_flight"
     assert settle(cfg, event) == (True, [])
     assert reference_for_generation(cfg, task.task_id, current.ready_generation) is not None
-    assert scheduler.claim_task(cfg, task.task_id, [0]) is not None
+    assert test_scheduling.claim_task(cfg, task.task_id, [0]) is not None
 
 
 class ProcessStopped(BaseException):
@@ -251,8 +253,8 @@ def interrupt_resolution(monkeypatch, owner):
 
 
 def running_attempt(cfg, task):
-    attempt = scheduler.claim_task(cfg, task.task_id, [0])
-    assert scheduler.authorize_launch(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token)
+    attempt = test_scheduling.claim_task(cfg, task.task_id, [0])
+    assert test_scheduling.authorize_launch(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token)
     return attempt
 
 
@@ -276,10 +278,10 @@ def recover(cfg, task, attempt):
 
 
 def test_prelaunch_cancel_crash_has_reachable_terminal_owner(tmp_path, monkeypatch):
-    from qqtools.plugins.qexp import lifecycle
+    from qqtools.plugins.qexp.runtime import terminal_commit as lifecycle
 
     cfg, task, journal = prepare(tmp_path)
-    scheduler.claim_task(cfg, task.task_id, [0])
+    test_scheduling.claim_task(cfg, task.task_id, [0])
     tail = journal.snapshot().tail
     original = lifecycle.atomic_replace
 
@@ -291,7 +293,7 @@ def test_prelaunch_cancel_crash_has_reachable_terminal_owner(tmp_path, monkeypat
     with monkeypatch.context() as patch:
         patch.setattr(lifecycle, "atomic_replace", stop_after_attempt)
         with pytest.raises(ProcessStopped):
-            scheduler.cancel_task(cfg, task.task_id)
+            offline_authority.cancel_task(cfg, task.task_id)
     event = journal.read(journal.snapshot(), tail + 1)
     assert event["owner"] == "terminal"
     assert event["state"] == "in_flight"
@@ -301,7 +303,7 @@ def test_prelaunch_cancel_crash_has_reachable_terminal_owner(tmp_path, monkeypat
 
 @pytest.mark.parametrize("owner", ["terminal", "claim_loss", "recovery"])
 def test_old_obligation_accepts_identified_recovery_and_terminal_successors(tmp_path, monkeypatch, owner):
-    from qqtools.plugins.qexp import lifecycle
+    from qqtools.plugins.qexp.runtime import terminal_commit as lifecycle
 
     cfg, task, journal = prepare(tmp_path)
     attempt = running_attempt(cfg, task)
@@ -319,7 +321,9 @@ def test_old_obligation_accepts_identified_recovery_and_terminal_successors(tmp_
         with monkeypatch.context() as patch:
             patch.setattr(lifecycle, "atomic_replace", stop_before_attempt)
             with pytest.raises(ProcessStopped):
-                scheduler.fail_attempt(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token, "old")
+                offline_authority.fail_attempt(
+                    cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token, "old"
+                )
         persist_legacy_orphan(cfg, task.task_id)
         token = recover(cfg, task, attempt)
     elif owner == "claim_loss":
@@ -337,7 +341,7 @@ def test_old_obligation_accepts_identified_recovery_and_terminal_successors(tmp_
             with pytest.raises(ProcessStopped):
                 recover(cfg, task, attempt)
         token = load_task(cfg, task.task_id).claim_control["active_claim"]["fencing_token"]
-        assert scheduler.fail_attempt(cfg, task.task_id, attempt.attempt_id, token, "new_owner")
+        assert offline_authority.fail_attempt(cfg, task.task_id, attempt.attempt_id, token, "new_owner")
     event = journal.read(journal.snapshot(), tail + 1)
     assert event["owner"] == owner and event["state"] == "in_flight"
     before = load_task(cfg, task.task_id).to_dict()
@@ -353,9 +357,9 @@ def test_interrupted_obligation_accepts_detached_orphan(tmp_path, owner):
         tail = journal.snapshot().tail
         run_crash(cfg, task.task_id, owner, "after_attempt")
         claim = load_task(cfg, task.task_id).claim_control["active_claim"]
-        assert scheduler.authorize_launch(cfg, task.task_id, claim["attempt_id"], claim["fencing_token"])
+        assert test_scheduling.authorize_launch(cfg, task.task_id, claim["attempt_id"], claim["fencing_token"])
     else:
-        scheduler.claim_task(cfg, task.task_id, [0])
+        test_scheduling.claim_task(cfg, task.task_id, [0])
         tail = journal.snapshot().tail
         run_crash(cfg, task.task_id, owner, "after_attempt")
         claim = load_task(cfg, task.task_id).claim_control["active_claim"]

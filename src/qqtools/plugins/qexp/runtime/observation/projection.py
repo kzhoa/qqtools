@@ -1,8 +1,11 @@
-"""Durable Task observation projection and publication fencing."""
+"""Durable Task observation projection backed by framed event logs and local SQLite WAL cache."""
 
 from __future__ import annotations
 
+import os
 import re
+import shutil
+import sqlite3
 import stat
 import uuid
 from dataclasses import dataclass
@@ -10,16 +13,23 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
-from ...infrastructure.filesystem import fsync_directory
-from ...layout import validate_project_format
-from ..locks import exclusive
+from ..locks import exclusive, schema_lock
 from ..paths import shared_paths, task_path
+from ..project_format import TASK_EVENTS_CAPABILITY, project_id, schema_version_path, validate_project_format
 from ..records import TASK_ID_PATTERN, TASK_PHASES
-from ..store import atomic_replace, check_mutation_fence, read_json, read_json_limited, require_json_size
+from ..store import (
+    atomic_replace,
+    check_mutation_fence,
+    read_json,
+    read_json_limited,
+    require_json_size,
+    sync_directory_fenced,
+)
+from . import event_log
+from .local_cache import LocalObservationCache
 
 if TYPE_CHECKING:
     from ..records import TaskRecord
-    from .tree import IndexTree
 
 
 OBSERVATION_VERSION = 2
@@ -43,8 +53,25 @@ class CandidateRead:
     revision: int
 
 
+def build_task_view(task: TaskRecord) -> dict[str, Any]:
+    """Build the canonical summary view dict for an authoritative TaskRecord."""
+    claim = task.claim_control.get("active_claim") or {}
+    return {
+        "task_id": task.task_id,
+        "name": task.name,
+        "group": task.group_name,
+        "phase": task.state["projection"],
+        "reason": task.state.get("reason"),
+        "gpus": task.spec.requested_gpus,
+        "home_machine": task.placement_policy["home_machine"],
+        "queue_scope": task.placement_runtime["queue_scope"],
+        "current_attempt_id": task.attempt_control["current_attempt_id"],
+        "claim_machine": claim.get("machine_name"),
+    }
+
+
 def observation_path(cfg: object) -> Path:
-    """Return the filesystem root for the Task observation projection."""
+    """Return the filesystem root for the Task observation projection state."""
     return shared_paths(cfg.shared_root)["indexes"] / "task-observation"
 
 
@@ -53,10 +80,6 @@ def _observation_lock_path(cfg: object) -> Path:
 
 
 def _project_id(cfg: object) -> str:
-    # Keep layout and observation imports lazy: layout imports the runtime tree
-    # during root initialization, while tasks import this module for writes.
-    from ...layout import project_id
-
     return project_id(cfg.shared_root)
 
 
@@ -85,8 +108,6 @@ def _validate_state(cfg: object, value: object) -> dict[str, Any]:
         or any(type(count) is not int or count < 0 for count in counts.values())
     ):
         raise ValueError("Task observation phase counts are invalid.")
-    # Validate the exact encoded budget here as well as on write. This catches
-    # a state that was replaced between the bounded read and its use.
     require_json_size(value, max_bytes=MAX_STATE_BYTES, record_type="task_observation_state")
     return value
 
@@ -105,10 +126,9 @@ def read_state(cfg: object) -> dict[str, Any] | None:
 
 def _fsync_directory_chain(path: Path, stop: Path) -> None:
     current = path
-    stop = stop.resolve()
     while True:
-        fsync_directory(current)
-        if current.resolve() == stop or current.parent == current:
+        sync_directory_fenced(current)
+        if current == stop or current.parent == current:
             return
         current = current.parent
 
@@ -118,17 +138,25 @@ def write_state(cfg: object, state: dict[str, Any]) -> None:
     value = _validate_state(cfg, state)
     root = observation_path(cfg)
     check_mutation_fence(root)
+    try:
+        metadata = root.lstat()
+    except FileNotFoundError:
+        created = True
+    else:
+        if not stat.S_ISDIR(metadata.st_mode):
+            raise ValueError(f"Task observation root must be a real directory: {root}")
+        created = False
+    state_path = root / "state.json"
+    sync_ancestors = created or not state_path.exists()
     root.mkdir(parents=True, exist_ok=True)
     require_json_size(value, max_bytes=MAX_STATE_BYTES, record_type="task_observation_state")
-    atomic_replace(root / "state.json", value)
-    # atomic_replace fences the leaf directory. Also fence newly-created
-    # observation ancestors so a clean state cannot outrun their directory
-    # entries on a crash.
-    _fsync_directory_chain(root.parent, cfg.shared_root)
+    atomic_replace(state_path, value)
+    if sync_ancestors:
+        _fsync_directory_chain(root.parent, cfg.shared_root)
 
 
 def new_state(cfg: object, *, state: str = "building") -> dict[str, Any]:
-    """Create an in-memory state record for a fresh UUID generation."""
+    """Create an in-memory state record for a fresh UUID generation/epoch."""
     if state not in _STATES:
         raise ValueError("Task observation state must be building, active, or degraded.")
     return {
@@ -143,67 +171,14 @@ def new_state(cfg: object, *, state: str = "building") -> dict[str, Any]:
     }
 
 
-def _new_tree(base: Path, phase: str | None = None, group: str | None = None) -> Any:
-    from .tree import IndexTree
-
-    index_tree = IndexTree
-    if phase is None and group is None:
-        return index_tree(base)
-    return index_tree(base, phase=phase, group=group)
-
-
-def _tree_root(tree: Any) -> Path:
-    root = tree.root_path
-    if not isinstance(root, Path):
-        raise ValueError("Task observation tree did not expose a root path.")
-    return root
-
-
-def _ensure_tree_root(tree: Any) -> None:
-    tree.ensure_root()
-
-
-def _partition_key(phase: str | None, group: str | None) -> str:
-    """Return the tree-owned canonical digest for one partition."""
-    from .tree import partition_key
-
-    return partition_key(phase, group)
-
-
-def _catalog_tree(base: Path) -> Any:
-    return _new_tree(base / "catalog")
-
-
-def recency_tree(base: Path, phase: str) -> IndexTree:
-    """Return the recency partition for one Task phase in a generation."""
-    from .tree import IndexTree
-
-    if phase not in TASK_PHASES:
-        raise ValueError("Task phase is invalid for observation indexing.")
-    return IndexTree(base / "recency", phase=phase, is_recency=True)
-
-
 def initialize_generation(cfg: object, state: dict[str, Any]) -> Path:
-    """Create a generation with an empty catalog and per-phase recency roots."""
+    """Create a fresh task-events epoch directory with an empty initial snapshot."""
     value = _validate_state(cfg, state)
-    root = observation_path(cfg)
-    generations = root / "generations"
-    check_mutation_fence(generations)
-    generations.mkdir(parents=True, exist_ok=True)
-    generation = generations / value["generation"]
-    check_mutation_fence(generation)
-    generation.mkdir(parents=True, exist_ok=True)
-    catalog = _catalog_tree(generation)
-    _ensure_tree_root(catalog)
-    for phase in TASK_PHASES:
-        recency_tree(generation, phase).ensure_root()
-    _fsync_directory_chain(generation / "recency", generation)
-    _fsync_directory_chain(generation, cfg.shared_root)
-    return generation
+    return event_log.initialize_epoch(cfg, value["generation"])
 
 
 def initialize_empty(cfg: object) -> None:
-    """Durably activate an empty projection for a provably new root."""
+    """Durably activate an empty event-log projection for a provably new root."""
     lock_path = _observation_lock_path(cfg)
     with exclusive(lock_path):
         root = observation_path(cfg)
@@ -269,81 +244,8 @@ def _load_previous_task(cfg: object, task_id: str) -> TaskRecord | None:
     return previous
 
 
-def _task_routes(task: TaskRecord | None) -> tuple[tuple[str | None, str | None], ...]:
-    if task is None:
-        return ()
-    task_id = _validate_task_id(task.task_id)
-    if task_id != task.task_id:
-        raise ValueError("Task truth ID is invalid.")
-    phase = task.state.get("projection")
-    group = task.group_name
-    if phase not in TASK_PHASES:
-        raise ValueError("Task phase is invalid for observation indexing.")
-    if group is not None:
-        _validate_task_id(group)
-    routes: list[tuple[str | None, str | None]] = []
-    for route in ((None, None), (phase, None), (None, group), (phase, group)):
-        if route not in routes:
-            routes.append(route)
-    return tuple(routes)
-
-
-def _partition_tree(base: Path, route: tuple[str | None, str | None]) -> Any:
-    return _new_tree(base, phase=route[0], group=route[1])
-
-
-def _candidate_page(tree: Any) -> Any:
-    return tree.candidates(None, max_candidates=1, max_pages=MAX_CANDIDATE_PAGES, max_bytes=MAX_CANDIDATE_BYTES)
-
-
-def _retire_empty_partition(base: Path, tree: Any, catalog: Any, catalog_key: str) -> None:
-    page = _candidate_page(tree)
-    keys = tuple(page.keys)
-    if keys or not page.exhausted:
-        return
-    root = _tree_root(tree)
-    check_mutation_fence(root)
-    root.unlink(missing_ok=True)
-    parent = root.parent
-    if parent != base and parent.exists():
-        check_mutation_fence(parent)
-        parent.rmdir()
-        fsync_directory(parent.parent)
-    catalog.discard(catalog_key)
-    catalog.ensure_root()
-
-
-def _recency_membership(task: TaskRecord | None) -> tuple[str, str] | None:
-    if task is None:
-        return None
-    return task.state["projection"], _recency_key(task.task_id, task.state["phase_changed_at"])
-
-
-def _sync_recency(
-    base: Path,
-    counts: dict[str, int],
-    old_entry: tuple[str, str] | None,
-    new_entry: tuple[str, str] | None,
-) -> None:
-    # A building scan may encounter a Task already published by a writer or
-    # revisited after a cursor reset. Count only actual membership changes.
-    for entry, is_addition in ((old_entry, False), (new_entry, True)):
-        if entry is None:
-            continue
-        phase, key = entry
-        tree = recency_tree(base, phase)
-        if not tree.root_path.exists():
-            raise OSError(f"Task observation recency root is missing for phase {phase!r}.")
-        if is_addition:
-            counts[phase] += tree.add(key)
-        else:
-            counts[phase] -= tree.discard(key)
-            if counts[phase] < 0:
-                raise ValueError(f"Task observation count is inconsistent for phase {phase!r}.")
-
-
 def sync_task(cfg: object, state: dict[str, Any], previous: TaskRecord | None, current: TaskRecord | None) -> None:
-    """Sync Task indexes and update in-memory counts under the observation lock."""
+    """Append one Task observation delta event to the active/building epoch."""
     state = _validate_state(cfg, state)
     if previous is None and current is None:
         return
@@ -353,144 +255,130 @@ def sync_task(cfg: object, state: dict[str, Any], previous: TaskRecord | None, c
         raise ValueError("Previous Task ID does not match the publication path.")
     if current is not None and current.task_id != task_id:
         raise ValueError("Current Task ID does not match the publication path.")
-    old_routes = set(_task_routes(previous))
-    new_routes = set(_task_routes(current))
-    old_recency = _recency_membership(previous)
-    new_recency = _recency_membership(current)
-    if old_routes == new_routes and old_recency == new_recency:
-        return
-
-    base = observation_path(cfg) / "generations" / state["generation"]
-    if not base.is_dir():
-        raise OSError(f"Task observation generation is missing: {base}")
-    catalog = _catalog_tree(base)
-    if not _tree_root(catalog).exists():
-        raise OSError("Task observation catalog root is missing.")
-
-    for route in sorted(old_routes - new_routes, key=str):
-        tree = _partition_tree(base, route)
-        key = _partition_key(route[0], route[1])
-        if catalog.contains(key):
-            if not _tree_root(tree).exists():
-                raise OSError("Task observation partition root is missing.")
-            tree.discard(task_id)
-            _retire_empty_partition(base, tree, catalog, key)
-
-    for route in sorted(new_routes - old_routes, key=str):
-        tree = _partition_tree(base, route)
-        key = _partition_key(route[0], route[1])
-        if catalog.contains(key):
-            if not _tree_root(tree).exists():
-                raise OSError("Task observation partition root is missing.")
-        else:
-            _ensure_tree_root(tree)
-            catalog.add(key)
-        tree.add(task_id)
-
-    counts = dict(state["counts"])
-    if old_recency != new_recency:
-        _sync_recency(base, counts, old_recency, new_recency)
-    _fsync_directory_chain(base, cfg.shared_root)
-    state["counts"] = counts
+    epoch = state["generation"]
+    if not event_log.epoch_dir(cfg, epoch).is_dir():
+        raise OSError(f"Task observation epoch directory is missing: {epoch}")
+    if current is not None:
+        event = event_log.task_to_upsert_event(current)
+    else:
+        event = event_log.task_to_delete_event(task_id, previous, permanent=False)
+    event_log.append_events(cfg, epoch, [event])
 
 
-def _degrade_after_publication(cfg: object, state: dict[str, Any]) -> None:
-    degraded = dict(state)
-    degraded["state"] = "degraded"
-    degraded["dirty"] = True
-    # Keep the normal build cursor (or None). Maintenance owns its shape and
-    # can resume/rebuild it after a publication interruption.
+def _degrade_and_activate_repair(cfg: object, state: dict[str, Any] | None, task_id: str) -> None:
     try:
-        write_state(cfg, degraded)
-    except (OSError, ValueError, TypeError, KeyError, RuntimeError):
-        pass
+        with exclusive(_observation_lock_path(cfg)):
+            try:
+                latest = read_state(cfg)
+            except (OSError, TypeError, ValueError):
+                latest = None
+            base = latest if latest is not None else (state if state is not None else new_state(cfg, state="degraded"))
+            degraded = dict(base)
+            degraded["state"] = "degraded"
+            degraded["dirty"] = True
+            degraded["revision"] = int(degraded.get("revision", 0)) + 1
+            write_state(cfg, degraded)
+            from ..maintenance_outbox import activate_work, prepare_target_work
 
-
-def _prepare_mutation(
-    cfg: object, task_id: str, *, is_save: bool
-) -> tuple[dict[str, Any], bool, TaskRecord | None, dict[str, Any]]:
-    initialize_state = False
-    try:
-        state = read_state(cfg)
-    except (OSError, TypeError, ValueError):
-        state = None
-        state = new_state(cfg, state="degraded")
-        initialize_state = True
-    if state is None:
-        state = new_state(cfg, state="degraded")
-        initialize_state = True
-
-    is_clean = state["state"] in {"active", "building"} and not state["dirty"]
-    previous = _load_previous_task(cfg, task_id) if is_save or is_clean else None
-    from ..maintenance_outbox import prepare_target_work
-
-    descriptor = prepare_target_work(
-        cfg,
-        kind="task_observation",
-        target_id="project",
-        phase="task_publication",
-        cursor={"projection_generation": state["generation"], "task_id": task_id},
-    )
-    if initialize_state:
-        write_state(cfg, state)
-    intent = dict(state)
-    intent["revision"] += 1
-    intent["dirty"] = True
-    write_state(cfg, intent)
-    return intent, is_clean, previous, descriptor
-
-
-def _publish(
-    cfg: object,
-    task_id: str,
-    current: TaskRecord | None,
-    write_truth: Callable[[TaskRecord | None], None],
-) -> None:
-    _validate_task_id(task_id)
-    if current is not None and current.task_id != task_id:
-        raise ValueError("Current Task ID does not match the publication path.")
-    validate_project_format(cfg)
-
-    with exclusive(_observation_lock_path(cfg)):
-        state, is_clean, previous, descriptor = _prepare_mutation(cfg, task_id, is_save=current is not None)
-        # A callback failure leaves the durable dirty intent in place.
-        write_truth(previous)
-        if not is_clean:
-            from ..maintenance_outbox import activate_work
-
-            activate_work(cfg, descriptor)
-            return
-        try:
-            sync_task(cfg, state, previous, current)
-            clean = dict(state)
-            clean["dirty"] = False
-            write_state(cfg, clean)
-            from ..maintenance_outbox import retire_work
-
-            retire_work(
+            descriptor = prepare_target_work(
                 cfg,
                 kind="task_observation",
                 target_id="project",
-                work_generation=descriptor["identity"]["work_generation"],
-                proof={"source": "task_observation_publication", "generation": clean["generation"]},
+                phase="task_publication",
+                cursor={"projection_generation": degraded["generation"], "task_id": task_id},
             )
-        except (OSError, ValueError, TypeError, KeyError, RuntimeError):
-            # Truth is committed. Publication failure must never turn a
-            # successful scheduler mutation into a failed mutation.
-            _degrade_after_publication(cfg, state)
-            from ..maintenance_outbox import activate_work
-
             activate_work(cfg, descriptor)
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+        check_mutation_fence(observation_path(cfg))
+
+
+def _safe_read_state(cfg: object) -> tuple[dict[str, Any] | None, bool]:
+    try:
+        return read_state(cfg), True
+    except (OSError, TypeError, ValueError):
+        return None, False
+
+
+def _append_or_degrade(
+    cfg: object,
+    events: list[dict[str, Any]],
+    *,
+    anchor_task_id: str,
+) -> None:
+    state, readable = _safe_read_state(cfg)
+    if not readable or state is None or state["state"] == "degraded" or state["dirty"]:
+        _degrade_and_activate_repair(cfg, state, anchor_task_id)
+        return
+    epoch = state["generation"]
+    if not event_log.epoch_dir(cfg, epoch).is_dir():
+        _degrade_and_activate_repair(cfg, state, anchor_task_id)
+        return
+    try:
+        event_log.append_events(cfg, epoch, events)
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+        check_mutation_fence(observation_path(cfg))
+        # Truth is committed. Event-log append failure must never turn a
+        # successful scheduler mutation into a failed mutation.
+        _degrade_and_activate_repair(cfg, state, anchor_task_id)
 
 
 def publish_task(cfg: object, task: TaskRecord, write_truth: Callable[[TaskRecord | None], None]) -> None:
-    """Publish Task truth and synchronize its live observation memberships."""
-    _publish(cfg, task.task_id, task, write_truth)
+    """Publish Task truth and append its observation upsert event."""
+    _validate_task_id(task.task_id)
+    validate_project_format(cfg)
+    previous = _load_previous_task(cfg, task.task_id)
+    write_truth(previous)
+    try:
+        event = event_log.task_to_upsert_event(task)
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+        state, _ = _safe_read_state(cfg)
+        _degrade_and_activate_repair(cfg, state, task.task_id)
+        return
+    _append_or_degrade(cfg, [event], anchor_task_id=task.task_id)
 
 
-def delete_task_truth(cfg: object, task_id: str, write_truth: Callable[[], None]) -> None:
-    """Publish durable Task deletion and retire its observation memberships."""
-    _publish(cfg, task_id, None, lambda _previous: write_truth())
+def publish_new_tasks_batch(cfg: object, tasks: list[TaskRecord]) -> None:
+    """Append observation upsert events for a batch of already-persisted new Tasks in one write."""
+    if not tasks:
+        return
+    for task in tasks:
+        _validate_task_id(task.task_id)
+    validate_project_format(cfg)
+    try:
+        events = [event_log.task_to_upsert_event(task) for task in tasks]
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+        state, _ = _safe_read_state(cfg)
+        _degrade_and_activate_repair(cfg, state, tasks[0].task_id)
+        return
+    _append_or_degrade(cfg, events, anchor_task_id=tasks[0].task_id)
+
+
+def delete_task_truth(
+    cfg: object,
+    task_id: str,
+    write_truth: Callable[[], None],
+    *,
+    permanent: bool = False,
+    submission_operation_id: str | None = None,
+) -> None:
+    """Publish durable Task deletion and append its observation delete tombstone."""
+    _validate_task_id(task_id)
+    validate_project_format(cfg)
+    # Read Task truth directly before unlink regardless of observation state.
+    previous = _load_previous_task(cfg, task_id)
+    write_truth()
+    try:
+        event = event_log.task_to_delete_event(
+            task_id,
+            previous,
+            permanent=permanent,
+            submission_operation_id=submission_operation_id,
+        )
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+        state, _ = _safe_read_state(cfg)
+        _degrade_and_activate_repair(cfg, state, task_id)
+        return
+    _append_or_degrade(cfg, [event], anchor_task_id=task_id)
 
 
 def read_candidates(
@@ -500,8 +388,10 @@ def read_candidates(
     after: str | None,
     expected_generation: str | None,
     max_candidates: int,
+    *,
+    name: str | None = None,
 ) -> CandidateRead:
-    """Read one bounded indexed candidate page under a nonblocking fence."""
+    """Read one bounded indexed candidate page from the local SQLite WAL cache."""
     try:
         validate_project_format(cfg)
     except (OSError, TypeError, ValueError) as exc:
@@ -509,40 +399,24 @@ def read_candidates(
     if type(max_candidates) is not int or max_candidates <= 0:
         raise _observation_error("invalid_argument", "max_candidates must be a positive integer.")
 
-    with exclusive(_observation_lock_path(cfg), blocking=False) as acquired:
-        if not acquired:
-            raise _observation_error("index_unavailable", "Task observation publication is in progress.")
-        state = _read_query_state(cfg)
-        _check_generation(state, expected_generation)
-        base = observation_path(cfg) / "generations" / state["generation"]
-        catalog = _catalog_tree(base)
-        catalog_root = _tree_root(catalog)
-        if not catalog_root.exists():
-            raise _observation_error("index_unavailable", "Task observation catalog root is missing.")
-        key = _partition_key(phase, group)
-        try:
-            contains = catalog.contains(key)
-        except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
-            raise _observation_error("index_unavailable", "Task observation catalog is unreadable.", exc) from exc
-        if not contains:
-            return CandidateRead(state["generation"], (), True, state["revision"])
-        tree = _partition_tree(base, (phase, group))
-        if not _tree_root(tree).exists():
-            raise _observation_error("index_unavailable", "Task observation partition root is missing.")
-        try:
-            page = tree.candidates(
-                after,
-                max_candidates=max_candidates,
-                max_pages=MAX_CANDIDATE_PAGES,
-                max_bytes=MAX_CANDIDATE_BYTES,
+    state = _read_query_state(cfg)
+    _check_generation(state, expected_generation)
+    epoch = state["generation"]
+    if not event_log.epoch_dir(cfg, epoch).is_dir():
+        raise _observation_error("index_unavailable", "Task observation epoch directory is missing.")
+    try:
+        with LocalObservationCache(cfg) as cache:
+            watermark = cache.sync(epoch)
+            keys, exhausted = cache.query_candidates(
+                phase=phase,
+                group=group,
+                name=name,
+                after=after,
+                limit=max_candidates,
             )
-            keys = tuple(page.keys)
-            exhausted = page.exhausted
-        except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
-            raise _observation_error("index_unavailable", "Task observation partition is unreadable.", exc) from exc
-        if type(exhausted) is not bool or any(not isinstance(key, str) for key in keys):
-            raise _observation_error("index_unavailable", "Task observation partition returned invalid candidates.")
-        return CandidateRead(state["generation"], keys, exhausted, state["revision"])
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError, sqlite3.Error) as exc:
+        raise _observation_error("index_unavailable", "Task observation cache could not be read.", exc) from exc
+    return CandidateRead(epoch, keys, exhausted, watermark)
 
 
 def read_prefix_candidates(
@@ -553,7 +427,7 @@ def read_prefix_candidates(
     group: str | None = None,
     max_candidates: int = 20,
 ) -> CandidateRead:
-    """Read bounded Task ID prefix matches under a nonblocking observation fence."""
+    """Read bounded Task ID prefix matches from the local SQLite WAL cache."""
     try:
         validate_project_format(cfg)
     except (OSError, TypeError, ValueError) as exc:
@@ -563,39 +437,22 @@ def read_prefix_candidates(
     if type(max_candidates) is not int or max_candidates <= 0:
         raise _observation_error("invalid_argument", "max_candidates must be a positive integer.")
 
-    with exclusive(_observation_lock_path(cfg), blocking=False) as acquired:
-        if not acquired:
-            raise _observation_error("index_unavailable", "Task observation publication is in progress.")
-        state = _read_query_state(cfg)
-        base = observation_path(cfg) / "generations" / state["generation"]
-        catalog = _catalog_tree(base)
-        catalog_root = _tree_root(catalog)
-        if not catalog_root.exists():
-            raise _observation_error("index_unavailable", "Task observation catalog root is missing.")
-        key = _partition_key(phase, group)
-        try:
-            contains = catalog.contains(key)
-        except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
-            raise _observation_error("index_unavailable", "Task observation catalog is unreadable.", exc) from exc
-        if not contains:
-            return CandidateRead(state["generation"], (), True, state["revision"])
-        tree = _partition_tree(base, (phase, group))
-        if not _tree_root(tree).exists():
-            raise _observation_error("index_unavailable", "Task observation partition root is missing.")
-        try:
-            page = tree.prefix_candidates(
+    state = _read_query_state(cfg)
+    epoch = state["generation"]
+    if not event_log.epoch_dir(cfg, epoch).is_dir():
+        raise _observation_error("index_unavailable", "Task observation epoch directory is missing.")
+    try:
+        with LocalObservationCache(cfg) as cache:
+            watermark = cache.sync(epoch)
+            keys, exhausted = cache.query_prefix_candidates(
                 prefix,
-                max_candidates=max_candidates,
-                max_pages=MAX_CANDIDATE_PAGES,
-                max_bytes=MAX_CANDIDATE_BYTES,
+                phase=phase,
+                group=group,
+                limit=max_candidates,
             )
-            keys = tuple(page.keys)
-            exhausted = page.exhausted
-        except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
-            raise _observation_error("index_unavailable", "Task observation partition is unreadable.", exc) from exc
-        if type(exhausted) is not bool or any(not isinstance(item, str) for item in keys):
-            raise _observation_error("index_unavailable", "Task observation partition returned invalid candidates.")
-        return CandidateRead(state["generation"], keys, exhausted, state["revision"])
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError, sqlite3.Error) as exc:
+        raise _observation_error("index_unavailable", "Task observation cache could not be read.", exc) from exc
+    return CandidateRead(epoch, keys, exhausted, watermark)
 
 
 def _read_query_state(cfg: object) -> dict[str, Any]:
@@ -618,19 +475,84 @@ def _check_generation(state: dict[str, Any], expected_generation: str | None) ->
 
 
 def check_read(cfg: object, generation: str, revision: int) -> None:
-    """Verify that a page's projection snapshot remains valid."""
+    """Verify that a page's projection epoch and event-log watermark remain valid."""
     try:
         validate_project_format(cfg)
     except (OSError, TypeError, ValueError) as exc:
         raise _observation_error("index_unavailable", "Task observation schema is unreadable.", exc) from exc
-    with exclusive(_observation_lock_path(cfg), blocking=False) as acquired:
-        if not acquired:
-            raise _observation_error("index_unavailable", "Task observation publication is in progress.")
-        state = _read_query_state(cfg)
-        if state["generation"] != generation:
-            raise _observation_error("cursor_expired", "Task observation cursor generation has expired.")
-        if state["revision"] != revision:
-            raise _observation_error("index_unavailable", "Task observation index changed during the page read.")
+    state = _read_query_state(cfg)
+    if state["generation"] != generation:
+        raise _observation_error("cursor_expired", "Task observation cursor generation has expired.")
+    try:
+        current_watermark = event_log.current_stream_watermark(cfg, generation)
+    except (OSError, ValueError, TypeError) as exc:
+        raise _observation_error("index_unavailable", "Task observation watermark could not be checked.", exc) from exc
+    if current_watermark != revision:
+        raise _observation_error("index_unavailable", "Task observation index changed during the page read.")
+
+
+def upgrade_to_task_events_v1(cfg: object) -> dict[str, Any]:
+    """Perform the owner-approved L2 single-release cutover from IndexTree to task-events-v1.
+
+    Snapshots all live `tasks/*.json` into `indexes/task-events/<epoch>/snapshots/00000001.json`,
+    records `"task-events-v1"` in `schema/version.json` `required_capabilities` (failing closed
+    any unupgraded 1.4.1 writer), activates `indexes/task-observation/state.json`, and deletes
+    `indexes/task-observation/generations/`.
+    """
+    from ..tasks import load_task
+
+    with schema_lock(cfg.shared_root):
+        validate_project_format(cfg)
+        with exclusive(_observation_lock_path(cfg)):
+            tasks_dir = shared_paths(cfg.shared_root)["tasks"]
+            initial_tasks: dict[str, dict[str, Any]] = {}
+            counts = dict.fromkeys(TASK_PHASES, 0)
+            if tasks_dir.is_dir():
+                for entry in sorted(os.scandir(tasks_dir), key=lambda item: item.name):
+                    if not entry.name.endswith(".json"):
+                        continue
+                    tid = entry.name[:-5]
+                    if TASK_ID_PATTERN.fullmatch(tid) is None:
+                        continue
+                    if not entry.is_file(follow_symlinks=False):
+                        continue
+                    task = load_task(cfg, tid)
+                    event = event_log.task_to_upsert_event(task)
+                    event_log.merge_event_into_map(initial_tasks, event)
+                    phase = event["phase"]
+                    if phase in counts:
+                        counts[phase] += 1
+
+            state = new_state(cfg, state="active")
+            state["counts"] = counts
+            epoch = state["generation"]
+            event_log.initialize_epoch(cfg, epoch, initial_tasks=initial_tasks)
+            write_state(cfg, state)
+
+            # Record task-events-v1 in schema/version.json required_capabilities.
+            schema_file = schema_version_path(cfg)
+            schema_doc = read_json(schema_file)
+            schema_body = dict(schema_doc["schema"])
+            caps = list(schema_body.get("required_capabilities", []))
+            if TASK_EVENTS_CAPABILITY not in caps:
+                caps.append(TASK_EVENTS_CAPABILITY)
+            schema_body["required_capabilities"] = caps
+            atomic_replace(schema_file, {**schema_doc, "schema": schema_body})
+
+            # Remove retired IndexTree generations directory.
+            legacy_generations = observation_path(cfg) / "generations"
+            removed_legacy = False
+            if legacy_generations.exists():
+                check_mutation_fence(legacy_generations)
+                shutil.rmtree(legacy_generations)
+                sync_directory_fenced(observation_path(cfg))
+                removed_legacy = True
+
+            return {
+                "generation": epoch,
+                "task_count": len(initial_tasks),
+                "removed_legacy_generations": removed_legacy,
+            }
 
 
 def _observation_error(code: str, message: str, cause: BaseException | None = None) -> Exception:
@@ -644,17 +566,21 @@ def _observation_error(code: str, message: str, cause: BaseException | None = No
 
 __all__ = [
     "CandidateRead",
+    "build_task_view",
     "check_read",
+    "decode_recency_key",
     "delete_task_truth",
     "initialize_empty",
     "initialize_generation",
     "inspect_observation",
     "new_state",
     "observation_path",
+    "publish_new_tasks_batch",
     "publish_task",
     "read_candidates",
     "read_prefix_candidates",
     "read_state",
     "sync_task",
+    "upgrade_to_task_events_v1",
     "write_state",
 ]

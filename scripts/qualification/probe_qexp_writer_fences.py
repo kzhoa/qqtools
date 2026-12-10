@@ -791,7 +791,6 @@ def probe(case: str, root: Path, source: Path) -> dict:
     from qqtools.plugins.qexp.runtime.paths import ready_state_path, shared_paths, task_path
     from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
     from qqtools.plugins.qexp.runtime.tasks import load_task, save_task
-    from qqtools.plugins.qexp.scheduler import authorize_launch, claim_task, run_dispatch_cycle
 
     module = Path(layout.__file__).resolve()
     if not module.is_relative_to(source.resolve()):
@@ -809,6 +808,8 @@ def probe(case: str, root: Path, source: Path) -> dict:
         return probe_registration_boundary(case, cfg, root, module)
     if case == "missing_task_cleanup":
         return probe_missing_task_cleanup(cfg, module)
+    from qqtools.plugins.qexp.scheduler import authorize_launch, claim_task, run_dispatch_cycle
+
     is_live = case in {"live_runner_exit", "live_delayed_registration", "live_erased_evidence"}
     command = [sys.executable, "-c", WORKLOAD, str(root)] if is_live else ["true"]
     task = submit(cfg, command)

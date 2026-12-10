@@ -265,7 +265,7 @@ def inspect_group_authority(cfg: object) -> dict[str, Any]:
 
 def activate_group_authority_locked(cfg: object) -> bool:
     """Verify the built-in Group authority and its ready writer under the schema fence."""
-    from ..layout import validate_project_format
+    from .project_format import validate_project_format
     from .ready.state import assert_ready_writer_compatible
 
     validate_project_format(cfg)

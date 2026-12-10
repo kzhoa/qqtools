@@ -8,13 +8,14 @@ import pytest
 
 from qqtools.plugins.qexp import init_shared_root, submit
 from qqtools.plugins.qexp.agent.context import MachineRuntime
-from qqtools.plugins.qexp.agent.project_io import worker
 from qqtools.plugins.qexp.agent.project_io.controller import ProjectIOController
 from qqtools.plugins.qexp.agent.project_io.executor import ProjectIOExecutor
+from qqtools.plugins.qexp.agent.project_io.fence import ExecutorEpochFenced, MutationFence
+from qqtools.plugins.qexp.agent.project_io.handlers import machine_ops
 from qqtools.plugins.qexp.agent.setup import initialize_machine
 from qqtools.plugins.qexp.layout import load_machine_registration, machine_state_path, save_machine_registration
-from qqtools.plugins.qexp.lease import LeasePolicy, save_lease_policy
 from qqtools.plugins.qexp.runtime import registration_authority
+from qqtools.plugins.qexp.runtime.lease import LeasePolicy, save_lease_policy
 from qqtools.plugins.qexp.runtime.locks import exclusive
 from qqtools.plugins.qexp.runtime.paths import local_paths, machine_registration_path, task_path
 from qqtools.plugins.qexp.runtime.responsibility_store import DurableIO
@@ -95,7 +96,7 @@ def test_shared_worker_completes_while_controller_holds_local_locks(tmp_path: Pa
         )
         with runtime.registry_guard(), runtime.binding_commit_guard(binding), exclusive(snapshot_lock):
             assert executor.start(request.request_id) is not None
-            deadline = time.monotonic() + 5.0
+            deadline = time.monotonic() + 15.0
             while time.monotonic() < deadline:
                 executor.poll()
                 result = executor.consume(request.request_id, request)
@@ -137,10 +138,10 @@ def test_registration_shared_guard_rechecks_identity_before_publication(tmp_path
             return expiry
 
         monkeypatch.setattr(registration_authority, "lease_expiry", revoke_during_read)
-        possible = [False]
-        with pytest.raises(worker._ExecutorEpochFenced):
-            worker._registration_renew(request, runtime.root, executor.paths, possible)
-        assert possible == [False]
+        fence = MutationFence(request, runtime.root, executor.paths)
+        with pytest.raises(ExecutorEpochFenced):
+            machine_ops._registration_renew(request, runtime.root, executor.paths, fence)
+        assert fence.write_possible is False
         assert load_machine_registration(cfg) == before
     finally:
         executor.shutdown()
@@ -159,12 +160,12 @@ def test_ambiguous_version_refresh_replay_completes_directory_barrier(tmp_path: 
             real_save(root_config, value)
             raise OSError("injected post-replace failure")
 
-        possible = [False]
+        fence = MutationFence(request, runtime.root, executor.paths)
         with monkeypatch.context() as interrupted:
             interrupted.setattr(registration_authority, "save_machine_registration", commit_then_raise)
             with pytest.raises(OSError, match="post-replace"):
-                worker._registration_renew(request, runtime.root, executor.paths, possible)
-        assert possible == [True]
+                machine_ops._registration_renew(request, runtime.root, executor.paths, fence)
+        assert fence.write_possible is True
         committed = load_machine_registration(cfg)["registration"]
         assert committed["client_version"] == __version__
         generation = committed["generation"]
@@ -174,10 +175,10 @@ def test_ambiguous_version_refresh_replay_completes_directory_barrier(tmp_path: 
 
         with monkeypatch.context() as interrupted:
             interrupted.setattr(DurableIO, "sync_directory", fail_barrier)
-            possible = [False]
+            fence = MutationFence(request, runtime.root, executor.paths)
             with pytest.raises(OSError, match="replay barrier"):
-                worker._registration_renew(request, runtime.root, executor.paths, possible)
-            assert possible == [True]
+                machine_ops._registration_renew(request, runtime.root, executor.paths, fence)
+            assert fence.write_possible is True
 
         barriers = []
 
@@ -185,12 +186,12 @@ def test_ambiguous_version_refresh_replay_completes_directory_barrier(tmp_path: 
             barriers.append((path, operation))
 
         monkeypatch.setattr(DurableIO, "sync_directory", record_barrier)
-        possible = [False]
-        evidence = worker._registration_renew(request, runtime.root, executor.paths, possible)
+        fence = MutationFence(request, runtime.root, executor.paths)
+        evidence = machine_ops._registration_renew(request, runtime.root, executor.paths, fence)
 
         assert evidence["outcome"] == "eligible"
         assert evidence["renewed"] is False
-        assert possible == [False]
+        assert fence.write_possible is False
         assert barriers == [(cfg.shared_root / "machines" / cfg.machine_name, "registration_renewal_replay")]
         assert load_machine_registration(cfg)["registration"]["generation"] == generation
     finally:

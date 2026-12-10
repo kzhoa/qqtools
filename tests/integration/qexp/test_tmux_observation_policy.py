@@ -13,9 +13,10 @@ from qqtools.plugins.qexp.observer import inspect_task
 from qqtools.plugins.qexp.runtime.paths import group_path, submission_path, task_path
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
 from qqtools.plugins.qexp.runtime.submission import IdempotencyConflict
-from qqtools.plugins.qexp.scheduler import claim_task, fail_attempt
+from qqtools.plugins.qexp.scheduling.offline_authority import fail_attempt
 from qqtools.plugins.qexp.task_observation import resolve_task_tmux_observation
 from qqtools.plugins.qexp.tmux_policy import set_tmux_policy
+from tests.helpers.qexp.scheduling import claim_task
 
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
 

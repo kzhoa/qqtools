@@ -283,7 +283,7 @@ TMP_ROOT = TEST_TMP_BASE / f"qqtools-pytest-{os.getpid()}-{uuid.uuid4().hex[:8]}
 @pytest.fixture
 def qexp_healthy_clock(monkeypatch):
     """Provide the bounded-clock deployment prerequisite to qexp tests."""
-    from qqtools.plugins.qexp.lease import ClockCapability, ClockObservation
+    from qqtools.plugins.qexp.infrastructure.clock import ClockCapability, ClockObservation
 
     observation = ClockObservation(
         "test-observation",
@@ -299,14 +299,16 @@ def qexp_healthy_clock(monkeypatch):
     capability = ClockCapability("healthy", "healthy", observation, ("chrony",))
     # Patch each imported binding: collection order must not select the host clock.
     for module in (
-        "lease",
-        "scheduler",
+        "runtime.lease",
+        "scheduling.project_io_transitions",
+        "scheduling.offline_authority",
         "runtime.attempt_recovery",
         "runtime.submission_plan",
         "runtime.availability.transitions",
         "doctor",
     ):
         monkeypatch.setattr(f"qqtools.plugins.qexp.{module}.clock_capability", lambda *_args: capability)
+    monkeypatch.setattr("tests.helpers.qexp.scheduling.clock_capability", lambda *_args: capability)
 
 
 @pytest.fixture

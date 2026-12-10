@@ -264,7 +264,8 @@ def _drain_group_locators(cfg, name):
 def test_terminal_members_settle_across_slices_and_retry_restores_group(tmp_path, monkeypatch):
     from qqtools.plugins.qexp.commands.task import retry
     from qqtools.plugins.qexp.runtime.group_discovery.coverage import GroupCoverage
-    from qqtools.plugins.qexp.scheduler import cancel_task, claim_task, fail_attempt
+    from qqtools.plugins.qexp.scheduling.offline_authority import cancel_task, fail_attempt
+    from tests.helpers.qexp.scheduling import claim_task
     from tests.helpers.qexp_discovery import isolated_group
     from tests.integration.qexp.test_group_service_quiescence import activate
 
@@ -281,9 +282,9 @@ def test_terminal_members_settle_across_slices_and_retry_restores_group(tmp_path
     attempt = claim_task(cfg, failed.task_id, [0])
     assert fail_attempt(cfg, failed.task_id, attempt.attempt_id, attempt.current_fencing_token, "qualification")
     from qqtools.plugins.qexp.lifecycle import TerminalTransition, commit_terminal_transition_locked
+    from qqtools.plugins.qexp.runtime.authority_lock import authority_locks
     from qqtools.plugins.qexp.runtime.paths import attempt_path, shared_log_path
     from qqtools.plugins.qexp.runtime.tasks import load_task
-    from qqtools.plugins.qexp.scheduler import authority_locks
 
     success = submitted[1]
     attempt = claim_task(cfg, success.task_id, [0])
@@ -333,18 +334,19 @@ def test_cross_machine_cancel_watermark_orders_contending_appends(cfg, tmp_path,
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
 
-    from qqtools.plugins.qexp import scheduler
     from qqtools.plugins.qexp.commands import group as controls
     from qqtools.plugins.qexp.runtime import group_activity
     from qqtools.plugins.qexp.runtime.store import atomic_replace
     from qqtools.plugins.qexp.runtime.tasks import load_task
+    from qqtools.plugins.qexp.scheduling import offline_authority
+    from tests.helpers.qexp.scheduling import authorize_launch, claim_task
     from tests.integration.qexp.test_scheduling_recovery_regressions import ProcessEvidence
 
     other = init_shared_root(cfg.shared_root, "g2", runtime_root=tmp_path / "second")
     create_group(cfg, "race", workers=["g1", "g2"])
     running = submit(cfg, ["true"], group="race")
-    attempt = scheduler.claim_task(cfg, running.task_id, [0])
-    assert scheduler.authorize_launch(cfg, running.task_id, attempt.attempt_id, attempt.current_fencing_token)
+    attempt = claim_task(cfg, running.task_id, [0])
+    assert authorize_launch(cfg, running.task_id, attempt.attempt_id, attempt.current_fencing_token)
     atomic_replace(
         cfg.runtime_root / "processes" / f"{attempt.attempt_id}.json",
         {
@@ -405,11 +407,11 @@ def test_cross_machine_cancel_watermark_orders_contending_appends(cfg, tmp_path,
     if append_first:
         assert load_task(other, member.task_id).state["projection"] == "cancelled"
     else:
-        assert scheduler.claim_task(other, member.task_id, [0])
+        assert claim_task(other, member.task_id, [0])
     if terminate:
         assert running.task_id in operation["pending_machine_acknowledgements"]["g1"]
-        monkeypatch.setattr(scheduler, "inspect_group_identity", lambda *_: ProcessEvidence(state="absent"))
-        scheduler.reconcile_running_tasks(cfg)
+        monkeypatch.setattr(offline_authority, "inspect_group_identity", lambda *_: ProcessEvidence(state="absent"))
+        offline_authority.reconcile_running_tasks(cfg)
         for _ in range(32):
             controls.reconcile_group_cancel_operations(cfg, "race")
             completed = show_group(cfg, "race")["cancellation_operation"]

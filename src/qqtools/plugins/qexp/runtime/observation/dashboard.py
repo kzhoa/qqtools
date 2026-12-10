@@ -2,21 +2,21 @@
 
 from __future__ import annotations
 
+import sqlite3
 from dataclasses import dataclass, field
 from heapq import merge
 from itertools import chain, islice
-from pathlib import Path
 from typing import Any, NamedTuple
 
 from ...config_types import RootConfig
 from ...models import PHASE_BLOCKED, PHASE_FAILED, PHASE_QUEUED, PHASE_RUNNING, TERMINAL_PHASES
-from ..locks import exclusive
 from ..records import TaskRecord
 from ..tasks import load_task
-from . import projection
+from . import event_log, projection
+from .local_cache import LocalObservationCache
 
 _ACTIVE_PHASES = (PHASE_RUNNING, PHASE_QUEUED, PHASE_BLOCKED)
-_INDEX_READ_ERRORS = (OSError, ValueError, TypeError, KeyError, RuntimeError, RecursionError)
+_INDEX_READ_ERRORS = (OSError, ValueError, TypeError, KeyError, RuntimeError, RecursionError, sqlite3.Error)
 _TASK_READ_ERRORS = (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError)
 
 
@@ -52,29 +52,19 @@ class _Snapshot:
         return selected
 
 
-def _read_phase(base: Path, phase: str, size: int) -> tuple[_Candidate, ...]:
+def _read_phase(cache: LocalObservationCache, phase: str, size: int) -> tuple[_Candidate, ...]:
     if not size:
         return ()
-    tree = projection.recency_tree(base, phase)
-    if not tree.root_path.exists():
-        raise ValueError("Task observation recency partition is missing.")
-    page = tree.candidates(
-        None,
-        max_candidates=size,
-        max_pages=projection.MAX_CANDIDATE_PAGES,
-        max_bytes=projection.MAX_CANDIDATE_BYTES,
-    )
-    if not page.keys or (page.exhausted and len(page.keys) != size):
-        raise ValueError("Task observation recency partition disagrees with its phase count.")
+    rows, _exhausted = cache.query_recency_candidates((phase,), limit=size)
     candidates = []
-    for key in page.keys:
-        phase_changed_at, task_id = projection.decode_recency_key(key)
-        candidates.append(_Candidate(key, task_id, phase, phase_changed_at))
+    for task_id, row_phase, phase_changed_at in rows:
+        key = projection._recency_key(task_id, phase_changed_at)
+        candidates.append(_Candidate(key, task_id, row_phase, phase_changed_at))
     return tuple(candidates)
 
 
 def _read_samples(
-    base: Path,
+    cache: LocalObservationCache,
     counts: dict[str, int],
     reads_left: int,
     limits: _SampleSizes,
@@ -82,7 +72,7 @@ def _read_samples(
     active: list[_Candidate] = []
     for phase in _ACTIVE_PHASES:
         size = min(counts[phase], min(reads_left, limits.active) - len(active))
-        candidates = _read_phase(base, phase, size)
+        candidates = _read_phase(cache, phase, size)
         active.extend(candidates)
         if len(candidates) < size:
             break
@@ -90,7 +80,7 @@ def _read_samples(
     reads_left -= len(active)
     failed_size = min(counts[PHASE_FAILED], reads_left, limits.failed)
     terminal_size = min(reads_left, limits.terminal)
-    failed_keys = _read_phase(base, PHASE_FAILED, min(counts[PHASE_FAILED], max(failed_size, terminal_size)))
+    failed_keys = _read_phase(cache, PHASE_FAILED, min(counts[PHASE_FAILED], max(failed_size, terminal_size)))
     # With no active work, the dashboard shows the newest terminal Tasks.
     # Reserve their reads before filling the independent failed sample.
     failed = failed_keys[:failed_size] if active else ()
@@ -98,21 +88,13 @@ def _read_samples(
     reads_left -= len(failed)
 
     terminal_partitions = []
-    cutoffs = []
     for phase in TERMINAL_PHASES:
         size = min(counts[phase], terminal_size)
-        candidates = failed_keys[:size] if phase == PHASE_FAILED else _read_phase(base, phase, size)
+        candidates = failed_keys[:size] if phase == PHASE_FAILED else _read_phase(cache, phase, size)
         terminal_partitions.append(candidates)
-        if len(candidates) < size:
-            # The tree's I/O cap shortened this partition. The merge is
-            # authoritative only through its last available key.
-            cutoffs.append(candidates[-1].key)
-    cutoff = min(cutoffs, default=None)
 
     terminal = []
     for candidate in islice(merge(*terminal_partitions, key=lambda candidate: candidate.key), terminal_size):
-        if cutoff is not None and candidate.key > cutoff:
-            break
         if candidate.task_id not in failed_ids:
             if not reads_left:
                 break
@@ -139,24 +121,22 @@ def _read_snapshot(
     state = None
     try:
         projection.validate_project_format(cfg)
-
-        with exclusive(projection._observation_lock_path(cfg), blocking=False) as acquired:
-            if not acquired:
-                return _Snapshot("degraded"), {}
-            state = projection.read_state(cfg)
-            if state is None:
-                return _Snapshot("absent"), {}
-            generation, revision = state["generation"], state["revision"]
-            if state["state"] != "active":
-                return _Snapshot(state["state"], generation, revision), {}
-            if state["dirty"]:
-                return _Snapshot("degraded", generation, revision), {}
-            base = projection.observation_path(cfg) / "generations" / generation
-            if not base.is_dir():
-                return _Snapshot("degraded", generation, revision), {}
-            active, failed, terminal = _read_samples(base, state["counts"], reads_left, limits)
-            snapshot = _Snapshot("active", generation, revision, state["counts"], active, failed, terminal)
-            return snapshot, snapshot.candidates()
+        state = projection.read_state(cfg)
+        if state is None:
+            return _Snapshot("absent"), {}
+        generation = state["generation"]
+        if state["state"] != "active":
+            return _Snapshot(state["state"], generation, state["revision"]), {}
+        if state["dirty"]:
+            return _Snapshot("degraded", generation, state["revision"]), {}
+        if not event_log.epoch_dir(cfg, generation).is_dir():
+            return _Snapshot("degraded", generation, state["revision"]), {}
+        with LocalObservationCache(cfg) as cache:
+            watermark = cache.sync(generation)
+            counts = cache.phase_counts()
+            active, failed, terminal = _read_samples(cache, counts, reads_left, limits)
+        snapshot = _Snapshot("active", generation, watermark, counts, active, failed, terminal)
+        return snapshot, snapshot.candidates()
     except _INDEX_READ_ERRORS:
         return _Snapshot("degraded", state["generation"] if state else None, state["revision"] if state else None), {}
 
@@ -178,7 +158,6 @@ def _unavailable_enrichment(reason: str) -> dict[str, Any]:
 
 
 def _hydrate(cfg: RootConfig, candidates: dict[str, _Candidate]) -> dict[str, dict[str, Any]]:
-    from ...observer import _task_view
     from ...task_list_observation import enrich_dashboard_rows
 
     hydrated = {}
@@ -189,7 +168,7 @@ def _hydrate(cfg: RootConfig, candidates: dict[str, _Candidate]) -> dict[str, di
             task = load_task(cfg, task_id)
             if task.task_id != task_id:
                 raise ValueError("Task truth ID does not match its indexed key.")
-            view = _task_view(task)
+            view = projection.build_task_view(task)
         except _TASK_READ_ERRORS:
             hydrated[task_id] = _unavailable_enrichment("read_failed")
             continue
@@ -212,14 +191,11 @@ def _hydrate(cfg: RootConfig, candidates: dict[str, _Candidate]) -> dict[str, di
 def _same_revision(cfg: RootConfig, snapshot: _Snapshot) -> bool:
     try:
         state = projection.read_state(cfg)
+        if state is None or state["state"] != "active" or state["dirty"] or state["generation"] != snapshot.generation:
+            return False
+        return event_log.current_stream_watermark(cfg, snapshot.generation) == snapshot.revision
     except _INDEX_READ_ERRORS:
         return False
-    return (
-        state is not None
-        and state["state"] == "active"
-        and not state["dirty"]
-        and (state["generation"], state["revision"]) == (snapshot.generation, snapshot.revision)
-    )
 
 
 def _dashboard_result(

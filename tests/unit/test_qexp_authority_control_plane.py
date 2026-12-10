@@ -8,8 +8,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from qqtools.plugins.qexp.agent import control_plane
+from qqtools.plugins.qexp.agent import control_plane, helpers
 from qqtools.plugins.qexp.agent.deadlines import advance_deadline
+from qqtools.plugins.qexp.agent.project_io.controller import ProjectIOController
 
 
 class FakeClock:
@@ -72,10 +73,21 @@ def plane_factory(monkeypatch, tmp_path):
                 assert heartbeat_interval_seconds == interval
                 return tuple(bindings), heartbeat_interval_seconds * 2
 
+        class FakeController(ProjectIOController):
+            def __init__(self):
+                pass
+
+            def machine_snapshot_health_view(self, *, limit: int = 8):
+                return {"total": 0, "omitted_count": 0, "items": []}
+
+            def registration_renewal_health_view(self, *, limit: int = 8):
+                return {"total": 0, "omitted_count": 0, "items": []}
+
         runtime = SimpleNamespace(
             root=tmp_path / "machine",
             instance_id="runtime-instance",
             working_set=WorkingSet(),
+            project_io_controller=FakeController(),
             load_registry_snapshot=lambda: (1, tuple(bindings)),
             registration_status=lambda binding: {"state": "eligible"},
             binding_write_eligible=lambda binding, **kwargs: True,
@@ -101,53 +113,7 @@ def plane_factory(monkeypatch, tmp_path):
         runtime.registration_renewal_intent = lambda: runtime._registration_renewal_intent
         runtime.complete_registration_renewal_intent = complete_registration_renewal_intent
 
-        class Supervisor:
-            renewal_interval_seconds = 0.25
-            work_snapshot = {"startup_complete": True}
-
-            def close(self):
-                pass
-
-            def cancel_pending_control(self):
-                self.recovery_cancelled = True
-
-            def __init__(self, cfg, **kwargs):
-                self.cfg = cfg
-                self.work_limit = kwargs.get("work_limit")
-                created.append(self)
-
-            def recover_startup(self):
-                calls.append((self.cfg.runtime_root.name, "startup"))
-
-            def tick(self):
-                calls.append((self.cfg.runtime_root.name, "tick"))
-
-            def reconcile_local_exit_evidence(self, **kwargs):
-                calls.append((self.cfg.runtime_root.name, "local_exit"))
-
-        class Reconciler:
-            def __init__(self, runtime_root, **_kwargs):
-                self.runtime_root = Path(runtime_root)
-
-            def reconcile(self, **_kwargs):
-                calls.append((self.runtime_root.name, "local_exit"))
-
-            def close(self):
-                pass
-
         monkeypatch.setattr(control_plane, "time", SimpleNamespace(monotonic=clock.monotonic))
-        monkeypatch.setattr(
-            control_plane,
-            "load_lease_policy",
-            lambda cfg: SimpleNamespace(ttl_seconds=120, renew_interval_seconds=10),
-        )
-        monkeypatch.setattr(control_plane, "_AuthoritySupervisor", Supervisor)
-        monkeypatch.setattr(control_plane, "LocalExitReconciler", Reconciler)
-        monkeypatch.setattr(
-            control_plane._helpers,
-            "_binding_config",
-            lambda runtime, binding: SimpleNamespace(runtime_root=tmp_path / binding.project_id),
-        )
         plane = control_plane._MachineControlPlane(
             runtime,
             instance_id="test-instance",
@@ -155,8 +121,8 @@ def plane_factory(monkeypatch, tmp_path):
             started_at="2026-09-17T00:00:00+00:00",
             available_gpus=[],
         )
+        runtime.authority_ready_generations = {name: "generation-1" for name in project_ids}
         monkeypatch.setattr(plane, "_supervised_bindings", lambda: bindings)
-        monkeypatch.setattr(plane, "_reserved_gpu_ids", lambda: set())
         return SimpleNamespace(
             plane=plane, bindings=bindings, runtime=runtime, calls=calls, created=created, clock=clock
         )
@@ -268,21 +234,25 @@ def test_heartbeat_uses_same_overrun_arithmetic(plane_factory):
     assert case.clock.waits == pytest.approx([0.15, 0.15])
 
 
-def test_each_project_leads_once_and_inventory_check_is_eliminated(plane_factory, monkeypatch):
+def test_run_authority_cycle_requires_project_io_controller(plane_factory):
     case = plane_factory()
+    case.runtime.project_io_controller = None
+    with pytest.raises(RuntimeError, match="ProjectIOController"):
+        case.plane._run_authority_cycle()
 
-    def forbidden_inventory_scan(*args):
-        raise AssertionError("eligible binding must not perform the discarded inventory query")
 
-    monkeypatch.setattr(case.plane, "_has_local_process", forbidden_inventory_scan)
+def test_each_project_leads_once_without_legacy_supervisors(plane_factory):
+    case = plane_factory()
+    assert not hasattr(case.plane, "_supervisors")
     orders = []
     for _ in range(3):
         case.plane._run_authority_cycle()
         orders.append([item["project_id"] for item in case.plane._authority_snapshot["projects"]])
     assert orders == [["a", "b", "c"], ["b", "c", "a"], ["c", "a", "b"]]
-    assert len(case.created) == 3
-    assert sum(action == "tick" for _, action in case.calls) == 9
-    assert all(item["eligibility_inventory_checks"] == 0 for item in case.plane._authority_snapshot["projects"])
+    assert all(
+        item["observation_status"] == "dispatch_owner" and item["ready"] is True
+        for item in case.plane._authority_snapshot["projects"]
+    )
 
 
 def test_rotation_survives_removal_empty_registry_and_new_binding(plane_factory):
@@ -290,98 +260,21 @@ def test_rotation_survives_removal_empty_registry_and_new_binding(plane_factory)
     case.plane._run_authority_cycle()
     case.bindings[:] = [case.bindings[0], case.bindings[2]]
     case.plane._run_authority_cycle()
-    assert set(case.plane._supervisors) == {"a", "c"}
-    assert set(case.plane._supervisor_generations) == {"a", "c"}
+    assert [item["project_id"] for item in case.plane._authority_snapshot["projects"]] == ["a", "c"]
     added = copy.copy(case.bindings[0])
     added.project_id = "new"
     case.bindings.clear()
     case.plane._run_authority_cycle()
     assert case.plane._next_authority_project is None
-    assert case.plane._supervisors == {}
     case.bindings.append(added)
     case.plane._run_authority_cycle()
     assert [item["project_id"] for item in case.plane._authority_snapshot["projects"]] == ["new"]
-
-
-def test_generation_change_reconstructs_supervisor(plane_factory):
-    case = plane_factory(project_ids=("a",))
-    case.plane._run_authority_cycle()
-    first = case.plane._supervisors["a"]
-    case.bindings[0].registration_generation = "generation-2"
-    case.plane._run_authority_cycle()
-    assert case.plane._supervisors["a"] is not first
-    assert case.plane._supervisor_generations["a"] == "generation-2"
-    assert case.calls == [("a", "startup"), ("a", "tick"), ("a", "startup"), ("a", "tick")]
-
-
-@pytest.mark.parametrize(("has_process", "reactivated"), [(False, False), (True, False), (True, True)])
-def test_ineligible_binding_retains_local_process_and_reactivation_checks(
-    plane_factory, monkeypatch, has_process, reactivated
-):
-    case = plane_factory(project_ids=("a",))
-    case.runtime.binding_write_eligible = lambda binding, **kwargs: False
-    case.runtime.reactivate_binding = lambda binding: reactivated
-    scans = []
-
-    def inventory(path):
-        scans.append(path)
-        return [Path("process.json")] if has_process else []
-
-    monkeypatch.setattr(case.plane, "_has_local_process", lambda binding, cfg: bool(inventory(cfg.runtime_root)))
-    case.plane._run_authority_cycle()
-    assert len(scans) == 1
-    assert (("a", "tick") in case.calls) is (has_process and reactivated)
-    assert (("a", "startup") in case.calls) is has_process
-    assert (("a", "local_exit") in case.calls) is (not has_process or not reactivated)
-    assert case.plane._authority_snapshot["projects"][0]["eligibility_inventory_checks"] == 1
-
-
-@pytest.mark.parametrize("error_type", [OSError, RuntimeError, ValueError])
-def test_one_project_failure_does_not_skip_remaining_projects(plane_factory, monkeypatch, error_type):
-    case = plane_factory()
-    original = control_plane._helpers._binding_config
-
-    def config(runtime, binding):
-        if binding.project_id == "a":
-            case.clock.now += 0.5
-            raise error_type("injected")
-        return original(runtime, binding)
-
-    monkeypatch.setattr(control_plane._helpers, "_binding_config", config)
-    case.plane._run_authority_cycle()
-    assert ("b", "tick") in case.calls and ("c", "tick") in case.calls
-    sample = case.plane._authority_snapshot["projects"][0]
-    assert sample["error_type"] == error_type.__name__
-    assert sample["phase_seconds"]["configuration"] == pytest.approx(0.5)
-    if error_type is OSError:
-        assert ("a", "local_exit") in case.calls
-        assert sample["local_reconciliation"] == "returned"
-
-
-def test_failed_local_reconciliation_keeps_supervising_other_projects(plane_factory, monkeypatch):
-    case = plane_factory()
-    original = control_plane._helpers._binding_config
-
-    def config(runtime, binding):
-        if binding.project_id == "a":
-            raise OSError("shared store unavailable")
-        return original(runtime, binding)
-
-    def unavailable(self, **kwargs):
-        raise OSError("local evidence unavailable")
-
-    monkeypatch.setattr(control_plane._helpers, "_binding_config", config)
-    monkeypatch.setattr(control_plane.LocalExitReconciler, "reconcile", unavailable)
-    case.plane._run_authority_cycle()
-    assert case.plane._authority_snapshot["projects"][0]["local_reconciliation"] == "unavailable"
-    assert ("b", "tick") in case.calls and ("c", "tick") in case.calls
 
 
 def test_unavailable_registry_is_unknown_not_an_empty_success(plane_factory, monkeypatch):
     case = plane_factory()
     case.plane._run_authority_cycle()
     assert case.runtime.authority_ready_generations
-    existing = dict(case.plane._supervisors)
 
     def unavailable():
         raise OSError("registry unavailable")
@@ -391,18 +284,7 @@ def test_unavailable_registry_is_unknown_not_an_empty_success(plane_factory, mon
     sample = case.plane._authority_snapshot
     assert sample["observation_status"] == "registry_unavailable"
     assert sample["project_count"] is None
-    assert case.plane._supervisors == existing
     assert not case.runtime.authority_ready_generations
-
-
-def test_reservation_release_still_wakes_dispatch(plane_factory, monkeypatch):
-    case = plane_factory(project_ids=())
-    values = iter([{1, 2}, {1}])
-    wakeups = []
-    monkeypatch.setattr(case.plane, "_reserved_gpu_ids", lambda: next(values))
-    case.plane._scheduler_wakeup = SimpleNamespace(set=lambda: wakeups.append(True))
-    case.plane._run_authority_cycle()
-    assert wakeups == [True]
 
 
 def test_completed_snapshots_are_not_mutated_by_later_cycles(plane_factory):
@@ -456,36 +338,6 @@ def test_diagnostics_publish_even_when_shared_heartbeat_registry_is_unreadable(p
     assert writes == [case.runtime.root / "authority_control_plane.json"]
 
 
-@pytest.mark.parametrize("project_count", [1, 4, 16])
-def test_registry_size_does_not_drop_a_project(plane_factory, project_count):
-    names = tuple(f"project-{index}" for index in range(project_count))
-    case = plane_factory(project_ids=names)
-    for _ in range(2):
-        case.plane._run_authority_cycle()
-        observed = case.plane._authority_snapshot["projects"]
-        assert len(observed) == project_count
-        assert {item["project_id"] for item in observed} == set(names)
-    assert sum(action == "tick" for _, action in case.calls) == 2 * project_count
-
-
-def test_eligibility_is_rechecked_for_a_cached_supervisor(plane_factory, monkeypatch):
-    case = plane_factory(project_ids=("a",))
-    eligibility = iter([True, False])
-    checks = []
-
-    def eligible(binding, *, renew):
-        checks.append((binding.project_id, renew))
-        return next(eligibility)
-
-    case.runtime.binding_write_eligible = eligible
-    monkeypatch.setattr(case.plane, "_has_local_process", lambda *args: False)
-    case.plane._run_authority_cycle()
-    case.plane._run_authority_cycle()
-    assert checks == [("a", True), ("a", True)]
-    assert case.calls == [("a", "startup"), ("a", "tick"), ("a", "local_exit")]
-    assert case.plane._authority_snapshot["projects"][0]["observation_status"] == "ineligible_no_local_process"
-
-
 @pytest.mark.parametrize("heartbeat_fails", [False, True])
 def test_heartbeat_publication_precedes_optional_diagnostics(plane_factory, monkeypatch, heartbeat_fails):
     case = plane_factory(project_ids=())
@@ -506,21 +358,6 @@ def test_heartbeat_publication_precedes_optional_diagnostics(plane_factory, monk
     assert order == ["heartbeat", "diagnostics"]
 
 
-def test_large_registry_limits_shared_work_and_reaches_every_project(plane_factory):
-    case = plane_factory(project_ids=tuple(f"p-{index}" for index in range(35)))
-    statuses = []
-    case.runtime.registration_status = lambda binding: statuses.append(binding.project_id) or {"state": "eligible"}
-    visited = set()
-    for _ in range(3):
-        before = len(statuses)
-        case.plane._run_authority_cycle()
-        assert len(statuses) - before <= 16
-        projects = case.plane._authority_snapshot["projects"]
-        assert len(projects) <= 16
-        visited.update(item["project_id"] for item in projects)
-    assert visited == {binding.project_id for binding in case.bindings}
-
-
 def test_registry_discovery_never_reads_shared_status(plane_factory):
     case = plane_factory()
     case.runtime.load_registry_snapshot = lambda: (1, tuple(case.bindings))
@@ -530,74 +367,6 @@ def test_registry_discovery_never_reads_shared_status(plane_factory):
 
     case.runtime.registration_status = shared_read
     assert control_plane._MachineControlPlane._supervised_bindings(case.plane) == case.bindings
-
-
-def test_startup_admission_tracks_successful_recovery_and_generation(plane_factory, monkeypatch):
-    case = plane_factory(project_ids=("a",))
-    monkeypatch.setattr(control_plane._AuthoritySupervisor, "work_snapshot", {"startup_complete": False})
-    case.plane._run_authority_cycle()
-    assert case.runtime.authority_ready_generations == {}
-    assert case.plane._supervisors["a"].work_limit == 256
-    case.plane._supervisors["a"].work_snapshot = {"startup_complete": True}
-    case.plane._run_authority_cycle()
-    assert case.runtime.authority_ready_generations == {"a": "generation-1"}
-    assert case.plane._supervisors["a"].work_limit == 64
-    case.plane._run_authority_cycle()
-    assert case.plane._authority_snapshot["projects"][0]["step_limit"] == 64
-    case.bindings[0].registration_generation = "generation-2"
-    case.plane._run_authority_cycle()
-    assert case.runtime.authority_ready_generations == {}
-    assert case.plane._supervisors["a"].work_limit == 256
-
-
-def test_project_service_gaps_include_failed_storage_and_reset_on_generation(plane_factory):
-    case = plane_factory(("a", "b"))
-    case.plane._run_authority_cycle()
-    assert all(project["service_gap_seconds"] is None for project in case.plane._authority_snapshot["projects"])
-    case.clock.now = 2.0
-
-    def unavailable(binding):
-        case.clock.now += 3.0
-        raise OSError("returning storage failure")
-
-    case.runtime.registration_status = unavailable
-    case.plane._run_authority_cycle()
-    projects = {project["project_id"]: project for project in case.plane._authority_snapshot["projects"]}
-    assert projects["b"]["service_gap_seconds"] == 2.0
-    assert projects["a"]["service_gap_seconds"] == 5.0
-    assert projects["a"]["maximum_service_gap_seconds"] == 5.0
-    assert projects["a"]["observation_status"] == "storage_error"
-    case.runtime.registration_status = lambda binding: {"state": "eligible"}
-    case.bindings[0].registration_generation = "generation-2"
-    case.plane._run_authority_cycle()
-    projects = {project["project_id"]: project for project in case.plane._authority_snapshot["projects"]}
-    assert projects["a"]["registration_generation"] == "generation-2"
-    assert projects["a"]["service_gap_seconds"] is None
-    assert projects["a"]["maximum_service_gap_seconds"] == 0.0
-    assert projects["b"]["service_gap_seconds"] == 6.0
-    assert projects["b"]["maximum_service_gap_seconds"] == 6.0
-    case.bindings.clear()
-    case.plane._run_authority_cycle()
-    assert case.plane._project_service_times == {}
-
-
-def test_eligibility_diagnostics_are_exposed_per_project(plane_factory):
-    from qqtools.plugins.qexp.runtime.work_budget import diagnostic_increment, diagnostic_observe_ns
-
-    case = plane_factory(("a", "b"))
-
-    def renew(binding, **_kwargs):
-        diagnostic_increment("registration.renewal")
-        diagnostic_observe_ns("registration.renewal_lateness", 10 if binding.project_id == "a" else 20)
-        return True
-
-    case.runtime.binding_write_eligible = renew
-    case.plane._run_authority_cycle()
-    projects = {project["project_id"]: project for project in case.plane._authority_snapshot["projects"]}
-    for project_id, expected in (("a", 10), ("b", 20)):
-        diagnostics = projects[project_id]["eligibility_operations"]
-        assert diagnostics["counters"]["registration.renewal"] == 1
-        assert diagnostics["timings"]["registration.renewal_lateness"]["maximum_ns"] == expected
 
 
 def test_heartbeat_queues_snapshot_without_resident_project_io(plane_factory, monkeypatch):
@@ -615,7 +384,7 @@ def test_heartbeat_queues_snapshot_without_resident_project_io(plane_factory, mo
         AssertionError("resident eligibility must be isolated")
     )
     monkeypatch.setattr(
-        control_plane._helpers,
+        helpers,
         "_binding_config",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("resident config must be isolated")),
     )
@@ -676,73 +445,3 @@ def test_heartbeat_does_not_advance_dormant_renewal_batch_until_completion(plane
     assert case.runtime.complete_registration_renewal_intent(retained)
     case.plane._publish_heartbeat()
     assert len(case.runtime.registration_renewal_intents) == 2
-
-
-@pytest.mark.parametrize("failure", ["configuration", "eligibility", "registry"])
-def test_unserviced_binding_releases_pending_recovery(plane_factory, monkeypatch, failure):
-    case = plane_factory(project_ids=("a",))
-    case.plane._run_authority_cycle()
-    supervisor = case.plane._supervisors["a"]
-
-    def unavailable(*_args, **_kwargs):
-        raise OSError("unavailable")
-
-    if failure == "configuration":
-        monkeypatch.setattr(control_plane._helpers, "_binding_config", unavailable)
-    elif failure == "eligibility":
-        case.runtime.binding_write_eligible = lambda *_args, **_kwargs: False
-        case.runtime.reactivate_binding = lambda *_args: False
-        monkeypatch.setattr(case.plane, "_has_local_process", lambda *_args: True)
-    else:
-        monkeypatch.setattr(case.plane, "_supervised_bindings", unavailable)
-    case.plane._run_authority_cycle()
-    assert supervisor.recovery_cancelled
-
-
-@pytest.mark.parametrize(
-    "error",
-    [
-        OSError("offline"),
-        ValueError("invalid policy"),
-        TypeError("invalid fields"),
-        KeyError("missing field"),
-        AttributeError("invalid shape"),
-    ],
-)
-def test_cadence_policy_read_failure_preserves_existing_supervision(plane_factory, monkeypatch, error):
-    fixture = plane_factory(project_ids=("a",))
-
-    def fail_policy(_cfg):
-        raise error
-
-    monkeypatch.setattr(control_plane, "load_lease_policy", fail_policy)
-    fixture.plane._run_authority_cycle()
-    assert ("a", "tick") in fixture.calls
-
-
-def test_discovery_readiness_loss_revokes_admission(plane_factory):
-    case = plane_factory(("a",))
-    case.plane._run_authority_cycle()
-    assert case.runtime.authority_ready_generations == {"a": "generation-1"}
-    case.created[0].work_snapshot = {"startup_complete": False, "discovery_mode": "unavailable"}
-    case.plane._run_authority_cycle()
-    assert case.runtime.authority_ready_generations == {}
-    case.created[0].work_snapshot = {"startup_complete": True, "discovery_mode": "primary"}
-    case.plane._run_authority_cycle()
-    assert case.runtime.authority_ready_generations == {"a": "generation-1"}
-
-
-def test_capture_hint_avoids_disabled_inventory_but_does_not_grant_readiness(plane_factory, monkeypatch):
-    from qqtools.plugins.qexp.runtime.responsibility_completion import COMPLETION_FILE
-
-    case = plane_factory(("a",))
-    case.bindings[0].enabled = False
-    root = case.runtime.project_paths("a")["root"]
-    root.mkdir(parents=True)
-    (root / COMPLETION_FILE).write_text("qualification belongs to the real supervisor")
-    monkeypatch.setattr(case.plane, "_has_local_evidence", lambda *_args: pytest.fail("enumerated disabled inventory"))
-    supervisor_class = control_plane._AuthoritySupervisor
-    monkeypatch.setattr(supervisor_class, "work_snapshot", {"startup_complete": False})
-    case.plane._run_authority_cycle()
-    assert ("a", "tick") in case.calls
-    assert case.runtime.authority_ready_generations == {}

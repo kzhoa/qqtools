@@ -3,6 +3,7 @@ import json
 import pytest
 
 from qqtools.plugins.qexp.agent.context import MachineRuntime
+from qqtools.plugins.qexp.agent.recovery_admission import inspect_recovery_admission
 from qqtools.plugins.qexp.agent.registration import MachineRegistration
 from qqtools.plugins.qexp.agent.setup import initialize_machine, initialize_project, register_projects
 from qqtools.plugins.qexp.cli.entrypoint import main
@@ -10,11 +11,11 @@ from qqtools.plugins.qexp.commands.task import submit
 from qqtools.plugins.qexp.runtime.paths import attempt_path, machine_registration_path, shared_log_path, task_path
 from qqtools.plugins.qexp.runtime.project_readiness import publish_project_readiness
 from qqtools.plugins.qexp.runtime.records import utc_now
-from qqtools.plugins.qexp.runtime.recovery_admission import inspect_recovery_admission
 from qqtools.plugins.qexp.runtime.registration_authority import RegistrationIdentity
 from qqtools.plugins.qexp.runtime.registration_protocol import reservation_path
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
-from qqtools.plugins.qexp.scheduler import claim_task, fail_attempt
+from qqtools.plugins.qexp.scheduling.offline_authority import fail_attempt
+from tests.helpers.qexp.scheduling import claim_task
 
 pytestmark = pytest.mark.integration
 

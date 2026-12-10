@@ -31,6 +31,36 @@ def _deadline_bucket(value: str) -> str:
     return deadline.astimezone(timezone.utc).strftime("%Y%m%d%H")
 
 
+def earliest_active_offer_deadline(cfg: RootConfig) -> str | None:
+    """Return a conservative UTC lower bound for the earliest active offer deadline, or None if empty."""
+    active_root = shared_paths(cfg.shared_root)["offer_deadlines_active"]
+    if not active_root.is_dir():
+        return None
+    earliest_bucket: str | None = None
+    try:
+        with os.scandir(active_root) as machines:
+            for machine_entry in machines:
+                if not machine_entry.is_dir(follow_symlinks=False):
+                    continue
+                with os.scandir(machine_entry.path) as buckets:
+                    for bucket_entry in buckets:
+                        name = bucket_entry.name
+                        if len(name) != 10 or not name.isdigit() or not bucket_entry.is_dir(follow_symlinks=False):
+                            continue
+                        with os.scandir(bucket_entry.path) as entries:
+                            if any(
+                                item.name.endswith(".json") and item.is_file(follow_symlinks=False) for item in entries
+                            ):
+                                if earliest_bucket is None or name < earliest_bucket:
+                                    earliest_bucket = name
+    except FileNotFoundError:
+        return None
+    if earliest_bucket is None:
+        return None
+    parsed = datetime.strptime(earliest_bucket, "%Y%m%d%H").replace(tzinfo=timezone.utc)
+    return parsed.isoformat().replace("+00:00", "Z")
+
+
 def _active_deadline_path(cfg: RootConfig, task: TaskRecord) -> Path:
     bucket = _deadline_bucket(task.placement_runtime["offer_eligible_at"])
     return (

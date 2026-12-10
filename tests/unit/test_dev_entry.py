@@ -54,12 +54,20 @@ def test_entry_forwards_pytest_arguments_and_exit_code(entry, monkeypatch, args)
     ]
 
 
-def test_tox_work_dir_is_shared_in_user_cache(entry, monkeypatch, tmp_path):
+def test_tox_work_dir_is_shared_in_user_data_dir(entry, monkeypatch, tmp_path):
+    monkeypatch.delenv("QQTOOLS_TOX_WORK_DIR", raising=False)
+    monkeypatch.delenv("XDG_DATA_HOME", raising=False)
     monkeypatch.setattr(entry.Path, "home", lambda: tmp_path / "home")
     first = entry.tox_work_dir()
-    assert first == tmp_path / "home" / ".cache" / "qqtools" / "tox"
+    assert first == tmp_path / "home" / ".local" / "share" / "qqtools" / "tox"
     monkeypatch.setattr(entry, "ROOT", tmp_path / "other-checkout")
     assert entry.tox_work_dir() == first
+
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg-data"))
+    assert entry.tox_work_dir() == tmp_path / "xdg-data" / "qqtools" / "tox"
+
+    monkeypatch.setenv("QQTOOLS_TOX_WORK_DIR", str(tmp_path / "custom-tox"))
+    assert entry.tox_work_dir() == tmp_path / "custom-tox"
 
 
 @pytest.mark.parametrize("command", ["env", "preflight"])

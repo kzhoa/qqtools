@@ -13,7 +13,7 @@ from qqtools.plugins.qexp.agent.project_io.controller import ProjectIOController
 from qqtools.plugins.qexp.agent.project_io.executor import ProjectIOExecutor
 from qqtools.plugins.qexp.agent.project_io.protocol import ProjectIOProcess, ProjectIORequest, ProjectIOResult
 from qqtools.plugins.qexp.agent.setup import initialize_machine
-from qqtools.plugins.qexp.runtime.observation import maintenance, projection
+from qqtools.plugins.qexp.runtime.observation import event_log, maintenance, projection
 from qqtools.plugins.qexp.runtime.store import atomic_replace, fenced_mutations
 
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
@@ -40,8 +40,8 @@ def _consume(executor: ProjectIOExecutor, request: ProjectIORequest) -> ProjectI
 def test_observation_gc_converges_with_fresh_owners_and_one_mutation_per_slice(tmp_path: Path, monkeypatch):
     cfg = init_shared_root(tmp_path / "project/.qexp", "gpu-1")
     keep = projection.read_state(cfg)["generation"]
-    generations = projection.observation_path(cfg) / "generations"
-    obsolete = generations / "obsolete" / "partitions" / "pages"
+    epochs = event_log.events_root(cfg)
+    obsolete = epochs / "obsolete" / "snapshots" / "pages"
     for index in range(8):
         atomic_replace(obsolete / f"{index}.json", {"obsolete": index})
     before_fds = len(os.listdir("/proc/self/fd"))
@@ -67,12 +67,12 @@ def test_observation_gc_converges_with_fresh_owners_and_one_mutation_per_slice(t
             owner.close()
         assert len(mutations) - before <= 1
         assert len(os.listdir("/proc/self/fd")) == before_fds
-        assert (generations / keep).is_dir()
+        assert (epochs / keep).is_dir()
         if result["reason"] == "idle":
             break
     else:
         raise AssertionError("fresh GC owners lost their deletion progress")
-    assert not (generations / "obsolete").exists()
+    assert not (epochs / "obsolete").exists()
 
 
 def test_observation_gc_fences_each_delete_and_retries_without_private_cursor(tmp_path: Path):
@@ -123,9 +123,7 @@ def test_observation_service_rebuilds_and_cleans_with_fresh_subprocesses(tmp_pat
         state = projection.read_state(cfg)
         assert state["state"] == "active" and not state["dirty"]
         assert state["generation"] != before
-        assert {path.name for path in (projection.observation_path(cfg) / "generations").iterdir()} == {
-            state["generation"]
-        }
+        assert {path.name for path in event_log.events_root(cfg).iterdir()} == {state["generation"]}
         page = observer.list_tasks_page(cfg, page_size=100)
         assert {value["task_id"] for value in page["items"]} == {task.task_id for task in tasks}
         assert {

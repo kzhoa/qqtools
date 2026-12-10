@@ -9,10 +9,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .config_types import RootConfig
-from .lease import LeasePolicy, LeaseRenewalOutcome, holder_safe_deadline, load_lease_policy
+from .infrastructure.clock import holder_safe_deadline
 from .lifecycle import TerminalTransition, commit_terminal_transition_locked, dispatch_task_lifecycle_hooks_noexcept
+from .runtime.authority_lock import authority_locks
 from .runtime.authority_scan import is_path_present
 from .runtime.claims import reconcile_claim_archives
+from .runtime.lease import LeasePolicy, LeaseRenewalOutcome, load_lease_policy
 from .runtime.local_exit_reconciliation import LocalExitReconciler
 from .runtime.locks import exclusive
 from .runtime.paths import attempt_path, local_paths
@@ -45,7 +47,7 @@ from .runtime.termination import (
     termination_check_steps,
     update_decision,
 )
-from .scheduler import authority_locks, commit_shared_termination, renew_attempt_lease
+from .scheduling.offline_authority import commit_shared_termination, renew_attempt_lease
 
 
 class AuthoritySupervisor:
@@ -642,7 +644,7 @@ class AuthoritySupervisor:
                 is_valid, exit_code = self._read_exit_observation(observation_path_value, task_id, attempt_id, process)
                 if not is_valid:
                     return
-                from .scheduler import finalize_orphaned_attempt
+                from .scheduling.offline_authority import finalize_orphaned_attempt
 
                 if finalize_orphaned_attempt(
                     self.cfg,

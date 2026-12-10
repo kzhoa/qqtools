@@ -10,7 +10,7 @@ from qqtools.plugins.qexp.config_types import RootConfig
 from qqtools.plugins.qexp.layout import project_id
 from qqtools.plugins.qexp.runtime.observation.api import ObservationError
 from qqtools.plugins.qexp.runtime.records import AttemptRecord, TaskRecord, TaskSpec
-from qqtools.plugins.qexp.scheduler import ConditionalMutationSkipped
+from qqtools.plugins.qexp.scheduling.offline_authority import ConditionalMutationSkipped
 
 
 def _cfg(tmp_path: Path) -> RootConfig:

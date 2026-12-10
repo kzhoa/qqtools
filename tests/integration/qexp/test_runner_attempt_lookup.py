@@ -10,7 +10,7 @@ import pytest
 from qqtools.plugins.qexp import init_shared_root, runner, submit
 from qqtools.plugins.qexp.runtime.paths import attempt_path, task_path
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
-from qqtools.plugins.qexp.scheduler import authorize_launch, claim_task
+from tests.helpers.qexp.scheduling import authorize_launch, claim_task
 
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
 

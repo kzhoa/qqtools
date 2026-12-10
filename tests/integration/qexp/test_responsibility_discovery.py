@@ -22,7 +22,7 @@ from qqtools.plugins.qexp.runtime.responsibility import ResponsibilityReader, pu
 from qqtools.plugins.qexp.runtime.responsibility_cleanup import CLEANUP_FORMAT, CleanupRequest
 from qqtools.plugins.qexp.runtime.responsibility_store import DurableIO, Ledger, identity_key
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
-from qqtools.plugins.qexp.scheduler import authorize_launch, claim_task
+from tests.helpers.qexp.scheduling import authorize_launch, claim_task
 
 
 def prepared(tmp_path):
@@ -176,22 +176,47 @@ def test_runner_rechecks_publication_without_writes_or_shared_lock_and_can_finis
 def test_publication_failure_reconciles_attempt_without_launch_and_preserves_explicit_retry(
     tmp_path, monkeypatch, has_committed_publication
 ):
+    from qqtools.plugins.qexp.agent.context import MachineRuntime
+    from qqtools.plugins.qexp.agent.helpers import _recover_starting_reservations
+    from qqtools.plugins.qexp.agent.setup import initialize_machine
     from qqtools.plugins.qexp.commands.task import retry
+    from qqtools.plugins.qexp.executor import LaunchHandle, LaunchHandoff
     from qqtools.plugins.qexp.runtime.resources.reservations import active_reservations
     from qqtools.plugins.qexp.runtime.tasks import load_task
-    from qqtools.plugins.qexp.scheduler import run_dispatch_cycle
+    from tests.helpers.qexp.scheduling import (
+        attached_project_io_executor,
+        authorize_launch,
+        claim_task,
+        run_isolated_dispatch_until,
+    )
 
-    cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
+    runtime = MachineRuntime(tmp_path / "runtime")
+    initialize_machine(runtime, "gpu-1")
+    cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=runtime.root)
+    binding = runtime.add_binding(cfg.shared_root, cfg.machine_name)
     task = submit(cfg, ["true"])
     spawned = []
 
-    def spawn(*args, **kwargs):
-        spawned.append(args)
-        identity = load_task(cfg, task.task_id).attempt_control["current_attempt_id"]
-        atomic_replace(local_paths(cfg.runtime_root)["launch_intents"] / f"{identity}.json", {})
-        return SimpleNamespace(pid=4321, wait=lambda: 0)
+    class RecordingExecutor(Executor):
+        def initiate_authorized_attempt(self, local_cfg, *, claim_identity, launch_id, **_kwargs):
+            attempt_id = claim_identity["attempt_id"]
+            spawned.append((claim_identity["task_id"], attempt_id))
+            intent = local_paths(local_cfg.runtime_root)["launch_intents"] / f"{attempt_id}.json"
+            intent.parent.mkdir(parents=True, exist_ok=True)
+            atomic_replace(intent, {})
+            process = SimpleNamespace(pid=4321, poll=lambda: 0, wait=lambda: 0)
+            handle = LaunchHandle("detached", process, runner_process=process)
+            return handle, LaunchHandoff(attempt_id, intent, 0.0, handle)
 
-    executor = Executor(tmux_available=lambda: False, spawn_runner=spawn)
+    executor = RecordingExecutor(
+        tmux_available=lambda: False,
+        spawn_runner=lambda *args, **kwargs: SimpleNamespace(pid=4321, wait=lambda: 0),
+    )
+    attempt = claim_task(cfg, task.task_id, [0], project_id=binding.project_id, reservation_runtime_root=runtime.root)
+    assert attempt is not None
+    assert authorize_launch(
+        cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token, reservation_runtime_root=runtime.root
+    )
     original = Ledger.publish
 
     def interrupted(self, *args, **kwargs):
@@ -201,22 +226,31 @@ def test_publication_failure_reconciles_attempt_without_launch_and_preserves_exp
 
     with monkeypatch.context() as patch:
         patch.setattr(Ledger, "publish", interrupted)
-        assert run_dispatch_cycle(cfg, available_gpus=[0], executor=executor, should_recover_starting=False) == []
+        _recover_starting_reservations(
+            runtime,
+            {binding.project_id: cfg},
+            tuple(active_reservations(runtime.root)),
+            executor,
+        )
     assert not spawned
     assert load_task(cfg, task.task_id).state["projection"] == "failed"
-    assert not active_reservations(cfg.runtime_root)
+    assert not active_reservations(runtime.root)
     assert read_json(attempt_path(cfg.shared_root, task.task_id, 1))["attempt"]["phase"] == "failed"
     retry(cfg, task.task_id)
-    assert run_dispatch_cycle(cfg, available_gpus=[0], executor=executor, should_recover_starting=False) == [
-        task.task_id
-    ]
+    with attached_project_io_executor(runtime):
+        run_isolated_dispatch_until(
+            runtime,
+            lambda results: any(item.get("launched") == [task.task_id] for item in results),
+            available_gpus=[0],
+            executor=executor,
+        )
     assert len(spawned) == 1
     assert load_task(cfg, task.task_id).attempt_control["current_attempt_number"] == 2
 
 
 def test_runner_revalidates_claim_after_membership_publication(tmp_path, monkeypatch):
     from qqtools.plugins.qexp import runner
-    from qqtools.plugins.qexp.scheduler import fail_attempt
+    from qqtools.plugins.qexp.scheduling.offline_authority import fail_attempt
 
     cfg, task, attempt = prepared(tmp_path)
     original = runner.require_launch_responsibility

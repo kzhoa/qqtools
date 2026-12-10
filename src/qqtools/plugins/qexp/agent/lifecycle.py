@@ -11,6 +11,7 @@ import threading
 import time
 import traceback
 import uuid
+from collections.abc import Sequence
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
@@ -19,7 +20,6 @@ from ..gpu_policy import show_gpu_policy
 from ..notification_cleanup import cleanup_credentials
 from ..runtime.group_namespace import inspect_group_authority
 from ..runtime.records import utc_now
-from ..runtime.recovery_admission import inspect_recovery_admission
 from ..runtime.store import atomic_replace, read_json
 from . import idle_exit
 from .config import load_agent_config
@@ -50,7 +50,7 @@ from .inventory import BindingIndex, load_inventory, observe_live_bindings, reco
 from .legacy_naming import LegacyNamingBlocked, require_no_legacy_registration_intent
 from .machine_naming import NAME_MISMATCH, name_mismatch_details
 from .project_io.executor import ProjectIOExecutor
-from .project_io_stop import publish_project_stop_snapshots
+from .recovery_admission import inspect_recovery_admission
 from .scheduler_diagnostics import SchedulerDiagnosticStore, unavailable_summary
 
 if TYPE_CHECKING:
@@ -78,10 +78,10 @@ def get_machine_agent_status(
     inspect_projects: bool = True,
 ) -> dict[str, Any]:
     """Return machine-agent process and project-registry status."""
-    from ..runtime.upgrade.machine import inspect_registered_upgrades
     from .idle_job_status import idle_job_status
     from .readiness import machine_project_readiness
     from .recovery_capture import inspect_recovery_capture
+    from .upgrade_discovery import inspect_registered_upgrades
 
     display_fn = globals().get("display_demand_detail")
     if display_fn is None:
@@ -134,7 +134,7 @@ def get_machine_agent_status(
         project_io_isolation = ProjectIOExecutor(machine_runtime).status_view()
     except Exception:
         project_io_isolation = ProjectIOExecutor._unknown_status()
-    from ..runtime.worker_lock_wait import current_lock_waits
+    from .project_io.lock_wait_diagnostics import current_lock_waits
 
     lock_waits = current_lock_waits(machine_runtime.paths)
     if lock_waits:
@@ -638,6 +638,7 @@ def run_machine_agent_loop(
             )
             is_status_published = True
             from . import dispatch_loop as _dispatch
+            from .dispatch_probe import _enablement_reconciliation_probe
             from .idle_job import IdleJobSupervisor
             from .idle_job_integration import advance_machine_idle_job
             from .project_io.controller import ProjectIOController
@@ -781,7 +782,7 @@ def run_machine_agent_loop(
                     observed_entries = reconciliation.entries
                     observed_bindings = reconciliation.bindings
                     enablement_view_converged = reconciliation.converged
-                    machine_runtime.last_enablement_reconciliation_probe = _dispatch._enablement_reconciliation_probe(
+                    machine_runtime.last_enablement_reconciliation_probe = _enablement_reconciliation_probe(
                         machine_runtime, reconciliation
                     )
                     if cycle_completed:
@@ -915,7 +916,7 @@ def run_machine_agent_loop(
                         capture_mode=capture_mode,
                     )
                 except (OSError, RuntimeError, ValueError, KeyError, TypeError):
-                    machine_runtime.last_enablement_reconciliation_probe = _dispatch._enablement_reconciliation_probe(
+                    machine_runtime.last_enablement_reconciliation_probe = _enablement_reconciliation_probe(
                         machine_runtime, None
                     )
                     if idle_job_supervisor is not None:
@@ -1096,6 +1097,8 @@ def run_machine_agent_loop(
                     return
                 if project_io_executor is None:
                     raise RuntimeError("Project stop publication requires the isolated executor.")
+                from .project_io.supervision.lease_and_running import publish_project_stop_snapshots
+
                 publish_project_stop_snapshots(
                     machine_runtime,
                     project_io_executor,
@@ -1491,6 +1494,44 @@ def machine_drain_blockers(runtime: MachineRuntime, bindings, *, timeout: float 
     return []
 
 
+def _retire_drained_terminal_observations(
+    runtime: MachineRuntime,
+    bindings: Sequence[ProjectBinding],
+    *,
+    runtime_id: str,
+) -> None:
+    """Retire read-only terminal observations emitted right before agent stop on drained Projects."""
+    from .drain_inspection import inspect_local_drain
+
+    executor = ProjectIOExecutor(runtime, runtime_id=runtime_id)
+    epoch = executor._load_epoch(missing_ok=True)
+    if epoch is None or epoch.active:
+        return
+    requests, _processes, _results = executor._scan_records()
+    if not any(request.operation_kind == "authority_terminal_observe" for request in requests.values()):
+        return
+    registered = {item.project_id: item for item in bindings}
+    drained_projects: dict[str, bool] = {}
+    for request in requests.values():
+        if request.operation_kind != "authority_terminal_observe":
+            continue
+        owner = registered.get(request.project_id)
+        if (
+            owner is None
+            or owner.enabled
+            or request.registration_generation != owner.generation
+            or request.canonical_shared_root != str(owner.shared_root)
+        ):
+            continue
+        is_drained = drained_projects.get(owner.project_id)
+        if is_drained is None:
+            inspection = inspect_local_drain(runtime, owner.project_id, owner.shared_root, owner)
+            is_drained = inspection["state"] == "drained" and not runtime.binding_blockers(owner, read_only=True)
+            drained_projects[owner.project_id] = is_drained
+        if is_drained:
+            executor.resolve_stale_authority_terminal_observe(request.request_id, request)
+
+
 def stop_drained_machine_agent(
     runtime: MachineRuntime,
     binding: ProjectBinding,
@@ -1549,6 +1590,10 @@ def stop_drained_machine_agent(
                     if not scheduler_stopped:
                         return blocked("agent_ownership_unavailable")
             stopped = _stop_machine_agent_locked(runtime, timeout=timeout)
+            _retire_drained_terminal_observations(runtime, current.bindings, runtime_id=runtime_id)
+            post_stop_blockers = machine_drain_blockers(runtime, current.bindings, timeout=timeout)
+            if post_stop_blockers:
+                return blocked(post_stop_blockers[0], post_stop_blockers[1:])
     except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError, RecursionError) as exc:
         return blocked("agent_stop_unverified", [str(exc)])
     return {"status": "stopped" if stopped else "already_stopped", "reason": None, "blockers": []}

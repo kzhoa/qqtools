@@ -17,13 +17,13 @@ from qqtools.plugins.qexp import init_shared_root
 from qqtools.plugins.qexp.agent import registration as registration_module
 from qqtools.plugins.qexp.agent import working_set as working_set_module
 from qqtools.plugins.qexp.agent.context import MachineRuntime
-from qqtools.plugins.qexp.agent.control_plane import _MachineControlPlane
 from qqtools.plugins.qexp.agent.dispatch_loop import _advance_activation_working_set
 from qqtools.plugins.qexp.agent.project_io.controller import ProjectIOController
 from qqtools.plugins.qexp.agent.project_io.executor import ProjectIOExecutor
-from qqtools.plugins.qexp.agent.project_io.supervision import coordinator as project_io_supervision_module
+from qqtools.plugins.qexp.agent.project_io.supervision import process_watch as project_io_process_watch
 from qqtools.plugins.qexp.agent.working_set import SERVICE_LANES, BindingWorkingSet
-from qqtools.plugins.qexp.lease import LeasePolicy
+from qqtools.plugins.qexp.runtime.authority_scan import EvidenceScan
+from qqtools.plugins.qexp.runtime.lease import LeasePolicy
 from qqtools.plugins.qexp.runtime.project_activation import (
     activation_checkpoint_path,
     activation_event_path,
@@ -68,7 +68,7 @@ def test_missing_evidence_watch_ignores_sibling_and_detects_exact_target(tmp_pat
     parent = tmp_path / "local"
     parent.mkdir()
     target = parent / "processes"
-    watch = project_io_supervision_module._DirectoryMutationWatch()
+    watch = project_io_process_watch._DirectoryMutationWatch()
     try:
         watch.watch(target)
         atomic_replace(parent / "unrelated.json", {"unrelated": True})
@@ -82,7 +82,7 @@ def test_missing_evidence_watch_ignores_sibling_and_detects_exact_target(tmp_pat
 def test_existing_evidence_watch_detects_same_census_directory_mutation(tmp_path: Path) -> None:
     target = tmp_path / "processes"
     target.mkdir()
-    watch = project_io_supervision_module._DirectoryMutationWatch()
+    watch = project_io_process_watch._DirectoryMutationWatch()
     try:
         watch.watch(target)
         atomic_replace(target / "attempt.json", {"process": {"version": 1}})
@@ -95,8 +95,8 @@ def test_evidence_watch_fails_closed_when_inotify_is_unavailable(monkeypatch: py
     def unavailable(*_args, **_kwargs):
         raise OSError("inotify unavailable")
 
-    monkeypatch.setattr(project_io_supervision_module.ctypes, "CDLL", unavailable)
-    watch = project_io_supervision_module._DirectoryMutationWatch()
+    monkeypatch.setattr(project_io_process_watch.ctypes, "CDLL", unavailable)
+    watch = project_io_process_watch._DirectoryMutationWatch()
     assert not watch.unchanged()
     watch.close()
 
@@ -872,40 +872,36 @@ def test_unchanged_registry_metadata_reuses_parsed_bindings(
 
 
 def test_authority_quiescence_never_reuses_eof_after_existing_evidence(tmp_path: Path) -> None:
-    runtime, configured = _bindings(tmp_path, 1)
-    cfg, binding = configured[0]
+    _runtime, configured = _bindings(tmp_path, 1)
+    cfg, _binding = configured[0]
     process_dir = cfg.runtime_root / "processes"
     process_dir.mkdir(parents=True, exist_ok=True)
     atomic_replace(process_dir / "attempt.json", {"process": {"version": 1}})
-    control = _MachineControlPlane(
-        runtime,
-        instance_id="test-agent",
-        loop_interval=1.0,
-        started_at="2026-09-25T00:00:00Z",
-        available_gpus=[],
-    )
+    scan = EvidenceScan(process_dir)
 
-    assert not control._local_evidence_quiescent(binding, cfg, ("processes",))
-    assert not control._local_evidence_quiescent(binding, cfg, ("processes",))
+    first = scan.take(1)
+    assert first.paths == (process_dir / "attempt.json",)
+    assert not first.is_complete
+    eof = scan.take(1)
+    assert eof.paths == ()
+    assert eof.is_complete
+    restarted = scan.take(1)
+    assert restarted.paths == (process_dir / "attempt.json",)
 
 
 def test_authority_eligibility_scan_treats_incomplete_page_as_evidence(tmp_path: Path) -> None:
-    runtime, configured = _bindings(tmp_path, 1)
-    cfg, binding = configured[0]
+    _runtime, configured = _bindings(tmp_path, 1)
+    cfg, _binding = configured[0]
     process_dir = cfg.runtime_root / "processes"
     process_dir.mkdir(parents=True, exist_ok=True)
     (process_dir / "ignored.txt").write_text("ignored", encoding="utf-8")
     atomic_replace(process_dir / "active.json", {"process": {"version": 1}})
-    control = _MachineControlPlane(
-        runtime,
-        instance_id="test-agent",
-        loop_interval=1.0,
-        started_at="2026-09-25T00:00:00Z",
-        available_gpus=[],
-    )
+    scan = EvidenceScan(process_dir)
 
-    assert control._has_local_process(binding, cfg)
-    assert control._has_local_process(binding, cfg)
+    first = scan.take(1)
+    second = scan.take(1)
+    assert not first.is_complete
+    assert (first.paths + second.paths) == (process_dir / "active.json",)
 
 
 def test_progress_write_failure_keeps_binding_resident(

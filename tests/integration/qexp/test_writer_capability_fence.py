@@ -13,7 +13,8 @@ from qqtools.plugins.qexp.runtime.paths import attempt_path, group_path, ready_s
 from qqtools.plugins.qexp.runtime.ready import advance_ready_index_build
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
 from qqtools.plugins.qexp.runtime.tasks import load_task, save_task
-from qqtools.plugins.qexp.scheduler import claim_task, fail_attempt
+from qqtools.plugins.qexp.scheduling.offline_authority import fail_attempt
+from tests.helpers.qexp.scheduling import claim_task
 
 pytestmark = pytest.mark.integration
 

@@ -14,7 +14,8 @@ from qqtools.plugins.qexp.runtime.records import AttemptRecord
 from qqtools.plugins.qexp.runtime.resources.reservations import reserved_gpu_ids
 from qqtools.plugins.qexp.runtime.store import read_json
 from qqtools.plugins.qexp.runtime.tasks import load_task
-from qqtools.plugins.qexp.scheduler import authorize_launch, claim_task, fail_attempt
+from qqtools.plugins.qexp.scheduling.offline_authority import fail_attempt
+from tests.helpers.qexp.scheduling import authorize_launch, claim_task
 from tests.helpers.qexp_discovery import discover_group, finish_group_cancel
 
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
@@ -39,8 +40,10 @@ def test_group_cancel_rechecks_retried_failed_task_after_interruption(
     assert original_attempt.phase == "failed"
     discover_group(cfg, "exp")
 
+    from qqtools.plugins.qexp.runtime import group_cancellation
+
     visited: list[tuple[str, int | None]] = []
-    real_apply = group_commands._apply_group_cancel_locked
+    real_apply = group_cancellation._apply_group_cancel_locked
 
     def interrupt_after_terminal_visit(cfg_arg, task_arg, control_arg):
         progress_key, terminal = real_apply(cfg_arg, task_arg, control_arg)
@@ -52,7 +55,7 @@ def test_group_cancel_rechecks_retried_failed_task_after_interruption(
         raise OSError("after terminal visit")
 
     with monkeypatch.context() as patch:
-        patch.setattr(group_commands, "_apply_group_cancel_locked", interrupt_after_terminal_visit)
+        patch.setattr(group_cancellation, "_apply_group_cancel_locked", interrupt_after_terminal_visit)
         with pytest.raises(OSError, match="after terminal visit"):
             group_control(cfg, "exp", "cancel", terminate_running=terminate_running)
 

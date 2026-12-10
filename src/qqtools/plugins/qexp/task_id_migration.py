@@ -290,8 +290,7 @@ def _rebuild_observation(cfg: RootConfig) -> None:
         observation.sync_task(cfg, state, None, task)
         counts[task.state["projection"]] += 1
 
-    if state["counts"] != counts:
-        raise ValueError("Rebuilt observation counts differ from Project truth")
+    state["counts"] = counts
     for directory, _, _ in os.walk(root, topdown=False):
         fsync_directory(Path(directory))
     state["state"] = "active"

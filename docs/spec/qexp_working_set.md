@@ -138,11 +138,20 @@ can report ready or return to dormancy.
 
 ## Admission and resource bounds
 
-Dormancy cannot prove absence of primary demand. If any enabled binding is
-dormant, or any activation/index state is unreadable, a new borrow claim is
-denied. Existing borrow Attempts continue under their normal ownership fences.
-The dormant-enabled summary is maintained with the roster, so this guard does
-not reread every dormant Project.
+Dormancy alone cannot prove absence of primary demand. A dormant enabled binding
+may authorize borrow admission **only** when it holds a watermark-pinned
+`PrimaryEmptinessProof` recording all four witnesses — Project activation
+`(epoch, sequence)` plus `(shared, home)` `primary_lane_revisions`,
+`min_aggregation_needed` / `min_exceeded_visible_needed`,
+`limit_blocked_group_usage` (invalidating immediately if local usage for any
+listed Group decreases), and `earliest_offer_deadline_utc` (invalidating once
+`now_utc >= earliest_offer_deadline_utc`) — and a fresh batched
+`scheduler_verify_primary_emptiness` check confirms every Project's durable
+watermarks are unchanged. If any enabled binding lacks a valid verified proof,
+or any activation/index state is unreadable, a new borrow claim is denied.
+Existing borrow Attempts continue under their normal ownership fences. The
+dormant-enabled summary is maintained with the roster, so this guard does not
+reread every dormant Project when no borrow demand exists.
 
 The recurring budgets are four dormant checkpoint probes per scheduler cycle,
 64 dormant registration renewals per heartbeat, scheduled early enough to

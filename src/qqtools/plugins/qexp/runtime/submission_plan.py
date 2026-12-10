@@ -12,7 +12,6 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Mapping
 
-from ..lease import clock_capability, new_timed_offer_proof, persist_clock_observation
 from ..task_live_progress import (
     build_live_progress_selection,
     disabled_live_progress_selection,
@@ -25,6 +24,7 @@ from ..task_observation import build_task_observation, decode_task_observation, 
 from .dependencies import normalize_dependency_ids, validate_external_dependencies
 from .group_namespace import read_group, read_group_raw
 from .group_observation_policy import group_identity
+from .lease import clock_capability, new_timed_offer_proof, persist_clock_observation
 from .locks import group_lock
 from .operation_store import operation_exists
 from .paths import group_path, machine_path, task_path

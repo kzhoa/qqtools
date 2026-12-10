@@ -22,8 +22,9 @@ from qqtools.version import __version__
 
 from ..config_types import RootConfig
 from ..layout import load_machine_record, load_machine_registration, load_root_config, save_machine_registration
-from ..lease import lease_expiry, load_lease_policy
 from ..machine_config import MACHINE_AGENT_RUNTIME
+from ..notifications import deliver_project_readiness_event
+from ..runtime.lease import lease_expiry, load_lease_policy
 from ..runtime.locks import exclusive
 from ..runtime.paths import machine_registration_path, shared_paths
 from ..runtime.project_activation import project_activation_transaction, recover_project_activation
@@ -1055,6 +1056,7 @@ def _publish_recovery_status(runtime: MachineRuntime, result: dict[str, Any]) ->
                 reason=reason,
                 before_write=require_current,
                 confirmed_at=utc_now(),
+                deliver_event=deliver_project_readiness_event,
             )
         except _OBSERVATION_ERRORS:
             # The committed recovery phase remains authoritative if its projection is unavailable.

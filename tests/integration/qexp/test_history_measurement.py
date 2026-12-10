@@ -103,9 +103,11 @@ def test_retained_fixture_reconstructs_worker_set_declaration(context, expected)
 
 
 def test_retained_fixture_accepts_new_task_transitions_without_rebuild(tmp_path, monkeypatch):
-    from qqtools.plugins.qexp import init_shared_root, scheduler, submit
+    from qqtools.plugins.qexp import init_shared_root, submit
     from qqtools.plugins.qexp.runtime.observation import projection
+    from qqtools.plugins.qexp.scheduling.offline_authority import cancel_task
     from tests.helpers.qexp.history_qualification import seed_settled_history
+    from tests.helpers.qexp.scheduling import claim_task
 
     cfg = init_shared_root(tmp_path / "project/.qexp", "worker", runtime_root=tmp_path / "runtime")
     seed_settled_history(cfg, 1000, "bulk")
@@ -122,9 +124,9 @@ def test_retained_fixture_accepts_new_task_transitions_without_rebuild(tmp_path,
     monkeypatch.setattr(projection, "sync_task", checked)
     task = submit(cfg, ["true"], task_id="newarrvada5b")
     assert not failures
-    attempt = scheduler.claim_task(cfg, task.task_id, [0])
+    attempt = claim_task(cfg, task.task_id, [0])
     assert attempt is not None
     assert not failures
-    scheduler.cancel_task(cfg, task.task_id)
+    cancel_task(cfg, task.task_id)
     assert not failures
     assert projection.inspect_observation(cfg)["state"] == "active"

@@ -167,14 +167,23 @@ def test_writer_resolves_namespace_after_acquiring_schema_lock(project, monkeypa
 
 
 def test_empty_project_dispatch_remains_idle_after_namespace_activation(project, tmp_path):
-    from qqtools.plugins.qexp.agent.dispatch_loop import dispatch_machine_cycle
+    from tests.helpers.qexp.scheduling import attached_project_io_executor, run_isolated_dispatch_until
 
     cfg = project
     runtime = MachineRuntime(tmp_path / "machine")
     initialize_machine(runtime, "gpu-1", agent_mode="on_demand")
-    runtime.add_binding(cfg.shared_root, cfg.machine_name)
+    binding = runtime.add_binding(cfg.shared_root, cfg.machine_name)
     assert activate(cfg)
-    result = dispatch_machine_cycle(runtime, available_gpus=[])
+    with attached_project_io_executor(runtime) as io_executor:
+        result = run_isolated_dispatch_until(
+            runtime,
+            lambda _results: (
+                runtime.authority_ready_generations.get(binding.project_id) == binding.registration_generation
+                and not io_executor.has_unfinished_work()
+                and not runtime.last_cycle_had_demand
+            ),
+            available_gpus=[],
+        )
     assert not runtime.last_cycle_had_demand, result
 
 

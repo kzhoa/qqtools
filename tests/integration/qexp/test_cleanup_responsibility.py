@@ -22,7 +22,8 @@ from qqtools.plugins.qexp.runtime.responsibility import responsibility_root
 from qqtools.plugins.qexp.runtime.responsibility_cleanup import CLEANUP_FORMAT
 from qqtools.plugins.qexp.runtime.responsibility_store import Conflict, DurableIO, Ledger, Unavailable
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
-from qqtools.plugins.qexp.scheduler import claim_task, fail_attempt
+from qqtools.plugins.qexp.scheduling.offline_authority import fail_attempt
+from tests.helpers.qexp.scheduling import claim_task
 
 pytestmark = pytest.mark.integration
 

@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from ..config_types import RootConfig
-from ..lease import parse_utc
+from ..infrastructure.clock import parse_utc
 from .paths import machine_registration_path, shared_paths
 from .project_format import UnsupportedFormatError
 

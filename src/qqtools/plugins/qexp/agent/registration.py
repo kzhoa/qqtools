@@ -23,7 +23,7 @@ from ..layout import (
     save_machine_record,
     save_machine_registration,
 )
-from ..lease import lease_expiry, load_lease_policy
+from ..runtime.lease import lease_expiry, load_lease_policy
 from ..runtime.locks import exclusive, machine_lock
 from ..runtime.paths import (
     machine_path,

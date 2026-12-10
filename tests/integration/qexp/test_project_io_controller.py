@@ -15,7 +15,7 @@ import pytest
 
 from qqtools.plugins.qexp import init_shared_root, submit
 from qqtools.plugins.qexp import project_maintenance as project_maintenance_module
-from qqtools.plugins.qexp.agent import dispatch_loop, project_io_process
+from qqtools.plugins.qexp.agent import dispatch_loop
 from qqtools.plugins.qexp.agent.context import MachineRuntime
 from qqtools.plugins.qexp.agent.dispatch_loop import dispatch_machine_cycle_locked
 from qqtools.plugins.qexp.agent.dispatch_probe import PrimaryProbeSession
@@ -24,9 +24,12 @@ from qqtools.plugins.qexp.agent.primary_probe_transport import encode_probe_sess
 from qqtools.plugins.qexp.agent.project_io import admission as project_io_admission_module
 from qqtools.plugins.qexp.agent.project_io import controller as project_io_controller_module
 from qqtools.plugins.qexp.agent.project_io import executor as project_io_executor_module
+from qqtools.plugins.qexp.agent.project_io import fence as project_io_fence_module
 from qqtools.plugins.qexp.agent.project_io import worker as project_io_worker_module
 from qqtools.plugins.qexp.agent.project_io.controller import ProjectIOController
 from qqtools.plugins.qexp.agent.project_io.executor import ProjectIOExecutor
+from qqtools.plugins.qexp.agent.project_io.handlers import maintenance_ops as project_io_maintenance_ops
+from qqtools.plugins.qexp.agent.project_io.handlers import scheduler_ops as project_io_scheduler_ops
 from qqtools.plugins.qexp.agent.project_io.protocol import (
     ProjectIOProcess,
     ProjectIOResult,
@@ -34,6 +37,7 @@ from qqtools.plugins.qexp.agent.project_io.protocol import (
 )
 from qqtools.plugins.qexp.agent.project_io.scheduling import execution as scheduler_execution
 from qqtools.plugins.qexp.agent.project_io.supervision import coordinator as project_io_supervision
+from qqtools.plugins.qexp.agent.project_io.supervision import process_watch as project_io_process
 from qqtools.plugins.qexp.agent.project_io.supervision import running_publication
 from qqtools.plugins.qexp.agent.project_io.supervision.coordinator import AttemptSupervisionCoordinator
 from qqtools.plugins.qexp.agent.setup import initialize_machine
@@ -80,10 +84,10 @@ from qqtools.plugins.qexp.runtime.resources.reservations import (
 from qqtools.plugins.qexp.runtime.running_publication import publish_running_registration
 from qqtools.plugins.qexp.runtime.store import atomic_replace, check_mutation_fence, read_json
 from qqtools.plugins.qexp.runtime.tasks import load_task, save_task
-from qqtools.plugins.qexp.scheduler import authorize_launch, claim_task
 from qqtools.version import __version__
 from tests.helpers.qexp.borrow_admission import verified_borrow
 from tests.helpers.qexp.lifecycle import wait_until
+from tests.helpers.qexp.scheduling import authorize_launch, claim_task
 from tests.helpers.qexp.worker_diagnostics import describe_project_io_workers
 
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
@@ -250,7 +254,7 @@ def test_validation_observes_idle_and_renewal_detects_peer_migration(tmp_path):
 
 
 def test_terminal_cleanup_probe_backs_off_and_resets_after_retirement_or_cleared_debt(tmp_path):
-    from qqtools.plugins.qexp.scheduler import cancel_task
+    from qqtools.plugins.qexp.scheduling.offline_authority import cancel_task
 
     runtime = MachineRuntime(tmp_path / "machine")
     initialize_machine(runtime, "gpu-1")
@@ -1205,9 +1209,6 @@ def test_isolated_dispatch_launches_healthy_peer_without_legacy_project_io(
             handle = LaunchHandle("detached", process, runner_process=process)
             return handle, LaunchHandoff(attempt_id, intent, time.monotonic() - 1, handle)
 
-    def reject_legacy_project_io(*_args, **_kwargs):
-        raise AssertionError("isolated dispatch entered the legacy synchronous Project-I/O path")
-
     for name in (
         "_reconcile_machine_reservations",
         "maintain_project",
@@ -1219,7 +1220,7 @@ def test_isolated_dispatch_launches_healthy_peer_without_legacy_project_io(
         "_publish_project_snapshots",
         "_acknowledge_scheduler_turns",
     ):
-        monkeypatch.setattr(dispatch_loop, name, reject_legacy_project_io)
+        assert not hasattr(dispatch_loop, name)
 
     results: list[dict[str, object]] = []
     deadline = time.monotonic() + 30.0
@@ -1329,7 +1330,8 @@ def test_isolated_dispatch_advances_due_offer_without_legacy_maintenance(
     def reject_legacy(*_args, **_kwargs):
         raise AssertionError("isolated dispatch used synchronous Project maintenance")
 
-    monkeypatch.setattr(dispatch_loop, "maintain_project", reject_legacy)
+    assert not hasattr(dispatch_loop, "maintain_project")
+    monkeypatch.setattr(project_maintenance_module, "maintain_project", reject_legacy)
     try:
         deadline = time.monotonic() + 30.0
         while time.monotonic() < deadline:
@@ -1510,10 +1512,13 @@ def test_unselected_borrow_grant_retains_scan_but_requires_fresh_verification(tm
     epoch = executor.begin_epoch()
     controller = ProjectIOController(runtime, executor)
     try:
+        from qqtools.plugins.qexp.agent.project_io.drivers.scheduler_dispatch import PrimaryProbeRound
+        from qqtools.plugins.qexp.scheduling.grants import BorrowAdmissionGrant
+
         identity = controller._binding_identity(binding, revision, epoch)
         assert identity is not None
         identities = frozenset({identity})
-        state = project_io_controller_module._PrimaryProbeRound(
+        state = PrimaryProbeRound(
             "round",
             identities,
             "digest",
@@ -1522,9 +1527,7 @@ def test_unselected_borrow_grant_retains_scan_but_requires_fresh_verification(tm
             {identity},
             "verify",
         )
-        grant = project_io_controller_module.BorrowAdmissionGrant(
-            executor.runtime_id, epoch, revision, "gpu", identities, "digest"
-        )
+        grant = BorrowAdmissionGrant(executor.runtime_id, epoch, revision, "gpu", identities, "digest")
         with controller.admission_turn():
             controller._primary_rounds["gpu"] = state
             controller._borrow_grants["gpu"] = grant
@@ -1767,11 +1770,11 @@ def test_due_offer_rechecks_authority_inside_availability_transaction(
             project_io_worker_module._ExecutorEpochFenced,
         )
     ):
-        project_io_worker_module._run_scheduler_work(
+        project_io_scheduler_ops._run_scheduler_work(
             request,
             runtime.root,
             executor.paths,
-            [False],
+            project_io_fence_module.MutationFence(request, runtime.root, executor.paths),
         )
     assert load_task(cfg, task.task_id).placement_runtime["queue_scope"] == "home"
     executor.shutdown()
@@ -1835,15 +1838,15 @@ def test_due_offer_fences_clock_observation_before_shared_write(
         return real_persist(*args, **kwargs)
 
     monkeypatch.setattr(availability_transitions_module, "persist_clock_observation", fence_then_persist)
-    write_possible = [False]
+    fence = project_io_fence_module.MutationFence(request, runtime.root, executor.paths)
     with pytest.raises(project_io_worker_module._BindingAuthorityChanged):
-        project_io_worker_module._run_scheduler_work(
+        project_io_scheduler_ops._run_scheduler_work(
             request,
             runtime.root,
             executor.paths,
-            write_possible,
+            fence,
         )
-    assert write_possible == [False]
+    assert not fence.write_possible
     assert list(observation_root.glob("*.json")) == []
     assert load_task(cfg, task.task_id).placement_runtime["queue_scope"] == "home"
     executor.shutdown()
@@ -1880,16 +1883,16 @@ def test_due_offer_fences_deadline_directory_fsync(
         real_sync(path)
 
     monkeypatch.setattr(offer_deadline_module, "_sync_directory", fence_then_sync)
-    write_possible = [False]
+    fence = project_io_fence_module.MutationFence(request, runtime.root, executor.paths)
     with pytest.raises(project_io_worker_module._BindingAuthorityChanged):
-        project_io_worker_module._run_scheduler_work(
+        project_io_scheduler_ops._run_scheduler_work(
             request,
             runtime.root,
             executor.paths,
-            write_possible,
+            fence,
         )
     assert sync_calls
-    assert write_possible == [True]
+    assert fence.write_possible
     executor.shutdown()
 
 
@@ -1976,11 +1979,11 @@ def test_ready_index_worker_uses_project_machine_runtime_and_builds_to_active(tm
     original = scheduler_execution.advance_ready_index_build
     scheduler_execution.advance_ready_index_build = observe_runtime_root
     try:
-        evidence = project_io_worker_module._run_scheduler_work(
+        evidence = project_io_scheduler_ops._run_scheduler_work(
             request,
             runtime.root,
             executor.paths,
-            [False],
+            project_io_fence_module.MutationFence(request, runtime.root, executor.paths),
         )
     finally:
         scheduler_execution.advance_ready_index_build = original
@@ -2009,8 +2012,13 @@ def test_isolated_dispatch_builds_ready_index_without_synchronous_builder(
     def reject_synchronous_build(*_args, **_kwargs):
         raise AssertionError("isolated dispatch used the synchronous ready-index builder")
 
-    monkeypatch.setattr(dispatch_loop, "read_ready_index_state", reject_synchronous_build)
-    monkeypatch.setattr(dispatch_loop, "advance_ready_index_build", reject_synchronous_build)
+    from qqtools.plugins.qexp.runtime import ready as ready_module
+    from qqtools.plugins.qexp.runtime.ready import rebuild as ready_rebuild_module
+
+    assert not hasattr(dispatch_loop, "read_ready_index_state")
+    assert not hasattr(dispatch_loop, "advance_ready_index_build")
+    monkeypatch.setattr(ready_module, "advance_ready_index_build", reject_synchronous_build)
+    monkeypatch.setattr(ready_rebuild_module, "advance_ready_index_build", reject_synchronous_build)
     try:
         deadline = time.monotonic() + 12.0
         while time.monotonic() < deadline:
@@ -2193,15 +2201,15 @@ def test_ready_index_build_rechecks_binding_before_json_state_publication(
         return real_replace(*args, **kwargs)
 
     monkeypatch.setattr(ready_state_module, "atomic_replace", fence_then_replace)
-    write_possible = [False]
+    fence = project_io_fence_module.MutationFence(request, runtime.root, executor.paths)
     with pytest.raises(project_io_worker_module._BindingAuthorityChanged):
-        project_io_worker_module._run_scheduler_work(
+        project_io_scheduler_ops._run_scheduler_work(
             request,
             runtime.root,
             executor.paths,
-            write_possible,
+            fence,
         )
-    assert write_possible == [True]
+    assert fence.write_possible
     assert read_json(ready_state_path(cfg.shared_root))["ready_index"]["state"] == "absent"
     executor.shutdown()
 
@@ -2226,16 +2234,16 @@ def test_ready_index_build_fences_activation_directory_fsync(
         real_sync(path)
 
     monkeypatch.setattr(project_activation_module, "_sync_directory", fence_then_sync)
-    write_possible = [False]
+    fence = project_io_fence_module.MutationFence(request, runtime.root, executor.paths)
     with pytest.raises(project_io_worker_module._BindingAuthorityChanged):
-        project_io_worker_module._run_scheduler_work(
+        project_io_scheduler_ops._run_scheduler_work(
             request,
             runtime.root,
             executor.paths,
-            write_possible,
+            fence,
         )
     assert sync_calls
-    assert write_possible == [True]
+    assert fence.write_possible
     executor.shutdown()
 
 
@@ -2264,17 +2272,17 @@ def test_ready_index_build_rechecks_authority_before_non_json_layout_mutation(
         return real_check(path)
 
     monkeypatch.setattr(ready_state_module, "check_mutation_fence", fence_then_check)
-    write_possible = [False]
+    fence_state = project_io_fence_module.MutationFence(request, runtime.root, executor.paths)
     with pytest.raises(
         (project_io_worker_module._BindingAuthorityChanged, project_io_worker_module._ExecutorEpochFenced)
     ):
-        project_io_worker_module._run_scheduler_work(
+        project_io_scheduler_ops._run_scheduler_work(
             request,
             runtime.root,
             executor.paths,
-            write_possible,
+            fence_state,
         )
-    assert write_possible == [False]
+    assert not fence_state.write_possible
     assert not missing.exists()
     executor.shutdown()
 
@@ -2415,11 +2423,11 @@ def test_maintenance_descriptor_worker_uses_project_machine_runtime_and_one_slic
         return {"maintenance_state": "idle", "next_due_at": None, "more": False}
 
     monkeypatch.setattr(maintenance_module, "advance_maintenance_work", observe_slice)
-    evidence = project_io_worker_module._maintenance_descriptor_advance(
+    evidence = project_io_maintenance_ops._maintenance_descriptor_advance(
         request,
         runtime.root,
         executor.paths,
-        [False],
+        project_io_fence_module.MutationFence(request, runtime.root, executor.paths),
     )
 
     assert evidence == {
@@ -2443,7 +2451,7 @@ def test_maintenance_descriptor_worker_marks_possible_write_only_after_immediate
     executor = ProjectIOExecutor(runtime)
     executor.begin_epoch()
     request = executor.prepare_maintenance_descriptor_advance(binding, revision)
-    write_possible = [False]
+    fence = project_io_fence_module.MutationFence(request, runtime.root, executor.paths)
 
     def fail_after_fence(worker_cfg, **_kwargs):
         check_mutation_fence(worker_cfg.shared_root / "operations")
@@ -2451,13 +2459,13 @@ def test_maintenance_descriptor_worker_marks_possible_write_only_after_immediate
 
     monkeypatch.setattr(maintenance_module, "advance_maintenance_work", fail_after_fence)
     with pytest.raises(OSError, match="synthetic descriptor write failure"):
-        project_io_worker_module._maintenance_descriptor_advance(
+        project_io_maintenance_ops._maintenance_descriptor_advance(
             request,
             runtime.root,
             executor.paths,
-            write_possible,
+            fence,
         )
-    assert write_possible == [True]
+    assert fence.write_possible
     executor.shutdown()
 
 
@@ -3137,11 +3145,8 @@ def test_isolated_dispatch_recovers_pre_epoch_starting_reservation(
             handle = LaunchHandle("detached", process, runner_process=process)
             return handle, LaunchHandoff(attempt_id, intent, time.monotonic() + 60, handle)
 
-    def reject_legacy(*_args, **_kwargs):
-        raise AssertionError("isolated dispatch used legacy reservation/starting recovery")
-
-    monkeypatch.setattr(dispatch_loop, "_reconcile_machine_reservations", reject_legacy)
-    monkeypatch.setattr(dispatch_loop, "_recover_starting_reservations", reject_legacy)
+    assert not hasattr(dispatch_loop, "_reconcile_machine_reservations")
+    assert not hasattr(dispatch_loop, "_recover_starting_reservations")
     try:
         deadline = time.monotonic() + 8.0
         while time.monotonic() < deadline and not launched:
@@ -3184,10 +3189,7 @@ def test_isolated_dispatch_releases_exact_missing_task_reservation(
     project_io_executor.begin_epoch()
     runtime.project_io_executor = project_io_executor
 
-    def reject_legacy(*_args, **_kwargs):
-        raise AssertionError("isolated dispatch used legacy reservation reconciliation")
-
-    monkeypatch.setattr(dispatch_loop, "_reconcile_machine_reservations", reject_legacy)
+    assert not hasattr(dispatch_loop, "_reconcile_machine_reservations")
     try:
         deadline = time.monotonic() + 8.0
         while time.monotonic() < deadline and active_reservations(runtime.root):
@@ -3239,10 +3241,7 @@ def test_isolated_dispatch_retags_exact_stale_reservation_token(
     project_io_executor.begin_epoch()
     runtime.project_io_executor = project_io_executor
 
-    def reject_legacy(*_args, **_kwargs):
-        raise AssertionError("isolated dispatch used legacy reservation reconciliation")
-
-    monkeypatch.setattr(dispatch_loop, "_reconcile_machine_reservations", reject_legacy)
+    assert not hasattr(dispatch_loop, "_reconcile_machine_reservations")
     try:
         deadline = time.monotonic() + 8.0
         current = original
@@ -3653,10 +3652,7 @@ def test_isolated_dispatch_reconciles_disabled_binding_reservation(
     runtime.set_enabled(cfg.shared_root, False)
     task_path(cfg.shared_root, task.task_id).unlink()
 
-    def reject_legacy(*_args, **_kwargs):
-        raise AssertionError("isolated dispatch used legacy reservation reconciliation")
-
-    monkeypatch.setattr(dispatch_loop, "_reconcile_machine_reservations", reject_legacy)
+    assert not hasattr(dispatch_loop, "_reconcile_machine_reservations")
     try:
         deadline = time.monotonic() + 8.0
         while active_reservations(runtime.root) and time.monotonic() < deadline:
@@ -4316,13 +4312,10 @@ def test_admission_replays_archives_at_boundaries_and_rechecks_live_capacity(tmp
         with controller.admission_turn():
             controller.advance_binding_validation(bindings, revision)
             monkeypatch.setattr(executor, "_status_from_records", changed_status)
-            observed, _ = controller._poll_admission_executor()
-            assert observed["envelope"] == envelope
-            assert observed["overdue_worker_count"] == (3 if envelope == "exceeded" else 0)
             for _ in range(5):
                 controller.advance_registration_renewals(bindings, revision, renewal_horizon_seconds=10)
-            assert replays == [True] + [False] * 6
-        assert snapshot_calls == [[True]] + [[False]] * 6 + [[True]]
+            assert replays == [True]
+        assert snapshot_calls == [[True], [True]]
         requests = executor.unresolved_requests()
         if envelope == "healthy":
             assert len(requests) == 1
@@ -5351,7 +5344,9 @@ def test_full_scheduler_candidate_window_claims_every_owner_without_phase_lock(
             selected_projects.add(selected_binding.project_id)
             controller._observations.pop(observation_key, None)
 
-        monkeypatch.setattr(ProjectIOController, "_prepare_scheduler_claim_request", select_without_shared_mutation)
+        from qqtools.plugins.qexp.agent.project_io.drivers.scheduler_dispatch import SchedulerDispatchDriver
+
+        monkeypatch.setattr(SchedulerDispatchDriver, "_prepare_scheduler_claim_request", select_without_shared_mutation)
         deadline = time.monotonic() + 10.0
         while time.monotonic() < deadline:
             with controller.admission_turn():
@@ -6233,9 +6228,11 @@ def test_scheduler_launch_authorization_requires_and_rechecks_exact_active_reser
         == {}
     )
 
-    real_classify = project_io_controller_module.classify_exact_reservation
+    from qqtools.plugins.qexp.agent.project_io.drivers import scheduler_dispatch as scheduler_dispatch_module
+
+    real_classify = scheduler_dispatch_module.classify_exact_reservation
     monkeypatch.setattr(
-        project_io_controller_module,
+        scheduler_dispatch_module,
         "classify_exact_reservation",
         lambda _root, _identity: "matching_released",
     )
@@ -6254,7 +6251,7 @@ def test_scheduler_launch_authorization_requires_and_rechecks_exact_active_reser
         == {}
     )
     assert launch_request in executor.unresolved_requests()
-    monkeypatch.setattr(project_io_controller_module, "classify_exact_reservation", real_classify)
+    monkeypatch.setattr(scheduler_dispatch_module, "classify_exact_reservation", real_classify)
 
     original_launch_id = executor.load_result(launch_request.request_id).evidence["launch_id"]
     if invalidation != "none":

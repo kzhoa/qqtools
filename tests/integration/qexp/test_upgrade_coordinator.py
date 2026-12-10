@@ -9,6 +9,11 @@ from qqtools.plugins.qexp import init_shared_root
 from qqtools.plugins.qexp.agent.context import MachineRuntime
 from qqtools.plugins.qexp.agent.idle_exit import can_exit_when_idle
 from qqtools.plugins.qexp.agent.setup import initialize_machine
+from qqtools.plugins.qexp.agent.upgrade_discovery import (
+    MachineUpgradeBudget,
+    advance_registered_upgrades,
+    discover_registered_upgrades,
+)
 from qqtools.plugins.qexp.runtime.locks import exclusive
 from qqtools.plugins.qexp.runtime.paths import shared_paths
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
@@ -19,11 +24,6 @@ from qqtools.plugins.qexp.runtime.upgrade import (
     MigrationSpec,
     PhaseResult,
     UpgradeCoordinator,
-)
-from qqtools.plugins.qexp.runtime.upgrade.machine import (
-    MachineUpgradeBudget,
-    advance_registered_upgrades,
-    discover_registered_upgrades,
 )
 
 pytestmark = pytest.mark.integration
@@ -339,7 +339,7 @@ def test_machine_budget_rotates_projects_without_losing_queued_work(tmp_path: Pa
 
 
 def test_advance_recomputes_aggregate_after_final_slice(tmp_path: Path, monkeypatch) -> None:
-    from qqtools.plugins.qexp.runtime.upgrade import machine as machine_upgrade
+    from qqtools.plugins.qexp.agent import upgrade_discovery as machine_upgrade
 
     cfg = _config(tmp_path)
     runtime = MachineRuntime(tmp_path / "machine-runtime")

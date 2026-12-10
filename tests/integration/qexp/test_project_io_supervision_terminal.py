@@ -13,6 +13,7 @@ from qqtools.plugins.qexp.agent.context import MachineRuntime
 from qqtools.plugins.qexp.agent.project_io.controller import ProjectIOController
 from qqtools.plugins.qexp.agent.project_io.executor import ProjectIOExecutor
 from qqtools.plugins.qexp.agent.project_io.supervision import coordinator as project_io_supervision
+from qqtools.plugins.qexp.agent.project_io.supervision import terminal_convergence as project_io_terminal_convergence
 from qqtools.plugins.qexp.agent.project_io.supervision.coordinator import AttemptSupervisionCoordinator
 from qqtools.plugins.qexp.agent.setup import initialize_machine
 from qqtools.plugins.qexp.commands.task import retry
@@ -22,7 +23,7 @@ from qqtools.plugins.qexp.runtime.records import AttemptRecord, utc_now
 from qqtools.plugins.qexp.runtime.resources.reservations import reservation_snapshot
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
 from qqtools.plugins.qexp.runtime.tasks import load_task, save_task
-from qqtools.plugins.qexp.scheduler import authorize_launch, claim_task
+from tests.helpers.qexp.scheduling import authorize_launch, claim_task
 
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
 
@@ -824,7 +825,7 @@ def test_terminal_coordinator_retries_interrupted_local_effects_without_changing
     monkeypatch.setattr(project_io_supervision, "_apply_terminal_local_effects", observe_replay)
 
     if failure_point == "replacement":
-        original_replace = project_io_supervision.atomic_replace
+        original_replace = project_io_terminal_convergence.atomic_replace
 
         def interrupt_replace(path, value):
             if path == manifest and value.get("process", {}).get("observed_state") == "exited" and not interruption:
@@ -833,7 +834,7 @@ def test_terminal_coordinator_retries_interrupted_local_effects_without_changing
                 raise OSError("injected interruption after replacement")
             return original_replace(path, value)
 
-        monkeypatch.setattr(project_io_supervision, "atomic_replace", interrupt_replace)
+        monkeypatch.setattr(project_io_terminal_convergence, "atomic_replace", interrupt_replace)
     else:
         original_reconcile = project_io_supervision.LocalExitReconciler.reconcile_observation
 
@@ -884,7 +885,7 @@ def test_only_identical_proven_exit_is_offered_as_background_recheck(tmp_path, m
 
     def record_offer(identity, kind, action, *parts, **kwargs):
         if kind == "authority_terminal_observe":
-            offers.append(kwargs["is_settled_recheck"])
+            offers.append(kwargs.get("is_settled_recheck", False))
         return offer(identity, kind, action, *parts, **kwargs)
 
     monkeypatch.setattr(controller, "_offer_new_request", record_offer)

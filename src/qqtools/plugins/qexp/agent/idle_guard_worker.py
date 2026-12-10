@@ -15,9 +15,10 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from ..config_types import RootConfig
+from ..infrastructure.clock import holder_safe_deadline
 from ..layout import validate_project_format
-from ..lease import holder_safe_deadline, load_lease_policy
 from ..runtime import project_activation
+from ..runtime.lease import load_lease_policy
 from ..runtime.paths import lock_path, shared_paths
 from ..runtime.records import validate_identifier
 from ..runtime.registration_protocol import read_registration_document, validate_registration

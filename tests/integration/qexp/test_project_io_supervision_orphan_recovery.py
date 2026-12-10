@@ -10,10 +10,10 @@ from pathlib import Path
 import pytest
 
 from qqtools.plugins.qexp import init_shared_root, submit
-from qqtools.plugins.qexp.agent import project_io_orphan_recovery
 from qqtools.plugins.qexp.agent.context import MachineRuntime
 from qqtools.plugins.qexp.agent.project_io.controller import ProjectIOController
 from qqtools.plugins.qexp.agent.project_io.executor import ProjectIOExecutor
+from qqtools.plugins.qexp.agent.project_io.supervision import orphan_recovery as project_io_orphan_recovery
 from qqtools.plugins.qexp.agent.project_io.supervision.coordinator import AttemptSupervisionCoordinator
 from qqtools.plugins.qexp.agent.setup import initialize_machine
 from qqtools.plugins.qexp.infrastructure.process import process_start_time_ticks
@@ -24,14 +24,13 @@ from qqtools.plugins.qexp.runtime.resources.cpu_lane import set_cpu_lane_capacit
 from qqtools.plugins.qexp.runtime.resources.reservations import ReservationIdentity, release_if_matches
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
 from qqtools.plugins.qexp.runtime.tasks import load_task, save_task
-from qqtools.plugins.qexp.scheduler import (
-    authorize_launch,
-    cancel_task,
-    claim_task,
+from qqtools.plugins.qexp.scheduling.offline_authority import cancel_task
+from qqtools.plugins.qexp.scheduling.project_io_transitions import (
     recover_project_io_orphaned_attempt,
     renew_project_io_attempt_lease,
 )
 from tests.fixtures.qexp_legacy_ownership import persist_legacy_orphan
+from tests.helpers.qexp.scheduling import authorize_launch, claim_task
 
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
 _LAST_RESULTS = {}

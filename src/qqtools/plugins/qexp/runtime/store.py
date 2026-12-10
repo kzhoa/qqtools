@@ -10,6 +10,7 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Callable, Iterator, Literal, TypeVar
 
+from ..infrastructure.filesystem import atomic_replace_bytes_advisory, fsync_directory, read_regular_bytes_limited
 from .work_budget import diagnostic_increment, diagnostic_span
 
 T = TypeVar("T")
@@ -113,6 +114,7 @@ def atomic_replace(
     before_replace: Callable[[os.stat_result], None] | None = None,
     on_persisted_bytes: Callable[[bytes], None] | None = None,
     io_step_observer: Callable[[str], None] | None = None,
+    dir_sync_batch: DirectorySyncBatch | None = None,
 ) -> os.stat_result | None:
     return _atomic_replace_json(
         path,
@@ -120,15 +122,25 @@ def atomic_replace(
         before_replace=before_replace,
         on_persisted_bytes=on_persisted_bytes,
         io_step_observer=io_step_observer,
+        dir_sync_batch=dir_sync_batch,
     )
 
 
 @diagnostic_span("store.atomic_replace")
 def atomic_replace_encoded_json(
-    path: Path, encoded: bytes, *, before_replace: Callable[[os.stat_result], None] | None = None
+    path: Path,
+    encoded: bytes,
+    *,
+    before_replace: Callable[[os.stat_result], None] | None = None,
+    dir_sync_batch: DirectorySyncBatch | None = None,
 ) -> os.stat_result | None:
     """Persist bytes from persisted_json_bytes after the caller has admitted their exact size."""
-    return _atomic_replace_json(path, lambda: encoded, before_replace=before_replace)
+    return _atomic_replace_json(
+        path,
+        lambda: encoded,
+        before_replace=before_replace,
+        dir_sync_batch=dir_sync_batch,
+    )
 
 
 def _atomic_replace_json(
@@ -138,6 +150,7 @@ def _atomic_replace_json(
     before_replace: Callable[[os.stat_result], None] | None = None,
     on_persisted_bytes: Callable[[bytes], None] | None = None,
     io_step_observer: Callable[[str], None] | None = None,
+    dir_sync_batch: DirectorySyncBatch | None = None,
 ) -> os.stat_result | None:
     _require_migration_json_io_authorization()
     temporary: str | None = None
@@ -178,14 +191,13 @@ def _atomic_replace_json(
             replace_started = True
             os.replace(temporary, path)
         replace_completed = True
-        if io_step_observer is not None:
-            io_step_observer("directory_fsync")
-        directory_fd = os.open(path.parent, os.O_DIRECTORY)
-        try:
+        if dir_sync_batch is not None:
+            dir_sync_batch.add(path.parent)
+        else:
+            if io_step_observer is not None:
+                io_step_observer("directory_fsync")
             with diagnostic_span("store.fsync"):
-                os.fsync(directory_fd)
-        finally:
-            os.close(directory_fd)
+                fsync_directory(path.parent)
         try:
             post_stat = os.lstat(path)
         except OSError:
@@ -237,6 +249,68 @@ def read_json(path: Path) -> dict[str, Any]:
         value = json.load(handle)
     if not isinstance(value, dict):
         raise ValueError(f"Expected JSON object at {path}.")
+    return value
+
+
+def atomic_replace_advisory(path: Path, value: dict[str, Any]) -> None:
+    """Atomically replace an advisory JSON file without fsync while honoring fences."""
+    _require_migration_json_io_authorization()
+    check_mutation_fence(path)
+    encoded = persisted_json_bytes(value)
+    atomic_replace_bytes_advisory(
+        path,
+        encoded,
+        before_replace=lambda: check_mutation_fence(path),
+    )
+
+
+def sync_directory_fenced(path: Path) -> None:
+    """Fsync a real directory while enforcing enclosing mutation fences."""
+    check_mutation_fence(path)
+    with diagnostic_span("store.fsync"):
+        fsync_directory(path, before_fsync=lambda: check_mutation_fence(path))
+
+
+class DirectorySyncBatch:
+    """Deduplicated batch of fenced directory fsync operations."""
+
+    def __init__(self) -> None:
+        self._directories: set[Path] = set()
+
+    def add(self, directory: Path) -> None:
+        self._directories.add(Path(directory))
+
+    def flush(self) -> int:
+        directories = sorted(self._directories)
+        self._directories.clear()
+        for directory in directories:
+            try:
+                sync_directory_fenced(directory)
+            except OSError as exc:
+                raise AtomicReplaceError("post_replace", exc) from exc
+        return len(directories)
+
+    def __enter__(self) -> DirectorySyncBatch:
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        if exc_type is None:
+            self.flush()
+
+
+@diagnostic_span("store.read_json_limited")
+def read_regular_json_limited(
+    path: Path,
+    *,
+    max_bytes: int,
+    record_type: str = "json_record",
+) -> dict[str, Any]:
+    """Read one bounded regular JSON object without following symlinks."""
+    _require_migration_json_io_authorization()
+    encoded = read_regular_bytes_limited(path, max_bytes=max_bytes, record_type=record_type)
+    value = json.loads(encoded.decode("utf-8"))
+    if type(value) is not dict:
+        raise ValueError(f"{record_type} must be a JSON object: {path}")
     return value
 
 

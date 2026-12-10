@@ -10,6 +10,7 @@ import pytest
 
 from qqtools.plugins.qexp.agent import dispatch_loop
 from qqtools.plugins.qexp.agent.project_io.controller import ProjectIOController
+from qqtools.plugins.qexp.agent.project_io.drivers.scheduler_dispatch import SchedulerDispatchDriver
 from qqtools.plugins.qexp.agent.project_io.executor import ProjectIOExecutor
 from qqtools.plugins.qexp.runtime.locks import exclusive
 from qqtools.plugins.qexp.runtime.paths import local_paths
@@ -59,7 +60,8 @@ def test_each_required_directory_and_record_is_read_once(tmp_path, monkeypatch, 
         reservations.reserve(tmp_path, "last", [2])
     elif operation == "primary":
         required = cpu + gpu
-        digest, usage = ProjectIOController._primary_capacity_snapshot(controller)
+        driver = SimpleNamespace(_services=controller)
+        digest, usage = SchedulerDispatchDriver.primary_capacity_snapshot(driver)
         records = [read_json(files[key])["reservation"] for key in sorted(files)]
         encoded = json.dumps({"cpu_capacity": 3, "reservations": records}, sort_keys=True, separators=(",", ":"))
         assert (digest, usage) == (hashlib.sha256(encoded.encode()).hexdigest(), {})
@@ -161,7 +163,8 @@ def test_nonblocking_observation_reports_contention(tmp_path, lock):
 def test_controller_digest_uses_filtered_records_and_rechecks_policy(tmp_path):
     cpu_lane.set_cpu_lane_capacity(tmp_path, capacity=1)
     controller = SimpleNamespace(runtime=SimpleNamespace(root=tmp_path))
-    observe = lambda: ProjectIOController._primary_capacity_snapshot(controller)
+    driver = SimpleNamespace(_services=controller)
+    observe = lambda: SchedulerDispatchDriver.primary_capacity_snapshot(driver)
     before = observe()
     seed(tmp_path, "cpu_active", "uncertain", cpu_slots=1)
     assert observe() == before

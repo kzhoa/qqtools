@@ -11,8 +11,9 @@ from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
 from qqtools.plugins.qexp.runtime.tasks import load_task
 from qqtools.plugins.qexp.runtime.termination import attempt_control_lock, create_decision, update_decision
 from qqtools.plugins.qexp.runtime.work_budget import activate_diagnostics
-from qqtools.plugins.qexp.scheduler import authorize_launch, cancel_task, claim_task
+from qqtools.plugins.qexp.scheduling.offline_authority import cancel_task
 from tests.fixtures.qexp_legacy_ownership import persist_legacy_orphan
+from tests.helpers.qexp.scheduling import authorize_launch, claim_task
 
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
 

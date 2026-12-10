@@ -495,3 +495,21 @@ def test_group_step_preserves_early_schedule_and_rejects_replayed_due_retry(tmp_
     for stale in (early, competing, due):
         stale.settle(cfg, operation)
         assert read_work(cfg, **key) == settled
+
+
+def test_cleanup_capture_roots_requires_bound_resolver_for_managed_cleanup(tmp_path: Path) -> None:
+    from qqtools.plugins.qexp.runtime import cleanup_maintenance
+    from qqtools.plugins.qexp.runtime.maintenance_hooks import _CURRENT_HOOKS, MaintenanceHooks, maintenance_hooks
+
+    cfg = SimpleNamespace(runtime_root=tmp_path / "project-runtime")
+    token = _CURRENT_HOOKS.set(MaintenanceHooks())
+    try:
+        with pytest.raises(RuntimeError, match="capture_roots_resolver"):
+            cleanup_maintenance._cleanup_capture_roots(cfg, tmp_path / "machine-runtime")
+        assert cleanup_maintenance._cleanup_capture_roots(cfg, None) == [cfg.runtime_root]
+        assert cleanup_maintenance._cleanup_capture_roots(cfg, cfg.runtime_root) == [cfg.runtime_root]
+        expected = [cfg.runtime_root, tmp_path / "legacy-runtime"]
+        with maintenance_hooks(capture_roots_resolver=lambda _cfg, _root: expected):
+            assert cleanup_maintenance._cleanup_capture_roots(cfg, tmp_path / "machine-runtime") == expected
+    finally:
+        _CURRENT_HOOKS.reset(token)

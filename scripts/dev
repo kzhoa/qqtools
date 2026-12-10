@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -23,7 +24,13 @@ def run(command: list[str]) -> int:
 
 
 def tox_work_dir() -> Path:
-    return Path.home() / ".cache" / "qqtools" / "tox"
+    override = os.environ.get("QQTOOLS_TOX_WORK_DIR", "").strip()
+    if override:
+        return Path(override).expanduser()
+    xdg_data_home = os.environ.get("XDG_DATA_HOME", "").strip()
+    if xdg_data_home:
+        return Path(xdg_data_home).expanduser() / "qqtools" / "tox"
+    return Path.home() / ".local" / "share" / "qqtools" / "tox"
 
 
 def prepare_env() -> int:

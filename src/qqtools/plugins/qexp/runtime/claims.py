@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any, Callable
 
 from ..config_types import RootConfig
-from .group_discovery.changes import record_task_change
+from .group_discovery.task_change_journal import record_task_change
 from .locks import task_writer_lock
 from .paths import shared_paths
 from .records import utc_now

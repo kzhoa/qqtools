@@ -187,6 +187,11 @@ class ProjectIOAdmission:
         return self._active
 
     @property
+    def draining(self) -> bool:
+        """Whether ``finish()`` is currently executing granted actions."""
+        return self._draining
+
+    @property
     def pending_count(self) -> int:
         """Return the number of candidates retained during the active pass."""
         return len(self._collected) if self._active else 0

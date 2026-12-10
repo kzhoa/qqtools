@@ -14,7 +14,7 @@ from qqtools.plugins.qexp.runtime.records import utc_now
 from qqtools.plugins.qexp.runtime.resources.reservations import active_reservations
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
 from qqtools.plugins.qexp.runtime.tasks import load_task
-from qqtools.plugins.qexp.scheduler import authorize_launch, claim_task
+from tests.helpers.qexp.scheduling import authorize_launch, claim_task
 
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
 
@@ -106,10 +106,10 @@ def test_startup_and_each_slice_do_not_drain_retained_inventory(tmp_path, monkey
 def test_bounded_materialization_and_offline_completion_survive_restart(tmp_path, monkeypatch, authority_mode):
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
     if authority_mode == "holder_bound":
-        from qqtools.plugins.qexp.lease import ClockCapability
+        from qqtools.plugins.qexp.infrastructure.clock import ClockCapability
 
         monkeypatch.setattr(
-            "qqtools.plugins.qexp.scheduler.clock_capability",
+            "tests.helpers.qexp.scheduling.clock_capability",
             lambda *_args: ClockCapability("unavailable", "no_qualified_provider"),
         )
     task, attempt = _registration(cfg)
@@ -843,7 +843,7 @@ def test_late_running_publication_cannot_resurrect_terminal_attempt(
 ):
     from qqtools.plugins.qexp import authority
     from qqtools.plugins.qexp.runtime.paths import task_path
-    from qqtools.plugins.qexp.scheduler import fail_attempt
+    from qqtools.plugins.qexp.scheduling.offline_authority import fail_attempt
 
     cfg, task, attempt, paths, supervisor = running_publication_case
     real_publish = authority.publish_running_registration

@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING
 from .machine_snapshot_publication_health import observation_timestamp
 
 if TYPE_CHECKING:
-    from .project_io.identity import ValidationIdentity
+    from .project_io.protocol import ValidationIdentity
 
 REGISTRATION_RENEWAL_HEALTH_ITEM_LIMIT = 8
 _CAUSE_PATTERN = re.compile(r"[A-Za-z0-9._-]{1,160}")

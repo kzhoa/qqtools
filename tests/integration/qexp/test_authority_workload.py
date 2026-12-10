@@ -30,7 +30,7 @@ from qqtools.plugins.qexp.runtime.paths import attempt_path, local_paths
 from qqtools.plugins.qexp.runtime.resources.reservations import active_reservations
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
 from qqtools.plugins.qexp.runtime.tasks import load_task
-from qqtools.plugins.qexp.scheduler import cancel_task
+from qqtools.plugins.qexp.scheduling.offline_authority import cancel_task
 from qqtools.plugins.qexp.tmux import is_libtmux_available
 from tests.helpers.qexp.lifecycle import wait_all, wait_until
 from tests.helpers.qexp.resources import _has_active_unix_socket

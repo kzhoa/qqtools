@@ -21,8 +21,8 @@ from qqtools.plugins.qexp.runtime.progress import ProgressProjector, local_progr
 from qqtools.plugins.qexp.runtime.progress_v3 import ProgressV3Projector
 from qqtools.plugins.qexp.runtime.store import read_json
 from qqtools.plugins.qexp.runtime.submission import submit_specs
-from qqtools.plugins.qexp.scheduler import authorize_launch, claim_task
 from qqtools.qexp._progress_protocol import replace_advisory_snapshot
+from tests.helpers.qexp.scheduling import authorize_launch, claim_task
 
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
 

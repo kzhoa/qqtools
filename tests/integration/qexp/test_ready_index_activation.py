@@ -35,8 +35,18 @@ pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
 
 
 class _NoopExecutor:
-    def launch_attempt(self, _cfg, _task_id, _attempt) -> None:
-        pass
+    def initiate_authorized_attempt(self, cfg, *, claim_identity, launch_id, launch_handoff_timeout_seconds=None):
+        from types import SimpleNamespace
+
+        from qqtools.plugins.qexp.executor import LaunchHandle, LaunchHandoff
+
+        attempt_id = claim_identity["attempt_id"]
+        intent = cfg.runtime_root / "launch-intents" / f"{attempt_id}.json"
+        intent.parent.mkdir(parents=True, exist_ok=True)
+        intent.touch()
+        process = SimpleNamespace(pid=4321, poll=lambda: 0)
+        handle = LaunchHandle("detached", process, runner_process=process)
+        return handle, LaunchHandoff(attempt_id, intent, 0.0, handle)
 
 
 def test_ready_state_facade_exports_the_actual_owner_symbols() -> None:
@@ -78,29 +88,30 @@ def test_first_dispatch_from_new_root_does_not_rebuild_ready_projection(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from qqtools.plugins.qexp.agent.context import MachineRuntime
-    from qqtools.plugins.qexp.agent.lifecycle import dispatch_machine_cycle_locked
+    from tests.helpers.qexp.scheduling import attached_project_io_executor, run_isolated_dispatch_until
 
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
-    submit(cfg, ["echo", "ok"], working_dir=tmp_path)
+    task = submit(cfg, ["echo", "ok"], working_dir=tmp_path)
     runtime = MachineRuntime(tmp_path / "machine-runtime")
     runtime.add_binding(cfg.shared_root, cfg.machine_name)
-    build_calls: list[str] = []
+    build_calls: list[dict] = []
 
-    def unexpected_build(_cfg):
-        build_calls.append(read_ready_index_state(_cfg))
-        raise AssertionError("active fresh-root projection must not enter ready rebuild")
+    with attached_project_io_executor(runtime) as io_executor:
+        original_prepare = io_executor.prepare_scheduler_ready_index_build
 
-    monkeypatch.setattr("qqtools.plugins.qexp.agent.dispatch_loop.advance_ready_index_build", unexpected_build)
+        def record_ready_build(*args, **kwargs):
+            build_calls.append(kwargs)
+            return original_prepare(*args, **kwargs)
 
-    dispatch_machine_cycle_locked(
-        runtime,
-        available_gpus=[0],
-        executor=_NoopExecutor(),
-        supervise=False,
-        publish_snapshots=False,
-    )
+        monkeypatch.setattr(io_executor, "prepare_scheduler_ready_index_build", record_ready_build)
+        run_isolated_dispatch_until(
+            runtime,
+            lambda results: any(item.get("launched") == [task.task_id] for item in results),
+            available_gpus=[0],
+            executor=_NoopExecutor(),
+        )
 
-    assert build_calls == []
+    assert all(call.get("observed_only") is True for call in build_calls)
     assert read_ready_index_state(cfg) == "active"
 
 
@@ -551,7 +562,7 @@ def test_partition_removal_recheck_avoids_false_degradation(tmp_path: Path) -> N
     task = submit(cfg, ["echo", "removed"], task_id="remvedta28bb")
     _finish_build(cfg)
     reference = _ready_reference(cfg, load_task(cfg, task.task_id))
-    from qqtools.plugins.qexp.scheduler import claim_task
+    from tests.helpers.qexp.scheduling import claim_task
 
     assert claim_task(cfg, task.task_id, [0]) is not None
     route_key = f"home.{cfg.machine_name}"
@@ -677,7 +688,7 @@ def test_recent_incompatible_agent_blocks_cutover(tmp_path: Path) -> None:
 def test_nonqueued_task_needs_no_marker_at_cutover(tmp_path: Path) -> None:
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
     task = submit(cfg, ["echo", "running"], task_id="rnnngtas4c62")
-    from qqtools.plugins.qexp.scheduler import claim_task
+    from tests.helpers.qexp.scheduling import claim_task
 
     claim_task(cfg, task.task_id, [0])
 

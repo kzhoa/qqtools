@@ -23,7 +23,8 @@ from qqtools.plugins.qexp.agent.project_admin import register_project
 from qqtools.plugins.qexp.agent.scheduler_diagnostics import SchedulerDiagnosticStore
 from qqtools.plugins.qexp.agent.setup import initialize_machine
 from qqtools.plugins.qexp.cli.entrypoint import main
-from qqtools.plugins.qexp.lease import ClockObservation
+from qqtools.plugins.qexp.executor import LaunchHandle, LaunchHandoff
+from qqtools.plugins.qexp.infrastructure.clock import ClockObservation
 from qqtools.plugins.qexp.runtime.paths import attempt_path, local_paths
 from qqtools.plugins.qexp.runtime.resources.reservations import (
     ReservationIdentity,
@@ -32,8 +33,13 @@ from qqtools.plugins.qexp.runtime.resources.reservations import (
 )
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
 from qqtools.plugins.qexp.runtime.tasks import load_task, save_task
-from qqtools.plugins.qexp.scheduler import authorize_launch, claim_task
 from tests.helpers.qexp.lifecycle import LifecycleLab, wait_until
+from tests.helpers.qexp.scheduling import (
+    attached_project_io_executor,
+    authorize_launch,
+    claim_task,
+    run_isolated_dispatch_until,
+)
 
 pytestmark = pytest.mark.integration
 
@@ -82,6 +88,17 @@ def claim(machine, task, gpu, *, lease_seconds=None):
     )
     assert attempt is not None and attempt.authority_mode == "bounded_lease"
     return attempt
+
+
+class _NoopIsolatedExecutor:
+    def initiate_authorized_attempt(self, cfg, *, claim_identity, launch_id, launch_handoff_timeout_seconds=None):
+        attempt_id = claim_identity["attempt_id"]
+        intent = cfg.runtime_root / "launch-intents" / f"{attempt_id}.json"
+        intent.parent.mkdir(parents=True, exist_ok=True)
+        intent.touch()
+        process = SimpleNamespace(pid=4321, poll=lambda: None)
+        handle = LaunchHandle("detached", process, runner_process=process)
+        return handle, LaunchHandoff(attempt_id, intent, time.monotonic() + 60.0, handle)
 
 
 def set_deadline(cfg, attempt, seconds):
@@ -166,7 +183,7 @@ def test_split_launch_commit_retains_original_reservation_and_replays(machine, c
             return datetime.now(tz) - timedelta(seconds=90)
 
     with monkeypatch.context() as launch_time:
-        launch_time.setattr("qqtools.plugins.qexp.scheduler.datetime", BeforeDeadline)
+        launch_time.setattr("qqtools.plugins.qexp.domain.attempt_invariants.datetime", BeforeDeadline)
         assert authorize_launch(
             cfg, task.task_id, first.attempt_id, first.current_fencing_token, reservation_runtime_root=runtime.root
         )
@@ -175,7 +192,16 @@ def test_split_launch_commit_retains_original_reservation_and_replays(machine, c
     if entry == "cli":
         cli(capsys, command)
     else:
-        dispatch_machine_cycle(runtime, available_gpus=[], executor=SimpleNamespace(launch_attempt=lambda *_: None))
+        with attached_project_io_executor(runtime) as io_executor:
+            run_isolated_dispatch_until(
+                runtime,
+                lambda _results: (
+                    runtime.authority_ready_generations.get(machine[2].project_id) == machine[2].registration_generation
+                    and not io_executor.has_unfinished_work()
+                ),
+                available_gpus=[],
+                executor=_NoopIsolatedExecutor(),
+            )
     assert [r["reservation_id"] for r in active_reservations(runtime.root)] == [first.reservation_id]
     assert load_task(cfg, task.task_id).claim_control["active_claim"]["attempt_id"] == first.attempt_id
     assert authorize_launch(
@@ -289,15 +315,21 @@ def test_project_commit_survives_owner_cleanup_interruption(machine, capsys, mon
         cli(capsys, command)
     returning = MachineRuntime(runtime.root)
     release_mtime = None
-    for _ in range(2):
-        dispatch_machine_cycle(returning, available_gpus=[], executor=SimpleNamespace(launch_attempt=lambda *_: None))
-        assert read_json(release)["reservation"]["release_reason"] == "lease_expired_before_launch"
-        if release_mtime is not None:
-            assert release.stat().st_mtime_ns == release_mtime
-        release_mtime = release.stat().st_mtime_ns
-        assert [record["reservation_id"] for record in active_reservations(runtime.root)] == (
-            [successor.reservation_id] if successor else []
-        )
+    with attached_project_io_executor(returning) as io_executor:
+        for _ in range(2):
+            run_isolated_dispatch_until(
+                returning,
+                lambda _results: release.exists() and not io_executor.has_unfinished_work(),
+                available_gpus=[],
+                executor=_NoopIsolatedExecutor(),
+            )
+            assert read_json(release)["reservation"]["release_reason"] == "lease_expired_before_launch"
+            if release_mtime is not None:
+                assert release.stat().st_mtime_ns == release_mtime
+            release_mtime = release.stat().st_mtime_ns
+            assert [record["reservation_id"] for record in active_reservations(runtime.root)] == (
+                [successor.reservation_id] if successor else []
+            )
     current = load_task(cfg, task.task_id)
     if successor:
         assert current.claim_control["active_claim"]["attempt_id"] == successor.attempt_id
@@ -470,7 +502,9 @@ def test_copied_command_rechecks_current_authority(machine, capsys, state, monke
         record = read_json(path)
         record["clock_capability"]["observation"]["monotonic_observed_at"] = time.monotonic() + 1000
         atomic_replace(path, record)
-        monkeypatch.setattr("qqtools.plugins.qexp.lease._provider_observations", lambda _: ([], ["unavailable"]))
+        monkeypatch.setattr(
+            "qqtools.plugins.qexp.runtime.lease._provider_observations", lambda _: ([], ["unavailable"])
+        )
     elif state == "reservation_changed":
         record_path = local_paths(runtime.root)["active"] / f"{first.reservation_id}.json"
         record = read_json(record_path)
@@ -502,8 +536,14 @@ def test_daemon_wins_before_copied_command_and_successor_is_also_overdue(machine
     prefix = ["--machine-runtime-root", str(runtime.root), "--project", str(cfg.project_root)]
     status = cli(capsys, [*prefix, "status"])
     (command,) = [shlex.split(cmd)[1:] for cmd in status["next_actions"] if "recover-prelaunch" in cmd]
-    dispatch_machine_cycle(runtime, available_gpus=[], executor=SimpleNamespace(launch_attempt=lambda *_: None))
     release_path = local_paths(runtime.root)["released"] / f"{original.reservation_id}.json"
+    with attached_project_io_executor(runtime):
+        run_isolated_dispatch_until(
+            runtime,
+            lambda _results: release_path.exists(),
+            available_gpus=[],
+            executor=_NoopIsolatedExecutor(),
+        )
     assert read_json(release_path)["reservation"]["release_reason"] == "lease_expired_before_launch"
     successor = claim(machine, task, 1)
     set_deadline(cfg, successor, -60)
@@ -640,7 +680,9 @@ def test_public_recovery_allows_exactly_one_replacement_through_machine_dispatch
         details = cli(capsys, [*prefix, "task", "show", task.task_id, "--details"])
         assert details["prelaunch"][0]["attempt_phase"] == "claimed"
         assert details["prelaunch"][0]["gpu_ids"] == [1]
-        from qqtools.plugins.qexp.agent.project_io.controller import _PRELAUNCH_RESERVATION_RECHECK_SECONDS
+        from qqtools.plugins.qexp.agent.project_io.drivers.common import (
+            PRELAUNCH_RESERVATION_RECHECK_SECONDS as _PRELAUNCH_RESERVATION_RECHECK_SECONDS,
+        )
 
         time.sleep(_PRELAUNCH_RESERVATION_RECHECK_SECONDS)
         command = []

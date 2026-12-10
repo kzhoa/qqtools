@@ -865,7 +865,7 @@ for line in sys.stdin:
             print(json.dumps({"acquired": acquired, "tmpdir": os.environ["TMPDIR"]}), flush=True)
     elif command == "claim_task":
         from qqtools.plugins.qexp.config_types import RootConfig
-        from qqtools.plugins.qexp.scheduler import claim_task
+        from tests.helpers.qexp.scheduling import claim_task
         shared_root = Path(os.environ["QEXP_TEST_SHARED_ROOT"])
         cfg = RootConfig(
             shared_root,
@@ -881,7 +881,7 @@ for line in sys.stdin:
         }), flush=True)
     elif command == "authorize_launch":
         from qqtools.plugins.qexp.config_types import RootConfig
-        from qqtools.plugins.qexp.scheduler import authorize_launch
+        from tests.helpers.qexp.scheduling import authorize_launch
         shared_root = Path(os.environ["QEXP_TEST_SHARED_ROOT"])
         cfg = RootConfig(
             shared_root,
@@ -898,7 +898,7 @@ for line in sys.stdin:
         print(json.dumps({"authorized": authorized}), flush=True)
     elif command == "cancel_task":
         from qqtools.plugins.qexp.config_types import RootConfig
-        from qqtools.plugins.qexp.scheduler import cancel_task
+        from qqtools.plugins.qexp.scheduling.offline_authority import cancel_task
         shared_root = Path(os.environ["QEXP_TEST_SHARED_ROOT"])
         cfg = RootConfig(
             shared_root,
@@ -910,7 +910,7 @@ for line in sys.stdin:
         print(json.dumps({"state": task.state["projection"]}), flush=True)
     elif command == "fail_attempt":
         from qqtools.plugins.qexp.config_types import RootConfig
-        from qqtools.plugins.qexp.scheduler import fail_attempt
+        from qqtools.plugins.qexp.scheduling.offline_authority import fail_attempt
         shared_root = Path(os.environ["QEXP_TEST_SHARED_ROOT"])
         cfg = RootConfig(
             shared_root,

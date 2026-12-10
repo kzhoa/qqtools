@@ -101,8 +101,12 @@ def test_common_admission_consumes_source_retention_without_inline_domain_io(cas
     runtime, binding, source, checkpoint, state, executor = case
     revision, _ = runtime.load_registry_snapshot()
     controller = ProjectIOController(runtime, executor)
+    from qqtools.plugins.qexp.agent import recovery_worker
+
     monkeypatch.setattr(
-        worker, "handle_recovery_request", lambda *_, **__: pytest.fail("controller ran source transaction inline")
+        recovery_worker,
+        "handle_recovery_request",
+        lambda *_, **__: pytest.fail("controller ran source transaction inline"),
     )
     deadline = time.monotonic() + 5
     completed = {}

@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-import os
 from contextlib import nullcontext
 from typing import Callable
 
 from .paths import task_path
-from .records import TaskRecord, utc_now
-from .store import atomic_replace, fenced_mutations, read_json
+from .project_format import validate_project_format
+from .records import TASK_ID_PATTERN, TaskRecord, utc_now
+from .store import atomic_replace, fenced_mutations, read_json, sync_directory_fenced
 from .work_budget import diagnostic_increment, diagnostic_span
 
 
@@ -17,6 +17,31 @@ def load_task(cfg: object, task_id: str) -> TaskRecord:
         diagnostic_increment("task_json_read.records")
         value = read_json(task_path(cfg.shared_root, task_id))
         return TaskRecord.from_dict(value)
+
+
+def _load_previous_task_for_fast_path(path: object, task_id: str) -> TaskRecord | None:
+    if not isinstance(task_id, str) or TASK_ID_PATTERN.fullmatch(task_id) is None:
+        return None
+    try:
+        previous = TaskRecord.from_dict(read_json(path))
+    except (FileNotFoundError, KeyError, TypeError, ValueError):
+        return None
+    if previous.task_id != task_id:
+        return None
+    return previous
+
+
+def _observation_membership_unchanged(previous: TaskRecord | None, current: TaskRecord) -> bool:
+    if previous is None:
+        return False
+    phase_changed_at = previous.state.get("phase_changed_at")
+    if not isinstance(phase_changed_at, str) or not phase_changed_at:
+        return False
+    return (
+        previous.state.get("projection") == current.state.get("projection")
+        and previous.group_name == current.group_name
+        and previous.name == current.name
+    )
 
 
 def save_task(
@@ -31,6 +56,7 @@ def save_task(
     from .ready.index import task_should_have_ready_marker
 
     assert_ready_writer_compatible(cfg)
+    validate_project_format(cfg)
     path = task_path(cfg.shared_root, task.task_id)
 
     def write_truth(previous: TaskRecord | None) -> None:
@@ -61,23 +87,35 @@ def save_task(
             task.state["phase_changed_at"] = phase_changed_at
 
     with fenced_mutations(cfg.shared_root, mutation_fence):
+        previous = _load_previous_task_for_fast_path(path, task.task_id)
+        if _observation_membership_unchanged(previous, task):
+            write_truth(previous)
+            return
         publish_task(cfg, task, write_truth)
 
 
 def _unlink_task_truth(cfg: object, task_id: str) -> None:
     path = task_path(cfg.shared_root, task_id)
     path.unlink(missing_ok=True)
-    descriptor = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
+    sync_directory_fenced(path.parent)
 
 
-def delete_task(cfg: object, task_id: str) -> None:
+def delete_task(
+    cfg: object,
+    task_id: str,
+    *,
+    permanent: bool = False,
+    submission_operation_id: str | None = None,
+) -> None:
     """Durably delete Task truth and retire its observation memberships."""
     from .observation.projection import delete_task_truth
     from .ready import assert_ready_writer_compatible
 
     assert_ready_writer_compatible(cfg)
-    delete_task_truth(cfg, task_id, lambda: _unlink_task_truth(cfg, task_id))
+    delete_task_truth(
+        cfg,
+        task_id,
+        lambda: _unlink_task_truth(cfg, task_id),
+        permanent=permanent,
+        submission_operation_id=submission_operation_id,
+    )

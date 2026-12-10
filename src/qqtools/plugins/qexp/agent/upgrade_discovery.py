@@ -10,10 +10,14 @@ from datetime import datetime, timezone
 from threading import Event, Thread
 from typing import Any
 
-from ...agent.context import MachineRuntime, ProjectBinding
-from ...runtime.store import atomic_replace, read_json
-from ..project_format import UnsupportedFormatError
-from .framework import UpgradeCoordinator, pending_upgrade_requires_completion, upgrade_blocks_idle_census
+from ..runtime.project_format import UnsupportedFormatError
+from ..runtime.store import atomic_replace, read_json
+from ..runtime.upgrade.framework import (
+    UpgradeCoordinator,
+    pending_upgrade_requires_completion,
+    upgrade_blocks_idle_census,
+)
+from .context import MachineRuntime, ProjectBinding
 
 
 def _idle_blocked_project_ids(

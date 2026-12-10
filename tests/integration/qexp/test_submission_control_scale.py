@@ -11,11 +11,12 @@ import time
 
 import pytest
 
-from qqtools.plugins.qexp import init_shared_root, scheduler, submit
+from qqtools.plugins.qexp import init_shared_root, submit
 from qqtools.plugins.qexp.runtime import submission_control as control
 from qqtools.plugins.qexp.runtime.paths import submission_path
 from qqtools.plugins.qexp.runtime.ready import classify_ready_marker, routes
 from qqtools.plugins.qexp.runtime.store import read_json
+from tests.helpers.qexp.scheduling import claim_task, is_task_claim_eligible
 
 pytestmark = pytest.mark.integration
 
@@ -64,8 +65,8 @@ def test_bulk_history_has_bounded_admission_reads(tmp_path, monkeypatch, retaine
         guard.setattr(type(path), "open", observe_open)
         guard.setattr(os, "open", observe_os_open)
         assert classify_ready_marker(cfg, ready_ref).classification == "claimable"
-        assert scheduler._eligible(cfg, task)
-        attempt = scheduler.claim_task(cfg, task.task_id, [0])
+        assert is_task_claim_eligible(cfg, task)
+        attempt = claim_task(cfg, task.task_id, [0])
         assert attempt is not None
         assert attempt.task_id == task.task_id
     record_property("retained_submission_members", retained)

@@ -78,7 +78,7 @@ def test_recovery_settles_only_positive_superseded_evidence_not_missing_or_inval
     with runtime.registry_guard(), runtime.binding_commit_guard(binding):
         assert executor.start(request.request_id) is not None
         result = consume(executor, request)
-    assert read_json(cfg.shared_root / "schema/version.json")["schema"]["required_capabilities"] == []
+    assert read_json(cfg.shared_root / "schema/version.json")["schema"]["required_capabilities"] == ["task-events-v1"]
     assert (path.read_bytes() if path.exists() else None) == before
     if change in {"invalid", "missing", "expired"}:
         assert result.evidence.get("state") != "superseded"
@@ -120,7 +120,7 @@ def test_actual_worker_prepares_registration_and_root_while_parent_holds_machine
     assert current["version"] == 1
     for key in ("generation", "runtime_root", "runtime_instance_id", "eligibility_expires_at"):
         assert current[key] == original[key]
-    assert read_json(cfg.shared_root / "schema/version.json")["schema"]["required_capabilities"] == []
+    assert read_json(cfg.shared_root / "schema/version.json")["schema"]["required_capabilities"] == ["task-events-v1"]
     assert runtime.paths["registry"].read_bytes() == before
     assert not (runtime.project_paths(binding.project_id)["root"] / "responsibility-writer-capture.json").exists()
 
@@ -218,7 +218,7 @@ def test_local_pending_migration_defers_without_shared_writes(case):
     result = consume(executor, request)
     assert dict(result.evidence) == {"state": "waiting", "registration_prepared": False, "admission_fenced": False}
     assert registration(cfg) == original
-    assert read_json(cfg.shared_root / "schema/version.json")["schema"]["required_capabilities"] == []
+    assert read_json(cfg.shared_root / "schema/version.json")["schema"]["required_capabilities"] == ["task-events-v1"]
 
 
 def test_schema_busy_does_not_confuse_prepared_registration_with_root_admission(case):
@@ -231,19 +231,23 @@ def test_schema_busy_does_not_confuse_prepared_registration_with_root_admission(
         result = consume(executor, request)
     assert dict(result.evidence) == {"state": "waiting", "registration_prepared": True, "admission_fenced": False}
     assert registration(cfg)["recovery_prepared"] is True
-    assert read_json(cfg.shared_root / "schema/version.json")["schema"]["required_capabilities"] == []
+    assert read_json(cfg.shared_root / "schema/version.json")["schema"]["required_capabilities"] == ["task-events-v1"]
     retry = executor.prepare_recovery_admission(binding, revision)
     assert executor.start(retry.request_id) is not None
     assert consume(executor, retry).evidence["state"] == "ready"
-    assert read_json(cfg.shared_root / "schema/version.json")["schema"]["required_capabilities"] == []
+    assert read_json(cfg.shared_root / "schema/version.json")["schema"]["required_capabilities"] == ["task-events-v1"]
 
 
 def test_common_arbiter_consumes_recovery_readiness_without_inline_shared_domain(case, monkeypatch):
     runtime, binding, cfg, executor = case
     revision, _ = runtime.load_registry_snapshot()
     controller = ProjectIOController(runtime, executor)
+    from qqtools.plugins.qexp.agent import recovery_worker
+
     monkeypatch.setattr(
-        worker, "handle_recovery_request", lambda *_, **__: pytest.fail("coordinator ran shared preparation inline")
+        recovery_worker,
+        "handle_recovery_request",
+        lambda *_, **__: pytest.fail("coordinator ran shared preparation inline"),
     )
     deadline = time.monotonic() + 5
     completed = {}
@@ -253,7 +257,7 @@ def test_common_arbiter_consumes_recovery_readiness_without_inline_shared_domain
             break
         time.sleep(0.01)
     assert completed[binding.project_id]["state"] == "ready"
-    assert read_json(cfg.shared_root / "schema/version.json")["schema"]["required_capabilities"] == []
+    assert read_json(cfg.shared_root / "schema/version.json")["schema"]["required_capabilities"] == ["task-events-v1"]
     assert not executor.unresolved_requests()
 
 
@@ -297,7 +301,7 @@ def test_lost_readiness_after_shared_publication_retains_ambiguous_outcome(case,
     assert result.reason_code == "project_io_outcome_unknown"
     assert not result.evidence
     assert registration(cfg)["recovery_prepared"] is True
-    assert read_json(cfg.shared_root / "schema/version.json")["schema"]["required_capabilities"] == []
+    assert read_json(cfg.shared_root / "schema/version.json")["schema"]["required_capabilities"] == ["task-events-v1"]
     assert not (runtime.project_paths(binding.project_id)["root"] / "responsibility-writer-capture.json").exists()
 
 
@@ -318,7 +322,7 @@ def test_local_namespace_durability_failure_prevents_registration_conversion(cas
     assert result.status == "retryable_error"
     assert result.reason_code == "project_io_recovery_admission_failed"
     assert registration(cfg) == original
-    assert read_json(cfg.shared_root / "schema/version.json")["schema"]["required_capabilities"] == []
+    assert read_json(cfg.shared_root / "schema/version.json")["schema"]["required_capabilities"] == ["task-events-v1"]
 
 
 def test_journal_arrival_before_conversion_defers_without_retiring_snapshot(case, monkeypatch):
@@ -340,7 +344,7 @@ def test_journal_arrival_before_conversion_defers_without_retiring_snapshot(case
     assert result.status == "completed"
     assert dict(result.evidence) == {"state": "waiting", "registration_prepared": False, "admission_fenced": False}
     assert registration(cfg) == original
-    assert read_json(cfg.shared_root / "schema/version.json")["schema"]["required_capabilities"] == []
+    assert read_json(cfg.shared_root / "schema/version.json")["schema"]["required_capabilities"] == ["task-events-v1"]
     assert read_json(runtime.paths["registration_transaction"]) == journal
 
 

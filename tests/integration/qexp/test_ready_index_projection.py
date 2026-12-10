@@ -25,8 +25,8 @@ from qqtools.plugins.qexp.runtime.ready import (
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
 from qqtools.plugins.qexp.runtime.tasks import load_task
 from qqtools.plugins.qexp.runtime.work_budget import SliceBudget, WorkBudgetPolicy
-from qqtools.plugins.qexp.scheduler import claim_task
 from tests.helpers.qexp.clock import set_offer_evaluation_time
+from tests.helpers.qexp.scheduling import claim_task
 
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
 

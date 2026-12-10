@@ -13,7 +13,7 @@ from qqtools.plugins.qexp.agent.setup import initialize_machine
 from qqtools.plugins.qexp.runtime.paths import local_paths
 from qqtools.plugins.qexp.runtime.resources.reservations import ReservationIdentity, reservation_snapshot
 from qqtools.plugins.qexp.runtime.store import atomic_replace
-from qqtools.plugins.qexp.scheduler import claim_task
+from tests.helpers.qexp.scheduling import claim_task
 
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
 

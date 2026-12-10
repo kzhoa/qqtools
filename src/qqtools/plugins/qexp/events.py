@@ -9,13 +9,14 @@ import math
 import os
 import re
 import stat
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+from .runtime.events import write_diagnostic_event as write_diagnostic_event
+from .runtime.events import write_event as write_event
 from .runtime.paths import local_paths, shared_paths
-from .runtime.records import new_id, validate_identifier
+from .runtime.records import validate_identifier
 from .runtime.store import atomic_replace, iter_json, read_json
 
 _LOCAL_EVENT_MAX_BYTES = 65_536
@@ -57,49 +58,6 @@ def write_notification_diagnostic(
     if isinstance(duration_ms, int) and duration_ms >= 0:
         details["duration_ms"] = duration_ms
     write_diagnostic_event(cfg, event_type, task_id=event.task_id, attempt_id=event.attempt_id, details=details)
-
-
-def write_event(
-    cfg: Any, event_type: str, *, task_id: str | None = None, details: dict[str, Any] | None = None
-) -> None:
-    now = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    event = {
-        "event_id": uuid.uuid4().hex,
-        "event_type": event_type,
-        "task_id": task_id,
-        "machine_name": cfg.machine_name,
-        "timestamp": datetime.now(timezone.utc).isoformat(),
-        "details": details or {},
-    }
-    atomic_replace(shared_paths(cfg.shared_root)["events"] / now / f"{event['event_id']}.json", event)
-
-
-def write_diagnostic_event(
-    cfg: Any,
-    event_type: str,
-    *,
-    task_id: str | None = None,
-    attempt_id: str | None = None,
-    details: dict[str, Any] | None = None,
-) -> None:
-    """Publish diagnostics or preserve them locally when shared storage is unavailable."""
-    try:
-        write_event(cfg, event_type, task_id=task_id, details=details)
-        return
-    except OSError:
-        pass
-    event_id = new_id()
-    event = {
-        "event_id": event_id,
-        "event_type": event_type,
-        "task_id": task_id,
-        "attempt_id": attempt_id,
-        "machine_name": cfg.machine_name,
-        "timestamp": datetime.now(timezone.utc).isoformat(),
-        "details": details or {},
-    }
-    directory = local_paths(cfg.runtime_root)["events"] / (attempt_id or "machine")
-    atomic_replace(directory / f"{event_id}.json", event)
 
 
 def flush_local_event(

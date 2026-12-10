@@ -154,7 +154,7 @@ def retain_terminal_attempt(runtime, binding, monkeypatch):
     from qqtools.plugins.qexp.runtime.paths import attempt_path, local_paths
     from qqtools.plugins.qexp.runtime.records import AttemptRecord
     from qqtools.plugins.qexp.runtime.responsibility import publish_launch
-    from qqtools.plugins.qexp.scheduler import authorize_launch, claim_task
+    from tests.helpers.qexp.scheduling import authorize_launch, claim_task
 
     cfg = _binding_config(runtime, binding)
     task = submit(cfg, ["true"], name="completed job")

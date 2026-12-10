@@ -404,6 +404,7 @@ def test_initial_heartbeat_exception_does_not_prevent_background_retry(tmp_path,
         return "queued"
 
     monkeypatch.setattr(plane, "_publish_project_heartbeats", publish)
+    monkeypatch.setattr(plane, "_run_authority_cycle", lambda: 1.0)
     try:
         plane.start()
         assert recovered.wait(1.0)

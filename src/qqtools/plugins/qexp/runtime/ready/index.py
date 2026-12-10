@@ -16,8 +16,10 @@ from ..dependencies import DependencyGate, dependency_gate
 from ..group_namespace import read_group
 from ..locks import exclusive, schema_lock, schema_writer_lock
 from ..paths import group_path, ready_state_path, shared_paths, task_path
+from ..project_activation import project_activation_transaction
+from ..project_format import validate_project_format
 from ..records import TaskRecord, normalize_group_record, utc_now, validate_identifier
-from ..store import atomic_replace, check_mutation_fence, iter_json, read_json
+from ..store import DirectorySyncBatch, atomic_replace, check_mutation_fence, iter_json, read_json
 from ..submission_control import SubmissionControlUnavailable, read_submission_state
 from ..work_budget import SliceBudget
 from . import primary_candidates, routes, state
@@ -765,6 +767,316 @@ def classify_ready_marker(
     if gate.state != "ready":
         return _classification_result(cfg, reference, "temporarily_unavailable", f"dependency_{gate.state}", task)
     return _classification_result(cfg, reference, "claimable", "eligible_truth", task)
+
+
+def batch_stage_new_tasks(
+    cfg: object,
+    tasks: list[TaskRecord],
+    *,
+    source_transition: str = "submission_stage",
+) -> None:
+    """Stage new Tasks, ready markers, group members, and route partitions in one batch per route.
+
+    Caller must hold the applicable Group and Task locks. Acquires sorted
+    ``ready_locks`` strictly below Task locks, stages reservations/markers/Tasks
+    before exposing slots in ``partition.json``, and emits one activation
+    transaction across the batch.
+    """
+    if not tasks:
+        return
+    state.assert_ready_writer_compatible(cfg)
+    validate_project_format(cfg)
+    state.ensure_ready_layout(cfg)
+    root = cfg.shared_root
+
+    # Clean up any orphaned generation-1 reservation from an earlier crash before Task truth existed.
+    for task in tasks:
+        if routes.reservation_path(root, task.task_id, 1).exists():
+            discard_ready_generation(cfg, task.task_id, 1)
+
+    # Cache primary-demand classification per (group_name, queue_scope, home_machine).
+    primary_cache: dict[tuple[str | None, str, str], bool] = {}
+
+    def _task_is_primary(task: TaskRecord) -> bool:
+        key = (task.group_name, task.placement_runtime["queue_scope"], task.placement_policy["home_machine"])
+        cached = primary_cache.get(key)
+        if cached is None:
+            cached = _has_primary_ready_demand(cfg, task)
+            primary_cache[key] = cached
+        return cached
+
+    tasks_by_route: dict[tuple[ReadyScope, str], list[TaskRecord]] = {}
+    for task in tasks:
+        route_pair: tuple[ReadyScope, str] = (
+            task.placement_runtime["queue_scope"],
+            task.placement_policy["home_machine"],
+        )
+        tasks_by_route.setdefault(route_pair, []).append(task)
+
+    route_pairs = sorted(tasks_by_route, key=lambda pair: routes.route_key(pair[0], pair[1]))
+    locks = []
+    staged_cleanup_paths: list[Path] = []
+    published_group_members: list[tuple[str, str, int]] = []
+    written_task_paths: list[Path] = []
+    try:
+        allocators: dict[str, tuple[Path, dict[str, Any]]] = {}
+        original_allocators: dict[str, dict[str, Any]] = {}
+        for scope, home_machine in route_pairs:
+            route = routes.route_key(scope, home_machine)
+            lock = exclusive(shared_paths(root)["ready_locks"] / f"{route}.lock")
+            lock.__enter__()
+            locks.append(lock)
+            allocator_file, allocator = routes.load_or_create_allocator_under_lock(root, route)
+            routes.ensure_primary_lane_revisions(allocator["ready_allocator"])
+            allocators[route] = (allocator_file, allocator)
+            original_allocators[route] = {
+                "ready_allocator": {
+                    **allocator["ready_allocator"],
+                    "primary_lane_revisions": dict(allocator["ready_allocator"].get("primary_lane_revisions", {})),
+                }
+            }
+
+        now = utc_now()
+        refs_by_task: dict[str, ReadyMarkerRef] = {}
+        dirty_partitions: dict[Path, dict[str, Any]] = {}
+        pending_catalog_partitions: list[tuple[str, str]] = []
+        primary_routes_lanes: dict[str, set[str]] = {}
+        primary_tasks: list[TaskRecord] = []
+
+        for scope, home_machine in route_pairs:
+            route = routes.route_key(scope, home_machine)
+            _allocator_file, allocator = allocators[route]
+            control = allocator["ready_allocator"]
+            partition = control["current_partition"]
+            partition_record: dict[str, Any] | None = None
+            partition_file: Path | None = None
+            if partition is not None:
+                candidate_path = routes.partition_record_path(root, scope, home_machine, partition)
+                if candidate_path.exists():
+                    partition_file = candidate_path
+                    partition_record = read_json(candidate_path)
+
+            tentative_catalog_page = control["current_catalog_page"]
+            tentative_catalog_path = routes.catalog_path(root, route, tentative_catalog_page)
+            tentative_catalog_len = (
+                len(read_json(tentative_catalog_path)["ready_catalog"]["partitions"])
+                if tentative_catalog_path.exists()
+                else 0
+            )
+
+            for task in tasks_by_route[(scope, home_machine)]:
+                generation = 1
+                reservation = routes.reservation_path(root, task.task_id, generation)
+                if reservation.exists():
+                    raise RuntimeError(
+                        f"ready generation {task.task_id}.{generation} already has an in-progress writer."
+                    )
+                if (
+                    partition_record is None
+                    or partition_record["ready_partition"].get("sealed")
+                    or len(partition_record["ready_partition"]["slots"]) >= routes.READY_PARTITION_SLOTS
+                ):
+                    partition = f"{control['next_partition']:016d}"
+                    control["next_partition"] += 1
+                    control["current_partition"] = partition
+                    partition_file = routes.partition_record_path(root, scope, home_machine, partition)
+                    if tentative_catalog_len >= routes.READY_CATALOG_PAGE_SIZE:
+                        tentative_catalog_page += 1
+                        tentative_catalog_len = 0
+                    catalog_page = tentative_catalog_page
+                    tentative_catalog_len += 1
+                    pending_catalog_partitions.append((route, partition))
+                    partition_record = {
+                        "ready_partition": {
+                            "schema_version": state.READY_PROTOCOL_VERSION,
+                            "route": route,
+                            "partition": partition,
+                            "slots": [],
+                            "sealed": False,
+                            "successor": None,
+                            "revision": 1,
+                            "catalog_page": catalog_page,
+                        }
+                    }
+                else:
+                    catalog_page = partition_record["ready_partition"]["catalog_page"]
+                marker_name = f"{task.task_id}.{generation}.json"
+                partition_record["ready_partition"]["slots"].append(marker_name)
+                if len(partition_record["ready_partition"]["slots"]) >= routes.READY_PARTITION_SLOTS:
+                    partition_record["ready_partition"]["sealed"] = True
+                partition_record["ready_partition"]["revision"] += 1
+                assert partition_file is not None
+                dirty_partitions[partition_file] = partition_record
+                ref = ReadyMarkerRef(
+                    task.task_id, generation, scope, home_machine, partition, catalog_page, marker_name
+                )
+                refs_by_task[task.task_id] = ref
+                if _task_is_primary(task):
+                    primary_tasks.append(task)
+                    primary_routes_lanes.setdefault(route, set()).add(task.spec.lane)
+
+        # Stage reservations and markers with batched directory fsync before group_ready_member
+        # publication and before exposing slots in partition.json.
+        with DirectorySyncBatch() as stage_batch:
+            for task in tasks:
+                ref = refs_by_task[task.task_id]
+                res_path = routes.reservation_path(root, task.task_id, ref.generation)
+                atomic_replace(
+                    res_path,
+                    {
+                        "ready_reservation": {
+                            "schema_version": state.READY_PROTOCOL_VERSION,
+                            "task_id": task.task_id,
+                            "generation": ref.generation,
+                            "queue_scope": ref.queue_scope,
+                            "home_machine": ref.home_machine,
+                            "partition": ref.partition,
+                            "catalog_page": ref.catalog_page,
+                            "marker_name": ref.marker_name,
+                            "publication_state": routes.READY_PUBLICATION_COMMITTED,
+                            "publication_token": uuid.uuid4().hex,
+                            "created_at": now,
+                            "published_at": now,
+                        }
+                    },
+                    dir_sync_batch=stage_batch,
+                )
+                staged_cleanup_paths.append(res_path)
+                marker_value: dict[str, Any] = {
+                    "schema_version": state.READY_PROTOCOL_VERSION,
+                    "task_id": task.task_id,
+                    "generation": ref.generation,
+                    "source_transition": source_transition,
+                    "source_revision": task.meta["revision"],
+                    "target_revision": task.meta["revision"],
+                    "queue_scope": ref.queue_scope,
+                    "home_machine": ref.home_machine,
+                    "group_name": task.group_name,
+                    "submission_operation_id": task.submission_operation_id,
+                    "created_at": now,
+                }
+                if task.spec.is_cpu_only:
+                    marker_value.update({"lane": "cpu", "requested_cpus": task.spec.requested_cpus})
+                else:
+                    marker_value.update({"lane": "gpu", "requested_gpus": task.spec.requested_gpus})
+                m_path = routes.marker_path(root, ref)
+                atomic_replace(m_path, {"ready_marker": marker_value}, dir_sync_batch=stage_batch)
+                staged_cleanup_paths.append(m_path)
+
+        # Publish group-ready-members before writing Task truth so ReadyMemberPublicationError
+        # aborts cleanly without leaving Task truth or exposed partition slots behind.
+        for task in tasks:
+            ref = refs_by_task[task.task_id]
+            publish_group_ready_member(cfg, task, ref)
+            if task.group_name:
+                published_group_members.append((task.group_name, task.task_id, ref.generation))
+
+        # Stage authoritative Task truth once per Task before exposing partition slots.
+        from .. import tasks as tasks_runtime
+
+        phase_now = tasks_runtime.utc_now()
+        with DirectorySyncBatch() as task_batch:
+            for task in tasks:
+                task.ready_generation = 1
+                task.state["phase_changed_at"] = phase_now
+                value = task.to_dict()
+                value["task"]["state"] = {**task.state, "phase_changed_at": phase_now}
+                t_path = task_path(root, task.task_id)
+                atomic_replace(t_path, value, dir_sync_batch=task_batch)
+                written_task_paths.append(t_path)
+        staged_cleanup_paths.clear()
+        published_group_members.clear()
+        written_task_paths.clear()
+
+        # Publish route partitions, catalog pages, primary candidates, and allocator watermarks
+        # under one activation. Persist allocated next_partition/current_partition before writing
+        # partition.json/catalog pages so a crash or failure can never reuse and overwrite a
+        # published partition ID; defer only primary_state="active" and primary_lane_revisions
+        # until primary_candidates finishes.
+        with project_activation_transaction(cfg, "ready_route_update"):
+            with DirectorySyncBatch() as pre_alloc_batch:
+                for scope, home_machine in route_pairs:
+                    route = routes.route_key(scope, home_machine)
+                    allocator_file, allocator = allocators[route]
+                    allocated_control = allocator["ready_allocator"]
+                    pre_control = {
+                        **original_allocators[route]["ready_allocator"],
+                        "next_partition": allocated_control["next_partition"],
+                        "current_partition": allocated_control["current_partition"],
+                    }
+                    if route in primary_routes_lanes:
+                        pre_control["primary_state"] = "updating"
+                    atomic_replace(
+                        allocator_file,
+                        {"ready_allocator": pre_control},
+                        dir_sync_batch=pre_alloc_batch,
+                    )
+            try:
+                with DirectorySyncBatch() as part_batch:
+                    for part_path, part_record in dirty_partitions.items():
+                        atomic_replace(part_path, part_record, dir_sync_batch=part_batch)
+                for route, new_partition in pending_catalog_partitions:
+                    _allocator_file, allocator = allocators[route]
+                    routes._append_catalog_partition(root, route, allocator, new_partition)
+                if primary_tasks:
+                    with primary_candidates.projection_lock(cfg):
+                        for task in primary_tasks:
+                            primary_candidates.sync_task_candidate_under_lock(cfg, task, refs_by_task[task.task_id])
+            except BaseException:
+                for route in sorted(primary_routes_lanes):
+                    allocator_file, allocator = allocators[route]
+                    allocated_control = allocator["ready_allocator"]
+                    degraded = {
+                        "ready_allocator": {
+                            **original_allocators[route]["ready_allocator"],
+                            "next_partition": allocated_control["next_partition"],
+                            "current_partition": allocated_control["current_partition"],
+                            "current_catalog_page": allocated_control.get(
+                                "current_catalog_page",
+                                original_allocators[route]["ready_allocator"].get("current_catalog_page"),
+                            ),
+                            "primary_state": "degraded",
+                        }
+                    }
+                    atomic_replace(allocator_file, degraded)
+                raise
+            else:
+                with DirectorySyncBatch() as alloc_batch:
+                    for scope, home_machine in route_pairs:
+                        route = routes.route_key(scope, home_machine)
+                        allocator_file, allocator = allocators[route]
+                        control = allocator["ready_allocator"]
+                        control["revision"] += 1
+                        if route in primary_routes_lanes:
+                            control["primary_revision"] = control.get("primary_revision", control["revision"]) + 1
+                            routes.ensure_primary_lane_revisions(control)
+                            for lane in sorted(primary_routes_lanes[route]):
+                                control["primary_lane_revisions"][lane] += 1
+                            control["primary_state"] = "active"
+                        atomic_replace(allocator_file, allocator, dir_sync_batch=alloc_batch)
+    except BaseException:
+        for group_name, task_id, generation in reversed(published_group_members):
+            try:
+                retire_group_ready_member(cfg, group_name, task_id, generation)
+            except (OSError, KeyError, TypeError, ValueError):
+                pass
+        cleanup_dirs = DirectorySyncBatch()
+        for cleanup_path in (*written_task_paths, *staged_cleanup_paths):
+            try:
+                if cleanup_path.exists():
+                    check_mutation_fence(cleanup_path)
+                    cleanup_path.unlink(missing_ok=True)
+                    cleanup_dirs.add(cleanup_path.parent)
+            except OSError:
+                pass
+        try:
+            cleanup_dirs.flush()
+        except OSError:
+            pass
+        raise
+    finally:
+        for lock in reversed(locks):
+            lock.__exit__(None, None, None)
 
 
 def task_should_have_ready_marker(task: TaskRecord) -> bool:

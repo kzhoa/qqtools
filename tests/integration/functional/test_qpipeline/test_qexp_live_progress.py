@@ -15,7 +15,7 @@ from qqtools.plugins.qexp.runtime.paths import attempt_path
 from qqtools.plugins.qexp.runtime.progress_v3 import ProgressV3Projector
 from qqtools.plugins.qexp.runtime.resources.cpu_lane import set_cpu_lane_capacity
 from qqtools.plugins.qexp.runtime.store import read_json
-from qqtools.plugins.qexp.scheduler import authorize_launch, claim_task
+from tests.helpers.qexp.scheduling import authorize_launch, claim_task
 
 pytestmark = pytest.mark.integration
 

@@ -9,9 +9,10 @@ import pytest
 from qqtools.plugins.qexp import init_shared_root, submit
 from qqtools.plugins.qexp.authority import AuthoritySupervisor
 from qqtools.plugins.qexp.commands.group import create_group
+from qqtools.plugins.qexp.infrastructure.clock import ClockCapability
 from qqtools.plugins.qexp.infrastructure.process import process_start_time_ticks as _process_start_time_ticks
-from qqtools.plugins.qexp.lease import ClockCapability, LeasePolicy, LeaseRenewalOutcome, save_lease_policy
 from qqtools.plugins.qexp.runtime.attempt_recovery import recover_running_attempt
+from qqtools.plugins.qexp.runtime.lease import LeasePolicy, LeaseRenewalOutcome, save_lease_policy
 from qqtools.plugins.qexp.runtime.paths import attempt_path
 from qqtools.plugins.qexp.runtime.process_evidence import ProcessEvidence
 from qqtools.plugins.qexp.runtime.records import AttemptRecord
@@ -25,15 +26,14 @@ from qqtools.plugins.qexp.runtime.termination import (
     send_signals,
     update_decision,
 )
-from qqtools.plugins.qexp.scheduler import (
-    authorize_launch,
-    claim_task,
+from qqtools.plugins.qexp.scheduling.offline_authority import (
     commit_shared_termination,
     expire_claim,
     reconcile_running_tasks,
     renew_attempt_lease,
     resume_starting_attempt,
 )
+from tests.helpers.qexp.scheduling import authorize_launch, claim_task
 
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
 
@@ -43,7 +43,10 @@ def test_renewal_error_is_classified_without_fencing(tmp_path: Path, monkeypatch
     task = submit(cfg, ["echo", "ok"])
     attempt = claim_task(cfg, task.task_id, [0])
     assert attempt is not None
-    monkeypatch.setattr("qqtools.plugins.qexp.scheduler.load_task", lambda *_: (_ for _ in ()).throw(OSError("down")))
+    monkeypatch.setattr(
+        "qqtools.plugins.qexp.scheduling.offline_authority.load_task",
+        lambda *_: (_ for _ in ()).throw(OSError("down")),
+    )
     result = renew_attempt_lease(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token)
     assert result.outcome is LeaseRenewalOutcome.RETRYABLE_ERROR
     assert result.error and result.error.error_type == "OSError"
@@ -70,7 +73,11 @@ def test_unqualified_clock_creates_local_safe_claim_and_blocks_expiry(tmp_path: 
     cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
     task = submit(cfg, ["echo", "ok"])
     monkeypatch.setattr(
-        "qqtools.plugins.qexp.scheduler.clock_capability",
+        "tests.helpers.qexp.scheduling.clock_capability",
+        lambda *_args: ClockCapability("unavailable", "no_qualified_provider"),
+    )
+    monkeypatch.setattr(
+        "qqtools.plugins.qexp.scheduling.offline_authority.clock_capability",
         lambda *_args: ClockCapability("unavailable", "no_qualified_provider"),
     )
     attempt = claim_task(cfg, task.task_id, [0])
@@ -224,7 +231,7 @@ def test_committed_termination_is_completed_by_agent_and_blocks_recovery(tmp_pat
         },
     )
     monkeypatch.setattr(
-        "qqtools.plugins.qexp.scheduler.inspect_group_identity",
+        "qqtools.plugins.qexp.scheduling.offline_authority.inspect_group_identity",
         lambda *_args: ProcessEvidence(state="unknown", reason="read_failed"),
     )
     monkeypatch.setattr("qqtools.plugins.qexp.runtime.termination._matches_process_group", lambda *_args: False)

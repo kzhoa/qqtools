@@ -16,8 +16,9 @@ from qqtools.plugins.qexp.runner import _publish_launch_intent, run_attempt
 from qqtools.plugins.qexp.runtime.paths import attempt_path, local_paths
 from qqtools.plugins.qexp.runtime.resources.reservations import active_reservations
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
-from qqtools.plugins.qexp.scheduler import authorize_launch, cancel_task, claim_task
+from qqtools.plugins.qexp.scheduling.offline_authority import cancel_task
 from tests.helpers.qexp.lifecycle import is_process_running
+from tests.helpers.qexp.scheduling import authorize_launch, claim_task
 
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
 
@@ -58,7 +59,7 @@ def test_exit_observation_rejects_invalid_records(tmp_path: Path, value, reason)
 
 
 def test_authority_loss_preserves_token_without_implicit_recovery_or_signal(tmp_path: Path, monkeypatch):
-    from qqtools.plugins.qexp.lease import LeaseRenewalOutcome, LeaseRenewalResult
+    from qqtools.plugins.qexp.runtime.lease import LeaseRenewalOutcome, LeaseRenewalResult
 
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
     supervisor = AuthoritySupervisor(cfg)

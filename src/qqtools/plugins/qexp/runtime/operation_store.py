@@ -8,9 +8,18 @@ from typing import Any, Iterator, Literal
 
 from .directory_capture import read_directory_entry
 from .paths import local_paths, shared_paths
+from .records import TaskRecord
 from .store import atomic_replace, read_json
 
 ActiveOperationKind = Literal["availability", "group_control", "cleanup"]
+
+
+def is_cleanup_blocked(task: TaskRecord) -> bool:
+    return bool(task.control.get("cleanup_operation_id") or task.control.get("cleanup_state"))
+
+
+def has_cleanup_operation(cfg: object, task_id: str) -> bool:
+    return operation_exists(cfg, "cleanup", task_id)
 
 
 def _active_key(kind: ActiveOperationKind) -> str:

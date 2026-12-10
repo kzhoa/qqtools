@@ -257,4 +257,34 @@ def _safe_diagnostic(
         pass
 
 
-__all__ = ["NotificationHook", "Notifier", "REGISTRY", "claim_notification", "notification_key"]
+def deliver_project_readiness_event(
+    cfg: RootConfig,
+    runtime_root: Path,
+    project_id: str,
+    event: ProjectReadinessEvent,
+    delivery_fence: Callable[[], None],
+) -> None:
+    """Deliver one Project readiness notification under the caller's fencing guard."""
+    try:
+        delivery_fence()
+        notification_cfg = RootConfig.from_canonical_paths(
+            cfg.shared_root, cfg.project_root, cfg.machine_name, runtime_root
+        )
+        with (
+            notification_runtime(notification_cfg.runtime_root, project_id=project_id),
+            notification_delivery_fence(delivery_fence),
+        ):
+            NotificationHook().handle(notification_cfg, event)
+    except (OSError, RuntimeError, TypeError, ValueError, OverflowError):
+        # The incident remains recorded even if the provider path is unavailable.
+        pass
+
+
+__all__ = [
+    "NotificationHook",
+    "Notifier",
+    "REGISTRY",
+    "claim_notification",
+    "deliver_project_readiness_event",
+    "notification_key",
+]

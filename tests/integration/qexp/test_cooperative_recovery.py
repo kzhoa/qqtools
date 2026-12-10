@@ -6,7 +6,7 @@ import pytest
 
 from qqtools.plugins.qexp import init_shared_root, submit
 from qqtools.plugins.qexp.authority import AuthoritySupervisor
-from qqtools.plugins.qexp.lease import ClockCapability
+from qqtools.plugins.qexp.infrastructure.clock import ClockCapability
 from qqtools.plugins.qexp.runtime.attempt_recovery import recovery_steps
 from qqtools.plugins.qexp.runtime.paths import local_paths
 from qqtools.plugins.qexp.runtime.process_evidence import ProcessEvidence
@@ -14,8 +14,9 @@ from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
 from qqtools.plugins.qexp.runtime.tasks import load_task
 from qqtools.plugins.qexp.runtime.termination import attempt_control_lock
 from qqtools.plugins.qexp.runtime.work_budget import RuntimeDiagnostics, activate_diagnostics
-from qqtools.plugins.qexp.scheduler import authorize_launch, claim_task, expire_claim
+from qqtools.plugins.qexp.scheduling.offline_authority import expire_claim
 from tests.fixtures.qexp_legacy_ownership import persist_legacy_orphan
+from tests.helpers.qexp.scheduling import authorize_launch, claim_task
 
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
 

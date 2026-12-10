@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ....runtime.authority_scan import EvidenceScan, is_path_present
 from ....runtime.paths import machine_project_paths
@@ -15,9 +15,10 @@ from ....runtime.responsibility_cleanup import evidence_write_guard
 from ....runtime.store import atomic_replace
 from ....runtime.work_budget import diagnostic_increment
 from ...context import MachineRuntime, ProjectBinding
-from ...project_io_process import binding_signature
-from ..controller import ProjectIOController
 from ..protocol import ProjectIORequest
+
+if TYPE_CHECKING:
+    from ..controller import ProjectIOController
 from .evidence import (
     SOURCE_ERRORS,
     ProcessRecord,
@@ -26,6 +27,7 @@ from .evidence import (
     read_process_record,
     read_registration,
 )
+from .process_watch import binding_signature
 
 _MAX_SCAN_STATES = 256
 _MAX_PENDING_RUNNING_PUBLICATIONS = 256

@@ -21,9 +21,11 @@ from .dependency_projection import (
     remove_task_from_projection,
 )
 from .directory_capture import read_directory_entry
-from .group_discovery.changes import record_task_change
+from .events import write_event
+from .group_discovery.task_change_journal import record_task_change
 from .group_namespace import read_group
 from .locks import dependency_lock, exclusive, schema_writer_lock, sorted_group_task_locks
+from .maintenance_hooks import current_maintenance_hooks
 from .operation_store import archive_operation, locate_operation_path, write_active_operation
 from .paths import attempt_path, local_paths, shared_paths, task_path
 from .progress import cleanup_shared_progress
@@ -167,33 +169,18 @@ def _cleanup_known_attempt(cfg: RootConfig, attempt: AttemptRecord) -> tuple[lis
 
 def _cleanup_capture_roots(cfg: RootConfig, reservation_runtime_root: Path | None) -> list[Path]:
     """Keep migration source coverage after individual memberships retire."""
-    from ..agent.context import resolve_execution_context
-
-    roots = [cfg.runtime_root]
-    if reservation_runtime_root == cfg.runtime_root:
-        return roots
-    context = resolve_execution_context(cfg, reservation_runtime_root)
-    if context.binding is None:
-        if cfg.runtime_root.is_relative_to(context.machine_runtime.paths["projects"]):
-            raise RuntimeError("managed cleanup requires its registered project binding")
-        return roots
-    # An explicit reservation backend can accompany a pre-migration cfg. The
-    # target checkpoint may precede the source hold after interrupted setup.
-    roots.append(context.local_root)
-    source_paths = context.machine_runtime._legacy_evidence_paths(context.binding)
-    if source_paths is not None:
-        roots.append(source_paths["root"])
-    elif is_path_present(context.machine_runtime.migration_path(context.binding.project_id)):
-        raise RuntimeError("managed cleanup migration has no valid legacy source")
-    return roots
+    if reservation_runtime_root is None or reservation_runtime_root == cfg.runtime_root:
+        return [cfg.runtime_root]
+    resolver = current_maintenance_hooks().capture_roots_resolver
+    if resolver is None:
+        raise RuntimeError("managed cleanup requires a bound capture_roots_resolver maintenance hook")
+    return resolver(cfg, reservation_runtime_root)
 
 
 def _finalize_cleanup_operation(
     cfg: RootConfig,
     operation: dict[str, Any],
 ) -> list[str]:
-    from ..events import write_event
-
     cleanup = operation["cleanup"]
     task_id = cleanup["task_id"]
     group_name = cleanup.get("group_name")
@@ -260,7 +247,7 @@ def _finalize_cleanup_operation(
     )
     with change_context:
         if path.exists():
-            delete_task(cfg, task_id)
+            delete_task(cfg, task_id, permanent=True)
             removed.append(str(path))
         if projection_started:
             remove_task_from_projection(cfg, task_id, before=task)

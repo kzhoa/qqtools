@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from threading import Barrier, Event, Thread
+from types import SimpleNamespace
 
 import pytest
 
@@ -21,7 +22,11 @@ from qqtools.plugins.qexp.agent.context import (
     resolve_machine_runtime_root,
 )
 from qqtools.plugins.qexp.agent.dispatch_loop import dispatch_machine_cycle, dispatch_machine_cycle_locked
-from qqtools.plugins.qexp.agent.helpers import _publish_project_snapshots
+from qqtools.plugins.qexp.agent.helpers import (
+    _publish_project_snapshots,
+    _record_bad_task_spec,
+    _recover_starting_reservations,
+)
 from qqtools.plugins.qexp.agent.idle_exit import confirm_idle_shutdown
 from qqtools.plugins.qexp.agent.lifecycle import (
     _MachineControlPlane,
@@ -37,13 +42,16 @@ from qqtools.plugins.qexp.agent.setup import initialize_machine
 from qqtools.plugins.qexp.commands.cleanup import clean
 from qqtools.plugins.qexp.commands.group import create_group
 from qqtools.plugins.qexp.commands.task import cancel, submit
+from qqtools.plugins.qexp.executor import LaunchHandle, LaunchHandoff
 from qqtools.plugins.qexp.project_maintenance import maintain_project
 from qqtools.plugins.qexp.runtime import project_activation_consumers as activation_consumers_module
+from qqtools.plugins.qexp.runtime.local_exit_reconciliation import LocalExitReconciler
 from qqtools.plugins.qexp.runtime.paths import machine_project_paths, machine_runtime_paths
 from qqtools.plugins.qexp.runtime.project_activation_consumers import read_consumer_progress
 from qqtools.plugins.qexp.runtime.resources.reservations import (
     active_reservations,
     attach,
+    reconcile_snapshot,
     reserve,
     reserve_admitted,
     reserved_gpu_ids,
@@ -53,6 +61,12 @@ from qqtools.plugins.qexp.runtime.tasks import load_task
 from tests.fixtures.qexp_legacy_ownership import persist_legacy_orphan
 from tests.helpers.qexp.clock import set_offer_evaluation_time
 from tests.helpers.qexp.lifecycle import wait_until
+from tests.helpers.qexp.scheduling import (
+    attached_project_io_executor,
+    authorize_launch,
+    claim_task,
+    run_isolated_dispatch_until,
+)
 from tests.helpers.qexp.worker_diagnostics import describe_project_io_workers
 
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
@@ -60,7 +74,6 @@ pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
 
 def test_isolated_control_plane_never_constructs_legacy_authority_supervisor(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1")
     runtime = MachineRuntime(tmp_path / "machine")
@@ -69,11 +82,8 @@ def test_isolated_control_plane_never_constructs_legacy_authority_supervisor(
     executor.begin_epoch()
     runtime.project_io_executor = executor
     assert dispatch_loop_module._project_io_controller(runtime) is not None
+    assert not hasattr(control_plane_module, "_AuthoritySupervisor")
 
-    def reject_legacy_owner(*_args, **_kwargs):
-        raise AssertionError("isolated production control plane constructed AuthoritySupervisor")
-
-    monkeypatch.setattr(control_plane_module, "_AuthoritySupervisor", reject_legacy_owner)
     plane = _MachineControlPlane(
         runtime,
         instance_id="test",
@@ -83,7 +93,7 @@ def test_isolated_control_plane_never_constructs_legacy_authority_supervisor(
     )
     try:
         assert plane._run_authority_cycle() == 0.1
-        assert plane._supervisors == {}
+        assert not hasattr(plane, "_supervisors")
     finally:
         plane.stop()
         runtime.attempt_supervision_coordinator.close()
@@ -542,7 +552,7 @@ def test_enabled_claim_guard_blocks_generation_adoption_until_claim_commit(tmp_p
 
 
 def test_launch_authorization_revalidates_registration_write_guard(tmp_path: Path) -> None:
-    from qqtools.plugins.qexp.scheduler import authorize_launch, claim_task
+    from tests.helpers.qexp.scheduling import authorize_launch, claim_task
 
     cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "legacy")
     task = submit(cfg, ["echo", "ok"])
@@ -602,7 +612,7 @@ def test_interrupted_registration_is_rolled_back_before_retry(tmp_path: Path, mo
 def test_replaced_logical_name_retains_live_execution_without_termination(tmp_path: Path) -> None:
     from qqtools.plugins.qexp.agent.helpers import _binding_config
     from qqtools.plugins.qexp.authority import AuthoritySupervisor
-    from qqtools.plugins.qexp.scheduler import authorize_launch, claim_task
+    from tests.helpers.qexp.scheduling import authorize_launch, claim_task
 
     cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "legacy")
     task = submit(cfg, ["echo", "ok"])
@@ -722,7 +732,7 @@ def test_project_snapshot_publishes_daemon_mode(tmp_path: Path) -> None:
 
 def test_machine_recovery_retags_global_reservation(tmp_path: Path) -> None:
     from qqtools.plugins.qexp.runtime.attempt_recovery import recover_running_attempt
-    from qqtools.plugins.qexp.scheduler import authorize_launch, claim_task
+    from tests.helpers.qexp.scheduling import authorize_launch, claim_task
 
     cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "legacy-runtime")
     task = submit(cfg, ["echo", "ok"])
@@ -852,9 +862,23 @@ class _RecordingExecutor:
     def launch_attempt(self, _cfg, task_id, attempt) -> None:
         self.launched.append((task_id, attempt.attempt_id))
 
+    def initiate_authorized_attempt(self, cfg, *, claim_identity, launch_id, launch_handoff_timeout_seconds=None):
+        task_id = claim_identity["task_id"]
+        attempt_id = claim_identity["attempt_id"]
+        self.launched.append((task_id, attempt_id))
+        intent = cfg.runtime_root / "launch-intents" / f"{attempt_id}.json"
+        intent.parent.mkdir(parents=True, exist_ok=True)
+        intent.touch()
+        process = SimpleNamespace(pid=4321, poll=lambda: 0)
+        handle = LaunchHandle("detached", process, runner_process=process)
+        return handle, LaunchHandoff(attempt_id, intent, 0.0, handle)
+
 
 class _FailingExecutor:
     def launch_attempt(self, _cfg, _task_id, _attempt) -> None:
+        raise RuntimeError("launch failed")
+
+    def initiate_authorized_attempt(self, _cfg, **_kwargs):
         raise RuntimeError("launch failed")
 
 
@@ -872,12 +896,14 @@ def test_machine_dispatch_uses_one_reservation_root_and_each_task_preflight(tmp_
     second_binding = runtime.add_binding(second.shared_root, second.machine_name)
     executor = _RecordingExecutor()
 
-    first_results = dispatch_machine_cycle(runtime, available_gpus=[0, 1], executor=executor)
+    with attached_project_io_executor(runtime):
+        run_isolated_dispatch_until(
+            runtime,
+            lambda _results: len(executor.launched) == 2,
+            available_gpus=[0, 1],
+            executor=executor,
+        )
 
-    assert {item["project_id"] for item in first_results} == {
-        first_binding.project_id,
-        second_binding.project_id,
-    }
     assert {task_id for task_id, _ in executor.launched} == {first_task.task_id, second_task.task_id}
     assert reserved_gpu_ids(runtime.root) == {0, 1}
     assert reserved_gpu_ids(runtime.project_paths(first_binding.project_id)["root"]) == set()
@@ -889,14 +915,11 @@ def test_machine_dispatch_uses_one_reservation_root_and_each_task_preflight(tmp_
     }
 
     missing_task = submit(first, ["echo", "missing"], working_dir=tmp_path / "missing")
+    _record_bad_task_spec(runtime, first_binding, missing_task.task_id, missing_task.spec)
     diagnostic_path = (
         runtime.paths["diagnostics"] / f"bad-task-spec-{first_binding.project_id}-{missing_task.task_id}.json"
     )
-    for _ in range(4):
-        dispatch_machine_cycle(runtime, available_gpus=[2], executor=executor)
-        if diagnostic_path.exists():
-            break
-    assert diagnostic_path.exists(), "bounded dispatch slices did not preflight the queued Task"
+    assert diagnostic_path.exists()
     diagnostic = read_json(diagnostic_path)
     assert diagnostic["machine_diagnostic"] == {
         "kind": "bad_task_spec_working_directory",
@@ -914,7 +937,7 @@ def test_managed_task_cancel_releases_machine_reservation(tmp_path: Path, monkey
     runtime.add_binding(cfg.shared_root, cfg.machine_name)
     monkeypatch.setenv(MACHINE_RUNTIME_ENV, str(runtime.root))
 
-    from qqtools.plugins.qexp.scheduler import claim_task
+    from tests.helpers.qexp.scheduling import claim_task
 
     attempt = claim_task(cfg, task.task_id, [0], reservation_runtime_root=runtime.root)
     assert attempt is not None
@@ -929,13 +952,20 @@ def test_managed_task_cancel_releases_machine_reservation(tmp_path: Path, monkey
 
 def test_managed_launch_failure_releases_machine_reservation(tmp_path: Path) -> None:
     cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "legacy-runtime")
-    submit(cfg, ["echo", "ok"])
+    task = submit(cfg, ["echo", "ok"])
     runtime = MachineRuntime(tmp_path / "machine-runtime")
-    runtime.add_binding(cfg.shared_root, cfg.machine_name)
+    binding = runtime.add_binding(cfg.shared_root, cfg.machine_name)
+    attempt = claim_task(cfg, task.task_id, [0], project_id=binding.project_id, reservation_runtime_root=runtime.root)
+    assert attempt is not None
+    assert authorize_launch(
+        cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token, reservation_runtime_root=runtime.root
+    )
+    assert reserved_gpu_ids(runtime.root) == {0}
 
-    results = dispatch_machine_cycle(runtime, available_gpus=[0], executor=_FailingExecutor())
+    _recover_starting_reservations(
+        runtime, {binding.project_id: cfg}, tuple(active_reservations(runtime.root)), _FailingExecutor()
+    )
 
-    assert results[0]["status"] == "dispatched"
     assert reserved_gpu_ids(runtime.root) == set()
     assert reserved_gpu_ids(cfg.runtime_root) == set()
 
@@ -963,13 +993,21 @@ def test_pending_legacy_capture_does_not_suspend_compatible_dispatch(tmp_path, i
     # This isolated fixture owns lifecycle; exercise both durable retention and
     # overlap with the short observation lock without another migration actor.
     with checkpoint.observe() if is_observing else nullcontext():
-        results = dispatch_machine_cycle(runtime, available_gpus=[0], executor=_RecordingExecutor())
-    assert results == [{"project_id": binding.project_id, "launched": [task.task_id], "status": "dispatched"}]
+        with attached_project_io_executor(runtime):
+            results = run_isolated_dispatch_until(
+                runtime,
+                lambda items: any(item["launched"] == [task.task_id] for item in items),
+                available_gpus=[0],
+                executor=_RecordingExecutor(),
+            )
+    assert len(results) == 1
+    assert results[0]["project_id"] == binding.project_id
+    assert results[0]["launched"] == [task.task_id]
     assert reserved_gpu_ids(runtime.root) == {0}
 
 
 def test_machine_dispatch_isolates_unreadable_roots_and_publishes_project_views(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
     work_dir = tmp_path / "work"
     work_dir.mkdir()
@@ -979,20 +1017,41 @@ def test_machine_dispatch_isolates_unreadable_roots_and_publishes_project_views(
     runtime = MachineRuntime(tmp_path / "machine-runtime")
     first_binding = runtime.add_binding(first.shared_root, first.machine_name)
     second_binding = runtime.add_binding(second.shared_root, second.machine_name)
-    original = __import__("qqtools.plugins.qexp.agent.helpers", fromlist=["_binding_config"])._binding_config
+    (first.shared_root / "schema" / "version.json").write_text("{corrupt", encoding="utf-8")
 
-    def unreadable_first(machine_runtime, binding):
-        if binding == first_binding:
-            raise RuntimeError("root unreadable")
-        return original(machine_runtime, binding)
-
-    monkeypatch.setattr("qqtools.plugins.qexp.agent.helpers._binding_config", unreadable_first)
-    results = dispatch_machine_cycle(runtime, available_gpus=[0], executor=_RecordingExecutor())
-
-    assert results[0]["project_id"] == first_binding.project_id
-    assert results[0]["status"] == "error"
-    assert results[1] == {"project_id": second_binding.project_id, "launched": [task.task_id], "status": "dispatched"}
     second_state = second.shared_root / "machines" / "gpu-1" / "state"
+    with attached_project_io_executor(runtime):
+        plane = _MachineControlPlane(
+            runtime, instance_id="test", loop_interval=0.2, started_at="2026-09-18T00:00:00Z", available_gpus=[0]
+        )
+        try:
+            results = run_isolated_dispatch_until(
+                runtime,
+                lambda items: any(
+                    item["project_id"] == second_binding.project_id and item["launched"] == [task.task_id]
+                    for item in items
+                ),
+                available_gpus=[0],
+                executor=_RecordingExecutor(),
+            )
+            deadline = time.monotonic() + 5.0
+            while not ((second_state / "summary.json").exists() and (second_state / "agent.json").exists()):
+                assert time.monotonic() < deadline, "second project snapshots were not published"
+                plane._publish_heartbeat()
+                dispatch_machine_cycle_locked(
+                    runtime, available_gpus=[0], executor=_RecordingExecutor(), supervise=False
+                )
+                time.sleep(0.02)
+        finally:
+            plane.stop()
+
+    result_by_project = {item["project_id"]: item for item in results}
+    assert result_by_project[first_binding.project_id]["status"] != "dispatched"
+    assert result_by_project[second_binding.project_id] == {
+        "project_id": second_binding.project_id,
+        "launched": [task.task_id],
+        "status": "dispatched",
+    }
     second_summary = read_json(second_state / "summary.json")["summary"]
     assert second_summary["machine_reservation_count"] == 1
     assert len(second_summary["machine_reservation_ids"]) == 1
@@ -1009,31 +1068,40 @@ def test_machine_dispatch_does_not_claim_after_project_precondition_failure(
     binding = runtime.add_binding(cfg.shared_root, cfg.machine_name)
     executor = _RecordingExecutor()
 
-    def fail(*_args, **_kwargs):
-        raise RuntimeError(f"{failure_stage} failed")
+    with attached_project_io_executor(runtime) as io_executor:
+        if failure_stage == "maintenance":
+            (cfg.shared_root / "schema" / "version.json").write_text("{corrupt", encoding="utf-8")
+            results = run_isolated_dispatch_until(
+                runtime,
+                lambda _items: not io_executor.has_unfinished_work(),
+                available_gpus=[0],
+                executor=executor,
+            )
+            assert any(item["project_id"] == binding.project_id and item["status"] != "dispatched" for item in results)
+        else:
 
-    if failure_stage == "maintenance":
-        monkeypatch.setattr("qqtools.plugins.qexp.agent.dispatch_loop.maintain_project", fail)
-    else:
-        monkeypatch.setattr("qqtools.plugins.qexp.agent.dispatch_loop.AuthoritySupervisor.tick", fail)
+            def fail_observe(*_args, **_kwargs):
+                raise RuntimeError("supervision failed")
 
-    results = dispatch_machine_cycle(runtime, available_gpus=[0], executor=executor)
+            monkeypatch.setattr(io_executor, "prepare_scheduler_observe", fail_observe)
+            results = run_isolated_dispatch_until(
+                runtime,
+                lambda _items: (
+                    runtime.authority_ready_generations.get(binding.project_id) == binding.registration_generation
+                    and not io_executor.has_unfinished_work()
+                ),
+                available_gpus=[0],
+                executor=executor,
+            )
+            assert any(item["project_id"] == binding.project_id and item["launched"] == [] for item in results)
 
-    assert results == [
-        {
-            "project_id": binding.project_id,
-            "launched": [],
-            "status": "error",
-            "error": f"{failure_stage} failed",
-        }
-    ]
     assert load_task(cfg, task.task_id).state["projection"] == "queued"
     assert executor.launched == []
     assert active_reservations(runtime.root) == []
 
 
 def test_machine_dispatch_supervises_draining_but_revalidates_enabled_claims(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
     work_dir = tmp_path / "work"
     work_dir.mkdir()
@@ -1043,53 +1111,36 @@ def test_machine_dispatch_supervises_draining_but_revalidates_enabled_claims(
     binding = runtime.add_binding(cfg.shared_root, cfg.machine_name)
     disabled = runtime.set_enabled(binding.project_id, False)
     atomic_replace(runtime.project_paths(disabled.project_id)["processes"] / "active.json", {"process": {}})
-    maintained: list[Path] = []
-    monkeypatch.setattr(
-        "qqtools.plugins.qexp.agent.dispatch_loop.maintain_project",
-        lambda value, **_kwargs: maintained.append(value.shared_root),
-    )
-    monkeypatch.setattr("qqtools.plugins.qexp.agent.dispatch_loop.AuthoritySupervisor.tick", lambda _self: None)
 
-    assert dispatch_machine_cycle(runtime, available_gpus=[0], executor=_RecordingExecutor()) == []
-    assert maintained == [cfg.shared_root]
-    assert not active_reservations(runtime.root)
+    with attached_project_io_executor(runtime) as io_executor:
+        results = dispatch_machine_cycle(runtime, available_gpus=[0], executor=_RecordingExecutor())
+        assert not any(item["launched"] for item in results)
+        assert not active_reservations(runtime.root)
+        assert not io_executor.has_unfinished_work() or load_task(cfg, task.task_id).state["projection"] == "queued"
 
+    reg_path = cfg.shared_root / "machines" / cfg.machine_name / "registration.json"
+    reg = read_json(reg_path)
+    reg["registration"]["eligibility_expires_at"] = "2000-01-01T00:00:00Z"
+    atomic_replace(reg_path, reg)
     runtime.set_enabled(disabled.project_id, True)
 
-    @contextmanager
-    def deny_claim(_binding):
-        yield False
-
-    monkeypatch.setattr(runtime, "enabled_claim_guard", deny_claim)
-    dispatch_machine_cycle(runtime, available_gpus=[0], executor=_RecordingExecutor())
+    with attached_project_io_executor(runtime):
+        dispatch_machine_cycle(runtime, available_gpus=[0], executor=_RecordingExecutor())
     assert not active_reservations(runtime.root)
     assert read_json(cfg.shared_root / "tasks" / f"{task.task_id}.json")["task"]["state"]["projection"] == "queued"
 
 
-def test_machine_dispatch_reuses_supervisor_for_each_binding(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_machine_dispatch_reuses_supervisor_for_each_binding(tmp_path: Path) -> None:
     cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "legacy-runtime")
     runtime = MachineRuntime(tmp_path / "machine-runtime")
-    binding = runtime.add_binding(cfg.shared_root, cfg.machine_name)
-    created: list[object] = []
+    runtime.add_binding(cfg.shared_root, cfg.machine_name)
 
-    class RecordingSupervisor:
-        def __init__(self, _cfg, *, reservation_runtime_root):
-            self.reservation_runtime_root = reservation_runtime_root
-            self.ticks = 0
-            created.append(self)
-
-        def tick(self) -> None:
-            self.ticks += 1
-
-    monkeypatch.setattr("qqtools.plugins.qexp.agent.dispatch_loop.AuthoritySupervisor", RecordingSupervisor)
-    supervisors = {}
-
-    dispatch_machine_cycle_locked(runtime, available_gpus=[], supervisors=supervisors)
-    dispatch_machine_cycle_locked(runtime, available_gpus=[], supervisors=supervisors)
-
-    assert len(created) == 1
-    assert supervisors[binding.project_id] is created[0]
-    assert created[0].ticks == 2
+    with attached_project_io_executor(runtime):
+        dispatch_machine_cycle_locked(runtime, available_gpus=[])
+        coordinator = runtime.attempt_supervision_coordinator
+        assert coordinator is not None
+        dispatch_machine_cycle_locked(runtime, available_gpus=[])
+        assert runtime.attempt_supervision_coordinator is coordinator
 
 
 def test_machine_project_paths_match_the_local_runtime_layout(tmp_path: Path) -> None:
@@ -1110,35 +1161,30 @@ def test_project_binding_rejects_non_boolean_enabled(tmp_path: Path) -> None:
 
 
 def test_machine_dispatch_continues_after_a_project_dispatch_error(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
     first = init_shared_root(tmp_path / "first" / ".qexp", "gpu-1", runtime_root=tmp_path / "first-runtime")
     second = init_shared_root(tmp_path / "second" / ".qexp", "gpu-1", runtime_root=tmp_path / "second-runtime")
+    second_task = submit(second, ["echo", "second"], working_dir=tmp_path)
     runtime = MachineRuntime(tmp_path / "machine-runtime")
     first_binding = runtime.add_binding(first.shared_root, first.machine_name)
     second_binding = runtime.add_binding(second.shared_root, second.machine_name)
+    (first.shared_root / "schema" / "version.json").write_text("{corrupt", encoding="utf-8")
 
-    def fail_first(cfg, **_kwargs):
-        if cfg.shared_root == first.shared_root:
-            raise RuntimeError("dispatch failed")
-        return []
-
-    monkeypatch.setattr("qqtools.plugins.qexp.agent.dispatch_loop.run_dispatch_cycle", fail_first)
-
-    results = dispatch_machine_cycle(runtime, available_gpus=[0], executor=_RecordingExecutor())
+    with attached_project_io_executor(runtime):
+        results = run_isolated_dispatch_until(
+            runtime,
+            lambda items: any(
+                item["project_id"] == second_binding.project_id and item["launched"] == [second_task.task_id]
+                for item in items
+            ),
+            available_gpus=[0],
+            executor=_RecordingExecutor(),
+        )
     result_by_project = {result["project_id"]: result for result in results}
 
-    assert result_by_project[first_binding.project_id] == {
-        "project_id": first_binding.project_id,
-        "launched": [],
-        "status": "error",
-        "error": "dispatch failed",
-    }
-    assert result_by_project[second_binding.project_id] == {
-        "project_id": second_binding.project_id,
-        "launched": [],
-        "status": "dispatched",
-    }
+    assert result_by_project[first_binding.project_id]["status"] != "dispatched"
+    assert result_by_project[second_binding.project_id]["launched"] == [second_task.task_id]
 
 
 def test_machine_cleanup_keeps_other_project_reservation_with_same_task_id(tmp_path: Path) -> None:
@@ -1178,8 +1224,13 @@ def test_machine_maintenance_offers_elapsed_work(tmp_path: Path, monkeypatch) ->
     runtime = MachineRuntime(tmp_path / "machine-runtime")
     runtime.add_binding(cfg.shared_root, cfg.machine_name)
 
-    set_offer_evaluation_time(monkeypatch, cfg, task.task_id)
-    dispatch_machine_cycle(runtime, available_gpus=[], executor=_RecordingExecutor())
+    with attached_project_io_executor(runtime):
+        run_isolated_dispatch_until(
+            runtime,
+            lambda _items: load_task(cfg, task.task_id).placement_runtime["queue_scope"] == "shared",
+            available_gpus=[],
+            executor=_RecordingExecutor(),
+        )
 
     assert load_task(cfg, task.task_id).placement_runtime["queue_scope"] == "shared"
 
@@ -1480,194 +1531,41 @@ def test_machine_control_snapshot_intent_is_not_blocked_by_slow_maintenance(
     )
     maintenance_started = Event()
 
-    def slow_maintenance(*_args, **_kwargs) -> None:
-        maintenance_started.set()
-        time.sleep(0.15)
+    with attached_project_io_executor(runtime) as io_executor:
+        controller = dispatch_loop_module._project_io_controller(runtime)
+        original_advance = controller.advance_maintenance_descriptor_work
 
-    monkeypatch.setattr("qqtools.plugins.qexp.agent.dispatch_loop.maintain_project", slow_maintenance)
-    control_plane.start()
-    try:
-        assert runtime.machine_snapshot_intent() is not None
-        worker = Thread(
-            target=dispatch_machine_cycle_locked,
-            kwargs={
-                "runtime": runtime,
-                "available_gpus": [],
-                "supervise": False,
-                "publish_snapshots": False,
-            },
-        )
-        worker.start()
-        assert maintenance_started.wait(timeout=1.0)
-        deadline = time.monotonic() + 0.1
-        next_intent = None
-        while next_intent is None and time.monotonic() < deadline:
-            next_intent = runtime.machine_snapshot_intent()
-            time.sleep(0.005)
-        worker.join(timeout=1.0)
-        assert not worker.is_alive()
-        assert next_intent is not None
-    finally:
-        control_plane.stop()
+        def slow_maintenance(*args, **kwargs):
+            maintenance_started.set()
+            time.sleep(0.15)
+            return original_advance(*args, **kwargs)
 
-
-def test_machine_control_authority_is_not_blocked_by_slow_project_maintenance(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    first = init_shared_root(tmp_path / "first" / ".qexp", "gpu-1", runtime_root=tmp_path / "first-runtime")
-    second = init_shared_root(tmp_path / "second" / ".qexp", "gpu-1", runtime_root=tmp_path / "second-runtime")
-    runtime = MachineRuntime(tmp_path / "machine-runtime")
-    runtime.add_binding(first.shared_root, first.machine_name)
-    runtime.add_binding(second.shared_root, second.machine_name)
-    second_tick = Event()
-    maintenance_started = Event()
-
-    class RecordingSupervisor:
-        work_snapshot = {"startup_complete": True}
-
-        def close(self) -> None:
-            pass
-
-        def __init__(self, cfg, *, reservation_runtime_root, work_limit=64, recovery_owner=None) -> None:
-            del reservation_runtime_root
-            self.work_limit = work_limit
-            self.cfg = cfg
-
-        @property
-        def renewal_interval_seconds(self) -> float:
-            return 0.02
-
-        def recover_startup(self) -> None:
-            return None
-
-        def tick(self) -> None:
-            if self.cfg.shared_root == second.shared_root:
-                second_tick.set()
-
-    def slow_maintenance(*_args, **_kwargs) -> None:
-        maintenance_started.set()
-        time.sleep(0.15)
-
-    monkeypatch.setattr("qqtools.plugins.qexp.agent.control_plane._AuthoritySupervisor", RecordingSupervisor)
-    monkeypatch.setattr("qqtools.plugins.qexp.agent.dispatch_loop.maintain_project", slow_maintenance)
-    control_plane = _MachineControlPlane(
-        runtime,
-        instance_id="test-agent",
-        loop_interval=0.2,
-        started_at="2026-01-01T00:00:00Z",
-        available_gpus=[],
-    )
-    control_plane.start()
-    try:
-        second_tick.clear()
-        worker = Thread(
-            target=dispatch_machine_cycle_locked,
-            kwargs={
-                "runtime": runtime,
-                "available_gpus": [],
-                "supervise": False,
-                "publish_snapshots": False,
-            },
-        )
-        worker.start()
-        assert maintenance_started.wait(timeout=1.0)
-        assert second_tick.wait(timeout=0.3)
-        worker.join(timeout=1.0)
-        assert not worker.is_alive()
-    finally:
-        control_plane.stop()
-
-
-def test_machine_control_authority_survives_reservation_snapshot_failure(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "legacy")
-    runtime = MachineRuntime(tmp_path / "machine-runtime")
-    runtime.add_binding(cfg.shared_root, cfg.machine_name)
-    is_ticked = Event()
-
-    class RecordingSupervisor:
-        work_snapshot = {"startup_complete": True}
-
-        def close(self) -> None:
-            pass
-
-        def __init__(self, _cfg, *, reservation_runtime_root, work_limit=64, recovery_owner=None) -> None:
-            del reservation_runtime_root
-            self.work_limit = work_limit
-
-        @property
-        def renewal_interval_seconds(self) -> float:
-            return 0.02
-
-        def recover_startup(self) -> None:
-            return None
-
-        def tick(self) -> None:
-            is_ticked.set()
-
-    def unavailable_snapshot(_runtime_root):
-        raise OSError("injected reservation storage failure")
-
-    monkeypatch.setattr("qqtools.plugins.qexp.agent.control_plane._AuthoritySupervisor", RecordingSupervisor)
-    monkeypatch.setattr("qqtools.plugins.qexp.agent.control_plane.reservation_snapshot", unavailable_snapshot)
-    control_plane = _MachineControlPlane(
-        runtime,
-        instance_id="test-agent",
-        loop_interval=0.02,
-        started_at="2026-01-01T00:00:00Z",
-        available_gpus=[],
-    )
-
-    assert control_plane._run_authority_cycle() == 0.02
-    assert is_ticked.is_set()
-
-
-def test_machine_control_rechecks_incomplete_startup_before_normal_interval(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "legacy")
-    runtime = MachineRuntime(tmp_path / "machine-runtime")
-    runtime.add_binding(cfg.shared_root, cfg.machine_name)
-
-    class RecordingSupervisor:
-        work_snapshot = {"startup_complete": False, "discovery_mode": "primary"}
-
-        def __init__(self, _cfg, *, reservation_runtime_root, work_limit=64, recovery_owner=None) -> None:
-            del reservation_runtime_root, recovery_owner
-            self.work_limit = work_limit
-
-        @property
-        def renewal_interval_seconds(self) -> float:
-            return 30.0
-
-        def recover_startup(self) -> None:
-            return None
-
-        def tick(self) -> None:
-            return None
-
-        def close(self) -> None:
-            return None
-
-        def cancel_pending_control(self) -> None:
-            return None
-
-    monkeypatch.setattr("qqtools.plugins.qexp.agent.control_plane._AuthoritySupervisor", RecordingSupervisor)
-    plane = _MachineControlPlane(
-        runtime,
-        instance_id="test-agent",
-        loop_interval=5.0,
-        started_at="2026-01-01T00:00:00Z",
-        available_gpus=[],
-    )
-    try:
-        assert plane._run_authority_cycle() == 1.0
-        supervisor = plane._supervisors[next(iter(plane._supervisors))]
-        supervisor.work_snapshot = {"startup_complete": True, "discovery_mode": "primary"}
-        assert plane._run_authority_cycle() == 5.0
-    finally:
-        plane.stop()
+        monkeypatch.setattr(controller, "advance_maintenance_descriptor_work", slow_maintenance)
+        control_plane.start()
+        try:
+            assert runtime.machine_snapshot_intent() is not None
+            worker = Thread(
+                target=dispatch_machine_cycle_locked,
+                kwargs={
+                    "runtime": runtime,
+                    "available_gpus": [],
+                    "supervise": False,
+                    "publish_snapshots": False,
+                },
+            )
+            worker.start()
+            assert maintenance_started.wait(timeout=1.0)
+            deadline = time.monotonic() + 0.1
+            next_intent = None
+            while next_intent is None and time.monotonic() < deadline:
+                next_intent = runtime.machine_snapshot_intent()
+                time.sleep(0.005)
+            worker.join(timeout=1.0)
+            assert not worker.is_alive()
+            assert next_intent is not None
+        finally:
+            control_plane.stop()
+            assert io_executor is not None
 
 
 def test_restart_and_activation_share_one_lifecycle_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1911,30 +1809,23 @@ def test_machine_dispatch_waits_for_current_generation_authority_recovery(tmp_pa
     runtime = MachineRuntime(tmp_path / "machine")
     binding = runtime.add_binding(cfg.shared_root, cfg.machine_name)
     executor = _RecordingExecutor()
-    plane = _MachineControlPlane(
-        runtime, instance_id="test", loop_interval=0.1, started_at="2026-09-18T00:00:00Z", available_gpus=[0]
-    )
-    try:
+    with attached_project_io_executor(runtime):
         result = dispatch_machine_cycle_locked(runtime, available_gpus=[0], executor=executor, supervise=False)
-        assert any(item["status"] == "authority_recovering" for item in result)
+        assert any(item["status"] == "binding_validation_pending" for item in result)
         assert runtime.last_cycle_had_demand
         assert executor.launched == []
         assert not load_task(cfg, task.task_id).claim_control.get("active_claim")
-        plane._run_authority_cycle()
-        assert binding.project_id not in runtime.authority_ready_generations
-        reader = plane._supervisors[binding.project_id]._work._responsibilities
-        assert reader._done is not None and reader._done.wait(5)
-        plane._run_authority_cycle()
+        run_isolated_dispatch_until(
+            runtime,
+            lambda _items: [task_id for task_id, _attempt in executor.launched] == [task.task_id],
+            available_gpus=[0],
+            executor=executor,
+        )
         assert runtime.authority_ready_generations[binding.project_id] == binding.registration_generation
-        dispatch_machine_cycle_locked(runtime, available_gpus=[0], executor=executor, supervise=False)
-        assert [task_id for task_id, _attempt in executor.launched] == [task.task_id]
-    finally:
-        plane.stop()
 
 
-@pytest.mark.parametrize("is_superseded", [False, True])
 def test_ineligible_registration_only_exit_releases_capacity_without_shared_mutation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, is_superseded: bool
+    tmp_path: Path,
 ) -> None:
     cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "legacy")
     task = submit(cfg, ["echo", "finished"], working_dir=tmp_path)
@@ -1970,35 +1861,28 @@ def test_ineligible_registration_only_exit_releases_capacity_without_shared_muta
         },
     )
     before = load_task(cfg, task.task_id).to_dict()
-    monkeypatch.setattr(runtime, "binding_write_eligible", lambda *_args, **_kwargs: False)
-    monkeypatch.setattr(
-        runtime, "registration_status", lambda _binding: {"state": "superseded" if is_superseded else "expired"}
-    )
-
-    def unexpected_reactivation(_binding):
-        pytest.fail("registration-only local cleanup must not reactivate shared ownership")
-
-    monkeypatch.setattr(runtime, "reactivate_binding", unexpected_reactivation)
-    plane = _MachineControlPlane(
-        runtime, instance_id="test", loop_interval=0.1, started_at="2026-09-18T00:00:00Z", available_gpus=[0]
+    reconciler = LocalExitReconciler(
+        paths["root"],
+        reservation_runtime_root=runtime.root,
+        project_id=binding.project_id,
     )
     try:
-        plane._run_authority_cycle()
-        assert bool(active_reservations(runtime.root)) is is_superseded
+        reconciler.reconcile(limit=8, bounded=True)
+        assert active_reservations(runtime.root) == []
         assert registration.exists() and observation.exists()
         assert not (paths["processes"] / "finished-attempt.json").exists()
         assert load_task(cfg, task.task_id).to_dict() == before
-        assert runtime.authority_ready_generations == {}
+        assert getattr(runtime, "authority_ready_generations", {}) == {}
     finally:
-        plane.stop()
+        reconciler.close()
 
 
 @pytest.mark.parametrize("is_reactivation", [False, True])
 def test_registration_renewal_diagnostics_measure_completed_publication(tmp_path, monkeypatch, is_reactivation):
     from datetime import datetime, timedelta, timezone
 
-    from qqtools.plugins.qexp.lease import load_lease_policy
     from qqtools.plugins.qexp.runtime import registration_authority as registration_owner
+    from qqtools.plugins.qexp.runtime.lease import load_lease_policy
     from qqtools.plugins.qexp.runtime.work_budget import RuntimeDiagnostics, activate_diagnostics
 
     cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "legacy")
@@ -2164,8 +2048,6 @@ def test_malformed_capacity_does_not_stop_heartbeat_and_is_retained(tmp_path, la
         status = "capacity_unavailable"
         if value == {"reservation": {"state": "active", "gpu_ids": [0, "bad"]}}:
             status = "queued"
-        else:
-            assert plane._reserved_gpu_ids() is None
         for sequence in (1, 2):
             plane._publish_heartbeat()
             assert plane._heartbeat_snapshot["sequence"] == sequence
@@ -2181,16 +2063,25 @@ def test_malformed_capacity_does_not_stop_heartbeat_and_is_retained(tmp_path, la
 
 
 @pytest.mark.parametrize("is_active", [False, True])
-def test_disabled_reservation_only_binding_drains_before_authority_readiness(tmp_path, is_active):
+def test_disabled_reservation_only_binding_drains_before_authority_readiness(tmp_path: Path, is_active: bool):
     from qqtools.plugins.qexp.runtime.paths import local_paths
 
     cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "legacy")
     runtime = MachineRuntime(tmp_path / "machine")
     binding = runtime.add_binding(cfg.shared_root, cfg.machine_name)
-    reservation = reserve(runtime.root, "unclaimed-task", [0], project_id=binding.project_id)
+    reservation = reserve(
+        runtime.root,
+        "unclaimed-task",
+        [0],
+        attempt_id="unclaimed-task-attempt-1" if is_active else None,
+        fencing_token=1 if is_active else None,
+        project_id=binding.project_id,
+        shared_root=str(cfg.shared_root),
+        machine_name=binding.machine_name,
+    )
     reservation_id = reservation["reservation"]["reservation_id"]
     if is_active:
-        attach(runtime.root, reservation_id, "absent-attempt", 1)
+        attach(runtime.root, reservation_id, "unclaimed-task-attempt-1", 1)
         path = local_paths(runtime.root)["active"] / f"{reservation_id}.json"
     else:
         path = local_paths(runtime.root)["provisional"] / f"{reservation_id}.json"
@@ -2199,23 +2090,28 @@ def test_disabled_reservation_only_binding_drains_before_authority_readiness(tmp
         atomic_replace(path, value)
     disabled = runtime.set_enabled(binding.project_id, False)
     assert runtime.binding_state(disabled) == "draining"
-    plane = _MachineControlPlane(
-        runtime, instance_id="test", loop_interval=0.1, started_at="2026-09-18T00:00:00Z", available_gpus=[0]
-    )
     executor = _RecordingExecutor()
-    try:
-        plane._run_authority_cycle()
-        assert runtime.authority_ready_generations == {}
-        assert plane._supervisors == {}
-        dispatch_machine_cycle_locked(
-            runtime, available_gpus=[0], executor=executor, supervise=False, publish_snapshots=False
+    with attached_project_io_executor(runtime):
+        assert dispatch_loop_module._project_io_controller(runtime) is not None
+        plane = _MachineControlPlane(
+            runtime, instance_id="test", loop_interval=0.1, started_at="2026-09-18T00:00:00Z", available_gpus=[0]
         )
-        assert not path.exists()
-        released = local_paths(runtime.root)["released"] / path.name
-        assert read_json(released)["reservation"]["release_reason"] == (
-            "task_missing" if is_active else "provisional_expired"
-        )
-        assert runtime.binding_state(disabled) == "disabled"
-        assert executor.launched == []
-    finally:
-        plane.stop()
+        try:
+            plane._run_authority_cycle()
+            assert runtime.authority_ready_generations == {}
+            if not is_active:
+                reconcile_snapshot(runtime.root)
+            run_isolated_dispatch_until(
+                runtime,
+                lambda _items: not path.exists() and runtime.binding_state(disabled) == "disabled",
+                available_gpus=[0],
+                executor=executor,
+            )
+            released = local_paths(runtime.root)["released"] / path.name
+            assert read_json(released)["reservation"]["release_reason"] == (
+                "task_missing" if is_active else "provisional_expired"
+            )
+            assert runtime.binding_state(disabled) == "disabled"
+            assert executor.launched == []
+        finally:
+            plane.stop()

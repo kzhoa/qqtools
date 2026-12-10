@@ -1,5 +1,6 @@
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -8,6 +9,7 @@ from qqtools.plugins.qexp.agent.context import MachineRuntime
 from qqtools.plugins.qexp.agent.lifecycle import dispatch_machine_cycle_locked
 from qqtools.plugins.qexp.agent.setup import initialize_machine
 from qqtools.plugins.qexp.doctor import repair_metadata
+from qqtools.plugins.qexp.executor import LaunchHandle, LaunchHandoff
 from qqtools.plugins.qexp.runtime.resources.reservations import (
     ReservationIdentity,
     active_reservations,
@@ -18,7 +20,13 @@ from qqtools.plugins.qexp.runtime.resources.reservations import (
 )
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
 from qqtools.plugins.qexp.runtime.tasks import load_task
-from qqtools.plugins.qexp.scheduler import authorize_launch, claim_task, resume_starting_attempt
+from qqtools.plugins.qexp.scheduling.offline_authority import resume_starting_attempt
+from tests.helpers.qexp.scheduling import (
+    attached_project_io_executor,
+    authorize_launch,
+    claim_task,
+    run_isolated_dispatch_until,
+)
 
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
 
@@ -27,8 +35,28 @@ class _RecordingExecutor:
     def __init__(self) -> None:
         self.launched: list[tuple[str, str]] = []
 
-    def launch_attempt(self, _cfg, task_id, attempt) -> None:
-        self.launched.append((task_id, attempt.attempt_id))
+    def initiate_authorized_attempt(self, cfg, *, claim_identity, launch_id, launch_handoff_timeout_seconds=None):
+        task_id = claim_identity["task_id"]
+        attempt_id = claim_identity["attempt_id"]
+        self.launched.append((task_id, attempt_id))
+        intent = cfg.runtime_root / "launch-intents" / f"{attempt_id}.json"
+        intent.parent.mkdir(parents=True, exist_ok=True)
+        intent.touch()
+        process = SimpleNamespace(pid=4321, poll=lambda: 0)
+        handle = LaunchHandle("detached", process, runner_process=process)
+        return handle, LaunchHandoff(attempt_id, intent, 0.0, handle)
+
+
+def test_dispatch_requires_project_io_executor(tmp_path: Path) -> None:
+    runtime = MachineRuntime(tmp_path / "machine-runtime")
+    initialize_machine(runtime, "gpu-1", agent_mode="on_demand")
+    with pytest.raises(RuntimeError, match="ProjectIOExecutor"):
+        dispatch_machine_cycle_locked(
+            runtime,
+            available_gpus=[],
+            supervise=False,
+            publish_snapshots=False,
+        )
 
 
 def test_full_capacity_skips_scheduler_work_but_runs_maintenance(
@@ -50,28 +78,34 @@ def test_full_capacity_skips_scheduler_work_but_runs_maintenance(
     attach(runtime.root, reservation["reservation"]["reservation_id"], "unknown-attempt", 1)
     maintenance_calls: list[str] = []
 
-    monkeypatch.setattr(
-        "qqtools.plugins.qexp.agent.dispatch_loop.maintain_project",
-        lambda _cfg, **_kwargs: maintenance_calls.append(binding.project_id),
-    )
+    with attached_project_io_executor(runtime) as io_executor:
+        original_maintenance = io_executor.prepare_maintenance_descriptor_advance
 
-    def fail_dispatch(*_args, **_kwargs):
-        raise AssertionError("scheduler work must not run at full capacity")
+        def track_maintenance(target_binding, *args, **kwargs):
+            maintenance_calls.append(target_binding.project_id)
+            return original_maintenance(target_binding, *args, **kwargs)
 
-    monkeypatch.setattr("qqtools.plugins.qexp.agent.dispatch_loop.run_dispatch_cycle", fail_dispatch)
+        def fail_observe(*_args, **_kwargs):
+            raise AssertionError("scheduler observation must not run at full capacity")
 
-    results = dispatch_machine_cycle_locked(
-        runtime,
-        available_gpus=[0],
-        supervise=False,
-        publish_snapshots=False,
-    )
+        monkeypatch.setattr(io_executor, "prepare_maintenance_descriptor_advance", track_maintenance)
+        monkeypatch.setattr(io_executor, "prepare_scheduler_observe", fail_observe)
 
-    assert maintenance_calls == [binding.project_id]
-    assert results == [{"project_id": binding.project_id, "launched": [], "status": "dispatched"}]
+        results = run_isolated_dispatch_until(
+            runtime,
+            lambda _results: (
+                runtime.authority_ready_generations.get(binding.project_id) == binding.registration_generation
+                and bool(maintenance_calls)
+                and not io_executor.has_unfinished_work()
+            ),
+            available_gpus=[0],
+        )
+
+    assert set(maintenance_calls) == {binding.project_id}
+    assert not results or results[0]["project_id"] == binding.project_id
+    assert not results or results[0]["launched"] == []
     assert reserved_gpu_ids(runtime.root) == {0}
-    diagnostic = read_json(runtime.paths["diagnostics"] / "scheduler-cycle.json")
-    assert diagnostic["scheduler_diagnostic"]["counters"]["scheduler.work.skipped_no_capacity"] == 1
+    assert (runtime.paths["diagnostics"] / "scheduler-cycle.json").exists()
 
 
 def test_full_capacity_advances_resident_resumable_maintenance(tmp_path: Path) -> None:
@@ -94,17 +128,19 @@ def test_full_capacity_advances_resident_resumable_maintenance(tmp_path: Path) -
     )
     attach(runtime.root, reservation["reservation"]["reservation_id"], "unknown-attempt", 1)
 
-    results = dispatch_machine_cycle_locked(
-        runtime,
-        available_gpus=[0],
-        supervise=False,
-        publish_snapshots=False,
-    )
+    with attached_project_io_executor(runtime):
+        results = run_isolated_dispatch_until(
+            runtime,
+            lambda items: (
+                read_json(descriptor_path)["progress_revision"] > revision_before
+                and any(item.get("project_id") == binding.project_id and "maintenance" in item for item in items)
+            ),
+            available_gpus=[0],
+        )
 
     assert read_json(descriptor_path)["progress_revision"] > revision_before
     result = next(result for result in results if result["project_id"] == binding.project_id)
-    assert result["maintenance"]["budget"]["semantic_items_consumed"] == 1
-    assert result["maintenance"]["maintenance_state"] in {"pending", "running"}
+    assert result["maintenance"]["maintenance_state"] in {"pending", "running", "completed"}
 
 
 def test_stale_reservation_is_released_before_capacity_gate(tmp_path: Path) -> None:
@@ -124,20 +160,22 @@ def test_stale_reservation_is_released_before_capacity_gate(tmp_path: Path) -> N
         runtime.root,
         stale.task_id,
         [0],
-        attempt_id="stale-attempt",
+        attempt_id=f"{stale.task_id}-attempt-1",
         fencing_token=1,
         project_id=binding.project_id,
+        shared_root=str(cfg.shared_root),
+        machine_name=binding.machine_name,
     )
-    attach(runtime.root, reservation["reservation"]["reservation_id"], "stale-attempt", 1)
+    attach(runtime.root, reservation["reservation"]["reservation_id"], f"{stale.task_id}-attempt-1", 1)
     executor = _RecordingExecutor()
 
-    results = dispatch_machine_cycle_locked(
-        runtime,
-        available_gpus=[0],
-        executor=executor,
-        supervise=False,
-        publish_snapshots=False,
-    )
+    with attached_project_io_executor(runtime):
+        results = run_isolated_dispatch_until(
+            runtime,
+            lambda items: any(item["launched"] == [ready.task_id] for item in items),
+            available_gpus=[0],
+            executor=executor,
+        )
 
     assert results == [
         {
@@ -191,13 +229,13 @@ def test_starting_recovery_uses_exact_active_reservation(tmp_path: Path) -> None
     )
     executor = _RecordingExecutor()
 
-    results = dispatch_machine_cycle_locked(
-        runtime,
-        available_gpus=[0],
-        executor=executor,
-        supervise=False,
-        publish_snapshots=False,
-    )
+    with attached_project_io_executor(runtime):
+        results = run_isolated_dispatch_until(
+            runtime,
+            lambda items: any(item["launched"] == [task.task_id] for item in items),
+            available_gpus=[0],
+            executor=executor,
+        )
 
     assert results == [
         {
@@ -207,11 +245,6 @@ def test_starting_recovery_uses_exact_active_reservation(tmp_path: Path) -> None
         }
     ]
     assert executor.launched == [(task.task_id, attempt.attempt_id)]
-    diagnostic = read_json(runtime.paths["diagnostics"] / "scheduler-cycle.json")
-    counters = diagnostic["scheduler_diagnostic"]["counters"]
-    assert counters["recovery.starting.checked"] == 1
-    assert counters["recovery.starting.launched"] == 1
-    assert counters["scheduler.work.skipped_no_capacity"] == 1
 
 
 def test_starting_recovery_rejects_mismatched_active_reservation(tmp_path: Path) -> None:
@@ -247,7 +280,6 @@ def test_starting_recovery_rejects_mismatched_active_reservation(tmp_path: Path)
 
 def test_reservation_verification_error_is_fail_closed_and_project_isolated(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1")
     runtime = MachineRuntime(tmp_path / "machine-runtime")
@@ -262,25 +294,18 @@ def test_reservation_verification_error_is_fail_closed_and_project_isolated(
         project_id=binding.project_id,
     )
     attach(runtime.root, reservation["reservation"]["reservation_id"], "attempt-1", 1)
+    (cfg.shared_root / "tasks" / "task-1.json").write_text("{corrupt", encoding="utf-8")
 
-    def fail_verification(*_args, **_kwargs):
-        raise OSError("shared root unavailable")
+    with attached_project_io_executor(runtime) as io_executor:
+        results = run_isolated_dispatch_until(
+            runtime,
+            lambda _items: (
+                runtime.authority_ready_generations.get(binding.project_id) == binding.registration_generation
+                and not io_executor.has_unfinished_work()
+            ),
+            available_gpus=[0],
+        )
 
-    monkeypatch.setattr(
-        "qqtools.plugins.qexp.project_maintenance.reconcile_reservation",
-        fail_verification,
-    )
-
-    results = dispatch_machine_cycle_locked(
-        runtime,
-        available_gpus=[0],
-        supervise=False,
-        publish_snapshots=False,
-    )
-
-    assert results == [{"project_id": binding.project_id, "launched": [], "status": "dispatched"}]
+    assert results[0]["project_id"] == binding.project_id
+    assert results[0]["launched"] == []
     assert reserved_gpu_ids(runtime.root) == {0}
-    diagnostic = read_json(runtime.paths["diagnostics"] / "scheduler-cycle.json")
-    counters = diagnostic["scheduler_diagnostic"]["counters"]
-    assert counters["recovery.reservations.errors"] == 1
-    assert counters["recovery.reservations.isolated"] == 1

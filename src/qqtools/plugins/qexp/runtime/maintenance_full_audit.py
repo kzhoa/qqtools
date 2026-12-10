@@ -11,7 +11,6 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from ..config_types import RootConfig
-from ..layout import project_id
 from ..runtime.availability.offer_deadlines import advance_deadline_index_rebuild_step
 from ..runtime.availability.transitions import reconcile_availability_operations
 from ..runtime.dependency_projection import advance_rebuild, inspect_projection
@@ -27,6 +26,7 @@ from ..runtime.store import atomic_replace, read_json_limited, require_json_size
 from ..runtime.submission_control import inspect_submission_control
 from ..runtime.work_budget import InvocationLedger, OperationReservation
 from . import maintenance_steps
+from .project_format import project_id
 
 PHASES = (
     "submission",
@@ -676,8 +676,8 @@ def _advance_operation_phase(
                 )
             repaired.append(operation_id)
     else:
-        from ..commands.group_cancel import advance_indexed_cancel
         from ..runtime.operation_store import iter_active_operation_paths
+        from .group_cancellation import advance_indexed_cancel
 
         pending_id = phase_cursor.get("pending_operation_id")
         if isinstance(pending_id, str):

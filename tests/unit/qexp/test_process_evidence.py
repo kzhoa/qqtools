@@ -444,25 +444,27 @@ def test_evidence_consumers_do_not_import_scheduler_private_process_helpers():
         "_process_evidence_state",
         "_process_start_time_ticks",
     }
-    scheduler_tree = ast.parse((source_root / "scheduler.py").read_text(encoding="utf-8"))
-    assert not any(
-        isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in forbidden
-        for node in scheduler_tree.body
-    )
-    scheduler_imports = {
-        alias.asname or alias.name
-        for node in ast.walk(scheduler_tree)
-        if isinstance(node, ast.ImportFrom)
-        for alias in node.names
-    }
-    assert not scheduler_imports & forbidden
+    assert not (source_root / "scheduler.py").exists()
+    for scheduling_path in sorted((source_root / "scheduling").glob("*.py")):
+        scheduling_tree = ast.parse(scheduling_path.read_text(encoding="utf-8"))
+        assert not any(
+            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in forbidden
+            for node in scheduling_tree.body
+        ), scheduling_path.name
+        scheduling_imports = {
+            alias.asname or alias.name
+            for node in ast.walk(scheduling_tree)
+            if isinstance(node, ast.ImportFrom)
+            for alias in node.names
+        }
+        assert not scheduling_imports & forbidden, scheduling_path.name
 
     for relative_path in ("authority.py", "doctor.py", "runtime/attempt_recovery.py"):
         tree = ast.parse((source_root / relative_path).read_text(encoding="utf-8"))
         imported = {
             alias.name
             for node in ast.walk(tree)
-            if isinstance(node, ast.ImportFrom) and node.module and node.module.endswith("scheduler")
+            if isinstance(node, ast.ImportFrom) and node.module and "scheduling" in node.module
             for alias in node.names
         }
         assert not imported & forbidden, relative_path

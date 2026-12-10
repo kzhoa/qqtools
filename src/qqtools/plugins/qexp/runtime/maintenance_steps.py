@@ -9,10 +9,12 @@ from pathlib import Path
 from typing import Any
 
 from ..config_types import RootConfig
+from .attempt_recovery import finalize_orphaned_attempt, recover_running_attempt
 from .directory_capture import read_directory_entry
 from .observation.maintenance import ObservationMaintenance, request_rebuild
 from .observation.projection import inspect_observation
 from .paths import shared_paths
+from .process_evidence import inspect_group_identity
 from .ready.diagnostics import parse_ready_reason
 from .ready.group_members import group_ready_members_state
 from .ready.group_members_rebuild import repair_group_ready_members
@@ -419,10 +421,6 @@ def advance_orphan_recovery_step(
                     },
                     meaningful_progress=False,
                 )
-            from ..scheduler import finalize_orphaned_attempt
-            from .attempt_recovery import recover_running_attempt
-            from .process_evidence import inspect_group_identity
-
             evidence = inspect_group_identity(pending["attempt_process_identity"], process_record)
             if evidence.state == "alive":
                 token = recover_running_attempt(

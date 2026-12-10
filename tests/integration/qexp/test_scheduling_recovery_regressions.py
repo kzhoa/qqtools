@@ -1,11 +1,15 @@
 import json
+import time
+from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import ANY
 
 import pytest
 
-import qqtools.plugins.qexp.scheduler as scheduler_module
 from qqtools.plugins.qexp import init_shared_root, submit
+from qqtools.plugins.qexp.agent.context import MachineRuntime
+from qqtools.plugins.qexp.agent.setup import initialize_machine
 from qqtools.plugins.qexp.authority import AuthoritySupervisor
 from qqtools.plugins.qexp.commands.group import (
     change_worker,
@@ -15,6 +19,7 @@ from qqtools.plugins.qexp.commands.group import (
     show_group,
 )
 from qqtools.plugins.qexp.doctor import repair_metadata
+from qqtools.plugins.qexp.executor import LaunchHandle, LaunchHandoff
 from qqtools.plugins.qexp.project_maintenance import (
     classify_reservation,
     offer_due_tasks,
@@ -37,16 +42,21 @@ from qqtools.plugins.qexp.runtime.resources.reservations import (
 )
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
 from qqtools.plugins.qexp.runtime.tasks import load_task, save_task
-from qqtools.plugins.qexp.scheduler import (
-    authorize_launch,
+from qqtools.plugins.qexp.scheduling import offline_authority, project_io_transitions
+from qqtools.plugins.qexp.scheduling.offline_authority import (
     cancel_task,
-    claim_task,
     expire_claim,
     reconcile_running_tasks,
     resume_starting_attempt,
-    run_dispatch_cycle,
 )
+from tests.helpers.qexp import scheduling as scheduling_helpers
 from tests.helpers.qexp.clock import set_offer_evaluation_time
+from tests.helpers.qexp.scheduling import (
+    attached_project_io_executor,
+    authorize_launch,
+    claim_task,
+    run_isolated_dispatch_until,
+)
 from tests.helpers.qexp_discovery import discover_group, finish_group_cancel
 
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
@@ -132,8 +142,17 @@ class RecordingExecutor:
     def __init__(self):
         self.attempts = []
 
-    def launch_attempt(self, cfg, task_id, attempt):
+    def initiate_authorized_attempt(self, cfg, *, claim_identity, launch_id, **_kwargs):
+        task_id = claim_identity["task_id"]
+        attempt_number = claim_identity["attempt_number"]
+        attempt = AttemptRecord.from_dict(read_json(attempt_path(cfg.shared_root, task_id, attempt_number)))
         self.attempts.append(attempt)
+        intent = cfg.runtime_root / "launch-intents" / f"{attempt.attempt_id}.json"
+        intent.parent.mkdir(parents=True, exist_ok=True)
+        intent.touch()
+        process = SimpleNamespace(pid=4321, poll=lambda: None)
+        handle = LaunchHandle("detached", process, runner_process=process)
+        return handle, LaunchHandoff(attempt.attempt_id, intent, time.monotonic() + 60.0, handle)
 
 
 class FakeChild:
@@ -148,10 +167,19 @@ class FakeChild:
 
 
 def test_scheduler_commits_launch_gate_before_starting_runner(tmp_path: Path):
-    cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
+    runtime = MachineRuntime(tmp_path / "runtime")
+    initialize_machine(runtime, "g1")
+    cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=runtime.root)
+    binding = runtime.add_binding(cfg.shared_root, cfg.machine_name)
     task = submit(cfg, ["echo", "ok"])
     executor = RecordingExecutor()
-    run_dispatch_cycle(cfg, available_gpus=[0], executor=executor)
+    with attached_project_io_executor(runtime):
+        run_isolated_dispatch_until(
+            runtime,
+            lambda results: any(item.get("launched") == [task.task_id] for item in results),
+            available_gpus=[0],
+            executor=executor,
+        )
     stored = load_task(cfg, task.task_id)
     assert stored.claim_control["active_claim"]["launch_state"] == "starting"
     assert executor.attempts
@@ -159,9 +187,11 @@ def test_scheduler_commits_launch_gate_before_starting_runner(tmp_path: Path):
     launch_id = read_json(attempt_path(cfg.shared_root, task.task_id, attempt.attempt_number))["attempt"][
         "authorization"
     ]["launch_id"]
+    runner_cfg = replace(cfg, runtime_root=runtime.project_paths(binding.project_id)["root"])
+    (runner_cfg.runtime_root / "launch-intents" / f"{attempt.attempt_id}.json").unlink(missing_ok=True)
     assert (
         run_attempt(
-            cfg,
+            runner_cfg,
             task.task_id,
             attempt.attempt_id,
             attempt.current_fencing_token,
@@ -170,7 +200,7 @@ def test_scheduler_commits_launch_gate_before_starting_runner(tmp_path: Path):
         )
         == 0
     )
-    AuthoritySupervisor(cfg).tick()
+    AuthoritySupervisor(runner_cfg).tick()
     assert load_task(cfg, task.task_id).state["projection"] == "succeeded"
 
 
@@ -184,23 +214,23 @@ def test_fresh_launch_persists_matching_starting_pair_in_order(tmp_path: Path, m
     launch_id = "fresh-launch-id"
     authorized_at = "2026-09-20T12:34:56Z"
     writes = []
-    original_save_task = scheduler_module.save_task
-    original_atomic_replace = scheduler_module.atomic_replace
+    original_save_task = project_io_transitions.save_task
+    original_atomic_replace = project_io_transitions.atomic_replace
 
     def record_task_write(cfg_arg, task_arg):
         original_save_task(cfg_arg, task_arg)
         stored_attempt = AttemptRecord.from_dict(read_json(path))
         writes.append(("task", task_arg.claim_control["active_claim"].copy(), stored_attempt.phase))
 
-    def record_attempt_write(target, value):
-        original_atomic_replace(target, value)
+    def record_attempt_write(target, value, *args, **kwargs):
+        original_atomic_replace(target, value, *args, **kwargs)
         if target == path:
             writes.append(("attempt", value["attempt"]["authorization"].copy(), value["attempt"]["phase"]))
 
-    monkeypatch.setattr(scheduler_module, "save_task", record_task_write)
-    monkeypatch.setattr(scheduler_module, "atomic_replace", record_attempt_write)
-    monkeypatch.setattr(scheduler_module, "utc_now", lambda: authorized_at)
-    monkeypatch.setattr(scheduler_module.uuid, "uuid4", lambda: type("LaunchId", (), {"hex": launch_id})())
+    monkeypatch.setattr(project_io_transitions, "save_task", record_task_write)
+    monkeypatch.setattr(project_io_transitions, "atomic_replace", record_attempt_write)
+    monkeypatch.setattr(scheduling_helpers, "utc_now", lambda: authorized_at)
+    monkeypatch.setattr(scheduling_helpers.uuid, "uuid4", lambda: type("LaunchId", (), {"hex": launch_id})())
 
     assert authorize_launch(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token)
 
@@ -311,20 +341,20 @@ def test_committed_starting_recovery_preserves_pair_and_write_order(tmp_path: Pa
     original_revision = before.meta["revision"]
     path = attempt_path(cfg.shared_root, task.task_id, attempt.attempt_number)
     writes = []
-    original_save_task = scheduler_module.save_task
-    original_atomic_replace = scheduler_module.atomic_replace
+    original_save_task = offline_authority.save_task
+    original_atomic_replace = offline_authority.atomic_replace
 
     def record_task_write(cfg_arg, task_arg):
         original_save_task(cfg_arg, task_arg)
         writes.append("task")
 
-    def record_attempt_write(target, value):
-        original_atomic_replace(target, value)
+    def record_attempt_write(target, value, *args, **kwargs):
+        original_atomic_replace(target, value, *args, **kwargs)
         if target == path:
             writes.append("attempt")
 
-    monkeypatch.setattr(scheduler_module, "save_task", record_task_write)
-    monkeypatch.setattr(scheduler_module, "atomic_replace", record_attempt_write)
+    monkeypatch.setattr(offline_authority, "save_task", record_task_write)
+    monkeypatch.setattr(offline_authority, "atomic_replace", record_attempt_write)
 
     resumed = resume_starting_attempt(cfg, task.task_id)
 
@@ -396,26 +426,37 @@ def test_starting_recovery_rejects_mismatched_embedded_task_path(tmp_path: Path)
 
 
 def test_launch_authorization_replays_after_task_write_interruption(tmp_path: Path, monkeypatch):
-    cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
+    runtime = MachineRuntime(tmp_path / "runtime")
+    initialize_machine(runtime, "g1")
+    cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=runtime.root)
+    binding = runtime.add_binding(cfg.shared_root, cfg.machine_name)
     task = submit(cfg, ["echo", "ok"])
-    attempt = claim_task(cfg, task.task_id, [0])
+    attempt = claim_task(cfg, task.task_id, [0], project_id=binding.project_id, reservation_runtime_root=runtime.root)
     assert attempt is not None
     path = attempt_path(cfg.shared_root, task.task_id, attempt.attempt_number)
-    original_save_task = scheduler_module.save_task
+    original_save_task = project_io_transitions.save_task
 
     def interrupt_task_write(*args, **kwargs):
         raise OSError("simulated Task write interruption")
 
-    monkeypatch.setattr(scheduler_module, "save_task", interrupt_task_write)
+    monkeypatch.setattr(project_io_transitions, "save_task", interrupt_task_write)
     with pytest.raises(OSError, match="Task write interruption"):
-        authorize_launch(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token)
+        authorize_launch(
+            cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token, reservation_runtime_root=runtime.root
+        )
 
     assert load_task(cfg, task.task_id).claim_control["active_claim"]["launch_state"] == "claimed"
     assert AttemptRecord.from_dict(read_json(path)).phase == "claimed"
-    monkeypatch.setattr(scheduler_module, "save_task", original_save_task)
+    monkeypatch.setattr(project_io_transitions, "save_task", original_save_task)
 
     executor = RecordingExecutor()
-    assert run_dispatch_cycle(cfg, available_gpus=[0], executor=executor) == [task.task_id]
+    with attached_project_io_executor(runtime):
+        run_isolated_dispatch_until(
+            runtime,
+            lambda results: any(item.get("launched") == [task.task_id] for item in results),
+            available_gpus=[0],
+            executor=executor,
+        )
     assert [launched.attempt_id for launched in executor.attempts] == [attempt.attempt_id]
     stored_task = load_task(cfg, task.task_id)
     stored_attempt = AttemptRecord.from_dict(read_json(path))
@@ -427,9 +468,12 @@ def test_launch_authorization_replays_after_task_write_interruption(tmp_path: Pa
 
 
 def test_dispatch_resumes_starting_attempt_after_authorization_write_crash(tmp_path: Path, monkeypatch):
-    cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
+    runtime = MachineRuntime(tmp_path / "runtime")
+    initialize_machine(runtime, "g1")
+    cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=runtime.root)
+    binding = runtime.add_binding(cfg.shared_root, cfg.machine_name)
     task = submit(cfg, ["echo", "ok"])
-    attempt = claim_task(cfg, task.task_id, [0])
+    attempt = claim_task(cfg, task.task_id, [0], project_id=binding.project_id, reservation_runtime_root=runtime.root)
     assert attempt is not None
     path = attempt_path(cfg.shared_root, task.task_id, attempt.attempt_number)
     original_atomic_replace = atomic_replace
@@ -439,9 +483,11 @@ def test_dispatch_resumes_starting_attempt_after_authorization_write_crash(tmp_p
             raise SystemExit("simulated crash after Task launch authorization")
         original_atomic_replace(target, value)
 
-    monkeypatch.setattr("qqtools.plugins.qexp.scheduler.atomic_replace", crash_before_attempt_write)
+    monkeypatch.setattr(project_io_transitions, "atomic_replace", crash_before_attempt_write)
     with pytest.raises(SystemExit):
-        authorize_launch(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token)
+        authorize_launch(
+            cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token, reservation_runtime_root=runtime.root
+        )
 
     stranded = load_task(cfg, task.task_id)
     stale_launch_id = stranded.claim_control["active_claim"]["launch_id"]
@@ -449,10 +495,16 @@ def test_dispatch_resumes_starting_attempt_after_authorization_write_crash(tmp_p
     assert stranded.claim_control["active_claim"]["authority_mode"] == "holder_bound"
     assert "ownership_transition" in stranded.claim_control["active_claim"]
     assert AttemptRecord.from_dict(read_json(path)).phase == "claimed"
-    monkeypatch.setattr("qqtools.plugins.qexp.scheduler.atomic_replace", original_atomic_replace)
+    monkeypatch.setattr(project_io_transitions, "atomic_replace", original_atomic_replace)
 
     executor = RecordingExecutor()
-    assert run_dispatch_cycle(cfg, available_gpus=[0], executor=executor) == [task.task_id]
+    with attached_project_io_executor(runtime):
+        run_isolated_dispatch_until(
+            runtime,
+            lambda results: any(item.get("launched") == [task.task_id] for item in results),
+            available_gpus=[0],
+            executor=executor,
+        )
     resumed = executor.attempts[0]
     stored = AttemptRecord.from_dict(read_json(path))
     assert resumed.attempt_id == attempt.attempt_id
@@ -466,9 +518,12 @@ def test_dispatch_resumes_starting_attempt_after_authorization_write_crash(tmp_p
 
 
 def test_cancelling_stranded_starting_attempt_prevents_relaunch(tmp_path: Path, monkeypatch):
-    cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
+    runtime = MachineRuntime(tmp_path / "runtime")
+    initialize_machine(runtime, "g1")
+    cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=runtime.root)
+    binding = runtime.add_binding(cfg.shared_root, cfg.machine_name)
     task = submit(cfg, ["echo", "ok"])
-    attempt = claim_task(cfg, task.task_id, [0])
+    attempt = claim_task(cfg, task.task_id, [0], project_id=binding.project_id, reservation_runtime_root=runtime.root)
     assert attempt is not None
     path = attempt_path(cfg.shared_root, task.task_id, attempt.attempt_number)
     original_atomic_replace = atomic_replace
@@ -478,31 +533,61 @@ def test_cancelling_stranded_starting_attempt_prevents_relaunch(tmp_path: Path, 
             raise SystemExit("simulated crash after Task launch authorization")
         original_atomic_replace(target, value)
 
-    monkeypatch.setattr("qqtools.plugins.qexp.scheduler.atomic_replace", crash_before_attempt_write)
+    monkeypatch.setattr(project_io_transitions, "atomic_replace", crash_before_attempt_write)
     with pytest.raises(SystemExit):
-        authorize_launch(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token)
-    monkeypatch.setattr("qqtools.plugins.qexp.scheduler.atomic_replace", original_atomic_replace)
+        authorize_launch(
+            cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token, reservation_runtime_root=runtime.root
+        )
+    monkeypatch.setattr(project_io_transitions, "atomic_replace", original_atomic_replace)
 
-    cancel_task(cfg, task.task_id)
+    cancel_task(cfg, task.task_id, reservation_runtime_root=runtime.root)
+    assert resume_starting_attempt(cfg, task.task_id, reservation_runtime_root=runtime.root) is None
     executor = RecordingExecutor()
-    assert run_dispatch_cycle(cfg, available_gpus=[0], executor=executor) == []
+    with attached_project_io_executor(runtime) as io_executor:
+        run_isolated_dispatch_until(
+            runtime,
+            lambda _results: (
+                runtime.authority_ready_generations.get(binding.project_id) == binding.registration_generation
+                and not io_executor.has_unfinished_work()
+            ),
+            available_gpus=[0],
+            executor=executor,
+        )
     assert executor.attempts == []
     assert load_task(cfg, task.task_id).state["projection"] == "cancelled"
     assert AttemptRecord.from_dict(read_json(path)).phase == "cancelled"
-    assert reserved_gpu_ids(cfg.runtime_root) == set()
+    assert reserved_gpu_ids(runtime.root) == set()
 
 
 def test_starting_attempt_with_launch_evidence_is_not_resumed(tmp_path: Path):
-    cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
+    runtime = MachineRuntime(tmp_path / "runtime")
+    initialize_machine(runtime, "g1")
+    cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=runtime.root)
+    binding = runtime.add_binding(cfg.shared_root, cfg.machine_name)
     task = submit(cfg, ["echo", "ok"])
-    attempt = claim_task(cfg, task.task_id, [0])
+    attempt = claim_task(cfg, task.task_id, [0], project_id=binding.project_id, reservation_runtime_root=runtime.root)
     assert attempt is not None
-    assert authorize_launch(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token)
-    intent = cfg.runtime_root / "launch-intents" / f"{attempt.attempt_id}.json"
+    assert authorize_launch(
+        cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token, reservation_runtime_root=runtime.root
+    )
+    intent = runtime.project_paths(binding.project_id)["root"] / "launch-intents" / f"{attempt.attempt_id}.json"
     atomic_replace(intent, {"launch_intent": {"attempt_id": attempt.attempt_id}})
 
     executor = RecordingExecutor()
-    assert run_dispatch_cycle(cfg, available_gpus=[0], executor=executor) == []
+    cycles = 0
+
+    def _settled(_results):
+        nonlocal cycles
+        cycles += 1
+        return cycles >= 10 and not io_executor.has_unfinished_work()
+
+    with attached_project_io_executor(runtime) as io_executor:
+        run_isolated_dispatch_until(
+            runtime,
+            _settled,
+            available_gpus=[0],
+            executor=executor,
+        )
     assert executor.attempts == []
 
 
@@ -625,7 +710,8 @@ def test_blocked_orphan_with_missing_process_finalizes_and_releases_gpu(tmp_path
     assert orphaned.timestamps["orphaned_at"] is not None
     assert orphaned.timestamps["finished_at"] is None
     monkeypatch.setattr(
-        "qqtools.plugins.qexp.scheduler.inspect_group_identity",
+        offline_authority,
+        "inspect_group_identity",
         lambda *_args: ProcessEvidence(state="absent"),
     )
     reconcile_running_tasks(cfg)
@@ -635,8 +721,8 @@ def test_blocked_orphan_with_missing_process_finalizes_and_releases_gpu(tmp_path
 
 
 def test_orphan_partial_terminal_replays_persisted_result(tmp_path: Path, monkeypatch):
-    from qqtools.plugins.qexp import lifecycle
-    from qqtools.plugins.qexp.scheduler import finalize_orphaned_attempt
+    from qqtools.plugins.qexp.runtime import terminal_commit as lifecycle
+    from qqtools.plugins.qexp.scheduling.offline_authority import finalize_orphaned_attempt
 
     cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
     task = submit(cfg, ["echo", "ok"])
@@ -698,7 +784,8 @@ def test_partial_recovery_finalize_preserves_monotonic_fencing_epoch(tmp_path: P
     attempt_data["attempt"]["token_history"].append(recovered_token)
     atomic_replace(path, attempt_data)
     monkeypatch.setattr(
-        "qqtools.plugins.qexp.scheduler.inspect_group_identity",
+        offline_authority,
+        "inspect_group_identity",
         lambda *_args: ProcessEvidence(state="absent"),
     )
     reconcile_running_tasks(cfg)
@@ -734,7 +821,8 @@ def test_reconcile_finishes_recovery_when_manifest_write_was_interrupted(tmp_pat
     atomic_replace(manifest_path, manifest)
     calls: list[tuple[int, int]] = []
     monkeypatch.setattr(
-        "qqtools.plugins.qexp.scheduler.inspect_group_identity",
+        offline_authority,
+        "inspect_group_identity",
         lambda *_args: ProcessEvidence(state="alive"),
     )
     monkeypatch.setattr(
@@ -960,12 +1048,11 @@ def test_agent_supervises_recovered_child_without_runner(tmp_path: Path, monkeyp
     assert recover_running_attempt(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token)
     renewed: list[int] = []
     monkeypatch.setattr(
-        "qqtools.plugins.qexp.scheduler.inspect_group_identity",
+        offline_authority,
+        "inspect_group_identity",
         lambda *_args: ProcessEvidence(state="alive"),
     )
-    monkeypatch.setattr(
-        "qqtools.plugins.qexp.scheduler.renew_attempt_lease", lambda *args: renewed.append(args[3]) or True
-    )
+    monkeypatch.setattr(offline_authority, "renew_attempt_lease", lambda *args: renewed.append(args[3]) or True)
     reconcile_running_tasks(cfg)
     assert renewed == [load_task(cfg, task.task_id).claim_control["active_claim"]["fencing_token"]]
 
@@ -1159,7 +1246,8 @@ def test_agent_reconciliation_completes_group_cancel_operation(tmp_path: Path, m
     operation_id = group["cancellation_operation"]["operation_id"]
     assert load_task(cfg, task.task_id).control["cancellation_operation_id"] == operation_id
     monkeypatch.setattr(
-        "qqtools.plugins.qexp.scheduler.inspect_group_identity",
+        offline_authority,
+        "inspect_group_identity",
         lambda *_args: ProcessEvidence(state="absent"),
     )
     reconcile_running_tasks(cfg)
@@ -1192,7 +1280,8 @@ def test_group_show_reports_reconciled_cancel_operation(tmp_path: Path, monkeypa
     group = group_control(cfg, "exp", "cancel", terminate_running=True)
     operation_id = group["cancellation_operation"]["operation_id"]
     monkeypatch.setattr(
-        "qqtools.plugins.qexp.scheduler.inspect_group_identity",
+        offline_authority,
+        "inspect_group_identity",
         lambda *_args: ProcessEvidence(state="absent"),
     )
     reconcile_running_tasks(cfg)
@@ -1394,7 +1483,7 @@ def _converge_worker_removal(cfg, control, *, state="completed"):
 
 
 def test_worker_remove_recovers_crash_before_draining_publication(tmp_path, monkeypatch):
-    from qqtools.plugins.qexp.commands import worker_removal as group_commands
+    from qqtools.plugins.qexp.runtime import worker_removal as group_commands
     from qqtools.plugins.qexp.runtime.paths import group_path
 
     cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
@@ -1468,7 +1557,7 @@ def test_worker_remove_does_not_follow_reactivated_worker(tmp_path, should_drain
 
 
 def test_worker_remove_replays_when_final_group_publication_fails(tmp_path, monkeypatch):
-    from qqtools.plugins.qexp.commands import worker_removal as group_commands
+    from qqtools.plugins.qexp.runtime import worker_removal as group_commands
     from qqtools.plugins.qexp.runtime.paths import group_path
 
     cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
@@ -1529,7 +1618,7 @@ def test_group_replay_maintenance_uses_explicit_reservation_backend(tmp_path, mo
 
 @pytest.mark.parametrize("cut", ["draining", "converging", "removing", "archived"])
 def test_bound_worker_remove_replays_each_durable_boundary(tmp_path, monkeypatch, cut):
-    from qqtools.plugins.qexp.commands import worker_removal
+    from qqtools.plugins.qexp.runtime import worker_removal
     from qqtools.plugins.qexp.runtime.paths import group_path
 
     cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
@@ -1665,7 +1754,7 @@ def test_bound_worker_remove_rejects_malformed_proof_without_effects(tmp_path, f
 
 @pytest.mark.parametrize("cut_before_archive", [False, True])
 def test_explicit_drain_after_removing_allows_fresh_removal(tmp_path, monkeypatch, cut_before_archive):
-    from qqtools.plugins.qexp.commands import worker_removal
+    from qqtools.plugins.qexp.runtime import worker_removal
     from qqtools.plugins.qexp.runtime.paths import group_path
 
     cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
@@ -1698,7 +1787,7 @@ def test_explicit_drain_after_removing_allows_fresh_removal(tmp_path, monkeypatc
 @pytest.mark.parametrize("phase", ["failed", "orphaned"])
 def test_repeated_removal_rechecks_tasks_retried_after_completion(tmp_path, phase):
     from qqtools.plugins.qexp.commands.task import retry
-    from qqtools.plugins.qexp.scheduler import fail_attempt
+    from qqtools.plugins.qexp.scheduling.offline_authority import fail_attempt
 
     cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
     _enable_bound_worker_removal(cfg)

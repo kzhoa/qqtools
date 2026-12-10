@@ -5,27 +5,27 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
-from ..runtime.authority_scan import EvidenceScan
-from ..runtime.paths import local_paths, machine_project_paths
-from ..runtime.records import utc_now
-from ..runtime.resources.cpu_lane import retag_cpu_if_matches
-from ..runtime.resources.reservations import ReservationIdentity, retag_if_matches
-from ..runtime.responsibility_cleanup import evidence_write_guard
-from ..runtime.store import atomic_replace, read_json_limited
-from ..runtime.termination import attempt_control_lock
-from ..runtime.work_budget import diagnostic_increment
-from .context import MachineRuntime, ProjectBinding
-from .project_io_process import (
+from ....runtime.authority_scan import EvidenceScan
+from ....runtime.paths import local_paths, machine_project_paths
+from ....runtime.records import utc_now
+from ....runtime.resources.cpu_lane import retag_cpu_if_matches
+from ....runtime.resources.reservations import ReservationIdentity, retag_if_matches
+from ....runtime.responsibility_cleanup import evidence_write_guard
+from ....runtime.store import atomic_replace, read_json_limited
+from ....runtime.termination import attempt_control_lock
+from ....runtime.work_budget import diagnostic_increment
+from ...context import MachineRuntime, ProjectBinding
+from .process_watch import (
     authority_evidence_matches_intent,
     binding_signature,
     local_binding_config,
     read_isolated_authority_manifest,
     read_process_manifest,
 )
-from .project_io_terminal_proof import has_exact_terminal_revisions
+from .terminal_convergence import has_exact_terminal_revisions
 
 if TYPE_CHECKING:
-    from .project_io.controller import ProjectIOController
+    from ..controller import ProjectIOController
 
 _MAX_BINDINGS_PER_TURN = 64
 _MAX_SCANS = 256

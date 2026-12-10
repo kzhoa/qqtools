@@ -53,8 +53,8 @@ def actor(root: Path, action: str, task_id: str | None) -> dict:
     from qqtools.plugins.qexp.agent.setup import initialize_machine, register_projects
     from qqtools.plugins.qexp.commands.cleanup import clean
     from qqtools.plugins.qexp.config_types import RootConfig
-    from qqtools.plugins.qexp.lease import LeasePolicy, save_lease_policy
     from qqtools.plugins.qexp.progress_policy import set_progress_policy
+    from qqtools.plugins.qexp.runtime.lease import LeasePolicy, save_lease_policy
     from qqtools.plugins.qexp.runtime.submission import submit_specs
 
     runtime = MachineRuntime(root / "machine")
@@ -105,7 +105,7 @@ def actor(root: Path, action: str, task_id: str | None) -> dict:
         from qqtools.plugins.qexp.runtime.paths import attempt_path
         from qqtools.plugins.qexp.runtime.store import read_json
         from qqtools.plugins.qexp.runtime.tasks import load_task
-        from qqtools.plugins.qexp.scheduler import expire_claim, renew_attempt_lease
+        from qqtools.plugins.qexp.scheduling.offline_authority import expire_claim, renew_attempt_lease
 
         task = load_task(cfg, task_id)
         claim = task.claim_control["active_claim"]

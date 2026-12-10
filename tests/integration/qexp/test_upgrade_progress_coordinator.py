@@ -8,12 +8,12 @@ import pytest
 
 from qqtools.plugins.qexp import init_shared_root
 from qqtools.plugins.qexp.agent.context import MachineRuntime
+from qqtools.plugins.qexp.agent.upgrade_discovery import advance_registered_upgrades
 from qqtools.plugins.qexp.runtime import upgrade
 from qqtools.plugins.qexp.runtime.locks import exclusive
 from qqtools.plugins.qexp.runtime.records import utc_now
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
 from qqtools.plugins.qexp.runtime.upgrade import framework
-from qqtools.plugins.qexp.runtime.upgrade.machine import advance_registered_upgrades
 
 pytestmark = pytest.mark.integration
 

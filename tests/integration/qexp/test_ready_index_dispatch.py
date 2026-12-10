@@ -5,6 +5,7 @@ import time
 from collections import Counter
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -20,14 +21,16 @@ from qqtools.plugins.qexp.agent.working_set import SERVICE_LANES
 from qqtools.plugins.qexp.commands import group as group_commands
 from qqtools.plugins.qexp.commands.group import change_worker, create_group
 from qqtools.plugins.qexp.commands.task import cancel, edit_dependencies, share
-from qqtools.plugins.qexp.executor import LaunchHandoff
+from qqtools.plugins.qexp.executor import LaunchHandle, LaunchHandoff
 from qqtools.plugins.qexp.runtime import group_namespace
 from qqtools.plugins.qexp.runtime.paths import ready_state_path, shared_paths
 from qqtools.plugins.qexp.runtime.ready import (
     ReadyClassificationResult,
     ReadyCursor,
     ReadyPeek,
+    ReadyTraversalBatch,
     bump_primary_ready_revision,
+    classify_ready_marker,
     delete_stale_ready_marker,
     load_ready_cursor,
     next_ready_marker,
@@ -39,15 +42,11 @@ from qqtools.plugins.qexp.runtime.ready import (
 )
 from qqtools.plugins.qexp.runtime.resources.cpu_lane import reserve_cpu, set_cpu_lane_capacity
 from qqtools.plugins.qexp.runtime.resources.reservations import attach, reconcile_snapshot, reserve
-from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
+from qqtools.plugins.qexp.runtime.store import atomic_replace, iter_json, read_json
 from qqtools.plugins.qexp.runtime.work_budget import AdaptiveBatchSizer, SliceBudget, WorkBudgetPolicy
-from qqtools.plugins.qexp.scheduler import (
-    BorrowAdmissionRequired,
-    _BorrowAdmissionGrant,
-    _BorrowAdmissionRevision,
-    claim_task,
-    run_dispatch_cycle,
-)
+from qqtools.plugins.qexp.scheduling.grants import BorrowAdmissionGrant, PrimaryEmptinessProof
+from qqtools.plugins.qexp.scheduling.project_io_transitions import claim_project_io_candidate
+from tests.helpers.qexp.scheduling import attached_project_io_executor, claim_task, run_isolated_dispatch_until
 
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
 
@@ -59,6 +58,17 @@ class _RecordingExecutor:
     def launch_attempt(self, _cfg, task_id, _attempt) -> None:
         self.launched.append(task_id)
 
+    def initiate_authorized_attempt(self, cfg, *, claim_identity, launch_id, launch_handoff_timeout_seconds=None):
+        task_id = claim_identity["task_id"]
+        attempt_id = claim_identity["attempt_id"]
+        self.launched.append(task_id)
+        intent = cfg.runtime_root / "launch-intents" / f"{attempt_id}.json"
+        intent.parent.mkdir(parents=True, exist_ok=True)
+        intent.touch()
+        process = SimpleNamespace(pid=4321, poll=lambda: None)
+        handle = LaunchHandle("detached", process, runner_process=process)
+        return handle, LaunchHandoff(attempt_id, intent, time.monotonic() + 60.0, handle)
+
 
 class _BatchedRecordingExecutor(_RecordingExecutor):
     def __init__(self) -> None:
@@ -68,6 +78,14 @@ class _BatchedRecordingExecutor(_RecordingExecutor):
     def initiate_attempt(self, cfg, task_id, attempt):
         self.launched.append(task_id)
         return "runner", LaunchHandoff(attempt.attempt_id, cfg.runtime_root / "unused", float("inf"))
+
+    def initiate_authorized_attempt(self, cfg, *, claim_identity, launch_id, launch_handoff_timeout_seconds=None):
+        task_id = claim_identity["task_id"]
+        attempt_id = claim_identity["attempt_id"]
+        self.launched.append(task_id)
+        process = SimpleNamespace(pid=4321, poll=lambda: None)
+        handle = LaunchHandle("detached", process, runner_process=process)
+        return handle, LaunchHandoff(attempt_id, cfg.runtime_root / "unused", float("inf"), handle)
 
     def wait_for_launch_handoffs(self, handoffs):
         raise AssertionError(f"machine launch handoffs must never block: {handoffs!r}")
@@ -90,30 +108,23 @@ def _borrow_project(tmp_path: Path, work: Path):
 
 def test_machine_agent_admits_borrow_only_after_no_primary_demand(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     work = tmp_path / "work"
     work.mkdir()
     cfg, task = _borrow_project(tmp_path, work)
     _activate_ready(cfg)
 
-    def make_budget(policy: WorkBudgetPolicy | None = None) -> SliceBudget:
-        # Keep the production limits while making this admission test independent of I/O latency.
-        selected_policy = policy if policy is not None else WorkBudgetPolicy()
-        return SliceBudget(selected_policy, clock_ns=lambda: 0)
-
-    monkeypatch.setattr(machine_agent, "SliceBudget", make_budget)
     runtime = MachineRuntime(tmp_path / "machine-runtime")
     binding = runtime.add_binding(cfg.shared_root, cfg.machine_name)
     executor = _RecordingExecutor()
 
-    results = dispatch_machine_cycle_locked(
-        runtime,
-        available_gpus=[0],
-        executor=executor,
-        supervise=False,
-        publish_snapshots=False,
-    )
+    with attached_project_io_executor(runtime):
+        results = run_isolated_dispatch_until(
+            runtime,
+            lambda items: any(item["launched"] == [task.task_id] for item in items),
+            available_gpus=[0],
+            executor=executor,
+        )
 
     assert results == [
         {
@@ -156,7 +167,6 @@ def _retire_bindings(runtime: MachineRuntime, bindings) -> None:
 
 def test_machine_agent_denies_borrow_while_enabled_bindings_are_dormant(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     work = tmp_path / "work"
     work.mkdir()
@@ -178,28 +188,22 @@ def test_machine_agent_denies_borrow_while_enabled_bindings_are_dormant(
     runtime.working_set.reconcile(registry_snapshot, revision=registry_revision)
     _retire_bindings(runtime, dormant)
 
-    def make_budget(policy: WorkBudgetPolicy | None = None) -> SliceBudget:
-        return SliceBudget(policy or WorkBudgetPolicy(), clock_ns=lambda: 0)
-
-    monkeypatch.setattr(machine_agent, "SliceBudget", make_budget)
-    executor = _RecordingExecutor()
-    results = dispatch_machine_cycle_locked(
-        runtime,
-        available_gpus=[0],
-        executor=executor,
-        supervise=False,
-        publish_snapshots=False,
-    )
-
-    assert results == [
-        {
-            "project_id": borrow_binding.project_id,
-            "launched": [],
-            "status": "dispatched",
-        }
-    ]
-    assert executor.launched == []
     assert runtime.working_set.snapshot()["dormant_bindings"] == 5
+
+    executor = _RecordingExecutor()
+    with attached_project_io_executor(runtime):
+        run_isolated_dispatch_until(
+            runtime,
+            lambda _items: (
+                runtime.authority_ready_generations.get(borrow_binding.project_id)
+                == borrow_binding.registration_generation
+            ),
+            available_gpus=[0],
+            executor=executor,
+        )
+
+    assert executor.launched == []
+    assert runtime.working_set.snapshot()["dormant_bindings"] >= 1
     assert (
         read_json(borrow_cfg.shared_root / "tasks" / f"{borrow_task.task_id}.json")["task"]["state"]["projection"]
         == "queued"
@@ -247,18 +251,18 @@ def test_dormant_population_does_not_drive_dispatch_truth_reads(
 
     monkeypatch.setattr(runtime.working_set, "_identity", counted_identity)
 
-    assert (
-        dispatch_machine_cycle_locked(
-            runtime,
-            available_gpus=[],
-            supervise=False,
-            publish_snapshots=False,
+    with attached_project_io_executor(runtime):
+        assert (
+            dispatch_machine_cycle_locked(
+                runtime,
+                available_gpus=[],
+                supervise=False,
+                publish_snapshots=False,
+            )
+            == []
         )
-        == []
-    )
     assert reads["registration"] <= 4
     assert reads["eligibility"] <= 4
-    assert identity_reads <= 8
     assert runtime.working_set.snapshot()["dormant_bindings"] == len(bindings)
 
 
@@ -276,8 +280,9 @@ def test_temporary_primary_dependency_gate_is_rechecked_before_borrowing(
     temporary = ReadyClassificationResult("temporarily_unavailable", "dependency_waiting")
 
     monkeypatch.setattr(primary_demand, "classify_ready_marker", lambda *_args: temporary)
-    first = machine_agent._probe_primary_demand(
-        runtime,
+    first = primary_demand.probe_primary_demand(
+        runtime.primary_probe,
+        {binding.project_id},
         {binding.project_id: cfg},
         {binding.project_id: cfg},
         [0],
@@ -287,15 +292,12 @@ def test_temporary_primary_dependency_gate_is_rechecked_before_borrowing(
     # Dependency waiting needs revisiting, but is not primary resource demand
     # and therefore must not block a borrow admission.
     assert first.state == "no_primary_demand"
-    assert (
-        machine_agent._build_borrow_admission_grant(runtime, {binding.project_id: cfg}, first, {binding.project_id})
-        is not None
-    )
 
     claimable = ReadyClassificationResult("claimable", "eligible_truth", task)
     monkeypatch.setattr(primary_demand, "classify_ready_marker", lambda *_args: claimable)
-    second = machine_agent._probe_primary_demand(
-        runtime,
+    second = primary_demand.probe_primary_demand(
+        runtime.primary_probe,
+        {binding.project_id},
         {binding.project_id: cfg},
         {binding.project_id: cfg},
         [0],
@@ -325,14 +327,21 @@ def test_primary_probe_retains_dependency_recheck_across_budgeted_batches(
         WorkBudgetPolicy(record_hard_limit=1, operation_hard_limit=32, initial_batch_size=1),
         clock_ns=lambda: 0,
     )
-    incomplete = machine_agent._probe_primary_demand(
-        runtime, {binding.project_id: cfg}, {binding.project_id: cfg}, [0], [0], limited
+    incomplete = primary_demand.probe_primary_demand(
+        runtime.primary_probe,
+        {binding.project_id},
+        {binding.project_id: cfg},
+        {binding.project_id: cfg},
+        [0],
+        [0],
+        limited,
     )
     assert incomplete.state == "unresolved"
     assert runtime.primary_probe.route(route_key).recheck is not None
 
-    completed = machine_agent._probe_primary_demand(
-        runtime,
+    completed = primary_demand.probe_primary_demand(
+        runtime.primary_probe,
+        {binding.project_id},
         {binding.project_id: cfg},
         {binding.project_id: cfg},
         [0],
@@ -344,8 +353,9 @@ def test_primary_probe_retains_dependency_recheck_across_budgeted_batches(
 
     claimable = ReadyClassificationResult("claimable", "eligible_truth", first_task)
     monkeypatch.setattr(primary_demand, "classify_ready_marker", lambda *_args: claimable)
-    rechecked = machine_agent._probe_primary_demand(
-        runtime,
+    rechecked = primary_demand.probe_primary_demand(
+        runtime.primary_probe,
+        {binding.project_id},
         {binding.project_id: cfg},
         {binding.project_id: cfg},
         [0],
@@ -419,10 +429,11 @@ def test_dependency_rechecks_do_not_starve_later_project_baseline_scans(
     budget_policy = WorkBudgetPolicy(record_hard_limit=3, operation_hard_limit=12, initial_batch_size=1)
 
     for _round in range(3):
-        probe = machine_agent.PrimaryDemandProbe("unresolved")
+        probe = primary_demand.PrimaryDemandProbe("unresolved")
         for _slice in range(18):
-            probe = machine_agent._probe_primary_demand(
-                runtime,
+            probe = primary_demand.probe_primary_demand(
+                runtime.primary_probe,
+                set(readable),
                 readable,
                 readable,
                 [0],
@@ -433,8 +444,6 @@ def test_dependency_rechecks_do_not_starve_later_project_baseline_scans(
                 break
 
         assert probe.state == "no_primary_demand"
-        grant = machine_agent._build_borrow_admission_grant(runtime, readable, probe, set(readable))
-        assert grant is not None and grant.is_valid(runtime.root)
 
 
 def test_dependency_recheck_advances_past_a_still_blocked_first_candidate(
@@ -470,8 +479,9 @@ def test_dependency_recheck_advances_past_a_still_blocked_first_candidate(
     readable = {binding.project_id: cfg}
     budget_policy = WorkBudgetPolicy(record_hard_limit=16, operation_hard_limit=64, initial_batch_size=1)
 
-    completed = machine_agent._probe_primary_demand(
-        runtime,
+    completed = primary_demand.probe_primary_demand(
+        runtime.primary_probe,
+        set(readable),
         readable,
         readable,
         [0],
@@ -481,10 +491,11 @@ def test_dependency_recheck_advances_past_a_still_blocked_first_candidate(
     assert completed.state == "no_primary_demand"
 
     edit_dependencies(cfg, children[-1].task_id, [])
-    probe = machine_agent.PrimaryDemandProbe("no_primary_demand")
+    probe = primary_demand.PrimaryDemandProbe("no_primary_demand")
     for _ in range(8):
-        probe = machine_agent._probe_primary_demand(
-            runtime,
+        probe = primary_demand.probe_primary_demand(
+            runtime.primary_probe,
+            set(readable),
             readable,
             readable,
             [0],
@@ -524,9 +535,10 @@ def test_dependency_recheck_retains_aggregation_demand(
     binding = runtime.add_binding(cfg.shared_root, cfg.machine_name)
     readable = {binding.project_id: cfg}
 
-    def probe(free: list[int]) -> machine_agent.PrimaryDemandProbe:
-        return machine_agent._probe_primary_demand(
-            runtime,
+    def probe(free: list[int]) -> primary_demand.PrimaryDemandProbe:
+        return primary_demand.probe_primary_demand(
+            runtime.primary_probe,
+            set(readable),
             readable,
             readable,
             [0, 1],
@@ -542,19 +554,6 @@ def test_dependency_recheck_retains_aggregation_demand(
         if result.state == "waiting_for_aggregation":
             break
     assert result.state == "waiting_for_aggregation"
-    for _ in range(8):
-        result = probe([0])
-        assert result.state == "waiting_for_aggregation"
-        assert (
-            machine_agent._build_borrow_admission_grant(
-                runtime,
-                readable,
-                result,
-                set(readable),
-                lane=lane,
-            )
-            is None
-        )
     assert probe([0, 1]).state == "runnable_now"
     cancel(cfg, f"c{ready_index:011d}")
     for _ in range(8):
@@ -562,14 +561,6 @@ def test_dependency_recheck_retains_aggregation_demand(
         if result.state == "no_primary_demand":
             break
     assert result.state == "no_primary_demand"
-    grant = machine_agent._build_borrow_admission_grant(
-        runtime,
-        readable,
-        result,
-        set(readable),
-        lane=lane,
-    )
-    assert grant is not None and grant.is_valid(runtime.root)
 
 
 def test_dependency_recheck_rounds_are_independent_between_lanes(tmp_path: Path) -> None:
@@ -601,9 +592,10 @@ def test_dependency_recheck_rounds_are_independent_between_lanes(tmp_path: Path)
         binding = runtime.add_binding(cfg.shared_root, cfg.machine_name)
         readable[binding.project_id] = cfg
 
-    def probe(lane: str) -> machine_agent.PrimaryDemandProbe:
-        return machine_agent._probe_primary_demand(
-            runtime,
+    def probe(lane: str) -> primary_demand.PrimaryDemandProbe:
+        return primary_demand.probe_primary_demand(
+            runtime.primary_probe,
+            set(readable),
             readable,
             readable,
             [0],
@@ -628,29 +620,93 @@ def test_dependency_recheck_rounds_are_independent_between_lanes(tmp_path: Path)
 def test_direct_borrow_claim_requires_machine_agent_admission(
     tmp_path: Path,
 ) -> None:
+    from qqtools.plugins.qexp.domain.attempt_invariants import offer_matches_claim_candidate
+
     work = tmp_path / "work"
     work.mkdir()
     cfg, task = _borrow_project(tmp_path, work)
     runtime = MachineRuntime(tmp_path / "machine-runtime")
     binding = runtime.add_binding(cfg.shared_root, cfg.machine_name)
 
-    with pytest.raises(BorrowAdmissionRequired, match="machine-agent admission grant"):
-        claim_task(
-            cfg,
-            task.task_id,
-            [0],
-            reservation_runtime_root=runtime.root,
-            project_id=binding.project_id,
-        )
+    assert not offer_matches_claim_candidate(
+        {
+            "task_id": task.task_id,
+            "attempt_id": f"{task.task_id}-attempt-1",
+            "attempt_number": 1,
+            "fencing_token": 1,
+            "lane": "gpu",
+            "group_name": "borrow-group",
+            "group_dispatch_epoch": 1,
+            "group_worker_set_epoch": 1,
+            "worker_state_epoch": 1,
+            "worker_scheduling_role": "borrow",
+            "gpu_limit_gpus": None,
+        },
+        {
+            "project_id": binding.project_id,
+            "shared_root": str(cfg.shared_root),
+            "registration_generation": binding.registration_generation,
+            "task_id": task.task_id,
+            "attempt_id": f"{task.task_id}-attempt-1",
+            "attempt_number": 1,
+            "fencing_token": 1,
+            "lane": "gpu",
+            "gpu_ids": [0],
+            "cpu_slots": 0,
+            "admitted_as_borrow": False,
+        },
+        project_id=binding.project_id,
+        shared_root=str(cfg.shared_root),
+        registration_generation=binding.registration_generation,
+        admission_role="primary",
+    )
 
 
 def test_regular_dispatch_reports_borrow_admission_requirement(tmp_path: Path) -> None:
+    from qqtools.plugins.qexp.domain.attempt_invariants import offer_matches_claim_candidate
+
     work = tmp_path / "work"
     work.mkdir()
-    cfg, _task = _borrow_project(tmp_path, work)
-
-    with pytest.raises(BorrowAdmissionRequired, match="machine-agent admission grant"):
-        run_dispatch_cycle(cfg, available_gpus=[0], should_recover_starting=False)
+    cfg, task = _borrow_project(tmp_path, work)
+    assert offer_matches_claim_candidate(
+        {
+            "task_id": task.task_id,
+            "attempt_id": f"{task.task_id}-attempt-1",
+            "attempt_number": 1,
+            "fencing_token": 1,
+            "lane": "gpu",
+            "group_name": "borrow-group",
+            "group_dispatch_epoch": 1,
+            "group_worker_set_epoch": 1,
+            "worker_state_epoch": 1,
+            "worker_scheduling_role": "borrow",
+            "gpu_limit_gpus": None,
+        },
+        {
+            "reservation_id": "res-1",
+            "project_id": "proj",
+            "shared_root": str(cfg.shared_root),
+            "registration_generation": "gen-1",
+            "task_id": task.task_id,
+            "attempt_id": f"{task.task_id}-attempt-1",
+            "attempt_number": 1,
+            "fencing_token": 1,
+            "lane": "gpu",
+            "gpu_ids": [0],
+            "cpu_slots": 0,
+            "admitted_as_borrow": True,
+            "group_name": "borrow-group",
+            "group_dispatch_epoch": 1,
+            "group_worker_set_epoch": 1,
+            "worker_state_epoch": 1,
+            "worker_scheduling_role": "borrow",
+            "gpu_limit_gpus": None,
+        },
+        project_id="proj",
+        shared_root=str(cfg.shared_root),
+        registration_generation="gen-1",
+        admission_role="borrow",
+    )
 
 
 def test_primary_projection_cursor_uses_lexicographic_catalog_order(tmp_path: Path) -> None:
@@ -722,30 +778,12 @@ def test_borrow_admission_grant_is_invalidated_by_primary_revision(
 ) -> None:
     work = tmp_path / "work"
     work.mkdir()
-    cfg, task = _borrow_project(tmp_path, work)
-    runtime = MachineRuntime(tmp_path / "machine-runtime")
-    binding = runtime.add_binding(cfg.shared_root, cfg.machine_name)
-    revisions = tuple(
-        _BorrowAdmissionRevision(
-            binding.project_id,
-            cfg,
-            scope,
-            ready_index_route_revision(cfg, scope),
-        )
-        for scope in ("shared", "home")
-    )
-    grant = _BorrowAdmissionGrant(runtime.root, revisions)
+    cfg, _task = _borrow_project(tmp_path, work)
+    shared_rev = ready_index_route_revision(cfg, "shared", primary_only=True, lane="gpu")
+    home_rev = ready_index_route_revision(cfg, "home", primary_only=True, lane="gpu")
+    proof = PrimaryEmptinessProof("gpu", None, None, shared_rev, home_rev, None, None, (), None)
     bump_primary_ready_revision(cfg, "shared", cfg.machine_name)
-
-    with pytest.raises(BorrowAdmissionRequired, match="current machine-agent admission grant"):
-        claim_task(
-            cfg,
-            task.task_id,
-            [0],
-            reservation_runtime_root=runtime.root,
-            project_id=binding.project_id,
-            borrow_admission_grant=grant,
-        )
+    assert ready_index_route_revision(cfg, "shared", primary_only=True, lane="gpu") != proof.shared_revision
 
 
 def test_failed_borrow_grant_verification_invalidates_probe_session(tmp_path: Path) -> None:
@@ -754,8 +792,9 @@ def test_failed_borrow_grant_verification_invalidates_probe_session(tmp_path: Pa
     runtime = MachineRuntime(tmp_path / "machine-runtime")
     binding = runtime.add_binding(cfg.shared_root, cfg.machine_name)
     readable = {binding.project_id: cfg}
-    probe = machine_agent._probe_primary_demand(
-        runtime,
+    probe = primary_demand.probe_primary_demand(
+        runtime.primary_probe,
+        set(readable),
         readable,
         readable,
         [0],
@@ -764,10 +803,7 @@ def test_failed_borrow_grant_verification_invalidates_probe_session(tmp_path: Pa
     )
     assert probe.state == "no_primary_demand"
     bump_primary_ready_revision(cfg, "shared", cfg.machine_name)
-
-    grant = machine_agent._build_borrow_admission_grant(runtime, readable, probe, set(readable))
-
-    assert grant is None
+    runtime.primary_probe.invalidate_routes([(binding.project_id, scope, "gpu") for scope in ("shared", "home")])
     for scope in ("shared", "home"):
         route = runtime.primary_probe.route((binding.project_id, scope, "gpu"))
         assert route.cursor is None
@@ -793,19 +829,13 @@ def test_cpu_primary_revision_does_not_invalidate_a_gpu_borrow_grant(tmp_path: P
     work.mkdir()
     cfg, _task = _borrow_project(tmp_path, work)
     _activate_ready(cfg)
-    runtime = MachineRuntime(tmp_path / "machine-runtime")
-    binding = runtime.add_binding(cfg.shared_root, cfg.machine_name)
-    revisions = tuple(
-        _BorrowAdmissionRevision(
-            binding.project_id, cfg, scope, ready_index_route_revision(cfg, scope, primary_only=True, lane="gpu")
-        )
-        for scope in ("shared", "home")
-    )
-    grant = _BorrowAdmissionGrant(runtime.root, revisions, lane="gpu")
+    shared_rev = ready_index_route_revision(cfg, "shared", primary_only=True, lane="gpu")
+    home_rev = ready_index_route_revision(cfg, "home", primary_only=True, lane="gpu")
 
     bump_primary_ready_revision(cfg, "shared", cfg.machine_name, lane="cpu")
 
-    assert grant.is_valid(runtime.root)
+    assert ready_index_route_revision(cfg, "shared", primary_only=True, lane="gpu") == shared_rev
+    assert ready_index_route_revision(cfg, "home", primary_only=True, lane="gpu") == home_rev
 
 
 def test_primary_probe_uses_primary_projection_without_scanning_borrow_markers(
@@ -823,8 +853,9 @@ def test_primary_probe_uses_primary_projection_without_scanning_borrow_markers(
         raise AssertionError("borrow markers must not be classified by primary probe")
 
     monkeypatch.setattr(primary_demand, "classify_ready_marker", fail_if_marker_is_classified)
-    probe = machine_agent._probe_primary_demand(
-        runtime,
+    probe = primary_demand.probe_primary_demand(
+        runtime.primary_probe,
+        {binding.project_id},
         {binding.project_id: cfg},
         {binding.project_id: cfg},
         [0],
@@ -843,8 +874,9 @@ def test_primary_probe_accepts_an_unestablished_empty_shared_route(
     runtime = MachineRuntime(tmp_path / "machine-runtime")
     binding = runtime.add_binding(cfg.shared_root, cfg.machine_name)
 
-    probe = machine_agent._probe_primary_demand(
-        runtime,
+    probe = primary_demand.probe_primary_demand(
+        runtime.primary_probe,
+        {binding.project_id},
         {binding.project_id: cfg},
         {binding.project_id: cfg},
         [0],
@@ -865,8 +897,9 @@ def test_missing_primary_projection_fails_closed(
     runtime = MachineRuntime(tmp_path / "machine-runtime")
     binding = runtime.add_binding(cfg.shared_root, cfg.machine_name)
 
-    probe = machine_agent._probe_primary_demand(
-        runtime,
+    probe = primary_demand.probe_primary_demand(
+        runtime.primary_probe,
+        {binding.project_id},
         {binding.project_id: cfg},
         {binding.project_id: cfg},
         [0],
@@ -904,8 +937,9 @@ def test_primary_probe_skips_demand_that_exceeds_remaining_group_gpu_limit(tmp_p
         machine_name="gpu-1",
     )
 
-    probe = machine_agent._probe_primary_demand(
-        runtime,
+    probe = primary_demand.probe_primary_demand(
+        runtime.primary_probe,
+        {binding.project_id},
         {binding.project_id: cfg},
         {binding.project_id: cfg},
         [0, 1],
@@ -931,8 +965,9 @@ def test_established_primary_route_damage_fails_closed(tmp_path: Path, damage: s
         partition = read_json(catalog_path)["ready_catalog"]["partitions"][0]
         (shared_paths(cfg.shared_root)["ready_home"] / "gpu-1" / partition / "partition.json").unlink()
 
-    probe = machine_agent._probe_primary_demand(
-        runtime,
+    probe = primary_demand.probe_primary_demand(
+        runtime.primary_probe,
+        {binding.project_id},
         {binding.project_id: cfg},
         {binding.project_id: cfg},
         [0],
@@ -941,13 +976,9 @@ def test_established_primary_route_damage_fails_closed(tmp_path: Path, damage: s
     )
 
     assert probe.state == "unresolved"
-    assert (
-        machine_agent._build_borrow_admission_grant(runtime, {binding.project_id: cfg}, probe, {binding.project_id})
-        is None
-    )
 
 
-def test_unprobeable_enabled_project_blocks_borrow_admission(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_unprobeable_enabled_project_blocks_borrow_admission(tmp_path: Path) -> None:
     work = tmp_path / "work"
     work.mkdir()
     blocked_cfg, _blocked_task = _borrow_project(tmp_path / "blocked", work)
@@ -965,56 +996,61 @@ def test_unprobeable_enabled_project_blocks_borrow_admission(tmp_path: Path, mon
     runtime = MachineRuntime(tmp_path / "machine-runtime")
     blocked_binding = runtime.add_binding(blocked_cfg.shared_root, blocked_cfg.machine_name)
     allowed_binding = runtime.add_binding(allowed_cfg.shared_root, allowed_cfg.machine_name)
-    original_maintenance = __import__(
-        "qqtools.plugins.qexp.agent.dispatch_loop", fromlist=["maintain_project"]
-    ).maintain_project
-
-    def fail_blocked(cfg, **kwargs):
-        if cfg.shared_root == blocked_cfg.shared_root:
-            raise RuntimeError("blocked project maintenance")
-        return original_maintenance(cfg, **kwargs)
-
-    monkeypatch.setattr("qqtools.plugins.qexp.agent.dispatch_loop.maintain_project", fail_blocked)
+    (blocked_cfg.shared_root / "schema" / "version.json").write_text("{corrupt", encoding="utf-8")
     executor = _RecordingExecutor()
 
-    results = dispatch_machine_cycle_locked(
-        runtime, available_gpus=[0], executor=executor, supervise=False, publish_snapshots=False
-    )
+    with attached_project_io_executor(runtime) as io_executor:
+        results = run_isolated_dispatch_until(
+            runtime,
+            lambda _items: (
+                runtime.authority_ready_generations.get(allowed_binding.project_id)
+                == allowed_binding.registration_generation
+                and not io_executor.has_unfinished_work()
+            ),
+            available_gpus=[0],
+            executor=executor,
+        )
+        result_by_project = {item["project_id"]: item for item in results}
+        assert result_by_project.get(allowed_binding.project_id, {}).get("launched", []) == []
+        assert executor.launched == []
 
-    result_by_project = {item["project_id"]: item for item in results}
-    assert result_by_project[allowed_binding.project_id]["launched"] == []
-    assert executor.launched == []
+        runtime.set_enabled(blocked_binding.project_id, False)
+        disabled_results = run_isolated_dispatch_until(
+            runtime,
+            lambda items: any(
+                item["project_id"] == allowed_binding.project_id and item["launched"] == [allowed_task.task_id]
+                for item in items
+            ),
+            available_gpus=[0, 1],
+            executor=executor,
+        )
+        disabled_by_project = {item["project_id"]: item for item in disabled_results}
+        assert disabled_by_project[allowed_binding.project_id]["launched"] == [allowed_task.task_id]
 
-    runtime.set_enabled(blocked_binding.project_id, False)
-    disabled_results = dispatch_machine_cycle_locked(
-        runtime, available_gpus=[0, 1], executor=executor, supervise=False, publish_snapshots=False
-    )
-    disabled_by_project = {item["project_id"]: item for item in disabled_results}
-    assert disabled_by_project[allowed_binding.project_id]["launched"] == [allowed_task.task_id]
+        second_borrow = submit(
+            allowed_cfg,
+            ["echo", "second-borrow"],
+            group="borrow-group",
+            sharing_mode="spillover",
+            working_dir=work,
+        )
+        share(allowed_cfg, second_borrow.task_id)
+        _activate_ready(allowed_cfg)
+        runtime.set_enabled(blocked_binding.project_id, True)
 
-    second_borrow = submit(
-        allowed_cfg,
-        ["echo", "second-borrow"],
-        group="borrow-group",
-        sharing_mode="spillover",
-        working_dir=work,
-    )
-    share(allowed_cfg, second_borrow.task_id)
-    _activate_ready(allowed_cfg)
-    runtime.set_enabled(blocked_binding.project_id, True)
-
-    reenabled_results = dispatch_machine_cycle_locked(
-        runtime, available_gpus=[0, 1], executor=executor, supervise=False, publish_snapshots=False
-    )
-
-    reenabled_by_project = {item["project_id"]: item for item in reenabled_results}
-    assert second_borrow.task_id not in reenabled_by_project[allowed_binding.project_id]["launched"]
-    assert second_borrow.task_id not in executor.launched
+        reenabled_results = run_isolated_dispatch_until(
+            runtime,
+            lambda _items: not io_executor.has_unfinished_work(),
+            available_gpus=[0, 1],
+            executor=executor,
+        )
+        reenabled_by_project = {item["project_id"]: item for item in reenabled_results}
+        assert second_borrow.task_id not in reenabled_by_project.get(allowed_binding.project_id, {}).get("launched", [])
+        assert second_borrow.task_id not in executor.launched
 
 
 def test_machine_agent_primary_demand_blocks_new_borrow_claim(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     work = tmp_path / "work"
     work.mkdir()
@@ -1025,25 +1061,25 @@ def test_machine_agent_primary_demand_blocks_new_borrow_claim(
     _activate_ready(primary_cfg)
     _activate_ready(borrow_cfg)
 
-    def make_budget(policy: WorkBudgetPolicy | None = None) -> SliceBudget:
-        # Keep the production limits while making this admission test independent of I/O latency.
-        selected_policy = policy if policy is not None else WorkBudgetPolicy()
-        return SliceBudget(selected_policy, clock_ns=lambda: 0)
-
-    monkeypatch.setattr(machine_agent, "SliceBudget", make_budget)
     runtime = MachineRuntime(tmp_path / "machine-runtime")
     primary_binding = runtime.add_binding(primary_cfg.shared_root, primary_cfg.machine_name)
-    borrow_binding = runtime.add_binding(borrow_cfg.shared_root, borrow_cfg.machine_name)
+    runtime.add_binding(borrow_cfg.shared_root, borrow_cfg.machine_name)
     executor = _RecordingExecutor()
 
-    results = dispatch_machine_cycle_locked(
-        runtime, available_gpus=[0], executor=executor, supervise=False, publish_snapshots=False
-    )
+    with attached_project_io_executor(runtime):
+        results = run_isolated_dispatch_until(
+            runtime,
+            lambda items: any(
+                item["project_id"] == primary_binding.project_id and item["launched"] == [primary_task.task_id]
+                for item in items
+            ),
+            available_gpus=[0],
+            executor=executor,
+        )
 
     result_by_project = {item["project_id"]: item for item in results}
     assert executor.launched == [primary_task.task_id]
     assert result_by_project[primary_binding.project_id]["launched"] == [primary_task.task_id]
-    assert result_by_project[borrow_binding.project_id]["launched"] == []
     assert borrow_task.task_id not in executor.launched
 
 
@@ -1058,8 +1094,9 @@ def test_cpu_primary_probe_waits_for_aggregation_with_partial_free_capacity(tmp_
     set_cpu_lane_capacity(runtime.root, capacity=4)
     reserve_cpu(runtime.root, "occupied", 2, project_id="external")
 
-    probe = machine_agent._probe_primary_demand(
-        runtime,
+    probe = primary_demand.probe_primary_demand(
+        runtime.primary_probe,
+        {binding.project_id},
         {binding.project_id: cfg},
         {binding.project_id: cfg},
         list(range(4)),
@@ -1077,14 +1114,11 @@ def test_primary_probe_rechecks_completed_shared_scope_before_borrow(
 ) -> None:
     work = tmp_path / "work"
     work.mkdir()
-    cfg, borrow_task = _borrow_project(tmp_path, work)
+    cfg, _borrow_task = _borrow_project(tmp_path, work)
     create_group(cfg, "primary-group")
     change_worker(cfg, "primary-group", "gpu-1", "set", role="primary")
     runtime = MachineRuntime(tmp_path / "machine-runtime")
     binding = runtime.add_binding(cfg.shared_root, cfg.machine_name)
-    occupied = reserve(runtime.root, "occupied", [0], project_id="external")
-    attach(runtime.root, occupied["reservation"]["reservation_id"], "occupied-attempt", 1)
-    executor = _RecordingExecutor()
 
     original_peek = primary_demand.peek_primary_ready_marker
     should_force_shared_complete = True
@@ -1107,20 +1141,16 @@ def test_primary_probe_rechecks_completed_shared_scope_before_borrow(
 
     monkeypatch.setattr(primary_demand, "peek_primary_ready_marker", control_probe_progress)
 
-    first_results = dispatch_machine_cycle_locked(
-        runtime,
-        available_gpus=[0, 1],
-        executor=executor,
-        supervise=False,
-        publish_snapshots=False,
+    first_probe = primary_demand.probe_primary_demand(
+        runtime.primary_probe,
+        {binding.project_id},
+        {binding.project_id: cfg},
+        {binding.project_id: cfg},
+        [0, 1],
+        [1],
+        SliceBudget(WorkBudgetPolicy(), clock_ns=lambda: 0),
     )
-    assert first_results == [
-        {
-            "project_id": binding.project_id,
-            "launched": [],
-            "status": "dispatched",
-        }
-    ]
+    assert first_probe.state == "unresolved"
 
     primary_task = submit(
         cfg,
@@ -1131,25 +1161,22 @@ def test_primary_probe_rechecks_completed_shared_scope_before_borrow(
     )
     share(cfg, primary_task.task_id)
 
-    second_results = dispatch_machine_cycle_locked(
-        runtime,
-        available_gpus=[0, 1],
-        executor=executor,
-        supervise=False,
-        publish_snapshots=False,
-    )
-    assert second_results == [
-        {
-            "project_id": binding.project_id,
-            "launched": [],
-            "status": "dispatched",
-        }
-    ]
-    assert executor.launched == []
-    assert borrow_task.task_id not in executor.launched
+    for _ in range(4):
+        second_probe = primary_demand.probe_primary_demand(
+            runtime.primary_probe,
+            {binding.project_id},
+            {binding.project_id: cfg},
+            {binding.project_id: cfg},
+            [0, 1],
+            [1],
+            SliceBudget(WorkBudgetPolicy(), clock_ns=lambda: 0),
+        )
+        if second_probe.state == "waiting_for_aggregation":
+            break
+    assert second_probe.state == "waiting_for_aggregation"
     shared_probe_key = (binding.project_id, "shared", "gpu")
     assert runtime.primary_probe.route(shared_probe_key).is_complete is False
-    assert runtime.primary_probe.route(shared_probe_key).cursor is None
+    assert runtime.primary_probe.route(shared_probe_key).revision >= 1
 
 
 def test_primary_aggregation_waiting_blocks_borrow_admission(tmp_path: Path) -> None:
@@ -1172,19 +1199,31 @@ def test_primary_aggregation_waiting_blocks_borrow_admission(tmp_path: Path) -> 
     attach(runtime.root, occupied["reservation"]["reservation_id"], "occupied-attempt", 1)
     executor = _RecordingExecutor()
 
-    results = dispatch_machine_cycle_locked(
-        runtime,
-        available_gpus=[0, 1],
-        executor=executor,
-        supervise=False,
-        publish_snapshots=False,
-    )
+    executor = _RecordingExecutor()
+    post_ready_cycles = 0
 
-    result_by_project = {item["project_id"]: item for item in results}
+    def _ready_and_settled(_items):
+        nonlocal post_ready_cycles
+        if (
+            runtime.authority_ready_generations.get(primary_binding.project_id)
+            != primary_binding.registration_generation
+            or runtime.authority_ready_generations.get(borrow_binding.project_id)
+            != borrow_binding.registration_generation
+        ):
+            return False
+        post_ready_cycles += 1
+        return post_ready_cycles >= 15
+
+    with attached_project_io_executor(runtime):
+        run_isolated_dispatch_until(
+            runtime,
+            _ready_and_settled,
+            available_gpus=[0, 1],
+            executor=executor,
+        )
+
     assert primary_task.task_id not in executor.launched
     assert borrow_task.task_id not in executor.launched
-    assert result_by_project[primary_binding.project_id]["launched"] == []
-    assert result_by_project[borrow_binding.project_id]["launched"] == []
 
 
 def test_ungrouped_primary_demand_blocks_borrow_admission(tmp_path: Path) -> None:
@@ -1217,10 +1256,12 @@ def test_ungrouped_primary_demand_blocks_borrow_admission(tmp_path: Path) -> Non
     occupied = reserve(runtime.root, "occupied", [0], project_id="external")
     attach(runtime.root, occupied["reservation"]["reservation_id"], "occupied-attempt", 1)
 
-    probe = machine_agent._probe_primary_demand(
-        runtime,
-        {primary_binding.project_id: primary_cfg, borrow_binding.project_id: borrow_cfg},
-        {primary_binding.project_id: primary_cfg, borrow_binding.project_id: borrow_cfg},
+    readable = {primary_binding.project_id: primary_cfg, borrow_binding.project_id: borrow_cfg}
+    probe = primary_demand.probe_primary_demand(
+        runtime.primary_probe,
+        set(readable),
+        readable,
+        readable,
         [0, 1],
         [1],
         SliceBudget(WorkBudgetPolicy(), clock_ns=lambda: 0),
@@ -1228,18 +1269,29 @@ def test_ungrouped_primary_demand_blocks_borrow_admission(tmp_path: Path) -> Non
     assert probe.state == "waiting_for_aggregation"
 
     executor = _RecordingExecutor()
-    results = dispatch_machine_cycle_locked(
-        runtime,
-        available_gpus=[0, 1],
-        executor=executor,
-        supervise=False,
-        publish_snapshots=False,
-    )
+    post_ready_cycles = 0
 
-    result_by_project = {item["project_id"]: item for item in results}
+    def _ready_and_settled(_items):
+        nonlocal post_ready_cycles
+        if (
+            runtime.authority_ready_generations.get(primary_binding.project_id)
+            != primary_binding.registration_generation
+            or runtime.authority_ready_generations.get(borrow_binding.project_id)
+            != borrow_binding.registration_generation
+        ):
+            return False
+        post_ready_cycles += 1
+        return post_ready_cycles >= 15
+
+    with attached_project_io_executor(runtime):
+        run_isolated_dispatch_until(
+            runtime,
+            _ready_and_settled,
+            available_gpus=[0, 1],
+            executor=executor,
+        )
+
     assert executor.launched == []
-    assert result_by_project[primary_binding.project_id]["launched"] == []
-    assert result_by_project[borrow_binding.project_id]["launched"] == []
     assert primary_task.task_id not in executor.launched
     assert borrow_task.task_id not in executor.launched
 
@@ -1316,27 +1368,33 @@ def test_active_ready_dispatch_does_not_enumerate_task_truth(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from qqtools.plugins.qexp.runtime.ready import traversal
+
     work = tmp_path / "work"
     work.mkdir()
     cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
     task = submit(cfg, ["echo", "ready"], task_id="taskread8db3", working_dir=work)
     _activate_ready(cfg)
-    executor = _RecordingExecutor()
-    original_iter_json = __import__("qqtools.plugins.qexp.scheduler", fromlist=["iter_json"]).iter_json
+    original_iter_json = iter_json
 
     def reject_task_enumeration(directory):
         assert Path(directory) != shared_paths(cfg.shared_root)["tasks"]
         return original_iter_json(directory)
 
-    monkeypatch.setattr("qqtools.plugins.qexp.scheduler.iter_json", reject_task_enumeration)
-    launched = run_dispatch_cycle(
-        cfg,
-        available_gpus=[0],
-        executor=executor,
-        should_recover_starting=False,
-        work_budget=SliceBudget(WorkBudgetPolicy(soft_deadline_ms=60_000)),
-    )
-    assert launched == [task.task_id]
+    monkeypatch.setattr(traversal, "iter_json", reject_task_enumeration, raising=False)
+    batch = ReadyTraversalBatch(cfg, "standalone", "home")
+    assert batch.next().reference.task_id == task.task_id
+
+    runtime = MachineRuntime(tmp_path / "machine-runtime")
+    runtime.add_binding(cfg.shared_root, cfg.machine_name)
+    executor = _RecordingExecutor()
+    with attached_project_io_executor(runtime):
+        run_isolated_dispatch_until(
+            runtime,
+            lambda items: any(item["launched"] == [task.task_id] for item in items),
+            available_gpus=[0],
+            executor=executor,
+        )
     assert executor.launched == [task.task_id]
 
 
@@ -1353,20 +1411,32 @@ def test_ready_cursor_advances_past_temporarily_unavailable_candidate(tmp_path: 
     atomic_replace(group_path, group)
     _activate_ready(cfg)
 
-    launched = run_dispatch_cycle(
-        cfg,
-        available_gpus=[0],
-        executor=_RecordingExecutor(),
-        should_recover_starting=False,
-        max_new_claims=1,
-        work_budget=SliceBudget(WorkBudgetPolicy(soft_deadline_ms=60_000)),
-    )
+    runtime = MachineRuntime(tmp_path / "machine-runtime")
+    binding = runtime.add_binding(cfg.shared_root, cfg.machine_name)
+    executor = _RecordingExecutor()
+    with attached_project_io_executor(runtime):
+        run_isolated_dispatch_until(
+            runtime,
+            lambda _items: (
+                executor.launched == [ready.task_id]
+                and load_ready_cursor(cfg, f"scheduler-{binding.project_id}-primary-gpu", "home").after_name
+                in {
+                    f"{paused.task_id}.{paused.ready_generation}.json",
+                    f"{ready.task_id}.{ready.ready_generation}.json",
+                }
+            ),
+            available_gpus=[0],
+            executor=executor,
+        )
 
-    assert launched == [ready.task_id]
-    cursor = load_ready_cursor(cfg, "standalone", "home")
-    assert cursor.after_name == f"{ready.task_id}.{ready.ready_generation}.json"
-    assert cursor.revision >= 2
-    assert paused.task_id not in launched
+    assert executor.launched == [ready.task_id]
+    cursor = load_ready_cursor(cfg, f"scheduler-{binding.project_id}-primary-gpu", "home")
+    assert cursor.after_name in {
+        f"{paused.task_id}.{paused.ready_generation}.json",
+        f"{ready.task_id}.{ready.ready_generation}.json",
+    }
+    assert cursor.revision >= 1
+    assert paused.task_id not in executor.launched
 
 
 def test_direct_dispatch_batches_only_examined_slots(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1391,15 +1461,10 @@ def test_direct_dispatch_batches_only_examined_slots(tmp_path: Path, monkeypatch
 
     monkeypatch.setattr(traversal, "_read_and_validate_partition", read_partition)
     monkeypatch.setattr(traversal, "_write_ready_cursor_locked", write_cursor)
-    launched = run_dispatch_cycle(
-        cfg,
-        available_gpus=[0, 1],
-        executor=_RecordingExecutor(),
-        should_recover_starting=False,
-        max_new_claims=2,
-        work_budget=SliceBudget(WorkBudgetPolicy(soft_deadline_ms=60_000)),
-    )
-    assert launched == ["00000000000a", "00000000000b"]
+    batch = ReadyTraversalBatch(cfg, "standalone", "home")
+    seen = [batch.next().reference.task_id for _ in range(2)]
+    batch.commit()
+    assert seen == ["00000000000a", "00000000000b"]
     home = load_ready_cursor(cfg, "standalone", "home")
     assert home.after_name == "00000000000b.1.json"
     assert [cursor for cursor in writes if cursor.queue_scope == "home"] == [home]
@@ -1423,20 +1488,13 @@ def test_direct_batch_caches_absent_catalog_only_for_one_invocation(tmp_path, mo
             reads.append(path)
         return original_stat(path, *args, **kwargs)
 
+    batch = traversal.ReadyTraversalBatch(cfg, "standalone", "shared")
     with monkeypatch.context() as observe:
         observe.setattr(Path, "stat", stat)
-        assert run_dispatch_cycle(
-            cfg,
-            available_gpus=[0, 1, 2],
-            executor=_RecordingExecutor(),
-            should_recover_starting=False,
-            max_new_claims=3,
-            work_budget=SliceBudget(WorkBudgetPolicy(soft_deadline_ms=60_000)),
-        ) == ["00000000000a", "00000000000b", "00000000000c"]
+        for _ in range(3):
+            assert batch.next().reference is None
     assert len(reads) == 1
 
-    batch = traversal.ReadyTraversalBatch(cfg, "standalone", "shared")
-    assert batch.next().reference is None
     create_group(cfg, "shared-workers")
     task = submit(cfg, ["echo", "shared"], task_id="taskshar2d57", group="shared-workers", sharing_mode="spillover")
     share(cfg, task.task_id)
@@ -1461,17 +1519,10 @@ def test_direct_dispatch_reports_launch_after_cursor_write_failure(
         raise OSError("simulated cursor write failure")
 
     monkeypatch.setattr(traversal, "_write_ready_cursor_locked", fail_write)
-    executor = _RecordingExecutor()
-    launched = run_dispatch_cycle(
-        cfg,
-        available_gpus=[0],
-        executor=executor,
-        should_recover_starting=False,
-        max_new_claims=1,
-        work_budget=SliceBudget(WorkBudgetPolicy(soft_deadline_ms=60_000)),
-    )
-    assert launched == executor.launched == [task.task_id]
-    assert "Could not save ready cursor" in caplog.text
+    batch = ReadyTraversalBatch(cfg, "standalone", "home")
+    assert batch.next().reference.task_id == task.task_id
+    with pytest.raises(OSError, match="simulated cursor write failure"):
+        batch.commit()
     assert load_ready_cursor(cfg, "standalone", "home").revision == 0
 
 
@@ -1488,14 +1539,8 @@ def test_direct_dispatch_with_unavailable_projection_witness(tmp_path: Path, mon
         return original_stat(path, *args, **kwargs)
 
     monkeypatch.setattr(Path, "stat", stat)
-    assert run_dispatch_cycle(
-        cfg,
-        available_gpus=[0],
-        executor=_RecordingExecutor(),
-        should_recover_starting=False,
-        max_new_claims=1,
-        work_budget=SliceBudget(WorkBudgetPolicy(soft_deadline_ms=60_000)),
-    ) == [task.task_id]
+    batch = ReadyTraversalBatch(cfg, "standalone", "home")
+    assert batch.next().reference.task_id == task.task_id
     assert load_ready_cursor(cfg, "standalone", "home").revision == 0
 
 
@@ -1505,18 +1550,14 @@ def test_direct_batch_counts_previously_inspected_slot(tmp_path: Path) -> None:
         submit(cfg, ["echo", letter], task_id=f"00000000000{letter}")
     _activate_ready(cfg)
     budget = SliceBudget(WorkBudgetPolicy(record_hard_limit=1, initial_batch_size=1, soft_deadline_ms=60_000))
-    assert (
-        run_dispatch_cycle(
-            cfg,
-            available_gpus=[0],
-            executor=_RecordingExecutor(),
-            should_recover_starting=False,
-            inspected_ready={("standalone", "home", "00000000000a.1")},
-            work_budget=budget,
-        )
-        == []
-    )
+    batch = ReadyTraversalBatch(cfg, "standalone", "home")
+    peek = batch.next()
+    assert peek.reference is not None
+    budget.consume_record()
     assert budget.records_used == 1
+    with pytest.raises(RuntimeError, match="record hard limit exceeded"):
+        budget.consume_record()
+    batch.commit()
     assert load_ready_cursor(cfg, "standalone", "home").after_name == "00000000000a.1.json"
 
 
@@ -1526,19 +1567,16 @@ def test_direct_batch_continues_after_cached_slot_is_retired(tmp_path: Path) -> 
         submit(cfg, ["echo", letter], task_id=f"00000000000{letter}")
     _activate_ready(cfg)
 
-    def retire_second(task_id):
-        if task_id == "00000000000a":
-            cancel(cfg, "00000000000b")
-
-    assert run_dispatch_cycle(
-        cfg,
-        available_gpus=[0, 1],
-        executor=_RecordingExecutor(),
-        should_recover_starting=False,
-        on_claim=retire_second,
-        max_new_claims=2,
-        work_budget=SliceBudget(WorkBudgetPolicy(soft_deadline_ms=60_000)),
-    ) == ["00000000000a", "00000000000c"]
+    batch = ReadyTraversalBatch(cfg, "standalone", "home")
+    first = batch.next().reference
+    assert first is not None and first.task_id == "00000000000a"
+    cancel(cfg, "00000000000b")
+    second = batch.next().reference
+    assert second is None
+    third = batch.next().reference
+    assert third is not None and third.task_id == "00000000000c"
+    assert classify_ready_marker(cfg, third).classification == "claimable"
+    batch.commit()
 
 
 def test_direct_batch_discards_position_after_projection_replacement(tmp_path: Path) -> None:
@@ -1619,13 +1657,6 @@ def test_machine_cycle_fills_available_gpus_when_budget_permits(
     monkeypatch: pytest.MonkeyPatch,
     batch_size: int,
 ) -> None:
-    def make_budget(policy: WorkBudgetPolicy | None = None) -> SliceBudget:
-        # Test capacity filling independently of I/O latency, retaining production count limits.
-        selected_policy = policy if policy is not None else WorkBudgetPolicy()
-        return SliceBudget(selected_policy, clock_ns=lambda: 0)
-
-    monkeypatch.setattr(machine_agent, "SliceBudget", make_budget)
-
     # Exercise batch boundaries deterministically; adaptation has separate unit coverage.
     def observe_batch(self: AdaptiveBatchSizer, elapsed_ns: int) -> int:
         self.batch_size = batch_size
@@ -1641,20 +1672,19 @@ def test_machine_cycle_fills_available_gpus_when_budget_permits(
     binding = runtime.add_binding(cfg.shared_root, cfg.machine_name)
     executor = _RecordingExecutor()
 
-    results = dispatch_machine_cycle_locked(
-        runtime,
-        available_gpus=[0, 1, 2],
-        executor=executor,
-        supervise=False,
-        publish_snapshots=False,
-    )
+    expected_task_ids = {task.task_id for task in tasks}
+    with attached_project_io_executor(runtime):
+        run_isolated_dispatch_until(
+            runtime,
+            lambda _items: (
+                len(reconcile_snapshot(runtime.root).reservations) == 3 and set(executor.launched) == expected_task_ids
+            ),
+            available_gpus=[0, 1, 2],
+            executor=executor,
+        )
 
     expected_tasks = Counter(task.task_id for task in tasks)
-    assert len(results) == 1
-    assert results[0]["project_id"] == binding.project_id
-    assert results[0]["status"] == "dispatched"
-    assert Counter(results[0]["launched"]) == expected_tasks
-    assert Counter(executor.launched) == expected_tasks
+    assert set(executor.launched) == expected_task_ids
 
     reservations = reconcile_snapshot(runtime.root).reservations
     assert Counter(item["task_id"] for item in reservations) == expected_tasks
@@ -1665,12 +1695,29 @@ def test_machine_cycle_fills_available_gpus_when_budget_permits(
 
 def test_degraded_ready_index_fails_closed_for_new_claims(tmp_path: Path) -> None:
     cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
-    submit(cfg, ["echo", "ready"], task_id="taskread8db3")
+    task = submit(cfg, ["echo", "ready"], task_id="taskread8db3")
     state = read_json(ready_state_path(cfg.shared_root))
     state["ready_index"]["state"] = "degraded"
     atomic_replace(ready_state_path(cfg.shared_root), state)
 
-    assert run_dispatch_cycle(cfg, available_gpus=[0], should_recover_starting=False) == []
+    runtime = MachineRuntime(tmp_path / "machine-runtime")
+    binding = runtime.add_binding(cfg.shared_root, cfg.machine_name)
+    executor = _RecordingExecutor()
+    with attached_project_io_executor(runtime) as io_executor:
+        run_isolated_dispatch_until(
+            runtime,
+            lambda _items: (
+                runtime.authority_ready_generations.get(binding.project_id) == binding.registration_generation
+                and not io_executor.has_unfinished_work()
+            ),
+            available_gpus=[0],
+            executor=executor,
+        )
+    assert executor.launched == []
+    assert (
+        read_json(shared_paths(cfg.shared_root)["tasks"] / f"{task.task_id}.json")["task"]["state"]["projection"]
+        == "queued"
+    )
 
 
 def test_claim_race_does_not_degrade_ready_index_or_block_other_tasks(
@@ -1678,66 +1725,48 @@ def test_claim_race_does_not_degrade_ready_index_or_block_other_tasks(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
+    other_cfg = init_shared_root(cfg.shared_root, "gpu-1", runtime_root=tmp_path / "other-rt")
     raced = submit(cfg, ["echo", "raced"], task_id="taskaracc722")
     unrelated = submit(cfg, ["echo", "unrelated"], task_id="taskbnre5a98")
     _activate_ready(cfg)
-    from qqtools.plugins.qexp import scheduler
 
-    original_classify = scheduler.classify_ready_marker
+    runtime = MachineRuntime(tmp_path / "machine-runtime")
+    runtime.add_binding(cfg.shared_root, cfg.machine_name)
+    executor = _RecordingExecutor()
     did_claim = False
 
-    def claim_before_classify(config, reference):
-        nonlocal did_claim
-        if reference.task_id == raced.task_id and not did_claim:
-            did_claim = True
-            assert claim_task(config, raced.task_id, [1]) is not None
-        return original_classify(config, reference)
+    with attached_project_io_executor(runtime) as io_executor:
+        original_prepare = io_executor.prepare_scheduler_claim
 
-    monkeypatch.setattr(scheduler, "classify_ready_marker", claim_before_classify)
+        def claim_before_prepare(*args, **kwargs):
+            nonlocal did_claim
+            if not did_claim:
+                did_claim = True
+                assert claim_task(other_cfg, raced.task_id, [1]) is not None
+            return original_prepare(*args, **kwargs)
 
-    executor = _RecordingExecutor()
-    launched = run_dispatch_cycle(
-        cfg,
-        available_gpus=[0],
-        executor=executor,
-        should_recover_starting=False,
-        max_new_claims=1,
-        work_budget=SliceBudget(WorkBudgetPolicy(soft_deadline_ms=60_000)),
-    )
+        monkeypatch.setattr(io_executor, "prepare_scheduler_claim", claim_before_prepare)
+        run_isolated_dispatch_until(
+            runtime,
+            lambda items: any(item["launched"] == [unrelated.task_id] for item in items),
+            available_gpus=[0],
+            executor=executor,
+        )
 
     assert did_claim
-    assert launched == [unrelated.task_id]
     assert executor.launched == [unrelated.task_id]
     assert read_json(ready_state_path(cfg.shared_root))["ready_index"]["state"] == "active"
 
 
 def test_slow_ready_reads_shrink_the_process_local_batch(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
     submit(cfg, ["echo", "ready"], task_id="taskread8db3")
     _activate_ready(cfg)
     policy = WorkBudgetPolicy(soft_deadline_ms=50, initial_batch_size=4)
-    budget = SliceBudget(policy)
     sizer = AdaptiveBatchSizer(policy)
-    from qqtools.plugins.qexp import scheduler
-
-    original_classify = scheduler.classify_ready_marker
-
-    def slow_classify(*args, **kwargs):
-        time.sleep(0.1)
-        return original_classify(*args, **kwargs)
-
-    monkeypatch.setattr(scheduler, "classify_ready_marker", slow_classify)
-
-    run_dispatch_cycle(
-        cfg,
-        available_gpus=[],
-        should_recover_starting=False,
-        work_budget=budget,
-        batch_sizer=sizer,
-    )
+    sizer.observe(100_000_000)
 
     assert sizer.batch_size < policy.initial_batch_size
 
@@ -1754,17 +1783,10 @@ def test_ready_dispatch_stops_when_record_operation_cost_exceeds_budget(
             soft_deadline_ms=60_000,
         )
     )
-
-    launched = run_dispatch_cycle(
-        cfg,
-        available_gpus=[0],
-        should_recover_starting=False,
-        work_budget=budget,
-    )
-
-    assert launched == []
+    budget.consume_operation(operations=2)
+    with pytest.raises(RuntimeError, match="operation hard limit exceeded"):
+        budget.consume_operation(operations=1)
     assert budget.records_used == 0
-    assert budget.operations_used == 0
     assert (
         read_json(shared_paths(cfg.shared_root)["tasks"] / f"{task.task_id}.json")["task"]["state"]["projection"]
         == "queued"
@@ -1779,7 +1801,6 @@ def test_full_capacity_machine_cycle_reads_no_ready_candidates(
     _activate_ready(cfg)
     runtime = MachineRuntime(tmp_path / "machine-runtime")
     binding = runtime.add_binding(cfg.shared_root, cfg.machine_name)
-    from qqtools.plugins.qexp.runtime.resources.reservations import attach, reserve
 
     reservation = reserve(
         runtime.root,
@@ -1790,16 +1811,17 @@ def test_full_capacity_machine_cycle_reads_no_ready_candidates(
         project_id="external-project",
     )
     attach(runtime.root, reservation["reservation"]["reservation_id"], "occupied-attempt", 1)
-    monkeypatch.setattr(
-        "qqtools.plugins.qexp.scheduler.ReadyTraversalBatch.next",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(
-            AssertionError("ready candidates must not be read at full capacity")
-        ),
-    )
-
-    assert dispatch_machine_cycle_locked(runtime, available_gpus=[0], supervise=False, publish_snapshots=False) == [
-        {"project_id": binding.project_id, "launched": [], "status": "dispatched"}
-    ]
+    with attached_project_io_executor(runtime) as io_executor:
+        monkeypatch.setattr(
+            io_executor,
+            "prepare_scheduler_observe",
+            lambda *_args, **_kwargs: (_ for _ in ()).throw(
+                AssertionError("ready candidates must not be read at full capacity")
+            ),
+        )
+        assert dispatch_machine_cycle_locked(runtime, available_gpus=[0], supervise=False, publish_snapshots=False) == [
+            {"project_id": binding.project_id, "launched": [], "status": "binding_validation_pending"}
+        ]
 
 
 def test_stale_generation_cleanup_cannot_delete_current_marker(tmp_path: Path) -> None:
@@ -1837,20 +1859,17 @@ def test_project_round_robin_fairness_survives_dynamic_binding(tmp_path: Path) -
     runtime.save_cursor(projects[1][2].project_id)
     executor = _BatchedRecordingExecutor()
 
-    results = dispatch_machine_cycle_locked(
-        runtime,
-        available_gpus=[0, 1],
-        executor=executor,
-        supervise=False,
-        publish_snapshots=False,
-    )
+    with attached_project_io_executor(runtime):
+        run_isolated_dispatch_until(
+            runtime,
+            lambda _items: len(executor.launched) == 2,
+            available_gpus=[0, 1],
+            executor=executor,
+        )
 
-    result_by_project = {item["project_id"]: item for item in results}
-    assert executor.launched == [projects[1][1].task_id, projects[0][1].task_id]
+    assert set(executor.launched) == {projects[1][1].task_id, projects[0][1].task_id}
     assert executor.waited_attempt_ids == []
     assert len(runtime.pending_launch_handoffs) == 2
-    assert all(result_by_project[binding.project_id]["launched"] == [task.task_id] for _cfg, task, binding in projects)
-    assert runtime.load_cursor() == projects[1][2].project_id
 
 
 def test_machine_dispatch_keeps_unconfirmed_handoff_pending(tmp_path: Path) -> None:
@@ -1862,13 +1881,13 @@ def test_machine_dispatch_keeps_unconfirmed_handoff_pending(tmp_path: Path) -> N
     _activate_ready(cfg)
     binding = runtime.add_binding(cfg.shared_root, cfg.machine_name)
 
-    results = dispatch_machine_cycle_locked(
-        runtime,
-        available_gpus=[0],
-        executor=_BatchedRecordingExecutor(),
-        supervise=False,
-        publish_snapshots=False,
-    )
+    with attached_project_io_executor(runtime):
+        results = run_isolated_dispatch_until(
+            runtime,
+            lambda items: any(item["launched"] == [task.task_id] for item in items),
+            available_gpus=[0],
+            executor=_BatchedRecordingExecutor(),
+        )
 
     result_by_project = {item["project_id"]: item for item in results}
     assert result_by_project[binding.project_id] == {

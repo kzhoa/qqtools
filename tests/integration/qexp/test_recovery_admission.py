@@ -6,10 +6,10 @@ from pathlib import Path
 import pytest
 
 from qqtools.plugins.qexp import init_shared_root
+from qqtools.plugins.qexp.agent import recovery_admission
 from qqtools.plugins.qexp.agent.context import MachineRuntime
-from qqtools.plugins.qexp.runtime import recovery_admission
+from qqtools.plugins.qexp.agent.recovery_admission import fence_recovery_admission
 from qqtools.plugins.qexp.runtime.locks import schema_lock
-from qqtools.plugins.qexp.runtime.recovery_admission import fence_recovery_admission
 from qqtools.plugins.qexp.runtime.responsibility_store import DurableIO
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
 from qqtools.plugins.qexp.runtime.upgrade import UpgradeCoordinator
@@ -60,7 +60,7 @@ def test_caller_needs_owned_prepared_registration_and_current_binding(project):
     prepare(runtime, binding)
     runtime.set_enabled(binding.project_id, False)
     assert fence(runtime, binding).blockers == ("binding_changed",)
-    assert read_json(schema_path(cfg))["schema"]["required_capabilities"] == []
+    assert read_json(schema_path(cfg))["schema"]["required_capabilities"] == ["task-events-v1"]
 
 
 def test_schema_contention_defers_without_deadlocking_registered_claims(project):

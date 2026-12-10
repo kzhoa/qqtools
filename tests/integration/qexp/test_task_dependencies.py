@@ -19,7 +19,7 @@ from qqtools.plugins.qexp.runtime.records import TaskRecord
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
 from qqtools.plugins.qexp.runtime.tasks import load_task
 from qqtools.plugins.qexp.runtime.work_budget import RuntimeDiagnostics, activate_diagnostics
-from qqtools.plugins.qexp.scheduler import claim_task
+from tests.helpers.qexp.scheduling import claim_task
 
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
 

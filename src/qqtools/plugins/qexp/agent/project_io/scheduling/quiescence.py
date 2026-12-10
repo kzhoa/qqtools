@@ -6,9 +6,7 @@ from typing import Any
 
 from ...bindings import ProjectBinding
 from ...working_set import BindingTurn, BindingWorkingSet
-from ..identity import ValidationIdentity
-from ..json_data import copy_json_data
-from ..protocol import ProjectIORequest
+from ..protocol import ProjectIORequest, ValidationIdentity, copy_json_data
 
 
 @dataclass(slots=True)

@@ -1,9 +1,11 @@
 from contextlib import nullcontext
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from qqtools.plugins.qexp.agent.project_io import worker
+from qqtools.plugins.qexp.agent.project_io import fence as fence_module
+from qqtools.plugins.qexp.agent.project_io.handlers import upgrade_ops
 from qqtools.plugins.qexp.runtime.upgrade import framework
 
 
@@ -48,12 +50,18 @@ def _run(monkeypatch, *, slice_seconds=0, discovery_seconds=0, transform=None):
             return result
 
     monkeypatch.setattr(framework, "UpgradeCoordinator", Coordinator)
-    monkeypatch.setattr(worker, "time", SimpleNamespace(monotonic=lambda: now[0]))
-    monkeypatch.setattr(worker, "load_root_config", lambda *a: SimpleNamespace(shared_root="root"))
-    monkeypatch.setattr(worker, "fenced_mutations", lambda *a: nullcontext())
-    monkeypatch.setattr(worker, "_current_registry_binding", lambda *a: None)
-    request = SimpleNamespace(canonical_shared_root="/unused", parameters={"machine_name": "machine"})
-    result = worker._upgrade_service(request, None, {}, [False])
+    monkeypatch.setattr(upgrade_ops, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setattr(upgrade_ops, "load_root_config", lambda *a: SimpleNamespace(shared_root="root"))
+    monkeypatch.setattr(fence_module, "fenced_mutations", lambda *a: nullcontext())
+    monkeypatch.setattr(upgrade_ops, "current_registry_binding", lambda *a: None)
+    request = SimpleNamespace(
+        canonical_shared_root="/unused",
+        executor_epoch="epoch",
+        runtime_id="runtime",
+        parameters={"machine_name": "machine"},
+    )
+    fence = fence_module.MutationFence(request, Path("/unused"), {})
+    result = upgrade_ops._upgrade_service(request, Path("/unused"), {}, fence)
     return calls, result
 
 

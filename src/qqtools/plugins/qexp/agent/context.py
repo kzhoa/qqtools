@@ -157,6 +157,27 @@ def resolve_execution_context(cfg: RootConfig, machine_runtime_root: str | Path 
     return MachineRuntime(machine_runtime_root).execution_context(cfg)
 
 
+def cleanup_capture_roots(cfg: RootConfig, reservation_runtime_root: Path | None) -> list[Path]:
+    """Keep migration source coverage after individual memberships retire."""
+    roots = [cfg.runtime_root]
+    if reservation_runtime_root == cfg.runtime_root:
+        return roots
+    context = resolve_execution_context(cfg, reservation_runtime_root)
+    if context.binding is None:
+        if cfg.runtime_root.is_relative_to(context.machine_runtime.paths["projects"]):
+            raise RuntimeError("managed cleanup requires its registered project binding")
+        return roots
+    # An explicit reservation backend can accompany a pre-migration cfg. The
+    # target checkpoint may precede the source hold after interrupted setup.
+    roots.append(context.local_root)
+    source_paths = context.machine_runtime._legacy_evidence_paths(context.binding)
+    if source_paths is not None:
+        roots.append(source_paths["root"])
+    elif is_path_present(context.machine_runtime.migration_path(context.binding.project_id)):
+        raise RuntimeError("managed cleanup migration has no valid legacy source")
+    return roots
+
+
 class MachineRuntime:
     """Disposable local resource state shared by one qexp machine."""
 

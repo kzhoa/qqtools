@@ -9,18 +9,18 @@ import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
 from ...config_types import RootConfig
-from ...layout import validate_project_format
 from ..directory_capture import read_directory_entry
 from ..locks import exclusive, schema_lock, schema_writer_lock
 from ..paths import shared_paths, task_path
 from ..project_activation import project_activation_transaction
+from ..project_format import validate_project_format
 from ..records import TaskRecord, validate_identifier
 from ..store import check_mutation_fence
 from ..tasks import load_task
-from . import projection
+from . import event_log, projection
 
 _OBSERVATION_LOCK_NAME = "task-observation.lock"
 _MAX_GC_DEPTH = 5
@@ -244,7 +244,8 @@ class ObservationMaintenance:
             raise TypeError("cfg must be a RootConfig")
         self._cfg = cfg
         self._source = shared_paths(cfg.shared_root)["tasks"]
-        self._gc = _GenerationGarbageCollector(projection.observation_path(cfg) / "generations")
+        self._gc = _GenerationGarbageCollector(event_log.events_root(cfg))
+        self._legacy_gc = _GenerationGarbageCollector(projection.observation_path(cfg) / "generations")
         self._closed = False
 
     @property
@@ -335,10 +336,14 @@ class ObservationMaintenance:
                 return {"state": "degraded", "reason": "observation_generation_invalid"}
             try:
                 complete = self._gc.advance(generation)
+                if complete and not self._legacy_gc.advance(None):
+                    complete = False
             except (OSError, RuntimeError, ValueError) as exc:
                 return {"state": "degraded", "reason": f"observation_gc:{exc}"}
             if self._gc.blocked_reason:
                 return {"state": "degraded", "reason": self._gc.blocked_reason}
+            if self._legacy_gc.blocked_reason:
+                return {"state": "degraded", "reason": self._legacy_gc.blocked_reason}
             return {
                 "state": "active",
                 "reason": "idle" if complete else "garbage_collecting",
@@ -425,6 +430,15 @@ class ObservationMaintenance:
             )
             return {"state": "building", "reason": "task_source_changed"}
         if name is None:
+            try:
+                event_log.compact_epoch(self._cfg, state["generation"], retain_segments=0)
+            except (OSError, RuntimeError, TypeError, ValueError, KeyError) as exc:
+                failure = _revisioned(state, state="degraded", dirty=True)
+                try:
+                    projection.write_state(self._cfg, failure)
+                except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+                    pass
+                return {"state": "degraded", "reason": f"observation_compaction:{exc}"}
             activated = _revisioned(state, state="active", dirty=False, build=None)
             projection.write_state(self._cfg, activated)
             self._gc.reset(activated["generation"])
@@ -469,18 +483,16 @@ class ObservationMaintenance:
             projection.write_state(self._cfg, degraded)
             return {"state": "degraded", "reason": reason}
 
-        dirty = _revisioned(state, state="building", dirty=True, build=cursor)
-        projection.write_state(self._cfg, dirty)
         try:
-            projection.sync_task(self._cfg, dirty, None, task)
+            projection.sync_task(self._cfg, state, None, task)
         except (OSError, RuntimeError, TypeError, ValueError, KeyError) as exc:
-            failure = _revisioned(dirty, state="degraded", dirty=True)
+            failure = _revisioned(state, state="degraded", dirty=True, build=cursor)
             try:
                 projection.write_state(self._cfg, failure)
             except (OSError, RuntimeError, ValueError, KeyError, TypeError):
                 pass
             return {"state": "degraded", "reason": f"observation_publication:{exc}"}
-        clean = _revisioned(dirty, state="building", dirty=False, build=next_cursor)
+        clean = _revisioned(state, state="building", dirty=False, build=next_cursor)
         projection.write_state(self._cfg, clean)
         return {"state": "building", "reason": "task_captured", "processed": next_cursor["processed"]}
 
@@ -530,13 +542,21 @@ def request_rebuild(cfg: RootConfig) -> dict[str, Any]:
             return {"state": "degraded", "reason": "rebuild_requested", "revision": updated["revision"]}
 
 
+@runtime_checkable
+class _ObservationRuntime(Protocol):
+    working_set: Any
+    upgrade_admission_blocked_projects: set[str]
+
+    def load_registry(self) -> tuple[int, list[Any]]: ...
+    def binding_write_guard(self, binding: Any) -> Any: ...
+    def binding_state(self, binding: Any) -> str: ...
+
+
 class MachineObservationWorker:
     """Advance one registered project's observation maintenance per pass."""
 
     def __init__(self, runtime: Any) -> None:
-        from ...agent.context import MachineRuntime
-
-        if not isinstance(runtime, MachineRuntime):
+        if not isinstance(runtime, _ObservationRuntime):
             raise TypeError("runtime must be a MachineRuntime")
         self._runtime = runtime
         self._stop = threading.Event()

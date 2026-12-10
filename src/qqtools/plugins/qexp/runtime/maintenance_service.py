@@ -140,10 +140,14 @@ def _advance_operation_work(
 
     operation_type = section.get("operation_type")
     if operation_type == "worker_remove_v2":
-        from ..commands.worker_removal import reconcile_worker_removal
+        from .worker_removal import reconcile_worker_removal
 
         outcome = reconcile_worker_removal(
-            cfg, path, None, reservation_runtime_root=reservation_runtime_root, retire_blocked=True
+            cfg,
+            path,
+            None,
+            reservation_runtime_root=reservation_runtime_root,
+            retire_blocked=True,
         )
         if outcome is None:
             return {"state": "waiting", "reason": "worker_removal_lock_or_state"}
@@ -154,9 +158,14 @@ def _advance_operation_work(
         return {"state": "intervention", "reason": "legacy_worker_removal_requires_scoped_reconstruction"}
     if state not in {"preparing", "converging", "waiting_ack", "blocked"}:
         return {"state": "intervention", "reason": "group_cancel_operation_state_unknown"}
-    from ..commands.group_cancel import advance_indexed_cancel
+    from .group_cancellation import advance_indexed_cancel
 
-    outcome = advance_indexed_cancel(cfg, path, reservation_runtime_root=reservation_runtime_root, retire_blocked=True)
+    outcome = advance_indexed_cancel(
+        cfg,
+        path,
+        reservation_runtime_root=reservation_runtime_root,
+        retire_blocked=True,
+    )
     if outcome is None:
         current = locate_operation_path(cfg, "group_control", operation_id)
         if not current.exists():

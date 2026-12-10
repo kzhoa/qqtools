@@ -32,7 +32,7 @@ from qqtools.plugins.qexp.runtime.resources.cpu_lane import set_cpu_lane_capacit
 from qqtools.plugins.qexp.runtime.resources.reservations import active_reservations
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
 from qqtools.plugins.qexp.runtime.tasks import load_task
-from qqtools.plugins.qexp.scheduler import expire_claim
+from qqtools.plugins.qexp.scheduling.offline_authority import expire_claim
 from qqtools.plugins.qexp.tmux import is_libtmux_available
 from tests.fixtures.qexp_legacy_ownership import persist_legacy_orphan
 from tests.helpers.qexp.lifecycle import LifecycleBranch, LifecycleDeadline, LifecycleLab, wait_all
@@ -576,7 +576,7 @@ def test_real_agent_healthy_binding_scale_preserves_incumbent_progress(
     intent_window: int,
 ) -> None:
     """Qualify mixed scheduling, supervision, and background progress at scale."""
-    from qqtools.plugins.qexp.lease import LeasePolicy, save_lease_policy
+    from qqtools.plugins.qexp.runtime.lease import LeasePolicy, save_lease_policy
 
     runtime = _initialized_runtime(tmp_path / "machine-runtime", agent_mode="daemon")
     case_deadline = time.monotonic() + 600
@@ -1095,7 +1095,7 @@ def test_li04_sigkill_agent_does_not_kill_runner(tmp_path: Path) -> None:
 def test_li03_real_peer_cannot_expire_durable_execution(tmp_path: Path, is_finished: bool) -> None:
     from qqtools.plugins.qexp.commands.group import change_worker, create_group
     from qqtools.plugins.qexp.commands.task import offer
-    from qqtools.plugins.qexp.lease import LeasePolicy, save_lease_policy
+    from qqtools.plugins.qexp.runtime.lease import LeasePolicy, save_lease_policy
 
     cfg = init_shared_root(
         tmp_path / "project" / ".qexp", "gpu-1", agent_mode="daemon", runtime_root=tmp_path / "legacy"
@@ -1149,12 +1149,14 @@ def test_li03_real_peer_cannot_expire_durable_execution(tmp_path: Path, is_finis
             finish.touch()
             paths = local_paths(runtime.project_paths(binding.project_id)["root"])
             _wait_for((paths["observations"] / f"{claim['attempt_id']}.json").exists)
-        script = """
+        script = f"""
 import sys,time
 from pathlib import Path
+sys.path.insert(0, {str(Path(__file__).resolve().parents[3])!r})
 from qqtools.plugins.qexp.config_types import RootConfig
-from qqtools.plugins.qexp.scheduler import expire_claim, claim_task
+from qqtools.plugins.qexp.scheduling.offline_authority import expire_claim
 from qqtools.plugins.qexp.runtime.tasks import load_task
+from tests.helpers.qexp.scheduling import claim_task
 shared,root,task_id,attempt_id,token,observed = sys.argv[1:]
 cfg=RootConfig(Path(shared),Path(shared).parent,"gpu-2",Path(root))
 deadline=time.monotonic()+6
@@ -1397,7 +1399,7 @@ def test_li06_terminal_publication_is_idempotent(tmp_path: Path, boundary: str, 
         worker_script = """
 import os, sys
 from pathlib import Path
-from qqtools.plugins.qexp import lifecycle
+from qqtools.plugins.qexp.runtime import terminal_commit as lifecycle
 from qqtools.plugins.qexp.agent.project_io import worker as project_io_worker
 boundary, reached = sys.argv[1:3]
 def crash():

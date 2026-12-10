@@ -2,12 +2,20 @@ from __future__ import annotations
 
 import pytest
 
-from qqtools.plugins.qexp.agent.project_io.controller import (
-    _PREVALIDATION_RECONCILIATION_OPERATION_KINDS,
-    _PREVALIDATION_RESOLVER_NAMES,
-    _VALIDATION_INDEPENDENT_RECONCILIATION_OPERATION_KINDS,
-    _VALIDATION_OPERATION_KINDS,
-    _validate_prevalidation_operation_partition,
+from qqtools.plugins.qexp.agent.project_io.drivers.common import (
+    PREVALIDATION_RECONCILIATION_OPERATION_KINDS as _PREVALIDATION_RECONCILIATION_OPERATION_KINDS,
+)
+from qqtools.plugins.qexp.agent.project_io.drivers.common import (
+    PREVALIDATION_RESOLVER_NAMES as _PREVALIDATION_RESOLVER_NAMES,
+)
+from qqtools.plugins.qexp.agent.project_io.drivers.common import (
+    VALIDATION_INDEPENDENT_RECONCILIATION_OPERATION_KINDS as _VALIDATION_INDEPENDENT_RECONCILIATION_OPERATION_KINDS,
+)
+from qqtools.plugins.qexp.agent.project_io.drivers.common import (
+    VALIDATION_OPERATION_KINDS as _VALIDATION_OPERATION_KINDS,
+)
+from qqtools.plugins.qexp.agent.project_io.drivers.common import (
+    validate_prevalidation_operation_partition as _validate_prevalidation_operation_partition,
 )
 from qqtools.plugins.qexp.agent.project_io.protocol import PROJECT_IO_OPERATIONS
 

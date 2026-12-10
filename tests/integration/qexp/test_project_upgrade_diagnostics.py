@@ -9,12 +9,12 @@ from qqtools.plugins.qexp import init_shared_root, layout
 from qqtools.plugins.qexp.agent.context import MachineRuntime
 from qqtools.plugins.qexp.agent.project_admin import register_project
 from qqtools.plugins.qexp.agent.setup import initialize_machine
+from qqtools.plugins.qexp.agent.upgrade_discovery import discover_registered_upgrades
 from qqtools.plugins.qexp.cli.entrypoint import main
 from qqtools.plugins.qexp.commands.status import project_status
 from qqtools.plugins.qexp.runtime.paths import shared_paths
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
 from qqtools.plugins.qexp.runtime.upgrade import UpgradeCoordinator
-from qqtools.plugins.qexp.runtime.upgrade.machine import discover_registered_upgrades
 
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
 
@@ -105,6 +105,7 @@ def test_upgrade_status_reports_root_admission_failures(tmp_path, capsys, damage
 
 @pytest.mark.parametrize("record", ["schema", "group_layout"])
 def test_upgrade_status_preserves_transient_io_failure(tmp_path, monkeypatch, record):
+    from qqtools.plugins.qexp.runtime import project_format
     from qqtools.plugins.qexp.runtime.group_discovery import locator
 
     runtime = MachineRuntime(tmp_path / "machine")
@@ -113,7 +114,7 @@ def test_upgrade_status_preserves_transient_io_failure(tmp_path, monkeypatch, re
     register_project(runtime, cfg.shared_root, "gpu-1")
     if record == "schema":
         record_path = shared_paths(cfg.shared_root)["schema"] / "version.json"
-        module, reader = layout, "read_json_limited"
+        module, reader = project_format, "read_json_limited"
     else:
         record_path = locator.group_service_root(cfg.shared_root) / "layout.json"
         module, reader = locator, "_read_json"

@@ -11,17 +11,12 @@ from pathlib import Path
 from typing import Any, Literal
 
 from ...config_types import RootConfig
-from ...events import write_diagnostic_event
-from ...lease import (
-    ClockObservation,
-    clock_capability,
-    new_timed_offer_proof,
-    persist_clock_observation,
-    timed_offer_deadline_upper,
-)
+from ...infrastructure.clock import ClockObservation
 from ..authority_lock import authority_locks
-from ..group_discovery.changes import record_task_change
+from ..events import write_diagnostic_event
+from ..group_discovery.task_change_journal import record_task_change
 from ..group_namespace import read_group
+from ..lease import clock_capability, new_timed_offer_proof, persist_clock_observation, timed_offer_deadline_upper
 from ..locks import group_lock, schema_writer_lock, task_lock
 from ..operation_store import (
     archive_operation,

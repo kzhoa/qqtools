@@ -140,9 +140,10 @@ def test_interrupted_radix_pruning_preserves_siblings(tmp_path, monkeypatch, cut
 def test_preparing_cleanup_wakes_group_after_crash_before_task_flag(tmp_path, monkeypatch):
     from qqtools.plugins.qexp import init_shared_root, submit
     from qqtools.plugins.qexp.commands import cleanup
+    from qqtools.plugins.qexp.runtime.authority_lock import authority_locks
     from qqtools.plugins.qexp.runtime.group_activity import repair_activity_slice
     from qqtools.plugins.qexp.runtime.tasks import load_task
-    from qqtools.plugins.qexp.scheduler import authority_locks, cancel_task
+    from qqtools.plugins.qexp.scheduling.offline_authority import cancel_task
 
     cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "local")
     root = cfg.shared_root

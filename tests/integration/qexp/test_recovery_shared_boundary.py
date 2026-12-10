@@ -69,7 +69,7 @@ def test_shared_preparation_and_admission_need_no_machine_owner_or_local_writes(
     assert prepared["recovery_prepared"] is True
     assert prepared["generation"] == original["generation"]
     assert prepared["runtime_instance_id"] == original["runtime_instance_id"]
-    assert read_json(_schema(cfg))["schema"]["required_capabilities"] == []
+    assert read_json(_schema(cfg))["schema"]["required_capabilities"] == ["task-events-v1"]
 
 
 @pytest.mark.parametrize("damage", ["generation", "runtime", "root", "revoked"])

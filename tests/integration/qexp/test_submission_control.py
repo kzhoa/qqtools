@@ -6,13 +6,14 @@ from copy import deepcopy
 
 import pytest
 
-from qqtools.plugins.qexp import init_shared_root, scheduler, submit
+from qqtools.plugins.qexp import init_shared_root, submit
 from qqtools.plugins.qexp.runtime import dependencies
 from qqtools.plugins.qexp.runtime import submission_control as control
 from qqtools.plugins.qexp.runtime.availability.transitions import _submission_committed
 from qqtools.plugins.qexp.runtime.paths import submission_path
 from qqtools.plugins.qexp.runtime.ready import classify_ready_marker, routes
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
+from tests.helpers.qexp.scheduling import claim_task, is_task_claim_eligible
 
 pytestmark = pytest.mark.integration
 
@@ -64,10 +65,10 @@ def test_large_proof_consumers_do_not_open_bulk_source(submitted, monkeypatch):
         guard.setattr(os, "open", guarded_os_open)
         assert control.read_submission_state(cfg, task.submission_operation_id) == "committed"
         assert classify_ready_marker(cfg, ready_ref).classification == "claimable"
-        assert scheduler._eligible(cfg, task)
+        assert is_task_claim_eligible(cfg, task)
         assert dependencies.is_committed_submission_task(cfg, task)
         assert _submission_committed(cfg, task)
-        attempt = scheduler.claim_task(cfg, task.task_id, [0])
+        attempt = claim_task(cfg, task.task_id, [0])
         assert attempt is not None
         assert attempt.task_id == task.task_id
 
@@ -79,7 +80,7 @@ def test_precommit_task_and_marker_do_not_authorize_dispatch(submitted, state):
     operation["submission"]["state"] = state
     control.publish_submission(cfg, operation)
     assert control.read_submission_state(cfg, task.submission_operation_id) == state
-    assert not scheduler._eligible(cfg, task)
+    assert not is_task_claim_eligible(cfg, task)
     assert not dependencies.is_committed_submission_task(cfg, task)
     assert not _submission_committed(cfg, task)
     assert classify_ready_marker(cfg, reference(cfg, task)).classification != "claimable"
@@ -94,7 +95,7 @@ def test_external_replacement_invalidates_old_committed_receipt(submitted, state
     atomic_replace(source_path(cfg, operation), operation)
     with pytest.raises(control.SubmissionControlUnavailable):
         control.read_submission_state(cfg, task.submission_operation_id)
-    assert not scheduler._eligible(cfg, task)
+    assert not is_task_claim_eligible(cfg, task)
     assert control.pending_path(cfg, task.submission_operation_id).exists()
 
 
@@ -139,7 +140,7 @@ def test_small_unindexed_source_has_bounded_truth_fallback(submitted):
     operation["submission"]["state"] = "aborted"
     atomic_replace(source_path(cfg, operation), operation)
     assert control.read_submission_state(cfg, task.submission_operation_id) == "aborted"
-    assert not scheduler._eligible(cfg, task)
+    assert not is_task_claim_eligible(cfg, task)
 
 
 def test_deleted_source_cannot_be_resurrected_by_receipt(submitted):
@@ -148,7 +149,7 @@ def test_deleted_source_cannot_be_resurrected_by_receipt(submitted):
     source_path(cfg, operation).unlink()
     with pytest.raises(FileNotFoundError):
         control.read_submission_state(cfg, task.submission_operation_id)
-    assert not scheduler._eligible(cfg, task)
+    assert not is_task_claim_eligible(cfg, task)
 
 
 def test_truth_commit_survives_proof_write_failure_and_retains_repair(submitted, monkeypatch):
@@ -209,7 +210,7 @@ def test_invalid_large_source_proof_never_enables_legacy_scan(submitted, damage,
         proof.symlink_to(target)
     with pytest.raises(control.SubmissionControlUnavailable):
         control.read_submission_state(cfg, task.submission_operation_id)
-    assert not scheduler._eligible(cfg, task)
+    assert not is_task_claim_eligible(cfg, task)
 
 
 def test_malformed_activation_state_never_selects_legacy_full_read(submitted):
@@ -268,4 +269,4 @@ def test_small_source_remains_claimable_with_unavailable_derived_state(submitted
         atomic_replace(state_path, state)
     assert control.read_submission_state(cfg, task.submission_operation_id) == "committed"
     assert classify_ready_marker(cfg, reference(cfg, task)).classification == "claimable"
-    assert scheduler.claim_task(cfg, task.task_id, [0]) is not None
+    assert claim_task(cfg, task.task_id, [0]) is not None

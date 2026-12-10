@@ -180,7 +180,7 @@ def begin_ready_index_build(
     bounded_initialization: bool = False,
 ) -> dict[str, Any]:
     """Start or resume the single durable ready-index build."""
-    from ...layout import validate_project_format
+    from ..project_format import validate_project_format
 
     validate_project_format(cfg)
     if type(max_tasks) is not int or not 1 <= max_tasks <= READY_BUILD_PAGE_SIZE:

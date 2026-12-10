@@ -23,6 +23,9 @@ from qqtools.plugins.qexp.agent.primary_probe_transport import encode_probe_sess
 from qqtools.plugins.qexp.agent.project_io import executor as project_io_executor_module
 from qqtools.plugins.qexp.agent.project_io import worker as project_io_worker_module
 from qqtools.plugins.qexp.agent.project_io.executor import ProjectIOExecutor, ProjectIOProtocolError
+from qqtools.plugins.qexp.agent.project_io.handlers import activation_ops as project_io_activation_ops
+from qqtools.plugins.qexp.agent.project_io.handlers import machine_ops as project_io_machine_ops
+from qqtools.plugins.qexp.agent.project_io.handlers import scheduler_ops as project_io_scheduler_ops
 from qqtools.plugins.qexp.agent.project_io.protocol import (
     PROJECT_IO_MAX_RECORD_BYTES,
     PROJECT_IO_MAX_RESOLVED_BYTES,
@@ -85,8 +88,8 @@ assert "qqtools.plugins.qexp.commands.group" not in sys.modules
 
 
 from qqtools.plugins.qexp.runtime.tasks import load_task, save_task
-from qqtools.plugins.qexp.scheduler import authorize_launch, claim_task
 from qqtools.version import __version__
+from tests.helpers.qexp.scheduling import authorize_launch, claim_task
 from tests.helpers.qexp.worker_diagnostics import describe_project_io_workers
 
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
@@ -1402,11 +1405,11 @@ def test_registration_renew_exception_after_write_boundary_is_outcome_unknown(
         "project_io_process",
     )
 
-    def fail_after_write_boundary(_request, _root, _paths, write_possible):
-        write_possible[0] = True
+    def fail_after_write_boundary(_request, _root, _paths, fence):
+        fence.write_possible = True
         raise OSError("injected post-boundary failure")
 
-    monkeypatch.setattr(project_io_worker_module, "_registration_renew", fail_after_write_boundary)
+    monkeypatch.setattr(project_io_machine_ops, "_registration_renew", fail_after_write_boundary)
 
     assert project_io_worker_module._run(runtime.root, request.request_id) == 0
     result = executor.load_result(request.request_id)
@@ -1534,7 +1537,9 @@ def test_authority_renewal_observation_error_is_retryable_without_shared_writes(
         assert identity["expected_attempt_digest"] == parameters["source_revisions"]["attempt_digest"]
         raise OSError("injected observation failure")
 
-    monkeypatch.setattr("qqtools.plugins.qexp.scheduler.renew_project_io_attempt_lease", fail_read)
+    monkeypatch.setattr(
+        "qqtools.plugins.qexp.scheduling.project_io_transitions.renew_project_io_attempt_lease", fail_read
+    )
 
     assert project_io_worker_module._run(runtime.root, request.request_id) == 0
     result = executor.load_result(request.request_id)
@@ -1890,11 +1895,11 @@ def test_activation_mutation_exception_after_write_boundary_is_outcome_unknown(
         "project_io_process",
     )
 
-    def fail_after_write_boundary(_request, _runtime_root, _paths, write_possible):
-        write_possible[0] = True
+    def fail_after_write_boundary(_request, _runtime_root, _paths, fence):
+        fence.write_possible = True
         raise OSError("injected post-boundary failure")
 
-    monkeypatch.setattr(project_io_worker_module, "_activation_consumer_mutation", fail_after_write_boundary)
+    monkeypatch.setattr(project_io_activation_ops, "_activation_consumer_mutation", fail_after_write_boundary)
 
     assert project_io_worker_module._run(runtime.root, request.request_id) == 0
     result = executor.load_result(request.request_id)
@@ -2346,6 +2351,63 @@ def test_scheduler_launch_authorize_denies_after_holder_safe_deadline(tmp_path: 
     }
 
 
+def test_scheduler_launch_authorize_post_write_epoch_change_reports_outcome_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtime = MachineRuntime(tmp_path / "machine")
+    initialize_machine(runtime, "gpu-1")
+    cfg, binding, revision = _registered(tmp_path, "project-a", runtime)
+    task = submit(cfg, ["true"], working_dir=tmp_path)
+    attempt = claim_task(cfg, task.task_id, [0], reservation_runtime_root=runtime.root, project_id=binding.project_id)
+    assert attempt is not None
+    executor = ProjectIOExecutor(runtime)
+    executor.begin_epoch()
+    reservation_record = read_json(runtime.paths["active"] / f"{attempt.reservation_id}.json")
+    reservation_identity = ReservationIdentity.from_record(reservation_record["reservation"])
+    identity = {
+        "task_id": task.task_id,
+        "attempt_id": attempt.attempt_id,
+        "attempt_number": attempt.attempt_number,
+        "fencing_token": attempt.current_fencing_token,
+        "reservation_id": attempt.reservation_id,
+    }
+    request = executor.prepare_scheduler_launch_authorize(
+        binding,
+        revision,
+        claim_identity=identity,
+        reservation_identity=reservation_identity,
+    )
+    pid = os.getpid()
+    ticks = project_io_worker_module._process_start_time_ticks(pid)
+    assert ticks is not None
+    process = ProjectIOProcess(
+        request=request,
+        pid=pid,
+        start_time_ticks=ticks,
+        started_at="2026-09-28T00:00:00+00:00",
+        state="running",
+    )
+    executor._write_record(
+        executor._record_path("processes", request.request_id),
+        process.to_dict(),
+        "project_io_process",
+    )
+    original = project_io_scheduler_ops._scheduler_launch_authorize
+
+    def authorize_then_fence(req, rt, paths, fence):
+        evidence = original(req, rt, paths, fence)
+        assert fence.write_possible is True
+        executor.fence_epoch()
+        return evidence
+
+    monkeypatch.setattr(project_io_scheduler_ops, "_scheduler_launch_authorize", authorize_then_fence)
+    assert project_io_worker_module._run(runtime.root, request.request_id) == 0
+    result = executor.load_result(request.request_id)
+    assert result is not None
+    assert result.status == "outcome_unknown"
+    assert result.reason_code == "project_io_outcome_unknown"
+
+
 def test_scheduler_observe_uses_its_independent_cursor_namespace(tmp_path: Path) -> None:
     runtime = MachineRuntime(tmp_path / "machine")
     initialize_machine(runtime, "gpu-1")
@@ -2606,6 +2668,58 @@ def test_cursor_commit_fence_after_first_route_is_unknown_and_replays(tmp_path: 
 
     assert replayed.status == "completed"
     assert replayed.evidence["routes"] == {"home": "already_applied", "shared": "committed"}
+
+
+def test_scheduler_cursor_commit_post_write_epoch_change_reports_outcome_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtime = MachineRuntime(tmp_path / "machine")
+    initialize_machine(runtime, "gpu-1")
+    cfg, binding, revision = _registered(tmp_path, "project-a", runtime)
+    executor = ProjectIOExecutor(runtime)
+    executor.begin_epoch()
+    namespace = f"scheduler-{binding.project_id}-primary-gpu"
+    initial = {"catalog_page": 0, "partition": None, "after_name": None, "revision": 0}
+    cursor = {
+        "namespace": namespace,
+        "routes": {
+            "home": {
+                "observed": initial,
+                "next": {"catalog_page": 0, "partition": "00", "after_name": "task-a.1.json", "revision": 1},
+            },
+            "shared": {"observed": initial, "next": initial},
+        },
+    }
+    request = executor.prepare_scheduler_cursor_commit(binding, revision, cursor=cursor)
+    pid = os.getpid()
+    ticks = project_io_worker_module._process_start_time_ticks(pid)
+    assert ticks is not None
+    process = ProjectIOProcess(
+        request=request,
+        pid=pid,
+        start_time_ticks=ticks,
+        started_at="2026-09-28T00:00:00+00:00",
+        state="running",
+    )
+    executor._write_record(
+        executor._record_path("processes", request.request_id),
+        process.to_dict(),
+        "project_io_process",
+    )
+    original = project_io_scheduler_ops._scheduler_cursor_commit
+
+    def commit_then_fence(req, rt, paths, fence, **kwargs):
+        evidence = original(req, rt, paths, fence, **kwargs)
+        assert fence.write_possible is True
+        executor.fence_epoch()
+        return evidence
+
+    monkeypatch.setattr(project_io_scheduler_ops, "_scheduler_cursor_commit", commit_then_fence)
+    assert project_io_worker_module._run(runtime.root, request.request_id) == 0
+    result = executor.load_result(request.request_id)
+    assert result is not None
+    assert result.status == "outcome_unknown"
+    assert result.reason_code == "project_io_scheduler_cursor_commit_failed"
 
 
 def test_stale_cursor_resolution_retains_owned_live_child_without_process_record(tmp_path: Path) -> None:
@@ -3113,7 +3227,7 @@ def test_blocked_project_worker_does_not_block_healthy_peer_and_capacity_stays_b
 
 
 def _unindexed_drain_evidence(cfg, runtime, binding, count, *, keep_live=False):
-    from qqtools.plugins.qexp.scheduler import cancel_task
+    from qqtools.plugins.qexp.scheduling.offline_authority import cancel_task
 
     manifests = []
     for index in range(count):
@@ -3935,7 +4049,7 @@ def test_dependency_scan_advances_dispatch_and_keeps_incomplete_probes_open(tmp_
         now += 60_000_000
         return read_edge(*args)
 
-    worker = project_io_worker_module
+    worker = project_io_scheduler_ops
     monkeypatch.setattr(dependency_scan, "_dependency_edge", slow_read)
     monkeypatch.setattr(worker, "SliceBudget", lambda: SliceBudget(clock_ns=lambda: now))
     executor = ProjectIOExecutor(runtime)
@@ -3999,7 +4113,7 @@ def test_dependency_scan_advances_dispatch_and_keeps_incomplete_probes_open(tmp_
 
     # The already-read prerequisite can change before the child is revisited.
     # Even a completed advisory prefix never authorizes a stale claim.
-    from qqtools.plugins.qexp.scheduler import claim_task
+    from tests.helpers.qexp.scheduling import claim_task
 
     parents[0].state.update(projection="queued", reason="retry")
     parents[0].meta["revision"] += 1
@@ -4029,8 +4143,8 @@ def test_uncontended_worker_lock_creates_no_wait_record(tmp_path, acquire):
 
 
 def test_worker_status_explains_live_registration_lock_wait(tmp_path):
+    from qqtools.plugins.qexp.agent.project_io.lock_wait_diagnostics import current_lock_waits
     from qqtools.plugins.qexp.agent.recovery_capture import inspect_recovery_capture
-    from qqtools.plugins.qexp.runtime.worker_lock_wait import current_lock_waits
 
     runtime = MachineRuntime(tmp_path / "machine")
     initialize_machine(runtime, "gpu-1")
@@ -4100,7 +4214,7 @@ def test_slow_shared_scan_claims_free_pair_without_disturbing_running_attempt(tm
         assert delete_stale_ready_marker(cfg, marker), marker
     assert all(load_task(cfg, item).placement_runtime["queue_scope"] == "shared" for item in queued)
     repair_ready_index(cfg)
-    worker = project_io_worker_module
+    worker = project_io_scheduler_ops
     executor = ProjectIOExecutor(runtime)
     from qqtools.plugins.qexp.agent.project_io.controller import ProjectIOController
     from tests.integration.qexp.test_project_io_controller import (
@@ -4198,7 +4312,7 @@ def test_primary_scan_resumes_past_a_full_operation_budget(tmp_path, monkeypatch
     for number in range(260):
         routes.reserve_ready_generation(cfg, f"b{number:011d}", 1, "home", cfg.machine_name)
     primary = submit(cfg, ["true"], task_id="z00000000001", working_dir=tmp_path)
-    worker = project_io_worker_module
+    worker = project_io_scheduler_ops
     slices = []
 
     def fresh_budget():
@@ -4262,7 +4376,7 @@ def test_slow_empty_probe_finishes_only_after_both_watermarks_verify(tmp_path, m
     runtime = MachineRuntime(tmp_path / "machine")
     initialize_machine(runtime, "gpu-1")
     cfg, binding, revision = _registered(tmp_path, "empty", runtime)
-    worker = project_io_worker_module
+    worker = project_io_scheduler_ops
     now = 0
     slices = []
 
@@ -4340,33 +4454,6 @@ def test_slow_empty_probe_finishes_only_after_both_watermarks_verify(tmp_path, m
     assert finished and changed and len(slices) >= 3
 
 
-def test_recovery_one_shot_empty_proof_yields_at_its_own_deadline(tmp_path, monkeypatch):
-    from qqtools.plugins.qexp.agent import dispatch_loop
-    from qqtools.plugins.qexp.runtime.work_budget import SliceBudget
-
-    cfg = init_shared_root(tmp_path / ".qexp", "gpu-1")
-    now = 0
-    read_state = dispatch_loop.read_ready_index_state
-
-    def delayed(cfg):
-        nonlocal now
-        now += 1_100_000_000
-        return read_state(cfg)
-
-    slices = []
-
-    def budget(policy):
-        result = SliceBudget(policy, clock_ns=lambda: now)
-        slices.append(result)
-        return result
-
-    monkeypatch.setattr(dispatch_loop, "read_ready_index_state", delayed)
-    monkeypatch.setattr(dispatch_loop, "SliceBudget", budget)
-    assert dispatch_loop._authority_recovery_has_possible_demand({"test": cfg}, {"test"})
-    assert slices[0].policy.soft_deadline_ms == 1000
-    assert slices[0].operations_used == slices[0].records_used == 0
-
-
 def test_paused_dispatch_marker_does_not_hide_next_eligible_task(tmp_path):
     from qqtools.plugins.qexp.commands.group import create_group, group_control
 
@@ -4379,7 +4466,7 @@ def test_paused_dispatch_marker_does_not_hide_next_eligible_task(tmp_path):
     group_control(cfg, "paused", "pause")
     executor = ProjectIOExecutor(runtime)
     executor.begin_epoch()
-    worker = project_io_worker_module
+    worker = project_io_scheduler_ops
     namespace = f"scheduler-{binding.project_id}-primary-gpu"
     observe = executor.prepare_scheduler_observe(
         binding, revision, lane="gpu", admission_role="primary", cursor_namespace=namespace
@@ -4420,7 +4507,7 @@ def test_worker_publishes_scan_telemetry_only_to_capable_executor(tmp_path, monk
     executor._write_record(
         executor._record_path("processes", request.request_id), process.to_dict(), "project_io_process"
     )
-    worker = project_io_worker_module
+    worker = project_io_scheduler_ops
     sample = ScanYield("home", "traversal", 0, None, None, 0, 0, None, None, 0, 63, 3)
     evidence = worker._scheduler_observe(request, runtime.root)
     evidence.update(reason="slice_exhausted", _scan_yield=sample)
@@ -4428,7 +4515,9 @@ def test_worker_publishes_scan_telemetry_only_to_capable_executor(tmp_path, monk
         monkeypatch.setenv(SCAN_YIELD_REQUEST_ENV, request.request_id)
     else:
         monkeypatch.delenv(SCAN_YIELD_REQUEST_ENV, raising=False)
-    assert worker._publish_result(runtime.root, executor.paths, request, process, "completed", None, evidence)
+    assert project_io_worker_module._publish_result(
+        runtime.root, executor.paths, request, process, "completed", None, evidence
+    )
     wire = read_json(executor._record_path("results", request.request_id))["project_io_result"]
     assert ("scan_yield" in wire) == supports_yields
     assert set(wire["evidence"]) == {"outcome", "candidate", "cursor", "source_revisions", "reason"}
@@ -4454,7 +4543,7 @@ def test_home_wrap_at_hard_limit_does_not_replay_empty_catalogs(tmp_path, monkey
             routes.catalog_path(cfg.shared_root, home, n),
             {"ready_catalog": {**page, "page": n, "partitions": [], "successor": n + 1 if n < 6 else None}},
         )
-    worker = project_io_worker_module
+    worker = project_io_scheduler_ops
     monkeypatch.setattr(
         worker, "SliceBudget", lambda: SliceBudget(WorkBudgetPolicy(operation_hard_limit=16), clock_ns=lambda: 0)
     )

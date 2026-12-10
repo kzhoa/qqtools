@@ -65,10 +65,10 @@ uv/Python periodically. No `.python-version` or global default Python is needed.
 
 The script calls tox through `sys.executable` from the repository root. `unit`
 and `preflight` commands both execute in the `unit` tox environment at
-`~/.cache/qqtools/tox/unit`. This keeps large dependencies on the user's home
+`~/.local/share/qqtools/tox/unit`. This keeps large dependencies on the user's home
 filesystem and reuses them across local worktrees. Run commands that may update
 the shared tox environment serially across worktrees. Direct tox commands still
-use the repository `.tox/` unless given `--workdir ~/.cache/qqtools/tox`.
+use the repository `.tox/` unless given `--workdir ~/.local/share/qqtools/tox`.
 Tox owns the environment lifecycle and commands; tox-uv delegates creation
 and dependency installation to uv. The backend's uv version is pinned, while the
 initial uv launcher is provided by the developer. The shared environment installs the full project extras so optional-feature unit tests
@@ -89,9 +89,9 @@ and point `PYTHONPATH` at that worktree's `src/`:
 
 ```bash
 cd /path/to/feature-worktree
-PYTHONPATH="$PWD/src" ~/.cache/qqtools/tox/unit/bin/python -c \
+PYTHONPATH="$PWD/src" ~/.local/share/qqtools/tox/unit/bin/python -c \
   'import qqtools; print(qqtools.__file__)'
-PYTHONPATH="$PWD/src" ~/.cache/qqtools/tox/unit/bin/python -m pytest \
+PYTHONPATH="$PWD/src" ~/.local/share/qqtools/tox/unit/bin/python -m pytest \
   tests/unit/path/to/test_file.py -q
 ```
 
@@ -146,7 +146,7 @@ For initial provisioning only, maintainers can run:
 ./scripts/dev env
 uv run --no-project --python 3.13 --with 'tox==4.61.5' \
   --with 'tox-uv==1.36.0' --with 'uv==0.12.16' \
-  python -m tox run --workdir ~/.cache/qqtools/tox -e unit --notest
+  python -m tox run --workdir ~/.local/share/qqtools/tox -e unit --notest
 ```
 
 This does not validate the repository; run the standard test/preflight commands

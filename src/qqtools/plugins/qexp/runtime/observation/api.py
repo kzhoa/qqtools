@@ -6,10 +6,11 @@ import base64
 import binascii
 import json
 import re
+import sqlite3
 from typing import Any
 
 from ...config_types import RootConfig
-from ...layout import project_id
+from ..project_format import project_id
 from ..records import TASK_ID_PATTERN
 from .dashboard import read_dashboard_summary
 
@@ -289,6 +290,7 @@ def list_tasks_page(
             after,
             expected_generation,
             max(page_size, 256) if candidate_limit is None else _validate_page_size(candidate_limit),
+            name=name,
         )
     except ObservationError:
         raise
@@ -298,7 +300,6 @@ def list_tasks_page(
     if expected_generation is not None and generation != expected_generation:
         raise ObservationError("cursor_expired", "cursor index generation has expired.", 1)
 
-    from ...observer import _task_view
     from ..dependencies import DependencyObservation
     from ..tasks import load_task
 
@@ -324,7 +325,7 @@ def list_tasks_page(
         try:
             if task.task_id != candidate_key:
                 raise ValueError("Task ID does not match its indexed key.")
-            view = _task_view(task)
+            view = projection.build_task_view(task)
             if phase is not None and view["phase"] != phase:
                 continue
             if group is not None and view["group"] != group:
@@ -470,12 +471,10 @@ def list_history_page(
     is omitted, or queries a single terminal phase. Cross-page cursors preserve
     strict newest-transition-first ordering (tie-broken by ascending Task ID).
     """
-    from heapq import merge
-
     from ...models import TERMINAL_PHASES
-    from ...observer import _task_view
     from ..tasks import load_task
-    from . import projection
+    from . import event_log, projection
+    from .local_cache import LocalObservationCache
 
     phase = _normalize_filter(phase, "phase")
     if phase is not None and phase not in TERMINAL_PHASES:
@@ -519,46 +518,33 @@ def list_history_page(
     if expected_generation is not None and generation != expected_generation:
         raise ObservationError("cursor_expired", "cursor index generation has expired.", 1)
 
-    base = projection.observation_path(cfg) / "generations" / generation
-    if not base.is_dir():
+    if not event_log.epoch_dir(cfg, generation).is_dir():
         raise _index_unavailable("Task observation generation directory is missing.")
 
     selected_phases: tuple[str, ...] = (phase,) if phase is not None else tuple(TERMINAL_PHASES)
-    counts = state.get("counts") if isinstance(state.get("counts"), dict) else {}
     per_partition_limit = max(page_size, 256) if candidate_limit is None else _validate_page_size(candidate_limit)
+    after_phase_changed_at: str | None = None
+    after_task_id: str | None = None
+    if after is not None:
+        after_phase_changed_at, after_task_id = projection.decode_recency_key(after)
 
-    partitions: list[list[tuple[str, str, str, str]]] = []
-    cutoffs: list[str] = []
-    any_truncated = False
     try:
-        for part_phase in selected_phases:
-            if not counts.get(part_phase, 0):
-                continue
-            tree = projection.recency_tree(base, part_phase)
-            if not tree.root_path.exists():
-                raise _index_unavailable("Task observation recency partition is missing.")
-            page = tree.candidates(
-                after,
-                max_candidates=per_partition_limit,
-                max_pages=projection.MAX_CANDIDATE_PAGES,
-                max_bytes=projection.MAX_CANDIDATE_BYTES,
+        with LocalObservationCache(cfg) as cache:
+            revision = cache.sync(generation)
+            rows, exhausted = cache.query_recency_candidates(
+                selected_phases,
+                group=group,
+                after_phase_changed_at=after_phase_changed_at,
+                after_task_id=after_task_id,
+                limit=per_partition_limit,
             )
-            decoded: list[tuple[str, str, str, str]] = []
-            for key in page.keys:
-                phase_changed_at, task_id = projection.decode_recency_key(key)
-                decoded.append((key, task_id, part_phase, phase_changed_at))
-            partitions.append(decoded)
-            if not page.exhausted:
-                any_truncated = True
-                if page.keys:
-                    cutoffs.append(page.keys[-1])
     except ObservationError:
         raise
-    except (OSError, KeyError, TypeError, ValueError, RuntimeError) as exc:
+    except (OSError, KeyError, TypeError, ValueError, RuntimeError, sqlite3.Error) as exc:
         raise _index_unavailable("Task history index could not be read.", exc) from exc
 
-    cutoff = min(cutoffs, default=None)
-    merged = merge(*partitions, key=lambda entry: entry[0])
+    any_truncated = not exhausted
+    merged = [(projection._recency_key(tid, ts), tid, part_phase, ts) for tid, part_phase, ts in rows]
 
     items: list[dict[str, Any]] = []
     last_inspected = after
@@ -566,9 +552,6 @@ def list_history_page(
     stop_reason: str | None = None
     hit_cutoff = False
     for key, task_id, _part_phase, phase_changed_at in merged:
-        if cutoff is not None and key > cutoff:
-            hit_cutoff = True
-            break
         if not _is_valid_task_id(task_id):
             raise _index_unavailable("Task index returned an invalid Task ID.")
         if previous_key is not None and key <= previous_key:
@@ -584,7 +567,7 @@ def list_history_page(
         try:
             if task.task_id != task_id:
                 raise ValueError("Task ID does not match its indexed key.")
-            view = _task_view(task)
+            view = projection.build_task_view(task)
             if view["phase"] not in selected_phases:
                 continue
             if group is not None and view["group"] != group:

@@ -17,7 +17,7 @@ from ..runtime.historical_retry import HistoricalRetryError
 from ..runtime.observation.api import ObservationError
 from ..runtime.records import AttemptRecord, TaskRecord
 from ..runtime.tasks import load_task
-from ..scheduler import ConditionalMutationSkipped, cancel_task
+from ..scheduling.offline_authority import ConditionalMutationSkipped, cancel_task
 from . import task as task_commands
 
 DEFAULT_BULK_BUDGET = 200

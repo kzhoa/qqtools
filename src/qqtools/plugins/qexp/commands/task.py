@@ -24,6 +24,8 @@ from ..runtime.dependencies import (
 from ..runtime.dependency_projection import begin_mutation, complete_mutation, synchronize_task_edges
 from ..runtime.group_discovery.changes import record_task_change
 from ..runtime.locks import dependency_lock, schema_writer_lock, sorted_group_locks, task_locks
+from ..runtime.operation_store import has_cleanup_operation as has_cleanup_operation
+from ..runtime.operation_store import is_cleanup_blocked as is_cleanup_blocked
 from ..runtime.operation_store import operation_exists
 from ..runtime.paths import attempt_path, shared_paths
 from ..runtime.ready import (
@@ -49,14 +51,6 @@ from ..task_observation import validate_tmux_override
 
 if TYPE_CHECKING:
     from ..agent.context import ExecutionContext
-
-
-def is_cleanup_blocked(task: TaskRecord) -> bool:
-    return bool(task.control.get("cleanup_operation_id") or task.control.get("cleanup_state"))
-
-
-def has_cleanup_operation(cfg: RootConfig, task_id: str) -> bool:
-    return operation_exists(cfg, "cleanup", task_id)
 
 
 def reject_cleanup_blocked(cfg: RootConfig, task: TaskRecord, action: str) -> None:
@@ -176,7 +170,7 @@ def cancel(
     reservation_runtime_root: Path | None = None,
 ) -> TaskRecord:
     from ..agent.context import resolve_execution_context
-    from ..scheduler import cancel_task
+    from ..scheduling.offline_authority import cancel_task
 
     reservation_runtime_root = reservation_runtime_root or resolve_execution_context(cfg).reservation_root
     return cancel_task(
@@ -476,7 +470,7 @@ def _retry_superseded_attempt(cfg: RootConfig, task_id: str, requested_attempt_i
     reserved_generation: int | None = None
     is_committed = False
     try:
-        from ..scheduler import authority_locks
+        from ..runtime.authority_lock import authority_locks
 
         with authority_locks(cfg, initial):
             task = load_task(cfg, task_id)
@@ -632,7 +626,7 @@ def _retry_superseded_attempt(cfg: RootConfig, task_id: str, requested_attempt_i
     finally:
         if not is_committed and reserved_generation is not None:
             try:
-                from ..scheduler import authority_locks
+                from ..runtime.authority_lock import authority_locks
 
                 with authority_locks(cfg, initial):
                     try:
@@ -696,7 +690,8 @@ def retry(
         if group_selection is not None:
             raise ValueError("Group retry cannot supersede an active Attempt.")
         return _retry_superseded_attempt(cfg, task_id, supersede_attempt)
-    from ..scheduler import ConditionalMutationSkipped, authority_locks
+    from ..runtime.authority_lock import authority_locks
+    from ..scheduling.offline_authority import ConditionalMutationSkipped
 
     initial = load_task(cfg, task_id)
     if group_selection is not None:

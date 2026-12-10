@@ -162,7 +162,7 @@ def test_shutdown_before_first_request_does_not_construct_a_driver(tmp_path):
 
 def test_machine_worker_stop_closes_its_runtime_source_owner(tmp_path):
     from qqtools.plugins.qexp.agent.context import MachineRuntime
-    from qqtools.plugins.qexp.runtime.upgrade.machine import MachineUpgradeWorker
+    from qqtools.plugins.qexp.agent.upgrade_discovery import MachineUpgradeWorker
 
     runtime = MachineRuntime(tmp_path / "machine")
     owner = runtime.group_source_owner

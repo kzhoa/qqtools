@@ -6,7 +6,11 @@ from pathlib import Path
 import pytest
 
 from qqtools.plugins.qexp.agent.context import MachineRuntime, ProjectBinding
-from qqtools.plugins.qexp.agent.project_io_process import binding_signature, read_exit_code, read_process_manifest
+from qqtools.plugins.qexp.agent.project_io.supervision.process_watch import (
+    binding_signature,
+    read_exit_code,
+    read_process_manifest,
+)
 from qqtools.plugins.qexp.runtime.store import atomic_replace
 
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]

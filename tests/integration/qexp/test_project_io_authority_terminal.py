@@ -13,10 +13,16 @@ import pytest
 
 from qqtools.plugins.qexp import init_shared_root, submit
 from qqtools.plugins.qexp.agent.context import MachineRuntime
+from qqtools.plugins.qexp.agent.project_io import fence as project_io_fence_module
 from qqtools.plugins.qexp.agent.project_io import worker as project_io_worker_module
 from qqtools.plugins.qexp.agent.project_io.controller import ProjectIOController
 from qqtools.plugins.qexp.agent.project_io.executor import ProjectIOExecutor
+from qqtools.plugins.qexp.agent.project_io.handlers import authority_ops as project_io_authority_ops
 from qqtools.plugins.qexp.agent.project_io.protocol import ProjectIOProcess, authority_terminal_transition_digest
+from qqtools.plugins.qexp.agent.project_io.supervision.terminal_convergence import (
+    observe_project_io_terminal_state,
+    publish_project_io_terminal_transition,
+)
 from qqtools.plugins.qexp.agent.setup import initialize_machine
 from qqtools.plugins.qexp.commands.task import retry
 from qqtools.plugins.qexp.layout import shared_attempt_log_path
@@ -29,15 +35,9 @@ from qqtools.plugins.qexp.runtime.records import AttemptRecord
 from qqtools.plugins.qexp.runtime.resources.reservations import reservation_snapshot
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
 from qqtools.plugins.qexp.runtime.tasks import load_task, save_task
-from qqtools.plugins.qexp.scheduler import (
-    cancel_task,
-    claim_task,
-    expire_claim,
-    fail_attempt,
-    observe_project_io_terminal_state,
-    publish_project_io_terminal_transition,
-)
+from qqtools.plugins.qexp.scheduling.offline_authority import cancel_task, expire_claim, fail_attempt
 from tests.fixtures.qexp_legacy_ownership import persist_legacy_orphan
+from tests.helpers.qexp.scheduling import claim_task
 
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
 
@@ -661,7 +661,7 @@ def test_authority_terminal_publish_cross_epoch_worker_replay_survives_transient
     install_live_replay_process()
     with monkeypatch.context() as transient:
         transient.setattr(
-            project_io_worker_module,
+            project_io_authority_ops,
             "_authority_terminal_publish",
             lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("transient replay read failure")),
         )
@@ -1059,8 +1059,12 @@ def test_terminal_worker_delivers_once_including_replay_after_truth_commit(
         ["already_committed", "already_committed"] if has_committed_before_hook else ["committed", "already_committed"]
     ):
         with running.runtime.registry_guard(), running.runtime.binding_commit_guard(running.binding):
-            result = project_io_worker_module._authority_terminal_publish(
-                request, running.runtime.root, executor.paths, [False], **replay_options
+            result = project_io_authority_ops._authority_terminal_publish(
+                request,
+                running.runtime.root,
+                executor.paths,
+                project_io_fence_module.MutationFence(request, running.runtime.root, executor.paths),
+                **replay_options,
             )
         assert result["outcome"] == expected
     assert calls == [(running.task_id, "succeeded", webhook)]
@@ -1068,21 +1072,24 @@ def test_terminal_worker_delivers_once_including_replay_after_truth_commit(
     assert webhook not in json.dumps(result)
 
 
-@pytest.mark.parametrize("boundary", ["_prepare_mutation", "sync_task"], ids=["before_task", "after_task"])
+@pytest.mark.parametrize("boundary", ["_load_previous_task", "append_events"], ids=["before_task", "after_task"])
 def test_terminal_publication_epoch_fence_stops_nested_projection_writes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, boundary: str
 ) -> None:
+    from qqtools.plugins.qexp.runtime.observation import event_log as observation_event_log
+
     running = _running_attempt(tmp_path)
     parameters = _terminal_publish_parameters(running)
     revoked = False
     at_revocation = {}
-    original = getattr(observation_projection, boundary)
+    target_module = observation_projection if boundary == "_load_previous_task" else observation_event_log
+    original = getattr(target_module, boundary)
 
     def snapshot():
         return {
             str(path.relative_to(running.cfg.shared_root)): path.read_bytes()
             for path in running.cfg.shared_root.rglob("*")
-            if path.is_file() and path.suffix in {".json", ".sqlite3"}
+            if path.is_file() and path.suffix in {".json", ".jsonl", ".sqlite3"}
         }
 
     def revoke(*args, **kwargs):
@@ -1096,13 +1103,13 @@ def test_terminal_publication_epoch_fence_stops_nested_projection_writes(
             raise RuntimeError("executor epoch revoked")
 
     with monkeypatch.context() as mutation:
-        mutation.setattr(observation_projection, boundary, revoke)
+        mutation.setattr(target_module, boundary, revoke)
         with pytest.raises(RuntimeError, match="executor epoch revoked"):
             publish_project_io_terminal_transition(running.cfg, **parameters, mutation_fence=fence)
     assert revoked
     assert snapshot() == at_revocation
     assert load_task(running.cfg, running.task_id).state["projection"] == (
-        "running" if boundary == "_prepare_mutation" else "succeeded"
+        "running" if boundary == "_load_previous_task" else "succeeded"
     )
     replay = publish_project_io_terminal_transition(running.cfg, **parameters, mutation_fence=lambda: None)
     assert replay["outcome"] in {"committed", "already_committed"}

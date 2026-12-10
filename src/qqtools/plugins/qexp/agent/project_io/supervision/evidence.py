@@ -14,7 +14,7 @@ from ....runtime.records import validate_identifier
 from ....runtime.store import read_json_limited
 from ...context import ProjectBinding
 from ...process_reservation_recovery import registration_reservation
-from ...project_io_process import PROCESS_IDENTITY_FIELDS
+from .process_watch import PROCESS_IDENTITY_FIELDS
 
 SOURCE_ERRORS = (OSError, RuntimeError, ValueError, TypeError, KeyError)
 

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from ..runtime.placement import task_machine_matches as task_machine_matches
 from ..runtime.records import TaskRecord, normalize_group_record
 
 
@@ -25,14 +26,3 @@ def group_worker_allows(group: dict[str, Any], task: TaskRecord, machine: str) -
     if not worker or worker["state"] != "active":
         return False
     return task_machine_matches(task, machine)
-
-
-def task_machine_matches(task: TaskRecord, machine: str) -> bool:
-    """Return whether placement policy permits this machine for a task."""
-    is_home_machine = task.placement_policy["home_machine"] == machine
-    if task.placement_runtime["queue_scope"] == "home":
-        return is_home_machine
-    if is_home_machine:
-        return True
-    fallback = task.placement_policy["fallback_constraint"]
-    return fallback == "group" or machine in fallback

@@ -14,7 +14,8 @@ from qqtools.plugins.qexp.runtime.operation_store import locate_operation_path
 from qqtools.plugins.qexp.runtime.paths import group_path, task_path
 from qqtools.plugins.qexp.runtime.store import read_json
 from qqtools.plugins.qexp.runtime.tasks import load_task
-from qqtools.plugins.qexp.scheduler import authorize_launch, cancel_task, claim_task, fail_attempt
+from qqtools.plugins.qexp.scheduling.offline_authority import cancel_task, fail_attempt
+from tests.helpers.qexp.scheduling import authorize_launch, claim_task
 from tests.helpers.qexp_discovery import discover_group as discover
 from tests.helpers.qexp_discovery import isolated_group
 
@@ -340,7 +341,7 @@ def test_existing_bound_removal_adopts_fresh_census_instead_of_old_empty_blocker
 
 
 def test_partial_terminal_transition_is_settled_before_removal_completes(tmp_path, monkeypatch):
-    from qqtools.plugins.qexp import lifecycle
+    from qqtools.plugins.qexp.runtime import terminal_commit as lifecycle
 
     cfg = isolated_group(tmp_path, tail=0)
     task = submit(cfg, ["true"], group="experiment")
@@ -363,7 +364,7 @@ def test_partial_terminal_transition_is_settled_before_removal_completes(tmp_pat
 
 
 def test_termination_effect_before_operation_progress_is_recovered(tmp_path, monkeypatch):
-    from qqtools.plugins.qexp.commands import worker_removal
+    from qqtools.plugins.qexp.runtime import worker_removal
 
     cfg = isolated_group(tmp_path, tail=0)
     task = submit(cfg, ["true"], group="experiment")
@@ -424,18 +425,18 @@ def test_group_snapshot_keeps_discovery_receipts_in_operation_only(tmp_path):
 
 
 def test_cancelled_unmaterialized_claim_does_not_block_removal(tmp_path, monkeypatch):
-    from qqtools.plugins.qexp import scheduler
+    from tests.helpers.qexp import scheduling as test_scheduling
 
     cfg = isolated_group(tmp_path, tail=0)
     task = submit(cfg, ["true"], group="experiment")
-    original = scheduler.save_task
+    original = test_scheduling.save_task
 
     def uncertain(*args, **kwargs):
         original(*args, **kwargs)
         raise OSError("claim Task saved before Attempt")
 
     with monkeypatch.context() as patch:
-        patch.setattr(scheduler, "save_task", uncertain)
+        patch.setattr(test_scheduling, "save_task", uncertain)
         with pytest.raises(OSError, match="before Attempt"):
             claim_task(cfg, task.task_id, [0])
     cancel_task(cfg, task.task_id)
@@ -468,7 +469,7 @@ def test_sensitive_round_robin_survives_sorted_json_persistence(tmp_path, monkey
 
 
 def test_archive_retry_does_not_reopen_committed_removal_for_later_task_retry(tmp_path, monkeypatch):
-    from qqtools.plugins.qexp.commands import worker_removal
+    from qqtools.plugins.qexp.runtime import worker_removal
 
     cfg = isolated_group(tmp_path, tail=0)
     task = submit(cfg, ["true"], group="experiment")
@@ -527,7 +528,7 @@ def test_repeat_remove_returns_addressed_operation_without_replacing_latest_snap
 
 
 def test_progress_only_removal_steps_do_not_refresh_group_ready_projection(tmp_path, monkeypatch):
-    from qqtools.plugins.qexp.commands import worker_removal
+    from qqtools.plugins.qexp.runtime import worker_removal
 
     cfg = isolated_group(tmp_path, tail=0)
     task = submit(cfg, ["true"], group="experiment")
@@ -548,7 +549,7 @@ def test_progress_only_removal_steps_do_not_refresh_group_ready_projection(tmp_p
 
 @pytest.mark.parametrize("cut", ["draining", "removing"])
 def test_interrupted_projection_is_repaired_before_operation_retires(tmp_path, monkeypatch, cut):
-    from qqtools.plugins.qexp.commands import worker_removal
+    from qqtools.plugins.qexp.runtime import worker_removal
 
     cfg = isolated_group(tmp_path, tail=0)
     discover(cfg)
@@ -588,7 +589,7 @@ def test_interrupted_projection_is_repaired_before_operation_retires(tmp_path, m
 
 @pytest.mark.parametrize("cancel_before_replay", [False, True])
 def test_real_ready_route_recovers_after_interrupted_drain(tmp_path, monkeypatch, cancel_before_replay):
-    from qqtools.plugins.qexp.commands import worker_removal
+    from qqtools.plugins.qexp.runtime import worker_removal
     from qqtools.plugins.qexp.runtime.ready.routes import allocator_path
 
     cfg = isolated_group(tmp_path, tail=0)

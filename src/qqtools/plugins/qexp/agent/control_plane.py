@@ -11,9 +11,6 @@ from contextlib import contextmanager
 from datetime import datetime
 from typing import Any, Callable, Mapping
 
-from ..authority import AuthoritySupervisor
-from ..authority import AuthoritySupervisor as _AuthoritySupervisor
-from ..config_types import RootConfig
 from ..gpu_policy import (
     GpuDiscovery,
     GpuPolicyView,
@@ -23,25 +20,17 @@ from ..gpu_policy import (
     persist_gpu_policy_observation,
     resolve_gpu_policy,
 )
-from ..lease import load_lease_policy
-from ..runtime.authority_scan import EvidenceScan, is_path_present
-from ..runtime.local_exit_reconciliation import LocalExitReconciler
-from ..runtime.paths import local_paths
 from ..runtime.records import utc_now
 from ..runtime.resources.reservations import reservation_snapshot
-from ..runtime.responsibility_completion import COMPLETION_FILE
 from ..runtime.store import atomic_replace
 from ..runtime.work_budget import RuntimeDiagnostics, activate_diagnostics, diagnostic_increment
-from . import helpers as _helpers
 from .context import MachineRuntime, ProjectBinding
 from .control_plane_health import ControlPlaneHealth
 from .deadlines import advance_deadline
 from .helpers import _read_pid
 from .project_io.controller import ProjectIOController
-from .recovery_capture import recovery_owner
 from .scheduler_diagnostics import MAX_AUTOMATIC_RETIREMENTS, SchedulerDiagnosticStore
 
-STARTUP_AUTHORITY_POLL_SECONDS = 1.0
 _MIN_MACHINE_SNAPSHOT_INTERVAL_SECONDS = 1.0
 _INITIAL_CONTROL_PLANE_BINDINGS = 64
 _SCHEDULER_DIAGNOSTIC_READ_LIMIT = 32
@@ -116,12 +105,7 @@ class _MachineControlPlane:
         self._scheduler_diagnostics = SchedulerDiagnosticStore(self._runtime.root)
         self._registry_revision: int | None = None
         self._stop_event = threading.Event()
-        self._supervisors: dict[str, AuthoritySupervisor] = {}
-        self._supervisor_generations: dict[str, str | None] = {}
-        self._eligibility_scans: dict[tuple[str, str], EvidenceScan] = {}
-        self._outage_supervisors: dict[str, LocalExitReconciler] = {}
         self._next_authority_project: str | None = None
-        self._project_service_times: dict[tuple[str, str | None], tuple[float, float]] = {}
         self._authority_snapshot: dict[str, Any] | None = None
         self._heartbeat_snapshot: dict[str, Any] | None = None
         self._heartbeat_cycle_count = 0
@@ -166,22 +150,6 @@ class _MachineControlPlane:
             thread.join(timeout=remaining)
 
         cleanup_error: Exception | None = None
-        for supervisor in self._supervisors.values():
-            try:
-                supervisor.close()
-            except Exception as exc:
-                cleanup_error = cleanup_error or exc
-        for scan in self._eligibility_scans.values():
-            try:
-                scan.close()
-            except Exception as exc:
-                cleanup_error = cleanup_error or exc
-        for supervisor in self._outage_supervisors.values():
-            try:
-                supervisor.close()
-            except Exception as exc:
-                cleanup_error = cleanup_error or exc
-
         authority_thread_alive = self._authority_thread.is_alive()
         heartbeat_thread_alive = self._heartbeat_thread.is_alive()
         if authority_thread_alive or heartbeat_thread_alive:
@@ -207,28 +175,6 @@ class _MachineControlPlane:
         # each project's turn, so it cannot delay selection of all projects.
         return self._runtime.working_set.resident_bindings()
 
-    def _has_local_evidence(self, binding: ProjectBinding, cfg: RootConfig, names: tuple[str, ...]) -> bool:
-        for name in names:
-            key = (binding.project_id, name)
-            scan = self._eligibility_scans.get(key)
-            if scan is None:
-                scan = EvidenceScan(local_paths(cfg.runtime_root)[name], directories=name == "termination_decisions")
-                self._eligibility_scans[key] = scan
-            batch = scan.take(1)
-            if batch.paths or not batch.is_complete:
-                return True
-        return False
-
-    def _has_local_process(self, binding: ProjectBinding, cfg: RootConfig) -> bool:
-        return self._has_local_evidence(binding, cfg, ("processes",))
-
-    def _has_local_convergence_evidence(self, binding: ProjectBinding, cfg: RootConfig) -> bool:
-        return self._has_local_evidence(
-            binding,
-            cfg,
-            ("registrations", "observations", "launch_intents", "termination_decisions"),
-        )
-
     def _ordered_authority_bindings(self, bindings: list[ProjectBinding]) -> list[ProjectBinding]:
         """Rotate the leading project without treating order as write eligibility.
 
@@ -248,267 +194,9 @@ class _MachineControlPlane:
         return ordered
 
     def _run_authority_cycle(self) -> float:
-        if isinstance(getattr(self._runtime, "project_io_controller", None), ProjectIOController):
-            return self._run_isolated_authority_cycle()
-        started = time.monotonic()
-        self._authority_cycle_count += 1
-        sample: dict[str, Any] = {
-            "protocol_version": 1,
-            "diagnostic_only": True,
-            "instance_id": self._instance_id,
-            "sequence": self._authority_cycle_count,
-            "observation_status": "completed",
-            "project_count": None,
-            "phase_seconds": {},
-            "projects": [],
-            "schedule": None,
-        }
-        authority_interval = self._loop_interval
-        with _measure_authority_phase(sample, "reservation_before"):
-            reserved_before = self._reserved_gpu_ids()
-        try:
-            with _measure_authority_phase(sample, "registry"):
-                bindings = self._ordered_authority_bindings(self._supervised_bindings())
-        except (OSError, RuntimeError, ValueError) as exc:
-            self._runtime.authority_ready_generations.clear()
-            for supervisor in self._supervisors.values():
-                supervisor.cancel_pending_control()
-            sample["observation_status"] = "registry_unavailable"
-            sample["error_type"] = type(exc).__name__
-            self._finish_authority_sample(sample, started, authority_interval)
-            return authority_interval
-        sample["project_count"] = len(bindings)
-        supervised_ids = {binding.project_id for binding in bindings}
-        generations = {(binding.project_id, binding.registration_generation) for binding in bindings}
-        self._project_service_times = {
-            key: value for key, value in self._project_service_times.items() if key in generations
-        }
-        for project_id in set(self._supervisors) - supervised_ids:
-            self._supervisors.pop(project_id).close()
-            self._supervisor_generations.pop(project_id, None)
-            self._runtime.authority_ready_generations.pop(project_id, None)
-        for key in list(self._eligibility_scans):
-            if key[0] not in supervised_ids:
-                self._eligibility_scans.pop(key).close()
-        for project_id in set(self._outage_supervisors) - supervised_ids:
-            self._outage_supervisors.pop(project_id).close()
-        for binding in bindings[:16]:
-            authority_turn = self._runtime.working_set.begin_turn(binding, "authority")
-            project_started = time.monotonic()
-            eligibility_diagnostics = RuntimeDiagnostics()
-            service_key = (binding.project_id, binding.registration_generation)
-            previous_service = self._project_service_times.get(service_key)
-            service_gap = None if previous_service is None else max(0.0, project_started - previous_service[0])
-            maximum_gap = 0.0 if previous_service is None else max(previous_service[1], service_gap)
-            self._project_service_times[service_key] = (project_started, maximum_gap)
-            project_sample: dict[str, Any] = {
-                "project_id": binding.project_id,
-                "registration_generation": binding.registration_generation,
-                "service_gap_seconds": service_gap,
-                "maximum_service_gap_seconds": maximum_gap,
-                "observation_status": "not_ticked",
-                "phase_seconds": {},
-                "eligibility_inventory_checks": 0,
-            }
-            supervisor: AuthoritySupervisor | None = None
-            explicit_quiescent = False
-            try:
-                with _measure_authority_phase(project_sample, "registration_status"):
-                    registration_status = self._runtime.registration_status(binding)
-                if registration_status["state"] in {"superseded", "retired"}:
-                    project_sample["observation_status"] = registration_status["state"]
-                    old_supervisor = self._supervisors.pop(binding.project_id, None)
-                    if old_supervisor is not None:
-                        old_supervisor.close()
-                    self._supervisor_generations.pop(binding.project_id, None)
-                    self._runtime.authority_ready_generations.pop(binding.project_id, None)
-                    continue
-                with _measure_authority_phase(project_sample, "configuration"):
-                    cfg = _helpers._binding_config(self._runtime, binding)
-                    # Idle supervisors may cache an older policy. Schedule from
-                    # current shared policy before any guard shortens eligibility.
-                    try:
-                        policy = load_lease_policy(cfg)
-                    except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError):
-                        # Cadence discovery must not bypass cached-policy local recovery.
-                        policy = None
-                    if policy is not None:
-                        authority_interval = min(
-                            authority_interval, policy.renew_interval_seconds, policy.ttl_seconds / 4
-                        )
-                has_capture = is_path_present(cfg.runtime_root / COMPLETION_FILE)
-                if (
-                    not binding.enabled
-                    and not has_capture
-                    and not self._has_local_process(binding, cfg)
-                    and not self._has_local_convergence_evidence(binding, cfg)
-                ):
-                    reservations = reservation_snapshot(self._runtime.root).reservations
-                    has_reservation = any(
-                        not isinstance(item, dict)
-                        or (
-                            item.get("project_id") == binding.project_id
-                            and item.get("state") in ("active", "provisional")
-                        )
-                        for item in reservations
-                    )
-                    previous_supervisor = self._supervisors.pop(binding.project_id, None)
-                    if previous_supervisor is not None:
-                        previous_supervisor.close()
-                    self._supervisor_generations.pop(binding.project_id, None)
-                    for key in [key for key in self._eligibility_scans if key[0] == binding.project_id]:
-                        self._eligibility_scans.pop(key).close()
-                    project_sample["observation_status"] = "disabled_no_local_process"
-                    explicit_quiescent = not has_reservation
-                    continue
-                with (
-                    _measure_authority_phase(project_sample, "eligibility"),
-                    activate_diagnostics(eligibility_diagnostics),
-                ):
-                    is_eligible = self._runtime.binding_write_eligible(binding, renew=True)
-                # An eligible binding is supervised regardless of local inventory.
-                # Do not enumerate that inventory merely to discard the answer.
-                if not is_eligible:
-                    with _measure_authority_phase(project_sample, "eligibility_inventory"):
-                        project_sample["eligibility_inventory_checks"] = 1
-                        has_local_process = has_capture or self._has_local_process(binding, cfg)
-                        can_reactivate_idle = False
-                        if not has_local_process and registration_status["state"] == "expired":
-                            can_reactivate_idle = not self._has_local_convergence_evidence(binding, cfg)
-                    if not has_local_process and not can_reactivate_idle:
-                        project_sample["observation_status"] = "ineligible_no_local_process"
-                        self._reconcile_local_exits(binding, project_sample)
-                        continue
-                supervisor = self._supervisors.get(binding.project_id)
-                if supervisor is not None and self._supervisor_generations.get(binding.project_id) != (
-                    binding.registration_generation
-                ):
-                    self._supervisors.pop(binding.project_id).close()
-                    self._runtime.authority_ready_generations.pop(binding.project_id, None)
-                    self._supervisor_generations.pop(binding.project_id, None)
-                    supervisor = None
-                if supervisor is None:
-                    with _measure_authority_phase(project_sample, "startup_recovery"):
-                        supervisor = _AuthoritySupervisor(
-                            cfg,
-                            reservation_runtime_root=self._runtime.root,
-                            work_limit=256,
-                            recovery_owner=recovery_owner(self._runtime, binding),
-                        )
-                        supervisor.recover_startup()
-                    self._supervisors[binding.project_id] = supervisor
-                    self._supervisor_generations[binding.project_id] = binding.registration_generation
-                if not is_eligible:
-                    with (
-                        _measure_authority_phase(project_sample, "reactivation"),
-                        activate_diagnostics(eligibility_diagnostics),
-                    ):
-                        reactivated = self._runtime.reactivate_binding(binding)
-                    if not reactivated:
-                        project_sample["observation_status"] = "reactivation_unavailable"
-                        self._reconcile_local_exits(binding, project_sample)
-                        continue
-                with _measure_authority_phase(project_sample, "tick"):
-                    project_sample["step_limit"] = supervisor.work_limit
-                    supervisor.tick()
-                    project_sample["work"] = supervisor.work_snapshot
-                    if supervisor.work_snapshot.get("startup_complete"):
-                        supervisor.work_limit = 64
-                        previous = self._runtime.authority_ready_generations.get(binding.project_id)
-                        self._runtime.authority_ready_generations[binding.project_id] = binding.registration_generation
-                        if previous != binding.registration_generation and self._scheduler_wakeup is not None:
-                            self._scheduler_wakeup.set()
-                    else:
-                        self._runtime.authority_ready_generations.pop(binding.project_id, None)
-                        if supervisor.work_snapshot.get("discovery_mode") == "primary":
-                            authority_interval = min(authority_interval, STARTUP_AUTHORITY_POLL_SECONDS)
-                recovered_outage = self._outage_supervisors.pop(binding.project_id, None)
-                if recovered_outage is not None:
-                    recovered_outage.close()
-                authority_interval = min(authority_interval, supervisor.renewal_interval_seconds)
-                # tick() may handle a storage error internally. Returning is an
-                # observation, not evidence that this project's authority is healthy.
-                project_sample["observation_status"] = "tick_returned"
-            except OSError as exc:
-                project_sample["observation_status"] = "storage_error"
-                project_sample["error_type"] = type(exc).__name__
-                self._reconcile_local_exits(binding, project_sample)
-            except (RuntimeError, ValueError) as exc:
-                project_sample["observation_status"] = "runtime_error"
-                project_sample["error_type"] = type(exc).__name__
-            finally:
-                if project_sample["observation_status"] != "tick_returned":
-                    self._runtime.authority_ready_generations.pop(binding.project_id, None)
-                    pending_supervisor = self._supervisors.get(binding.project_id)
-                    if pending_supervisor is not None:
-                        pending_supervisor.cancel_pending_control()
-                quiescent = explicit_quiescent
-                if project_sample["observation_status"] == "tick_returned" and supervisor is not None:
-                    work = supervisor.work_snapshot
-                    lanes = work.get("lanes")
-                    no_failures = (
-                        work.get("discovery_error") is None
-                        and work.get("responsibility_discovery_failures") == 0
-                        and work.get("active_failures") == 0
-                        and work.get("cleanup_failures") == 0
-                        and isinstance(lanes, dict)
-                        and all(
-                            isinstance(lane, dict)
-                            and lane.get("failures") == 0
-                            and lane.get("oldest_failed_work_age_seconds") is None
-                            for lane in lanes.values()
-                        )
-                    )
-                    try:
-                        reservations = reservation_snapshot(self._runtime.root).reservations
-                        has_reservation = any(
-                            not isinstance(item, dict)
-                            or (
-                                item.get("project_id") == binding.project_id
-                                and item.get("state") in ("active", "provisional")
-                            )
-                            for item in reservations
-                        )
-                        cfg = _helpers._binding_config(self._runtime, binding)
-                        no_local_evidence = self._local_evidence_quiescent(
-                            binding,
-                            cfg,
-                            (
-                                "processes",
-                                "registrations",
-                                "observations",
-                                "launch_intents",
-                                "wrappers",
-                                "termination_decisions",
-                            ),
-                        )
-                        quiescent = bool(
-                            work.get("startup_complete") is True
-                            and work.get("active_cache_size") == 0
-                            and work.get("pending_control_attempt") is None
-                            and work.get("termination_backlog") == 0
-                            and work.get("active_admission_deferred") == 0
-                            and no_failures
-                            and not has_reservation
-                            and no_local_evidence
-                        )
-                    except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError):
-                        quiescent = False
-                self._runtime.working_set.acknowledge(authority_turn, quiescent=quiescent)
-                project_sample["eligibility_operations"] = eligibility_diagnostics.snapshot()
-                project_sample["work_seconds"] = max(0.0, time.monotonic() - project_started)
-                sample["projects"].append(project_sample)
-        with _measure_authority_phase(sample, "reservation_after"):
-            reserved_after = self._reserved_gpu_ids()
-        if (
-            reserved_before is not None
-            and reserved_after is not None
-            and reserved_after < reserved_before
-            and self._scheduler_wakeup is not None
-        ):
-            self._scheduler_wakeup.set()
-        self._finish_authority_sample(sample, started, authority_interval)
-        return authority_interval
+        if not isinstance(getattr(self._runtime, "project_io_controller", None), ProjectIOController):
+            raise RuntimeError("isolated authority cycle requires runtime.project_io_controller (ProjectIOController).")
+        return self._run_isolated_authority_cycle()
 
     def _run_isolated_authority_cycle(self) -> float:
         """Record local control-plane state while dispatch owns Project I/O."""
@@ -550,36 +238,6 @@ class _MachineControlPlane:
             )
         self._finish_authority_sample(sample, started, self._loop_interval)
         return self._loop_interval
-
-    def _reconcile_local_exits(self, binding: Any, project_sample: dict[str, Any]) -> None:
-        """Free verified finished local capacity without granting shared write eligibility."""
-        try:
-            with _measure_authority_phase(project_sample, "local_exit_reconciliation"):
-                local_reconciler = self._outage_supervisors.get(binding.project_id)
-                if local_reconciler is None:
-                    local_reconciler = LocalExitReconciler(
-                        self._runtime.project_paths(binding.project_id)["root"],
-                        reservation_runtime_root=self._runtime.root,
-                        project_id=binding.project_id,
-                    )
-                    self._outage_supervisors[binding.project_id] = local_reconciler
-                local_reconciler.reconcile(limit=8)
-            project_sample["local_reconciliation"] = "returned"
-        except (OSError, RuntimeError, ValueError) as local_exc:
-            project_sample["local_reconciliation"] = "unavailable"
-            project_sample["local_error_type"] = type(local_exc).__name__
-
-    def _local_evidence_quiescent(self, binding: ProjectBinding, cfg: RootConfig, names: tuple[str, ...]) -> bool:
-        """Prove all selected local evidence lanes reached an empty EOF."""
-        for name in names:
-            scan = EvidenceScan(local_paths(cfg.runtime_root)[name], directories=name == "termination_decisions")
-            try:
-                page = scan.take(1)
-                if page.paths or not page.is_complete:
-                    return False
-            finally:
-                scan.close()
-        return True
 
     def _finish_authority_sample(self, sample: dict[str, Any], started: float, interval: float) -> None:
         sample["sampled_at"] = utc_now()
@@ -947,17 +605,6 @@ class _MachineControlPlane:
             self._health.record_diagnostic_coverage_loss("authority_snapshot")
         else:
             self._health.record_diagnostic_coverage_recovery("authority_snapshot")
-
-    def _reserved_gpu_ids(self) -> set[int] | None:
-        """Read occupancy without allowing a transient storage error to stop supervision."""
-        try:
-            return {
-                gpu_id
-                for item in reservation_snapshot(self._runtime.root).reservations
-                for gpu_id in item.get("gpu_ids", [])
-            }
-        except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError):
-            return None
 
     def _gpu_policy_view(self, reserved_gpu_ids: set[int]) -> GpuPolicyView:
         """Resolve current policy without holding reservation or shared-project locks."""

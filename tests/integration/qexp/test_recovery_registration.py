@@ -42,7 +42,7 @@ def test_preparation_preserves_authority_and_retry_does_not_republish(registered
     assert stored["version"] == 1
     assert stored["recovery_prepared"] is True
     assert runtime.registration_status(binding)["write_eligible"]
-    assert read_json(cfg.shared_root / "schema/version.json")["schema"]["required_capabilities"] == []
+    assert read_json(cfg.shared_root / "schema/version.json")["schema"]["required_capabilities"] == ["task-events-v1"]
 
     def unexpected_write(*args, **kwargs):
         pytest.fail("already prepared registration must not be republished")

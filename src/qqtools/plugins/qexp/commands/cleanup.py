@@ -8,9 +8,9 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from ..agent.context import cleanup_capture_roots
 from ..config_types import RootConfig
 from ..runtime.cleanup_maintenance import (
-    _cleanup_capture_roots,
     _cleanup_known_attempt,
     _dependency_references,
     _finalize_cleanup_operation,
@@ -309,7 +309,7 @@ def reconcile_cleanup_operations(
     # Active-operation enumeration writes a local cursor before yielding. Protect
     # that write too, and validate the binding before a stale caller recreates it.
     with cleanup_runtime_guard(cfg.runtime_root):
-        capture_roots = _cleanup_capture_roots(cfg, reservation_runtime_root)
+        capture_roots = cleanup_capture_roots(cfg, reservation_runtime_root)
         return _reconcile_cleanup_operations(
             cfg,
             capture_roots,

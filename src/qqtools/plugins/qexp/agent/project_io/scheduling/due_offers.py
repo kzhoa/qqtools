@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Collection, Iterator, Mapping
 from typing import TYPE_CHECKING, Any
 
-from ..identity import ValidationIdentity
+from ..protocol import ValidationIdentity
 from .rotation import BindingRotation
 
 if TYPE_CHECKING:

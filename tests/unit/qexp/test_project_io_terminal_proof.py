@@ -4,7 +4,7 @@ from dataclasses import FrozenInstanceError, fields
 
 import pytest
 
-from qqtools.plugins.qexp.agent.project_io_terminal_proof import (
+from qqtools.plugins.qexp.agent.project_io.supervision.terminal_convergence import (
     TerminalObservationProof,
     TerminalPublicationProof,
     TerminationObservationProof,

@@ -11,12 +11,12 @@ import pytest
 from qqtools.plugins.qexp import init_shared_root
 from qqtools.plugins.qexp.agent.context import MachineRuntime
 from qqtools.plugins.qexp.agent.idle_exit import can_exit_when_idle
+from qqtools.plugins.qexp.agent.recovery_admission import fence_recovery_admission
 from qqtools.plugins.qexp.agent.recovery_capture import RecoveryCapture
 from qqtools.plugins.qexp.agent.setup import initialize_machine
 from qqtools.plugins.qexp.runtime import responsibility_completion as completion
 from qqtools.plugins.qexp.runtime import responsibility_process_capture as processes
 from qqtools.plugins.qexp.runtime.paths import local_paths
-from qqtools.plugins.qexp.runtime.recovery_admission import fence_recovery_admission
 from qqtools.plugins.qexp.runtime.responsibility import responsibility_root
 from qqtools.plugins.qexp.runtime.responsibility_capture import (
     CAPTURE_FILE,

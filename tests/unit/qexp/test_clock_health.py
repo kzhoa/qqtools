@@ -1,6 +1,7 @@
 import pytest
 
-from qqtools.plugins.qexp.lease import LeasePolicy, chrony_health, decode_lease_policy
+from qqtools.plugins.qexp.infrastructure.clock import chrony_health
+from qqtools.plugins.qexp.runtime.lease import LeasePolicy, decode_lease_policy
 
 
 def test_chrony_health_rejects_large_offset() -> None:

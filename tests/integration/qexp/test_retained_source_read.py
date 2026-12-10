@@ -177,13 +177,13 @@ def test_actual_source_worker_reads_without_machine_guards_or_target_writes(tmp_
         }
         if change == "common_admission":
             from qqtools.plugins.qexp import layout
-            from qqtools.plugins.qexp.agent.project_io import worker
+            from qqtools.plugins.qexp.agent.project_io.handlers import upgrade_ops
 
             def forbidden(*_args, **_kwargs):
                 pytest.fail("local coordinator performed shared/source work inline")
 
             monkeypatch.setattr(layout, "load_root_config", forbidden)
-            monkeypatch.setattr(worker, "_legacy_capture_read", forbidden)
+            monkeypatch.setattr(upgrade_ops, "_legacy_capture_read", forbidden)
             controller = ProjectIOController(runtime, executor)
             deadline = time.monotonic() + 5
             completed = {}

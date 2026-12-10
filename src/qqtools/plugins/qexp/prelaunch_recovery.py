@@ -17,11 +17,12 @@ from .agent.bindings import decode_registry
 from .agent.context import _effective_runtime_id
 from .agent.identity import decode_identity_record
 from .config_types import RootConfig
-from .lease import ClockObservation, LeasePolicy, _boot_id, clock_capability, decode_lease_policy, reclaim_allowed_at
+from .infrastructure.clock import ClockObservation, _boot_id, reclaim_allowed_at
 from .runtime.authority_lock import authority_locks
 from .runtime.claims import archive_claim
 from .runtime.durable_ownership import OwnershipTransitionConflict, _checked_receipt
 from .runtime.group_discovery.changes import record_task_change
+from .runtime.lease import LeasePolicy, clock_capability, decode_lease_policy
 from .runtime.locks import exclusive, machine_lock, schema_writer_lock
 from .runtime.paths import attempt_path, local_paths, machine_registration_path, shared_paths, task_path
 from .runtime.ready import commit_ready_publication, prepare_ready_transition, retire_previous_ready_generation

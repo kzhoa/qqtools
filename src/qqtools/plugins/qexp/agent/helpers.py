@@ -491,11 +491,11 @@ def _recover_starting_reservations(
 ) -> dict[str, list[str]]:
     """Recover starting Attempts from exact active-reservation identities."""
     from ..executor import append_launch_failure_diagnostic, launch_failure_handle, launch_failure_reason
-    from ..scheduler import fail_attempt
+    from ..scheduling.offline_authority import fail_attempt
 
     resume_fn = globals().get("resume_starting_attempt")
     if resume_fn is None:
-        from ..scheduler import resume_starting_attempt as resume_fn
+        from ..scheduling.offline_authority import resume_starting_attempt as resume_fn
 
     launched: dict[str, list[str]] = {}
     with diagnostic_span("recovery.starting_attempts"):
@@ -570,7 +570,7 @@ def _recover_starting_reservations(
 
 def __getattr__(name: str) -> Any:
     if name == "resume_starting_attempt":
-        from ..scheduler import resume_starting_attempt
+        from ..scheduling.offline_authority import resume_starting_attempt
 
         return resume_starting_attempt
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

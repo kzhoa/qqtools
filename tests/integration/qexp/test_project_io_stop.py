@@ -9,7 +9,7 @@ import pytest
 from qqtools.plugins.qexp import init_shared_root
 from qqtools.plugins.qexp.agent.context import MachineRuntime
 from qqtools.plugins.qexp.agent.project_io.executor import ProjectIOExecutor
-from qqtools.plugins.qexp.agent.project_io_stop import publish_project_stop_snapshots
+from qqtools.plugins.qexp.agent.project_io.supervision.lease_and_running import publish_project_stop_snapshots
 from qqtools.plugins.qexp.agent.setup import initialize_machine
 from qqtools.plugins.qexp.layout import machine_state_path
 from qqtools.plugins.qexp.runtime.store import read_json

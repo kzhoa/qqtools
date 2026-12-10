@@ -109,24 +109,22 @@ count, sanitized failure evidence, and lifecycle state. Descriptor records are
 bounded to 64 KiB. Missing or untrusted identity is unknown work requiring
 scoped reconstruction; it never means complete.
 
-The JSON identity index, active or retired descriptor, and immutable queue-slot
-record are authoritative recovery evidence. `queue-index.sqlite3` is a derived,
-ordered index of active queue slots only. It is protected by the maintenance
-outbox lock, uses full synchronous commits, and may be reconstructed in bounded
-steps from JSON queue slots and active descriptors. Corrupt SQLite state is an
-explicit recovery condition; it does not authorize a history scan or an empty
-queue result. Queue metadata persists rotation, the remaining entries in the
-current cycle, and the earliest delayed due time, so retired history does not
-increase selection cost.
+The JSON identity index, active or retired descriptor, immutable queue-slot
+record, and `queue.json` active-slot table are authoritative recovery evidence.
+`queue.json` is protected by the maintenance outbox lock, tracks `next_position`,
+`revision`, `selection_revision`, active slot mappings, rotation cursor,
+remaining cycle entries, and earliest delayed due time, and may be reconstructed
+from immutable JSON queue slots and active descriptors if absent. Every enqueue,
+state/due-time update, and retirement advances `selection_revision`, allowing
+process-local `select_due_work` polling to skip redundant reads when idle or
+delayed. Legacy `queue-index.sqlite3` files are retired under the outbox lock
+during L2 upgrade.
 
-Descriptor preparation atomically allocates its queue position and provisional
-derived slot, writes immutable JSON reconstruction evidence, confirms the
-derived slot, writes the active descriptor, and publishes its identity index
-before the authoritative mutation. A retry after any interrupted preparation
-reattaches to that exact identity and queue position; it does not allocate a
-duplicate slot. If the derived database is missing, preparation advances at
-most 64 authoritative reconstruction entries and refuses a new allocation until
-that bounded reconstruction is complete.
+Descriptor preparation writes immutable JSON slot evidence first, commits the
+active-slot allocation in `queue.json`, writes the active descriptor, and
+publishes its identity index before the authoritative mutation. A retry after
+any interrupted preparation reattaches to that exact identity and queue
+position; it does not allocate a duplicate slot.
 A prepared descriptor is not executable until the matching truth mutation is
 provable. After truth commits, activation publishes a recoverable Project wake
 transaction before advancing the descriptor revision. Its bounded reason is

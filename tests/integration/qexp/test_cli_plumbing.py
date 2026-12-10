@@ -22,8 +22,8 @@ from qqtools.plugins.qexp.cli.parser import build_parser
 from qqtools.plugins.qexp.commands import plumbing as plumbing_commands
 from qqtools.plugins.qexp.commands.group import create_group
 from qqtools.plugins.qexp.gpu_policy import GpuDiscovery, set_gpu_policy
+from qqtools.plugins.qexp.infrastructure.clock import ClockObservation
 from qqtools.plugins.qexp.layout import load_root_config, project_id, shared_attempt_log_path
-from qqtools.plugins.qexp.lease import ClockObservation
 from qqtools.plugins.qexp.runtime.observation.projection import inspect_observation, observation_path
 from qqtools.plugins.qexp.runtime.observation.tree import IndexTree
 from qqtools.plugins.qexp.runtime.paths import attempt_path, local_paths, machine_registration_path, shared_paths

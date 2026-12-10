@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Iterable, Iterator
 
 from .paths import lock_path, shared_paths
-from .project_format import PROJECT_FORMAT_VERSION
+from .project_format import PROJECT_FORMAT_VERSION, is_supported_required_capabilities
 from .store import read_json
 from .work_budget import diagnostic_span
 from .worker_lock_wait import acquire_observed_lock
@@ -32,7 +32,7 @@ def is_schema_narrow_protocol_active(cfg: object) -> bool:
         return False
     return (
         schema.get("version") == PROJECT_FORMAT_VERSION
-        and schema.get("required_capabilities", []) == []
+        and is_supported_required_capabilities(schema.get("required_capabilities", []))
         and state.get("schema_version") == 1
         and state.get("required_capability") == GROUP_READY_MEMBERS_CAPABILITY
         and state.get("state") == "active"
@@ -111,7 +111,7 @@ def schema_reader_lock(root: Path, *, blocking: bool = True) -> Iterator[bool]:
 @contextmanager
 def schema_writer_lock(cfg: object, *, blocking: bool = True, require_narrow: bool = False) -> Iterator[bool]:
     """Fence an authoritative writer against schema/capability mutation."""
-    from ..layout import validate_project_format
+    from .project_format import validate_project_format
     from .ready.state import assert_ready_writer_compatible
 
     validate_project_format(cfg)

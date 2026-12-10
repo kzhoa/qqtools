@@ -74,6 +74,9 @@ class GpuReservationPolicy:
         elif self.environment_status not in {"unset", "valid", "invalid"}:
             raise ValueError("GPU environment status must be unset, absent, valid, or invalid.")
 
+    def validate_reservation(self, runtime_root: Path, gpu_ids: list[int] | tuple[int, ...]) -> None:
+        validate_gpu_reservation(runtime_root, gpu_ids, self)
+
 
 @dataclass(frozen=True, slots=True)
 class GpuPolicyView:

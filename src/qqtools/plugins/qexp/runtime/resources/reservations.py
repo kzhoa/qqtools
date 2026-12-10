@@ -5,9 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
-from ...gpu_policy import GpuReservationPolicy, validate_gpu_reservation
 from ..locks import exclusive
 from ..paths import local_paths
 from ..records import new_id, utc_now, validate_identifier
@@ -19,6 +18,12 @@ if TYPE_CHECKING:
     from .cpu_lane import CpuLanePolicy
 
 PROVISIONAL_TTL_SECONDS = 30
+
+
+class GpuReservationValidator(Protocol):
+    """Runtime-owned validator hook for pre-lock GPU reservation policies."""
+
+    def validate_reservation(self, runtime_root: Path, gpu_ids: list[int] | tuple[int, ...]) -> None: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -274,7 +279,7 @@ def _reserve_locked(
     worker_state_epoch: int | None,
     admitted_as_borrow: bool,
     enforce_gpu_limit: bool,
-    gpu_policy: GpuReservationPolicy | None = None,
+    gpu_policy: GpuReservationValidator | None = None,
     executor_owner: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     retained = _expire_provisionals(paths)
@@ -282,7 +287,7 @@ def _reserve_locked(
         # The caller obtained discovery and inherited-environment observations
         # before taking this lock.  Validation only rereads the local policy;
         # it never probes hardware or touches shared project truth here.
-        validate_gpu_reservation(paths["locks"].parent, gpu_ids, gpu_policy)
+        gpu_policy.validate_reservation(paths["locks"].parent, gpu_ids)
     active = _reservation_values(paths["active"])
     provisional = [value for value in retained if not _is_expired(value)]
     if {gpu for value in active + provisional for gpu in value["reservation"]["gpu_ids"]}.intersection(gpu_ids):
@@ -355,7 +360,7 @@ def reserve(
     group_worker_set_epoch: int | None = None,
     worker_state_epoch: int | None = None,
     admitted_as_borrow: bool = False,
-    gpu_policy: GpuReservationPolicy | None = None,
+    gpu_policy: GpuReservationValidator | None = None,
     executor_epoch: str | None = None,
     executor_request_id: str | None = None,
     registration_generation: str | None = None,
@@ -409,7 +414,7 @@ def reserve_admitted(
     fencing_token: int | None = None,
     shared_root: str | None = None,
     admitted_as_borrow: bool = True,
-    gpu_policy: GpuReservationPolicy | None = None,
+    gpu_policy: GpuReservationValidator | None = None,
     executor_epoch: str | None = None,
     executor_request_id: str | None = None,
     registration_generation: str | None = None,

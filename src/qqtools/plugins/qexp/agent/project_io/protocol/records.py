@@ -72,6 +72,7 @@ PROJECT_IO_OPERATIONS = frozenset(
         "recovery_capture_transition",
         "scheduler_observe",
         "scheduler_primary_probe",
+        "scheduler_verify_primary_emptiness",
         *quiescence.OPERATIONS,
         "idle_decision_guard",
         "scheduler_claim",
@@ -1141,6 +1142,53 @@ def _request_parameters(operation_kind: str, value: object) -> dict[str, Any]:
         parameters["machine_name"] = _require_identifier(parameters["machine_name"], "machine_name")
     elif operation_kind in quiescence.OPERATIONS:
         quiescence.validate_parameters(operation_kind, parameters)
+    elif operation_kind == "scheduler_verify_primary_emptiness":
+        _require_exact_keys(
+            parameters,
+            frozenset({"lane", "round_id", "targets"}),
+            "scheduler_verify_primary_emptiness parameters",
+        )
+        if parameters["lane"] not in {"gpu", "cpu"}:
+            raise ValueError("primary emptiness verification lane is invalid.")
+        if not isinstance(parameters["round_id"], str) or re.fullmatch(r"[0-9a-f]{32}", parameters["round_id"]) is None:
+            raise ValueError("primary emptiness verification round_id is invalid.")
+        targets = parameters["targets"]
+        if type(targets) is not list or not targets or len(targets) > 256:
+            raise ValueError("primary emptiness verification targets must be a bounded non-empty list.")
+        validated_targets: list[dict[str, Any]] = []
+        for item in targets:
+            entry = dict(_require_mapping(item, "primary emptiness verification target"))
+            _require_exact_keys(
+                entry,
+                frozenset(
+                    {
+                        "project_id",
+                        "shared_root",
+                        "machine_name",
+                        "activation_epoch",
+                        "activation_sequence",
+                        "shared_revision",
+                        "home_revision",
+                    }
+                ),
+                "primary emptiness verification target",
+            )
+            entry["project_id"] = _require_identifier(entry["project_id"], "project_id")
+            if not isinstance(entry["shared_root"], str) or not entry["shared_root"]:
+                raise ValueError("primary emptiness verification shared_root is invalid.")
+            entry["machine_name"] = _require_identifier(entry["machine_name"], "machine_name")
+            if entry["activation_epoch"] is not None:
+                entry["activation_epoch"] = _validate_activation_epoch(
+                    entry["activation_epoch"], "primary emptiness verification activation_epoch"
+                )
+            if entry["activation_sequence"] is not None:
+                _require_nonnegative_int(entry["activation_sequence"], "activation_sequence")
+            if (entry["activation_epoch"] is None) != (entry["activation_sequence"] is None):
+                raise ValueError("primary emptiness verification activation epoch and sequence must pair.")
+            _require_nonnegative_int(entry["shared_revision"], "shared_revision")
+            _require_nonnegative_int(entry["home_revision"], "home_revision")
+            validated_targets.append(entry)
+        parameters["targets"] = validated_targets
     elif operation_kind == "scheduler_primary_probe":
         _require_exact_keys(
             parameters,
@@ -1468,8 +1516,8 @@ def _request_fields(value: object) -> dict[str, Any]:
         parameters["projection"] = progress_projection(
             _json_copy(parameters["projection"]), parameters["context"], registration_generation
         )
-    if operation_kind == "scheduler_primary_probe":
-        _require_exact_keys(revisions, frozenset(), "scheduler_primary_probe source_revisions")
+    if operation_kind in {"scheduler_primary_probe", "scheduler_verify_primary_emptiness"}:
+        _require_exact_keys(revisions, frozenset(), f"{operation_kind} source_revisions")
     if operation_kind in quiescence.OPERATIONS:
         quiescence.validate_source(operation_kind, revisions, offer_id)
     if operation_kind == "idle_decision_guard":
@@ -1917,9 +1965,11 @@ def _validate_evidence(request: ProjectIORequest, status: str, value: Mapping[st
         elif request.operation_kind in quiescence.OPERATIONS:
             quiescence.validate_evidence(evidence)
         elif request.operation_kind == "scheduler_primary_probe":
-            _require_exact_keys(
-                evidence, frozenset({"demand", "probe_state", "route_revisions"}), "scheduler_primary_probe evidence"
-            )
+            allowed_keys = frozenset({"demand", "probe_state", "route_revisions", "emptiness_witness"})
+            required_keys = frozenset({"demand", "probe_state", "route_revisions"})
+            actual_keys = frozenset(evidence)
+            if not required_keys.issubset(actual_keys) or not actual_keys.issubset(allowed_keys):
+                raise ValueError("scheduler_primary_probe evidence keys are invalid.")
             if evidence["demand"] not in {"runnable_now", "waiting_for_aggregation", "no_primary_demand", "unresolved"}:
                 raise ValueError("primary probe demand is invalid.")
             state = validate_probe_state(evidence["probe_state"])
@@ -1933,8 +1983,69 @@ def _validate_evidence(request: ProjectIORequest, status: str, value: Mapping[st
                         raise ValueError("primary absence proof differs from its completed baseline.")
             elif revisions is not None:
                 raise ValueError("non-absence primary probe result cannot supply an absence proof.")
+            if "emptiness_witness" in evidence:
+                if evidence["demand"] != "no_primary_demand":
+                    raise ValueError("non-absence primary probe cannot supply an emptiness_witness.")
+                witness = dict(_require_mapping(evidence["emptiness_witness"], "emptiness_witness"))
+                _require_exact_keys(
+                    witness,
+                    frozenset(
+                        {
+                            "activation_epoch",
+                            "activation_sequence",
+                            "primary_lane_revisions",
+                            "min_aggregation_needed",
+                            "min_exceeded_visible_needed",
+                            "limit_blocked_group_usage",
+                            "earliest_offer_deadline_utc",
+                        }
+                    ),
+                    "emptiness_witness",
+                )
+                if witness["activation_epoch"] is not None:
+                    witness["activation_epoch"] = _validate_activation_epoch(
+                        witness["activation_epoch"], "emptiness_witness activation_epoch"
+                    )
+                if witness["activation_sequence"] is not None:
+                    _require_nonnegative_int(witness["activation_sequence"], "emptiness_witness activation_sequence")
+                if (witness["activation_epoch"] is None) != (witness["activation_sequence"] is None):
+                    raise ValueError("emptiness_witness activation epoch and sequence must pair.")
+                w_revs = dict(_require_mapping(witness["primary_lane_revisions"], "emptiness_witness revisions"))
+                if w_revs != revisions:
+                    raise ValueError("emptiness_witness primary_lane_revisions must match route_revisions.")
+                for cap_field in ("min_aggregation_needed", "min_exceeded_visible_needed"):
+                    if witness[cap_field] is not None:
+                        _require_nonnegative_int(witness[cap_field], f"emptiness_witness {cap_field}")
+                w_usage = dict(_require_mapping(witness["limit_blocked_group_usage"], "limit_blocked_group_usage"))
+                for g_name, g_used in w_usage.items():
+                    _require_identifier(g_name, "limit_blocked_group_usage group_name")
+                    _require_nonnegative_int(g_used, "limit_blocked_group_usage value")
+                if witness["earliest_offer_deadline_utc"] is not None and not isinstance(
+                    witness["earliest_offer_deadline_utc"], str
+                ):
+                    raise ValueError("emptiness_witness earliest_offer_deadline_utc must be a string or null.")
+                evidence["emptiness_witness"] = witness
             evidence["probe_state"] = state
             evidence["route_revisions"] = revisions
+        elif request.operation_kind == "scheduler_verify_primary_emptiness":
+            _require_exact_keys(
+                evidence,
+                frozenset({"verified_project_ids", "stale_project_ids"}),
+                "scheduler_verify_primary_emptiness evidence",
+            )
+            seen_ids: set[str] = set()
+            for field_name in ("verified_project_ids", "stale_project_ids"):
+                values = evidence[field_name]
+                if type(values) is not list:
+                    raise ValueError(f"scheduler_verify_primary_emptiness {field_name} must be a list.")
+                validated_ids: list[str] = []
+                for item in values:
+                    validated = _require_identifier(item, field_name)
+                    if validated in seen_ids:
+                        raise ValueError("scheduler_verify_primary_emptiness project_ids must be unique.")
+                    seen_ids.add(validated)
+                    validated_ids.append(validated)
+                evidence[field_name] = validated_ids
         elif request.operation_kind == "scheduler_observe":
             _require_exact_keys(
                 evidence,

@@ -20,7 +20,7 @@ from ..runtime.ready import (
 from ..runtime.ready.group_members import is_group_ready_member_projection_usable
 from ..runtime.records import TaskRecord, normalize_group_record
 from ..runtime.work_budget import SliceBudget
-from ..scheduler import _eligible
+from ..scheduling.project_io_transitions import is_task_claim_eligible
 from .dispatch_probe import PrimaryProbeSession
 from .helpers import _working_directory_reason
 
@@ -29,6 +29,7 @@ from .helpers import _working_directory_reason
 class PrimaryDemandProbe:
     state: str
     diagnostics: tuple[dict[str, Any], ...] = ()
+    emptiness_witness: dict[str, Any] | None = None
 
 
 def probe_primary_demand(
@@ -267,7 +268,7 @@ def probe_primary_demand(
                 if (lane == "cpu") != task.spec.is_cpu_only:
                     continue
                 try:
-                    is_eligible = _eligible(cfg, task)
+                    is_eligible = is_task_claim_eligible(cfg, task)
                 except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
                     session.record_progress(cursor_key, cursor_before)
                     diagnostics.append(
@@ -329,12 +330,13 @@ def probe_primary_demand(
                             and reservation.get("machine_name") == cfg.machine_name
                         )
                     )
+                requested_units = (task.spec.requested_cpus or 0) if lane == "cpu" else task.spec.requested_gpus
                 decision = evaluate_primary_candidate(
                     PrimaryCandidateObservation(
                         is_eligible=is_eligible,
                         has_primary_group_worker=has_primary_group_worker,
                         working_directory_reason=_working_directory_reason(task.spec),
-                        requested_gpus=(task.spec.requested_cpus or 0) if lane == "cpu" else task.spec.requested_gpus,
+                        requested_gpus=requested_units,
                         # CPU primary admission needs the policy capacity here, rather than
                         # the currently free slots.  A request that fits the machine but not
                         # its current free capacity must retain priority over borrowing.
@@ -344,6 +346,10 @@ def probe_primary_demand(
                         group_gpu_usage=used_group_gpus,
                     )
                 )
+                if decision.reason == "exceeds_machine_capacity":
+                    session.record_route_witness(cursor_key, exceeded_visible=requested_units)
+                elif decision.reason == "group_gpu_limit_reached" and task.group_name is not None:
+                    session.record_route_witness(cursor_key, limit_blocked_group=(task.group_name, used_group_gpus))
                 if decision.reason is not None:
                     diagnostics.append(
                         {
@@ -384,4 +390,8 @@ def probe_primary_demand(
             if decision.has_index_changed:
                 diagnostics.append({"project_id": project_id, "reason": "ready_index_changed"})
                 return PrimaryDemandProbe("unresolved", tuple(diagnostics[-32:]))
-    return PrimaryDemandProbe("no_primary_demand", tuple(diagnostics[-32:]))
+    return PrimaryDemandProbe(
+        "no_primary_demand",
+        tuple(diagnostics[-32:]),
+        emptiness_witness=session.aggregated_witness(probe_route_keys),
+    )

@@ -4,20 +4,19 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import random
-import sqlite3
+import uuid
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
 from typing import Any
 
-from ..layout import project_id
 from .directory_capture import read_directory_entry
 from .locks import exclusive
 from .project_activation import project_activation_transaction
+from .project_format import project_id
 from .records import new_id, utc_now, validate_identifier
-from .store import atomic_replace, check_mutation_fence, read_json_limited, require_json_size
+from .store import atomic_replace, check_mutation_fence, read_json_limited, require_json_size, sync_directory_fenced
 
 
 class _Unchanged(Enum):
@@ -28,9 +27,7 @@ DESCRIPTOR_SCHEMA_VERSION = 1
 DESCRIPTOR_MAX_BYTES = 64 * 1024
 _QUEUE_SLOT_SCHEMA_VERSION = 1
 _QUEUE_SLOT_MAX_BYTES = DESCRIPTOR_MAX_BYTES + 4096
-_RECONSTRUCTION_SCAN_SLOTS = 0
-_RECONSTRUCTION_SCAN_LEGACY_ACTIVE = 1
-_RECONSTRUCTION_COMPLETE = 2
+_QUEUE_STATE_MAX_BYTES = 512 * 1024
 _ACTIVE_STATES = frozenset({"prepared", "pending", "running", "waiting"})
 _TERMINAL_STATES = frozenset({"completed", "intervention", "superseded"})
 _IDENTITY_FIELDS = frozenset({"project_id", "kind", "target_id", "work_generation"})
@@ -53,6 +50,9 @@ _RECORD_FIELDS = frozenset(
     }
 )
 
+# Process-local cache fenced on (queue_epoch, selection_revision) for idle/delayed polls.
+_SELECT_CACHE: dict[Path, tuple[str, int, str | None]] = {}
+
 
 def maintenance_root(cfg: object) -> Path:
     return Path(cfg.shared_root) / "operations" / "maintenance-v1"
@@ -74,10 +74,6 @@ def _state_path(cfg: object) -> Path:
     return maintenance_root(cfg) / "queue.json"
 
 
-def _service_path(cfg: object) -> Path:
-    return maintenance_root(cfg) / "service.json"
-
-
 def _slot_root(cfg: object) -> Path:
     return maintenance_root(cfg) / "queue" / "slots"
 
@@ -86,7 +82,7 @@ def _slot_path(cfg: object, queue_position: int) -> Path:
     return _slot_root(cfg) / f"{queue_position:020d}.json"
 
 
-def _queue_index_path(cfg: object) -> Path:
+def _legacy_queue_index_path(cfg: object) -> Path:
     return maintenance_root(cfg) / "queue-index.sqlite3"
 
 
@@ -119,24 +115,6 @@ def _identity_key(identity: dict[str, str]) -> str:
 
 def _activation_reason(identity: dict[str, str], progress_revision: int) -> str:
     return f"mw:{_identity_key(identity)}:{progress_revision}"
-
-
-def _record_path(cfg: object, identity: dict[str, str], location: str) -> Path:
-    key = _identity_key(identity)
-    if location == "active":
-        index_path = _index_root(cfg) / f"{key}.json"
-        try:
-            index = read_json_limited(index_path, max_bytes=4096, record_type="maintenance_index")
-        except FileNotFoundError:
-            return _active_root(cfg) / "missing.json"
-        if index.get("identity") != identity or index.get("location") not in {"active", "retired"}:
-            raise ValueError("maintenance descriptor index is invalid.")
-        base = _active_root(cfg) if index["location"] == "active" else _retired_root(cfg)
-        filename = index.get("filename")
-        if not isinstance(filename, str) or Path(filename).name != filename:
-            raise ValueError("maintenance descriptor index filename is invalid.")
-        return base / filename
-    return _retired_root(cfg) / f"{key}.json"
 
 
 def _read_record(path: Path, identity: dict[str, str]) -> dict[str, Any]:
@@ -228,284 +206,242 @@ def _write_record(path: Path, record: dict[str, Any]) -> None:
     atomic_replace(path, record)
 
 
-def _fsync_directory(path: Path) -> None:
-    check_mutation_fence(path)
-    fd = os.open(path, os.O_DIRECTORY)
-    try:
-        check_mutation_fence(path)
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-
-
 def _unlink_durable(path: Path) -> None:
     try:
         check_mutation_fence(path)
         path.unlink()
     except FileNotFoundError:
         return
-    _fsync_directory(path.parent)
+    sync_directory_fenced(path.parent)
 
 
-def _queue_state(cfg: object) -> dict[str, int]:
-    try:
-        value = read_json_limited(_state_path(cfg), max_bytes=4096, record_type="maintenance_queue")
-    except FileNotFoundError:
-        return {"next_position": 1, "revision": 0, "slot_version": _QUEUE_SLOT_SCHEMA_VERSION}
-    state = value.get("maintenance_queue") if type(value) is dict else None
-    if (
-        type(state) is not dict
-        or type(state.get("next_position")) is not int
-        or state["next_position"] <= 0
-        or type(state.get("revision")) is not int
-        or state["revision"] < 0
-        or state.get("slot_version", 0) not in {0, _QUEUE_SLOT_SCHEMA_VERSION}
-    ):
-        raise ValueError("maintenance queue state is invalid.")
+def _retire_legacy_sqlite_locked(cfg: object) -> None:
+    """Remove retired queue-index.sqlite3 files under the outbox lock (L2 cutover)."""
+    base = _legacy_queue_index_path(cfg)
+    for suffix in ("", "-journal", "-wal", "-shm"):
+        candidate = base.with_name(base.name + suffix)
+        if candidate.exists():
+            _unlink_durable(candidate)
+
+
+def _default_queue_state() -> dict[str, Any]:
     return {
-        "next_position": state["next_position"],
-        "revision": state["revision"],
-        "slot_version": state.get("slot_version", 0),
+        "queue_epoch": uuid.uuid4().hex,
+        "next_position": 1,
+        "revision": 0,
+        "selection_revision": 0,
+        "slot_version": _QUEUE_SLOT_SCHEMA_VERSION,
+        "cursor_position": 0,
+        "cycle_remaining": 0,
+        "cycle_min_due": None,
+        "active_slots": {},
     }
 
 
-class _FencedQueueConnection(sqlite3.Connection):
-    """Carry a scoped Project mutation fence through derived SQL index writes."""
+def _validate_active_slots(active_slots: object) -> dict[str, dict[str, Any]]:
+    if type(active_slots) is not dict:
+        raise ValueError("maintenance queue active_slots is invalid.")
+    normalized: dict[str, dict[str, Any]] = {}
+    for pos_key, entry in active_slots.items():
+        if not isinstance(pos_key, str) or not pos_key.isdigit() or int(pos_key) <= 0:
+            raise ValueError("maintenance queue active_slots key is invalid.")
+        if type(entry) is not dict:
+            raise ValueError("maintenance queue active_slots entry is invalid.")
+        identity = entry.get("identity")
+        filename = entry.get("filename")
+        if type(identity) is not dict or set(identity) != _IDENTITY_FIELDS:
+            raise ValueError("maintenance queue active_slots identity is invalid.")
+        if not isinstance(filename, str) or Path(filename).name != filename:
+            raise ValueError("maintenance queue active_slots filename is invalid.")
+        normalized[pos_key] = {"identity": identity, "filename": filename}
+    return normalized
 
-    def __init__(self, database, *args, **kwargs):
-        self._mutation_path = Path(database)
-        check_mutation_fence(self._mutation_path)
-        super().__init__(database, *args, **kwargs)
 
-    def execute(self, sql, parameters=(), /):
-        # Rollback must remain available after revocation to abandon uncommitted
-        # index changes and release SQLite locks.
-        if sql.lstrip().split(None, 1)[0].upper() not in {"SELECT", "ROLLBACK"}:
-            check_mutation_fence(self._mutation_path)
-        return super().execute(sql, parameters)
+def _write_queue_state_locked(cfg: object, state: dict[str, Any]) -> None:
+    payload = {"maintenance_queue": state}
+    require_json_size(payload, max_bytes=_QUEUE_STATE_MAX_BYTES, record_type="maintenance_queue")
+    atomic_replace(_state_path(cfg), payload)
+    _SELECT_CACHE.pop(Path(cfg.shared_root), None)
 
 
-def _queue_connection(cfg: object) -> sqlite3.Connection:
-    """Open the durable active-slot index while the outbox lock is held.
+def _reconstruct_queue_state_locked(
+    cfg: object, *, base_next_position: int = 1, base_revision: int = 0
+) -> dict[str, Any]:
+    """Rebuild queue.json active_slots from authoritative queue/slots/, active/, and index/."""
+    state = _default_queue_state()
+    state["next_position"] = max(1, base_next_position)
+    state["revision"] = max(0, base_revision)
+    state["selection_revision"] = max(1, base_revision + 1)
 
-    JSON descriptors and identity indexes remain authoritative. SQLite is a
-    rebuildable, ordered index over only active obligations, so selection does
-    not revisit queue positions that were retired long ago.
-    """
-    path = _queue_index_path(cfg)
-    check_mutation_fence(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        connection = sqlite3.connect(path, timeout=30, isolation_level=None, factory=_FencedQueueConnection)
-        connection.execute("PRAGMA journal_mode=DELETE")
-        connection.execute("PRAGMA synchronous=FULL")
-        connection.execute(
-            """CREATE TABLE IF NOT EXISTS queue_meta (
-                singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
-                next_position INTEGER NOT NULL,
-                revision INTEGER NOT NULL,
-                cursor_position INTEGER NOT NULL,
-                migration_phase INTEGER NOT NULL,
-                migration_offset INTEGER NOT NULL,
-                active_count INTEGER NOT NULL DEFAULT 0,
-                cycle_remaining INTEGER NOT NULL DEFAULT 0,
-                cycle_min_due TEXT
-            )"""
-        )
-        connection.execute(
-            """CREATE TABLE IF NOT EXISTS queue_slots (
-                queue_position INTEGER PRIMARY KEY,
-                identity_key TEXT NOT NULL UNIQUE,
-                identity_json TEXT NOT NULL,
-                filename TEXT NOT NULL,
-                initial_record_json TEXT NOT NULL
-            )"""
-        )
-        columns = {row[1] for row in connection.execute("PRAGMA table_info(queue_meta)")}
-        added_active_count = "active_count" not in columns
-        added_cycle_remaining = "cycle_remaining" not in columns
-        if added_active_count or added_cycle_remaining:
-            connection.execute("BEGIN IMMEDIATE")
+    slot_dir = _slot_root(cfg)
+    if slot_dir.is_dir():
+        for entry in sorted(slot_dir.iterdir(), key=lambda p: p.name):
+            if not entry.name.endswith(".json") or not entry.name[:-5].isdigit():
+                continue
+            position = int(entry.name[:-5])
+            slot = _read_slot(cfg, position)
+            if slot is None:
+                continue
+            identity = slot["identity"]
+            key = _identity_key(identity)
+            index_path = _index_root(cfg) / f"{key}.json"
             try:
-                if added_active_count:
-                    connection.execute("ALTER TABLE queue_meta ADD COLUMN active_count INTEGER NOT NULL DEFAULT 0")
-                if added_cycle_remaining:
-                    connection.execute("ALTER TABLE queue_meta ADD COLUMN cycle_remaining INTEGER NOT NULL DEFAULT 0")
-                if added_active_count:
-                    connection.execute("DELETE FROM queue_slots")
-                    connection.execute(
-                        "UPDATE queue_meta SET active_count = 0, migration_phase = ?, migration_offset = 0",
-                        (_RECONSTRUCTION_SCAN_SLOTS,),
-                    )
-                connection.execute("COMMIT")
-            except BaseException:
-                connection.execute("ROLLBACK")
-                raise
-        row = connection.execute("SELECT singleton FROM queue_meta WHERE singleton = 1").fetchone()
-        if row is None:
-            legacy = _queue_state(cfg)
-            if _slot_root(cfg).is_dir() or _active_root(cfg).is_dir() or legacy["next_position"] > 1:
-                migration_phase = _RECONSTRUCTION_SCAN_SLOTS
+                index = read_json_limited(index_path, max_bytes=4096, record_type="maintenance_index")
+            except FileNotFoundError:
+                index = None
+            if index is not None and (
+                index.get("identity") != identity or index.get("location") not in {"active", "retired"}
+            ):
+                raise ValueError("maintenance descriptor index is invalid during queue reconstruction.")
+            if index is not None and index["location"] == "retired":
+                _unlink_durable(entry)
+                state["next_position"] = max(state["next_position"], position + 1)
+                continue
+            filename = index["filename"] if index is not None else slot["filename"]
+            if not isinstance(filename, str) or Path(filename).name != filename:
+                raise ValueError("maintenance descriptor filename is invalid during queue reconstruction.")
+            active_path = _active_root(cfg) / filename
+            if active_path.exists():
+                record = _read_record(active_path, identity)
+            elif index is not None:
+                _intervene_lost_progress(
+                    cfg, state, identity, index_path, filename, slot["initial_record"], persist=False
+                )
+                state["next_position"] = max(state["next_position"], position + 1)
+                continue
             else:
-                migration_phase = _RECONSTRUCTION_COMPLETE
-            connection.execute("BEGIN IMMEDIATE")
-            connection.execute(
-                """INSERT INTO queue_meta(
-                    singleton, next_position, revision, cursor_position,
-                    migration_phase, migration_offset, active_count, cycle_remaining, cycle_min_due
-                ) VALUES (1, ?, ?, 0, ?, 0, 0, 0, NULL)""",
-                (legacy["next_position"], legacy["revision"], migration_phase),
-            )
-            connection.execute("COMMIT")
-        return connection
-    except sqlite3.DatabaseError as exc:
-        try:
-            connection.close()  # type: ignore[possibly-undefined]
-        except (UnboundLocalError, sqlite3.Error):
-            pass
-        raise RuntimeError("maintenance active-slot index is corrupt; explicit recovery is required.") from exc
-    except BaseException:
-        try:
-            connection.close()
-        except UnboundLocalError:
-            pass
-        raise
+                record = slot["initial_record"]
+                _write_record(active_path, record)
+            if record["queue_position"] != position:
+                raise ValueError("maintenance descriptor queue position is invalid during reconstruction.")
+            check_mutation_fence(_index_root(cfg))
+            _index_root(cfg).mkdir(parents=True, exist_ok=True)
+            atomic_replace(index_path, {"identity": identity, "location": "active", "filename": filename})
+            state["active_slots"][str(position)] = {"identity": identity, "filename": filename}
+            state["next_position"] = max(state["next_position"], position + 1)
+
+    active_dir = _active_root(cfg)
+    if active_dir.is_dir():
+        for entry in sorted(active_dir.iterdir(), key=lambda p: p.name):
+            if not entry.name.endswith(".json"):
+                continue
+            try:
+                raw = read_json_limited(entry, max_bytes=DESCRIPTOR_MAX_BYTES, record_type="maintenance_descriptor")
+            except FileNotFoundError:
+                continue
+            identity = raw.get("identity") if type(raw) is dict else None
+            if type(identity) is not dict:
+                raise ValueError("maintenance descriptor identity is invalid during queue reconstruction.")
+            record = _read_record(entry, identity)
+            key = _identity_key(identity)
+            index_path = _index_root(cfg) / f"{key}.json"
+            try:
+                index = read_json_limited(index_path, max_bytes=4096, record_type="maintenance_index")
+            except FileNotFoundError:
+                index = None
+            if index is not None and (
+                index.get("identity") != identity or index.get("location") not in {"active", "retired"}
+            ):
+                raise ValueError("maintenance descriptor index is invalid during queue reconstruction.")
+            if index is not None and index["location"] == "retired":
+                _unlink_durable(entry)
+                continue
+            if index is None:
+                check_mutation_fence(_index_root(cfg))
+                _index_root(cfg).mkdir(parents=True, exist_ok=True)
+                atomic_replace(index_path, {"identity": identity, "location": "active", "filename": entry.name})
+            _write_slot(cfg, record, entry.name)
+            position = record["queue_position"]
+            state["active_slots"][str(position)] = {"identity": identity, "filename": entry.name}
+            state["next_position"] = max(state["next_position"], position + 1)
+
+    _retire_legacy_sqlite_locked(cfg)
+    _write_queue_state_locked(cfg, state)
+    return state
 
 
-def _queue_register(
-    connection: sqlite3.Connection,
-    record: dict[str, Any],
-    filename: str,
-    *,
-    advance_allocator: bool = False,
-) -> None:
-    identity = record["identity"]
-    key = _identity_key(identity)
-    identity_json = json.dumps(identity, sort_keys=True, separators=(",", ":"))
-    initial_json = json.dumps(record, sort_keys=True, separators=(",", ":"))
-    connection.execute("BEGIN IMMEDIATE")
+def _load_queue_state_locked(cfg: object) -> dict[str, Any]:
+    """Load authoritative queue.json under the outbox lock, adopting legacy or corrupt roots on demand."""
+    _retire_legacy_sqlite_locked(cfg)
     try:
-        existing = connection.execute(
-            "SELECT identity_key, filename FROM queue_slots WHERE queue_position = ?",
-            (record["queue_position"],),
-        ).fetchone()
-        if existing is not None and existing != (key, filename):
-            raise ValueError("maintenance queue position is already owned by another descriptor.")
-        inserted = connection.execute(
-            """INSERT OR IGNORE INTO queue_slots(
-                queue_position, identity_key, identity_json, filename, initial_record_json
-            ) VALUES (?, ?, ?, ?, ?)""",
-            (record["queue_position"], key, identity_json, filename, initial_json),
-        ).rowcount
-        if inserted:
-            connection.execute("UPDATE queue_meta SET active_count = active_count + 1 WHERE singleton = 1")
-        if advance_allocator:
-            connection.execute(
-                """UPDATE queue_meta SET next_position = ?, revision = revision + 1
-                   WHERE singleton = 1""",
-                (record["queue_position"] + 1,),
-            )
-        else:
-            connection.execute(
-                """UPDATE queue_meta SET next_position = MAX(next_position, ?)
-                   WHERE singleton = 1""",
-                (record["queue_position"] + 1,),
-            )
-        connection.execute("COMMIT")
-    except BaseException:
-        connection.execute("ROLLBACK")
-        raise
-
-
-def _queue_allocate(
-    connection: sqlite3.Connection,
-    identity: dict[str, str],
-    now: str,
-    phase: str,
-    cursor: dict[str, Any] | None,
-) -> tuple[dict[str, Any], str, bool]:
-    connection.execute("BEGIN IMMEDIATE")
+        value = read_json_limited(_state_path(cfg), max_bytes=_QUEUE_STATE_MAX_BYTES, record_type="maintenance_queue")
+    except FileNotFoundError:
+        if _slot_root(cfg).is_dir() or _active_root(cfg).is_dir():
+            return _reconstruct_queue_state_locked(cfg)
+        return _default_queue_state()
+    except (json.JSONDecodeError, ValueError):
+        return _reconstruct_queue_state_locked(cfg)
+    raw = value.get("maintenance_queue") if type(value) is dict else None
+    if (
+        type(raw) is not dict
+        or type(raw.get("next_position")) is not int
+        or raw["next_position"] <= 0
+        or type(raw.get("revision")) is not int
+        or raw["revision"] < 0
+        or raw.get("slot_version", 0) not in {0, _QUEUE_SLOT_SCHEMA_VERSION}
+    ):
+        return _reconstruct_queue_state_locked(cfg)
+    if "active_slots" not in raw:
+        return _reconstruct_queue_state_locked(
+            cfg,
+            base_next_position=raw["next_position"],
+            base_revision=raw["revision"],
+        )
     try:
-        row = connection.execute("SELECT next_position, migration_phase FROM queue_meta WHERE singleton = 1").fetchone()
-        if row is None:
-            raise RuntimeError("maintenance queue metadata is missing.")
-        position = int(row[0])
-        restore_completed_migration = int(row[1]) == _RECONSTRUCTION_COMPLETE
-        record = _new_record(identity, position, now, phase, cursor)
-        filename = f"{position:020d}-{_identity_key(identity)}.json"
-        require_json_size(record, max_bytes=DESCRIPTOR_MAX_BYTES, record_type="maintenance_descriptor")
-        require_json_size(
-            {
-                "maintenance_queue_slot": {
-                    "schema_version": _QUEUE_SLOT_SCHEMA_VERSION,
-                    "identity": identity,
-                    "queue_position": position,
-                    "filename": filename,
-                    "initial_record": record,
-                }
-            },
-            max_bytes=_QUEUE_SLOT_MAX_BYTES,
-            record_type="maintenance_queue_slot",
+        active_slots = _validate_active_slots(raw["active_slots"])
+    except ValueError:
+        return _reconstruct_queue_state_locked(
+            cfg,
+            base_next_position=raw["next_position"],
+            base_revision=raw["revision"],
         )
-        connection.execute(
-            """INSERT INTO queue_slots(
-                queue_position, identity_key, identity_json, filename, initial_record_json
-            ) VALUES (?, ?, ?, ?, ?)""",
-            (
-                position,
-                _identity_key(identity),
-                json.dumps(identity, sort_keys=True, separators=(",", ":")),
-                filename,
-                json.dumps(record, sort_keys=True, separators=(",", ":")),
-            ),
+    queue_epoch = raw.get("queue_epoch")
+    if not isinstance(queue_epoch, str) or not queue_epoch:
+        queue_epoch = uuid.uuid4().hex
+    cursor_position = raw.get("cursor_position", 0)
+    cycle_remaining = raw.get("cycle_remaining", 0)
+    selection_revision = raw.get("selection_revision", raw["revision"])
+    cycle_min_due = raw.get("cycle_min_due")
+    if (
+        type(cursor_position) is not int
+        or cursor_position < 0
+        or type(cycle_remaining) is not int
+        or cycle_remaining < 0
+        or type(selection_revision) is not int
+        or selection_revision < 0
+        or (cycle_min_due is not None and not isinstance(cycle_min_due, str))
+    ):
+        return _reconstruct_queue_state_locked(
+            cfg,
+            base_next_position=raw["next_position"],
+            base_revision=raw["revision"],
         )
-        connection.execute(
-            """UPDATE queue_meta SET next_position = ?, revision = revision + 1,
-                   active_count = active_count + 1,
-                   migration_phase = CASE WHEN migration_phase = ? THEN ? ELSE migration_phase END,
-                   migration_offset = CASE WHEN migration_phase = ? THEN 0 ELSE migration_offset END
-               WHERE singleton = 1""",
-            (
-                position + 1,
-                _RECONSTRUCTION_COMPLETE,
-                _RECONSTRUCTION_SCAN_SLOTS,
-                _RECONSTRUCTION_COMPLETE,
-            ),
-        )
-        connection.execute("COMMIT")
-    except BaseException:
-        connection.execute("ROLLBACK")
-        raise
-    return record, filename, restore_completed_migration
+    return {
+        "queue_epoch": queue_epoch,
+        "next_position": raw["next_position"],
+        "revision": raw["revision"],
+        "selection_revision": selection_revision,
+        "slot_version": raw.get("slot_version", _QUEUE_SLOT_SCHEMA_VERSION),
+        "cursor_position": cursor_position,
+        "cycle_remaining": cycle_remaining,
+        "cycle_min_due": cycle_min_due,
+        "active_slots": active_slots,
+    }
 
 
-def _finish_queue_allocation(connection: sqlite3.Connection, restore_migration: bool) -> None:
-    if not restore_migration:
-        return
-    connection.execute(
-        "UPDATE queue_meta SET migration_phase = ?, migration_offset = 0 WHERE singleton = 1",
-        (_RECONSTRUCTION_COMPLETE,),
-    )
-
-
-def _queue_remove(connection: sqlite3.Connection, identity: dict[str, str], position: int) -> None:
-    connection.execute("BEGIN IMMEDIATE")
-    try:
-        deleted = connection.execute(
-            "DELETE FROM queue_slots WHERE queue_position = ? AND identity_key = ?",
-            (position, _identity_key(identity)),
-        ).rowcount
-        if deleted:
-            connection.execute("UPDATE queue_meta SET active_count = active_count - 1 WHERE singleton = 1")
-        connection.execute("COMMIT")
-    except BaseException:
-        connection.execute("ROLLBACK")
-        raise
+def _queue_remove_locked(cfg: object, state: dict[str, Any], position: int, *, persist: bool = True) -> None:
+    removed = state["active_slots"].pop(str(position), None)
+    if removed is not None:
+        state["selection_revision"] += 1
+        state["cycle_remaining"] = 0
+        state["cycle_min_due"] = None
+        if persist:
+            _write_queue_state_locked(cfg, state)
 
 
 def _adopt_retirement(
     cfg: object,
-    connection: sqlite3.Connection,
+    state: dict[str, Any],
     identity: dict[str, str],
     index_path: Path,
     active_filename: str,
@@ -524,17 +460,19 @@ def _adopt_retirement(
     )
     _unlink_durable(_active_root(cfg) / active_filename)
     _unlink_durable(_slot_path(cfg, record["queue_position"]))
-    _queue_remove(connection, identity, record["queue_position"])
+    _queue_remove_locked(cfg, state, record["queue_position"])
     return record
 
 
 def _intervene_lost_progress(
     cfg: object,
-    connection: sqlite3.Connection,
+    state: dict[str, Any],
     identity: dict[str, str],
     index_path: Path,
     filename: str,
     initial_record: dict[str, Any],
+    *,
+    persist: bool = True,
 ) -> dict[str, Any]:
     """Fail closed when a committed active descriptor loses its latest cursor."""
     record = dict(initial_record)
@@ -556,8 +494,42 @@ def _intervene_lost_progress(
         {"identity": identity, "location": "retired", "filename": retired_path.name},
     )
     _unlink_durable(_slot_path(cfg, record["queue_position"]))
-    _queue_remove(connection, identity, record["queue_position"])
+    _queue_remove_locked(cfg, state, record["queue_position"], persist=persist)
     return record
+
+
+def _find_unindexed_slot_for_identity(cfg: object, identity: dict[str, str]) -> dict[str, Any] | None:
+    slot_dir = _slot_root(cfg)
+    if not slot_dir.is_dir():
+        return None
+    for entry in sorted(slot_dir.iterdir(), key=lambda p: p.name):
+        if not entry.name.endswith(".json") or not entry.name[:-5].isdigit():
+            continue
+        slot = _read_slot(cfg, int(entry.name[:-5]))
+        if slot is not None and slot["identity"] == identity:
+            return slot
+    return None
+
+
+def _commit_queue_slot(
+    cfg: object,
+    state: dict[str, Any],
+    record: dict[str, Any],
+    filename: str,
+) -> None:
+    """Persist the active-slot registration in queue.json after its immutable slot file is durable."""
+    position = record["queue_position"]
+    pos_key = str(position)
+    existing = state["active_slots"].get(pos_key)
+    if existing is not None and (existing["identity"] != record["identity"] or existing["filename"] != filename):
+        raise ValueError("maintenance queue position is already owned by another descriptor.")
+    state["active_slots"][pos_key] = {"identity": record["identity"], "filename": filename}
+    state["next_position"] = max(state["next_position"], position + 1)
+    state["revision"] += 1
+    state["selection_revision"] += 1
+    state["cycle_remaining"] = 0
+    state["cycle_min_due"] = None
+    _write_queue_state_locked(cfg, state)
 
 
 def prepare_work(
@@ -575,39 +547,26 @@ def prepare_work(
         return _prepare_locked(cfg, identity, phase=phase, cursor=cursor)
 
 
-def _prepare_locked(
-    cfg: object,
-    identity: dict[str, str],
-    *,
-    phase: str,
-    cursor: dict[str, Any] | None,
-) -> dict[str, Any]:
-    connection = _queue_connection(cfg)
-    try:
-        return _prepare_with_queue(cfg, identity, phase=phase, cursor=cursor, connection=connection)
-    finally:
-        connection.close()
-
-
 def _recover_queued_prepare(
     cfg: object,
-    connection: sqlite3.Connection,
+    state: dict[str, Any],
     identity: dict[str, str],
     index_path: Path,
 ) -> dict[str, Any] | None:
-    key = _identity_key(identity)
-    queued = connection.execute(
-        """SELECT queue_position, filename, initial_record_json FROM queue_slots
-           WHERE identity_key = ?""",
-        (key,),
-    ).fetchone()
-    if queued is None:
+    slot: dict[str, Any] | None = None
+    for pos_key, entry in sorted(state["active_slots"].items(), key=lambda item: int(item[0])):
+        if entry["identity"] == identity:
+            slot = _read_slot(cfg, int(pos_key))
+            if slot is None:
+                raise RuntimeError("active maintenance descriptor and recovery evidence are missing.")
+            break
+    if slot is None:
+        slot = _find_unindexed_slot_for_identity(cfg, identity)
+    if slot is None:
         return None
-    position, filename, initial_json = queued
-    record = _validate_record(json.loads(initial_json), identity)
-    if record["queue_position"] != position:
-        raise ValueError("maintenance active-slot position is invalid.")
-    _write_slot(cfg, record, filename)
+    record = slot["initial_record"]
+    filename = slot["filename"]
+    _commit_queue_slot(cfg, state, record, filename)
     active_path = _active_root(cfg) / filename
     if not active_path.exists():
         _write_record(active_path, record)
@@ -617,14 +576,14 @@ def _recover_queued_prepare(
     return _read_record(active_path, identity)
 
 
-def _prepare_with_queue(
+def _prepare_locked(
     cfg: object,
     identity: dict[str, str],
     *,
     phase: str,
     cursor: dict[str, Any] | None,
-    connection: sqlite3.Connection,
 ) -> dict[str, Any]:
+    state = _load_queue_state_locked(cfg)
     now = utc_now()
     key = _identity_key(identity)
     index_path = _index_root(cfg) / f"{key}.json"
@@ -642,13 +601,14 @@ def _prepare_with_queue(
         path = base / filename
         if index["location"] == "retired":
             return _read_record(path, identity)
-        adopted = _adopt_retirement(cfg, connection, identity, index_path, filename)
+        adopted = _adopt_retirement(cfg, state, identity, index_path, filename)
         if adopted is not None:
             return adopted
         if path.exists():
             record = _read_record(path, identity)
             _write_slot(cfg, record, filename)
-            _queue_register(connection, record, filename)
+            if str(record["queue_position"]) not in state["active_slots"]:
+                _commit_queue_slot(cfg, state, record, filename)
             return record
         position_text = filename.partition("-")[0]
         if not position_text.isdigit():
@@ -657,60 +617,40 @@ def _prepare_with_queue(
         slot = _read_slot(cfg, position)
         if slot is not None and (slot["identity"] != identity or slot["filename"] != filename):
             raise ValueError("maintenance queue slot does not match its descriptor index.")
-        if slot is not None:
-            return _intervene_lost_progress(
-                cfg,
-                connection,
-                identity,
-                index_path,
-                filename,
-                slot["initial_record"],
-            )
-        else:
-            row = connection.execute(
-                "SELECT initial_record_json FROM queue_slots WHERE queue_position = ? AND identity_key = ?",
-                (position, key),
-            ).fetchone()
-            if row is None:
-                raise RuntimeError("active maintenance descriptor and recovery evidence are missing.")
-            initial = _validate_record(json.loads(row[0]), identity)
-            return _intervene_lost_progress(cfg, connection, identity, index_path, filename, initial)
+        if slot is None:
+            raise RuntimeError("active maintenance descriptor and recovery evidence are missing.")
+        return _intervene_lost_progress(cfg, state, identity, index_path, filename, slot["initial_record"])
 
     retired = _retired_root(cfg) / f"{key}.json"
     if retired.exists():
         return _read_record(retired, identity)
-    queued_record = _recover_queued_prepare(cfg, connection, identity, index_path)
+    queued_record = _recover_queued_prepare(cfg, state, identity, index_path)
     if queued_record is not None:
         return queued_record
-    reconstruction_complete = _advance_reconstruction(cfg, connection, 64)
-    queued_record = _recover_queued_prepare(cfg, connection, identity, index_path)
-    if queued_record is not None:
-        return queued_record
-    if not reconstruction_complete:
-        raise RuntimeError("maintenance queue reconstruction is in progress; retry preparation.")
-    record, filename, restore_migration = _queue_allocate(connection, identity, now, phase, cursor)
-    path = _active_root(cfg) / filename
-    check_mutation_fence(_index_root(cfg))
-    _index_root(cfg).mkdir(parents=True, exist_ok=True)
-    queue_meta = connection.execute("SELECT next_position, revision FROM queue_meta WHERE singleton = 1").fetchone()
-    atomic_replace(
-        _state_path(cfg),
+
+    position = state["next_position"]
+    record = _new_record(identity, position, now, phase, cursor)
+    filename = f"{position:020d}-{key}.json"
+    require_json_size(record, max_bytes=DESCRIPTOR_MAX_BYTES, record_type="maintenance_descriptor")
+    require_json_size(
         {
-            "maintenance_queue": {
-                "next_position": queue_meta[0],
-                "revision": queue_meta[1],
-                "slot_version": _QUEUE_SLOT_SCHEMA_VERSION,
+            "maintenance_queue_slot": {
+                "schema_version": _QUEUE_SLOT_SCHEMA_VERSION,
+                "identity": identity,
+                "queue_position": position,
+                "filename": filename,
+                "initial_record": record,
             }
         },
+        max_bytes=_QUEUE_SLOT_MAX_BYTES,
+        record_type="maintenance_queue_slot",
     )
-    # The allocation transaction already owns this identity and its initial
-    # record. Persist the authoritative reconstruction slot before completing
-    # the prepare, so deleting the derived DB after a successful return cannot
-    # lose the obligation.
+    check_mutation_fence(_index_root(cfg))
+    _index_root(cfg).mkdir(parents=True, exist_ok=True)
+    # Persist immutable slot first so interrupted prepare recovers at this exact position.
     _write_slot(cfg, record, filename)
-    _queue_register(connection, record, filename)
-    _finish_queue_allocation(connection, restore_migration)
-    _write_record(path, record)
+    _commit_queue_slot(cfg, state, record, filename)
+    _write_record(_active_root(cfg) / filename, record)
     atomic_replace(index_path, {"identity": identity, "location": "active", "filename": filename})
     return record
 
@@ -792,8 +732,7 @@ def prepare_target_work(
         check_mutation_fence(target_path)
         target_path.parent.mkdir(parents=True, exist_ok=True)
         atomic_replace(target_path, {"work_generation": generation})
-        record = _prepare_locked(cfg, identity, phase=phase, cursor=cursor)
-        return record
+        return _prepare_locked(cfg, identity, phase=phase, cursor=cursor)
 
 
 def read_work(
@@ -816,11 +755,8 @@ def read_work(
             if not isinstance(filename, str) or Path(filename).name != filename:
                 raise ValueError("maintenance descriptor index filename is invalid.")
             if index["location"] == "active":
-                connection = _queue_connection(cfg)
-                try:
-                    adopted = _adopt_retirement(cfg, connection, identity, index_path, filename)
-                finally:
-                    connection.close()
+                state = _load_queue_state_locked(cfg)
+                adopted = _adopt_retirement(cfg, state, identity, index_path, filename)
                 if adopted is not None:
                     return adopted
             return _read_record(base / filename, identity)
@@ -841,6 +777,7 @@ def _change_work(
     retirement_proof: dict[str, Any] | None = None,
     meaningful_progress: bool = False,
     progress_at: str | None = None,
+    queue_state: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     identity = record["identity"]
     if state is not None:
@@ -869,6 +806,7 @@ def _change_work(
     index = read_json_limited(index_path, max_bytes=4096, record_type="maintenance_index")
     current_base = _active_root(cfg) if index.get("location") == "active" else _retired_root(cfg)
     old_path = current_base / index["filename"]
+    q_state = queue_state if queue_state is not None else _load_queue_state_locked(cfg)
     if record["state"] in _TERMINAL_STATES:
         check_mutation_fence(_retired_root(cfg))
         _retired_root(cfg).mkdir(parents=True, exist_ok=True)
@@ -879,15 +817,19 @@ def _change_work(
         if current_base == _active_root(cfg):
             _unlink_durable(old_path)
         _unlink_durable(_slot_path(cfg, record["queue_position"]))
-        connection = _queue_connection(cfg)
-        try:
-            _queue_remove(connection, identity, record["queue_position"])
-        finally:
-            connection.close()
+        q_state["active_slots"].pop(str(record["queue_position"]), None)
+        q_state["selection_revision"] += 1
+        q_state["cycle_remaining"] = 0
+        q_state["cycle_min_due"] = None
+        _write_queue_state_locked(cfg, q_state)
         return record
     _write_record(old_path, record)
     if index.get("location") != "active":
         raise ValueError("terminal maintenance descriptor cannot be reopened.")
+    q_state["selection_revision"] += 1
+    q_state["cycle_remaining"] = 0
+    q_state["cycle_min_due"] = None
+    _write_queue_state_locked(cfg, q_state)
     return record
 
 
@@ -1019,126 +961,13 @@ def update_work(
         return _change_work(cfg, record, **changes)
 
 
-def _migrate_slot_entry(cfg: object, connection: sqlite3.Connection, name: str) -> None:
-    if not name.endswith(".json") or not name[:-5].isdigit():
-        return
-    position = int(name[:-5])
-    slot = _read_slot(cfg, position)
-    if slot is None:
-        return
-    identity = slot["identity"]
-    key = _identity_key(identity)
-    index_path = _index_root(cfg) / f"{key}.json"
-    try:
-        index = read_json_limited(index_path, max_bytes=4096, record_type="maintenance_index")
-    except FileNotFoundError:
-        index = None
-    if index is not None and (index.get("identity") != identity or index.get("location") not in {"active", "retired"}):
-        raise ValueError("maintenance descriptor index is invalid during queue reconstruction.")
-    if index is not None and index["location"] == "retired":
-        return
-    filename = index.get("filename") if index is not None else slot["filename"]
-    if not isinstance(filename, str) or Path(filename).name != filename:
-        raise ValueError("maintenance descriptor filename is invalid during queue reconstruction.")
-    active_path = _active_root(cfg) / filename
-    if active_path.exists():
-        record = _read_record(active_path, identity)
-    elif index is not None:
-        _intervene_lost_progress(cfg, connection, identity, index_path, filename, slot["initial_record"])
-        return
-    else:
-        record = slot["initial_record"]
-        _write_record(active_path, record)
-    if record["queue_position"] != position:
-        raise ValueError("maintenance descriptor queue position is invalid during reconstruction.")
-    check_mutation_fence(_index_root(cfg))
-    _index_root(cfg).mkdir(parents=True, exist_ok=True)
-    atomic_replace(index_path, {"identity": identity, "location": "active", "filename": filename})
-    _write_slot(cfg, slot["initial_record"], filename)
-    _queue_register(connection, slot["initial_record"], filename)
-
-
-def _migrate_active_entry(cfg: object, connection: sqlite3.Connection, name: str) -> None:
-    if not name.endswith(".json"):
-        return
-    path = _active_root(cfg) / name
-    try:
-        value = read_json_limited(path, max_bytes=DESCRIPTOR_MAX_BYTES, record_type="maintenance_descriptor")
-    except FileNotFoundError:
-        return
-    identity = value.get("identity") if type(value) is dict else None
-    if type(identity) is not dict:
-        raise ValueError("maintenance descriptor identity is invalid during queue reconstruction.")
-    record = _read_record(path, identity)
-    key = _identity_key(identity)
-    index_path = _index_root(cfg) / f"{key}.json"
-    try:
-        index = read_json_limited(index_path, max_bytes=4096, record_type="maintenance_index")
-    except FileNotFoundError:
-        index = None
-    if index is not None and (index.get("identity") != identity or index.get("location") not in {"active", "retired"}):
-        raise ValueError("maintenance descriptor index is invalid during queue reconstruction.")
-    if index is not None and index["location"] == "retired":
-        _unlink_durable(path)
-        return
-    if index is None:
-        check_mutation_fence(_index_root(cfg))
-        _index_root(cfg).mkdir(parents=True, exist_ok=True)
-        atomic_replace(index_path, {"identity": identity, "location": "active", "filename": name})
-    _write_slot(cfg, record, name)
-    _queue_register(connection, record, name)
-
-
-def _advance_reconstruction(cfg: object, connection: sqlite3.Connection, max_scan: int) -> bool:
-    """Boundedly rebuild the active-slot index from slots, then legacy records."""
-    row = connection.execute("SELECT migration_phase, migration_offset FROM queue_meta WHERE singleton = 1").fetchone()
-    if row is None:
-        raise RuntimeError("maintenance queue reconstruction metadata is missing.")
-    phase, offset = int(row[0]), int(row[1])
-    scanned = 0
-    while phase < _RECONSTRUCTION_COMPLETE and scanned < max_scan:
-        root = _slot_root(cfg) if phase == _RECONSTRUCTION_SCAN_SLOTS else _active_root(cfg)
-        if not root.is_dir():
-            name, next_offset = None, 0
-        else:
-            name, next_offset = read_directory_entry(root, offset)
-        if name is None:
-            phase += 1
-            offset = 0
-            continue
-        scanned += 1
-        if phase == _RECONSTRUCTION_SCAN_SLOTS:
-            _migrate_slot_entry(cfg, connection, name)
-        elif phase == _RECONSTRUCTION_SCAN_LEGACY_ACTIVE:
-            _migrate_active_entry(cfg, connection, name)
-        else:
-            _migrate_active_entry(cfg, connection, name)
-        offset = next_offset
-    connection.execute("BEGIN IMMEDIATE")
-    try:
-        connection.execute(
-            "UPDATE queue_meta SET migration_phase = ?, migration_offset = ? WHERE singleton = 1",
-            (phase, offset),
-        )
-        connection.execute("COMMIT")
-    except BaseException:
-        connection.execute("ROLLBACK")
-        raise
-    return phase >= _RECONSTRUCTION_COMPLETE
-
-
 def _candidate_record(
     cfg: object,
-    connection: sqlite3.Connection,
-    row: tuple[int, str, str, str],
+    state: dict[str, Any],
+    position: int,
+    identity: dict[str, str],
+    filename: str,
 ) -> tuple[dict[str, Any] | None, int]:
-    position, identity_json, filename, initial_json = row
-    identity = json.loads(identity_json)
-    if type(identity) is not dict or set(identity) != _IDENTITY_FIELDS:
-        raise ValueError("maintenance active-slot identity is invalid.")
-    initial_record = _validate_record(json.loads(initial_json), identity)
-    if initial_record["queue_position"] != position:
-        raise ValueError("maintenance active-slot initial position is invalid.")
     key = _identity_key(identity)
     index_path = _index_root(cfg) / f"{key}.json"
     try:
@@ -1150,11 +979,11 @@ def _candidate_record(
             raise ValueError("maintenance descriptor index is invalid.")
         if index["location"] == "retired":
             _unlink_durable(_slot_path(cfg, position))
-            _queue_remove(connection, identity, position)
+            _queue_remove_locked(cfg, state, position)
             return None, position
         if index.get("filename") != filename:
             raise ValueError("maintenance active-slot filename disagrees with its identity index.")
-        adopted = _adopt_retirement(cfg, connection, identity, index_path, filename)
+        adopted = _adopt_retirement(cfg, state, identity, index_path, filename)
         if adopted is not None:
             return None, position
     else:
@@ -1162,21 +991,25 @@ def _candidate_record(
         _index_root(cfg).mkdir(parents=True, exist_ok=True)
         atomic_replace(index_path, {"identity": identity, "location": "active", "filename": filename})
     slot = _read_slot(cfg, position)
-    if slot is None:
-        _write_slot(cfg, initial_record, filename)
-    elif slot["identity"] != identity or slot["filename"] != filename:
-        raise ValueError("maintenance queue slot disagrees with its active-slot index.")
     path = _active_root(cfg) / filename
     if not path.exists():
         if index is not None:
-            _intervene_lost_progress(cfg, connection, identity, index_path, filename, initial_record)
+            if slot is None:
+                raise RuntimeError("active maintenance descriptor and recovery evidence are missing.")
+            _intervene_lost_progress(cfg, state, identity, index_path, filename, slot["initial_record"])
             return None, position
-        _write_record(path, initial_record)
+        if slot is None:
+            raise RuntimeError("active maintenance descriptor and recovery evidence are missing.")
+        _write_record(path, slot["initial_record"])
         atomic_replace(index_path, {"identity": identity, "location": "active", "filename": filename})
-        return initial_record, position
+        return slot["initial_record"], position
     record = _read_record(path, identity)
     if record["queue_position"] != position:
         raise ValueError("maintenance descriptor position disagrees with its active-slot index.")
+    if slot is None:
+        _write_slot(cfg, record, filename)
+    elif slot["identity"] != identity or slot["filename"] != filename:
+        raise ValueError("maintenance queue slot disagrees with its active-slot index.")
     return record, position
 
 
@@ -1193,94 +1026,94 @@ def select_due_work(cfg: object, *, max_scan: int = 64) -> dict[str, Any]:
     """Select one due descriptor in persisted queue order with bounded discovery."""
     if type(max_scan) is not int or max_scan <= 0:
         raise ValueError("max_scan must be a positive integer.")
+    cache_key = Path(cfg.shared_root)
     with exclusive(_lock_path(cfg)):
-        connection = _queue_connection(cfg)
-        try:
-            if not _advance_reconstruction(cfg, connection, max_scan):
-                return {"descriptor": None, "next_due_at": None, "more": True}
-            meta = connection.execute(
-                """SELECT cursor_position, cycle_min_due, active_count, cycle_remaining
-                   FROM queue_meta WHERE singleton = 1"""
-            ).fetchone()
-            if meta is None:
-                raise RuntimeError("maintenance queue service metadata is missing.")
-            cursor_position = int(meta[0])
-            cycle_min_due = meta[1]
-            active_count = int(meta[2])
-            cycle_remaining = int(meta[3])
-            if active_count == 0:
-                connection.execute(
-                    "UPDATE queue_meta SET cursor_position = 0, cycle_min_due = NULL WHERE singleton = 1"
-                )
+        state = _load_queue_state_locked(cfg)
+        now = datetime.now(timezone.utc)
+        cached = _SELECT_CACHE.get(cache_key)
+        if cached is not None and cached[0] == state["queue_epoch"] and cached[1] == state["selection_revision"]:
+            cached_next_due = cached[2]
+            if cached_next_due is None:
                 return {"descriptor": None, "next_due_at": None, "more": False}
-            if cycle_remaining <= 0:
-                cycle_remaining = active_count
-            else:
-                cycle_remaining = min(cycle_remaining, active_count)
-            scan_limit = min(max_scan, cycle_remaining)
-            columns = "queue_position, identity_json, filename, initial_record_json"
-            rows = connection.execute(
-                f"SELECT {columns} FROM queue_slots WHERE queue_position > ? ORDER BY queue_position LIMIT ?",
-                (cursor_position, scan_limit),
-            ).fetchall()
-            if len(rows) < scan_limit:
-                wrapped = connection.execute(
-                    f"SELECT {columns} FROM queue_slots WHERE queue_position <= ? ORDER BY queue_position LIMIT ?",
-                    (cursor_position, scan_limit - len(rows)),
-                ).fetchall()
-                rows.extend(wrapped)
-            if not rows:
-                connection.execute(
-                    "UPDATE queue_meta SET cursor_position = 0, cycle_min_due = NULL WHERE singleton = 1"
-                )
-                return {"descriptor": None, "next_due_at": None, "more": False}
-            scanned_count = 0
+            try:
+                due_dt = datetime.fromisoformat(cached_next_due.replace("Z", "+00:00"))
+            except ValueError:
+                due_dt = None
+            if due_dt is not None and due_dt.tzinfo is not None and due_dt > now:
+                return {"descriptor": None, "next_due_at": cached_next_due, "more": False}
 
-            now = datetime.now(timezone.utc)
-            scanned_min_due = cycle_min_due
-            last_position = cursor_position
-            for row in rows:
-                record, position = _candidate_record(cfg, connection, row)
-                scanned_count += 1
-                last_position = position
-                if record is None:
-                    continue
-                if record["state"] in _TERMINAL_STATES:
-                    _change_work(
-                        cfg,
-                        record,
-                        state=record["state"],
-                        retirement_proof=record.get("retirement_proof") or {"source": "terminal_descriptor_recovery"},
-                    )
-                    continue
-                due_at = record["due_at"]
-                try:
-                    due = datetime.fromisoformat(due_at.replace("Z", "+00:00"))
-                except (AttributeError, TypeError, ValueError):
-                    continue
-                if due.tzinfo is None or due.utcoffset() is None:
-                    continue
-                if due > now:
-                    if scanned_min_due is None or due_at < scanned_min_due:
-                        scanned_min_due = due_at
-                    continue
-                connection.execute(
-                    """UPDATE queue_meta SET cursor_position = ?, cycle_remaining = ?, cycle_min_due = NULL
-                       WHERE singleton = 1""",
-                    (position, max(0, cycle_remaining - scanned_count)),
-                )
-                return {"descriptor": record, "next_due_at": scanned_min_due, "more": False}
+        active_slots = state["active_slots"]
+        active_count = len(active_slots)
+        if active_count == 0:
+            if state["cursor_position"] != 0 or state["cycle_min_due"] is not None or state["cycle_remaining"] != 0:
+                state["cursor_position"] = 0
+                state["cycle_remaining"] = 0
+                state["cycle_min_due"] = None
+                _write_queue_state_locked(cfg, state)
+            _SELECT_CACHE[cache_key] = (state["queue_epoch"], state["selection_revision"], None)
+            return {"descriptor": None, "next_due_at": None, "more": False}
 
-            remaining_after = max(0, cycle_remaining - scanned_count)
-            completed_cycle = remaining_after == 0
-            connection.execute(
-                """UPDATE queue_meta SET cursor_position = ?, cycle_remaining = ?, cycle_min_due = ?
-                   WHERE singleton = 1""",
-                (last_position, remaining_after, None if completed_cycle else scanned_min_due),
-            )
-            return {"descriptor": None, "next_due_at": scanned_min_due, "more": not completed_cycle}
-        finally:
-            connection.close()
+        cursor_position = state["cursor_position"]
+        cycle_min_due = state["cycle_min_due"]
+        cycle_remaining = state["cycle_remaining"]
+        if cycle_remaining <= 0:
+            cycle_remaining = active_count
+        else:
+            cycle_remaining = min(cycle_remaining, active_count)
+        scan_limit = min(max_scan, cycle_remaining)
+
+        sorted_positions = sorted(int(pos) for pos in active_slots)
+        after_cursor = [pos for pos in sorted_positions if pos > cursor_position]
+        before_or_equal = [pos for pos in sorted_positions if pos <= cursor_position]
+        ordered = (after_cursor + before_or_equal)[:scan_limit]
+
+        scanned_count = 0
+        scanned_min_due = cycle_min_due
+        last_position = cursor_position
+        for position in ordered:
+            entry = active_slots.get(str(position))
+            if entry is None:
+                continue
+            record, position = _candidate_record(cfg, state, position, entry["identity"], entry["filename"])
+            scanned_count += 1
+            last_position = position
+            if record is None:
+                continue
+            if record["state"] in _TERMINAL_STATES:
+                _change_work(
+                    cfg,
+                    record,
+                    state=record["state"],
+                    retirement_proof=record.get("retirement_proof") or {"source": "terminal_descriptor_recovery"},
+                    queue_state=state,
+                )
+                continue
+            due_at = record["due_at"]
+            try:
+                due = datetime.fromisoformat(due_at.replace("Z", "+00:00"))
+            except (AttributeError, TypeError, ValueError):
+                continue
+            if due.tzinfo is None or due.utcoffset() is None:
+                continue
+            if due > now:
+                if scanned_min_due is None or due_at < scanned_min_due:
+                    scanned_min_due = due_at
+                continue
+            state["cursor_position"] = position
+            state["cycle_remaining"] = max(0, cycle_remaining - scanned_count)
+            state["cycle_min_due"] = None
+            _write_queue_state_locked(cfg, state)
+            return {"descriptor": record, "next_due_at": scanned_min_due, "more": False}
+
+        remaining_after = max(0, cycle_remaining - scanned_count)
+        completed_cycle = remaining_after == 0
+        state["cursor_position"] = last_position
+        state["cycle_remaining"] = remaining_after
+        state["cycle_min_due"] = None if completed_cycle else scanned_min_due
+        _write_queue_state_locked(cfg, state)
+        if completed_cycle:
+            _SELECT_CACHE[cache_key] = (state["queue_epoch"], state["selection_revision"], scanned_min_due)
+        return {"descriptor": None, "next_due_at": scanned_min_due, "more": not completed_cycle}
 
 
 def retire_work(

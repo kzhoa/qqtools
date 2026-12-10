@@ -17,13 +17,13 @@ from ..launch_policy import (
     show_launch_handoff_policy,
     validate_launch_handoff_timeout_seconds,
 )
-from ..lease import LeasePolicy, lease_policy_path, load_lease_policy, reset_lease_policy, save_lease_policy
 from ..progress_policy import (
     reset_progress_policy,
     set_progress_policy,
     show_progress_policy,
     validate_interval_seconds,
 )
+from ..runtime.lease import LeasePolicy, lease_policy_path, load_lease_policy, reset_lease_policy, save_lease_policy
 from ..runtime.paths import shared_paths
 from ..runtime.store import iter_json, read_json
 from ..tmux_policy import reset_tmux_policy, set_tmux_policy, show_tmux_policy, validate_tmux_policy_enabled

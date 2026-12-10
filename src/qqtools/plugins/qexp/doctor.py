@@ -10,11 +10,11 @@ from typing import Any
 
 from .config_types import RootConfig
 from .layout import validate_root_contract
-from .lease import clock_capability
 from .runtime.attempt_logs import attempt_may_have_output, shared_log_blocker
 from .runtime.availability import rebuild_deadline_indexes
 from .runtime.dependency_projection import inspect_projection
 from .runtime.group_namespace import group_directory
+from .runtime.lease import clock_capability
 from .runtime.locks import schema_lock, schema_reader_lock
 from .runtime.observation.projection import inspect_observation, observation_path
 from .runtime.paths import attempt_path, local_paths, shared_paths, task_path
@@ -601,12 +601,15 @@ def repair_metadata(
 ) -> dict[str, Any]:
     if type(max_work_items) is not int or not 1 <= max_work_items <= GROUP_MEMBER_PAGE_SIZE:
         raise ValueError(f"max_work_items must be between 1 and {GROUP_MEMBER_PAGE_SIZE}.")
+    from .agent.context import cleanup_capture_roots
+    from .lifecycle import dispatch_task_lifecycle_hooks_noexcept
     from .runtime.maintenance import (
         CONTEXT_RESOLUTION_OPERATIONS,
         FULL_AUDIT_OPERATION_RESERVATION,
         advance_full_audit,
         create_invocation_ledger,
     )
+    from .runtime.maintenance_hooks import maintenance_hooks
 
     ledger = create_invocation_ledger(max_work_items)
     admission = ledger.reserve_operations(maximum_operations=FULL_AUDIT_OPERATION_RESERVATION)
@@ -628,14 +631,18 @@ def repair_metadata(
     if inspect_submission_control(cfg).get("state") == "unavailable":
         request_control_rebuild(cfg)
 
-    progress = advance_full_audit(
-        cfg,
-        reservation_runtime_root=reservation_runtime_root,
-        max_work_items=max_work_items,
-        ledger=ledger,
-        admission=admission,
-        retry_intervention=retry_intervention,
-    )
+    with maintenance_hooks(
+        on_lifecycle_event=dispatch_task_lifecycle_hooks_noexcept,
+        capture_roots_resolver=cleanup_capture_roots,
+    ):
+        progress = advance_full_audit(
+            cfg,
+            reservation_runtime_root=reservation_runtime_root,
+            max_work_items=max_work_items,
+            ledger=ledger,
+            admission=admission,
+            retry_intervention=retry_intervention,
+        )
     repaired = list(progress["repaired"])
     blocked = list(progress["blocked"])
     complete = progress["complete"] is True
@@ -705,7 +712,7 @@ def repair_metadata(
 
 def repair_orphans(cfg: RootConfig, *, reservation_runtime_root: Path | None = None) -> dict[str, Any]:
     from .runtime.attempt_recovery import recover_running_attempt
-    from .scheduler import finalize_orphaned_attempt
+    from .scheduling.offline_authority import finalize_orphaned_attempt
 
     repaired: list[str] = []
     blocked: list[dict[str, str]] = []

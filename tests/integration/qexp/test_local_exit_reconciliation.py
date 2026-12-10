@@ -4,9 +4,10 @@ from pathlib import Path
 
 import pytest
 
-from qqtools.plugins.qexp.agent import control_plane
+from qqtools.plugins.qexp import authority, config_types
 from qqtools.plugins.qexp.agent.bindings import ProjectBinding
 from qqtools.plugins.qexp.agent.context import MachineRuntime
+from qqtools.plugins.qexp.runtime.local_exit_reconciliation import LocalExitReconciler
 from qqtools.plugins.qexp.runtime.paths import local_paths
 from qqtools.plugins.qexp.runtime.resources.reservations import attach, reserve
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
@@ -63,21 +64,17 @@ def test_control_plane_local_exit_reconciliation_never_constructs_shared_authori
         assert path != shared_root and shared_root not in path.parents, "resolved unavailable shared path"
         return original_resolve(path, *args, **kwargs)
 
-    monkeypatch.setattr(control_plane, "RootConfig", reject_shared_constructor)
-    monkeypatch.setattr(control_plane, "_AuthoritySupervisor", reject_shared_constructor)
+    monkeypatch.setattr(config_types, "RootConfig", reject_shared_constructor)
+    monkeypatch.setattr(authority, "AuthoritySupervisor", reject_shared_constructor)
     monkeypatch.setattr(Path, "resolve", guarded_resolve)
-    plane = control_plane._MachineControlPlane(
-        runtime,
-        instance_id="test",
-        loop_interval=5.0,
-        started_at="2026-09-29T00:00:00Z",
-        available_gpus=[0],
+    reconciler = LocalExitReconciler(
+        runtime.project_paths(binding.project_id)["root"],
+        reservation_runtime_root=runtime.root,
+        project_id=binding.project_id,
     )
-    sample = {"phase_seconds": {}}
     try:
         for _ in range(3):
-            plane._reconcile_local_exits(binding, sample)
-        assert sample["local_reconciliation"] == "returned"
+            reconciler.reconcile(limit=8, bounded=True)
         if blocker is None:
             assert not active_path.exists()
         else:
@@ -88,5 +85,4 @@ def test_control_plane_local_exit_reconciliation_never_constructs_shared_authori
             assert read_json(observation_path) == observation
         assert not shared_root.exists()
     finally:
-        for reconciler in plane._outage_supervisors.values():
-            reconciler.close()
+        reconciler.close()

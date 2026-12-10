@@ -221,7 +221,7 @@ def assert_ready_writer_compatible(
     allow_absent: bool = False,
 ) -> None:
     """Validate the root writer fence and the current ready-index writer."""
-    from ...layout import validate_project_format
+    from ..project_format import validate_project_format
 
     if require_schema_gate:
         validate_project_format(cfg)

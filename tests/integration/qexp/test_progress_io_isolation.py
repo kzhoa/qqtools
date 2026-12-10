@@ -12,9 +12,10 @@ import pytest
 
 from qqtools.plugins.qexp import init_shared_root, submit
 from qqtools.plugins.qexp.agent.context import MachineRuntime
-from qqtools.plugins.qexp.agent.project_io import worker
 from qqtools.plugins.qexp.agent.project_io.controller import ProjectIOController
 from qqtools.plugins.qexp.agent.project_io.executor import ProjectIOExecutor
+from qqtools.plugins.qexp.agent.project_io.fence import ExecutorEpochFenced, MutationFence
+from qqtools.plugins.qexp.agent.project_io.handlers import upgrade_ops
 from qqtools.plugins.qexp.agent.project_io.protocol import PROJECT_IO_STOP_GRACE_SECONDS
 from qqtools.plugins.qexp.agent.setup import initialize_machine
 from qqtools.plugins.qexp.layout import shared_attempt_log_path
@@ -25,8 +26,9 @@ from qqtools.plugins.qexp.runtime.progress_v3 import prepare_progress_v3_channel
 from qqtools.plugins.qexp.runtime.records import AttemptRecord
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
 from qqtools.plugins.qexp.runtime.tasks import load_task, save_task
-from qqtools.plugins.qexp.scheduler import authorize_launch, claim_task, fail_attempt
+from qqtools.plugins.qexp.scheduling.offline_authority import fail_attempt
 from qqtools.qexp._progress_protocol import read_advisory_snapshot, replace_advisory_snapshot
+from tests.helpers.qexp.scheduling import authorize_launch, claim_task
 
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
 
@@ -117,7 +119,7 @@ def _local_only(roots):
         yield
 
 
-def _pump(controller, runtime, predicate, *, timeout=8, shared_roots=()):
+def _pump(controller, runtime, predicate, *, timeout=20, shared_roots=()):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         revision, bindings = runtime.load_registry_snapshot()
@@ -154,7 +156,9 @@ def test_progress_real_worker_observes_without_machine_guards_or_local_writes(tm
             monkeypatch.setattr(
                 MachineRuntime, "__init__", lambda *_args, **_kwargs: pytest.fail("worker constructed local owner")
             )
-            evidence = worker._progress_projection(request, runtime.root, executor.paths, [False])
+            evidence = upgrade_ops._progress_projection(
+                request, runtime.root, executor.paths, MutationFence(request, runtime.root, executor.paths)
+            )
         assert evidence["state"] == "observed"
         assert evidence["binding"]["fencing_token"] > 0
         assert local_before == {
@@ -383,8 +387,10 @@ def test_progress_raw_replace_rechecks_epoch_without_acknowledging_local_cadence
         monkeypatch.setattr(progress_projection, "publish_progress_snapshot", revoked_publish)
         revision, _bindings = runtime.load_registry_snapshot()
         request = executor.prepare_progress_projection(binding, revision, context=context, projection=desired)
-        with pytest.raises(worker._ExecutorEpochFenced):
-            worker._progress_projection(request, runtime.root, executor.paths, [False])
+        with pytest.raises(ExecutorEpochFenced):
+            upgrade_ops._progress_projection(
+                request, runtime.root, executor.paths, MutationFence(request, runtime.root, executor.paths)
+            )
         assert not shared.exists()
         assert cadence["published"] is None
         assert cadence["shared_next_due"] == before

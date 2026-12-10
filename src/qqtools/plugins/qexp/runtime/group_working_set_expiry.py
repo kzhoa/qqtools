@@ -10,7 +10,6 @@ from pathlib import Path
 from typing import Any
 
 from ..config_types import RootConfig
-from ..lease import clock_capability
 from . import group_working_set as index
 from .claim_archive_scan import is_pending_archive_clear
 from .group_activity import has_pending_activity, repair_activity_slice
@@ -20,6 +19,7 @@ from .group_discovery.coverage import GroupCoverage
 from .group_discovery.member_reader import MemberIdentity
 from .group_namespace import read_group
 from .group_working_set import is_index_initialized
+from .lease import clock_capability
 from .locks import group_writer_lock, task_lock
 from .operation_store import active_operation_path, archived_operation_path
 from .paths import attempt_path, shared_paths

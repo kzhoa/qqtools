@@ -12,6 +12,7 @@ import threading
 from pathlib import Path
 
 from .config_types import RootConfig
+from .domain.attempt_invariants import claim_matches_launch_envelope
 from .infrastructure.process import process_start_time_ticks as _process_start_time_ticks
 from .layout import load_root_config, shared_attempt_log_path
 from .progress_policy import canonical_interval_seconds, resolve_progress_policy
@@ -276,13 +277,12 @@ def run_attempt(
 def _matches_launch_claim(
     claim: object, attempt_id: str, fencing_token: int, launch_id: str, machine_name: str
 ) -> bool:
-    return (
-        isinstance(claim, dict)
-        and claim.get("attempt_id") == attempt_id
-        and claim.get("fencing_token") == fencing_token
-        and claim.get("launch_id") == launch_id
-        and claim.get("machine_name") == machine_name
-        and claim.get("launch_state") == "starting"
+    return claim_matches_launch_envelope(
+        claim,
+        attempt_id=attempt_id,
+        fencing_token=fencing_token,
+        launch_id=launch_id,
+        machine_name=machine_name,
     )
 
 

@@ -7,7 +7,7 @@ They qualify same-host filesystem/process behavior, not cross-host durability.
 ## Active responsibility cost and churn
 
 ```bash
-PYTHONPATH=src ~/.cache/qqtools/tox/unit/bin/python -m scripts.qualification.profile_local_responsibility \
+PYTHONPATH=src ~/.local/share/qqtools/tox/unit/bin/python -m scripts.qualification.profile_local_responsibility \
   --output /tmp/responsibility-profile --cycles 10000 --samples 3 --live 4 64 65 256
 ```
 
@@ -22,13 +22,13 @@ and small samples do not establish cold-start or tail-latency guarantees.
 ## Retained history and Task pagination
 
 ```bash
-PYTHONPATH=src ~/.cache/qqtools/tox/unit/bin/python -m pytest \
+PYTHONPATH=src ~/.local/share/qqtools/tox/unit/bin/python -m pytest \
   -p tests.helpers.qexp.authority_measurement \
   -p tests.helpers.qexp.history_qualification \
   tests/integration/qexp/test_authority_workload.py \
   --settled-history-count=100000 --settled-history-submissions=bulk \
   --authority-workload-output=/tmp/history-100000-bulk.json
-PYTHONPATH=src ~/.cache/qqtools/tox/unit/bin/python -m pytest \
+PYTHONPATH=src ~/.local/share/qqtools/tox/unit/bin/python -m pytest \
   tests/integration/qexp/test_observation_scale.py --run-stress -m stress -q
 ```
 
@@ -47,7 +47,7 @@ interference.
 ## Group service quiescence
 
 ```bash
-PYTHONPATH=src ~/.cache/qqtools/tox/unit/bin/python \
+PYTHONPATH=src ~/.local/share/qqtools/tox/unit/bin/python \
   -m scripts.qualification.profile_group_service_quiescence \
   --output /tmp/qexp-group-service-quiescence
 ```
@@ -63,7 +63,7 @@ retain its output as release evidence. Smaller `--histories`, `--cycles`, and
 ## Dormant Project working set
 
 ```bash
-PYTHONPATH=src ~/.cache/qqtools/tox/unit/bin/python \
+PYTHONPATH=src ~/.local/share/qqtools/tox/unit/bin/python \
   -m scripts.qualification.profile_qexp_working_set \
   --output /tmp/qexp-working-set --projects 1 100 1000 \
   --cycles 200 --soak-cycles 10000
@@ -84,7 +84,7 @@ actual wall duration and is not long-duration uptime evidence.
 without installing it or accessing existing project runtimes:
 
 ```bash
-PYTHONPATH=src ~/.cache/qqtools/tox/unit/bin/python -m scripts.qualification.probe_qexp_writer_fences \
+PYTHONPATH=src ~/.local/share/qqtools/tox/unit/bin/python -m scripts.qualification.probe_qexp_writer_fences \
   --output /tmp/qexp-writer-fences --ref v1.3.18 --ref v1.3.17
 ```
 
@@ -102,7 +102,7 @@ released machine agents and a released runner, then restart with current source.
 They require a short output path for tmux sockets, for example:
 
 ```bash
-PYTHONPATH=src ~/.cache/qqtools/tox/unit/bin/python -m scripts.qualification.probe_qexp_writer_fences \
+PYTHONPATH=src ~/.local/share/qqtools/tox/unit/bin/python -m scripts.qualification.probe_qexp_writer_fences \
   --output /tmp/qgn-rollout --ref v1.3.17 --ref v1.3.18 \
   --case live_namespace_upgrade --case paused_namespace_upgrade
 ```

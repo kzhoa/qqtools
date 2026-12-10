@@ -50,6 +50,7 @@ from ..agent.setup import (
     renew_local_registration,
     set_project_enablement,
 )
+from ..agent.upgrade_discovery import advance_registered_upgrades, inspect_project_upgrade, inspect_registered_upgrades
 from ..commands import configuration as configuration_commands
 from ..commands import context as context_commands
 from ..commands import plumbing as plumbing_commands
@@ -58,7 +59,6 @@ from ..layout import enable_idle_job_activation_writers, save_context
 from ..runtime.attempt_logs import log_readiness
 from ..runtime.resources.cpu_lane import get_cpu_lane_policy, set_cpu_lane_capacity
 from ..runtime.upgrade.framework import UpgradeCoordinator
-from ..runtime.upgrade.machine import advance_registered_upgrades, inspect_project_upgrade, inspect_registered_upgrades
 from .errors import CliOperationalError, CliUsageError, RemediationStep
 from .interaction import ask_yes_no, is_interactive_session
 from .outcome import CommandOutcome

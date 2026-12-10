@@ -11,18 +11,19 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from ..config_types import RootConfig
-from ..domain.policies import task_machine_matches
-from ..lifecycle import TerminalCommitResult
-from ..runtime.group_discovery.changes import record_task_change, settle_task_change
-from ..runtime.group_discovery.coverage import GroupCoverage, MemberIdentity
-from ..runtime.group_discovery.rechecks import GroupRechecks
-from ..runtime.group_namespace import group_authority_identity
-from ..runtime.locks import task_lock
-from ..runtime.operation_store import locate_operation_path
-from ..runtime.paths import attempt_path
-from ..runtime.records import AttemptRecord, TaskRecord, validate_identifier
-from ..runtime.store import read_json
-from ..runtime.tasks import load_task, save_task
+from .group_discovery.changes import settle_task_change
+from .group_discovery.coverage import GroupCoverage, MemberIdentity
+from .group_discovery.rechecks import GroupRechecks
+from .group_discovery.task_change_journal import record_task_change
+from .group_namespace import group_authority_identity
+from .locks import task_lock
+from .operation_store import locate_operation_path
+from .paths import attempt_path
+from .placement import task_machine_matches
+from .records import AttemptRecord, TaskRecord, utc_now, validate_identifier
+from .store import read_json
+from .tasks import load_task, save_task
+from .terminal_commit import TerminalCommitResult
 
 _DISCOVERY_VERSION = 1
 _LANE_COUNT = 4
@@ -742,8 +743,6 @@ def _request_termination(cfg: RootConfig, task: TaskRecord, control: dict[str, A
                 "requested_by": cfg.machine_name,
             }
         )
-        from ..runtime.records import utc_now
-
         if not task.control.get("cancellation_requested_at"):
             task.control["cancellation_requested_at"] = utc_now()
         task.meta["revision"] += 1

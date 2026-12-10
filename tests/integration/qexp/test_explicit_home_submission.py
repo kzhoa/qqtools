@@ -15,7 +15,7 @@ from qqtools.plugins.qexp.observer import inspect_task
 from qqtools.plugins.qexp.runtime.paths import group_path, submission_path
 from qqtools.plugins.qexp.runtime.store import read_json
 from qqtools.plugins.qexp.runtime.tasks import load_task
-from qqtools.plugins.qexp.scheduler import claim_task
+from tests.helpers.qexp.scheduling import claim_task
 
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
 

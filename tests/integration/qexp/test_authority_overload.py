@@ -5,14 +5,16 @@ from types import SimpleNamespace
 
 import pytest
 
-from qqtools.plugins.qexp import authority, authority_work, init_shared_root, lease, scheduler, submit
+from qqtools.plugins.qexp import authority, authority_work, init_shared_root, submit
 from qqtools.plugins.qexp.authority import AuthoritySupervisor
+from qqtools.plugins.qexp.infrastructure.clock import ClockCapability
 from qqtools.plugins.qexp.layout import shared_attempt_log_path
-from qqtools.plugins.qexp.lease import ClockCapability
-from qqtools.plugins.qexp.runtime import records
+from qqtools.plugins.qexp.runtime import lease, records
 from qqtools.plugins.qexp.runtime.paths import attempt_path, local_paths
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
 from qqtools.plugins.qexp.runtime.tasks import load_task
+from qqtools.plugins.qexp.scheduling import offline_authority
+from tests.helpers.qexp import scheduling as test_scheduling
 
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
 
@@ -45,17 +47,17 @@ def test_durable_owners_survive_saturated_discovery_and_clock_loss(
     supervisor.recover_startup()
     monkeypatch.setattr(supervisor._work, "_active_limit", active_count)
     attempts = []
-    healthy_capability = scheduler.clock_capability
+    healthy_capability = test_scheduling.clock_capability
     unavailable = ClockCapability("unavailable", "injected_stale_clock")
     for number in range(active_count):
         mode = "bounded_lease" if number % 2 == 0 else "holder_bound"
         monkeypatch.setattr(
-            scheduler, "clock_capability", healthy_capability if number % 2 == 0 else lambda *_args: unavailable
+            test_scheduling, "clock_capability", healthy_capability if number % 2 == 0 else lambda *_args: unavailable
         )
         task = submit(cfg, ["echo", "overload"])
-        attempt = scheduler.claim_task(cfg, task.task_id, [number])
+        attempt = test_scheduling.claim_task(cfg, task.task_id, [number])
         assert attempt is not None and attempt.authority_mode == mode
-        assert scheduler.authorize_launch(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token)
+        assert test_scheduling.authorize_launch(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token)
         shared_attempt_log_path(cfg, task.task_id, attempt.attempt_id).touch()
         claim = load_task(cfg, task.task_id).claim_control["active_claim"]
         attempt.authority_mode = claim["authority_mode"]
@@ -74,7 +76,7 @@ def test_durable_owners_survive_saturated_discovery_and_clock_loss(
         atomic_replace(paths["processes"] / f"{attempt.attempt_id}.json", {"process": process})
         supervisor._work._remember(attempt.attempt_id)
         attempts.append(attempt)
-    monkeypatch.setattr(scheduler, "clock_capability", healthy_capability)
+    monkeypatch.setattr(test_scheduling, "clock_capability", healthy_capability)
 
     def failed_cleanup(_attempt_id):
         raise OSError("injected unavailable maintenance")
@@ -111,11 +113,13 @@ def test_durable_owners_survive_saturated_discovery_and_clock_loss(
             # Arrivals exceed discovery's share of the selected per-tick work budget.
             for arrival in range(arrivals_per_turn):
                 task = submit(cfg, ["echo", "arrival"])
-                attempt = scheduler.claim_task(
+                attempt = test_scheduling.claim_task(
                     cfg, task.task_id, [active_count + (turn - 1) * arrivals_per_turn + arrival]
                 )
                 assert attempt is not None
-                assert scheduler.authorize_launch(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token)
+                assert test_scheduling.authorize_launch(
+                    cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token
+                )
                 shared_attempt_log_path(cfg, task.task_id, attempt.attempt_id).touch()
                 claim = load_task(cfg, task.task_id).claim_control["active_claim"]
                 registration = {
@@ -170,7 +174,7 @@ def test_durable_owners_survive_saturated_discovery_and_clock_loss(
         before = {
             attempt.attempt_id: read_json(attempt_path(cfg.shared_root, attempt.task_id, 1)) for attempt in attempts
         }
-        monkeypatch.setattr(scheduler, "clock_capability", lambda *_args: unavailable)
+        monkeypatch.setattr(offline_authority, "clock_capability", lambda *_args: unavailable)
         elapsed[0] += 130
         now[0] += timedelta(seconds=130)
         for _ in range(8):

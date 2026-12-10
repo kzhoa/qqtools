@@ -545,8 +545,8 @@ def test_retry_retires_orphan_for_cutover(tmp_path, monkeypatch, has_successor):
     from qqtools.plugins.qexp.commands.task import cancel, retry
     from qqtools.plugins.qexp.runtime.paths import attempt_path, shared_log_path
     from qqtools.plugins.qexp.runtime.resources.reservations import release
-    from qqtools.plugins.qexp.scheduler import authorize_launch, claim_task
     from tests.fixtures.qexp_legacy_ownership import persist_legacy_orphan
+    from tests.helpers.qexp.scheduling import authorize_launch, claim_task
 
     cfg = init_shared_root(tmp_path / ".qexp", "host", runtime_root=tmp_path / "local-machine")
     with monkeypatch.context() as patch:
@@ -649,7 +649,8 @@ def test_invalid_advisory_progress_is_preserved_until_apply(tmp_path, monkeypatc
 
 def test_stale_group_ready_journal_and_active_claim_are_reported_together(tmp_path, monkeypatch):
     from qqtools.plugins.qexp.layout import project_id
-    from qqtools.plugins.qexp.scheduler import cancel_task, claim_task
+    from qqtools.plugins.qexp.scheduling.offline_authority import cancel_task
+    from tests.helpers.qexp.scheduling import claim_task
 
     cfg, task, _ = _legacy(tmp_path, monkeypatch)
     root = cfg.shared_root
@@ -708,16 +709,16 @@ def test_migration_requires_exact_terminal_archive_to_discard_active_index(tmp_p
 
 @pytest.mark.parametrize("placement", ["exact", "wrong_identity", "wrong_position"])
 def test_retired_maintenance_receipt_clears_stale_descriptor_with_missing_operation(tmp_path, monkeypatch, placement):
-    from qqtools.plugins.qexp.runtime.maintenance_outbox import _identity_key, _record_path, prepare_work, retire_work
+    from qqtools.plugins.qexp.runtime.maintenance_outbox import _active_root, _identity_key, prepare_work, retire_work
 
     cfg, _, _ = _legacy(tmp_path, monkeypatch)
     key = {"kind": "submission", "target_id": "historical", "work_generation": "g1"}
     descriptor = prepare_work(cfg, **key)
-    path = _record_path(cfg, descriptor["identity"], "active")
+    path = _active_root(cfg) / f"{descriptor['queue_position']:020d}-{_identity_key(descriptor['identity'])}.json"
     retire_work(cfg, **key, proof={"operation_state": "completed", "operation_id": key["target_id"]})
     if placement == "wrong_identity":
         other = prepare_work(cfg, **dict(key, target_id="other"))
-        path = _record_path(cfg, other["identity"], "active")
+        path = _active_root(cfg) / f"{other['queue_position']:020d}-{_identity_key(other['identity'])}.json"
     elif placement == "wrong_position":
         descriptor["queue_position"] += 1
         path = path.with_name(f"{descriptor['queue_position']:020d}-{_identity_key(descriptor['identity'])}.json")
@@ -943,7 +944,8 @@ def test_resume_released_group_verification_failure(tmp_path, monkeypatch, capsy
     from qqtools.plugins.qexp.runtime.group_discovery.coverage import GroupCoverage
     from qqtools.plugins.qexp.runtime.group_discovery.discovery import GroupDiscoveryService
     from qqtools.plugins.qexp.runtime.paths import attempt_path, shared_log_path
-    from qqtools.plugins.qexp.scheduler import claim_task, fail_attempt
+    from qqtools.plugins.qexp.scheduling.offline_authority import fail_attempt
+    from tests.helpers.qexp.scheduling import claim_task
 
     cfg = init_shared_root(tmp_path / ".qexp", "host", runtime_root=tmp_path / "rt")
     root = cfg.shared_root
@@ -1009,9 +1011,10 @@ def test_resume_released_group_verification_failure(tmp_path, monkeypatch, capsy
 def _superseded_history(tmp_path, monkeypatch, *, count=1):
     from qqtools.plugins.qexp.commands.task import retry
     from qqtools.plugins.qexp.lifecycle import TerminalTransition, commit_terminal_transition_locked
+    from qqtools.plugins.qexp.runtime.authority_lock import authority_locks
     from qqtools.plugins.qexp.runtime.paths import shared_log_path
     from qqtools.plugins.qexp.runtime.resources.reservations import release
-    from qqtools.plugins.qexp.scheduler import authority_locks, authorize_launch, claim_task
+    from tests.helpers.qexp.scheduling import authorize_launch, claim_task
 
     cfg = init_shared_root(tmp_path / ".qexp", "host", runtime_root=tmp_path / "local-machine")
     with monkeypatch.context() as patch:
@@ -1094,7 +1097,9 @@ def test_replay_renamed_supersession_from_task_and_older_attempt(tmp_path, monke
         assert read_json(path)["attempt"]["authorization"] == historical_evidence[attempt.attempt_id]
         assert shared_log_path(root, new, attempt.attempt_id).read_bytes() == b"historical output\n"
         if historical_phase == "starting":
-            from qqtools.plugins.qexp.agent.project_io_terminal import observe_project_io_terminal_state
+            from qqtools.plugins.qexp.agent.project_io.supervision.terminal_convergence import (
+                observe_project_io_terminal_state,
+            )
 
             observation = observe_project_io_terminal_state(
                 cfg,
@@ -1160,7 +1165,7 @@ def test_replay_renamed_supersession_from_task_and_older_attempt(tmp_path, monke
     ],
 )
 def test_supersession_proof_and_drain_before_fence(tmp_path, monkeypatch, damage, reason):
-    from qqtools.plugins.qexp.agent.project_io_terminal import observe_project_io_terminal_state
+    from qqtools.plugins.qexp.agent.project_io.supervision.terminal_convergence import observe_project_io_terminal_state
     from qqtools.plugins.qexp.runtime.paths import attempt_path
     from qqtools.plugins.qexp.runtime.resources.reservations import release
 

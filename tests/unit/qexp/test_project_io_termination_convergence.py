@@ -4,7 +4,7 @@ from dataclasses import replace
 
 import pytest
 
-from qqtools.plugins.qexp.agent.project_io_termination_convergence import (
+from qqtools.plugins.qexp.agent.project_io.supervision.terminal_convergence import (
     TerminationConvergenceEvidence,
     classify_termination_convergence,
 )

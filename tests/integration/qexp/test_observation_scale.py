@@ -26,12 +26,34 @@ def test_retained_history_queries_remain_bounded_and_complete(tmp_path, monkeypa
     shapes.extend({"phase": phase, "group": group} for phase in phases for group in groups)
     reports = []
 
-    def no_inventory(*args, **kwargs):
+    from pathlib import Path
+
+    from qqtools.plugins.qexp.runtime.observation import event_log
+
+    events_root = event_log.events_root(cfg).resolve()
+    real_scandir = os.scandir
+    real_listdir = os.listdir
+
+    def _is_event_log_dir(path) -> bool:
+        try:
+            resolved = Path(os.fspath(path)).resolve()
+        except (TypeError, OSError):
+            return False
+        return resolved.is_relative_to(events_root)
+
+    def no_inventory(path=".", *args, **kwargs):
+        if _is_event_log_dir(path):
+            return real_scandir(path, *args, **kwargs)
+        raise AssertionError("indexed history query enumerated a directory")
+
+    def no_listdir(path=".", *args, **kwargs):
+        if _is_event_log_dir(path):
+            return real_listdir(path, *args, **kwargs)
         raise AssertionError("indexed history query enumerated a directory")
 
     with monkeypatch.context() as guard:
         guard.setattr(os, "scandir", no_inventory)
-        guard.setattr(os, "listdir", no_inventory)
+        guard.setattr(os, "listdir", no_listdir)
         for filters in shapes:
             expected = sorted(
                 identifier

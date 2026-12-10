@@ -12,11 +12,13 @@ from typing import Any
 from qqtools.version import __version__
 
 from ..config_types import RootConfig
-from ..layout import load_machine_registration, save_machine_registration, validate_project_format
-from ..lease import LeasePolicy, lease_expiry, load_lease_policy, parse_utc
+from ..infrastructure.clock import parse_utc
+from .lease import LeasePolicy, lease_expiry, load_lease_policy
 from .locks import exclusive, machine_lock
 from .paths import machine_registration_path, shared_paths
 from .project_activation import project_activation_transaction
+from .project_contract import load_machine_registration, save_machine_registration
+from .project_format import validate_project_format
 from .records import utc_now
 from .registration_protocol import read_registration_envelope, validate_registration
 from .responsibility_store import DurableIO

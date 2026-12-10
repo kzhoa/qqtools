@@ -35,6 +35,7 @@ from .group_members_rebuild import (
 from .index import (
     ReadyClassification,
     ReadyClassificationResult,
+    batch_stage_new_tasks,
     begin_primary_ready_index_rebuild,
     classify_ready_marker,
     commit_ready_publication,
@@ -118,6 +119,7 @@ __all__ = [
     "ReadyCursor",
     "ReadyIndexState",
     "ReadyMarkerRef",
+    "batch_stage_new_tasks",
     "ReadyPeek",
     "ReadyProbeBudgetExhausted",
     "ReadyScope",

@@ -1,29 +1,42 @@
-"""Clock-capability evidence and fenced lease policy for qexp."""
+"""Clock-capability persistence, timed-offer proofs, and fenced lease policy."""
 
 from __future__ import annotations
 
-import ctypes
 import math
-import os
 import random
-import re
-import subprocess
 import time
-import uuid
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
-from .config_types import RootConfig
-from .runtime.locks import exclusive
-from .runtime.paths import local_paths, shared_paths
-from .runtime.records import utc_now
-from .runtime.store import atomic_replace, read_json
+from ..config_types import RootConfig
+from ..infrastructure.clock import (
+    ClockCapability,
+    ClockObservation,
+    chrony_health,
+    holder_safe_deadline,
+    parse_utc,
+    reclaim_allowed_at,
+)
+from ..infrastructure.clock import _boot_id as _infra_boot_id
+from ..infrastructure.clock import _provider_observations as _infra_provider_observations
+from .locks import exclusive
+from .paths import local_paths, shared_paths
+from .records import utc_now
+from .store import atomic_replace, read_json
 
 AUTHORITY_MODES = ("bounded_lease", "holder_bound")
 LEASE_POLICY_LOCK_FILENAME = "lease-policy.lock"
+
+
+def _boot_id() -> str:
+    return _infra_boot_id()
+
+
+def _provider_observations(policy: LeasePolicy) -> tuple[list[ClockObservation], list[str]]:
+    return _infra_provider_observations(policy)
 
 
 class LeaseRenewalOutcome(str, Enum):
@@ -116,53 +129,6 @@ class LeasePolicy:
         return max(0.0, capped + random.uniform(-spread, spread))
 
 
-@dataclass(frozen=True, slots=True)
-class ClockObservation:
-    """One provider's conservative system-clock-to-UTC interval observation."""
-
-    observation_id: str
-    provider: str
-    observed_at: str
-    monotonic_observed_at: float
-    boot_id: str
-    lower_error_seconds: float
-    upper_error_seconds: float
-    max_drift_rate: float
-    provider_margin_seconds: float
-
-    @property
-    def observed_bound_seconds(self) -> float:
-        return max(abs(self.lower_error_seconds), abs(self.upper_error_seconds))
-
-    def bound_at(self, monotonic_now: float) -> float:
-        age = max(0.0, monotonic_now - self.monotonic_observed_at)
-        return self.observed_bound_seconds + age * self.max_drift_rate + self.provider_margin_seconds
-
-    def interval_at(self, monotonic_now: float) -> tuple[float, float]:
-        growth = max(0.0, monotonic_now - self.monotonic_observed_at) * self.max_drift_rate
-        margin = growth + self.provider_margin_seconds
-        return self.lower_error_seconds - margin, self.upper_error_seconds + margin
-
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
-
-    @classmethod
-    def from_dict(cls, value: dict[str, Any]) -> "ClockObservation":
-        return cls(**value)
-
-
-@dataclass(frozen=True, slots=True)
-class ClockCapability:
-    status: str
-    reason: str
-    observation: ClockObservation | None = None
-    providers: tuple[str, ...] = ()
-
-    @property
-    def is_healthy(self) -> bool:
-        return self.status == "healthy" and self.observation is not None
-
-
 def default_lease_policy_document() -> dict[str, Any]:
     return {"lease_policy": asdict(LeasePolicy())}
 
@@ -233,18 +199,6 @@ def lease_expiry(policy: LeasePolicy) -> str:
     )
 
 
-def parse_utc(value: str) -> datetime:
-    return datetime.fromisoformat(value.replace("Z", "+00:00"))
-
-
-def holder_safe_deadline(expires_at: str, holder_bound_seconds: float) -> datetime:
-    return parse_utc(expires_at) - timedelta(seconds=holder_bound_seconds)
-
-
-def reclaim_allowed_at(expires_at: str, holder_bound_seconds: float, reclaimer_bound_seconds: float) -> datetime:
-    return parse_utc(expires_at) + timedelta(seconds=holder_bound_seconds + reclaimer_bound_seconds)
-
-
 def new_timed_offer_proof(
     observation: ClockObservation,
     after_seconds: int,
@@ -299,139 +253,6 @@ def timed_offer_deadline_upper(deadline: str, proof: dict[str, Any]) -> datetime
         return deadline_at + timedelta(seconds=observation.bound_at(deadline_monotonic_at))
     except (OverflowError, TypeError, ValueError) as exc:
         raise ValueError("timed offer deadline bound is invalid.") from exc
-
-
-_OFFSET_PATTERN = re.compile(r"^System time\s*:\s*([+-]?[0-9.]+)\s+seconds", re.MULTILINE)
-_ROOT_DELAY_PATTERN = re.compile(r"^Root delay\s*:\s*([+-]?[0-9.]+)\s+seconds", re.MULTILINE)
-_DISPERSION_PATTERN = re.compile(r"^Root dispersion\s*:\s*([0-9.]+)\s+seconds", re.MULTILINE)
-_SKEW_PATTERN = re.compile(r"^Skew\s*:\s*([0-9.]+)\s+ppm", re.MULTILINE)
-_LEAP_PATTERN = re.compile(r"^Leap status\s*:\s*(.+)$", re.MULTILINE)
-
-
-def _boot_id() -> str:
-    try:
-        return open("/proc/sys/kernel/random/boot_id", encoding="utf-8").read().strip()
-    except OSError:
-        return "unknown-boot"
-
-
-def _chrony_observation(policy: LeasePolicy, *, run: Callable[..., Any] = subprocess.run) -> ClockObservation:
-    try:
-        completed = run(["chronyc", "tracking", "-n"], check=False, capture_output=True, text=True, timeout=5)
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise RuntimeError(f"chrony_unavailable:{type(exc).__name__}") from exc
-    if completed.returncode:
-        raise RuntimeError(f"chrony_exit:{completed.returncode}")
-    offset = _OFFSET_PATTERN.search(completed.stdout)
-    root_delay = _ROOT_DELAY_PATTERN.search(completed.stdout)
-    dispersion = _DISPERSION_PATTERN.search(completed.stdout)
-    skew = _SKEW_PATTERN.search(completed.stdout)
-    leap = _LEAP_PATTERN.search(completed.stdout)
-    if not all((offset, root_delay, dispersion, skew, leap)) or leap.group(1).strip() != "Normal":
-        raise RuntimeError("chrony_tracking_incomplete")
-    # chrony reports remaining system correction plus the NTP root distance components.
-    # Root delay contributes half its round-trip delay to one-way UTC uncertainty.
-    observed = abs(float(offset.group(1))) + abs(float(root_delay.group(1))) / 2 + float(dispersion.group(1))
-    return ClockObservation(
-        uuid.uuid4().hex,
-        "chrony",
-        utc_now(),
-        time.monotonic(),
-        _boot_id(),
-        -observed,
-        observed,
-        float(skew.group(1)) / 1_000_000,
-        policy.clock_provider_margin_seconds,
-    )
-
-
-class _Timex(ctypes.Structure):
-    _fields_ = [
-        ("modes", ctypes.c_uint),
-        ("offset", ctypes.c_long),
-        ("freq", ctypes.c_long),
-        ("maxerror", ctypes.c_long),
-        ("esterror", ctypes.c_long),
-        ("status", ctypes.c_int),
-        ("constant", ctypes.c_long),
-        ("precision", ctypes.c_long),
-        ("tolerance", ctypes.c_long),
-        ("time_sec", ctypes.c_long),
-        ("time_usec", ctypes.c_long),
-        ("tick", ctypes.c_long),
-        ("ppsfreq", ctypes.c_long),
-        ("jitter", ctypes.c_long),
-        ("shift", ctypes.c_int),
-        ("stabil", ctypes.c_long),
-        ("jitcnt", ctypes.c_long),
-        ("calcnt", ctypes.c_long),
-        ("errcnt", ctypes.c_long),
-        ("stbcnt", ctypes.c_long),
-        ("tai", ctypes.c_int),
-    ]
-
-
-_TIME_ERROR = 5
-_STA_UNSYNC = 0x0040
-_STA_CLOCKERR = 0x1000
-
-
-def _adjtimex_observation(policy: LeasePolicy) -> ClockObservation:
-    if os.name != "posix":
-        raise RuntimeError("linux_adjtimex_unavailable:unsupported_platform")
-    value = _Timex()
-    try:
-        libc = ctypes.CDLL(None, use_errno=True)
-        state = libc.adjtimex(ctypes.byref(value))
-    except (AttributeError, OSError) as exc:
-        raise RuntimeError(f"linux_adjtimex_unavailable:{type(exc).__name__}") from exc
-    if state < 0:
-        raise RuntimeError(f"linux_adjtimex_errno:{ctypes.get_errno()}")
-    if state == _TIME_ERROR or value.status & (_STA_UNSYNC | _STA_CLOCKERR):
-        raise RuntimeError("linux_adjtimex_unsynchronized")
-    if min(value.maxerror, value.esterror, value.precision, value.tolerance) < 0:
-        raise RuntimeError("linux_adjtimex_invalid_metrics")
-    # maxerror is the kernel's absolute maximum error.  The estimated error plus
-    # clock precision is included as a second independent conservative lower bound.
-    observed = max(value.maxerror / 1_000_000, (value.esterror + value.precision) / 1_000_000)
-    # Linux stores tolerance in the same 16.16 ppm representation as frequency.
-    return ClockObservation(
-        uuid.uuid4().hex,
-        "linux_adjtimex",
-        utc_now(),
-        time.monotonic(),
-        _boot_id(),
-        -observed,
-        observed,
-        value.tolerance / (65_536 * 1_000_000),
-        policy.clock_provider_margin_seconds,
-    )
-
-
-def chrony_health(policy: LeasePolicy, *, run: Callable[..., Any] = subprocess.run) -> tuple[bool, str]:
-    """Compatibility probe retained for diagnostics and provider contract tests."""
-    try:
-        observation = _chrony_observation(policy, run=run)
-    except RuntimeError as exc:
-        return False, str(exc)
-    if observation.bound_at(time.monotonic()) > policy.max_clock_skew_seconds:
-        return False, "chrony_error_bound_exceeds_policy"
-    return True, "healthy"
-
-
-def _provider_observations(policy: LeasePolicy) -> tuple[list[ClockObservation], list[str]]:
-    observations: list[ClockObservation] = []
-    reasons: list[str] = []
-    adapters: dict[str, Callable[[LeasePolicy], ClockObservation]] = {
-        "chrony": _chrony_observation,
-        "linux_adjtimex": _adjtimex_observation,
-    }
-    for provider in policy.clock_provider_priority:
-        try:
-            observations.append(adapters[provider](policy))
-        except RuntimeError as exc:
-            reasons.append(f"{provider}:{exc}")
-    return observations, reasons
 
 
 def clock_capability(cfg: RootConfig, policy: LeasePolicy | None = None) -> ClockCapability:
@@ -500,3 +321,34 @@ def persist_clock_observation(cfg: RootConfig, observation: ClockObservation) ->
 def authority_clock_health(cfg: RootConfig, policy: LeasePolicy | None = None) -> tuple[bool, str]:
     capability = clock_capability(cfg, policy)
     return capability.is_healthy, capability.reason
+
+
+__all__ = [
+    "AUTHORITY_MODES",
+    "AuthorityResolution",
+    "AuthorityResolutionOutcome",
+    "ClockCapability",
+    "ClockObservation",
+    "LEASE_POLICY_LOCK_FILENAME",
+    "LeaseFailureDetails",
+    "LeasePolicy",
+    "LeaseRenewalOutcome",
+    "LeaseRenewalResult",
+    "authority_clock_health",
+    "chrony_health",
+    "clock_capability",
+    "decode_lease_policy",
+    "default_lease_policy_document",
+    "holder_safe_deadline",
+    "lease_expiry",
+    "lease_policy_lock_path",
+    "lease_policy_path",
+    "load_lease_policy",
+    "new_timed_offer_proof",
+    "parse_utc",
+    "persist_clock_observation",
+    "reclaim_allowed_at",
+    "reset_lease_policy",
+    "save_lease_policy",
+    "timed_offer_deadline_upper",
+]

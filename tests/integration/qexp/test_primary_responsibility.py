@@ -9,13 +9,13 @@ import pytest
 
 from qqtools.plugins.qexp import init_shared_root
 from qqtools.plugins.qexp.agent.context import MachineRuntime
+from qqtools.plugins.qexp.agent.recovery_admission import fence_recovery_admission
 from qqtools.plugins.qexp.agent.recovery_capture import RecoveryCapture, recovery_owner
 from qqtools.plugins.qexp.authority import AuthoritySupervisor
 from qqtools.plugins.qexp.runtime import responsibility as membership
 from qqtools.plugins.qexp.runtime import responsibility_process_capture as processes
 from qqtools.plugins.qexp.runtime.authority_scan import EvidenceScan
 from qqtools.plugins.qexp.runtime.paths import local_paths
-from qqtools.plugins.qexp.runtime.recovery_admission import fence_recovery_admission
 from qqtools.plugins.qexp.runtime.responsibility import ResponsibilityReader, responsibility_root
 from qqtools.plugins.qexp.runtime.responsibility_completion import COMPLETION_FILE
 from qqtools.plugins.qexp.runtime.responsibility_store import Ledger, identity_key

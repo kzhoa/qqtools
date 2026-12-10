@@ -8,13 +8,15 @@ from threading import Event
 
 import pytest
 
-from qqtools.plugins.qexp import init_shared_root, scheduler, submit
+from qqtools.plugins.qexp import init_shared_root, submit
 from qqtools.plugins.qexp.agent.context import MachineRuntime
-from qqtools.plugins.qexp.agent.project_io import worker
 from qqtools.plugins.qexp.agent.project_io.executor import ProjectIOExecutor
+from qqtools.plugins.qexp.agent.project_io.fence import MutationFence
+from qqtools.plugins.qexp.agent.project_io.handlers import scheduler_ops
 from qqtools.plugins.qexp.agent.setup import initialize_machine
 from qqtools.plugins.qexp.runtime import submission
 from qqtools.plugins.qexp.runtime.attempt_logs import log_admission_status, log_readiness, new_generation
+from qqtools.plugins.qexp.runtime.authority_lock import authority_locks as _authority_locks
 from qqtools.plugins.qexp.runtime.locks import exclusive, task_lock
 from qqtools.plugins.qexp.runtime.paths import attempt_path, task_path
 from qqtools.plugins.qexp.runtime.resources.reservations import (
@@ -24,6 +26,8 @@ from qqtools.plugins.qexp.runtime.resources.reservations import (
     reserved_gpu_ids,
 )
 from qqtools.plugins.qexp.runtime.store import atomic_replace
+from qqtools.plugins.qexp.scheduling import project_io_transitions
+from tests.helpers.qexp import scheduling as test_scheduling
 
 pytestmark = pytest.mark.integration
 
@@ -32,7 +36,7 @@ def _invalidate_while_claim_waits(monkeypatch, cfg, task, claim):
     entered = Event()
     start_acquisition = Event()
     acquiring = Event()
-    authority_locks = scheduler.authority_locks
+    authority_locks = _authority_locks
 
     @contextmanager
     def observe_authority_wait(cfg, task):
@@ -45,7 +49,8 @@ def _invalidate_while_claim_waits(monkeypatch, cfg, task, claim):
     before = task_path(cfg.shared_root, task.task_id).read_bytes()
     readiness = log_admission_status(cfg.shared_root)
     assert readiness["state"] == "ready"
-    monkeypatch.setattr(scheduler, "authority_locks", observe_authority_wait)
+    monkeypatch.setattr(test_scheduling, "authority_locks", observe_authority_wait)
+    monkeypatch.setattr(project_io_transitions, "authority_locks", observe_authority_wait)
     with ThreadPoolExecutor(max_workers=1) as pool:
         pending = pool.submit(claim)
         try:
@@ -89,7 +94,7 @@ def test_direct_claim_rechecks_log_admission_after_task_authority_wait(tmp_path,
     task = submit(cfg, ["true"])
 
     outcome = _invalidate_while_claim_waits(
-        monkeypatch, cfg, task, lambda: scheduler.claim_task(cfg, task.task_id, [0])
+        monkeypatch, cfg, task, lambda: test_scheduling.claim_task(cfg, task.task_id, [0])
     )
 
     assert outcome is None
@@ -168,7 +173,12 @@ def test_project_io_claim_rechecks_log_admission_after_task_authority_wait(tmp_p
         )
 
         outcome = _invalidate_while_claim_waits(
-            monkeypatch, cfg, task, lambda: worker._scheduler_claim(claim, runtime.root)
+            monkeypatch,
+            cfg,
+            task,
+            lambda: scheduler_ops._scheduler_claim(
+                claim, runtime.root, MutationFence(claim, runtime.root, executor.paths)
+            ),
         )
 
         assert outcome == {"outcome": "no_claim", "reason": "attempt_logs_unverified"}

@@ -14,6 +14,7 @@ from qqtools.plugins.qexp.agent.project_io.executor import ProjectIOExecutor
 from qqtools.plugins.qexp.agent.recovery_enrollment import RecoveryEnrollment
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
 from tests.helpers.qexp.lifecycle import wait_until
+from tests.helpers.qexp.scheduling import attached_project_io_executor
 
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
 
@@ -41,7 +42,7 @@ def test_dispatch_allows_registration_but_excludes_migration_and_rollback(tmp_pa
         return []
 
     monkeypatch.setattr(dispatch_loop, "_dispatch_machine_cycle_locked", dispatch)
-    with ThreadPoolExecutor(max_workers=1) as pool:
+    with attached_project_io_executor(runtime), ThreadPoolExecutor(max_workers=1) as pool:
         future = pool.submit(dispatch_loop.dispatch_machine_cycle, runtime, available_gpus=[])
         try:
             assert entered.wait(5)

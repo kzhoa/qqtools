@@ -14,13 +14,12 @@ from typing import TYPE_CHECKING, Any, Literal
 from ..runtime.records import validate_identifier
 from ..runtime.store import atomic_replace
 from .machine_snapshot_publication_health import SNAPSHOT_COVERAGE_FILENAME, SnapshotPublicationHealth
-from .project_io.json_data import copy_json_data
+from .project_io.protocol import copy_json_data
 
 if TYPE_CHECKING:
     from .bindings import ProjectBinding
     from .context import MachineRuntime
-    from .project_io.identity import ValidationIdentity
-    from .project_io.protocol import ProjectIORequest, ProjectIOResult
+    from .project_io.protocol import ProjectIORequest, ProjectIOResult, ValidationIdentity
     from .scheduler_diagnostics import ProducerCoverageCheckpoint
 
 

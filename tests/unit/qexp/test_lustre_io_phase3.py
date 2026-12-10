@@ -1,0 +1,366 @@
+"""Unit tests for Phase 3 Lustre metadata I/O reduction (task-events-v1 append-log + local SQLite WAL cache)."""
+
+from __future__ import annotations
+
+import os
+import threading
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+from qqtools.plugins.qexp import init_shared_root, observer, submit
+from qqtools.plugins.qexp.runtime.locks import task_writer_lock
+from qqtools.plugins.qexp.runtime.observation import event_log, local_cache, projection
+from qqtools.plugins.qexp.runtime.project_format import (
+    TASK_EVENTS_CAPABILITY,
+    UnsupportedFormatError,
+    schema_version_path,
+    validate_project_schema,
+)
+from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
+from qqtools.plugins.qexp.runtime.tasks import delete_task, load_task, save_task
+
+
+def _make_cfg(tmp_path: Path, machine: str = "host-a"):
+    return init_shared_root(tmp_path / ".qexp", machine, runtime_root=tmp_path / f"rt-{machine}")
+
+
+def test_framed_crc32_torn_eof_and_midstream_corruption(tmp_path: Path):
+    cfg = _make_cfg(tmp_path)
+    state = projection.read_state(cfg)
+    assert state is not None
+    epoch = state["generation"]
+
+    ev1 = {
+        "op": "upsert",
+        "task_id": "task00000001",
+        "submission_operation_id": "sub-1",
+        "created_at": "2026-12-09T10:00:00Z",
+        "task_revision": 1,
+        "permanent": False,
+        "group_name": "grp",
+        "name": "t1",
+        "phase": "queued",
+        "phase_changed_at": "2026-12-09T10:00:00Z",
+    }
+    ev2 = {**ev1, "task_id": "task00000002", "name": "t2"}
+    seq, offset = event_log.append_events(cfg, epoch, [ev1])
+    seg_path = event_log.segment_path(cfg, epoch, cfg.machine_name, seq)
+
+    # Append a torn/truncated trailing frame at EOF.
+    frame2 = event_log.encode_frame(ev2)
+    with seg_path.open("ab") as fh:
+        fh.write(frame2[: len(frame2) // 2])
+
+    frames, end_off, truncated = event_log.read_segment_frames(seg_path, 0)
+    assert truncated is True
+    assert len(frames) == 1
+    assert end_off == offset
+
+    # Next append repairs the torn EOF under the stream lock without losing ev1 or ev2.
+    event_log.append_events(cfg, epoch, [ev2])
+    frames, _end_off, truncated = event_log.read_segment_frames(seg_path, 0)
+    assert truncated is False
+    assert [ev["task_id"] for _off, ev in frames] == ["task00000001", "task00000002"]
+
+    # Mid-stream CRC bit-flip raises EventLogCorruptionError.
+    raw = bytearray(seg_path.read_bytes())
+    raw[20] ^= 0x01
+    seg_path.write_bytes(bytes(raw))
+    with pytest.raises(event_log.EventLogCorruptionError):
+        event_log.read_segment_frames(seg_path, 0)
+
+
+def test_deletion_tombstones_permanent_vs_rollback_resubmission(tmp_path: Path):
+    cfg = _make_cfg(tmp_path)
+    state = projection.read_state(cfg)
+    assert state is not None
+    epoch = state["generation"]
+
+    # 1. Aborted-submission rollback (permanent=False) + explicit-ID resubmission with new submission_operation_id.
+    first_upsert = {
+        "op": "upsert",
+        "task_id": "reuse0000001",
+        "submission_operation_id": "sub-1",
+        "created_at": "2026-12-09T10:00:00Z",
+        "task_revision": 1,
+        "permanent": False,
+        "group_name": "g1",
+        "name": "v1",
+        "phase": "queued",
+        "phase_changed_at": "2026-12-09T10:00:00Z",
+    }
+    rollback_delete = {
+        **first_upsert,
+        "op": "delete",
+        "permanent": False,
+    }
+    resubmitted_upsert = {
+        "op": "upsert",
+        "task_id": "reuse0000001",
+        "submission_operation_id": "sub-2",
+        "created_at": "2026-12-09T10:01:00Z",
+        "task_revision": 1,
+        "permanent": False,
+        "group_name": "g1",
+        "name": "v2",
+        "phase": "queued",
+        "phase_changed_at": "2026-12-09T10:01:00Z",
+    }
+    # Write across different machine streams in reverse order to prove cross-stream determinism.
+    event_log.append_events(cfg, epoch, [resubmitted_upsert], machine_name="host-b")
+    event_log.append_events(cfg, epoch, [rollback_delete], machine_name="host-c")
+    event_log.append_events(cfg, epoch, [first_upsert], machine_name="host-a")
+
+    with local_cache.LocalObservationCache(cfg) as cache:
+        cache.sync(epoch)
+        counts = cache.phase_counts()
+        assert counts["queued"] == 1
+        keys, exhausted = cache.query_candidates(name="v2")
+        assert keys == ("reuse0000001",)
+        assert exhausted is True
+
+    # 2. Permanent cleanup delete dominates everything, even a later-timestamp upsert.
+    perm_delete = {
+        **resubmitted_upsert,
+        "op": "delete",
+        "permanent": True,
+    }
+    event_log.append_events(cfg, epoch, [perm_delete], machine_name="host-a")
+    with local_cache.LocalObservationCache(cfg) as cache:
+        cache.sync(epoch)
+        assert cache.phase_counts()["queued"] == 0
+        keys, _ = cache.query_candidates()
+        assert keys == ()
+
+
+def test_out_of_order_multi_stream_replay_converges(tmp_path: Path):
+    cfg = _make_cfg(tmp_path)
+    epoch = projection.read_state(cfg)["generation"]
+
+    rev1 = {
+        "op": "upsert",
+        "task_id": "multi0000001",
+        "submission_operation_id": "sub-1",
+        "created_at": "2026-12-09T10:00:00Z",
+        "task_revision": 1,
+        "permanent": False,
+        "group_name": "g1",
+        "name": "job",
+        "phase": "queued",
+        "phase_changed_at": "2026-12-09T10:00:00Z",
+    }
+    rev2 = {**rev1, "task_revision": 2, "phase": "running", "phase_changed_at": "2026-12-09T10:00:05Z"}
+    rev3 = {**rev1, "task_revision": 3, "phase": "succeeded", "phase_changed_at": "2026-12-09T10:00:10Z"}
+
+    # Machine names sorted alphabetically read host-a, host-b, host-c.
+    # Put highest revision on host-a and oldest on host-c.
+    event_log.append_events(cfg, epoch, [rev3], machine_name="host-a")
+    event_log.append_events(cfg, epoch, [rev2], machine_name="host-b")
+    event_log.append_events(cfg, epoch, [rev1], machine_name="host-c")
+
+    with local_cache.LocalObservationCache(cfg) as cache:
+        cache.sync(epoch)
+        assert cache.phase_counts()["succeeded"] == 1
+        assert cache.phase_counts()["queued"] == 0
+        assert cache.query_candidates(phase="succeeded")[0] == ("multi0000001",)
+
+
+def test_hydration_reflects_unchanged_phase_updates_immediately(tmp_path: Path):
+    cfg = _make_cfg(tmp_path)
+    task = submit(cfg, ["true"], task_id="hydr00000001", name="alpha", group="g1")
+
+    # Mutate queue_scope and reason without changing (phase, group_name, name) -> Phase 1.2 fast path.
+    with task_writer_lock(cfg, task.task_id, "g1"):
+        loaded = load_task(cfg, task.task_id)
+        loaded.placement_policy["sharing_mode"] = "spillover"
+        loaded.placement_runtime["queue_scope"] = "shared"
+        loaded.state["reason"] = "shared_by_operator"
+        loaded.meta["revision"] += 1
+        save_task(cfg, loaded)
+
+    page = observer.list_tasks_page(cfg, name="alpha")
+    assert len(page["items"]) == 1
+    assert page["items"][0]["queue_scope"] == "shared"
+    assert page["items"][0]["reason"] == "shared_by_operator"
+
+    # Delete task permanently and verify phase counts drop to 0.
+    with task_writer_lock(cfg, task.task_id, "g1"):
+        delete_task(cfg, task.task_id, permanent=True)
+    summary = observer.read_dashboard_summary(cfg)
+    assert summary["counts_exact"] is True
+    assert summary["phase_counts"]["queued"] == 0
+
+
+def test_concurrent_same_host_appends_and_compaction_lose_zero_events(tmp_path: Path):
+    cfg = _make_cfg(tmp_path)
+    epoch = projection.read_state(cfg)["generation"]
+    errors: list[BaseException] = []
+
+    def writer(worker_idx: int) -> None:
+        try:
+            for item_idx in range(25):
+                tid = f"w{worker_idx:02d}t{item_idx:06d}"
+                event_log.append_events(
+                    cfg,
+                    epoch,
+                    [
+                        {
+                            "op": "upsert",
+                            "task_id": tid,
+                            "submission_operation_id": f"sub-{tid}",
+                            "created_at": "2026-12-09T10:00:00Z",
+                            "task_revision": 1,
+                            "permanent": False,
+                            "group_name": "conc",
+                            "name": tid,
+                            "phase": "queued",
+                            "phase_changed_at": "2026-12-09T10:00:00Z",
+                        }
+                    ],
+                )
+        except BaseException as exc:
+            errors.append(exc)
+
+    def compactor() -> None:
+        try:
+            for _ in range(3):
+                event_log.compact_epoch(cfg, epoch, retain_segments=0)
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=writer, args=(idx,)) for idx in range(4)]
+    threads.append(threading.Thread(target=compactor))
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert errors == []
+    with local_cache.LocalObservationCache(cfg) as cache:
+        cache.sync(epoch)
+        assert cache.phase_counts()["queued"] == 100
+        keys, exhausted = cache.query_candidates(limit=200)
+        assert len(keys) == 100
+        assert exhausted is True
+
+
+def test_tmp_fallback_rejects_symlink_attack(tmp_path: Path):
+    target = tmp_path / "real_dir"
+    target.mkdir()
+    symlink = tmp_path / "symlink_cache"
+    symlink.symlink_to(target)
+    with pytest.raises((OSError, PermissionError)):
+        local_cache._ensure_secure_dir(symlink, enforce_private_mode=True)
+
+
+def test_l2_upgrade_from_1_4_1_deletes_generations_and_gates_old_writers(tmp_path: Path):
+    cfg = _make_cfg(tmp_path)
+    submit(cfg, ["true"], task_id="a1b2c3d4e5f1", group="g1", name="n1")
+    submit(cfg, ["true"], task_id="a1b2c3d4e5f2", group="g1", name="n2")
+
+    # Simulate a 1.4.1 project: required_capabilities=[] and legacy generations/ present.
+    schema_file = schema_version_path(cfg)
+    doc = read_json(schema_file)
+    doc["schema"]["required_capabilities"] = []
+    atomic_replace(schema_file, doc)
+    legacy_dir = projection.observation_path(cfg) / "generations" / "deadbeef"
+    legacy_dir.mkdir(parents=True, exist_ok=True)
+    (legacy_dir / "root.json").write_text("{}")
+
+    result = projection.upgrade_to_task_events_v1(cfg)
+    assert result["task_count"] == 2
+    assert result["removed_legacy_generations"] is True
+    assert not (projection.observation_path(cfg) / "generations").exists()
+
+    upgraded_schema = read_json(schema_file)["schema"]
+    assert TASK_EVENTS_CAPABILITY in upgraded_schema["required_capabilities"]
+    # Current reader accepts task-events-v1.
+    validate_project_schema(upgraded_schema)
+    # Simulated unupgraded 1.4.1 writer check (`required_capabilities != []`) fails closed.
+    assert upgraded_schema.get("required_capabilities", []) != []
+    # Unknown capability still fails closed.
+    with pytest.raises(UnsupportedFormatError):
+        validate_project_schema({**upgraded_schema, "required_capabilities": [TASK_EVENTS_CAPABILITY, "future-v9"]})
+
+    # Queries immediately see both tasks from the fresh snapshot.
+    page = observer.list_tasks_page(cfg)
+    assert [item["task_id"] for item in page["items"]] == ["a1b2c3d4e5f1", "a1b2c3d4e5f2"]
+
+
+def test_same_second_resubmission_with_smaller_sub_id_beats_rollback_tombstone(tmp_path: Path):
+    import itertools
+
+    # Test all 6 cross-stream replay permutations with identical created_at and new_sub_id < old_sub_id.
+    old_upsert = {
+        "op": "upsert",
+        "task_id": "samesec00001",
+        "submission_operation_id": "sub-ffff",
+        "created_at": "2026-12-09T10:00:00Z",
+        "task_revision": 1,
+        "permanent": False,
+        "group_name": "g1",
+        "name": "old",
+        "phase": "queued",
+        "phase_changed_at": "2026-12-09T10:00:00Z",
+    }
+    old_delete = {**old_upsert, "op": "delete", "permanent": False}
+    new_upsert = {
+        **old_upsert,
+        "submission_operation_id": "sub-0001",
+        "name": "fresh",
+    }
+    for perm_idx, perm in enumerate(itertools.permutations([old_upsert, old_delete, new_upsert])):
+        sub_tmp = tmp_path / f"perm-{perm_idx}"
+        cfg = _make_cfg(sub_tmp)
+        epoch = projection.read_state(cfg)["generation"]
+        for machine, event in zip(("host-a", "host-b", "host-c"), perm, strict=True):
+            event_log.append_events(cfg, epoch, [event], machine_name=machine)
+        with local_cache.LocalObservationCache(cfg) as cache:
+            cache.sync(epoch)
+            assert cache.phase_counts()["queued"] == 1
+            assert cache.query_candidates(name="fresh")[0] == ("samesec00001",)
+        compacted = event_log.compact_epoch(cfg, epoch, retain_segments=0)
+        assert compacted["task_count"] == 1
+        with local_cache.LocalObservationCache(cfg) as cache:
+            cache.sync(epoch)
+            assert cache.phase_counts()["queued"] == 1
+            assert cache.query_candidates(name="fresh")[0] == ("samesec00001",)
+
+
+def test_cache_reloads_snapshot_when_untracked_machine_retired_segments(tmp_path: Path):
+    cfg = _make_cfg(tmp_path)
+    epoch = projection.read_state(cfg)["generation"]
+    # First sync while only host-a exists.
+    with local_cache.LocalObservationCache(cfg) as cache:
+        cache.sync(epoch)
+        assert cache.phase_counts()["queued"] == 0
+
+    # New machine host-b writes an event and compaction retires segment 1 immediately.
+    event_log.append_events(
+        cfg,
+        epoch,
+        [
+            {
+                "op": "upsert",
+                "task_id": "newmach00001",
+                "submission_operation_id": "sub-new",
+                "created_at": "2026-12-09T10:00:00Z",
+                "task_revision": 1,
+                "permanent": False,
+                "group_name": "g1",
+                "name": "from-b",
+                "phase": "queued",
+                "phase_changed_at": "2026-12-09T10:00:00Z",
+            }
+        ],
+        machine_name="host-b",
+    )
+    event_log.compact_epoch(cfg, epoch, retain_segments=0)
+
+    # Next sync on the existing cache must detect the retired segment and reload from snapshot.
+    with local_cache.LocalObservationCache(cfg) as cache:
+        cache.sync(epoch)
+        assert cache.phase_counts()["queued"] == 1
+        assert cache.query_candidates(name="from-b")[0] == ("newmach00001",)

@@ -9,9 +9,10 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from ..config_types import RootConfig
+from ..infrastructure.clock import parse_utc
 from ..layout import save_machine_registration, validate_root_contract
-from ..lease import lease_policy_lock_path, load_lease_policy, parse_utc
 from ..runtime.authority_scan import validate_evidence_path
+from ..runtime.lease import lease_policy_lock_path, load_lease_policy
 from ..runtime.locks import exclusive, machine_lock, schema_lock
 from ..runtime.paths import attempt_path, lock_path, shared_paths
 from ..runtime.records import AttemptRecord, TaskRecord, utc_now, validate_identifier
@@ -27,7 +28,7 @@ from .bindings import ProjectBinding
 from .config import validate_agent_name
 from .context import MachineRuntime
 from .inventory import canonical_shared_root
-from .project_io_terminal import _has_superseded_ownership
+from .project_io.supervision.terminal_convergence import _has_superseded_ownership
 
 
 def _directory_identity(path: Path) -> tuple[int, int]:

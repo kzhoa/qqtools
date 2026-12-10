@@ -18,6 +18,7 @@ def _instrument_children(monkeypatch, tmp_path, body):
     script = tmp_path / "instrument_worker.py"
     script.write_text(
         "from qqtools.plugins.qexp.agent.project_io import worker\n"
+        "from qqtools.plugins.qexp.agent.project_io.handlers import upgrade_ops\n"
         "from qqtools.plugins.qexp.runtime.upgrade import UpgradeCoordinator\n"
         + body
         + "\nraise SystemExit(worker.main())\n"
@@ -53,7 +54,7 @@ def test_controller_rotates_backlogged_projects_with_one_slot(tmp_path, monkeypa
         """def service(*args):
     return {'state':'runnable','pending':True,'can_run':True,'admission_blocked':False,
             'idle_blocking':True,'next_probe_at':None}
-worker._upgrade_service = service""",
+upgrade_ops._upgrade_service = service""",
     )
     admitted = []
     original_start = executor.start

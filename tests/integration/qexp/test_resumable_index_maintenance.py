@@ -459,7 +459,7 @@ def test_queue_reconstruction_does_not_reset_lost_progress(tmp_path: Path) -> No
     root = cfg.shared_root / "operations" / "maintenance-v1"
     [descriptor_path] = list((root / "active").glob("*.json"))
     descriptor_path.unlink()
-    (root / "queue-index.sqlite3").unlink()
+    (root / "queue.json").unlink(missing_ok=True)
 
     selected = select_due_work(cfg)
     persisted = read_work(cfg, kind="ready", target_id="reconstruct-progress", work_generation="generation")
@@ -495,7 +495,7 @@ def test_queue_reconstruction_preserves_healthy_current_progress(tmp_path: Path)
         publish_activation=False,
     )
     root = cfg.shared_root / "operations" / "maintenance-v1"
-    (root / "queue-index.sqlite3").unlink()
+    (root / "queue.json").unlink(missing_ok=True)
 
     selected = {}
     for _ in range(32):
@@ -521,18 +521,18 @@ def test_prepare_retry_recovers_crash_after_json_slot_before_queue_confirmation(
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
     from qqtools.plugins.qexp.runtime import maintenance_outbox
 
-    register = maintenance_outbox._queue_register
+    commit_slot = maintenance_outbox._commit_queue_slot
     crashed = False
 
-    def crash_once(connection, record, filename, **kwargs):
+    def crash_once(cfg_arg, state_arg, record, filename):
         nonlocal crashed
         if not crashed:
             crashed = True
             raise OSError("crash after JSON slot")
-        return register(connection, record, filename, **kwargs)
+        return commit_slot(cfg_arg, state_arg, record, filename)
 
     with monkeypatch.context() as crash:
-        crash.setattr(maintenance_outbox, "_queue_register", crash_once)
+        crash.setattr(maintenance_outbox, "_commit_queue_slot", crash_once)
         with pytest.raises(OSError, match="crash after JSON slot"):
             prepare_work(
                 cfg,
@@ -564,18 +564,18 @@ def test_prepare_retry_recovers_interrupted_slot_after_derived_db_loss(
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
     from qqtools.plugins.qexp.runtime import maintenance_outbox
 
-    register = maintenance_outbox._queue_register
+    commit_slot = maintenance_outbox._commit_queue_slot
     crashed = False
 
-    def crash_once(connection, record, filename, **kwargs):
+    def crash_once(cfg_arg, state_arg, record, filename):
         nonlocal crashed
         if not crashed:
             crashed = True
             raise OSError("crash after JSON slot")
-        return register(connection, record, filename, **kwargs)
+        return commit_slot(cfg_arg, state_arg, record, filename)
 
     with monkeypatch.context() as crash:
-        crash.setattr(maintenance_outbox, "_queue_register", crash_once)
+        crash.setattr(maintenance_outbox, "_commit_queue_slot", crash_once)
         with pytest.raises(OSError, match="crash after JSON slot"):
             prepare_work(
                 cfg,
@@ -586,7 +586,7 @@ def test_prepare_retry_recovers_interrupted_slot_after_derived_db_loss(
             )
 
     root = cfg.shared_root / "operations" / "maintenance-v1"
-    (root / "queue-index.sqlite3").unlink()
+    (root / "queue.json").unlink(missing_ok=True)
     recovered = prepare_work(
         cfg,
         kind="ready",
@@ -747,7 +747,7 @@ def test_group_control_converges_despite_slow_outbox_selection(tmp_path, monkeyp
     from qqtools.plugins.qexp.runtime import maintenance_service
     from qqtools.plugins.qexp.runtime.operation_store import locate_operation_path
     from qqtools.plugins.qexp.runtime.work_budget import InvocationLedger
-    from qqtools.plugins.qexp.scheduler import cancel_task
+    from qqtools.plugins.qexp.scheduling.offline_authority import cancel_task
     from tests.helpers.qexp_discovery import discover_group, isolated_group
 
     cfg = isolated_group(tmp_path, tail=0)
@@ -907,7 +907,7 @@ def test_group_coverage_wait_backs_off_and_resumes_with_cleared_failure(tmp_path
     from qqtools.plugins.qexp.runtime import maintenance_service
     from qqtools.plugins.qexp.runtime.operation_store import locate_operation_path
     from qqtools.plugins.qexp.runtime.work_budget import InvocationLedger
-    from qqtools.plugins.qexp.scheduler import cancel_task
+    from qqtools.plugins.qexp.scheduling.offline_authority import cancel_task
     from tests.helpers.qexp_discovery import discover_group, isolated_group
 
     cfg = isolated_group(tmp_path, tail=0)

@@ -9,15 +9,15 @@ import pytest
 from qqtools.plugins.qexp import init_shared_root, project_maintenance, submit
 from qqtools.plugins.qexp.commands import task as task_commands
 from qqtools.plugins.qexp.commands.group import change_worker, create_group, group_control
-from qqtools.plugins.qexp.lease import ClockCapability
+from qqtools.plugins.qexp.infrastructure.clock import ClockCapability
 from qqtools.plugins.qexp.runtime.availability import transitions
 from qqtools.plugins.qexp.runtime.availability.transitions import clock_evidence
 from qqtools.plugins.qexp.runtime.paths import group_path, shared_paths, submission_path
 from qqtools.plugins.qexp.runtime.ready import iter_ready_marker_refs
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
 from qqtools.plugins.qexp.runtime.tasks import load_task, save_task
-from qqtools.plugins.qexp.scheduler import claim_task
 from tests.helpers.qexp.clock import set_offer_evaluation_time
+from tests.helpers.qexp.scheduling import claim_task
 
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
 

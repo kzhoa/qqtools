@@ -15,7 +15,8 @@ from qqtools.plugins.qexp.runtime.paths import group_path, task_path
 from qqtools.plugins.qexp.runtime.process_evidence import ProcessEvidence
 from qqtools.plugins.qexp.runtime.store import read_json
 from qqtools.plugins.qexp.runtime.tasks import load_task
-from qqtools.plugins.qexp.scheduler import authorize_launch, claim_task, fail_attempt
+from qqtools.plugins.qexp.scheduling.offline_authority import fail_attempt
+from tests.helpers.qexp.scheduling import authorize_launch, claim_task
 from tests.helpers.qexp_discovery import isolated_group
 
 pytestmark = pytest.mark.integration
@@ -151,7 +152,7 @@ def test_reconciliation_never_overwrites_newer_cancellation_snapshot(tmp_path):
 
 
 def test_census_rejects_partial_terminal_transition_predating_journal(tmp_path, monkeypatch):
-    from qqtools.plugins.qexp import lifecycle
+    from qqtools.plugins.qexp.runtime import terminal_commit as lifecycle
 
     cfg = isolated_group(tmp_path, tail=0)
     task = submit(cfg, ["true"], group="experiment")
@@ -276,7 +277,7 @@ def test_invalidated_generation_revisits_members_before_completion(tmp_path, mon
 
 @pytest.mark.parametrize("after_receipt", [False, True])
 def test_receipt_recovery_after_process_death_does_not_double_count(tmp_path, after_receipt):
-    from qqtools.plugins.qexp.commands import group_cancel
+    from qqtools.plugins.qexp.runtime import group_cancellation as group_cancel
 
     cfg = isolated_group(tmp_path, tail=0)
     tasks = [submit(cfg, ["true"], group="experiment") for _ in range(2)]
@@ -315,7 +316,7 @@ def test_receipt_recovery_after_process_death_does_not_double_count(tmp_path, af
 
 def test_terminating_cancel_waits_for_runtime_ack_and_consumes_terminal_change(tmp_path, monkeypatch):
     from qqtools.plugins.qexp.runtime.store import atomic_replace
-    from qqtools.plugins.qexp.scheduler import reconcile_running_tasks
+    from qqtools.plugins.qexp.scheduling.offline_authority import reconcile_running_tasks
 
     cfg = isolated_group(tmp_path, tail=0)
     task = submit(cfg, ["true"], group="experiment")
@@ -344,7 +345,7 @@ def test_terminating_cancel_waits_for_runtime_ack_and_consumes_terminal_change(t
     assert pending["state"] == "waiting_ack"
     assert pending["pending_machine_acknowledgements"] == {cfg.machine_name: [task.task_id]}
     monkeypatch.setattr(
-        "qqtools.plugins.qexp.scheduler.inspect_group_identity",
+        "qqtools.plugins.qexp.scheduling.offline_authority.inspect_group_identity",
         lambda *_args: ProcessEvidence(state="absent"),
     )
     reconcile_running_tasks(cfg)
@@ -356,7 +357,7 @@ def test_terminating_cancel_waits_for_runtime_ack_and_consumes_terminal_change(t
 
 @pytest.mark.parametrize("invalidate", [False, True])
 def test_cancel_resumes_its_own_attempt_before_task_terminal_write(tmp_path, monkeypatch, invalidate):
-    from qqtools.plugins.qexp import lifecycle
+    from qqtools.plugins.qexp.runtime import terminal_commit as lifecycle
     from qqtools.plugins.qexp.runtime.group_discovery.rechecks import GroupRechecks
 
     cfg = isolated_group(tmp_path, tail=0)
@@ -447,8 +448,8 @@ def test_journal_member_identity_conflict_blocks_without_advancing_cursor(tmp_pa
 
 
 def test_cleanup_between_cancel_effect_and_receipt_transfers_proof(tmp_path, monkeypatch):
-    from qqtools.plugins.qexp.commands import group as group_commands
     from qqtools.plugins.qexp.commands.cleanup import clean
+    from qqtools.plugins.qexp.runtime import group_cancellation as group_commands
 
     cfg = isolated_group(tmp_path, tail=0)
     task = submit(cfg, ["true"], group="experiment")

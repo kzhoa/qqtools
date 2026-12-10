@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
-    from .project_io.identity import ValidationIdentity
+    from .project_io.protocol import ValidationIdentity
 
 SNAPSHOT_HEALTH_ITEM_LIMIT = 8
 SNAPSHOT_COVERAGE_FILENAME = "snapshot-coverage.json"

@@ -9,18 +9,21 @@ import pytest
 
 from qqtools.plugins.qexp import init_shared_root, runner, submit
 from qqtools.plugins.qexp.agent import dispatch_loop
+from qqtools.plugins.qexp.agent.context import MachineRuntime
+from qqtools.plugins.qexp.agent.helpers import _recover_starting_reservations
+from qqtools.plugins.qexp.agent.setup import initialize_machine
 from qqtools.plugins.qexp.executor import ExecutorLaunchFailure, LaunchHandle, LaunchHandoff
 from qqtools.plugins.qexp.runtime.paths import attempt_path, local_paths
 from qqtools.plugins.qexp.runtime.records import AttemptRecord
 from qqtools.plugins.qexp.runtime.resources.cpu_lane import set_cpu_lane_capacity
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
 from qqtools.plugins.qexp.runtime.tasks import load_task
-from qqtools.plugins.qexp.scheduler import (
+from qqtools.plugins.qexp.scheduling.offline_authority import fail_attempt, resume_starting_attempt
+from tests.helpers.qexp.scheduling import (
+    attached_project_io_executor,
     authorize_launch,
     claim_task,
-    fail_attempt,
-    resume_starting_attempt,
-    run_dispatch_cycle,
+    run_isolated_dispatch_until,
 )
 
 pytestmark = pytest.mark.integration
@@ -50,9 +53,30 @@ def assert_reserved(cfg, task, *, is_cpu=False):
 @pytest.mark.parametrize("is_cpu", [False, True])
 @pytest.mark.parametrize("is_recovery", [False, True])
 def test_dispatch_handoff_failure_preserves_runner_after_intent(tmp_path, monkeypatch, is_cpu, is_recovery):
-    cfg, task = prepare(tmp_path, is_cpu=is_cpu)
+    runtime = MachineRuntime(tmp_path / "runtime")
+    initialize_machine(runtime, "local")
+    cfg = init_shared_root(tmp_path / ".qexp", "local", runtime_root=runtime.root)
+    binding = runtime.add_binding(cfg.shared_root, cfg.machine_name)
+    if is_cpu:
+        set_cpu_lane_capacity(runtime.root, capacity=1)
+    task = submit(cfg, ["true"], requested_gpus=0 if is_cpu else 1, requested_cpus=1 if is_cpu else None)
     if is_recovery:
-        authorized_attempt(cfg, task, is_cpu=is_cpu)
+        claim_cfg = replace(cfg, runtime_root=runtime.project_paths(binding.project_id)["root"])
+        attempt = claim_task(
+            claim_cfg,
+            task.task_id,
+            [] if is_cpu else [0],
+            project_id=binding.project_id,
+            reservation_runtime_root=runtime.root,
+        )
+        assert attempt is not None
+        assert authorize_launch(
+            claim_cfg,
+            task.task_id,
+            attempt.attempt_id,
+            attempt.current_fencing_token,
+            reservation_runtime_root=runtime.root,
+        )
     entered, resume = Event(), Event()
     workers, outcomes, spawned = [], [], []
 
@@ -66,16 +90,16 @@ def test_dispatch_handoff_failure_preserves_runner_after_intent(tmp_path, monkey
         return SimpleNamespace(pid=99999989, wait=lambda: 0)
 
     class FailedHandoff:
-        def launch_attempt(self, local_cfg, task_id, attempt):
+        def initiate_authorized_attempt(self, local_cfg, *, claim_identity, launch_id, **_kwargs):
             def run():
                 try:
                     outcomes.append(
                         runner.run_attempt(
                             local_cfg,
-                            task_id,
-                            attempt.attempt_id,
-                            attempt.current_fencing_token,
-                            attempt.authorization["launch_id"],
+                            claim_identity["task_id"],
+                            claim_identity["attempt_id"],
+                            claim_identity["fencing_token"],
+                            launch_id,
                             popen_factory=spawn,
                         )
                     )
@@ -88,17 +112,40 @@ def test_dispatch_handoff_failure_preserves_runner_after_intent(tmp_path, monkey
             assert entered.wait(5)
             raise RuntimeError("handoff observation failed after intent publication")
 
+    class RetainedFailedHandoff(FailedHandoff):
+        def initiate_authorized_attempt(self, local_cfg, *, claim_identity, launch_id, **_kwargs):
+            try:
+                super().initiate_authorized_attempt(local_cfg, claim_identity=claim_identity, launch_id=launch_id)
+            except RuntimeError as exc:
+                handle = LaunchHandle(
+                    "detached",
+                    SimpleNamespace(pid=99999989, poll=lambda: 0 if workers and not workers[0].is_alive() else None),
+                )
+                raise ExecutorLaunchFailure(str(exc), handle=handle) from exc
+
     monkeypatch.setattr(runner, "prepare_progress_v3_channel", pause_after_intent)
-    arguments = {"available_cpus": 1} if is_cpu else {"available_gpus": [0]}
+    available_gpus = [] if is_cpu else [0]
     try:
-        assert run_dispatch_cycle(cfg, executor=FailedHandoff(), **arguments) == []
-        current = load_task(cfg, task.task_id)
-        assert current.state["projection"] == "running"
-        assert read_json(attempt_path(cfg.shared_root, task.task_id, 1))["attempt"]["phase"] == "starting"
-        assert_reserved(cfg, task, is_cpu=is_cpu)
-        assert not spawned
-        assert run_dispatch_cycle(cfg, executor=FailedHandoff(), **arguments) == []
-        assert len(workers) == 1
+        with attached_project_io_executor(runtime):
+            run_isolated_dispatch_until(
+                runtime,
+                lambda _results: len(workers) == 1,
+                available_gpus=available_gpus,
+                executor=RetainedFailedHandoff(),
+            )
+            current = load_task(cfg, task.task_id)
+            assert current.state["projection"] == "running"
+            assert read_json(attempt_path(cfg.shared_root, task.task_id, 1))["attempt"]["phase"] == "starting"
+            assert_reserved(cfg, task, is_cpu=is_cpu)
+            assert not spawned
+            dispatch_loop.dispatch_machine_cycle_locked(
+                runtime,
+                available_gpus=available_gpus,
+                executor=RetainedFailedHandoff(),
+                supervise=False,
+                publish_snapshots=False,
+            )
+            assert len(workers) == 1
     finally:
         resume.set()
         for thread in workers:
@@ -107,7 +154,8 @@ def test_dispatch_handoff_failure_preserves_runner_after_intent(tmp_path, monkey
     assert spawned == ["running"]
     assert outcomes == [0]
     identity = current.attempt_control["current_attempt_id"]
-    assert read_json(runner.observation_path(cfg, identity))["exit_observation"]["observed_exit_code"] == 0
+    runner_cfg = replace(cfg, runtime_root=runtime.project_paths(binding.project_id)["root"])
+    assert read_json(runner.observation_path(runner_cfg, identity))["exit_observation"]["observed_exit_code"] == 0
     assert load_task(cfg, task.task_id).attempt_control["current_attempt_number"] == 1
 
 
@@ -164,7 +212,19 @@ def test_failure_before_intent_prevents_delayed_runner_and_replay(tmp_path):
     assert not runner.launch_intent_path(cfg, attempt.attempt_id).exists()
     assert load_task(cfg, task.task_id).state["projection"] == "failed"
     assert not list(local_paths(cfg.runtime_root)["active"].glob("*.json"))
-    assert run_dispatch_cycle(cfg, available_gpus=[0], executor=SimpleNamespace(launch_attempt=forbidden)) == []
+    runtime = MachineRuntime(tmp_path / "machine-runtime")
+    initialize_machine(runtime, cfg.machine_name)
+    binding = runtime.add_binding(cfg.shared_root, cfg.machine_name)
+    with attached_project_io_executor(runtime) as io_executor:
+        run_isolated_dispatch_until(
+            runtime,
+            lambda _results: (
+                runtime.authority_ready_generations.get(binding.project_id) == binding.registration_generation
+                and not io_executor.has_unfinished_work()
+            ),
+            available_gpus=[0],
+            executor=SimpleNamespace(initiate_authorized_attempt=forbidden),
+        )
     assert load_task(cfg, task.task_id).attempt_control["current_attempt_number"] == 1
 
 
@@ -226,7 +286,16 @@ def test_another_machine_cannot_compensate_from_its_empty_local_inbox(tmp_path):
 
 
 def test_dispatch_compensates_before_cleaning_up_failed_launch(tmp_path):
-    cfg, task = prepare(tmp_path)
+    runtime = MachineRuntime(tmp_path / "runtime")
+    initialize_machine(runtime, "local")
+    cfg = init_shared_root(tmp_path / ".qexp", "local", runtime_root=runtime.root)
+    binding = runtime.add_binding(cfg.shared_root, cfg.machine_name)
+    task = submit(cfg, ["true"], requested_gpus=1)
+    attempt = claim_task(cfg, task.task_id, [0], project_id=binding.project_id, reservation_runtime_root=runtime.root)
+    assert attempt is not None
+    assert authorize_launch(
+        cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token, reservation_runtime_root=runtime.root
+    )
     handle = LaunchHandle("detached", object())
     cleaned = []
 
@@ -238,6 +307,10 @@ def test_dispatch_compensates_before_cleaning_up_failed_launch(tmp_path):
             record = read_json(attempt_path(cfg.shared_root, task.task_id, 1))["attempt"]
             cleaned.append((failed_handle, record["phase"]))
 
-    assert run_dispatch_cycle(cfg, available_gpus=[0], executor=FailedLaunch()) == []
+    from qqtools.plugins.qexp.runtime.resources.reservations import active_reservations
+
+    _recover_starting_reservations(
+        runtime, {binding.project_id: cfg}, tuple(active_reservations(runtime.root)), FailedLaunch()
+    )
     assert cleaned == [(handle, "failed")]
     assert load_task(cfg, task.task_id).claim_control["active_claim"] is None

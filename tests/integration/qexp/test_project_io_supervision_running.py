@@ -19,7 +19,7 @@ from qqtools.plugins.qexp.runtime.responsibility_cleanup import evidence_write_g
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
 from qqtools.plugins.qexp.runtime.tasks import load_task, save_task
 from qqtools.plugins.qexp.runtime.termination import attempt_control_lock
-from qqtools.plugins.qexp.scheduler import claim_task
+from tests.helpers.qexp.scheduling import claim_task
 
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
 

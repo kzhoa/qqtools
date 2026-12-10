@@ -9,17 +9,19 @@ from pathlib import Path
 from typing import Any, Callable, Generator, Mapping
 
 from ..config_types import RootConfig
-from ..lease import clock_capability, lease_expiry, load_lease_policy, persist_clock_observation
-from ..scheduler import authority_locks
+from .authority_lock import authority_locks
 from .durable_ownership import transition_attempt_ownership
-from .group_discovery.changes import record_task_change
+from .group_discovery.task_change_journal import record_task_change
 from .group_namespace import read_group
+from .lease import clock_capability, lease_expiry, load_lease_policy, persist_clock_observation
 from .paths import attempt_path, group_path, local_paths
 from .process_evidence import inspect_group_identity, inspect_wrapper_identity
-from .records import AttemptRecord, normalize_group_record, utc_now
-from .resources.reservations import retag
+from .records import AttemptRecord, TaskRecord, normalize_group_record, utc_now
+from .resources.cpu_lane import release_cpu
+from .resources.reservations import release, retag
 from .store import atomic_replace, read_json
 from .tasks import load_task, save_task
+from .terminal_commit import TaskLifecycleEvent, TerminalTransition, commit_terminal_transition_locked
 from .termination import attempt_control_lock, recovery_check_steps
 
 
@@ -660,3 +662,88 @@ def recover_running_attempt(
         return result.value
     finally:
         steps.close()
+
+
+def finalize_orphaned_attempt(
+    cfg: RootConfig,
+    task_id: str,
+    attempt_id: str,
+    fencing_token: int,
+    *,
+    exit_code: int | None,
+    was_terminated: bool,
+    reservation_runtime_root: Path | None = None,
+    on_lifecycle_event: Callable[[RootConfig, TaskLifecycleEvent], None] | None = None,
+) -> bool:
+    """Resolve a blocked orphan after local evidence confirms its process is absent."""
+    reservation_runtime_root = reservation_runtime_root if reservation_runtime_root is not None else cfg.runtime_root
+    task = load_task(cfg, task_id)
+    result = None
+    with authority_locks(cfg, task):
+        task = load_task(cfg, task_id)
+        if task.state["projection"] != "blocked" or task.claim_control.get("active_claim"):
+            return False
+        number = task.attempt_control.get("current_attempt_number")
+        if number is None or task.attempt_control["next_attempt_number"] != number + 1:
+            return False
+        path = attempt_path(cfg.shared_root, task_id, number)
+        attempt = AttemptRecord.from_dict(read_json(path))
+        if (
+            attempt.attempt_id != attempt_id
+            or attempt.phase not in {"orphaned", "running", "succeeded", "failed", "cancelled"}
+            or attempt.current_fencing_token != fencing_token
+        ):
+            return False
+        if attempt.phase in {"succeeded", "failed", "cancelled"}:
+            phase = attempt.phase
+            reason = attempt.result.get("reason") or "recovered_terminal_attempt"
+            exit_code = attempt.result.get("exit_code")
+            termination_result = attempt.termination.get("result")
+        elif was_terminated:
+            phase = "cancelled"
+            reason = "termination_process_already_exited"
+            termination_result = "already_exited"
+        elif exit_code == 0:
+            phase = "succeeded"
+            reason = "completed"
+            termination_result = None
+        elif exit_code is not None:
+            phase = "failed"
+            reason = "nonzero_exit"
+            termination_result = None
+        else:
+            phase = "failed"
+            reason = "process_exited_without_status"
+            termination_result = None
+        result = commit_terminal_transition_locked(
+            cfg,
+            task,
+            TerminalTransition(
+                task_id,
+                attempt_id,
+                number,
+                fencing_token,
+                phase,
+                reason,
+                exit_code,
+                frozenset({"blocked"}),
+                frozenset({"orphaned", "running", "succeeded", "failed", "cancelled"}),
+                "detached",
+                termination_result,
+            ),
+        )
+    if result.outcome != "committed":
+        return False
+    if result.reservation_id and result.reservation_machine_name == cfg.machine_name:
+        if task.spec.is_cpu_only:
+            release_cpu(reservation_runtime_root, result.reservation_id, reason)
+        else:
+            release(reservation_runtime_root, result.reservation_id, reason)
+    if result.event:
+        if on_lifecycle_event is None:
+            from .maintenance_hooks import current_maintenance_hooks
+
+            on_lifecycle_event = current_maintenance_hooks().on_lifecycle_event
+        if on_lifecycle_event is not None:
+            on_lifecycle_event(cfg, result.event)
+    return True

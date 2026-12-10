@@ -288,7 +288,7 @@ def test_real_global_agent_prepares_registered_roots_before_on_demand_exit(tmp_p
         for binding, _path in entries:
             assert read_capture_completion(runtime.project_paths(binding.project_id)["root"]) is not None
             schema = read_json(binding.shared_root / "schema" / "version.json")["schema"]
-            assert schema["version"] == 7 and schema["required_capabilities"] == []
+            assert schema["version"] == 7 and schema["required_capabilities"] == ["task-events-v1"]
         for binding, _path in entries:
             assert runtime.registration_status(binding)["write_eligible"]
     finally:

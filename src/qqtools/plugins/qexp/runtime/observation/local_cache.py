@@ -1,0 +1,639 @@
+"""Local SQLite WAL cache for Task observation queries backed by shared event logs."""
+
+from __future__ import annotations
+
+import os
+import sqlite3
+import stat
+from pathlib import Path
+from typing import Any
+
+from ..locks import shared
+from ..project_format import project_id
+from ..records import TASK_PHASES
+from .event_log import (
+    compaction_lock_path,
+    current_stream_watermark,
+    list_machine_streams,
+    machine_stream_dir,
+    read_latest_snapshot,
+    read_segment_frames,
+)
+
+_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS cache_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS stream_offsets (
+    machine_name TEXT PRIMARY KEY,
+    segment_seq INTEGER NOT NULL,
+    byte_offset INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS rolled_back_submissions (
+    task_id TEXT NOT NULL,
+    submission_operation_id TEXT NOT NULL,
+    PRIMARY KEY (task_id, submission_operation_id)
+);
+CREATE TABLE IF NOT EXISTS task_submission_rows (
+    task_id TEXT NOT NULL,
+    submission_operation_id TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT '',
+    task_revision INTEGER NOT NULL DEFAULT 0,
+    group_name TEXT,
+    name TEXT,
+    phase TEXT,
+    phase_changed_at TEXT,
+    stream_machine TEXT NOT NULL DEFAULT '',
+    stream_segment INTEGER NOT NULL DEFAULT 0,
+    stream_offset INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (task_id, submission_operation_id)
+);
+CREATE TABLE IF NOT EXISTS task_obs (
+    task_id TEXT PRIMARY KEY,
+    submission_operation_id TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT '',
+    task_revision INTEGER NOT NULL DEFAULT 0,
+    deleted INTEGER NOT NULL DEFAULT 0,
+    permanent INTEGER NOT NULL DEFAULT 0,
+    group_name TEXT,
+    name TEXT,
+    phase TEXT,
+    phase_changed_at TEXT,
+    stream_machine TEXT NOT NULL DEFAULT '',
+    stream_segment INTEGER NOT NULL DEFAULT 0,
+    stream_offset INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_task_obs_phase ON task_obs(deleted, phase, task_id);
+CREATE INDEX IF NOT EXISTS idx_task_obs_group ON task_obs(deleted, group_name, task_id);
+CREATE INDEX IF NOT EXISTS idx_task_obs_phase_group ON task_obs(deleted, phase, group_name, task_id);
+CREATE INDEX IF NOT EXISTS idx_task_obs_name ON task_obs(deleted, name, task_id);
+CREATE INDEX IF NOT EXISTS idx_task_obs_recency ON task_obs(deleted, phase, phase_changed_at DESC, task_id ASC);
+"""
+
+
+def _ensure_secure_dir(path: Path, *, enforce_private_mode: bool = False) -> Path:
+    """Ensure `path` is a real directory owned by the current UID (never a symlink)."""
+    uid = os.getuid()
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        os.mkdir(path, 0o700)
+    except FileExistsError:
+        pass
+    fd = os.open(path, flags)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISDIR(info.st_mode):
+            raise PermissionError(f"Observation cache path is not a directory: {path}")
+        if info.st_uid != uid:
+            raise PermissionError(f"Observation cache directory {path} is not owned by uid {uid}.")
+        if enforce_private_mode and (info.st_mode & 0o077) != 0:
+            os.fchmod(fd, 0o700)
+            info = os.fstat(fd)
+            if (info.st_mode & 0o077) != 0:
+                raise PermissionError(f"Observation cache directory {path} has unsafe permissions.")
+    finally:
+        os.close(fd)
+    return path
+
+
+def _tmp_cache_db_path(cfg: object) -> Path:
+    pid = project_id(cfg.shared_root)
+    uid = os.getuid()
+    tmp_base = _ensure_secure_dir(Path("/tmp") / f"qqtools-qexp-{uid}", enforce_private_mode=True)
+    cache_dir = _ensure_secure_dir(tmp_base / "observation-cache", enforce_private_mode=True)
+    return cache_dir / f"{pid}.sqlite3"
+
+
+def resolve_cache_db_path(cfg: object) -> Path:
+    """Resolve the local SQLite WAL cache path, falling back to a private /tmp directory."""
+    pid = project_id(cfg.shared_root)
+    runtime_root = getattr(cfg, "runtime_root", None)
+    if isinstance(runtime_root, Path):
+        try:
+            runtime_root.mkdir(parents=True, exist_ok=True)
+            cache_dir = _ensure_secure_dir(runtime_root / "observation-cache", enforce_private_mode=False)
+            return cache_dir / f"{pid}.sqlite3"
+        except OSError:
+            pass
+    return _tmp_cache_db_path(cfg)
+
+
+def _connect(db_path: Path) -> sqlite3.Connection:
+    conn = sqlite3.connect(str(db_path), timeout=5.0, isolation_level=None)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA busy_timeout=5000")
+    conn.executescript(_SCHEMA_SQL)
+    return conn
+
+
+def _get_meta(conn: sqlite3.Connection, key: str) -> str | None:
+    row = conn.execute("SELECT value FROM cache_meta WHERE key = ?", (key,)).fetchone()
+    return row[0] if row is not None else None
+
+
+def _set_meta(conn: sqlite3.Connection, key: str, value: str) -> None:
+    conn.execute(
+        "INSERT INTO cache_meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (key, value),
+    )
+
+
+def _upsert_task_obs_row(conn: sqlite3.Connection, row: tuple[Any, ...]) -> None:
+    conn.execute(
+        "INSERT INTO task_obs("
+        "task_id, submission_operation_id, created_at, task_revision, deleted, permanent, "
+        "group_name, name, phase, phase_changed_at, stream_machine, stream_segment, stream_offset"
+        ") VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT(task_id) DO UPDATE SET "
+        "submission_operation_id=excluded.submission_operation_id, "
+        "created_at=excluded.created_at, "
+        "task_revision=excluded.task_revision, "
+        "deleted=excluded.deleted, "
+        "permanent=excluded.permanent, "
+        "group_name=excluded.group_name, "
+        "name=excluded.name, "
+        "phase=excluded.phase, "
+        "phase_changed_at=excluded.phase_changed_at, "
+        "stream_machine=excluded.stream_machine, "
+        "stream_segment=excluded.stream_segment, "
+        "stream_offset=excluded.stream_offset",
+        row,
+    )
+
+
+def _select_live_winner(conn: sqlite3.Connection, task_id: str) -> tuple[Any, ...] | None:
+    winner = conn.execute(
+        "SELECT task_id, submission_operation_id, created_at, task_revision, "
+        "group_name, name, phase, phase_changed_at, stream_machine, stream_segment, stream_offset "
+        "FROM task_submission_rows WHERE task_id = ? "
+        "ORDER BY created_at DESC, submission_operation_id DESC LIMIT 1",
+        (task_id,),
+    ).fetchone()
+    if winner is None:
+        return None
+    return (
+        winner[0],
+        winner[1],
+        winner[2],
+        winner[3],
+        0,
+        0,
+        winner[4],
+        winner[5],
+        winner[6],
+        winner[7],
+        winner[8],
+        winner[9],
+        winner[10],
+    )
+
+
+def _apply_event(
+    conn: sqlite3.Connection,
+    event: dict[str, Any],
+    *,
+    stream_machine: str,
+    stream_segment: int,
+    stream_offset: int,
+) -> None:
+    task_id = event["task_id"]
+    ev_op = event["op"]
+    ev_deleted = 1 if ev_op == "delete" else 0
+    ev_permanent = 1 if (ev_op == "delete" and event["permanent"]) else 0
+    ev_sub = event.get("submission_operation_id") or ""
+    ev_created = event.get("created_at") or ""
+    ev_rev = int(event.get("task_revision", 0))
+
+    existing = conn.execute(
+        "SELECT submission_operation_id, created_at, task_revision, deleted, permanent, "
+        "stream_machine, stream_segment, stream_offset "
+        "FROM task_obs WHERE task_id = ?",
+        (task_id,),
+    ).fetchone()
+
+    if existing is not None and existing[4]:
+        return
+    if ev_permanent:
+        conn.execute("DELETE FROM task_submission_rows WHERE task_id = ?", (task_id,))
+        _upsert_task_obs_row(
+            conn,
+            (
+                task_id,
+                ev_sub,
+                ev_created,
+                ev_rev,
+                1,
+                1,
+                event.get("group_name"),
+                event.get("name"),
+                event.get("phase"),
+                event.get("phase_changed_at"),
+                stream_machine,
+                stream_segment,
+                stream_offset,
+            ),
+        )
+        return
+
+    if ev_deleted:
+        conn.execute(
+            "INSERT OR IGNORE INTO rolled_back_submissions(task_id, submission_operation_id) VALUES(?, ?)",
+            (task_id, ev_sub),
+        )
+        conn.execute(
+            "DELETE FROM task_submission_rows WHERE task_id = ? AND submission_operation_id = ?",
+            (task_id, ev_sub),
+        )
+        winner = _select_live_winner(conn, task_id)
+        if winner is not None:
+            _upsert_task_obs_row(conn, winner)
+        else:
+            _upsert_task_obs_row(
+                conn,
+                (
+                    task_id,
+                    ev_sub,
+                    ev_created,
+                    ev_rev,
+                    1,
+                    0,
+                    event.get("group_name"),
+                    event.get("name"),
+                    event.get("phase"),
+                    event.get("phase_changed_at"),
+                    stream_machine,
+                    stream_segment,
+                    stream_offset,
+                ),
+            )
+        return
+
+    # ev_op == "upsert"
+    same_stream_recreate = (
+        existing is not None
+        and existing[3] == 1
+        and existing[4] == 0
+        and existing[0] == ev_sub
+        and bool(stream_machine)
+        and stream_machine == existing[5]
+        and (stream_segment, stream_offset) > (existing[6], existing[7])
+    )
+    rolled = conn.execute(
+        "SELECT 1 FROM rolled_back_submissions WHERE task_id = ? AND submission_operation_id = ?",
+        (task_id, ev_sub),
+    ).fetchone()
+    if rolled is not None:
+        if same_stream_recreate:
+            conn.execute(
+                "DELETE FROM rolled_back_submissions WHERE task_id = ? AND submission_operation_id = ?",
+                (task_id, ev_sub),
+            )
+        else:
+            return
+
+    prev_sub = conn.execute(
+        "SELECT task_revision, stream_machine, stream_segment, stream_offset "
+        "FROM task_submission_rows WHERE task_id = ? AND submission_operation_id = ?",
+        (task_id, ev_sub),
+    ).fetchone()
+    should_update_sub = prev_sub is None
+    if prev_sub is not None:
+        prev_rev, prev_mach, prev_seg, prev_off = prev_sub
+        same_stream_newer = (
+            bool(stream_machine)
+            and stream_machine == prev_mach
+            and (stream_segment, stream_offset) > (prev_seg, prev_off)
+        )
+        should_update_sub = ev_rev > prev_rev or (ev_rev == prev_rev and same_stream_newer)
+    if should_update_sub:
+        conn.execute(
+            "INSERT INTO task_submission_rows("
+            "task_id, submission_operation_id, created_at, task_revision, "
+            "group_name, name, phase, phase_changed_at, stream_machine, stream_segment, stream_offset"
+            ") VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(task_id, submission_operation_id) DO UPDATE SET "
+            "created_at=excluded.created_at, "
+            "task_revision=excluded.task_revision, "
+            "group_name=excluded.group_name, "
+            "name=excluded.name, "
+            "phase=excluded.phase, "
+            "phase_changed_at=excluded.phase_changed_at, "
+            "stream_machine=excluded.stream_machine, "
+            "stream_segment=excluded.stream_segment, "
+            "stream_offset=excluded.stream_offset",
+            (
+                task_id,
+                ev_sub,
+                ev_created,
+                ev_rev,
+                event.get("group_name"),
+                event.get("name"),
+                event.get("phase"),
+                event.get("phase_changed_at"),
+                stream_machine,
+                stream_segment,
+                stream_offset,
+            ),
+        )
+    winner = _select_live_winner(conn, task_id)
+    if winner is not None:
+        _upsert_task_obs_row(conn, winner)
+
+
+def _prefix_upper_bound(prefix: str) -> str:
+    return prefix[:-1] + chr(ord(prefix[-1]) + 1)
+
+
+class LocalObservationCache:
+    """Incremental local SQLite WAL projection over a shared task-events epoch."""
+
+    def __init__(self, cfg: object, *, db_path: Path | None = None) -> None:
+        self._cfg = cfg
+        if db_path is not None:
+            self._db_path = db_path
+            self._conn = _connect(self._db_path)
+            return
+        primary = resolve_cache_db_path(cfg)
+        try:
+            self._conn = _connect(primary)
+            self._db_path = primary
+        except (OSError, sqlite3.Error):
+            fallback = _tmp_cache_db_path(cfg)
+            if fallback == primary:
+                raise
+            self._conn = _connect(fallback)
+            self._db_path = fallback
+
+    @property
+    def db_path(self) -> Path:
+        return self._db_path
+
+    def close(self) -> None:
+        self._conn.close()
+
+    def __enter__(self) -> LocalObservationCache:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    def sync(self, epoch: str) -> int:
+        """Incrementally sync from the shared event-log epoch and return its watermark."""
+        with shared(compaction_lock_path(self._cfg, epoch)):
+            watermark = current_stream_watermark(self._cfg, epoch)
+            cached_epoch = _get_meta(self._conn, "epoch")
+            cached_watermark = _get_meta(self._conn, "watermark")
+            if cached_epoch == epoch and cached_watermark == str(watermark):
+                return watermark
+
+            latest_snapshot = read_latest_snapshot(self._cfg, epoch)
+            latest_snap_seq = latest_snapshot["snapshot_seq"] if latest_snapshot is not None else 0
+
+            streams = list_machine_streams(self._cfg, epoch)
+            existing_offsets = {
+                row[0]: (row[1], row[2])
+                for row in self._conn.execute("SELECT machine_name, segment_seq, byte_offset FROM stream_offsets")
+            }
+
+            needs_full_reload = cached_epoch != epoch
+            if not needs_full_reload:
+                stream_map = dict(streams)
+                if latest_snapshot is not None:
+                    for hwm_machine, pos in latest_snapshot["high_water_marks"].items():
+                        hwm_pair = (int(pos["segment_seq"]), int(pos["byte_offset"]))
+                        tracked = existing_offsets.get(hwm_machine, (0, 0))
+                        if hwm_pair > tracked:
+                            seqs = stream_map.get(hwm_machine, [])
+                            required_min_seq = tracked[0] if tracked[0] > 0 else 1
+                            if not seqs or seqs[0] > required_min_seq:
+                                needs_full_reload = True
+                                break
+                if not needs_full_reload:
+                    for machine_name, seqs in streams:
+                        tracked = existing_offsets.get(machine_name)
+                        required_min_seq = tracked[0] if tracked is not None and tracked[0] > 0 else 1
+                        if not seqs or seqs[0] > required_min_seq:
+                            needs_full_reload = True
+                            break
+
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                if needs_full_reload:
+                    self._conn.execute("DELETE FROM task_obs")
+                    self._conn.execute("DELETE FROM stream_offsets")
+                    self._conn.execute("DELETE FROM rolled_back_submissions")
+                    self._conn.execute("DELETE FROM task_submission_rows")
+                    existing_offsets = {}
+                    if latest_snapshot is not None:
+                        rows = []
+                        rb_rows = []
+                        sub_rows = []
+                        for task_id, row in latest_snapshot["tasks"].items():
+                            sub_id = row.get("submission_operation_id") or ""
+                            is_deleted = 1 if row.get("deleted") else 0
+                            is_perm = 1 if row.get("permanent") else 0
+                            if is_deleted and not is_perm:
+                                rb_rows.append((task_id, sub_id))
+                            elif not is_deleted:
+                                sub_rows.append(
+                                    (
+                                        task_id,
+                                        sub_id,
+                                        row.get("created_at") or "",
+                                        int(row.get("task_revision", 0)),
+                                        row.get("group_name"),
+                                        row.get("name"),
+                                        row.get("phase"),
+                                        row.get("phase_changed_at"),
+                                        row.get("stream_machine") or "",
+                                        int(row.get("stream_segment", 0)),
+                                        int(row.get("stream_offset", 0)),
+                                    )
+                                )
+                            rows.append(
+                                (
+                                    task_id,
+                                    sub_id,
+                                    row.get("created_at") or "",
+                                    int(row.get("task_revision", 0)),
+                                    is_deleted,
+                                    is_perm,
+                                    row.get("group_name"),
+                                    row.get("name"),
+                                    row.get("phase"),
+                                    row.get("phase_changed_at"),
+                                    row.get("stream_machine") or "",
+                                    int(row.get("stream_segment", 0)),
+                                    int(row.get("stream_offset", 0)),
+                                )
+                            )
+                        if rows:
+                            self._conn.executemany(
+                                "INSERT INTO task_obs("
+                                "task_id, submission_operation_id, created_at, task_revision, deleted, permanent, "
+                                "group_name, name, phase, phase_changed_at, stream_machine, stream_segment, stream_offset"
+                                ") VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                                rows,
+                            )
+                        if rb_rows:
+                            self._conn.executemany(
+                                "INSERT OR IGNORE INTO rolled_back_submissions(task_id, submission_operation_id) "
+                                "VALUES(?, ?)",
+                                rb_rows,
+                            )
+                        if sub_rows:
+                            self._conn.executemany(
+                                "INSERT OR REPLACE INTO task_submission_rows("
+                                "task_id, submission_operation_id, created_at, task_revision, "
+                                "group_name, name, phase, phase_changed_at, stream_machine, stream_segment, stream_offset"
+                                ") VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                                sub_rows,
+                            )
+                        for machine_name, pos in latest_snapshot["high_water_marks"].items():
+                            seg_seq = int(pos["segment_seq"])
+                            byte_off = int(pos["byte_offset"])
+                            existing_offsets[machine_name] = (seg_seq, byte_off)
+                            self._conn.execute(
+                                "INSERT INTO stream_offsets(machine_name, segment_seq, byte_offset) VALUES(?, ?, ?)",
+                                (machine_name, seg_seq, byte_off),
+                            )
+                    _set_meta(self._conn, "epoch", epoch)
+                    _set_meta(self._conn, "snapshot_seq", str(latest_snap_seq))
+
+                any_truncated = False
+                for machine_name, seqs in streams:
+                    if not seqs:
+                        continue
+                    stream_dir = machine_stream_dir(self._cfg, epoch, machine_name)
+                    tracked_seq, tracked_off = existing_offsets.get(machine_name, (0, 0))
+                    new_seq, new_off = tracked_seq, tracked_off
+                    for seq in seqs:
+                        if seq < tracked_seq:
+                            continue
+                        start_off = tracked_off if seq == tracked_seq else 0
+                        seg_file = stream_dir / f"{seq:08d}.jsonl"
+                        frames, end_off, truncated = read_segment_frames(seg_file, start_offset=start_off)
+                        if truncated:
+                            any_truncated = True
+                        for frame_end, event in frames:
+                            _apply_event(
+                                self._conn,
+                                event,
+                                stream_machine=machine_name,
+                                stream_segment=seq,
+                                stream_offset=frame_end,
+                            )
+                        new_seq, new_off = seq, end_off
+                    if (new_seq, new_off) != (tracked_seq, tracked_off):
+                        self._conn.execute(
+                            "INSERT INTO stream_offsets(machine_name, segment_seq, byte_offset) VALUES(?, ?, ?) "
+                            "ON CONFLICT(machine_name) DO UPDATE SET "
+                            "segment_seq=excluded.segment_seq, byte_offset=excluded.byte_offset",
+                            (machine_name, new_seq, new_off),
+                        )
+                if any_truncated:
+                    self._conn.execute("DELETE FROM cache_meta WHERE key = 'watermark'")
+                else:
+                    _set_meta(self._conn, "watermark", str(watermark))
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+            return watermark
+
+    def phase_counts(self) -> dict[str, int]:
+        counts = dict.fromkeys(TASK_PHASES, 0)
+        for phase, count in self._conn.execute("SELECT phase, COUNT(*) FROM task_obs WHERE deleted = 0 GROUP BY phase"):
+            if phase in counts:
+                counts[phase] = int(count)
+        return counts
+
+    def query_candidates(
+        self,
+        *,
+        phase: str | None = None,
+        group: str | None = None,
+        name: str | None = None,
+        after: str | None = None,
+        limit: int = 256,
+    ) -> tuple[tuple[str, ...], bool]:
+        clauses = ["deleted = 0"]
+        params: list[Any] = []
+        if phase is not None:
+            clauses.append("phase = ?")
+            params.append(phase)
+        if group is not None:
+            clauses.append("group_name = ?")
+            params.append(group)
+        if name is not None:
+            clauses.append("name = ?")
+            params.append(name)
+        if after is not None:
+            clauses.append("task_id > ?")
+            params.append(after)
+        sql = f"SELECT task_id FROM task_obs WHERE {' AND '.join(clauses)} ORDER BY task_id ASC LIMIT ?"
+        params.append(limit + 1)
+        rows = [row[0] for row in self._conn.execute(sql, params)]
+        exhausted = len(rows) <= limit
+        return tuple(rows[:limit]), exhausted
+
+    def query_prefix_candidates(
+        self,
+        prefix: str,
+        *,
+        phase: str | None = None,
+        group: str | None = None,
+        limit: int = 20,
+    ) -> tuple[tuple[str, ...], bool]:
+        clauses = ["deleted = 0", "task_id >= ?", "task_id < ?"]
+        params: list[Any] = [prefix, _prefix_upper_bound(prefix)]
+        if phase is not None:
+            clauses.append("phase = ?")
+            params.append(phase)
+        if group is not None:
+            clauses.append("group_name = ?")
+            params.append(group)
+        sql = f"SELECT task_id FROM task_obs WHERE {' AND '.join(clauses)} ORDER BY task_id ASC LIMIT ?"
+        params.append(limit + 1)
+        rows = [row[0] for row in self._conn.execute(sql, params)]
+        exhausted = len(rows) <= limit
+        return tuple(rows[:limit]), exhausted
+
+    def query_recency_candidates(
+        self,
+        phases: tuple[str, ...],
+        *,
+        group: str | None = None,
+        after_phase_changed_at: str | None = None,
+        after_task_id: str | None = None,
+        limit: int = 50,
+    ) -> tuple[tuple[tuple[str, str, str], ...], bool]:
+        """Return `(task_id, phase, phase_changed_at)` ordered by `phase_changed_at DESC, task_id ASC`."""
+        if not phases or limit <= 0:
+            return (), True
+        placeholders = ",".join("?" for _ in phases)
+        clauses = ["deleted = 0", f"phase IN ({placeholders})"]
+        params: list[Any] = list(phases)
+        if group is not None:
+            clauses.append("group_name = ?")
+            params.append(group)
+        if after_phase_changed_at is not None and after_task_id is not None:
+            clauses.append("(phase_changed_at < ? OR (phase_changed_at = ? AND task_id > ?))")
+            params.extend([after_phase_changed_at, after_phase_changed_at, after_task_id])
+        sql = (
+            f"SELECT task_id, phase, phase_changed_at FROM task_obs "
+            f"WHERE {' AND '.join(clauses)} "
+            f"ORDER BY phase_changed_at DESC, task_id ASC LIMIT ?"
+        )
+        params.append(limit + 1)
+        rows = [(row[0], row[1], row[2]) for row in self._conn.execute(sql, params)]
+        exhausted = len(rows) <= limit
+        return tuple(rows[:limit]), exhausted
+
+
+__all__ = [
+    "LocalObservationCache",
+    "resolve_cache_db_path",
+]

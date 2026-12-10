@@ -423,19 +423,9 @@ def inspect_current_task(cfg: RootConfig, task_id: str) -> dict[str, Any]:
 
 
 def _task_view(task: TaskRecord) -> dict[str, Any]:
-    claim = task.claim_control.get("active_claim") or {}
-    return {
-        "task_id": task.task_id,
-        "name": task.name,
-        "group": task.group_name,
-        "phase": task.state["projection"],
-        "reason": task.state.get("reason"),
-        "gpus": task.spec.requested_gpus,
-        "home_machine": task.placement_policy["home_machine"],
-        "queue_scope": task.placement_runtime["queue_scope"],
-        "current_attempt_id": task.attempt_control["current_attempt_id"],
-        "claim_machine": claim.get("machine_name"),
-    }
+    from .runtime.observation.projection import build_task_view
+
+    return build_task_view(task)
 
 
 def list_tasks(

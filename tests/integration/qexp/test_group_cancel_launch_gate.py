@@ -10,7 +10,8 @@ from qqtools.plugins.qexp.runtime.operation_store import locate_operation_path
 from qqtools.plugins.qexp.runtime.paths import group_path
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
 from qqtools.plugins.qexp.runtime.tasks import load_task
-from qqtools.plugins.qexp.scheduler import authorize_launch, claim_task, fail_attempt, resume_starting_attempt
+from qqtools.plugins.qexp.scheduling.offline_authority import fail_attempt, resume_starting_attempt
+from tests.helpers.qexp.scheduling import authorize_launch, claim_task
 from tests.helpers.qexp_discovery import discover_group, finish_group_cancel
 
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]

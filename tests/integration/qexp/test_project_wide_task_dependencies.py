@@ -23,7 +23,7 @@ from qqtools.plugins.qexp.runtime.locks import dependency_lock
 from qqtools.plugins.qexp.runtime.paths import submission_path
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
 from qqtools.plugins.qexp.runtime.tasks import load_task
-from qqtools.plugins.qexp.scheduler import claim_task
+from tests.helpers.qexp.scheduling import claim_task
 
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
 
@@ -53,10 +53,12 @@ def _edit_in_process(cfg, task_id: str, dependency_id: str, ready, output) -> No
 
 
 def test_fresh_root_enables_project_dependencies_and_empty_projection(tmp_path: Path) -> None:
+    from qqtools.plugins.qexp.runtime.project_format import TASK_EVENTS_CAPABILITY
+
     cfg = _config(tmp_path)
     schema = read_json(cfg.shared_root / "schema" / "version.json")["schema"]
 
-    assert schema["version"] == 7 and schema["required_capabilities"] == []
+    assert schema["version"] == 7 and schema["required_capabilities"] == [TASK_EVENTS_CAPABILITY]
 
 
 def test_cross_group_dependency_waits_then_becomes_claimable(tmp_path: Path) -> None:

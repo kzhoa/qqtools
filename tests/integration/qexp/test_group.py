@@ -12,7 +12,8 @@ from qqtools.plugins.qexp.observer import list_group_machines, list_groups
 from qqtools.plugins.qexp.runtime.paths import group_path
 from qqtools.plugins.qexp.runtime.resources.reservations import reserve_admitted
 from qqtools.plugins.qexp.runtime.store import read_json
-from qqtools.plugins.qexp.scheduler import claim_task, fail_attempt
+from qqtools.plugins.qexp.scheduling.offline_authority import fail_attempt
+from tests.helpers.qexp.scheduling import claim_task
 
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
 

@@ -322,7 +322,7 @@ def _inventory(
 
 
 def _terminal_maintenance(cfg, *, report=None):
-    from .runtime.maintenance_outbox import _identity, _identity_key, _read_record, _record_path, maintenance_root
+    from .runtime.maintenance_outbox import _identity, _identity_key, _read_record, _retired_root, maintenance_root
     from .runtime.maintenance_service import _operation_section, _work_operation_path
 
     own_report = report is None
@@ -340,7 +340,7 @@ def _terminal_maintenance(cfg, *, report=None):
                 or path.name != f"{position:020d}-{_identity_key(identity)}.json"
             ):
                 raise ValueError(f"Maintenance descriptor identity does not match its path: {path}")
-            retired_path = _record_path(cfg, identity, "retired")
+            retired_path = _retired_root(cfg) / f"{_identity_key(identity)}.json"
             try:
                 receipt = _read_record(retired_path, identity)
             except FileNotFoundError:

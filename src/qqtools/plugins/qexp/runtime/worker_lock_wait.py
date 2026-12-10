@@ -6,7 +6,7 @@ from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from time import monotonic
 
-from .store import atomic_replace, read_json
+from .store import atomic_replace
 
 _worker = ContextVar("project_io_lock_observer", default=None)
 
@@ -66,41 +66,3 @@ def acquire_observed_lock(path, fd, flags):
     finally:
         with suppress(OSError):
             wait.unlink(missing_ok=True)
-
-
-def current_lock_waits(paths):
-    from ..agent.project_io.transport import _process_start_time_ticks
-    from ..agent.project_io.worker import _read_epoch, _read_process
-
-    result = []
-    for path in (paths["project_io_epoch"].parent / "lock-waits").glob("*.json"):
-        try:
-            record = read_json(path)
-            request_id = record["request_id"]
-            if path.name != f"{request_id}-{record['pid']}.json":
-                continue
-            process = _read_process(paths, request_id)
-            request = process.request
-            epoch = _read_epoch(paths)
-            if (
-                process.pid == record["pid"]
-                and process.start_time_ticks == record["start_time_ticks"]
-                and _process_start_time_ticks(process.pid) == process.start_time_ticks
-                and process.state == "running"
-                and epoch.active
-                and request.runtime_id == epoch.runtime_id
-                and request.executor_epoch == record["epoch"] == epoch.executor_epoch
-            ):
-                result.append(
-                    {
-                        "operation": request.operation_kind,
-                        "project_id": request.project_id,
-                        "request_id": request_id,
-                        "path": record["path"],
-                        "elapsed_seconds": max(0, monotonic() - record["started"]),
-                        "holder": "unknown",
-                    }
-                )
-        except (OSError, ValueError, RuntimeError, TypeError, KeyError):
-            continue
-    return result

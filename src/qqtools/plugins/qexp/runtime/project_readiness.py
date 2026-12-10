@@ -8,23 +8,34 @@ import re
 import stat
 from collections.abc import Callable
 from contextlib import nullcontext
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from ..config_types import RootConfig
-from ..layout import load_machine_registration, validate_root_contract
-from ..lease import parse_utc
+from ..infrastructure.clock import parse_utc
 from .locks import exclusive, machine_lock
 from .paths import machine_registration_path, shared_paths
 from .project_activation import read_project_activation
 from .project_activation_consumers import read_consumer_progress
+from .project_contract import load_machine_registration, validate_root_contract
 from .registration_authority import RegistrationIdentity, registration_state, validate_registration_record
 from .store import atomic_replace, fenced_mutations, read_json_limited
 
-if TYPE_CHECKING:
-    from ..notifications.base import ProjectReadinessEvent
+
+@dataclass(frozen=True, slots=True)
+class ProjectReadinessEvent:
+    event_id: str
+    event_type: str
+    project_id: str
+    machine_name: str
+    registration_generation: str
+    fault_generation: str
+    fault_event_id: str
+    reason: str
+    timestamp: str
+
 
 READINESS_INTERVAL_SECONDS = 15
 READINESS_STALE_SECONDS = 60
@@ -324,8 +335,6 @@ def _readiness_event(
         timestamp = snapshot["recovery_verified_at"]
     else:
         return None
-    from ..notifications.base import ProjectReadinessEvent
-
     return ProjectReadinessEvent(
         event_id=event_id,
         event_type=event_type,
@@ -403,8 +412,10 @@ def _deliver_event(
     event: ProjectReadinessEvent,
     process_fence: str | None,
     before_write: Callable[[], None],
+    deliver_event: Callable[[RootConfig, Path, str, ProjectReadinessEvent, Callable[[], None]], None] | None,
 ) -> None:
-    from ..notifications import NotificationHook, notification_delivery_fence, notification_runtime
+    if deliver_event is None:
+        return
 
     def delivery_fence() -> None:
         registration = _current_registration(cfg, identity.project_id)
@@ -422,19 +433,7 @@ def _deliver_event(
             raise RuntimeError("Verified recovery requires a current registration and consumer.")
         before_write()
 
-    try:
-        delivery_fence()
-        notification_cfg = RootConfig.from_canonical_paths(
-            cfg.shared_root, cfg.project_root, cfg.machine_name, Path(identity.runtime_root)
-        )
-        with (
-            notification_runtime(notification_cfg.runtime_root, project_id=identity.project_id),
-            notification_delivery_fence(delivery_fence),
-        ):
-            NotificationHook().handle(notification_cfg, event)
-    except _READ_ERRORS:
-        # The incident remains recorded even if the provider path is unavailable.
-        pass
+    deliver_event(cfg, Path(identity.runtime_root), identity.project_id, event, delivery_fence)
 
 
 def publish_project_readiness(
@@ -449,6 +448,7 @@ def publish_project_readiness(
     previous_generation: str | None = None,
     process_fence: str | None = None,
     expected_activation: dict[str, Any] | None = None,
+    deliver_event: Callable[[RootConfig, Path, str, ProjectReadinessEvent, Callable[[], None]], None] | None = None,
 ) -> dict[str, Any] | None:
     """Publish evidence for the exact binding with the caller's local mutation fence.
 
@@ -566,5 +566,5 @@ def publish_project_readiness(
                 updated["first_detected_at" if status == "blocked" else "recovery_verified_at"] = event.timestamp
             _persist_snapshot(cfg, identity, updated, update_pointer=True)
     if event is not None:
-        _deliver_event(cfg, identity, event, process_fence, before_write)
+        _deliver_event(cfg, identity, event, process_fence, before_write, deliver_event)
     return updated

@@ -23,13 +23,6 @@ from .framework import (
     register_migration,
     upgrade_journal_path,
 )
-from .machine import (
-    MachineUpgradeBudget,
-    MachineUpgradeWorker,
-    advance_registered_upgrades,
-    discover_registered_upgrades,
-    inspect_registered_upgrades,
-)
 
 __all__ = [
     "DEFAULT_MIGRATIONS",
@@ -47,11 +40,6 @@ __all__ = [
     "UpgradeError",
     "UpgradeSliceBudget",
     "UpgradeStorage",
-    "MachineUpgradeBudget",
-    "MachineUpgradeWorker",
-    "advance_registered_upgrades",
-    "discover_registered_upgrades",
-    "inspect_registered_upgrades",
     "project_upgrade_status",
     "load_upgrade_journal",
     "upgrade_journal_path",

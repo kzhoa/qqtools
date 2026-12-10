@@ -7,20 +7,31 @@ from pathlib import Path
 from typing import Any
 
 from .config_types import RootConfig
-from .lease import default_lease_policy_document
 from .runtime.group_namespace import group_directory, initialize_group_authority
+from .runtime.lease import default_lease_policy_document
 from .runtime.locks import schema_lock
-from .runtime.paths import local_paths, machine_path, machine_registration_path, shared_log_path, shared_paths
-from .runtime.project_activation import _read_regular_json, read_project_id
+from .runtime.paths import local_paths, shared_log_path, shared_paths
+from .runtime.paths import machine_path as machine_path
+from .runtime.project_contract import _initialization_path
+from .runtime.project_contract import load_machine_record as load_machine_record
+from .runtime.project_contract import load_machine_registration as load_machine_registration
+from .runtime.project_contract import pending_initialization as pending_initialization
+from .runtime.project_contract import save_machine_record as save_machine_record
+from .runtime.project_contract import save_machine_registration as save_machine_registration
+from .runtime.project_contract import validate_project_layout as validate_project_layout
+from .runtime.project_contract import validate_root_contract as validate_root_contract
 from .runtime.project_format import (
     PROJECT_FORMAT_VERSION,
+    TASK_EVENTS_CAPABILITY,
     UnsupportedFormatError,
-    validate_machine_document,
-    validate_project_schema,
+    project_id,
+    read_schema_version,
+    schema_version_path,
+    validate_project_format,
 )
+from .runtime.project_format import validate_project_schema as validate_project_schema
 from .runtime.records import utc_now
-from .runtime.registration_protocol import validate_registration
-from .runtime.store import atomic_replace, read_json, read_json_limited
+from .runtime.store import atomic_replace, read_json
 from .saved_context import clear_context as clear_context
 from .saved_context import context_path as context_path
 from .saved_context import load_context as load_context
@@ -28,21 +39,7 @@ from .saved_context import save_context as save_context
 
 
 def _schema_path(cfg: RootConfig) -> Path:
-    return shared_paths(cfg.shared_root)["schema"] / "version.json"
-
-
-def read_schema_version(cfg: RootConfig) -> int | None:
-    path = _schema_path(cfg)
-    if not path.exists():
-        return None
-    return _schema_version(read_json(path))
-
-
-def _schema_version(value: dict[str, Any]) -> int | None:
-    schema = value.get("schema")
-    if not isinstance(schema, dict) or schema.get("version") is None:
-        raise UnsupportedFormatError(None)
-    return schema["version"]
+    return schema_version_path(cfg)
 
 
 def enable_idle_job_activation_writers(cfg: RootConfig, *, expected_project_id: str) -> None:
@@ -50,67 +47,6 @@ def enable_idle_job_activation_writers(cfg: RootConfig, *, expected_project_id: 
     identity = read_json(cfg.shared_root / "project/identity.json")["project"]
     if identity != {"project_id": expected_project_id, "shared_root": str(cfg.shared_root)}:
         raise RuntimeError("Project identity changed before Idle Job writer verification.")
-
-
-def validate_project_format(cfg: RootConfig) -> None:
-    try:
-        schema = read_json_limited(_schema_path(cfg), max_bytes=65536, record_type="Project schema").get("schema")
-    except FileNotFoundError as exc:
-        raise UnsupportedFormatError(None) from exc
-    except (ValueError, RuntimeError) as exc:
-        raise UnsupportedFormatError(f"unreadable schema: {exc}") from exc
-    validate_project_schema(schema)
-
-
-def validate_root_contract(cfg: RootConfig, *, check_attempt_logs: bool = True) -> None:
-    validate_project_format(cfg)
-    validate_project_layout(cfg)
-    from .runtime.attempt_logs import log_admission_status
-    from .runtime.group_discovery.activation import validate_group_service_readiness
-    from .runtime.group_working_set import require_active_index
-
-    if check_attempt_logs:
-        readiness = log_admission_status(cfg.shared_root)
-        if readiness["state"] != "ready" and readiness.get("reason") != "current_attempt_log_unavailable":
-            raise RuntimeError(f"Project Attempt log readiness is unverified ({readiness['reason']}).")
-    require_active_index(cfg.shared_root)
-    validate_group_service_readiness(cfg.shared_root)
-
-
-def validate_project_layout(cfg: RootConfig) -> None:
-    """Check the shared directory layout used by both bridge and current Projects."""
-    if pending_initialization(cfg) is not None:
-        raise RuntimeError("Project initialization is incomplete. Rerun qexp project init.")
-    forbidden = {"global", "batches", "resubmit", "resubmit_operations"}
-    present = forbidden.intersection(path.name for path in cfg.shared_root.iterdir())
-    if present:
-        raise RuntimeError(f"Mixed qexp schema root contains obsolete paths: {sorted(present)}.")
-    required = {
-        "schema",
-        "project",
-        "clock-observations",
-        "tasks",
-        "attempts",
-        "operations",
-        "idempotency",
-        "claims",
-        "machines",
-        "locks",
-        "events",
-        "indexes",
-    }
-    missing = [name for name in required if not (cfg.shared_root / name).is_dir()]
-    missing.sort()
-    if missing:
-        raise RuntimeError(f"qexp Project root is incomplete; missing {missing}.")
-    group_directory(cfg.shared_root)
-    required_subdirs = [
-        shared_paths(cfg.shared_root)["availability"],
-        shared_paths(cfg.shared_root)["offer_deadlines"],
-    ]
-    missing_subdirs = sorted(str(path.relative_to(cfg.shared_root)) for path in required_subdirs if not path.is_dir())
-    if missing_subdirs:
-        raise RuntimeError(f"qexp Project root is incomplete; missing {missing_subdirs}.")
 
 
 def ensure_shared_layout(cfg: RootConfig) -> None:
@@ -149,25 +85,6 @@ def ensure_machine_layout(cfg: RootConfig) -> None:
         (machine_dir / name).mkdir(parents=True, exist_ok=True)
 
 
-def _initialization_path(cfg: RootConfig) -> Path:
-    return cfg.shared_root / ".initializing-project.json"
-
-
-def pending_initialization(cfg: RootConfig) -> dict[str, Any] | None:
-    try:
-        intent = _read_regular_json(_initialization_path(cfg))
-    except FileNotFoundError:
-        return None
-    if (
-        set(intent) != {"version", "shared_root", "created_at"}
-        or intent.get("version") != 1
-        or intent.get("shared_root") != str(cfg.shared_root)
-        or not isinstance(intent.get("created_at"), str)
-    ):
-        raise RuntimeError("Invalid Project initialization record. Preserve the existing Project.")
-    return intent
-
-
 def _validate_initialization_schema(cfg: RootConfig, version: int | None) -> None:
     if version is not None and version != PROJECT_FORMAT_VERSION:
         raise UnsupportedFormatError(version)
@@ -202,7 +119,7 @@ def initialize_shared_root(cfg: RootConfig) -> None:
                     "version": PROJECT_FORMAT_VERSION,
                     "minimum_reader_version": PROJECT_FORMAT_VERSION,
                     "created_at": intent["created_at"],
-                    "required_capabilities": [],
+                    "required_capabilities": [TASK_EVENTS_CAPABILITY],
                 }
             }
             from .runtime.attempt_logs import initialize_empty_log_inventory
@@ -239,41 +156,6 @@ def initialize_shared_root(cfg: RootConfig) -> None:
     policy_path = shared_paths(cfg.shared_root)["lease_policy"]
     if not policy_path.exists():
         atomic_replace(policy_path, default_lease_policy_document())
-
-
-def load_machine_record(cfg: RootConfig) -> dict[str, Any] | None:
-    path = machine_path(cfg.shared_root, cfg.machine_name)
-    try:
-        document = read_json_limited(path, max_bytes=65536, record_type="machine declaration")
-    except FileNotFoundError:
-        return None
-    except (ValueError, RuntimeError) as exc:
-        raise UnsupportedFormatError(f"machine record at {path}") from exc
-    validate_machine_document(document, path)
-    return document
-
-
-def save_machine_record(cfg: RootConfig, record: dict[str, Any]) -> None:
-    atomic_replace(machine_path(cfg.shared_root, cfg.machine_name), record)
-
-
-def load_machine_registration(cfg: RootConfig) -> dict[str, Any] | None:
-    """Read the project-owned logical-machine registration, when present."""
-    from .runtime.registration_protocol import read_registration_document
-
-    return read_registration_document(cfg)
-
-
-def save_machine_registration(cfg: RootConfig, record: dict[str, Any]) -> None:
-    """Publish a current-protocol registration with its required writer fence."""
-    validate_registration(record.get("registration"), read_project_id(cfg.shared_root), cfg)
-    atomic_replace(machine_registration_path(cfg.shared_root, cfg.machine_name), record)
-
-
-def project_id(shared_root: Path) -> str:
-    import hashlib
-
-    return hashlib.sha256(str(shared_root).encode()).hexdigest()[:16]
 
 
 def load_root_config(

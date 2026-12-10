@@ -15,13 +15,13 @@ import pytest
 
 from qqtools.plugins.qexp import submit
 from qqtools.plugins.qexp.agent.context import MachineRuntime
+from qqtools.plugins.qexp.agent.recovery_admission import fence_recovery_admission
 from qqtools.plugins.qexp.agent.recovery_capture import RecoveryCapture
 from qqtools.plugins.qexp.runtime.paths import idempotency_path, submission_path, task_path
-from qqtools.plugins.qexp.runtime.recovery_admission import fence_recovery_admission
 from qqtools.plugins.qexp.runtime.store import read_json
 from qqtools.plugins.qexp.runtime.submission import normalize_submission_request, semantic_digest
 from qqtools.plugins.qexp.runtime.submission_control import publish_submission
-from qqtools.plugins.qexp.scheduler import cancel_task
+from qqtools.plugins.qexp.scheduling.offline_authority import cancel_task
 from qqtools.plugins.qexp.task_live_progress import disabled_live_progress_selection
 from qqtools.plugins.qexp.task_observation import build_task_observation
 from tests.helpers.qexp import observation_scale

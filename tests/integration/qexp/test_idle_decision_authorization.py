@@ -1023,7 +1023,7 @@ def test_training_commit_to_reservation_timeline(decision, tmp_path, monkeypatch
 def test_same_generation_renewal_after_prior_safe_horizon_breaks_countdown(decision):
     from datetime import datetime, timedelta, timezone
 
-    from qqtools.plugins.qexp.lease import load_lease_policy
+    from qqtools.plugins.qexp.runtime.lease import load_lease_policy
     from qqtools.plugins.qexp.runtime.locks import exclusive
     from qqtools.plugins.qexp.runtime.paths import machine_registration_path
     from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
@@ -1081,7 +1081,9 @@ def test_training_arrival_stops_locally_without_a_project_slot(decision, tmp_pat
     ctrl.disarm_idle_job_guard(clear_census=False)
     # Warm-up completed real startup/census requests. Consume their durable
     # results before occupying the four request slots with controlled workers.
-    while pending := executor.unresolved_requests():
+    while (pending := executor.unresolved_requests()) or executor.status_view()[
+        "free_slot_count"
+    ] < executor.status_view()["capacity"]:
         executor.poll()
         for request in pending:
             if request.operation_kind == "idle_decision_guard":

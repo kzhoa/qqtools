@@ -9,22 +9,27 @@ from __future__ import annotations
 
 import hashlib
 import json
-from contextlib import contextmanager
-from typing import TYPE_CHECKING, Any, Callable, Iterator
+from typing import Any, Callable
 
 from ...config_types import RootConfig
-from ..group_activity import record_group_task_activity
 from ..group_namespace import is_group_authority_isolated
 from ..operation_store import locate_operation_path
 from ..paths import attempt_path
 from ..records import AttemptRecord, TaskRecord
 from ..store import read_json
 from ..tasks import load_task
+from ..terminal_commit import TerminalCommitResult, TerminalTransition, commit_terminal_transition_locked
 from .rechecks import GroupRechecks, RecheckTicket
-
-if TYPE_CHECKING:
-    from ...lifecycle import TerminalCommitResult
-
+from .task_change_journal import (
+    _before_evidence,
+    _canonical_json,
+    _current_attempt_number,
+    _invalidate_after_io_error,
+    _read_attempt,
+    _sha256,
+    _task_digest,
+)
+from .task_change_journal import record_task_change as record_task_change
 
 _OWNERS = frozenset(
     {"retry", "claim", "claim_loss", "launch", "availability", "terminal", "recovery", "cleanup", "task_cancel"}
@@ -55,173 +60,6 @@ _EVIDENCE_KEYS = frozenset(
         "details",
     }
 )
-
-
-def _canonical_json(value: object) -> bytes:
-    return json.dumps(
-        value,
-        ensure_ascii=False,
-        allow_nan=False,
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8")
-
-
-def _sha256(value: bytes) -> str:
-    return hashlib.sha256(value).hexdigest()
-
-
-def _task_digest(task: TaskRecord) -> str:
-    return _sha256(_canonical_json(task.to_dict()))
-
-
-def _read_attempt(
-    cfg: RootConfig,
-    task_id: str,
-    attempt_number: int | None,
-) -> tuple[AttemptRecord | None, str | None]:
-    """Read one Attempt and hash its exact persisted JSON bytes."""
-
-    if attempt_number is None:
-        return None, None
-    if type(attempt_number) is not int or attempt_number < 1:
-        raise ValueError("attempt number must be a positive integer or null")
-    path = attempt_path(cfg.shared_root, task_id, attempt_number)
-    try:
-        raw = path.read_bytes()
-    except FileNotFoundError:
-        return None, None
-    value = json.loads(raw.decode("utf-8"))
-    if not isinstance(value, dict):
-        raise ValueError("Attempt record must contain a JSON object")
-    return AttemptRecord.from_dict(value), _sha256(raw)
-
-
-def _current_attempt_number(task: TaskRecord) -> int | None:
-    value = task.attempt_control.get("current_attempt_number")
-    if value is None:
-        return None
-    if type(value) is not int or value < 1:
-        raise ValueError("Task current_attempt_number must be a positive integer or null")
-    return value
-
-
-def _before_evidence(
-    cfg: RootConfig,
-    persisted_task: TaskRecord,
-    details: dict[str, Any],
-) -> dict[str, Any]:
-    attempt_number = _current_attempt_number(persisted_task)
-    _attempt, attempt_digest = _read_attempt(cfg, persisted_task.task_id, attempt_number)
-    return {
-        "task_before": _task_digest(persisted_task),
-        "attempt_before": attempt_digest,
-        "task_revision_before": persisted_task.meta["revision"],
-        "ready_generation_before": persisted_task.ready_generation,
-        "attempt_number": attempt_number,
-        "details": dict(details),
-    }
-
-
-def _invalidate_after_io_error(journal: GroupRechecks, mutation_fence: Callable[[], None] | None = None) -> None:
-    """Invalidate a partially published ticket, allowing its original error."""
-
-    journal.invalidate(before_write=mutation_fence)
-
-
-@contextmanager
-def record_task_change(
-    cfg: RootConfig,
-    task: TaskRecord,
-    owner: str,
-    *,
-    details: dict[str, Any] | None = None,
-    mutation_fence: Callable[[], None] | None = None,
-) -> Iterator[None]:
-    """Record one Group Task change before the caller applies its authority effect.
-
-    The caller must hold the schema, Group, and Task locks for the entire
-    context.  The passed Task is used only for event identity; evidence comes
-    from a fresh persisted Task read.
-    """
-
-    if task.group_name is None:
-        yield
-        return
-    persisted_task = load_task(cfg, task.task_id)
-    cleanup_id = (details or {}).get("cleanup_operation_id") if owner == "cleanup" else None
-    with (
-        record_group_task_activity(cfg, persisted_task, cleanup_id=cleanup_id, mutation_fence=mutation_fence),
-        _record_group_recheck(cfg, persisted_task, owner, details=details, mutation_fence=mutation_fence),
-    ):
-        yield
-
-
-@contextmanager
-def _record_group_recheck(
-    cfg: RootConfig,
-    task: TaskRecord,
-    owner: str,
-    *,
-    details: dict[str, Any] | None,
-    mutation_fence: Callable[[], None] | None,
-) -> Iterator[None]:
-    if task.group_name is None or not is_group_authority_isolated(cfg.shared_root):
-        yield
-        return
-
-    from .discovery import publish_group_locator_for_transition
-
-    publish_group_locator_for_transition(
-        cfg,
-        task.group_name,
-        "control",
-        "task_change",
-        before_write=mutation_fence,
-    )
-
-    journal = GroupRechecks(cfg.shared_root, task.group_name)
-    if journal.snapshot() is None:
-        yield
-        return
-
-    # The recheck ticket becomes eligible for metadata reclamation once its
-    # settlement closes; publish maintenance work before beginning that ticket.
-    publish_group_locator_for_transition(
-        cfg,
-        task.group_name,
-        "maintenance",
-        "metadata_cleanup",
-        before_write=mutation_fence,
-    )
-
-    evidence = _before_evidence(cfg, task, {} if details is None else details)
-    try:
-        ticket = journal.begin(
-            task.task_id,
-            task.submission_operation_id,
-            task.group_membership_sequence,
-            owner,
-            evidence,
-            before_write=mutation_fence,
-        )
-    except OSError:
-        _invalidate_after_io_error(journal, mutation_fence)
-        ticket = None
-
-    if ticket is None:
-        yield
-        return
-
-    try:
-        yield
-    except BaseException:
-        raise
-    try:
-        journal.resolve(ticket, before_write=mutation_fence)
-    except OSError:
-        _invalidate_after_io_error(journal, mutation_fence)
-        return
 
 
 def _valid_digest(value: object, *, nullable: bool = False) -> bool:
@@ -686,8 +524,6 @@ def _settle_retry(
 def _deserialize_terminal_transition(
     event: dict[str, Any],
 ) -> tuple[Any, str | None, bool | None] | None:
-    from ...lifecycle import TerminalTransition
-
     details = event["evidence"]["details"]
     raw = details.get("transition", details)
     if type(raw) is not dict:
@@ -834,8 +670,6 @@ def _settle_terminal(
     if not can_commit:
         return False
     _restore_terminal_control(task, cancellation_operation_id, terminate_running)
-    from ...lifecycle import commit_terminal_transition_locked
-
     result = commit_terminal_transition_locked(cfg, task, transition)
     if result.outcome == "committed":
         results.append(result)

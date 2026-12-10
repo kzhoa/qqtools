@@ -7,8 +7,8 @@ import pytest
 
 from qqtools.plugins.qexp import init_shared_root
 from qqtools.plugins.qexp.agent.context import MachineRuntime
-from qqtools.plugins.qexp.lease import LeasePolicy, save_lease_policy
 from qqtools.plugins.qexp.runtime import registration_authority
+from qqtools.plugins.qexp.runtime.lease import LeasePolicy, save_lease_policy
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
 
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
@@ -110,28 +110,39 @@ def test_version_change_forces_one_guarded_publication_before_lease_is_due(regis
 
 def test_expired_idle_registration_reactivates_after_agent_restart(registration):
     from qqtools.plugins.qexp.agent.control_plane import _MachineControlPlane
+    from qqtools.plugins.qexp.agent.dispatch_loop import dispatch_machine_cycle_locked
+    from tests.helpers.qexp.scheduling import attached_project_io_executor
 
-    _, runtime, binding, path, now, _publications = registration
+    _, runtime, binding, path, _now, _publications = registration
+    registration_authority.datetime = datetime
+    registration_authority.lease_expiry = lambda policy: (
+        (datetime.now(timezone.utc) + timedelta(seconds=policy.ttl_seconds)).replace(microsecond=0).isoformat()
+    )
     value = read_json(path)
-    value["registration"]["eligibility_expires_at"] = (now[0] - timedelta(seconds=1)).isoformat()
+    value["registration"]["eligibility_expires_at"] = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
     atomic_replace(path, value)
 
     restarted = MachineRuntime(runtime.root)
     restarted_binding = restarted.load_registry()[1][0]
+    assert restarted.registration_status(restarted_binding)["state"] == "expired"
     plane = _MachineControlPlane(
         restarted,
         instance_id="test",
-        loop_interval=5,
-        started_at=now[0].isoformat(),
+        loop_interval=0.2,
+        started_at=datetime.now(timezone.utc).isoformat(),
         available_gpus=[],
     )
     try:
-        assert restarted.registration_status(restarted_binding)["state"] == "expired"
-        plane._run_authority_cycle()
+        with attached_project_io_executor(restarted):
+            deadline = time.monotonic() + 10.0
+            while restarted.registration_status(restarted_binding)["state"] != "eligible":
+                assert time.monotonic() < deadline
+                dispatch_machine_cycle_locked(restarted, available_gpus=[], supervise=False, publish_snapshots=False)
+                plane._publish_heartbeat()
+                time.sleep(0.02)
         status = restarted.registration_status(restarted_binding)
         assert status["state"] == "eligible"
         assert status["generation"] == binding.registration_generation
-        assert plane._authority_snapshot["projects"][0]["observation_status"] == "tick_returned"
     finally:
         plane.stop()
 
@@ -266,51 +277,14 @@ def test_idle_heartbeat_keeps_registration_alive_with_near_ttl_renewal_interval(
         executor.shutdown()
 
 
-def test_slow_configured_loop_still_services_idle_registration_before_expiry(registration):
-    from qqtools.plugins.qexp.agent.control_plane import _MachineControlPlane
-
-    cfg, runtime, binding, path, now, publications = registration
+def test_idle_policy_shortening_refreshes_renewal_before_expiry(registration):
+    cfg, runtime, binding, _path, now, publications = registration
     save_lease_policy(cfg, LeasePolicy(ttl_seconds=120, renew_interval_seconds=119))
-    plane = _MachineControlPlane(
-        runtime,
-        instance_id="test",
-        loop_interval=65,
-        started_at=now[0].isoformat(),
-        available_gpus=[],
-    )
-    # Registration predates this visit; do not assume it starts on a cycle boundary.
-    now[0] += timedelta(seconds=55)
-    try:
-        for _ in range(10):
-            interval = plane._run_authority_cycle()
-            assert interval <= 30
-            assert runtime.registration_status(binding)["write_eligible"]
-            now[0] += timedelta(seconds=interval)
-        assert len(publications) >= 4
-    finally:
-        plane.stop()
-
-
-def test_idle_policy_shortening_refreshes_service_deadline(registration):
-    from qqtools.plugins.qexp.agent.control_plane import _MachineControlPlane
-
-    cfg, runtime, binding, path, now, publications = registration
-    save_lease_policy(cfg, LeasePolicy(ttl_seconds=120, renew_interval_seconds=119))
-    plane = _MachineControlPlane(
-        runtime,
-        instance_id="test",
-        loop_interval=65,
-        started_at=now[0].isoformat(),
-        available_gpus=[],
-    )
-    try:
-        assert plane._run_authority_cycle() == 30
+    assert runtime.binding_write_eligible(binding, renew=True)
+    assert publications == []
+    now[0] += timedelta(seconds=5)
+    save_lease_policy(cfg, LeasePolicy(ttl_seconds=20, renew_interval_seconds=19))
+    for _ in range(10):
+        assert runtime.binding_write_eligible(binding, renew=True)
         now[0] += timedelta(seconds=5)
-        save_lease_policy(cfg, LeasePolicy(ttl_seconds=20, renew_interval_seconds=19))
-        for _ in range(10):
-            interval = plane._run_authority_cycle()
-            assert interval == 5
-            assert runtime.registration_status(binding)["write_eligible"]
-            now[0] += timedelta(seconds=interval)
-    finally:
-        plane.stop()
+    assert len(publications) >= 2

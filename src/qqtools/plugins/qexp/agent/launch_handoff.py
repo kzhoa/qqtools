@@ -23,7 +23,7 @@ from ..observer_provisioning import submit_observer_job
 from ..runtime.paths import local_paths
 from ..runtime.resources.reservations import ReservationIdentity, reservation_snapshot
 from ..runtime.work_budget import diagnostic_increment, diagnostic_span
-from ..scheduler import fail_attempt
+from ..scheduling.offline_authority import fail_attempt
 from .context import MachineRuntime
 
 

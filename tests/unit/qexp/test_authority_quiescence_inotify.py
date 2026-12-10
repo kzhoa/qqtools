@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from qqtools.plugins.qexp.agent.project_io.supervision.coordinator import (
+from qqtools.plugins.qexp.agent.project_io.supervision.process_watch import (
     _AuthorityQuiescenceCensus,
     _DirectoryMutationWatch,
     _InotifyMux,

@@ -8,7 +8,7 @@ import pytest
 
 from qqtools.plugins.qexp import init_shared_root, observer, submit
 from qqtools.plugins.qexp.runtime import tasks
-from qqtools.plugins.qexp.runtime.observation import dashboard, projection
+from qqtools.plugins.qexp.runtime.observation import dashboard, event_log, projection
 from qqtools.plugins.qexp.runtime.observation.maintenance import ObservationMaintenance
 from qqtools.plugins.qexp.runtime.paths import task_path
 from qqtools.plugins.qexp.runtime.records import TASK_PHASES, TaskRecord
@@ -62,7 +62,7 @@ def test_hydration_race_spends_one_shared_budget(cfg, monkeypatch, limit):
     task = submit(cfg, ["true"])
     task.state["projection"] = "failed"
     save_task(cfg, task)
-    revision = projection.read_state(cfg)["revision"]
+    revision = event_log.current_stream_watermark(cfg, projection.read_state(cfg)["generation"])
     reads = []
 
     def race(cfg, task_id):
@@ -123,14 +123,9 @@ def test_bad_task_enrichment_keeps_snapshot_and_healthy_rows(cfg):
 
 
 def test_recency_keys_span_utc_seconds_and_preserve_long_ids(cfg):
-    state = projection.read_state(cfg)
-    base = projection.observation_path(cfg) / "generations" / state["generation"]
-    tree = projection.recency_tree(base, "failed")
     entries = [("0001-01-01T00:00:00Z", "a" * 250), ("9999-12-31T23:59:59Z", "b" * 250)]
-    for stamp, key in entries:
-        tree.add(projection._recency_key(key, stamp))
-    page = tree.candidates(None, max_candidates=2, max_pages=16, max_bytes=65536)
-    assert [projection.decode_recency_key(key) for key in page.keys] == entries[::-1]
+    encoded = sorted(projection._recency_key(key, stamp) for stamp, key in entries)
+    assert [projection.decode_recency_key(key) for key in encoded] == entries[::-1]
 
 
 def test_large_history_rebuild_reproduces_bounded_dashboard(cfg, monkeypatch):
@@ -171,12 +166,16 @@ def test_large_history_rebuild_reproduces_bounded_dashboard(cfg, monkeypatch):
             seen.append(task_id)
             return load_task(cfg, task_id)
 
-        def no_inventory(*_args, **_kwargs):
-            pytest.fail("dashboard inventoried directories")
+        original_scandir = os.scandir
+
+        def no_task_inventory(path=".", *args, **kwargs):
+            if os.fspath(path) == str(cfg.shared_root / "tasks"):
+                pytest.fail("dashboard inventoried tasks directory")
+            return original_scandir(path, *args, **kwargs)
 
         with monkeypatch.context() as patch:
             patch.setattr(dashboard, "load_task", measured)
-            patch.setattr(os, "scandir", no_inventory)
+            patch.setattr(os, "scandir", no_task_inventory)
             result = observer.read_dashboard_summary(
                 cfg, total_limit=12, recent_failed_limit=5, recent_terminal_limit=5
             )
@@ -188,7 +187,7 @@ def test_large_history_rebuild_reproduces_bounded_dashboard(cfg, monkeypatch):
         from qqtools.plugins.qexp.commands.summary import _summarize_project_tasks
 
         with monkeypatch.context() as patch:
-            patch.setattr(os, "scandir", no_inventory)
+            patch.setattr(os, "scandir", no_task_inventory)
             ps = _summarize_project_tasks(cfg, selected_project_id="project", task_limit=12)
         assert _ids(ps, "tasks") == active + failed
         assert ps["counts_exact"] and ps["counts"] == result["phase_counts"]

@@ -12,13 +12,13 @@ import pytest
 from qqtools.plugins.qexp.agent import scheduler_diagnostics as diagnostic_module
 from qqtools.plugins.qexp.agent.bindings import ProjectBinding
 from qqtools.plugins.qexp.agent.context import MachineRuntime
-from qqtools.plugins.qexp.agent.dispatch_loop import (
-    PrimaryDemandProbe,
+from qqtools.plugins.qexp.agent.dispatch_probe import (
     _enablement_reconciliation_probe,
     _scheduler_diagnostic_probe,
     _termination_convergence_probe,
 )
 from qqtools.plugins.qexp.agent.inventory import InventoryReconciliation, ProjectInventoryEntry
+from qqtools.plugins.qexp.agent.primary_demand import PrimaryDemandProbe
 from qqtools.plugins.qexp.agent.scheduler_diagnostics import SchedulerDiagnosticStore
 
 

@@ -5,25 +5,23 @@ from __future__ import annotations
 import os
 from contextlib import nullcontext
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from ..config_types import RootConfig
-from ..layout import validate_project_format
-from ..lifecycle import TerminalCommitResult
-from ..runtime.group_activity import record_group_activity
-from ..runtime.group_control_step import GroupControlStep, record_effect
-from ..runtime.group_namespace import group_authority_identity, is_group_authority_isolated
-from ..runtime.locks import group_record_writer_lock
-from ..runtime.operation_store import archive_operation, locate_operation_path, write_active_operation
-from ..runtime.paths import group_path, shared_paths
-from ..runtime.ready import (
-    primary_projection_routes_for_group,
-    primary_route_update_transaction,
-    sync_primary_ready_group,
-)
-from ..runtime.records import RECORD_SCHEMA_VERSION, new_id, normalize_group_record, utc_now, validate_identifier
-from ..runtime.responsibility_store import DurableIO
-from ..runtime.store import atomic_replace, read_json
+from .group_activity import record_group_activity
+from .group_control_step import GroupControlStep, record_effect
+from .group_discovery.discovery import publish_group_locator_for_transition
+from .group_namespace import group_authority_identity, is_group_authority_isolated
+from .locks import group_record_writer_lock
+from .operation_store import archive_operation, locate_operation_path, write_active_operation
+from .paths import group_path, shared_paths
+from .project_format import validate_project_format
+from .ready import primary_projection_routes_for_group, primary_route_update_transaction, sync_primary_ready_group
+from .records import RECORD_SCHEMA_VERSION, new_id, normalize_group_record, utc_now, validate_identifier
+from .responsibility_store import DurableIO
+from .store import atomic_replace, read_json
+from .terminal_commit import TaskLifecycleEvent, TerminalCommitResult, dispatch_terminal_results
+from .worker_removal_discovery import advance_removal_discovery_locked, initialize_removal_discovery
 
 WORKER_REMOVE_TYPE = "worker_remove_v2"
 _PENDING_STATES = {"preparing", "converging", "waiting_ack", "blocked"}
@@ -39,8 +37,6 @@ def _persist_operation(cfg: RootConfig, operation: dict[str, Any]) -> None:
     control = operation["group_control"]
     group_name = control.get("group_name")
     if isinstance(group_name, str) and group_name:
-        from ..runtime.group_discovery.discovery import publish_group_locator_for_transition
-
         # keep removal recovery discoverable before its
         # active operation is replaced or archived.
         publish_group_locator_for_transition(cfg, group_name, "control", "group_operation")
@@ -134,11 +130,7 @@ def begin_worker_removal_locked(
                 "completed_at": None,
             },
         }
-        from .worker_removal_discovery import initialize_removal_discovery
-
         initialize_removal_discovery(cfg, operation["group_control"], data)
-        from ..runtime.group_discovery.discovery import publish_group_locator_for_transition
-
         # publish before creating Worker removal intent.
         publish_group_locator_for_transition(cfg, data["group"]["name"], "control", "group_operation")
         write_active_operation(cfg, "group_control", operation_id, operation)
@@ -155,6 +147,8 @@ def reconcile_worker_removal(
     *,
     reservation_runtime_root: Path | None = None,
     retire_blocked: bool = False,
+    resolve_reservation_root: Callable[[RootConfig], Path] | None = None,
+    on_lifecycle_event: Callable[[RootConfig, TaskLifecycleEvent], None] | None = None,
 ) -> dict[str, Any] | None:
     """Replay only the Worker incarnation bound to a versioned operation."""
     try:
@@ -199,9 +193,13 @@ def reconcile_worker_removal(
         step.settle(cfg, operation, retire_blocked=retire_blocked)
         result = control
     if post_commit_results:
-        from .group import _dispatch_group_terminal_results
-
-        _dispatch_group_terminal_results(cfg, post_commit_results, reservation_runtime_root)
+        dispatch_terminal_results(
+            cfg,
+            post_commit_results,
+            reservation_runtime_root,
+            resolve_reservation_root=resolve_reservation_root,
+            on_lifecycle_event=on_lifecycle_event,
+        )
     return result
 
 
@@ -288,8 +286,6 @@ def _reconcile_locked(
         previous[machine] = dict(control["worker_before"])
         _publish_group(cfg, data, previous)
     if "discovery" not in control:
-        from .worker_removal_discovery import initialize_removal_discovery
-
         initialize_removal_discovery(cfg, control, data)
         record_effect(operation)
         _persist_operation(cfg, operation)
@@ -297,7 +293,6 @@ def _reconcile_locked(
         record_effect(operation)
         control.update(state="converging", blocked_reason=None)
         _persist_operation(cfg, operation)
-    from .worker_removal_discovery import advance_removal_discovery_locked
 
     previous_state = control["state"]
     discovery = advance_removal_discovery_locked(

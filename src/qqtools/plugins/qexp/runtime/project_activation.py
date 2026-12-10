@@ -12,10 +12,11 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
+from ..infrastructure.filesystem import read_regular_bytes_limited
 from .locks import exclusive
 from .paths import shared_paths
 from .records import utc_now
-from .store import atomic_replace, check_mutation_fence, require_json_size
+from .store import DirectorySyncBatch, atomic_replace, check_mutation_fence, require_json_size, sync_directory_fenced
 
 _active_activation_root: ContextVar[Path | None] = ContextVar("active_activation_root", default=None)
 
@@ -83,30 +84,11 @@ def activation_event_path(root: Path, epoch: str, sequence: int) -> Path:
 
 def _read_regular_json(path: Path) -> dict[str, Any]:
     """Read one bounded JSON object without following links or special files."""
-    try:
-        metadata = path.lstat()
-    except FileNotFoundError:
-        raise
-    if not stat.S_ISREG(metadata.st_mode) or metadata.st_size > MAX_RECORD_BYTES:
-        raise RuntimeError(f"Project activation record is not a bounded regular file: {path}")
-
-    flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
-    descriptor = os.open(path, flags)
-    try:
-        metadata = os.fstat(descriptor)
-        if not stat.S_ISREG(metadata.st_mode) or metadata.st_size > MAX_RECORD_BYTES:
-            raise RuntimeError(f"Project activation record is not a bounded regular file: {path}")
-        encoded = bytearray()
-        while len(encoded) <= MAX_RECORD_BYTES:
-            chunk = os.read(descriptor, min(8192, MAX_RECORD_BYTES + 1 - len(encoded)))
-            if not chunk:
-                break
-            encoded.extend(chunk)
-        if len(encoded) > MAX_RECORD_BYTES:
-            raise RuntimeError(f"Project activation record exceeds {MAX_RECORD_BYTES} bytes: {path}")
-    finally:
-        os.close(descriptor)
-
+    encoded = read_regular_bytes_limited(
+        path,
+        max_bytes=MAX_RECORD_BYTES,
+        record_type="Project activation record",
+    )
     value = json.loads(encoded.decode("utf-8"))
     if type(value) is not dict:
         raise ValueError(f"Project activation record must be a JSON object: {path}")
@@ -462,13 +444,22 @@ def _validate_checkpoint_directories(root: Path) -> None:
 
 
 def _sync_directory(path: Path) -> None:
-    check_mutation_fence(path)
-    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
-    try:
-        check_mutation_fence(path)
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
+    sync_directory_fenced(path)
+
+
+def _sync_created_directories(created: list[Path], root: Path) -> None:
+    """Fsync newly created directories and their parent chain up to root."""
+    if not created:
+        return
+    batch = DirectorySyncBatch()
+    for directory in created:
+        current = directory
+        while True:
+            batch.add(current)
+            if current == root:
+                break
+            current = current.parent
+    batch.flush()
 
 
 def _ensure_real_directory_chain(
@@ -476,7 +467,7 @@ def _ensure_real_directory_chain(
     directory: Path,
     *,
     before_write: Callable[[], None] | None = None,
-) -> None:
+) -> list[Path]:
     """Create activation directories below root, rejecting links and special files."""
     root_metadata = root.lstat()
     if not stat.S_ISDIR(root_metadata.st_mode):
@@ -498,17 +489,21 @@ def _ensure_real_directory_chain(
                 raise RuntimeError(f"Project activation path is not a real directory: {candidate}")
         candidate = candidate.parent
 
+    created: list[Path] = []
     for path in reversed(missing):
         try:
             if before_write is not None:
                 before_write()
             check_mutation_fence(path)
             path.mkdir()
+            created.append(path)
         except FileExistsError:
-            pass
+            created.append(path)
         metadata = path.lstat()
         if not stat.S_ISDIR(metadata.st_mode):
             raise RuntimeError(f"Project activation path is not a real directory: {path}")
+    _sync_created_directories(created, root)
+    return created
 
 
 def _validate_event_directories(root: Path, epoch: str) -> None:
@@ -528,19 +523,6 @@ def _validate_event_directories(root: Path, epoch: str) -> None:
             raise ValueError(f"Project activation event directory is missing: {directory}") from exc
         if not stat.S_ISDIR(metadata.st_mode):
             raise RuntimeError(f"Project activation path is not a real directory: {directory}")
-
-
-def _sync_directory_chain_to_root(directory: Path, root: Path) -> None:
-    try:
-        directory.relative_to(root)
-    except ValueError as exc:
-        raise ValueError("Project activation directory must be below the Project root.") from exc
-    current = directory
-    while True:
-        _sync_directory(current)
-        if current == root:
-            return
-        current = current.parent
 
 
 def read_project_activation_events(
@@ -644,7 +626,6 @@ def _write_membership_revision_locked(
     if before_write is not None:
         before_write()
     _write_durable_record(path, value, record_type="project_activation_membership")
-    _sync_directory_chain_to_root(path.parent, root)
 
 
 def _membership_revision_locked(
@@ -702,7 +683,6 @@ def _ensure_pending_event(
     _validate_event(value, project_id=activation["identity"]["project_id"], epoch=epoch, sequence=sequence)
     if value != expected:
         raise RuntimeError(f"Project activation pending record conflicts with its event: {path}")
-    _sync_directory_chain_to_root(path.parent, root)
 
 
 def _assert_no_orphan_event(root: Path, checkpoint: dict[str, Any] | None) -> None:
@@ -772,14 +752,12 @@ def _reconstruct_missing_event_locked(
     if before_write is not None:
         before_write()
     _write_durable_record(pending_path, pending, record_type="project_activation_pending")
-    _sync_directory_chain_to_root(pending_path.parent, root)
     _ensure_pending_event(root, activation, before_write=before_write)
     committed = {"project_activation": activation.copy()}
     checkpoint_path = activation_checkpoint_path(root)
     if before_write is not None:
         before_write()
     _write_durable_record(checkpoint_path, committed, record_type="project_activation")
-    _sync_directory_chain_to_root(checkpoint_path.parent, root)
     _remove_pending(root, before_write=before_write)
     return committed
 
@@ -851,7 +829,6 @@ def _recover_pending_locked(
         if before_write is not None:
             before_write()
         _write_durable_record(checkpoint_path, committed, record_type="project_activation")
-        _sync_directory_chain_to_root(checkpoint_path.parent, root)
     _remove_pending(root, before_write=before_write)
     return committed
 
@@ -907,7 +884,6 @@ def project_activation_transaction(
         if before_write is not None:
             before_write()
         _ensure_real_directory_chain(root, event_path.parent)
-        _sync_directory_chain_to_root(event_path.parent, root)
         try:
             pending_path.lstat()
         except FileNotFoundError:
@@ -917,7 +893,6 @@ def project_activation_transaction(
         if before_write is not None:
             before_write()
         _write_durable_record(pending_path, pending, record_type="project_activation_pending")
-        _sync_directory_chain_to_root(pending_path.parent, root)
         _ensure_pending_event(root, activation, before_write=before_write)
         record = {"project_activation": activation.copy()}
 
@@ -991,7 +966,6 @@ def _write_snapshot_locked(root: Path, value: dict[str, Any], project_id: str) -
     _ensure_real_directory_chain(root, path.parent)
     _validate_snapshot(value, project_id)
     _write_durable_record(path, value, record_type="project_activation_snapshot")
-    _sync_directory_chain_to_root(path.parent, root)
     return value
 
 
@@ -1025,7 +999,7 @@ def _delete_compacted_prefix_locked(
         _validate_event(value, project_id=project_id, epoch=epoch, sequence=sequence)
         check_mutation_fence(path)
         path.unlink()
-    _sync_directory_chain_to_root(directory, root)
+    _sync_directory(directory)
 
 
 def _finish_compaction_deletion_locked(

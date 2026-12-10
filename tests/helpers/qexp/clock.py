@@ -2,8 +2,9 @@
 
 from datetime import timedelta
 
-from qqtools.plugins.qexp.lease import ClockObservation, timed_offer_deadline_upper
+from qqtools.plugins.qexp.infrastructure.clock import ClockObservation
 from qqtools.plugins.qexp.runtime.availability import transitions
+from qqtools.plugins.qexp.runtime.lease import timed_offer_deadline_upper
 from qqtools.plugins.qexp.runtime.tasks import load_task
 
 

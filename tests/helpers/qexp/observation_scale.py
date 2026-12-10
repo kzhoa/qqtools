@@ -12,12 +12,12 @@ from copy import deepcopy
 
 from qqtools.plugins.qexp import init_shared_root, submit
 from qqtools.plugins.qexp.commands.group import create_group
-from qqtools.plugins.qexp.runtime.observation import projection
-from qqtools.plugins.qexp.runtime.observation.tree import IndexTree, partition_key
+from qqtools.plugins.qexp.runtime.observation import event_log, projection
 from qqtools.plugins.qexp.runtime.paths import group_path, submission_path, task_path
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
 from qqtools.plugins.qexp.runtime.submission import semantic_digest
 from qqtools.plugins.qexp.runtime.submission_control import publish_submission
+from qqtools.plugins.qexp.runtime.tasks import load_task
 
 
 def retained_tasks(root, history_count):
@@ -68,33 +68,14 @@ def retained_tasks(root, history_count):
 
 
 def build_observation(cfg, expected):
-    """Construct all historical partitions for a quiescent fixture truth set."""
-    routes = defaultdict(list)
-    for identifier, (phase, group) in expected.items():
-        for route in {(None, None), (phase, None), (None, group), (phase, group)}:
-            routes[route].append(identifier)
+    """Construct an active task-events-v1 epoch for a quiescent fixture truth set."""
     state = projection.new_state(cfg, state="active")
-    base = projection.initialize_generation(cfg, state)
-    catalog = IndexTree(base / "catalog")
-    for (phase, group), identifiers in routes.items():
-        tree = IndexTree(base, phase=phase, group=group)
-        tree.ensure_root()
-        if len(identifiers) <= 128:
-            for identifier in sorted(identifiers):
-                tree.add(identifier)
-        else:
-            tree._persist_built(tree._build_split("", tuple(sorted(identifiers))))
-        catalog.add(partition_key(phase, group))
-    recency = defaultdict(list)
-    for identifier, (phase, _group) in expected.items():
-        timestamp = read_json(task_path(cfg.shared_root, identifier))["task"]["state"]["phase_changed_at"]
-        recency[phase].append(projection._recency_key(identifier, timestamp))
-    for phase, keys in recency.items():
-        tree = projection.recency_tree(base, phase)
-        if len(keys) > 128:
-            tree._persist_built(tree._build_split("", tuple(sorted(keys))))
-        else:
-            for key in keys:
-                tree.add(key)
-        state["counts"][phase] = len(keys)
+    initial_tasks: dict[str, dict[str, object]] = {}
+    for identifier in sorted(expected):
+        task = load_task(cfg, identifier)
+        event = event_log.task_to_upsert_event(task)
+        event_log.merge_event_into_map(initial_tasks, event)
+        phase = event["phase"]
+        state["counts"][phase] = state["counts"].get(phase, 0) + 1
+    event_log.initialize_epoch(cfg, state["generation"], initial_tasks=initial_tasks)
     projection.write_state(cfg, state)

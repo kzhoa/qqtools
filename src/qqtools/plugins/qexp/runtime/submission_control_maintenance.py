@@ -8,7 +8,7 @@ import threading
 import time
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
 from ..config_types import RootConfig
 from . import submission_control as control
@@ -771,13 +771,21 @@ class SubmissionControlMaintenance:
         self._retire(paths, operation_id)
 
 
+@runtime_checkable
+class _SubmissionControlRuntime(Protocol):
+    working_set: Any
+    upgrade_admission_blocked_projects: set[str]
+
+    def load_registry_snapshot(self) -> tuple[int, tuple[Any, ...]]: ...
+    def binding_write_guard(self, binding: Any) -> Any: ...
+    def binding_state(self, binding: Any) -> str: ...
+
+
 class MachineSubmissionControlWorker:
     """Run one retained Submission-control maintenance slice per project turn."""
 
     def __init__(self, runtime: Any) -> None:
-        from ..agent.context import MachineRuntime
-
-        if not isinstance(runtime, MachineRuntime):
+        if not isinstance(runtime, _SubmissionControlRuntime):
             raise TypeError("runtime must be a MachineRuntime")
         self._runtime = runtime
         self._stop = threading.Event()

@@ -19,13 +19,13 @@ def test_machine_snapshots_skip_only_identical_persisted_content(tmp_path, monke
     now = "2026-09-18T10:00:00Z"
     monkeypatch.setattr(machine_state, "utc_now", lambda: now)
     writes = []
-    original = store.atomic_replace
+    original = store.atomic_replace_advisory
 
     def record(path, value):
         writes.append(path.name)
         original(path, value)
 
-    monkeypatch.setattr(store, "atomic_replace", record)
+    monkeypatch.setattr(store, "atomic_replace_advisory", record)
     kwargs = dict(
         instance_id="agent-1",
         pid=123,
@@ -49,9 +49,11 @@ def test_machine_snapshots_skip_only_identical_persisted_content(tmp_path, monke
     machine_state.publish_machine_snapshots(cfg, **kwargs)
     assert writes == ["agent.json", "gpu.json", "summary.json"]
     writes.clear()
+    # Advancing the timestamp past 2 * heartbeat_interval_seconds refreshes
+    # agent.json for freshness while skipping unchanged gpu.json/summary.json.
     now = "2026-09-18T10:00:01Z"
     machine_state.publish_machine_snapshots(cfg, **kwargs)
-    assert writes == ["agent.json", "gpu.json", "summary.json"]
+    assert writes == ["agent.json"]
     writes.clear()
 
     root = cfg.shared_root / "machines" / "gpu-1" / "state"
@@ -113,7 +115,7 @@ def test_snapshot_write_guard_is_held_through_each_atomic_replace(tmp_path: Path
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
     guard_held = False
     guarded_writes: list[str] = []
-    original = machine_state.replace_snapshot_if_changed
+    original = store.atomic_replace_advisory
 
     @contextmanager
     def shared_write_guard():
@@ -130,7 +132,7 @@ def test_snapshot_write_guard_is_held_through_each_atomic_replace(tmp_path: Path
         guarded_writes.append(path.name)
         return original(path, value)
 
-    monkeypatch.setattr(machine_state, "replace_snapshot_if_changed", assert_guarded)
+    monkeypatch.setattr(store, "atomic_replace_advisory", assert_guarded)
 
     assert (
         machine_state.publish_machine_snapshots(

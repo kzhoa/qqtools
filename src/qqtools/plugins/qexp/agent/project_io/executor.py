@@ -113,6 +113,7 @@ _RETRYABLE_ON_WORKER_EXIT = frozenset(
         "legacy_capture_scan",
         "scheduler_observe",
         "scheduler_primary_probe",
+        "scheduler_verify_primary_emptiness",
         "scheduler_quiescence_probe",
         "idle_job_probe",
         "idle_decision_guard",
@@ -182,6 +183,65 @@ class ProjectIOExecutor:
         self._reconciliation_unknown = False
         self._idle_guard_response: tuple[str, float] | None = None
         self._published_guard_response: tuple[str, float] | None = None
+        self._turn_tracker: Any = None
+
+    def attach_turn_tracker(self, tracker: Any) -> None:
+        """Attach a controller-owned write-through turn tracker."""
+        self._turn_tracker = tracker
+
+    def _notify_tracker_prepared(self, request: ProjectIORequest) -> None:
+        if self._turn_tracker is not None:
+            self._turn_tracker.on_prepared(request)
+
+    def _notify_tracker_started(self, request: ProjectIORequest, *, active_request_ids: Any = None) -> None:
+        if self._turn_tracker is not None:
+            self._turn_tracker.on_started(request, active_request_ids=active_request_ids)
+
+    def _notify_tracker_resolved(self, request_id: str, request: ProjectIORequest) -> None:
+        if self._turn_tracker is not None:
+            self._turn_tracker.on_resolved(request_id, request)
+
+    def _notify_tracker_invalidated(self, reason: str) -> None:
+        if self._turn_tracker is not None:
+            self._turn_tracker.invalidate(reason)
+
+    def has_external_turn_change(
+        self,
+        expected_epoch: str,
+        *,
+        tracked_requests: Mapping[str, ProjectIORequest] | None = None,
+        snapshot_overdue_count: int = 0,
+    ) -> bool:
+        """Return whether epoch rotation, worker socket EOF, or hang transition occurred."""
+        if self._reconciliation_unknown:
+            return True
+        try:
+            epoch = self._load_epoch(missing_ok=True)
+        except (OSError, RuntimeError, ValueError, TypeError, ProjectIOProtocolError):
+            return True
+        if epoch is None or not epoch.active or epoch.executor_epoch != expected_epoch:
+            return True
+        now_monotonic = time.monotonic()
+        for worker in self._pool.workers:
+            if worker.request_id is None:
+                continue
+            if worker.closed or worker.child.poll() is not None:
+                return True
+            if worker.ack_deadline is not None and now_monotonic >= worker.ack_deadline:
+                return True
+            if worker.acknowledged(worker.request_id, peek=True) is False:
+                return True
+        for child in self._children.values():
+            if child.poll() is not None:
+                return True
+        if snapshot_overdue_count == 0 and tracked_requests:
+            now_wall = time.time()
+            for request in tracked_requests.values():
+                if request.operation_kind == "idle_decision_guard":
+                    continue
+                if now_wall - _timestamp_seconds(request.prepared_at) > PROJECT_IO_OVERDUE_SECONDS:
+                    return True
+        return False
 
     def _ensure_layout(self) -> None:
         ensure_layout = getattr(self.runtime, "ensure_layout", None)
@@ -433,6 +493,7 @@ class ProjectIOExecutor:
             epoch = self._next_epoch(active=True, sequence=sequence)
             self._write_record(self.paths["project_io_epoch"], epoch.to_dict(), "project_io_epoch")
             self._close_pool()
+            self._notify_tracker_invalidated("executor_epoch_changed")
             try:
                 _, processes, _ = self._reconcile_locked(epoch=epoch)
             except (OSError, RuntimeError, ValueError, KeyError, TypeError, ProjectIOProtocolError):
@@ -530,6 +591,28 @@ class ProjectIOExecutor:
     def prepare_idle_decision_guard(self, registry_revision: int) -> ProjectIORequest:
         """Persist a machine-scoped guard session for one exact registry revision."""
         return self._prepare_request(None, registry_revision, "idle_decision_guard", {}, source_revisions=None)
+
+    def prepare_scheduler_verify_primary_emptiness(
+        self,
+        anchor_binding: object,
+        registry_revision: int,
+        *,
+        lane: str,
+        round_id: str,
+        targets: list[dict[str, Any]],
+    ) -> ProjectIORequest:
+        """Persist one batched read-only primary-emptiness witness verification across P Projects."""
+        return self._prepare_request(
+            anchor_binding,
+            registry_revision,
+            "scheduler_verify_primary_emptiness",
+            {
+                "lane": lane,
+                "round_id": round_id,
+                "targets": targets,
+            },
+            source_revisions=None,
+        )
 
     def prepare_scheduler_primary_probe(
         self,
@@ -1646,6 +1729,12 @@ class ProjectIOExecutor:
             raise ValueError("stale resolution requires activation_observe.")
         return self._resolve_stale_request(request_id, current_request)
 
+    def resolve_stale_primary_emptiness_verify(self, request_id: str, current_request: ProjectIORequest) -> bool:
+        """Discard stale batched primary-emptiness verification after exact worker absence."""
+        if current_request.operation_kind != "scheduler_verify_primary_emptiness":
+            raise ValueError("stale resolution requires scheduler_verify_primary_emptiness.")
+        return self._resolve_stale_request(request_id, current_request)
+
     def resolve_stale_primary_probe(self, request_id: str, current_request: ProjectIORequest) -> bool:
         """Discard non-authorizing probe progress only after exact worker absence."""
         if current_request.operation_kind != "scheduler_primary_probe":
@@ -2042,6 +2131,7 @@ class ProjectIOExecutor:
             if self._validate_local_path(path, must_exist=False):
                 raise ProjectIOProtocolError("random request ID collided with durable evidence.")
             self._write_record(path, request.to_dict(), "project_io_request")
+            self._notify_tracker_prepared(request)
             return request
 
     def start(
@@ -2058,10 +2148,12 @@ class ProjectIOExecutor:
         with exclusive(self.paths["project_io_lock"]):
             epoch = self._load_epoch()
             if not epoch.active:
+                self._notify_tracker_invalidated("executor_epoch_changed")
                 raise ProjectIOProtocolError("executor epoch is fenced.")
             requests, processes, results = self._reconcile_locked(epoch=epoch)
             request = requests.get(request_id)
             if request is None:
+                self._notify_tracker_invalidated("request_missing_on_start")
                 raise ProjectIOProtocolError("prepared request does not exist.")
             if idle_guard_socket is not None and (
                 request.operation_kind != "idle_decision_guard"
@@ -2097,8 +2189,10 @@ class ProjectIOExecutor:
                 and not is_authority_termination_reconciliation
                 and not is_authority_terminal_reconciliation
             ):
+                self._notify_tracker_invalidated("executor_epoch_changed")
                 raise ProjectIOProtocolError("prepared request belongs to a fenced executor epoch.")
             if request_id in processes:
+                self._notify_tracker_started(request, active_request_ids=requests.keys())
                 return processes.get(request_id)
             if request_id in results and not (
                 (
@@ -2108,6 +2202,7 @@ class ProjectIOExecutor:
                 )
                 and results[request_id].status in {"outcome_unknown", "retryable_error"}
             ):
+                self._notify_tracker_invalidated("start_saw_terminal_result")
                 return None
             previous_child = self._children.get(request_id)
             if previous_child is not None:
@@ -2118,6 +2213,7 @@ class ProjectIOExecutor:
             if worker is None:
                 worker = self._pool.spawn(self.root, epoch.executor_epoch, self.start_diagnostics, processes)
                 if worker is None:
+                    self._notify_tracker_invalidated("worker_spawn_blocked")
                     return None
             worker.request_id = request_id
             worker.previous_result = results.get(request_id)
@@ -2126,6 +2222,7 @@ class ProjectIOExecutor:
                 ticks = self._worker_start_ticks(worker.child)
                 if ticks is None:
                     worker.channel.close()
+                    self._notify_tracker_invalidated("worker_start_failed")
                     return None
                 process = ProjectIOProcess(request, worker.child.pid, ticks, utc_now(), "running")
                 worker.process = process
@@ -2146,7 +2243,9 @@ class ProjectIOExecutor:
                 worker.dispatch(request_id, flags, idle_guard_socket)
             except BaseException:
                 worker.channel.close()
+                self._notify_tracker_invalidated("worker_dispatch_failed")
                 raise
+            self._notify_tracker_started(request, active_request_ids=requests.keys())
             return process
 
     def _worker_start_ticks(self, child: subprocess.Popen[bytes]) -> int | None:
@@ -2386,6 +2485,7 @@ class ProjectIOExecutor:
         worker.channel.close()
         if worker.process is not None:
             self._signal_exact_process(worker.process, signal.SIGKILL)
+        self._notify_tracker_invalidated("worker_abandoned")
 
     def _settle_pool_worker(
         self,
@@ -2714,19 +2814,106 @@ class ProjectIOExecutor:
             for lane in ("processes", "results", "requests"):
                 _durable_unlink(self._record_path(lane, request_id))
             self._children.pop(request_id, None)
+            self._notify_tracker_resolved(request_id, current_request)
             return True
+
+    def _reconcile_single_request_locked(
+        self,
+        request_id: str,
+        epoch: ProjectIOEpoch,
+        stored: ProjectIORequest,
+        process: ProjectIOProcess | None,
+        result: ProjectIOResult | None,
+    ) -> tuple[ProjectIOProcess | None, ProjectIOResult | None]:
+        """Reconcile only ``request_id`` in O(1) without scanning record directories."""
+        worker = self._pool.find(request_id)
+        if worker is not None:
+            if not epoch.active or worker.epoch != epoch.executor_epoch:
+                worker.channel.close()
+                self._notify_tracker_invalidated("executor_epoch_changed")
+            elif not self._owns_pool_process(worker, process):
+                self._abandon_pool_worker(worker)
+        if process is None:
+            return None, result
+
+        state = inspect_process_identity(process.pid, process.start_time_ticks)
+        if worker is not None and not worker.closed:
+            if state == _PROCESS_LIVE:
+                if self._settle_pool_worker(worker, process, result, epoch):
+                    if result is None:
+                        try:
+                            result = self._load_result(request_id)
+                        except FileNotFoundError:
+                            result = None
+                    return None, result
+            else:
+                worker.channel.close()
+                self._notify_tracker_invalidated("worker_eof_or_exit")
+        if state == _PROCESS_UNVERIFIED:
+            if process.state not in {"exit_unverified", "stop_targeted"}:
+                updated = replace(process, state="exit_unverified")
+                self._write_record(
+                    self._record_path("processes", request_id),
+                    updated.to_dict(),
+                    "project_io_process",
+                )
+                process = updated
+            self._notify_tracker_invalidated("process_exit_unverified")
+            return process, result
+        if state == _PROCESS_LIVE:
+            if process.state == "exit_unverified":
+                updated = replace(process, state="running")
+                self._write_record(
+                    self._record_path("processes", request_id),
+                    updated.to_dict(),
+                    "project_io_process",
+                )
+                process = updated
+            return process, result
+
+        if result is None:
+            try:
+                result = self._load_result(request_id)
+            except FileNotFoundError:
+                result = None
+        if result is None:
+            if stored.operation_kind in _OUTCOME_UNKNOWN_ON_WORKER_EXIT:
+                result = ProjectIOResult(
+                    request=stored,
+                    status="outcome_unknown",
+                    reason_code="project_io_outcome_unknown",
+                    completed_at=utc_now(),
+                    evidence={},
+                )
+            elif stored.operation_kind in _RETRYABLE_ON_WORKER_EXIT:
+                result = ProjectIOResult(
+                    request=stored,
+                    status="retryable_error",
+                    reason_code="project_io_worker_exited_without_result",
+                    completed_at=utc_now(),
+                    evidence={},
+                )
+            else:  # pragma: no cover - guarded by the exhaustive partition above.
+                raise ProjectIOProtocolError("worker-exit recovery policy is missing.")
+            self._write_record(self._record_path("results", request_id), result.to_dict(), "project_io_result")
+            self._notify_tracker_invalidated("worker_exited_without_result")
+        self._retire_worker_process(request_id, process.pid)
+        self._children.pop(request_id, None)
+        return None, result
 
     def consume(self, request_id: str, current_request: ProjectIORequest) -> ProjectIOResult | None:
         """Archive only an exact current result, then durably reclaim transient records."""
         if not isinstance(current_request, ProjectIORequest) or current_request.request_id != request_id:
             raise ValueError("consume requires the exact current typed request identity.")
         with exclusive(self.paths["project_io_lock"]):
-            self._reconcile_locked(replay_archives=False)
+            self._reap_pool()
+            epoch = self._load_epoch()
             try:
                 stored = self._load_request(request_id)
             except FileNotFoundError:
                 # A restart/new epoch may already have archived and reclaimed
                 # this stale identity. Absence cannot grant authority.
+                self._notify_tracker_resolved(request_id, current_request)
                 return None
             result: ProjectIOResult | None
             try:
@@ -2737,6 +2924,7 @@ class ProjectIOExecutor:
                 process = self._load_process(request_id)
             except FileNotFoundError:
                 process = None
+            process, result = self._reconcile_single_request_locked(request_id, epoch, stored, process, result)
             if process is not None:
                 # Publication precedes the worker acknowledgment or exit.
                 return None
@@ -2748,6 +2936,7 @@ class ProjectIOExecutor:
                 self._children.pop(request_id, None)
                 resolution, archived_result = archived
                 epoch = self._load_epoch()
+                self._notify_tracker_resolved(request_id, stored)
                 return (
                     archived_result
                     if resolution == "consumed"
@@ -2769,6 +2958,9 @@ class ProjectIOExecutor:
                 for lane in ("processes", "results", "requests"):
                     _durable_unlink(self._record_path(lane, request_id))
                 self._children.pop(request_id, None)
+                if not epoch.active or stored.executor_epoch != epoch.executor_epoch:
+                    self._notify_tracker_invalidated("executor_epoch_changed")
+                self._notify_tracker_resolved(request_id, stored)
                 return None
             if result is None or result.status == "outcome_unknown":
                 return None
@@ -2777,6 +2969,7 @@ class ProjectIOExecutor:
             for lane in ("processes", "results", "requests"):
                 _durable_unlink(self._record_path(lane, request_id))
             self._children.pop(request_id, None)
+            self._notify_tracker_resolved(request_id, stored)
             return result
 
     def _find_resolution(

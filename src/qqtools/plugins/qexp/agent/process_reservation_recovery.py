@@ -15,7 +15,7 @@ from ..runtime.responsibility_cleanup import evidence_write_guard
 from ..runtime.store import atomic_replace, read_json_limited
 from ..runtime.work_budget import diagnostic_increment
 from .bindings import ProjectBinding
-from .project_io_process import PROCESS_IDENTITY_FIELDS
+from .project_io.supervision.process_watch import PROCESS_IDENTITY_FIELDS
 
 _ERRORS = (OSError, RuntimeError, ValueError, TypeError, KeyError)
 _REGISTRATION_IDENTITY = (

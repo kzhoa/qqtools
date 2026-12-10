@@ -381,8 +381,8 @@ def test_f5_aggregates_stale_maintenance_evidence(tmp_path):
     from qqtools.plugins.qexp.runtime.operation_store import write_active_operation
     from qqtools.plugins.qexp.runtime.paths import shared_paths
     from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
-    from qqtools.plugins.qexp.scheduler import authorize_launch, claim_task
     from tests.fixtures.qexp_fault_worlds import shared_project_with_alias
+    from tests.helpers.qexp.scheduling import authorize_launch, claim_task
 
     project, alias = shared_project_with_alias(tmp_path)
     root = project / ".qexp"

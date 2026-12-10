@@ -192,7 +192,7 @@ def test_slowest_subscriber_bounds_retirement_and_completion_releases_it(tmp_pat
 
 
 def test_new_subscriber_starts_at_tail_while_certified_backlog_is_reclaimed(tmp_path, advancing_clock):
-    from qqtools.plugins.qexp.commands.group_cancel import initialize_cancel_discovery
+    from qqtools.plugins.qexp.runtime.group_cancellation import initialize_cancel_discovery
 
     cfg = isolated_group(tmp_path)
     journal, _ = journal_with_events(cfg, count=12)

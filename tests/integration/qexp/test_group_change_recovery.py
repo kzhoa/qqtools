@@ -13,7 +13,8 @@ from qqtools.plugins.qexp.runtime.group_discovery.rechecks import GroupRechecks
 from qqtools.plugins.qexp.runtime.locks import task_lock
 from qqtools.plugins.qexp.runtime.ready.routes import reference_for_generation
 from qqtools.plugins.qexp.runtime.tasks import load_task
-from qqtools.plugins.qexp.scheduler import authorize_launch, claim_task, fail_attempt
+from qqtools.plugins.qexp.scheduling.offline_authority import fail_attempt
+from tests.helpers.qexp.scheduling import authorize_launch, claim_task
 from tests.helpers.qexp_discovery import isolated_group
 
 pytestmark = pytest.mark.integration
@@ -128,7 +129,7 @@ def test_retry_owner_settles_after_real_process_death(tmp_path, cut):
 
 
 def test_terminal_ticket_settles_attempt_before_task_without_new_execution(tmp_path, monkeypatch):
-    from qqtools.plugins.qexp import lifecycle
+    from qqtools.plugins.qexp.runtime import terminal_commit
 
     cfg = isolated_group(tmp_path, tail=0)
     task = submit(cfg, ["true"], group="experiment")
@@ -142,7 +143,7 @@ def test_terminal_ticket_settles_attempt_before_task_without_new_execution(tmp_p
         raise OSError("Attempt is terminal, Task is still running")
 
     with monkeypatch.context() as patch:
-        patch.setattr(lifecycle, "save_task", crash)
+        patch.setattr(terminal_commit, "save_task", crash)
         with pytest.raises(OSError, match="still running"):
             fail_attempt(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token, "failure")
     event = journal.read(journal.snapshot(), 1)
@@ -224,9 +225,12 @@ def test_retry_uncertain_task_commit_retains_ready_generation_for_settlement(tmp
 
 
 def test_prelaunch_expiry_settles_ready_publication_after_process_death(tmp_path):
-    from qqtools.plugins.qexp import scheduler
     from qqtools.plugins.qexp.project_maintenance import reconcile_project_reservations
+    from qqtools.plugins.qexp.runtime.paths import attempt_path
     from qqtools.plugins.qexp.runtime.resources.reservations import reserved_gpu_ids
+    from qqtools.plugins.qexp.runtime.store import atomic_replace
+    from qqtools.plugins.qexp.runtime.tasks import save_task
+    from qqtools.plugins.qexp.scheduling import offline_authority
 
     cfg = isolated_group(tmp_path, tail=0)
     task = submit(cfg, ["true"], group="experiment")
@@ -235,21 +239,21 @@ def test_prelaunch_expiry_settles_ready_publication_after_process_death(tmp_path
     deadline = "2000-01-01T00:00:00Z"
     current.claim_control["active_claim"]["lease_expires_at"] = deadline
     attempt.lease["expires_at"] = deadline
-    scheduler.save_task(cfg, current)
-    scheduler.atomic_replace(scheduler.attempt_path(cfg.shared_root, task.task_id, 1), attempt.to_dict())
+    save_task(cfg, current)
+    atomic_replace(attempt_path(cfg.shared_root, task.task_id, 1), attempt.to_dict())
     journal = GroupRechecks(cfg.shared_root, "experiment")
     with authority_locks(cfg, task):
         journal.snapshot(initialize=True)
 
     def interrupt_expiry():
-        original = scheduler.save_task
+        original = offline_authority.save_task
 
         def crash(*args, **kwargs):
             original(*args, **kwargs)
             os._exit(75)
 
-        scheduler.save_task = crash
-        scheduler.expire_claim(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token)
+        offline_authority.save_task = crash
+        offline_authority.expire_claim(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token)
 
     process = multiprocessing.get_context("fork").Process(target=interrupt_expiry)
     process.start()
@@ -277,7 +281,7 @@ def test_prelaunch_expiry_settles_ready_publication_after_process_death(tmp_path
 
 
 def test_interrupted_cancel_is_superseded_by_later_terminal_and_retry(tmp_path, monkeypatch):
-    from qqtools.plugins.qexp.commands import group as group_commands
+    from qqtools.plugins.qexp.runtime import group_cancellation
 
     cfg = isolated_group(tmp_path, tail=0)
     task = submit(cfg, ["true"], group="experiment")
@@ -286,16 +290,16 @@ def test_interrupted_cancel_is_superseded_by_later_terminal_and_retry(tmp_path, 
     journal = GroupRechecks(cfg.shared_root, "experiment")
     with authority_locks(cfg, task):
         journal.snapshot(initialize=True)
-    original = group_commands.save_task
+    original = group_cancellation.save_task
 
     def crash(*args, **kwargs):
         original(*args, **kwargs)
         raise OSError("cancel request committed")
 
     with monkeypatch.context() as patch:
-        patch.setattr(group_commands, "save_task", crash)
+        patch.setattr(group_cancellation, "save_task", crash)
         with authority_locks(cfg, task), pytest.raises(OSError, match="request committed"):
-            group_commands._apply_group_cancel_locked(
+            group_cancellation._apply_group_cancel_locked(
                 cfg, load_task(cfg, task.task_id), {"operation_id": "cancel-one", "terminate_running": False}
             )
     event = journal.read(journal.snapshot(), 1)

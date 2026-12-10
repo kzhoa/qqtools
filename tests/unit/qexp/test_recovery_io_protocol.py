@@ -331,7 +331,8 @@ def test_stale_source_read_cannot_return_identity(tmp_path):
 
 @pytest.mark.parametrize("transition", ["unchanged", "batch_changed", "completed", "epoch_fenced", "source_missing"])
 def test_source_worker_rechecks_capture_and_epoch_after_read(tmp_path, monkeypatch, transition):
-    from qqtools.plugins.qexp.agent.project_io import worker
+    from qqtools.plugins.qexp.agent.project_io import fence as fence_module
+    from qqtools.plugins.qexp.agent.project_io.handlers import upgrade_ops
     from qqtools.plugins.qexp.agent.recovery_transport import decode_capture_locator
     from qqtools.plugins.qexp.runtime import responsibility_source_read as source_read
 
@@ -365,19 +366,20 @@ def test_source_worker_rechecks_capture_and_epoch_after_read(tmp_path, monkeypat
             executor_epoch=prepared.executor_epoch,
         )
 
-    monkeypatch.setattr(worker, "load_root_config", lambda *_: object())
-    monkeypatch.setattr(worker, "_read_epoch", epoch)
-    monkeypatch.setattr(worker, "_claim_binding_is_current", lambda *_: True)
+    monkeypatch.setattr(upgrade_ops, "load_root_config", lambda *_: object())
+    monkeypatch.setattr(fence_module, "read_epoch", epoch)
+    monkeypatch.setattr(upgrade_ops, "claim_binding_is_current", lambda *_: True)
     monkeypatch.setattr(source_read, "load_source_read_context", load_context)
     monkeypatch.setattr(source_read, "read_retained_source_locator", read_source)
+    fence = fence_module.MutationFence(prepared, tmp_path / "machine", {})
     if transition == "epoch_fenced":
-        with pytest.raises(worker._ExecutorEpochFenced):
-            worker._legacy_capture_read(prepared, tmp_path / "machine", {})
+        with pytest.raises(fence_module.ExecutorEpochFenced):
+            upgrade_ops._legacy_capture_read(prepared, tmp_path / "machine", {}, fence)
     elif transition == "source_missing":
         with pytest.raises(FileNotFoundError):
-            worker._legacy_capture_read(prepared, tmp_path / "machine", {})
+            upgrade_ops._legacy_capture_read(prepared, tmp_path / "machine", {}, fence)
     else:
-        result = worker._legacy_capture_read(prepared, tmp_path / "machine", {})
+        result = upgrade_ops._legacy_capture_read(prepared, tmp_path / "machine", {}, fence)
         assert result == (
             {"state": "observed", "locator": locator(tmp_path)}
             if transition == "unchanged"

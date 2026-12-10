@@ -9,6 +9,7 @@ import pytest
 from qqtools.plugins.qexp.agent.context import MachineRuntime
 from qqtools.plugins.qexp.agent.setup import initialize_machine, initialize_project, register_projects
 from qqtools.plugins.qexp.cli.entrypoint import main
+from qqtools.plugins.qexp.notifications import deliver_project_readiness_event
 from qqtools.plugins.qexp.runtime import project_readiness as store
 from qqtools.plugins.qexp.runtime.paths import shared_paths
 from qqtools.plugins.qexp.runtime.project_activation_consumers import register_consumer, retire_consumer
@@ -66,7 +67,13 @@ def test_prebridge_project_is_unchanged_by_readiness_publication(retired):
 
 def publish_fault(cfg, identity):
     return store.publish_project_readiness(
-        cfg, identity, status="blocked", reason=store.RETIRED_REASON, confirmed_at=utc_now(), before_write=lambda: None
+        cfg,
+        identity,
+        status="blocked",
+        reason=store.RETIRED_REASON,
+        confirmed_at=utc_now(),
+        before_write=lambda: None,
+        deliver_event=deliver_project_readiness_event,
     )
 
 
@@ -259,8 +266,8 @@ def test_shared_task_remains_schedulable_by_other_worker(retired, tmp_path):
     from qqtools.plugins.qexp.commands import task as tasks
     from qqtools.plugins.qexp.commands.group import change_worker, create_group
     from qqtools.plugins.qexp.runtime.tasks import load_task
-    from qqtools.plugins.qexp.scheduler import claim_task
     from qqtools.plugins.qexp.task_scheduling_readiness import TaskSchedulingObserver
+    from tests.helpers.qexp.scheduling import claim_task
 
     _, cfg, identity = retired
     publish_fault(cfg, identity)
@@ -376,7 +383,9 @@ def test_running_agent_launches_original_queued_task_once_after_confirmation(
 
 
 def test_budget_exhaustion_after_route_wrap_resumes_final_verification(retired, monkeypatch, tmp_path):
-    from qqtools.plugins.qexp.agent.project_io import worker
+    from qqtools.plugins.qexp.agent.dispatch_probe import PrimaryProbeSession
+    from qqtools.plugins.qexp.agent.primary_probe_transport import encode_probe_session
+    from qqtools.plugins.qexp.agent.project_io.handlers import scheduler_ops
 
     _, cfg, identity = retired
     request = SimpleNamespace(
@@ -388,30 +397,31 @@ def test_budget_exhaustion_after_route_wrap_resumes_final_verification(retired, 
         project_id=identity.project_id,
         parameters={"machine_name": cfg.machine_name},
     )
-    probe = worker.encode_probe_session(worker.PrimaryProbeSession(), identity.project_id, "gpu")
-    read_revision = worker.ready_routes.ready_index_route_revision
+    probe = encode_probe_session(PrimaryProbeSession(), identity.project_id, "gpu")
+    read_revision = scheduler_ops.ready_routes.ready_index_route_revision
     seen = []
 
     def bounded_revision(cfg, scope, budget, **kwargs):
         if seen:
-            raise worker.ready_routes.ReadyProbeBudgetExhausted
+            raise scheduler_ops.ready_routes.ReadyProbeBudgetExhausted
         return read_revision(cfg, scope, budget, **kwargs)
 
-    original_peek = worker.peek_ready_marker
+    original_peek = scheduler_ops.peek_ready_marker
 
     def peek(*args, **kwargs):
         result = original_peek(*args, **kwargs)
         seen.append(args[2])
         return result
 
-    monkeypatch.setattr(worker, "peek_ready_marker", peek)
+    monkeypatch.setattr(scheduler_ops, "peek_ready_marker", peek)
     with monkeypatch.context() as patch:
-        patch.setattr(worker.ready_routes, "ready_index_route_revision", bounded_revision)
-        first = worker._scheduler_quiescence_probe(request, tmp_path, probe_state=probe)
+        patch.setattr(scheduler_ops.ready_routes, "ready_index_route_revision", bounded_revision)
+        first = scheduler_ops._scheduler_quiescence_probe(request, tmp_path, probe_state=probe)
     assert first["state"] == "pending"
     assert first["probe_state"]["routes"]["home"]["is_complete"]
     assert (
-        worker._scheduler_quiescence_probe(request, tmp_path, probe_state=first["probe_state"])["state"] == "quiescent"
+        scheduler_ops._scheduler_quiescence_probe(request, tmp_path, probe_state=first["probe_state"])["state"]
+        == "quiescent"
     )
     assert seen == ["home", "shared"]
 

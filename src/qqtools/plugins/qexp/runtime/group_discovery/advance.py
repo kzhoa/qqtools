@@ -6,7 +6,7 @@ import time
 from pathlib import Path
 from typing import Any, Mapping
 
-from ...commands.group import reconcile_group_cancel_operations
+from ..group_cancellation import reconcile_group_cancel_operations
 from ..records import validate_group_name
 from . import activation, locator
 from .control import GroupControlCursor, advance_group_control_rechecks

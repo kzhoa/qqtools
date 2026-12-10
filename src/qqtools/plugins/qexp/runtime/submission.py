@@ -25,12 +25,14 @@ from .locks import (
     sorted_group_locks,
     task_locks,
 )
+from .observation.projection import publish_new_tasks_batch
 from .operation_store import operation_exists
 from .paths import group_path, idempotency_path, submission_path, task_path
 from .project_activation import project_activation_transaction
 from .ready import (
     ReadyMemberPublicationError,
     assert_ready_writer_compatible,
+    batch_stage_new_tasks,
     commit_ready_publication,
     delete_ready_marker,
     discard_ready_generation,
@@ -40,6 +42,7 @@ from .ready import (
     retire_previous_ready_generation,
     sync_primary_ready_group,
 )
+from .ready import routes as ready_routes
 from .ready.group_members import assert_group_ready_members_writable
 from .records import (
     TaskRecord,
@@ -68,6 +71,7 @@ from .submission_plan import (
     semantic_digest,
 )
 from .tasks import delete_task, save_task
+from .tasks import save_task as _default_save_task
 
 
 def _write_group_record(cfg: object, path: Path, data: dict[str, Any]) -> None:
@@ -635,7 +639,12 @@ def _cleanup_aborted_submission(
                 assert_ready_writer_compatible(cfg)
                 if projection_started:
                     synchronize_task_edges(cfg, current, None)
-                delete_task(cfg, current.task_id)
+                delete_task(
+                    cfg,
+                    current.task_id,
+                    permanent=False,
+                    submission_operation_id=current.submission_operation_id,
+                )
     if projection_started:
         complete_mutation(cfg)
 
@@ -839,7 +848,12 @@ def advance_submission_cleanup_step(cfg: Any, operation_id: str) -> dict[str, An
                 assert_ready_writer_compatible(cfg)
                 if projection_started:
                     synchronize_task_edges(cfg, current, None)
-                delete_task(cfg, current.task_id)
+                delete_task(
+                    cfg,
+                    current.task_id,
+                    permanent=False,
+                    submission_operation_id=current.submission_operation_id,
+                )
         progress["task_offset"] = index + 1
         publish_submission(cfg, operation)
         return {
@@ -1041,6 +1055,8 @@ def _execute_submission_locked(
             reason=projection_mutation_reason,
         )
         projection_started = True
+        new_tasks: list[TaskRecord] = []
+        resumed_tasks: list[TaskRecord] = []
         for index in plan.staging_order:
             item = resolved[index]
             sequence = sequences[index]
@@ -1050,15 +1066,26 @@ def _execute_submission_locked(
                 current = TaskRecord.from_dict(read_json(path))
                 if not _task_matches_resolved(current, item, operation_id, group_name):
                     raise SubmissionRejected(f"Task {item['task_id']!r} already exists with different truth.")
-                if current.ready_generation == 0:
-                    prepare_ready_transition(cfg, current, "submission_resume")
+                current_ref = (
+                    ready_routes.reference_for_generation(cfg, current.task_id, current.ready_generation)
+                    if current.ready_generation > 0
+                    else None
+                )
+                if (
+                    current.ready_generation == 0
+                    or current_ref is None
+                    or not ready_routes.is_reference_indexed(cfg, current_ref)
+                ):
+                    old_generation, _ = prepare_ready_transition(cfg, current, "submission_resume")
                     current.meta["revision"] += 1
                     current.meta["updated_at"] = utc_now()
                     save_task(cfg, current)
+                    retire_previous_ready_generation(cfg, old_generation, current)
                 commit_ready_publication(cfg, current)
                 if projection_started:
                     synchronize_task_edges(cfg, current, current)
                 sync_deadline_index(cfg, current)
+                resumed_tasks.append(current)
                 staged[current.task_id] = current
                 continue
             task = _new_task_from_resolved(
@@ -1068,24 +1095,36 @@ def _execute_submission_locked(
                 is_canonical=is_canonical,
             )
             task.group_membership_sequence = sequence
-            # A process can die after reserving the first generation but before
-            # authoritative Task truth is written. The frozen operation owns
-            # this previously absent Task ID, so discard only that exact stale
-            # generation before idempotently staging it again.
-            discard_ready_generation(cfg, task.task_id, 1)
-            old_generation, _ = prepare_ready_transition(
-                cfg,
-                task,
-                "submission_stage",
-                target_revision=task.meta["revision"],
-            )
-            save_task(cfg, task)
-            if projection_started:
-                synchronize_task_edges(cfg, None, task)
-            commit_ready_publication(cfg, task)
-            retire_previous_ready_generation(cfg, old_generation, task)
-            sync_deadline_index(cfg, task)
+            new_tasks.append(task)
             staged[task.task_id] = task
+        if new_tasks:
+            if save_task is _default_save_task:
+                batch_stage_new_tasks(cfg, new_tasks, source_transition="submission_stage")
+                publish_new_tasks_batch(cfg, [*resumed_tasks, *new_tasks])
+                for task in new_tasks:
+                    if projection_started:
+                        synchronize_task_edges(cfg, None, task)
+                    sync_deadline_index(cfg, task)
+            else:
+                for task in new_tasks:
+                    discard_ready_generation(cfg, task.task_id, 1)
+                    old_generation, _ = prepare_ready_transition(
+                        cfg,
+                        task,
+                        "submission_stage",
+                        target_revision=task.meta["revision"],
+                    )
+                    save_task(cfg, task)
+                    if projection_started:
+                        synchronize_task_edges(cfg, None, task)
+                    commit_ready_publication(cfg, task)
+                    retire_previous_ready_generation(cfg, old_generation, task)
+                    sync_deadline_index(cfg, task)
+                if resumed_tasks:
+                    publish_new_tasks_batch(cfg, resumed_tasks)
+        elif resumed_tasks:
+            # Ensure Tasks persisted before a crash prior to publish_new_tasks_batch are indexed.
+            publish_new_tasks_batch(cfg, resumed_tasks)
         operation["submission"]["state"] = "committed"
         operation["submission"]["committed_at"] = utc_now()
         if group_name:
@@ -1283,7 +1322,12 @@ def _abort_submission_owned(cfg: Any, operation: dict[str, Any], plan: Submissio
                 pass
             if projection_started:
                 synchronize_task_edges(cfg, current, None)
-            delete_task(cfg, current.task_id)
+            delete_task(
+                cfg,
+                current.task_id,
+                permanent=False,
+                submission_operation_id=current.submission_operation_id,
+            )
     if projection_started:
         complete_mutation(cfg)
 
@@ -1367,7 +1411,8 @@ def submit_specs(
     worker_set: list[str] | dict[str, Any] | None = None,
     on_prepared: Callable[[str, str], None] | None = None,
 ) -> RuntimeSubmissionResult:
-    from ..layout import load_machine_record, load_machine_registration, validate_project_format
+    from .project_contract import load_machine_record, load_machine_registration
+    from .project_format import validate_project_format
 
     validate_project_format(cfg)
     load_machine_record(cfg)

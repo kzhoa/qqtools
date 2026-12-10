@@ -9,8 +9,10 @@ from typing import Any
 
 from ..config_types import RootConfig
 from ..layout import load_root_config
+from ..lifecycle import dispatch_task_lifecycle_hooks_noexcept
 from ..runtime.group_discovery.advance import advance_group_service
 from ..runtime.group_discovery.probe import probe_group_service
+from ..runtime.maintenance_hooks import maintenance_hooks
 from ..runtime.paths import machine_project_paths
 from ..runtime.store import fenced_mutations
 from .project_io.protocol import ProjectIORequest
@@ -44,7 +46,10 @@ def handle_group_service_request(
     def apply_mutation_fence() -> None:
         before_shared_mutation(cfg)
 
-    with fenced_mutations(cfg.shared_root, apply_mutation_fence):
+    with (
+        fenced_mutations(cfg.shared_root, apply_mutation_fence),
+        maintenance_hooks(on_lifecycle_event=dispatch_task_lifecycle_hooks_noexcept),
+    ):
         return advance_group_service(
             cfg,
             parameters["candidate"],

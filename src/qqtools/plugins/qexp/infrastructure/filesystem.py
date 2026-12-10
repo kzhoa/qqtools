@@ -1,12 +1,85 @@
 """Filesystem operations shared by qexp persistence paths."""
 
+from __future__ import annotations
+
 import os
+import stat
+import tempfile
+from collections.abc import Callable
 from pathlib import Path
 
+_DIR_OPEN_FLAGS = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+_REG_OPEN_FLAGS = (
+    os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+)
 
-def fsync_directory(path: Path) -> None:
-    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+
+def fsync_directory(
+    path: Path,
+    *,
+    before_fsync: Callable[[], None] | None = None,
+) -> None:
+    """Fsync a real directory without following symlinks."""
+    descriptor = os.open(path, _DIR_OPEN_FLAGS)
     try:
+        if before_fsync is not None:
+            before_fsync()
         os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def atomic_replace_bytes_advisory(
+    path: Path,
+    encoded: bytes,
+    *,
+    before_replace: Callable[[], None] | None = None,
+) -> None:
+    """Atomically replace an advisory file without file or directory fsync."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary: str | None = None
+    try:
+        fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(encoded)
+            handle.flush()
+        if before_replace is not None:
+            before_replace()
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None and os.path.exists(temporary):
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+
+
+def read_regular_bytes_limited(
+    path: Path,
+    *,
+    max_bytes: int,
+    record_type: str = "record",
+) -> bytes:
+    """Read bounded bytes from a regular file without following symlinks."""
+    if type(max_bytes) is not int or max_bytes <= 0:
+        raise ValueError("max_bytes must be a positive integer.")
+    metadata = path.lstat()
+    if not stat.S_ISREG(metadata.st_mode) or metadata.st_size > max_bytes:
+        raise RuntimeError(f"{record_type} is not a bounded regular file: {path}")
+
+    descriptor = os.open(path, _REG_OPEN_FLAGS)
+    try:
+        metadata = os.fstat(descriptor)
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_size > max_bytes:
+            raise RuntimeError(f"{record_type} is not a bounded regular file: {path}")
+        encoded = bytearray()
+        while len(encoded) <= max_bytes:
+            chunk = os.read(descriptor, min(8192, max_bytes + 1 - len(encoded)))
+            if not chunk:
+                break
+            encoded.extend(chunk)
+        if len(encoded) > max_bytes:
+            raise RuntimeError(f"{record_type} exceeds {max_bytes} bytes: {path}")
+        return bytes(encoded)
     finally:
         os.close(descriptor)

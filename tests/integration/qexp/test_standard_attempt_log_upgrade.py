@@ -15,12 +15,9 @@ from qqtools.plugins.qexp.runtime.records import AttemptRecord, utc_now
 from qqtools.plugins.qexp.runtime.running_publication import publish_running_registration
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
 from qqtools.plugins.qexp.runtime.tasks import load_task
-from qqtools.plugins.qexp.scheduler import (
-    authorize_launch,
-    claim_task,
-    finalize_agent_supervised_attempt,
-    renew_project_io_attempt_lease,
-)
+from qqtools.plugins.qexp.scheduling.offline_authority import finalize_agent_supervised_attempt
+from qqtools.plugins.qexp.scheduling.project_io_transitions import renew_project_io_attempt_lease
+from tests.helpers.qexp.scheduling import authorize_launch, claim_task
 
 pytestmark = pytest.mark.integration
 

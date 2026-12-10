@@ -516,7 +516,7 @@ class UpgradeCoordinator:
 
     def _validate_root(self) -> None:
         if self.registry is DEFAULT_MIGRATIONS:
-            from ...layout import validate_root_contract
+            from ..project_contract import validate_root_contract
             from ..ready.state import assert_ready_writer_compatible
 
             try:

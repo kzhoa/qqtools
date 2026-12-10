@@ -13,6 +13,7 @@ from ..layout import load_machine_record, load_root_config
 from ..runtime.paths import machine_project_paths, machine_runtime_paths
 from ..runtime.registration_authority import RegistrationIdentity
 from ..runtime.store import fenced_mutations, read_json_limited
+from .project_io.fence import MutationFence
 from .project_io.protocol import PROJECT_IO_MAX_RECORD_BYTES, ProjectIORequest
 
 
@@ -56,7 +57,7 @@ def _recovery_admission(
     runtime_root: Path,
     cfg: RootConfig,
     worker_identity: RecoveryWorkerIdentity,
-    write_possible: list[bool],
+    fence: MutationFence,
 ) -> dict[str, Any]:
     """Prepare shared recovery without MachineRuntime locks or record writes."""
     from ..runtime.authority_scan import is_path_present
@@ -112,7 +113,7 @@ def _recovery_admission(
 
                 def before_effect() -> None:
                     worker_identity.require_current_epoch()
-                    write_possible[0] = True
+                    fence.write_possible = True
 
                 registration.rollback_pending_locked(before_effect=before_effect)
                 return True
@@ -155,7 +156,7 @@ def _recovery_admission(
             worker_identity.require_current_claim_binding(cfg)
             if not local_current() or load_machine_record(cfg) != machine_record:
                 raise _RecoveryPreparationDeferred
-            write_possible[0] = True
+            fence.write_possible = True
 
         def before_registration_conversion() -> None:
             worker_identity.require_current_claim_binding(cfg)
@@ -169,18 +170,19 @@ def _recovery_admission(
             if not local_current():
                 raise _RecoveryPreparationDeferred
 
-        prepared = prepare_shared_recovery_admission(
-            cfg,
-            identity,
-            is_current=local_current,
-            before_registration_conversion=before_registration_conversion,
-            before_shared_write=before_shared_write,
-        )
+        with fence.scope(cfg.shared_root):
+            prepared = prepare_shared_recovery_admission(
+                cfg,
+                identity,
+                is_current=local_current,
+                before_registration_conversion=before_registration_conversion,
+                before_shared_write=before_shared_write,
+            )
         worker_identity.require_current_claim_binding(cfg)
         if not local_current():
             raise _RecoveryPreparationDeferred
     except _RecoveryPreparationDeferred:
-        if write_possible[0]:
+        if fence.write_possible:
             raise _BindingAuthorityChanged from None
         return waiting
     return {
@@ -195,7 +197,7 @@ def _recovery_capture_transition(
     runtime_root: Path,
     cfg: RootConfig,
     worker_identity: RecoveryWorkerIdentity,
-    write_possible: list[bool],
+    fence: MutationFence,
 ) -> dict[str, Any]:
     """Fence generation handoff source effects; local reset belongs to the coordinator."""
     from ..runtime.authority_scan import is_path_present
@@ -264,7 +266,7 @@ def _recovery_capture_transition(
             worker_identity.require_current_claim_binding(cfg)
             if transition_context() != context:
                 raise SourceCaptureStale("capture transition local context changed before source effect")
-            write_possible[0] = True
+            fence.write_possible = True
 
         transaction = (
             retain_generation_source if request.parameters["phase"] == "retain" else normalize_generation_source
@@ -274,7 +276,7 @@ def _recovery_capture_transition(
         if transition_context() != context:
             raise SourceCaptureStale("capture transition local context changed before result publication")
     except SourceCaptureStale:
-        if write_possible[0]:
+        if fence.write_possible:
             raise _BindingAuthorityChanged from None
         return {"state": "stale"}
     return {"state": "retained" if request.parameters["phase"] == "retain" else "normalized"}
@@ -285,7 +287,7 @@ def _recovery_group_authority(
     runtime_root: Path,
     cfg: RootConfig,
     worker_identity: RecoveryWorkerIdentity,
-    write_possible: list[bool],
+    fence: MutationFence,
 ) -> dict[str, Any]:
     """Activate shared Group truth only from this binding's exact local completion."""
     from ..runtime.authority_scan import is_path_present
@@ -336,7 +338,7 @@ def _recovery_group_authority(
         def before_shared_write() -> None:
             if not is_current():
                 raise SourceCaptureStale("Group activation completion changed before mutation")
-            write_possible[0] = True
+            fence.write_possible = True
 
         with registration_write_guard(
             cfg, identity, is_current=is_current, before_shared_write=before_shared_write
@@ -351,7 +353,7 @@ def _recovery_group_authority(
                 if not is_current():
                     raise SourceCaptureStale("Group activation completion changed before result")
     except SourceCaptureStale:
-        if write_possible[0]:
+        if fence.write_possible:
             raise _BindingAuthorityChanged from None
         return {"state": "stale"}
     return {"state": "active" if is_active else "waiting"}
@@ -362,7 +364,7 @@ def _recovery_source_release(
     runtime_root: Path,
     cfg: RootConfig,
     worker_identity: RecoveryWorkerIdentity,
-    write_possible: list[bool],
+    fence: MutationFence,
 ) -> dict[str, Any]:
     """Consume a local durable retirement intent and release only source retention."""
     from ..runtime.authority_scan import is_path_present
@@ -408,14 +410,14 @@ def _recovery_source_release(
             worker_identity.require_current_claim_binding(cfg)
             if capture_context() != context:
                 raise SourceCaptureStale("source release context changed before source effect")
-            write_possible[0] = True
+            fence.write_possible = True
 
         is_released = release_source_retention(context, before_source_write=before_source_write)
         worker_identity.require_current_claim_binding(cfg)
         if capture_context() != context:
             raise SourceCaptureStale("source release context changed before result publication")
     except SourceCaptureStale:
-        if write_possible[0]:
+        if fence.write_possible:
             raise _BindingAuthorityChanged from None
         return {"state": "stale"}
     return {"state": "released" if is_released else "waiting"}
@@ -426,7 +428,7 @@ def _recovery_source_hold(
     runtime_root: Path,
     cfg: RootConfig,
     worker_identity: RecoveryWorkerIdentity,
-    write_possible: list[bool],
+    fence: MutationFence,
 ) -> dict[str, Any]:
     """Own source retention only; exact target metadata is read-only."""
     from ..runtime.responsibility_capture import retain_capture_source
@@ -468,14 +470,14 @@ def _recovery_source_hold(
             worker_identity.require_current_claim_binding(cfg)
             if capture_context() != (capture, migration):
                 raise _BindingAuthorityChanged
-            write_possible[0] = True
+            fence.write_possible = True
 
         hold = retain_capture_source(capture, before_source_write=before_source_write)
         worker_identity.require_current_claim_binding(cfg)
         if capture_context() != (capture, migration):
             raise _BindingAuthorityChanged
     except SourceCaptureStale:
-        if write_possible[0]:
+        if fence.write_possible:
             raise _BindingAuthorityChanged from None
         return {"state": "stale", "hold": None}
     return {"state": "retained", "hold": hold.to_dict()}
@@ -495,11 +497,11 @@ def handle_recovery_request(
     request: ProjectIORequest,
     runtime_root: Path,
     worker_identity: RecoveryWorkerIdentity,
-    write_possible: list[bool],
+    fence: MutationFence,
 ) -> dict[str, Any]:
     """Execute one closed recovery transaction with live worker identity checks.
 
-    Mark the caller's write record before each attempted mutation so a lost
+    Mark the caller's mutation fence before each attempted mutation so a lost
     result or stale identity after that point can be reported as ambiguous.
     """
     if not isinstance(request, ProjectIORequest):
@@ -509,4 +511,4 @@ def handle_recovery_request(
         raise ValueError(f"unsupported recovery operation: {request.operation_kind!r}")
 
     cfg = load_root_config(Path(request.canonical_shared_root), request.parameters["machine_name"])
-    return handler(request, runtime_root, cfg, worker_identity, write_possible)
+    return handler(request, runtime_root, cfg, worker_identity, fence)

@@ -19,7 +19,7 @@ reported separately because they intentionally perform O(N) work.
 The maintained command was:
 
 ```bash
-PYTHONPATH=src ~/.cache/qqtools/tox/unit/bin/python \
+PYTHONPATH=src ~/.local/share/qqtools/tox/unit/bin/python \
   -m scripts.qualification.profile_qexp_working_set \
   --output /tmp/qexp-working-set-20260925-reverified \
   --projects 1 100 1000 --cycles 200 --soak-cycles 10000

@@ -3,7 +3,7 @@
 from bisect import bisect_right
 from collections.abc import Collection, Iterator
 
-from ..identity import ValidationIdentity
+from ..protocol import ValidationIdentity
 
 
 class BindingRotation:
