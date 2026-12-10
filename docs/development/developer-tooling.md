@@ -118,6 +118,26 @@ gate manifest. The runner rejects non-3.13 Python and missing Linux/tmux before
 running checks. The local entry point also checks prerequisites before tox setup.
 No filtering or skip arguments are accepted by `preflight`.
 
+### Optional tmpfs acceleration (`/dev/shm`)
+
+By default, pytest creates temporary roots under the system `/tmp` directory.
+On Linux hosts where `/dev/shm` has ample free space (at least a few gigabytes,
+not a 64 MB default container mount), pointing `TMPDIR` at a subdirectory under
+`/dev/shm` avoids `fsync`/overlayfs contention and can cut local `preflight`
+and `qexp` integration runtimes roughly in half:
+
+```bash
+mkdir -p /dev/shm/qqtools-pytest
+TMPDIR=/dev/shm/qqtools-pytest ./scripts/dev preflight
+```
+
+`tox.ini` forwards `TMPDIR` through `passenv`, so this opt-in works for both
+`./scripts/dev test` and `./scripts/dev preflight`. Keep `/tmp` as the fallback
+when `/dev/shm` space is tight or if a test depends on disk-backed directory
+entry ordering (for example,
+`test_project_drain_reclaims_settled_evidence_despite_corrupt_record` is sensitive
+to tmpfs `scandir` order).
+
 CI continues to obtain Python 3.13 from setup-python, install CPU-only PyTorch
 and `.[ci-preflight]`, then invoke `python -m tox run -e preflight-ci`. That tox
 environment exposes the prepared interpreter's site-packages. Local full extras

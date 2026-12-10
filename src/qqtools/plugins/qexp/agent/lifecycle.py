@@ -1532,6 +1532,35 @@ def _retire_drained_terminal_observations(
             executor.resolve_stale_authority_terminal_observe(request.request_id, request)
 
 
+def _wait_for_active_writer_capture_completion(
+    runtime: MachineRuntime,
+    bindings: Sequence[ProjectBinding],
+    *,
+    timeout: float,
+) -> None:
+    """Let a running daemon finish initial writer-capture enrollment before stopping it."""
+    from ..runtime.authority_scan import is_path_present
+    from ..runtime.responsibility_capture import GENERATION_FILE
+    from ..runtime.responsibility_completion import read_capture_completion
+
+    deadline = time.monotonic() + max(0.0, timeout)
+    while True:
+        if _active_machine_identity(runtime) is None:
+            return
+        pending = False
+        for item in bindings:
+            project_root = runtime.project_paths(item.project_id)["root"]
+            try:
+                if is_path_present(project_root / GENERATION_FILE) or read_capture_completion(project_root) is None:
+                    pending = True
+                    break
+            except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+                return
+        if not pending or time.monotonic() >= deadline:
+            return
+        time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+
+
 def stop_drained_machine_agent(
     runtime: MachineRuntime,
     binding: ProjectBinding,
@@ -1566,10 +1595,20 @@ def stop_drained_machine_agent(
         if enabled:
             return blocked("other_projects_enabled", enabled)
         # Shared registration reads stay outside the machine lifecycle lock.
+        eligible_project_ids: set[str] = set()
         for item in roster.bindings:
             authority = runtime.registration_status(item, runtime_id=runtime_id)
             if authority["state"] not in {"eligible", "expired"} or authority["generation"] != item.generation:
                 return blocked("registration_unavailable", [str(item.shared_root.parent)])
+            if authority["state"] == "eligible":
+                eligible_project_ids.add(item.project_id)
+
+        if _active_machine_identity(runtime) is not None and eligible_project_ids:
+            _wait_for_active_writer_capture_completion(
+                runtime,
+                [item for item in roster.bindings if item.project_id in eligible_project_ids],
+                timeout=timeout,
+            )
 
         with runtime.agent_lifecycle_guard():
             if any(

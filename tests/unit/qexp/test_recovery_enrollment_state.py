@@ -69,3 +69,35 @@ def test_stale_domain_result_discards_cached_authority_and_restarts_from_durable
     assert capture.is_parked
     assert capture.operation == "recovery_admission" and capture.parameters == {}
     assert capture.processes is None and capture.evidence is None and capture.proof is None
+
+
+def test_wait_for_active_writer_capture_completion_waits_until_completed(tmp_path, monkeypatch):
+    from qqtools.plugins.qexp.agent import lifecycle
+    from qqtools.plugins.qexp.runtime import responsibility_completion
+
+    binding = ProjectBinding.from_canonical_paths("project", tmp_path / "shared", "gpu-1")
+    project_root = tmp_path / "runtime" / "projects" / "project"
+    project_root.mkdir(parents=True)
+    runtime = SimpleNamespace(project_paths=lambda _pid: {"root": project_root})
+
+    reads = iter([None, None, {"capture_id": "done"}])
+    sleeps: list[float] = []
+    monkeypatch.setattr(lifecycle, "_active_machine_identity", lambda _rt: {"pid": 12345})
+    monkeypatch.setattr(responsibility_completion, "read_capture_completion", lambda _root: next(reads))
+    monkeypatch.setattr(lifecycle.time, "sleep", lambda seconds: sleeps.append(seconds))
+
+    lifecycle._wait_for_active_writer_capture_completion(runtime, [binding], timeout=2.0)
+    assert len(sleeps) == 2
+
+
+def test_wait_for_active_writer_capture_completion_skips_when_agent_stopped(tmp_path, monkeypatch):
+    from qqtools.plugins.qexp.agent import lifecycle
+
+    binding = ProjectBinding.from_canonical_paths("project", tmp_path / "shared", "gpu-1")
+    runtime = SimpleNamespace(project_paths=lambda _pid: {"root": tmp_path})
+    sleeps: list[float] = []
+    monkeypatch.setattr(lifecycle, "_active_machine_identity", lambda _rt: None)
+    monkeypatch.setattr(lifecycle.time, "sleep", lambda seconds: sleeps.append(seconds))
+
+    lifecycle._wait_for_active_writer_capture_completion(runtime, [binding], timeout=2.0)
+    assert sleeps == []
