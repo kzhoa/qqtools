@@ -615,10 +615,18 @@ class ProjectIOController:
 
     @_admission_operation
     def advance_scheduler_launch_authorizations(
-        self, bindings: Sequence[ProjectBinding], registry_revision: int, *, reservations: Sequence[ReservationIdentity]
+        self,
+        bindings: Sequence[ProjectBinding],
+        registry_revision: int,
+        *,
+        reservations: Sequence[ReservationIdentity],
+        active_reservation_ids: Collection[str] | None = None,
     ) -> dict[str, Mapping[str, Any]]:
         return self._scheduler_driver.advance_scheduler_launch_authorizations(
-            bindings, registry_revision, reservations=reservations
+            bindings,
+            registry_revision,
+            reservations=reservations,
+            active_reservation_ids=active_reservation_ids,
         )
 
     def retry_scheduler_launch_authorization(self, reservation: ReservationIdentity) -> None:

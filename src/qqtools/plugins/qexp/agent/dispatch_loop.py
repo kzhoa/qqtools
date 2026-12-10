@@ -981,6 +981,11 @@ def _dispatch_isolated_machine_cycle(
                 )
             )
             reconciled_snapshot = reservation_snapshot(runtime.root)
+            active_reservation_ids = {
+                record["reservation_id"]
+                for record in reconciled_snapshot.active
+                if isinstance(record, Mapping) and isinstance(record.get("reservation_id"), str)
+            }
             active_records = _isolated_active_reservations(
                 reconciled_snapshot.active,
                 binding_by_project,
@@ -991,11 +996,13 @@ def _dispatch_isolated_machine_cycle(
             reconciled_ok = True
         except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError):
             active_records = {}
+            active_reservation_ids = set()
             reservations = []
             trusted = set()
             runtime.last_cycle_had_demand = True
     else:
         active_records = {}
+        active_reservation_ids = set()
         reservations = []
         trusted = set()
         runtime.last_cycle_had_demand = True
@@ -1006,6 +1013,7 @@ def _dispatch_isolated_machine_cycle(
                 [binding for binding in ordered_bindings if binding.project_id not in retired_projects],
                 registry_revision,
                 reservations=reservations,
+                active_reservation_ids=active_reservation_ids,
             )
         except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError):
             completions = {}

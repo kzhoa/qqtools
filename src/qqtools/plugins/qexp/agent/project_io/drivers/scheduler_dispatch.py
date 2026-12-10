@@ -2378,6 +2378,7 @@ class SchedulerDispatchDriver:
         registry_revision: int,
         *,
         reservations: Sequence[ReservationIdentity],
+        active_reservation_ids: Collection[str] | None = None,
     ) -> dict[str, Mapping[str, Any]]:
         if not isinstance(bindings, Sequence) or isinstance(bindings, str | bytes):
             raise ValueError("bindings must be a sequence.")
@@ -2392,7 +2393,6 @@ class SchedulerDispatchDriver:
         reservation_by_id = {item.reservation_id: item for item in reservations}
         if len(reservation_by_id) != len(reservations):
             raise ValueError("reservations must have unique reservation IDs.")
-        self.authorized_reservations.intersection_update(reservations)
 
         executor_status, unresolved = self._services.poll_admission()
         executor_epoch = executor_status["executor_epoch"]
@@ -2414,6 +2414,25 @@ class SchedulerDispatchDriver:
                 continue
             current_bindings[identity] = binding
             bindings_by_project[binding.project_id] = (identity, binding)
+
+        # Retain authorized reservations while they remain active on disk
+        # (even if temporarily awaiting binding validation or reconciliation
+        # recheck) so transient cache expiry never triggers a duplicate launch
+        # authorization for an already-launched attempt.
+        if active_reservation_ids is not None:
+            active_id_set = frozenset(active_reservation_ids)
+            self.authorized_reservations = {
+                item for item in self.authorized_reservations if item.reservation_id in active_id_set
+            }
+        else:
+            all_binding_project_ids = {binding.project_id for binding in bindings}
+            reservation_set = set(reservations)
+            self.authorized_reservations = {
+                item
+                for item in self.authorized_reservations
+                if item in reservation_set
+                or (item.project_id in all_binding_project_ids and item.project_id not in bindings_by_project)
+            }
 
         self._services.started_requests.intersection_update(request.request_id for request in unresolved)
         completions: dict[str, Mapping[str, Any]] = {}
