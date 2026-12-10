@@ -12,8 +12,10 @@
   coordinator, and scheduling modules around unified execution primitives
   (`MutationFence`, `OperationSpec`, `OperationLedger`, and write-through turn
   tracking), retire unused in-process agent dispatch paths, enforce clean
-  infrastructure/runtime/domain layering, and wait for active writer-capture
-  enrollment completion before stopping a drained machine agent.
+  infrastructure/runtime/domain layering, wait for active writer-capture
+  enrollment completion before stopping a drained machine agent, and retain
+  authorized launch reservations across transient revalidation and
+  reconciliation rechecks.
 - Developer tooling and CI: relocate the default local tox workdir to
   `~/.local/share/qqtools/tox` (respecting `XDG_DATA_HOME` and
   `QQTOOLS_TOX_WORK_DIR`), parallelize static test-lane and compatibility
