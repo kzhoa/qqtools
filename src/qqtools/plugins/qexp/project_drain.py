@@ -412,6 +412,7 @@ def _drain_local(runtime: MachineRuntime, root: Path, wait: bool, deadline: floa
             return observation["state"]
 
         should_service = True
+        sweep_retired = 0
         while True:
             if sweep is None:
                 state = observe()
@@ -439,9 +440,22 @@ def _drain_local(runtime: MachineRuntime, root: Path, wait: bool, deadline: floa
                     # Start one full sweep so an earlier cursor or a slice of
                     # retained entries cannot hide later reclaimable work.
                     sweep = dict.fromkeys((*_BUCKET_KEYS, *_EVIDENCE_LANES))
-                elif not sweep or counts["remaining"] == "unexamined":
+                    sweep_retired = 0
+                elif counts["remaining"] == "unexamined":
                     observe()
                     break
+                else:
+                    sweep_retired += counts["retired"]
+                    if not sweep:
+                        if sweep_retired > 0:
+                            # Filesystems whose directory offsets shift on unlink
+                            # (e.g. tmpfs) can skip entries during a deleting pass;
+                            # re-sweep from offset 0 while retirement still makes progress.
+                            sweep = dict.fromkeys((*_BUCKET_KEYS, *_EVIDENCE_LANES))
+                            sweep_retired = 0
+                        else:
+                            observe()
+                            break
                 continue
             should_service = wait
             if wait and not counts["retired"]:
