@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+## v1.4.2
+
+- qexp: reduce shared-filesystem metadata and synchronous-write amplification on
+  Lustre and parallel storage through unified durable write batching, compact
+  observation snapshots paired with framed append-only event segments and local
+  SQLite read caches, and watermark-pinned `BorrowAdmissionGrant` admission.
+- qexp: decompose core agent, Project I/O worker/controller, supervision
+  coordinator, and scheduling modules around unified execution primitives
+  (`MutationFence`, `OperationSpec`, `OperationLedger`, and write-through turn
+  tracking), retire unused in-process agent dispatch paths, and enforce clean
+  infrastructure/runtime/domain layering.
+- Developer tooling and CI: relocate the default local tox workdir to
+  `~/.local/share/qqtools/tox` (respecting `XDG_DATA_HOME` and
+  `QQTOOLS_TOX_WORK_DIR`), parallelize static test-lane and compatibility
+  registry checks, and add container-aware adaptive `pytest-xdist` worker
+  sizing for preflight and `qexp` integration gates.
+
 ## v1.4.1
 
 - qexp: every Project on a MachineRuntime now registers under its single machine
