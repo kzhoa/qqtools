@@ -1134,3 +1134,53 @@ def test_wait_json_error_envelope_and_exact_resolution(tmp_path: Path, capsys) -
     assert main([*_base_args(cfg), "wait", task.task_id, "--timeout", "0", "--json"]) == 4
     wait_payload = json.loads(capsys.readouterr().out)
     assert wait_payload["task_id"] == task.task_id
+
+
+def test_completion_cli_and_complete_subprocess_zero_heavy_imports(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import subprocess
+    import sys
+
+    src_root = Path(__file__).resolve().parents[3] / "src"
+    proj_dir = tmp_path / "proj"
+    proj_dir.mkdir()
+    cfg = init_shared_root(proj_dir / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
+    runtime = MachineRuntime(tmp_path / "machine-rt")
+    initialize_machine(runtime, "gpu-1")
+    register_projects(runtime, [cfg.shared_root])
+    task = submit(cfg, ["echo", "ok"], name="comp-task", group="comp-group")
+
+    with pytest.raises(SystemExit) as help_exc:
+        main(["--help"])
+    assert help_exc.value.code == 0
+    help_text = capsys.readouterr().out
+    assert "completion" in help_text
+    assert "__complete" not in help_text
+
+    assert main(["completion", "fish"]) == 0
+    assert "qexp __complete" in capsys.readouterr().out
+    assert main(["completion", "bash", "--json"]) == 2
+    capsys.readouterr()
+
+    env = dict(os.environ)
+    pythonpath = env.get("PYTHONPATH")
+    env["PYTHONPATH"] = f"{src_root}{os.pathsep}{pythonpath}" if pythonpath else str(src_root)
+    env["QEXP_MACHINE_RUNTIME_ROOT"] = str(runtime.root)
+    env["QEXP_SHARED_ROOT"] = str(cfg.shared_root)
+    env["HOME"] = str(tmp_path)
+    script = (
+        "import io, json, sys\n"
+        "from contextlib import redirect_stdout\n"
+        "from qqtools.plugins.qexp.cli.entrypoint import main\n"
+        "buf = io.StringIO()\n"
+        "with redirect_stdout(buf):\n"
+        "    rc = main(['__complete', '--shell', 'zsh', '--cword', '2', '--', 'qexp', 'show', ''])\n"
+        "heavy = [m for m in sys.modules if m.startswith(('torch', 'numpy', 'scipy', 'qqtools.plugins.qexp.agent', 'qqtools.plugins.qexp.runtime'))]\n"
+        "print(json.dumps({'rc': rc, 'lines': buf.getvalue().splitlines(), 'heavy': heavy}))\n"
+    )
+    completed = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=True, env=env)
+    probe = json.loads(completed.stdout)
+    assert probe["rc"] == 0
+    assert probe["heavy"] == []
+    assert any(line.startswith(f"{task.task_id}\tcomp-task · queued") for line in probe["lines"])

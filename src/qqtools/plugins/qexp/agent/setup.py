@@ -51,7 +51,6 @@ from .inventory import (
     reconcile_live_bindings_locked,
     save_inventory_locked,
 )
-from .legacy_naming import LegacyNamingBlocked, require_no_legacy_registration_intent
 from .machine_naming import name_mismatch_details
 from .project_admin import register_project, unregister_project
 from .project_recovery import RecoveryMutationBlocked, assert_binding_mutation_allowed
@@ -447,7 +446,6 @@ def initialize_machine(
     if _identity_record(machine_runtime) is None and _read_replacement(machine_runtime) is None:
         require_fresh_runtime(machine_runtime.root)
     with machine_runtime.agent_lifecycle_guard():
-        machine_runtime.assert_no_pending_project_registration()
         transaction = _read_replacement(machine_runtime)
         if transaction is None and (machine_runtime.root / "project-recovery").exists():
             with machine_runtime.registry_guard():
@@ -676,8 +674,6 @@ def _entry_by_identity(
 def _reconcile_inventory_for_intent(machine_runtime: MachineRuntime):
     try:
         result = reconcile_live_bindings_locked(machine_runtime)
-    except LegacyNamingBlocked as exc:
-        raise SetupOperationalError(str(exc)) from exc
     except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
         raise SetupOperationalError(
             "machine registry or Project inventory is unavailable; preserve local state and retry."
@@ -910,8 +906,6 @@ def list_projects(runtime: MachineRuntime | str | Path | None) -> dict[str, Any]
     machine_runtime.require_initialized()
     try:
         return inventory_status(machine_runtime)
-    except LegacyNamingBlocked:
-        raise
     except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
         raise SetupOperationalError(
             "machine Project registry or inventory is unavailable; registry enablement cannot fall back to inventory."
@@ -921,7 +915,6 @@ def list_projects(runtime: MachineRuntime | str | Path | None) -> dict[str, Any]
 def renew_local_registration(runtime: MachineRuntime, binding: ProjectBinding) -> None:
     """Recheck the local binding and renew its exact shared registration."""
     with runtime.agent_lifecycle_guard():
-        runtime.assert_no_pending_project_registration()
         with runtime.registry_guard():
             _, bindings = runtime.load_registry_uncached()
             if binding not in bindings or runtime.observe_instance_id() != binding.runtime_instance_id:
@@ -959,7 +952,6 @@ def remove_project(runtime: MachineRuntime | str | Path | None, selector: str | 
     machine_runtime = _runtime(runtime)
     machine_runtime.require_initialized()
     with machine_runtime.agent_lifecycle_guard():
-        require_no_legacy_registration_intent(machine_runtime)
         with machine_runtime.inventory_guard():
             with machine_runtime.registry_guard():
                 selected = _selected_entry(load_inventory(machine_runtime)[1], selector)
@@ -1073,7 +1065,6 @@ def set_project_enablement(
 
     if enabled:
         with machine_runtime.agent_lifecycle_guard():
-            machine_runtime.assert_no_pending_project_registration()
             with machine_runtime.inventory_guard():
                 with machine_runtime.registry_guard():
                     reconciliation, entry, binding, early_result = _prepare_project_enablement(
@@ -1091,7 +1082,6 @@ def set_project_enablement(
         authority = None if is_eligible else machine_runtime.registration_status(observed_binding)
 
     with machine_runtime.agent_lifecycle_guard():
-        machine_runtime.assert_no_pending_project_registration()
         with machine_runtime.inventory_guard():
             with machine_runtime.registry_guard():
                 if (

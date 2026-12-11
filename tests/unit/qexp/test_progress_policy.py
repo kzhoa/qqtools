@@ -8,12 +8,15 @@ import pytest
 
 from qqtools.plugins.qexp import progress_policy
 from qqtools.plugins.qexp.runtime import progress as runtime
+from qqtools.plugins.qexp.runtime import progress_v3
 
 
 def test_default_set_show_and_context_freeze(tmp_path):
     cfg = SimpleNamespace(shared_root=tmp_path / "shared", runtime_root=tmp_path / "rt", machine_name="m1")
     task = SimpleNamespace(task_id="task")
-    attempt = SimpleNamespace(attempt_id="attempt", attempt_number=1, authorization={"launch_id": "launch"})
+    attempt = SimpleNamespace(
+        task_id="task", attempt_id="attempt", attempt_number=1, authorization={"launch_id": "launch"}
+    )
 
     assert progress_policy.show_progress_policy(cfg)["interval_seconds"] == 30
     progress_policy.set_progress_policy(cfg, 60)
@@ -22,24 +25,25 @@ def test_default_set_show_and_context_freeze(tmp_path):
         "source": "configured",
         "applies_to": "new_launches",
     }
-    channel = runtime.prepare_progress_channel(
+    channel = progress_v3.prepare_progress_v3_channel(
         cfg,
         task,
         attempt,
         wrapper_start_time_ticks=1,
         interval_seconds=60,
     )
-    assert channel is not None and channel.interval_seconds == 60
+    assert channel is not None
+    assert (tmp_path / "rt" / "progress-v3-contexts" / "attempt.json").exists()
 
     progress_policy.set_progress_policy(cfg, 90)
-    recovered = runtime.prepare_progress_channel(
+    recovered = progress_v3.prepare_progress_v3_channel(
         cfg,
         task,
         attempt,
         wrapper_start_time_ticks=1,
         interval_seconds=90,
     )
-    assert recovered is not None and recovered.interval_seconds == 60
+    assert recovered is None
 
 
 @pytest.mark.parametrize("value", [True, False, 0, 0.5, math.inf, -math.inf, math.nan, "30"])

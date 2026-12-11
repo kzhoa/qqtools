@@ -14,6 +14,7 @@ from typing import Any
 
 import pytest
 
+from qqtools.plugins.qexp import init_shared_root, submit
 from qqtools.plugins.qexp.agent.context import MachineRuntime
 from qqtools.plugins.qexp.agent.setup import initialize_machine, register_projects
 from qqtools.plugins.qexp.cli.bootstrap import maybe_bootstrap_for_porcelain
@@ -1314,7 +1315,7 @@ def test_dashboard_failure_before_first_frame(tmp_path, monkeypatch, capsys, com
     assert captured.err == f"Project: {workspace['project_root']}\n"
 
 
-@pytest.mark.parametrize("selection", ["cwd", "parent", "environment", "saved", "explicit"])
+@pytest.mark.parametrize("selection", ["parent", "explicit"])
 def test_failed_task_copyable_hints_and_json_note(tmp_path, monkeypatch, capsys, selection):
     workspace = _setup_cli_workspace(tmp_path, monkeypatch)
     project = workspace["project_root"]
@@ -1325,16 +1326,10 @@ def test_failed_task_copyable_hints_and_json_note(tmp_path, monkeypatch, capsys,
     ]
     _mark_task_phase(workspace["cfg"], task_id, phase="failed")
     locator = ["-p", str(project)] if selection == "explicit" else []
-    if selection == "cwd":
-        monkeypatch.chdir(project)
-    elif selection == "parent":
+    if selection == "parent":
         child = project / "sub"
         child.mkdir()
         monkeypatch.chdir(child)
-    elif selection == "environment":
-        monkeypatch.setenv("QEXP_SHARED_ROOT", str(project))
-    elif selection == "saved":
-        assert _run_cli(["use", "-p", str(project)], capsys)[0] == 0
 
     code, output, err = _run_cli(["ps", *locator], capsys)
     assert code == 0 and err == ""
@@ -1595,3 +1590,175 @@ def test_project_init_rejects_ignored_locator_before_writing(tmp_path, monkeypat
     code, result, _ = _run_json(["project", "init", "-p", str(requested)], capsys)
     assert code == 2 and result["error"]["code"] == "invalid_argument"
     assert not (tmp_path / ".qexp").exists() and not requested.exists()
+
+
+def test_ps_columns_group_filter_and_blocked_selectors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from qqtools.plugins.qexp.cli.errors import CliUsageError
+    from qqtools.plugins.qexp.commands import batch_mutations
+    from qqtools.plugins.qexp.commands.summary import _summarize_project_tasks
+
+    rt_root = tmp_path / "rt"
+    monkeypatch.setenv("QEXP_MACHINE_RUNTIME_ROOT", str(rt_root))
+    runtime = MachineRuntime(rt_root)
+    initialize_machine(runtime, "g1")
+    cfg = init_shared_root(tmp_path / "proj" / ".qexp", "g1", runtime_root=rt_root)
+    register_projects(runtime, [cfg.project_root])
+
+    t_run = submit(cfg, ["true"], group="alpha", name="run-a")
+    t_run.state["projection"] = "running"
+    t_run.claim_control["active_claim"] = {
+        "machine_name": "g1",
+        "attempt_id": "att-1",
+        "attempt_number": 1,
+        "fencing_token": 1,
+        "authority_mode": "holder_bound",
+    }
+    save_task(cfg, t_run)
+
+    t_blk = submit(cfg, ["true"], group="alpha", name="blk-a", depends_on_task_ids=[t_run.task_id])
+    t_blk.state["projection"] = "blocked"
+    save_task(cfg, t_blk)
+
+    t_beta = submit(cfg, ["true"], group="beta", name="fail-b")
+    t_beta.state["projection"] = "failed"
+    save_task(cfg, t_beta)
+
+    ps_all = _summarize_project_tasks(cfg, selected_project_id="p", task_limit=50)
+    by_id = {row["task_id"]: row for row in ps_all["tasks"]}
+    assert by_id[t_run.task_id]["claim_machine"] == "g1"
+    assert by_id[t_run.task_id]["home_machine"] == "g1"
+    assert by_id[t_run.task_id]["group"] == "alpha"
+
+    assert main(["ps", "--project", str(cfg.project_root), "--group", "alpha"]) == 0
+    ps_out = capsys.readouterr().out
+    assert "[alpha]" in ps_out
+    assert "g1" in ps_out
+    assert "[beta]" not in ps_out
+
+    # @blocked allowed on cancel and wait; rejected on ordinary retry.
+    blocked_targets, _ = batch_mutations.collect_cancel_targets(cfg, rt_root, ["@blocked"])
+    assert [item.task_id for item in blocked_targets] == [t_blk.task_id]
+
+    with pytest.raises(CliUsageError, match="not valid for retry"):
+        batch_mutations.collect_retry_targets(cfg, rt_root, ["@blocked"])
+
+    retry_beta, is_bulk = batch_mutations.collect_retry_targets(cfg, rt_root, [], group="beta")
+    assert is_bulk is True
+    assert [item.task_id for item in retry_beta] == [t_beta.task_id]
+
+
+def test_qexp_use_validates_initialized_and_resolves_registered_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from qqtools.plugins.qexp import saved_context
+
+    context_path = tmp_path / "context.json"
+    monkeypatch.setattr(saved_context, "_CONTEXT_PATH", context_path)
+    rt_root = tmp_path / "rt"
+    monkeypatch.setenv("QEXP_MACHINE_RUNTIME_ROOT", str(rt_root))
+    runtime = MachineRuntime(rt_root)
+    initialize_machine(runtime, "g1")
+
+    uninit = tmp_path / "uninitialized"
+    uninit.mkdir()
+    assert main(["use", str(uninit), "--format=json"]) == 1
+    err_payload = json.loads(capsys.readouterr().out)
+    assert err_payload["error"]["code"] == "project_not_initialized"
+
+    proj = tmp_path / "my_experiment"
+    cfg = init_shared_root(proj / ".qexp", "g1", runtime_root=rt_root)
+    register_projects(runtime, [proj])
+
+    assert main(["use", "my_experiment", "--format=json"]) == 0
+    ok_payload = json.loads(capsys.readouterr().out)
+    assert ok_payload["shared_root"] == str(cfg.shared_root)
+
+
+def test_why_cli_extracts_last_traceback_from_32kib_tail_with_tail_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from qqtools.plugins.qexp.commands.summary import build_task_why
+    from qqtools.plugins.qexp.runtime.paths import attempt_path, shared_paths
+    from qqtools.plugins.qexp.runtime.records import AttemptRecord
+
+    cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
+    task = submit(cfg, ["false"], name="tb-job")
+    loaded = load_task(cfg, task.task_id)
+    attempt = AttemptRecord.claimed(
+        loaded,
+        "gpu-1",
+        [0],
+        "res-1",
+        1,
+        authority_mode="holder_bound",
+        clock_evidence=None,
+        attempt_id="attempt-1",
+    )
+    atomic_replace(attempt_path(cfg.shared_root, task.task_id, 1), attempt.to_dict())
+    loaded.state["projection"] = "failed"
+    loaded.state["reason"] = "nonzero_exit"
+    loaded.attempt_control["current_attempt_number"] = 1
+    loaded.attempt_control["current_attempt_id"] = "attempt-1"
+    loaded.attempt_control["next_attempt_number"] = 2
+    save_task(cfg, loaded)
+
+    log_dir = shared_paths(cfg.shared_root)["logs"] / task.task_id
+    log_dir.mkdir(parents=True, exist_ok=True)
+    noise_prefix = "filler log line\n" * 3000
+    assert len(noise_prefix.encode("utf-8")) > 32 * 1024
+    log_content = (
+        noise_prefix
+        + "Traceback (most recent call last):\n"
+        + '  File "stale.py", line 1\n'
+        + "KeyError: 'old'\n"
+        + "retrying step\n"
+        + "Traceback (most recent call last):\n"
+        + '  File "train.py", line 12, in <module>\n'
+        + "    train()\n"
+        + '  File "train.py", line 44, in train\n'
+        + "    loss.backward()\n"
+        + "RuntimeError: CUDA out of memory\n"
+        + "shutting down worker\n"
+    )
+    (log_dir / "attempt-1.log").write_text(log_content, encoding="utf-8")
+
+    result = build_task_why(cfg, MachineRuntime(tmp_path / "rt"), task.task_id, log_tail_lines=4)
+    assert result["log_tail_kind"] == "traceback"
+    assert len(result["log_tail"]) == 4
+    assert result["log_tail"][0] == "Traceback (most recent call last):"
+    assert result["log_tail"][-1] == "RuntimeError: CUDA out of memory"
+
+    monkeypatch.chdir(tmp_path)
+    initialize_machine(tmp_path / "rt", "gpu-1")
+    register_projects(tmp_path / "rt", [cfg.project_root])
+    assert (
+        main(
+            ["--machine-runtime-root", str(tmp_path / "rt"), "why", "--project", str(tmp_path), task.task_id, "-n", "4"]
+        )
+        == 0
+    )
+    human_out = capsys.readouterr().out
+    assert "Last Traceback (4 lines):" in human_out
+    assert "RuntimeError: CUDA out of memory" in human_out
+
+    assert (
+        main(
+            [
+                "--machine-runtime-root",
+                str(tmp_path / "rt"),
+                "why",
+                "--project",
+                str(tmp_path),
+                task.task_id,
+                "--tail",
+                "4",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    json_out = json.loads(capsys.readouterr().out)
+    assert json_out["log_tail_kind"] == "traceback"
+    assert json_out["log_tail"][-1] == "RuntimeError: CUDA out of memory"

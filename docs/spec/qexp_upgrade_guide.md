@@ -21,16 +21,8 @@ through the upgrade coordinator.
 
 ## One machine name per MachineRuntime
 
-From the release after 1.4.0, every Project on a MachineRuntime uses its
-`agent.name`. Upgrade machine by machine and restart each agent; shared Project,
-Task, Group and Attempt records are unchanged (QQTOOLS-COMPAT-0032, L1).
-
-Before upgrading a machine, run `qexp project list --details` with 1.4.0 and check
-that every Project shows the name from `qexp agent name`. On each machine, also
-finish or cancel any pending `project register --replace-current` or
-`admin takeover` operation. The new release refuses to start an agent while one
-is pending. A local inventory entry with a different explicit name also blocks
-the upgraded commands. Fix either case with 1.4.0 first.
+From 1.4.1 onward, every Project on a MachineRuntime uses its `agent.name`.
+Shared Project, Task, Group and Attempt records are unchanged.
 
 A binding that kept an older name after `qexp agent name --set-to` (for example
 registered as `g2` on a machine now named `g3`) stays supervised after the

@@ -5,13 +5,9 @@ authorizes additional scoped and metric reports. The public Python API remains
 `update`, `flush` and `Counter`. Producers using the wire format write only to
 `QEXP_PROGRESS_V3_PATH`; see [V3 storage and whole-report selection](#v3-storage-and-whole-report-selection).
 
-The v1 and v2 wire descriptions below document the read-only rollout transition
-for already-running Attempts (QQTOOLS-COMPAT-0031). Outgoing runners keep their
-original environment and an already-imported writer continues publishing.
-An outgoing workload that first imports the upgraded helper after package
-replacement can lose progress until its next Attempt supplies a v3 mailbox.
-Older viewers may omit basic progress from a v3-only Attempt until their
-package is upgraded.
+The historical v1 and v2 wire descriptions below remain only as background for
+the v3 envelope/metric bounds. Live agents and viewers observe only the v3
+progress channel; the 1.4.0–1.4.1 v1/v2 read-only transition bridge was purged.
 
 ## Outgoing v2 metric snapshots and independent viewer
 
@@ -575,7 +571,7 @@ validation and a running Task. No counter controls Task outcome.
 
 Report age uses agent acceptance time, never refresh/publication time or
 producer time. It is not a heartbeat or stall detector. Future timestamps
-show Clock difference. A selected v1/v2 or activity-only v3 report shows
+show Clock difference. An activity-only v3 report shows
 Not provided for Overall. A validated frozen opt-out shows Not enabled for
 Overall; without `--live-progress`, `qpipeline` skips Push SDK registration
 and zero-overhead Push writes, and `qqtools.qexp.progress.update()` coalesces
@@ -618,20 +614,12 @@ advanced_at. V3 shares the v2 cadence state machine and the coordinator's
 unchanged total work budget. Cleanup uses the existing Task progress lock and
 retains existing durable cursor stages and artifact positions.
 
-Human views select the newest authorized complete report by reported_at, with
-higher version winning ties. They then prefer a higher version proven to be
-the same update by full Attempt/process identity, fencing token, registration
-generation, nonempty source ID and equal activity. The selected report retains
-its original timestamp. Matching numbers alone are insufficient. A distinct
-newer v1/v2 report replaces the older v3 report, including its overall/metrics.
-Legacy JSON selectors remain v1/v2-only; additive progress_scoped and
-selected_progress_protocol_version expose v3 without changing list JSON.
+Human views select the authorized v3 report (or on-demand log-tail fallback when
+no Push report is present). Additive `progress_scoped` and
+`selected_progress_protocol_version` expose v3 without changing list JSON.
 
-The L1 rollout installs the package and restarts the global agent one machine
-at a time while workloads continue. New Attempts receive v3, including basic
-progress with detail disabled. Already-running producers keep their existing
-channels. The v1/v2 readers are registered for removal in 1.5.0 after verifying
-that the supported outgoing Attempts no longer need them.
+New Attempts receive v3, including basic progress with detail disabled. The
+1.4.0–1.4.1 v1/v2 read-only transition readers have been purged.
 
 
 ### Scoped-progress qualification status

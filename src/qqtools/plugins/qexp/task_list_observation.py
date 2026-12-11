@@ -21,9 +21,7 @@ from qqtools.qexp._progress_protocol import read_advisory_snapshot
 from .progress_pull import DEFAULT_PULL_TIMEOUT_SECONDS, pull_progress_from_attempt_log
 from .progress_selection import select_progress_protocol, selected_progress_observation
 from .runtime.paths import attempt_path, submission_path
-from .runtime.progress import _running_registration_generation, _validate_projection, shared_progress_path
-from .runtime.progress_v2 import _shared_path as shared_progress_v2_path
-from .runtime.progress_v2 import _validate_projection_v2
+from .runtime.progress import _running_registration_generation
 from .runtime.progress_v3 import MAX_SNAPSHOT_V3_BYTES, _validate_projection_v3
 from .runtime.progress_v3 import _shared_path as shared_progress_v3_path
 from .runtime.records import AttemptRecord, TaskRecord, validate_identifier
@@ -484,26 +482,9 @@ def _progress_observations(
         identity["registration_generation"] = generation
 
     disabled = policy.get("state") == "disabled"
-    candidates: dict[int, dict[str, Any]] = {}
-    # New basic and detailed attempts both publish v3. Outgoing basic attempts used v1.
-    candidates[1] = _channel_result(
-        cfg,
-        shared_progress_path(cfg.shared_root, task.task_id, attempt.attempt_id),
-        identity,
-        1,
-        terminal=terminal,
-        validator=_validate_projection,
-    )
-    if not disabled:
-        candidates[2] = _channel_result(
-            cfg,
-            shared_progress_v2_path(cfg, task.task_id, attempt.attempt_id),
-            identity,
-            2,
-            terminal=terminal,
-            validator=_validate_projection_v2,
-        )
-    candidates[3] = _channel_result(
+    progress = _observation("no_report", "no_snapshot")
+    progress_extended = _observation("no_report", "no_snapshot")
+    progress_scoped = _channel_result(
         cfg,
         shared_progress_v3_path(cfg, task.task_id, attempt.attempt_id),
         identity,
@@ -512,10 +493,6 @@ def _progress_observations(
         validator=_validate_projection_v3,
         max_bytes=MAX_SNAPSHOT_V3_BYTES,
     )
-
-    progress = candidates.get(1, _observation("no_report", "no_snapshot"))
-    progress_extended = candidates.get(2, _observation("no_report", "no_snapshot"))
-    progress_scoped = candidates[3]
     if disabled and progress_scoped["status"] == "available":
         progress_scoped["progress"].update(
             overall=None, metrics={}, completeness={"complete": True, "omitted_metrics": 0, "reasons": []}

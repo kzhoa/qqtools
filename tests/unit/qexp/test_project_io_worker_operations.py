@@ -157,7 +157,8 @@ def _make_request(tmp_path: Path, operation_kind: str) -> ProjectIORequest:
             parameters={
                 "machine_name": "gpu-1",
                 "context": {
-                    "protocol_version": 1,
+                    "protocol_version": 3,
+                    "interval_seconds": 30,
                     "task_id": "task-a",
                     "attempt_id": "task-a-attempt-1",
                     "attempt_number": 1,

@@ -20,8 +20,6 @@ from qqtools.plugins.qexp.agent.project_io.protocol import PROJECT_IO_STOP_GRACE
 from qqtools.plugins.qexp.agent.setup import initialize_machine
 from qqtools.plugins.qexp.layout import shared_attempt_log_path
 from qqtools.plugins.qexp.runtime.paths import attempt_path
-from qqtools.plugins.qexp.runtime.progress import prepare_progress_channel, shared_progress_path
-from qqtools.plugins.qexp.runtime.progress_v2 import prepare_progress_v2_channel
 from qqtools.plugins.qexp.runtime.progress_v3 import prepare_progress_v3_channel
 from qqtools.plugins.qexp.runtime.records import AttemptRecord
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
@@ -33,7 +31,7 @@ from tests.helpers.qexp.scheduling import authorize_launch, claim_task
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
 
 
-def _case(tmp_path, runtime, name, version, *, task_id=None):
+def _case(tmp_path, runtime, name, *, task_id=None):
     cfg = init_shared_root(tmp_path / name / ".qexp", "gpu-1")
     binding = runtime.ensure_binding(cfg.shared_root, cfg.machine_name)[0]
     cfg = replace(cfg, runtime_root=runtime.project_paths(binding.project_id)["root"])
@@ -52,34 +50,19 @@ def _case(tmp_path, runtime, name, version, *, task_id=None):
     task.claim_control["active_claim"]["launch_state"] = "running"
     task.meta["revision"] += 1
     save_task(cfg, task)
-    if version == 1:
-        channel = prepare_progress_channel(cfg, task, attempt, wrapper_start_time_ticks=777, interval_seconds=1)
-        directory = "progress-contexts"
-        shared = shared_progress_path(cfg.shared_root, task.task_id, attempt.attempt_id)
-    else:
-        prepare = prepare_progress_v2_channel if version == 2 else prepare_progress_v3_channel
-        channel = prepare(cfg, task, attempt, wrapper_start_time_ticks=777, interval_seconds=1)
-        directory = f"progress-v{version}-contexts"
-        shared = cfg.shared_root / f"progress-v{version}" / task.task_id / f"{attempt.attempt_id}.json"
+    channel = prepare_progress_v3_channel(cfg, task, attempt, wrapper_start_time_ticks=777, interval_seconds=1)
+    shared = cfg.shared_root / "progress-v3" / task.task_id / f"{attempt.attempt_id}.json"
     assert channel is not None
-    context_path = cfg.runtime_root / directory / f"{attempt.attempt_id}.json"
+    context_path = cfg.runtime_root / "progress-v3-contexts" / f"{attempt.attempt_id}.json"
     context = read_advisory_snapshot(context_path)
     payload = {
-        "protocol_version": version,
+        "protocol_version": 3,
         "update_id": "update-1",
-        "stage": "train",
-        "current": 1,
-        "total": 10,
-        "unit": "step",
-        "message": "first",
+        "activity": {"stage": "train", "current": 1, "total": 10, "unit": "step", "message": "first"},
+        "overall": {"current": 8, "total": 10, "unit": "step", "label": "Training"},
+        "metrics": {"loss": 0.5},
+        "completeness": {"complete": True, "omitted_metrics": 0, "reasons": []},
     }
-    if version in {2, 3}:
-        payload.update(
-            {"metrics": {"loss": 0.5}, "completeness": {"complete": True, "omitted_metrics": 0, "reasons": []}}
-        )
-    if version == 3:
-        activity = {key: payload.pop(key) for key in ("stage", "current", "total", "unit", "message")}
-        payload.update(activity=activity, overall={"current": 8, "total": 10, "unit": "step", "label": "Training"})
     replace_advisory_snapshot(Path(channel), payload)
     return cfg, binding, task, attempt, context, context_path, Path(channel), shared
 
@@ -137,13 +120,10 @@ def _pump(controller, runtime, predicate, *, timeout=20, shared_roots=()):
     )
 
 
-@pytest.mark.parametrize("version", [1, 2, 3])
-def test_progress_real_worker_observes_without_machine_guards_or_local_writes(tmp_path, monkeypatch, version):
+def test_progress_real_worker_observes_without_machine_guards_or_local_writes(tmp_path, monkeypatch):
     runtime = MachineRuntime(tmp_path / "machine")
     initialize_machine(runtime, "gpu-1")
-    cfg, binding, _task, _attempt, context, _context_path, _mailbox, _shared = _case(
-        tmp_path, runtime, "project", version
-    )
+    cfg, binding, _task, _attempt, context, _context_path, _mailbox, _shared = _case(tmp_path, runtime, "project")
     revision, _bindings = runtime.load_registry_snapshot()
     executor = ProjectIOExecutor(runtime)
     executor.begin_epoch()
@@ -174,13 +154,10 @@ def test_progress_real_worker_observes_without_machine_guards_or_local_writes(tm
         executor.shutdown()
 
 
-@pytest.mark.parametrize("version", [1, 2, 3])
-def test_progress_coordinator_preserves_cadence_and_consumes_exact_publication(tmp_path, monkeypatch, version):
+def test_progress_coordinator_preserves_cadence_and_consumes_exact_publication(tmp_path, monkeypatch):
     runtime = MachineRuntime(tmp_path / "machine")
     initialize_machine(runtime, "gpu-1")
-    cfg, binding, _task, attempt, _context, _context_path, mailbox, shared = _case(
-        tmp_path, runtime, "project", version
-    )
+    cfg, binding, _task, attempt, _context, _context_path, mailbox, shared = _case(tmp_path, runtime, "project")
     clock = [0.0]
     executor = ProjectIOExecutor(runtime)
     executor.begin_epoch()
@@ -199,7 +176,7 @@ def test_progress_coordinator_preserves_cadence_and_consumes_exact_publication(t
         _pump(controller, runtime, shared.exists, shared_roots=(cfg.shared_root,))
         key = controller.progress._key(binding)
         owner = controller.progress._entries[key]
-        projector = owner.projectors[version]
+        projector = owner.projectors[3]
         _pump(
             controller,
             runtime,
@@ -210,7 +187,7 @@ def test_progress_coordinator_preserves_cadence_and_consumes_exact_publication(t
         assert deadline >= 1
         payload = read_advisory_snapshot(mailbox)
         payload["update_id"] = "update-2"
-        (payload["activity"] if version == 3 else payload)["current"] = 2
+        payload["activity"]["current"] = 2
         replace_advisory_snapshot(mailbox, payload)
         clock[0] = 0.5
         for _ in range(30):
@@ -229,25 +206,22 @@ def test_progress_coordinator_preserves_cadence_and_consumes_exact_publication(t
         )
         second = read_advisory_snapshot(shared)
         assert second["sequence"] == first["sequence"] + 1
-        assert (second["progress"]["activity"] if version == 3 else second["progress"])["current"] == 2
+        assert second["progress"]["activity"]["current"] == 2
     finally:
         controller.progress.close()
         executor.shutdown()
 
 
-@pytest.mark.parametrize("version", [1, 2, 3])
-def test_two_blocked_progress_workers_do_not_delay_peer_or_bounded_stop(tmp_path, monkeypatch, version):
+def test_two_blocked_progress_workers_do_not_delay_peer_or_bounded_stop(tmp_path, monkeypatch):
     runtime = MachineRuntime(tmp_path / "machine")
     initialize_machine(runtime, "gpu-1")
-    cfg, binding, _task, _attempt, context, _context_path, mailbox, shared = _case(
-        tmp_path, runtime, "healthy", version
-    )
+    cfg, binding, _task, _attempt, context, _context_path, mailbox, shared = _case(tmp_path, runtime, "healthy")
     held = []
     for index in range(2):
         blocked_cfg = init_shared_root(tmp_path / f"blocked-{index}" / ".qexp", "gpu-1")
         blocked_binding = runtime.add_binding(blocked_cfg.shared_root, "gpu-1")
         root = runtime.project_paths(blocked_binding.project_id)["root"]
-        directory = "progress-contexts" if version == 1 else f"progress-v{version}-contexts"
+        directory = "progress-v3-contexts"
         (root / directory).mkdir(parents=True, exist_ok=True)
         replace_advisory_snapshot(root / directory / f"{context['attempt_id']}.json", context)
         local_mailbox = root / "progress" / context["attempt_id"] / mailbox.name
@@ -281,11 +255,7 @@ def test_two_blocked_progress_workers_do_not_delay_peer_or_bounded_stop(tmp_path
             controller, runtime, shared.exists, shared_roots=[cfg.shared_root, *(item[0].shared_root for item in held)]
         )
         assert time.monotonic() - started < 8
-        assert (
-            read_advisory_snapshot(shared)["progress"]["activity"]
-            if version == 3
-            else read_advisory_snapshot(shared)["progress"]
-        )["current"] == 1
+        assert read_advisory_snapshot(shared)["progress"]["activity"]["current"] == 1
         assert executor.status_view()["active_worker_count"] <= 4
         assert sum(item.project_id != binding.project_id for item in executor.unresolved_requests()) == 2
         started = time.monotonic()
@@ -312,13 +282,10 @@ def _desired_projection(controller, runtime, binding):
     return dict(controller.progress._entries[controller.progress._key(binding)].parameters["projection"])
 
 
-@pytest.mark.parametrize("version", [1, 2, 3])
-def test_progress_publication_replay_is_idempotent_and_worker_cannot_write_local_cache(tmp_path, version):
+def test_progress_publication_replay_is_idempotent_and_worker_cannot_write_local_cache(tmp_path):
     runtime = MachineRuntime(tmp_path / "machine")
     initialize_machine(runtime, "gpu-1")
-    cfg, binding, _task, _attempt, context, _context_path, _mailbox, shared = _case(
-        tmp_path, runtime, "project", version
-    )
+    cfg, binding, _task, _attempt, context, _context_path, _mailbox, shared = _case(tmp_path, runtime, "project")
     executor = ProjectIOExecutor(runtime)
     executor.begin_epoch()
     controller = ProjectIOController(runtime, executor)
@@ -352,22 +319,19 @@ def test_progress_publication_replay_is_idempotent_and_worker_cannot_write_local
         executor.shutdown()
 
 
-@pytest.mark.parametrize("version", [1, 2, 3])
-def test_progress_raw_replace_rechecks_epoch_without_acknowledging_local_cadence(tmp_path, monkeypatch, version):
+def test_progress_raw_replace_rechecks_epoch_without_acknowledging_local_cadence(tmp_path, monkeypatch):
     from qqtools.plugins.qexp.runtime import progress_projection
 
     runtime = MachineRuntime(tmp_path / "machine")
     initialize_machine(runtime, "gpu-1")
-    cfg, binding, _task, attempt, context, _context_path, _mailbox, shared = _case(
-        tmp_path, runtime, "project", version
-    )
+    cfg, binding, _task, attempt, context, _context_path, _mailbox, shared = _case(tmp_path, runtime, "project")
     executor = ProjectIOExecutor(runtime)
     executor.begin_epoch()
     controller = ProjectIOController(runtime, executor)
     try:
         desired = _desired_projection(controller, runtime, binding)
         owner = controller.progress._entries[controller.progress._key(binding)]
-        cadence = owner.projectors[version]._entries[attempt.attempt_id]
+        cadence = owner.projectors[3]._entries[attempt.attempt_id]
         before = cadence["shared_next_due"]
         original = progress_projection.publish_progress_snapshot
 
@@ -400,11 +364,10 @@ def test_progress_raw_replace_rechecks_epoch_without_acknowledging_local_cadence
         executor.shutdown()
 
 
-@pytest.mark.parametrize("version", [1, 2, 3])
-def test_disabled_owned_attempt_finishes_terminal_progress_and_retires_only_after_consumption(tmp_path, version):
+def test_disabled_owned_attempt_finishes_terminal_progress_and_retires_only_after_consumption(tmp_path):
     runtime = MachineRuntime(tmp_path / "machine")
     initialize_machine(runtime, "gpu-1")
-    cfg, binding, task, attempt, _context, context_path, _mailbox, shared = _case(tmp_path, runtime, "project", version)
+    cfg, binding, task, attempt, _context, context_path, _mailbox, shared = _case(tmp_path, runtime, "project")
     runtime.set_enabled(binding.project_id, False)
     assert fail_attempt(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token, "test_failure")
     executor = ProjectIOExecutor(runtime)
@@ -414,10 +377,10 @@ def test_disabled_owned_attempt_finishes_terminal_progress_and_retires_only_afte
         _pump(controller, runtime, lambda: shared.exists() and not context_path.exists())
         observed = read_advisory_snapshot(shared)
         assert observed["attempt_id"] == attempt.attempt_id
-        assert (observed["progress"]["activity"] if version == 3 else observed["progress"])["current"] == 1
+        assert observed["progress"]["activity"]["current"] == 1
         assert load_task(cfg, task.task_id).state["projection"] == "failed"
         assert load_task(cfg, task.task_id).attempt_control["current_attempt_number"] == attempt.attempt_number
-        assert not (cfg.runtime_root / "progress-coordinator" / f"v{version}" / f"{attempt.attempt_id}.json").exists()
+        assert not (cfg.runtime_root / "progress-coordinator" / "v3" / f"{attempt.attempt_id}.json").exists()
     finally:
         controller.progress.close()
         executor.shutdown()
@@ -429,16 +392,14 @@ def _add_idle_peers(tmp_path, runtime, count):
         runtime.add_binding(cfg.shared_root, cfg.machine_name)
 
 
-@pytest.mark.parametrize("version", [1, 2, 3])
-def test_progress_scan_reaches_directory_tail_across_65_binding_evictions(tmp_path, version):
+def test_progress_scan_reaches_directory_tail_across_65_binding_evictions(tmp_path):
     runtime = MachineRuntime(tmp_path / "machine")
     initialize_machine(runtime, "gpu-1")
     from qqtools.plugins.qexp.runtime.directory_capture import read_directory_entry
 
     cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1")
     binding = runtime.add_binding(cfg.shared_root, cfg.machine_name)
-    directory = "progress-contexts" if version == 1 else f"progress-v{version}-contexts"
-    context_root = runtime.project_paths(binding.project_id)["root"] / directory
+    context_root = runtime.project_paths(binding.project_id)["root"] / "progress-v3-contexts"
     context_root.mkdir(parents=True, exist_ok=True)
     # Select the task from a real directory census instead of assuming that a
     # fixed random task name moves toward the tail as more names are inserted.
@@ -462,7 +423,7 @@ def test_progress_scan_reaches_directory_tail_across_65_binding_evictions(tmp_pa
     reserved = context_root.with_name(context_root.name + "-reserved")
     context_root.rename(reserved)
     cfg, binding, _task, attempt, _context, context_path, _mailbox, shared = _case(
-        tmp_path, runtime, "project", version, task_id=task_id
+        tmp_path, runtime, "project", task_id=task_id
     )
     (reserved / selected.name).write_bytes(context_path.read_bytes())
     context_path.unlink()
@@ -486,13 +447,10 @@ def test_progress_scan_reaches_directory_tail_across_65_binding_evictions(tmp_pa
         executor.shutdown()
 
 
-@pytest.mark.parametrize("version", [1, 2, 3])
-def test_progress_sampling_deadline_survives_65_binding_eviction(tmp_path, version):
+def test_progress_sampling_deadline_survives_65_binding_eviction(tmp_path):
     runtime = MachineRuntime(tmp_path / "machine")
     initialize_machine(runtime, "gpu-1")
-    cfg, binding, _task, attempt, _context, _context_path, mailbox, shared = _case(
-        tmp_path, runtime, "project", version
-    )
+    cfg, binding, _task, attempt, _context, _context_path, mailbox, shared = _case(tmp_path, runtime, "project")
     clock = [0.0]
     executor = ProjectIOExecutor(runtime)
     executor.begin_epoch()
@@ -502,7 +460,7 @@ def test_progress_sampling_deadline_survives_65_binding_eviction(tmp_path, versi
         key = controller.progress._key(binding)
         owner = controller.progress._entries[key]
         _pump(controller, runtime, lambda: owner.parameters is None)
-        cadence = owner.projectors[version]._entries[attempt.attempt_id]
+        cadence = owner.projectors[3]._entries[attempt.attempt_id]
         due = cadence["cache_next_due"]
         shared_due = cadence["shared_next_due"]
         first = read_advisory_snapshot(shared)
@@ -511,18 +469,18 @@ def test_progress_sampling_deadline_survives_65_binding_eviction(tmp_path, versi
         _pump(controller, runtime, lambda: controller.progress._entries.get(key) is not owner)
         payload = read_advisory_snapshot(mailbox)
         payload["update_id"] = "update-2"
-        (payload["activity"] if version == 3 else payload)["current"] = 2
+        payload["activity"]["current"] = 2
         replace_advisory_snapshot(mailbox, payload)
 
         def restored():
             current = controller.progress._entries.get(key)
-            if current is None or version not in current.projectors:
+            if current is None or 3 not in current.projectors:
                 return False
-            state = current.projectors[version]._entries.get(attempt.attempt_id)
+            state = current.projectors[3]._entries.get(attempt.attempt_id)
             return state is not None
 
         _pump(controller, runtime, restored)
-        state = controller.progress._entries[key].projectors[version]._entries[attempt.attempt_id]
+        state = controller.progress._entries[key].projectors[3]._entries[attempt.attempt_id]
         assert state["cache_next_due"] == due
         assert state["shared_next_due"] == shared_due
         assert read_advisory_snapshot(shared) == first
@@ -535,14 +493,11 @@ def test_progress_sampling_deadline_survives_65_binding_eviction(tmp_path, versi
         executor.shutdown()
 
 
-@pytest.mark.parametrize("version", [1, 2, 3])
 @pytest.mark.parametrize("invalid_checkpoint", ["clock_scope", "generation", "context", "deadline", "flag"])
-def test_progress_eviction_rejects_foreign_or_malformed_cadence(tmp_path, version, invalid_checkpoint):
+def test_progress_eviction_rejects_foreign_or_malformed_cadence(tmp_path, invalid_checkpoint):
     runtime = MachineRuntime(tmp_path / "machine")
     initialize_machine(runtime, "gpu-1")
-    cfg, binding, _task, attempt, context, _context_path, _mailbox, shared = _case(
-        tmp_path, runtime, "project", version
-    )
+    cfg, binding, _task, attempt, context, _context_path, _mailbox, shared = _case(tmp_path, runtime, "project")
     clock = [0.0]
     executor = ProjectIOExecutor(runtime)
     executor.begin_epoch()
@@ -571,13 +526,11 @@ def test_progress_eviction_rejects_foreign_or_malformed_cadence(tmp_path, versio
         def restored():
             current = controller.progress._entries.get(key)
             return (
-                current is not None
-                and version in current.projectors
-                and attempt.attempt_id in current.projectors[version]._entries
+                current is not None and 3 in current.projectors and attempt.attempt_id in current.projectors[3]._entries
             )
 
         _pump(controller, runtime, restored)
-        state = controller.progress._entries[key].projectors[version]._entries[attempt.attempt_id]
+        state = controller.progress._entries[key].projectors[3]._entries[attempt.attempt_id]
         assert 1.5 <= state["shared_next_due"] < 2.5
         assert state["published"] == read_advisory_snapshot(shared)
     finally:
@@ -585,13 +538,10 @@ def test_progress_eviction_rejects_foreign_or_malformed_cadence(tmp_path, versio
         executor.shutdown()
 
 
-@pytest.mark.parametrize("version", [1, 2, 3])
-def test_progress_failed_cadence_checkpoint_retains_owner_until_storage_recovers(tmp_path, version):
+def test_progress_failed_cadence_checkpoint_retains_owner_until_storage_recovers(tmp_path):
     runtime = MachineRuntime(tmp_path / "machine")
     initialize_machine(runtime, "gpu-1")
-    _cfg, binding, _task, attempt, context, _context_path, _mailbox, shared = _case(
-        tmp_path, runtime, "project", version
-    )
+    _cfg, binding, _task, attempt, context, _context_path, _mailbox, shared = _case(tmp_path, runtime, "project")
     executor = ProjectIOExecutor(runtime)
     executor.begin_epoch()
     controller = ProjectIOController(runtime, executor)
@@ -600,10 +550,10 @@ def test_progress_failed_cadence_checkpoint_retains_owner_until_storage_recovers
         key = controller.progress._key(binding)
         owner = controller.progress._entries[key]
         _pump(controller, runtime, lambda: owner.parameters is None)
-        state = owner.projectors[version]._entries[attempt.attempt_id]
+        state = owner.projectors[3]._entries[attempt.attempt_id]
         due = state["shared_next_due"]
         path = controller.progress._cadence_path(owner, context)
-        parked_directory = path.parent.with_name(f"v{version}-retained")
+        parked_directory = path.parent.with_name("v3-retained")
         path.parent.rename(parked_directory)
         replace_advisory_snapshot(path.parent, {})
         controller.progress._save_cadence(owner, context)
@@ -628,7 +578,7 @@ def test_progress_failed_scan_checkpoint_does_not_block_other_eviction_candidate
     _add_idle_peers(tmp_path, runtime, 65)
     revision, bindings = runtime.load_registry_snapshot()
     first_root = runtime.project_paths(bindings[0].project_id)["root"]
-    directory = first_root / "progress-contexts"
+    directory = first_root / "progress-v3-contexts"
     directory.mkdir(parents=True, exist_ok=True)
     for index in range(40):
         replace_advisory_snapshot(directory / f"irrelevant-{index}.json", {})
@@ -642,7 +592,7 @@ def test_progress_failed_scan_checkpoint_does_not_block_other_eviction_candidate
         assert len(controller.progress._entries) == 64
         key = controller.progress._key(bindings[0])
         owner = controller.progress._entries[key]
-        assert owner.offsets[1] > 0
+        assert owner.offset > 0
         checkpoint = controller.progress._checkpoint_root(owner) / "scan.json"
         checkpoint.mkdir(parents=True)
         controller.advance_progress_work(bindings, revision)
@@ -654,29 +604,22 @@ def test_progress_failed_scan_checkpoint_does_not_block_other_eviction_candidate
         checkpoint.rmdir()
         clock[0] = 1.0
         assert controller.progress._park(owner)
-        assert read_advisory_snapshot(checkpoint)["offsets"]["1"] == owner.offsets[1]
+        assert read_advisory_snapshot(checkpoint)["offset"] == owner.offset
     finally:
         controller.progress.close()
         executor.shutdown()
 
 
-@pytest.mark.parametrize("version", [1, 2, 3])
-def test_progress_local_cleanup_removes_parked_cadence_without_context(tmp_path, version):
-    from qqtools.plugins.qexp.runtime.progress import cleanup_local_progress
-    from qqtools.plugins.qexp.runtime.progress_v2 import cleanup_local_progress_v2
-
+def test_progress_local_cleanup_removes_parked_cadence_without_context(tmp_path):
     runtime = MachineRuntime(tmp_path / "machine")
     initialize_machine(runtime, "gpu-1")
-    cfg, _binding, task, attempt, _context, context_path, _mailbox, _shared = _case(
-        tmp_path, runtime, "project", version
-    )
+    cfg, _binding, task, attempt, _context, context_path, _mailbox, _shared = _case(tmp_path, runtime, "project")
     context_path.unlink()
-    path = cfg.runtime_root / "progress-coordinator" / f"v{version}" / f"{attempt.attempt_id}.json"
+    path = cfg.runtime_root / "progress-coordinator" / "v3" / f"{attempt.attempt_id}.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     replace_advisory_snapshot(path, {"cadence": {}})
     from qqtools.plugins.qexp.runtime.progress_cleanup_v3 import cleanup_local_progress_v3
 
-    cleanup = {1: cleanup_local_progress, 2: cleanup_local_progress_v2, 3: cleanup_local_progress_v3}[version]
-    removed = cleanup(cfg, task.task_id, {attempt.attempt_id})
+    removed = cleanup_local_progress_v3(cfg, task.task_id, {attempt.attempt_id})
     assert str(path) in removed
     assert not path.exists()

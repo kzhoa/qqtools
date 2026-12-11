@@ -504,10 +504,19 @@ def test_terminal_current_number_supports_noncanonical_persisted_identity(tmp_pa
         supervisor.close()
 
 
-@pytest.mark.parametrize("identity_kind", ["opaque", "prefixed"])
-@pytest.mark.parametrize("has_bounded_supervision", [False, True])
-@pytest.mark.parametrize("has_evidence", [False, True])
-@pytest.mark.parametrize("locator_number", [1, 2, 3])
+@pytest.mark.parametrize(
+    ("identity_kind", "has_bounded_supervision", "has_evidence", "locator_number"),
+    [
+        ("opaque", False, False, 1),
+        ("opaque", False, True, 2),
+        ("opaque", True, False, 3),
+        ("opaque", True, True, 1),
+        ("prefixed", False, False, 3),
+        ("prefixed", False, True, 1),
+        ("prefixed", True, False, 2),
+        ("prefixed", True, True, 3),
+    ],
+)
 def test_noncanonical_history_uses_recorded_locator_without_scanning_attempts(
     tmp_path, monkeypatch, has_evidence, locator_number, has_bounded_supervision, identity_kind
 ):

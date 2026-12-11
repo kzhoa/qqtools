@@ -95,13 +95,6 @@ class MachineRegistration:
         self._registry_cache_revision: int | None = None
         self._registry_cache_bindings: tuple[ProjectBinding, ...] | None = None
 
-    def _pending_project_registration_path(self) -> Path:
-        return self.root / "project-registration-replacement.json"
-
-    def _assert_no_pending_project_registration(self) -> None:
-        if _is_path_present(self._pending_project_registration_path()):
-            raise RuntimeError("pending Project registration replacement")
-
     @contextmanager
     def registry_guard(self, *, blocking: bool = True) -> Iterator[bool]:
         self._ensure_layout()
@@ -324,7 +317,6 @@ class MachineRegistration:
         path = self.paths["registration_transaction"]
         if not path.exists():
             return
-        self._assert_no_pending_project_registration()
         value = read_json(path).get("registration_transaction")
         if not isinstance(value, dict):
             raise RuntimeError("machine registration transaction is malformed.")
@@ -557,7 +549,6 @@ class MachineRegistration:
             raise RuntimeError(f"machine {machine_name!r} is not initialized in {cfg.shared_root}.")
         runtime_instance_id = self._current_instance_id()
         with self.registry_guard():
-            self._assert_no_pending_project_registration()
             self.rollback_pending_locked()
             revision, bindings = self.load_registry()
             from .project_recovery import assert_binding_mutation_allowed
@@ -1035,7 +1026,6 @@ class MachineRegistration:
         # Project-scoped commit fence owned by an isolated worker.
         with self.binding_commit_guard(observed):
             with self.registry_guard():
-                self._assert_no_pending_project_registration()
                 revision, bindings = self.load_registry()
                 current = self._find_binding(bindings, observed.project_id)
                 if current != observed:

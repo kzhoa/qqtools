@@ -500,7 +500,7 @@ class ProjectIOExecutor:
                 self._reconciliation_unknown = True
             else:
                 try:
-                    self._pool.spawn(self.root, epoch.executor_epoch, self.start_diagnostics, processes)
+                    self._pool.spawn(self.root, epoch.executor_epoch, self.start_diagnostics)
                 except OSError:
                     # The first request can retry an unavailable prewarm.
                     pass
@@ -2211,7 +2211,7 @@ class ProjectIOExecutor:
                 self._children.pop(request_id, None)
             worker = self._pool.idle()
             if worker is None:
-                worker = self._pool.spawn(self.root, epoch.executor_epoch, self.start_diagnostics, processes)
+                worker = self._pool.spawn(self.root, epoch.executor_epoch, self.start_diagnostics)
                 if worker is None:
                     self._notify_tracker_invalidated("worker_spawn_blocked")
                     return None

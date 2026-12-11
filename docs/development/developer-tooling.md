@@ -117,23 +117,23 @@ gate manifest. The runner rejects non-3.13 Python and non-Linux hosts before
 running checks. The local entry point also checks prerequisites before tox setup.
 No filtering or skip arguments are accepted by `preflight`.
 
-### Optional tmpfs acceleration (`/dev/shm`)
+### Automatic tmpfs acceleration (`/dev/shm`)
 
-By default, pytest creates temporary roots under the system `/tmp` directory.
-On Linux hosts where `/dev/shm` has ample free space (at least ~4 GB free,
-not a 64 MB default container mount), local developers and coding agents are
-encouraged to point `TMPDIR` at a subdirectory under `/dev/shm`. This avoids
-`fsync`/overlayfs contention and cuts local `preflight` and `qexp` integration
-runtimes roughly in half:
+On Linux hosts when `TMPDIR` is unset, `tests/conftest.py` automatically
+prefers `/dev/shm` whenever it has at least 2 GiB free and passes a
+create/write/Unix-socket probe (falling back to `/tmp` or repository `tmp/`
+otherwise). This avoids `fsync`/overlayfs contention and speeds up local
+`preflight` and `qexp` integration runs.
+
+You can still override the base directory explicitly via `TMPDIR`:
 
 ```bash
 mkdir -p /dev/shm/qqtools-pytest
 TMPDIR=/dev/shm/qqtools-pytest ./scripts/dev preflight
 ```
 
-`tox.ini` forwards `TMPDIR` through `passenv`, so this opt-in works for both
-`./scripts/dev test` and `./scripts/dev preflight`. Fall back to `/tmp` only
-when `/dev/shm` space is tight.
+`tox.ini` forwards `TMPDIR` through `passenv`, so explicit overrides work for
+both `./scripts/dev test` and `./scripts/dev preflight`.
 
 CI continues to obtain Python 3.13 from setup-python, install CPU-only PyTorch
 and `.[ci-preflight]`, then invoke `python -m tox run -e preflight-ci`. That tox

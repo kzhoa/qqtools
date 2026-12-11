@@ -44,7 +44,6 @@ from .inventory import (
     read_inventory_record,
     save_inventory_locked,
 )
-from .legacy_naming import legacy_inventory_entry
 from .machine_naming import name_mismatch_details
 
 if TYPE_CHECKING:
@@ -117,11 +116,7 @@ class RecoveryOperation:
         try:
             value = document["project_recovery"]
             old = ProjectBinding.from_dict(value["old"])
-            entry_value = value["entry"]
-            if isinstance(entry_value, dict) and set(entry_value) - {"project_id", "shared_root", "enabled"}:
-                # QQTOOLS-COMPAT-0032: a recovery prepared by qexp 1.4.0 records naming fields.
-                entry_value = legacy_inventory_entry(entry_value, old.machine_name, runtime_root=runtime_root)
-            entry = ProjectInventoryEntry.from_dict(entry_value)
+            entry = ProjectInventoryEntry.from_dict(value["entry"])
             result = cls(
                 value["operation_id"],
                 old,
@@ -589,7 +584,6 @@ def _bounded_precheck(runtime: MachineRuntime, operation: RecoveryOperation) -> 
 
 
 def _require_no_other_transactions(runtime: MachineRuntime) -> None:
-    runtime.assert_no_pending_project_registration()
     for key in ("replacement_transaction", "registration_transaction"):
         try:
             runtime.paths[key].lstat()

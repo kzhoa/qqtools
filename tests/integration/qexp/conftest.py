@@ -4,24 +4,36 @@ from pathlib import Path
 import pytest
 
 
-@pytest.fixture
-def qexp_subprocess_bounded_clock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    # The ordinary fixture patches only this pytest process. Provide the same
-    # bounded-clock prerequisite to the real agent and peer through their provider
-    # boundary; wall time, TTL and expiry/claim decisions remain production code.
-    clock_bin = tmp_path / "clock-bin"
-    clock_bin.mkdir()
-    chronyc = clock_bin / "chronyc"
+@pytest.fixture(scope="session")
+def _qexp_shim_bin() -> Path:
+    from tests.conftest import TMP_ROOT
+
+    shim_dir = TMP_ROOT / "qexp-shim-bin"
+    shim_dir.mkdir(parents=True, exist_ok=True)
+    chronyc = shim_dir / "chronyc"
     chronyc.write_text(
         "#!/bin/sh\ncat <<'CLOCK'\n"
         "System time : 0.000001 seconds slow of NTP time\n"
         "Root delay : 0.000002 seconds\n"
         "Root dispersion : 0.000001 seconds\n"
         "Skew : 0.001 ppm\n"
-        "Leap status : Normal\nCLOCK\n"
+        "Leap status : Normal\nCLOCK\n",
+        encoding="utf-8",
     )
     chronyc.chmod(0o755)
-    monkeypatch.setenv("PATH", str(clock_bin) + os.pathsep + os.environ["PATH"])
+    nvidia_smi = shim_dir / "nvidia-smi"
+    # Exit 0 with empty stdout so discover_gpu_inventory() resolves immediately
+    # without falling back to a ~2.7s `import torch` probe on GPU dev hosts.
+    nvidia_smi.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    nvidia_smi.chmod(0o755)
+    return shim_dir
+
+
+@pytest.fixture
+def qexp_subprocess_bounded_clock(_qexp_shim_bin: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Provide deterministic clock and empty-GPU shims via PATH for both
+    # the pytest process and child processes while letting per-test PATH overrides win.
+    monkeypatch.setenv("PATH", str(_qexp_shim_bin) + os.pathsep + os.environ["PATH"])
 
 
 @pytest.fixture(autouse=True)

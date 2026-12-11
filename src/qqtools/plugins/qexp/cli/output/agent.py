@@ -484,9 +484,6 @@ def _render_agent_restart(result: Mapping[str, Any]) -> str:
 def _name_mismatch_lines(result: Mapping[str, Any]) -> list[str]:
     """Show every Project frozen under another machine name, with its repair commands."""
     lines: list[str] = []
-    for warning in result.get("warnings") or ():
-        if isinstance(warning, Mapping) and warning.get("reason") == "legacy_naming_blocked":
-            lines.append(f"Blocked: {encode_display_text(str(warning.get('message')))}")
     mismatched = [
         project.get("name_mismatch")
         for project in result.get("projects") or ()
@@ -755,12 +752,7 @@ def _render_agent_status(result: Mapping[str, Any], _presentation: Mapping[str, 
                 lines.append(line)
             else:
                 lines.extend(textwrap.wrap(line, width=80, break_long_words=False, break_on_hyphens=False))
-    warnings = [
-        warning
-        for warning in result.get("warnings") or ()
-        if not isinstance(warning, Mapping) or warning.get("reason") != "legacy_naming_blocked"
-    ]
-    for warning in warnings[:3]:
+    for warning in (result.get("warnings") or ())[:3]:
         message = warning.get("message") if isinstance(warning, Mapping) else warning
         if message:
             lines.extend(textwrap.wrap(str(message), width=80, break_long_words=False, break_on_hyphens=False))

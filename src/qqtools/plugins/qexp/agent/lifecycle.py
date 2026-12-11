@@ -47,7 +47,6 @@ from .helpers import (
     _read_pid,
 )
 from .inventory import BindingIndex, load_inventory, observe_live_bindings, reconcile_live_bindings_locked
-from .legacy_naming import LegacyNamingBlocked, require_no_legacy_registration_intent
 from .machine_naming import NAME_MISMATCH, name_mismatch_details
 from .project_io.executor import ProjectIOExecutor
 from .recovery_admission import inspect_recovery_admission
@@ -116,12 +115,8 @@ def get_machine_agent_status(
         identity = None
     pid = identity[0] if identity is not None else _read_pid(machine_runtime)
     running = bool(identity or (pid and not probe_local_pid))
-    status_warnings: list[dict[str, str]] = []
     try:
         reconciliation = observe_live_bindings(machine_runtime, runtime_id=runtime_id)
-    except LegacyNamingBlocked as exc:
-        reconciliation = None
-        status_warnings.append({"reason": "legacy_naming_blocked", "message": str(exc)})
     except observation_errors:
         reconciliation = None
     revision = reconciliation.registry_revision if reconciliation is not None else None
@@ -345,7 +340,7 @@ def get_machine_agent_status(
         "gpu_policy": gpu_policy,
         "idle_job": idle_job,
         "project_io_isolation": project_io_isolation,
-        "warnings": [*status_warnings, *gpu_policy.get("warnings", [])],
+        "warnings": list(gpu_policy.get("warnings", [])),
     }
     if diagnostics is not None:
         result["diagnostics"] = diagnostics
@@ -389,10 +384,6 @@ def run_machine_agent_loop(
     if machine_runtime.paths["replacement_transaction"].exists():
         raise MachineAgentStartBlockedError("machine agent activation is blocked by a pending machine replacement.")
     machine_runtime.ensure_layout(create_identity=False)
-    try:
-        require_no_legacy_registration_intent(machine_runtime)
-    except LegacyNamingBlocked as exc:
-        raise MachineAgentStartBlockedError(str(exc)) from exc
 
     with machine_runtime.inventory_guard():
         with machine_runtime.registry_guard():
@@ -1615,7 +1606,6 @@ def stop_drained_machine_agent(
                 is_path_present(runtime.paths[key]) for key in ("replacement_transaction", "registration_transaction")
             ):
                 return blocked("registration_transition_pending")
-            runtime.assert_no_pending_project_registration()
             current = observe_live_bindings(runtime, runtime_id=runtime_id)
             if not matches(current) or current.bindings != roster.bindings:
                 return blocked("registry_changed")

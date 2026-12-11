@@ -1,9 +1,4 @@
-"""One MachineRuntime uses one machine name for every Project.
-
-QQTOOLS-COMPAT-0032 covers the bounded upgrade fences for qexp 1.4.0 runtimes:
-a version-1 inventory, a binding frozen under an old name, and an unfinished
-per-Project rename or takeover transaction.
-"""
+"""One MachineRuntime uses one machine name for every Project."""
 
 from __future__ import annotations
 
@@ -16,9 +11,6 @@ import pytest
 
 from qqtools.plugins.qexp.agent.config import AgentConfig, _write_locked, load_agent_config
 from qqtools.plugins.qexp.agent.context import MachineRuntime
-from qqtools.plugins.qexp.agent.inventory import load_inventory
-from qqtools.plugins.qexp.agent.legacy_naming import LEGACY_REGISTRATION_INTENT
-from qqtools.plugins.qexp.agent.lifecycle import MachineAgentStartBlockedError, run_machine_agent_loop
 from qqtools.plugins.qexp.agent.setup import initialize_machine, initialize_project, register_projects
 from qqtools.plugins.qexp.cli.entrypoint import main
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
@@ -241,73 +233,3 @@ def test_expired_remote_home_warns_in_preview_json_and_human_output(enrolled, tm
     assert "Warning: The Task's home machine 'g3' has no write-eligible Project registration (expired)" in human
     assert re.search(r"^Next: qexp .*show ", human, re.MULTILINE)
     assert " logs " not in human
-
-
-def test_version_one_inventory_upgrades_only_when_names_match(enrolled, capsys) -> None:
-    runtime, project = enrolled
-    path = runtime.paths["inventory"]
-    document = read_json(path)
-    entry = document["inventory"]["entries"][0]
-    legacy = {"inventory": {**document["inventory"], "version": 1}}
-    legacy["inventory"]["entries"] = [{**entry, "name_source": "explicit", "name_override": "g2"}]
-    atomic_replace(path, legacy)
-
-    assert [item.project_id for item in load_inventory(runtime)[1]] == [entry["project_id"]]
-    assert main(_cli(runtime, "project", "disable", str(project), "--format=json")) == 0
-    capsys.readouterr()
-    assert read_json(path)["inventory"]["version"] == 2
-
-    legacy["inventory"]["entries"] = [{**entry, "name_source": "explicit", "name_override": "trainer"}]
-    atomic_replace(path, legacy)
-    assert main(_cli(runtime, "project", "list", "--format=json")) == 1
-    message = _json(capsys)["error"]["message"]
-    assert main(_cli(runtime, "project", "register", str(project), "--format=json")) == 1
-    assert _json(capsys)["error"]["message"] == message
-    assert "enrolled under registration name 'trainer'" in message
-    assert "Choose one repair option" in message
-    disable, remove, register = (
-        shlex.join(["qexp", *_cli(runtime, "project", action, str(project))])
-        for action in ("disable", "remove", "register")
-    )
-    assert message.index(disable) < message.index("wait for the Project to drain") < message.index(remove)
-    assert message.index(remove) < message.index(register)
-    assert main(_cli(runtime, "project", "list")) == 1
-    assert message in capsys.readouterr().err
-
-
-def test_unfinished_legacy_rename_blocks_agent_and_project_changes(enrolled, capsys) -> None:
-    runtime, project = enrolled
-    intent = runtime.root / LEGACY_REGISTRATION_INTENT
-    atomic_replace(intent, {"project_registration_replacement": {"version": 1, "phase": "draining"}})
-
-    with pytest.raises(MachineAgentStartBlockedError, match="unfinished qexp 1.4.0 Project registration"):
-        run_machine_agent_loop(runtime)
-    assert main(_cli(runtime, "project", "register", str(project), "--format=json")) == 1
-    assert "--cancel-replacement" in _json(capsys)["error"]["message"]
-    assert main(_cli(runtime, "agent", "status", "--format=json")) == 0
-    warnings = _json(capsys)["warnings"]
-    assert any(item.get("reason") == "legacy_naming_blocked" for item in warnings)
-    assert main(_cli(runtime, "agent", "status")) == 0
-    assert capsys.readouterr().out.count("unfinished qexp 1.4.0") == 1
-    assert main(_cli(runtime, "project", "list", "--format=json")) == 1
-    assert "--cancel-replacement" in _json(capsys)["error"]["message"]
-
-    intent.unlink()
-    assert main(_cli(runtime, "project", "register", str(project), "--format=json")) == 0
-
-
-@pytest.mark.parametrize("machine_option", [("--machine", "g3"), ("--machine=g3",)])
-def test_retired_register_machine_flag_has_migration_hint(enrolled, capsys, machine_option) -> None:
-    runtime, project = enrolled
-    args = _cli(runtime, "project", "register", str(project), *machine_option)
-    with pytest.raises(SystemExit) as error:
-        main(args)
-    assert error.value.code == 2
-    human = capsys.readouterr().err
-    assert "no longer accepts a per-Project machine name" in human
-    assert "qexp agent name --set-to NAME" in human
-    assert main([*args, "--format=json"]) == 2
-    error_json = _json(capsys)["error"]
-    assert error_json["code"] == "invalid_argument"
-    assert error_json["message"] in human
-    assert load_agent_config(runtime).name == "g2"

@@ -105,72 +105,13 @@ def _unavailable_current_view(task: TaskRecord, reason: str) -> dict[str, Any]:
     }
 
 
-def _reported_at(
-    observation: Any,
-    *,
-    protocol_version: int,
-    attempt_id: str | None,
-    attempt_number: int | None,
-) -> datetime | None:
-    """Parse a validated candidate timestamp for whole-observation selection."""
-    if (
-        not isinstance(observation, dict)
-        or observation.get("status") != "available"
-        or type(observation.get("protocol_version")) is not int
-        or observation["protocol_version"] != protocol_version
-        or (attempt_id is not None and observation.get("attempt_id") != attempt_id)
-        or (
-            attempt_number is not None
-            and (type(observation.get("attempt_number")) is not int or observation["attempt_number"] != attempt_number)
-        )
-    ):
-        return None
-    stamp = observation.get("reported_at")
-    if not isinstance(stamp, str):
-        return None
-    try:
-        parsed = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
-        if parsed.utcoffset() is None:
-            return None
-    except (AttributeError, TypeError, ValueError, OverflowError):
-        return None
-    return parsed
-
-
-def _selected_progress_version(
-    progress: Any,
-    progress_extended: Any,
-    *,
-    attempt_id: str | None = None,
-    attempt_number: int | None = None,
-) -> int | None:
-    """Select the newest valid whole candidate, preferring v2 when report times tie."""
-    progress_at = _reported_at(
-        progress,
-        protocol_version=1,
-        attempt_id=attempt_id,
-        attempt_number=attempt_number,
-    )
-    extended_at = _reported_at(
-        progress_extended,
-        protocol_version=2,
-        attempt_id=attempt_id,
-        attempt_number=attempt_number,
-    )
-    if progress_at is None:
-        return 2 if extended_at is not None else None
-    if extended_at is None:
-        return 1
-    return 2 if extended_at >= progress_at else 1
-
-
 def _inspect_progress_candidates(
     cfg: RootConfig,
     task: TaskRecord,
     *,
     attempt: AttemptRecord | None = None,
 ) -> tuple[ProgressObservation, dict[str, Any], int | None, dict[str, Any], int | None, dict[str, Any]]:
-    """Collect one bounded progress row and select whole v1/v2/v3 observations."""
+    """Collect one bounded progress row and select the current v3 observation."""
     row = _task_view(task)
     enriched = enrich_task_rows(cfg, (task,), (row,), ("overall-progress", "activity"))[0]
     progress = enriched.get("progress")
@@ -194,12 +135,6 @@ def _inspect_progress_candidates(
     expected_attempt_number = (
         attempt.attempt_number if attempt is not None else task.attempt_control.get("current_attempt_number")
     )
-    legacy_version = _selected_progress_version(
-        progress,
-        progress_extended,
-        attempt_id=expected_attempt_id,
-        attempt_number=expected_attempt_number,
-    )
     selected_version = select_progress_protocol(
         progress,
         progress_extended,
@@ -210,7 +145,7 @@ def _inspect_progress_candidates(
     policy = enriched.get("reporting_policy")
     if not isinstance(policy, dict):
         policy = {"state": "unknown", "reason": "policy_not_collected"}
-    return progress, progress_extended, legacy_version, progress_scoped, selected_version, policy
+    return progress, progress_extended, None, progress_scoped, selected_version, policy
 
 
 def _read_current_attempt(cfg: RootConfig, task: TaskRecord) -> tuple[AttemptRecord | None, str | None]:

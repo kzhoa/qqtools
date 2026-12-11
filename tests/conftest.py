@@ -4,6 +4,7 @@ import os
 import re
 import shutil
 import socket
+import sys
 import tempfile
 import time
 import uuid
@@ -15,7 +16,48 @@ import pytest
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 SRC_ROOT = PROJECT_ROOT / "src"
-SYSTEM_TEST_TMP_ROOT = Path(os.environ.get("TMPDIR") or "/tmp").resolve()
+_MIN_SHM_FREE_BYTES = 2 * 1024 * 1024 * 1024
+_SESSION_TMP_DIR_RE = re.compile(r"^qqtools-pytest-(\d+)-[0-9a-fA-F]+$")
+_PRESERVE_ARTIFACTS_MARKER = ".qqtools-preserve-artifacts"
+
+
+def _is_usable_temp_root(root: Path) -> bool:
+    """Return whether a root supports the filesystem operations required by tests."""
+    probe_dir = root / f".qqtools-write-probe-{uuid.uuid4().hex}"
+    probe_file = probe_dir / "probe"
+    probe_socket = probe_dir / "probe.sock"
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+        probe_dir.mkdir()
+        probe_file.write_bytes(b"ok")
+        probe_file.unlink()
+        with socket.socket(socket.AF_UNIX) as server:
+            server.bind(str(probe_socket))
+        probe_socket.unlink()
+        probe_dir.rmdir()
+    except OSError:
+        shutil.rmtree(probe_dir, ignore_errors=True)
+        return False
+    return True
+
+
+def _default_system_test_tmp_root() -> Path:
+    """Prefer explicit TMPDIR, then /dev/shm on Linux when spacious and usable, else /tmp."""
+    explicit_tmpdir = os.environ.get("TMPDIR")
+    if explicit_tmpdir:
+        return Path(explicit_tmpdir).resolve()
+    if sys.platform.startswith("linux"):
+        shm_root = Path("/dev/shm")
+        try:
+            stat = os.statvfs(shm_root)
+            if stat.f_bavail * stat.f_frsize >= _MIN_SHM_FREE_BYTES and _is_usable_temp_root(shm_root):
+                return shm_root.resolve()
+        except OSError:
+            pass
+    return Path("/tmp").resolve()
+
+
+SYSTEM_TEST_TMP_ROOT = _default_system_test_tmp_root()
 FALLBACK_TEST_TMP_ROOT = PROJECT_ROOT / "tmp"
 PRESERVE_TEST_ARTIFACTS_ENV = "QQTOOLS_PRESERVE_TEST_ARTIFACTS"
 TEST_SOURCE_ROOT_ENV = "QQTOOLS_TEST_SOURCE_ROOT"
@@ -241,24 +283,12 @@ class _LifecycleGate:
             session.exitstatus = pytest.ExitCode.TESTS_FAILED
 
 
-def _is_usable_temp_root(root: Path) -> bool:
-    """Return whether a root supports the filesystem operations required by tests."""
-    probe_dir = root / f".qqtools-write-probe-{uuid.uuid4().hex}"
-    probe_file = probe_dir / "probe"
-    probe_socket = probe_dir / "probe.sock"
-    try:
-        root.mkdir(parents=True, exist_ok=True)
-        probe_dir.mkdir()
-        probe_file.write_bytes(b"ok")
-        probe_file.unlink()
-        with socket.socket(socket.AF_UNIX) as server:
-            server.bind(str(probe_socket))
-        probe_socket.unlink()
-        probe_dir.rmdir()
-    except OSError:
-        shutil.rmtree(probe_dir, ignore_errors=True)
-        return False
-    return True
+@pytest.hookimpl(tryfirst=True, hookwrapper=True)
+def pytest_runtest_makereport(item, call):
+    """Attach setup/call/teardown reports so tmp_path teardown knows failure state."""
+    outcome = yield
+    report = outcome.get_result()
+    setattr(item, f"rep_{report.when}", report)
 
 
 def _select_test_tmp_base(
@@ -317,8 +347,9 @@ def qexp_resource_scope(tmp_path: Path, request: pytest.FixtureRequest):
 
     scope = TestResourceScope.create(tmp_path / "qexp-resources", request.node.nodeid)
     yield scope
-    violations = TestResourceScope.cleanup_violations(scope.root)
+    violations = TestResourceScope.cleanup_violations(tmp_path, runtime_root=scope.runtime_root)
     if violations:
+        request.node._qexp_teardown_failed = True
         pytest.fail("qexp test resource cleanup failed:\n" + "\n".join(violations))
 
 
@@ -334,6 +365,60 @@ def _build_case_tmp_dir_name(nodeid: str, name: str) -> str:
 def _should_preserve_test_artifacts() -> bool:
     """Return whether test case directories should remain available after a run."""
     return os.environ.get(PRESERVE_TEST_ARTIFACTS_ENV) == "1"
+
+
+def _node_failed(node) -> bool:
+    """Return whether setup, call, or teardown failed for the given pytest node."""
+    if getattr(node, "_qexp_teardown_failed", False):
+        return True
+    for attr in ("rep_setup", "rep_call", "rep_teardown"):
+        report = getattr(node, attr, None)
+        if getattr(report, "failed", False):
+            return True
+    return False
+
+
+def _is_pid_alive_in_proc(pid: int, proc_root: Path = Path("/proc")) -> bool:
+    """Return whether a process ID is currently present in /proc."""
+    if pid <= 0:
+        return False
+    if not proc_root.is_dir():
+        return True
+    return (proc_root / str(pid)).exists()
+
+
+def _mark_session_root_preserved(root: Path) -> None:
+    """Persist a marker inside root so future stale-dir sweeps do not delete it."""
+    try:
+        (root / _PRESERVE_ARTIFACTS_MARKER).write_text("1\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _sweep_stale_session_temp_roots(base: Path, *, proc_root: Path = Path("/proc")) -> None:
+    """Remove stale qqtools-pytest-<deadpid>-* directories left by terminated runs."""
+    if _should_preserve_test_artifacts() or not proc_root.is_dir() or not base.is_dir():
+        return
+    current_pid = os.getpid()
+    try:
+        entries = list(base.iterdir())
+    except OSError:
+        return
+    for entry in entries:
+        match = _SESSION_TMP_DIR_RE.match(entry.name)
+        if match is None:
+            continue
+        pid = int(match.group(1), 10)
+        if pid == current_pid or _is_pid_alive_in_proc(pid, proc_root=proc_root):
+            continue
+        try:
+            if entry.is_symlink() or not entry.is_dir():
+                continue
+            if (entry / _PRESERVE_ARTIFACTS_MARKER).exists():
+                continue
+        except OSError:
+            continue
+        shutil.rmtree(entry, ignore_errors=True)
 
 
 def _cleanup_session_temp_root(root: Path) -> None:
@@ -400,6 +485,7 @@ class _WorkspaceTemporaryDirectory:
 
 @pytest.fixture(autouse=True, scope="session")
 def _configure_temp_root_for_session(request):
+    _sweep_stale_session_temp_roots(TMP_ROOT.parent)
     TMP_ROOT.mkdir(parents=True, exist_ok=True)
     # Multiprocessing owns children below tempfile.tempdir until its atexit
     # finalizers complete. A negative-priority finalizer runs after them.
@@ -441,6 +527,7 @@ def _configure_temp_root_for_session(request):
             request.config, "_has_lifecycle_artifacts", False
         )
         if should_preserve_root:
+            _mark_session_root_preserved(TMP_ROOT)
             root_finalizer.cancel()
 
 
@@ -455,14 +542,22 @@ def tmp_path(request):
         shutil.rmtree(case_dir, ignore_errors=True)
     case_dir.mkdir(parents=True, exist_ok=True)
     node_path = getattr(request.node, "path", None)
-    should_preserve_lifecycle = bool(node_path is not None and node_path.name == "test_agent_lifecycle_independence.py")
-    if should_preserve_lifecycle:
-        request.config._has_lifecycle_artifacts = True
+    is_lifecycle_test = bool(
+        node_path is not None and getattr(node_path, "name", None) == "test_agent_lifecycle_independence.py"
+    )
 
     try:
         yield case_dir
     finally:
-        if not _should_preserve_test_artifacts() and not should_preserve_lifecycle:
+        should_preserve_lifecycle = is_lifecycle_test and _node_failed(request.node)
+        preserve_env = _should_preserve_test_artifacts()
+        if should_preserve_lifecycle:
+            config = getattr(request, "config", None)
+            if config is not None:
+                config._has_lifecycle_artifacts = True
+        if should_preserve_lifecycle or preserve_env:
+            _mark_session_root_preserved(case_dir.parent)
+        else:
             shutil.rmtree(case_dir, ignore_errors=True)
 
 

@@ -120,14 +120,6 @@ class _QexpArgumentParser(argparse.ArgumentParser):
         parse_argv = [*prefix, "--", *payload] if payload and payload[0] != "--" else raw
         parsed, unknown = super().parse_known_args(parse_argv, namespace)
         if unknown:
-            if parsed.command_spec.handler == "project_register" and any(
-                option.partition("=")[0] == "--machine" for option in unknown
-            ):
-                self.error(
-                    "project register no longer accepts a per-Project machine name (--machine). "
-                    "Use 'qexp agent name' to inspect the machine name or "
-                    "'qexp agent name --set-to NAME' to change it before registering."
-                )
             self.error(f"unrecognized arguments: {' '.join(unknown)}")
         if parsed.project is not None and _ignores_project(parsed.command_spec.handler):
             self.error(f"{parsed.command} does not accept --project.")

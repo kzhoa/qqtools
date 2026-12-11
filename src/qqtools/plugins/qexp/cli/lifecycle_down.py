@@ -32,7 +32,6 @@ DRAIN_POLL_SECONDS = 0.15
 def _roster(runtime: MachineRuntime, *, runtime_id: str) -> InventoryReconciliation:
     if any(is_path_present(runtime.paths[key]) for key in ("replacement_transaction", "registration_transaction")):
         raise RuntimeError("A local machine replacement or registration transaction is pending.")
-    runtime.assert_no_pending_project_registration()
     return observe_live_bindings(runtime, runtime_id=runtime_id)
 
 

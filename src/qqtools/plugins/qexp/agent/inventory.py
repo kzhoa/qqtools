@@ -10,7 +10,6 @@ from typing import Any, Iterable, Protocol, TypeVar
 
 from ..runtime.store import atomic_replace, read_json
 from .bindings import ProjectBinding
-from .legacy_naming import LEGACY_INVENTORY_VERSION, legacy_inventory_entry, require_no_legacy_registration_intent
 from .machine_naming import NAME_MISMATCH, name_mismatch_details
 
 # Version 2 removed per-Project registration names; every binding uses agent.name.
@@ -136,26 +135,16 @@ def _inventory_path(runtime: Any) -> Path:
     return _as_runtime(runtime).paths["inventory"]
 
 
-def decode_inventory(
-    value: dict[str, Any], *, agent_name: str | None = None, runtime_root: Path | None = None
-) -> tuple[int, list[ProjectInventoryEntry]]:
-    """Decode the inventory; a version-1 record also needs the runtime's ``agent_name``."""
+def decode_inventory(value: dict[str, Any]) -> tuple[int, list[ProjectInventoryEntry]]:
+    """Decode the machine Project inventory."""
     raw = value.get("inventory")
     version = raw.get("version") if isinstance(raw, dict) else None
-    if version not in {INVENTORY_VERSION, LEGACY_INVENTORY_VERSION}:
+    if version != INVENTORY_VERSION:
         raise RuntimeError("machine Project inventory is malformed or unsupported.")
     revision = raw.get("revision")
     entries = raw.get("entries")
     if type(revision) is not int or revision < 0 or not isinstance(entries, list):
         raise RuntimeError("machine Project inventory is malformed.")
-    if version == LEGACY_INVENTORY_VERSION:
-        # QQTOOLS-COMPAT-0032: accept a 1.4.0 inventory whose names all match agent.name.
-        if agent_name is None:
-            raise RuntimeError("machine Project inventory version 1 requires the MachineRuntime name to upgrade.")
-        try:
-            entries = [legacy_inventory_entry(item, agent_name, runtime_root=runtime_root) for item in entries]
-        except ValueError as exc:
-            raise RuntimeError("machine Project inventory contains a malformed entry.") from exc
     try:
         parsed = [ProjectInventoryEntry.from_dict(item) for item in entries]
     except (TypeError, ValueError) as exc:
@@ -178,17 +167,9 @@ def _encode(revision: int, entries: Iterable[ProjectInventoryEntry]) -> dict[str
 
 
 def read_inventory_record(runtime: Any, path: Path | None = None) -> tuple[int, list[ProjectInventoryEntry]]:
-    """Decode one inventory file, resolving the runtime name only for a version-1 record."""
+    """Decode one inventory file."""
     machine_runtime = _as_runtime(runtime)
-    value = read_json(path or _inventory_path(machine_runtime))
-    raw = value.get("inventory")
-    if isinstance(raw, dict) and raw.get("version") == LEGACY_INVENTORY_VERSION:
-        from .config import load_agent_config
-
-        return decode_inventory(
-            value, agent_name=load_agent_config(machine_runtime).name, runtime_root=machine_runtime.root
-        )
-    return decode_inventory(value)
+    return decode_inventory(read_json(path or _inventory_path(machine_runtime)))
 
 
 def ensure_inventory(runtime: Any, *, require_initialized: bool = True) -> tuple[int, list[ProjectInventoryEntry]]:
@@ -255,7 +236,6 @@ def reconcile_live_bindings_locked(runtime: Any) -> InventoryReconciliation:
 
 
 def _reconcile_live_bindings(machine_runtime: Any, *, repair: bool, runtime_id: str) -> InventoryReconciliation:
-    require_no_legacy_registration_intent(machine_runtime)
     if repair:
         inventory_revision, entries = load_inventory(machine_runtime)
     else:
@@ -446,7 +426,6 @@ def binding_presentation(
 def inventory_status(runtime: Any) -> dict[str, Any]:
     """Classify each inventory item against current effective bindings."""
     machine_runtime = _as_runtime(runtime)
-    require_no_legacy_registration_intent(machine_runtime)
     from .config import load_agent_config
 
     try:

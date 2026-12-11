@@ -3,6 +3,7 @@
 import os
 import shutil
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 
@@ -220,3 +221,29 @@ def test_idle_dashboard_prefers_new_terminal_rows_at_every_budget(cfg, monkeypat
         result = _summarize_project_tasks(cfg, selected_project_id="project", task_limit=limit)
         assert _ids(result, "tasks") == sorted(latest)[:limit]
         assert result["reads_consumed"] <= limit and result["counts_exact"]
+
+
+def test_dashboard_per_phase_budgets_prevent_running_from_starving_other_phases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
+    base = datetime(2026, 12, 10, tzinfo=timezone.utc)
+    idx = 0
+    for phase, count in (("running", 50), ("queued", 5), ("blocked", 5), ("failed", 5)):
+        for _ in range(count):
+            stamp = (base + timedelta(seconds=idx)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            idx += 1
+            monkeypatch.setattr(tasks, "utc_now", lambda s=stamp: s)
+            t = submit(cfg, ["true"], name=f"{phase}-{idx}")
+            t.state["projection"] = phase
+            save_task(cfg, t)
+
+    summary = observer.read_dashboard_summary(
+        cfg, total_limit=50, active_limit=50, recent_failed_limit=5, recent_terminal_limit=5
+    )
+    assert summary["reads_consumed"] <= 50
+    active_phases = [row["phase"] for row in summary["active_samples"]]
+    assert "running" in active_phases
+    assert "queued" in active_phases
+    assert "blocked" in active_phases
+    assert len(summary["recent_failed_samples"]) == 5

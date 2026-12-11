@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- qexp (1.4.3 compatibility purge of `QQTOOLS-COMPAT-0030`, `QQTOOLS-COMPAT-0031`, and `QQTOOLS-COMPAT-0032`):
+  - Remove `QQTOOLS-COMPAT-0030` (`qexp.project-io-worker` outgoing one-shot `--request-id` / `--idle-guard-fd` / reconcile-flag CLI path and unslotted worker capacity bridge); `project_io_worker` now requires `--pool-fd` and `--slot-fd`.
+  - Remove `QQTOOLS-COMPAT-0031` (`qexp.live-progress` v1/v2 read-only transition channels, `ProgressProjector` / `prepare_progress_channel` / `prepare_progress_v2_channel` / `inspect_progress` / `inspect_progress_v2`, and v1/v2 coordinator/observer polling); v3 Push and Option D Pull-First progress remain active.
+  - Remove `QQTOOLS-COMPAT-0032` (`qexp.unified-machine-name` 1.4.0 transition fences, `legacy_naming.py`, version-1 inventory decoding, `project-registration-replacement.json` checks, and the retired `project register --machine` hint).
+
 - qexp (compatibility level L1; clean cut with zero compatibility shims):
   - Remove `libtmux` dependency, system `tmux` prerequisite, and all tmux observer support (`qexp attach`, `qexp run --tmux`/`--no-tmux`, manifest `defaults.tmux`/`tasks[].tmux`, `qexp project config {show,set,reset} tmux`, `qexp show --observer-attempt-id`, and `show` `observation.tmux_override` / `admin attempts` `tmux_reference` / `run --dry-run` `tmux_override` output fields). Use `qexp logs -f` and `qexp show -w` for continuous observation; `TMUX`/`TMUX_PANE` remain excluded from auto-captured task environments.
   - Legacy 1.4.x `.qexp/tmux-policy.json`, `AttemptRecord.process["tmux_reference"]`, and `operations/submissions/<op>.json["task_observation"]` remain read-tolerant (L1-safe). Documented CLI boundary: `--idempotency-key` request digests do not span 1.4.x -> 1.5.0 CLI upgrades.

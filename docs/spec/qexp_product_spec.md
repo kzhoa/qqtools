@@ -57,11 +57,7 @@ disable, drain, and remove the affected Project, then register it again. Until t
 keeps supervising its running Attempts and renewing the registration, but admits no new Tasks
 for that binding. Project write commands,
 `project enable` and `admin rebind` fail with the same guidance; `project disable` and
-`project remove` stay available. QQTOOLS-COMPAT-0032 also accepts a version-1 local inventory
-whose per-Project names all equal `agent.name`, rewriting it as version 2. A version-1 entry
-naming any other machine, or an unfinished 1.4.0 Project rename or takeover in
-`project-registration-replacement.json`, blocks agent start and Project changes until the operator
-finishes or cancels it with qexp 1.4.0.
+`project remove` stay available.
 
 ### Explicit remote home machines
 
@@ -2952,14 +2948,11 @@ most 64 bytes. Invalid arguments return False without channel writes.
 in signature order without I/O or runtime configuration. Metric omission is
 valid input. Empty errors do not prove publication.
 
-V3 adds separate overall and activity scopes while permanently retaining v1/v2.
-Human finite/show/watch viewers choose the newest authorized whole report by
-acceptance time (higher version on ties), then prefer the highest version proven
-to be the same source update by full identity, fencing, registration, nonempty
-source update ID and equal normalized activity. Keep that report's original
-timestamp; never stitch metrics or counters. Unrelated newer v1/v2 may replace
-v3. JSON show adds progress_scoped and selected_progress_protocol_version;
-legacy progress/progress_extended/selected_progress_version remain unchanged.
+V3 adds separate overall and activity scopes. Human finite/show/watch viewers
+read the v3 Push channel (with on-demand log-tail Pull fallback when absent).
+JSON show exposes `progress_scoped` and `selected_progress_protocol_version`,
+retaining the `progress`, `progress_extended`, and `selected_progress_version`
+envelope keys as unavailable/null when v1/v2 snapshots are absent.
 
 qPipeline reports committed training steps as overall labeled Training, retaining
 them during evaluation using its valid start fact or last committed training

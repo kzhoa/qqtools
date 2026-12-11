@@ -204,3 +204,46 @@ with runtime.scheduler_authority(blocking=False) as acquired:
             except subprocess.TimeoutExpired:
                 os.killpg(process.pid, signal.SIGKILL)
                 process.wait(timeout=2.0)
+
+
+def test_cleanup_violations_checks_participant_ledgers_and_diagnostics(tmp_path: Path) -> None:
+    import shutil
+
+    isolated_root = tmp_path / "isolated"
+    participant_scope = TestResourceScope.create(isolated_root / "participants", "participant-one")
+    participant_scope.record_resource("participant", {"pid": 0, "process_group_id": 0})
+    participant_scope.record_cleanup_diagnostic("leak-check", {"reason": "unconsumed"})
+
+    try:
+        violations = TestResourceScope.cleanup_violations(isolated_root)
+
+        assert any("participant ledger has invalid pid" in item for item in violations)
+        assert any("participant ledger has invalid process group" in item for item in violations)
+        assert any("unconsumed cleanup diagnostic" in item for item in violations)
+    finally:
+        shutil.rmtree(isolated_root, ignore_errors=True)
+
+
+def test_cleanup_violations_detects_and_terminates_leaked_runtime_process(tmp_path: Path) -> None:
+    isolated_root = tmp_path / "isolated"
+    scope = TestResourceScope.create(isolated_root / "qexp-resources", "leaked-process-case")
+    environment = scope.child_environment()
+    leaked = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        env=environment,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    try:
+        violations = TestResourceScope.cleanup_violations(
+            isolated_root,
+            runtime_root=scope.runtime_root,
+            grace_seconds=0.05,
+        )
+        assert any(f"leaked process pid {leaked.pid}" in item for item in violations)
+        assert leaked.wait(timeout=2.0) is not None
+    finally:
+        if leaked.poll() is None:
+            leaked.kill()
+            leaked.wait(timeout=2.0)

@@ -2020,16 +2020,18 @@ def test_dispatch_consumes_heartbeat_snapshot_intent_through_isolated_worker(tmp
         executor.shutdown()
 
 
-@pytest.mark.parametrize("lane", ["active", "provisional", "cpu_active", "cpu_provisional"])
 @pytest.mark.parametrize(
-    "value",
+    ("lane", "value"),
     [
-        [],
-        {},
-        {"reservation": None},
-        {"reservation": []},
-        {"reservation": "bad"},
-        {"reservation": {"state": "active", "gpu_ids": [0, "bad"]}},
+        ("active", []),
+        ("active", {}),
+        ("active", {"reservation": None}),
+        ("active", {"reservation": []}),
+        ("active", {"reservation": "bad"}),
+        ("active", {"reservation": {"state": "active", "gpu_ids": [0, "bad"]}}),
+        ("provisional", {"reservation": "bad"}),
+        ("cpu_active", {"reservation": "bad"}),
+        ("cpu_provisional", {"reservation": "bad"}),
     ],
 )
 def test_malformed_capacity_does_not_stop_heartbeat_and_is_retained(tmp_path, lane, value):
@@ -2115,3 +2117,38 @@ def test_disabled_reservation_only_binding_drains_before_authority_readiness(tmp
             assert executor.launched == []
         finally:
             plane.stop()
+
+
+def test_stopping_old_agent_does_not_replace_newer_machine_snapshot(tmp_path: Path) -> None:
+    from qqtools.plugins.qexp.machine_state import publish_machine_snapshots, publish_machine_stop_snapshot
+
+    cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
+    publish_machine_snapshots(
+        cfg,
+        instance_id="new-agent",
+        pid=123,
+        agent_mode="daemon",
+        observed_state="active",
+        active_attempt_ids=[],
+        visible_gpu_ids=[0],
+        reserved_gpu_ids=[],
+        heartbeat_interval_seconds=5,
+        started_at="2026-07-29T00:00:00Z",
+        idle_since_at=None,
+    )
+
+    assert not publish_machine_stop_snapshot(
+        cfg,
+        instance_id="old-agent",
+        pid=None,
+        agent_mode="daemon",
+        visible_gpu_ids=[0],
+        reserved_gpu_ids=[],
+        heartbeat_interval_seconds=5,
+        started_at="2026-07-28T00:00:00Z",
+        idle_since_at=None,
+        stop_reason="stopped",
+    )
+    agent = read_json(cfg.shared_root / "machines" / "gpu-1" / "state" / "agent.json")["agent"]
+    assert agent["instance_id"] == "new-agent"
+    assert agent["observed_state"] == "active"

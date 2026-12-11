@@ -18,7 +18,6 @@ from ..agent.context import MACHINE_RUNTIME_ENV, MachineRuntime, MachineRuntimeU
 from ..agent.diagnostic_recovery import repair_scheduler_diagnostics
 from ..agent.identity import MachineRuntimeIdentityError
 from ..agent.idle_job_config import load_idle_job_config, set_idle_job_config
-from ..agent.legacy_naming import LegacyNamingBlocked
 from ..agent.lifecycle import (
     MachineAgentStartBlockedError,
     MachineAgentStartError,
@@ -778,7 +777,7 @@ def dispatch_local(
             ) from exc
         except SetupUsageError as exc:
             raise CliUsageError(str(exc)) from exc
-        except (SetupOperationalError, LegacyNamingBlocked) as exc:
+        except SetupOperationalError as exc:
             raise CliOperationalError(str(exc)) from exc
         exit_code = 0
         if handler in {"project_enable", "project_disable"} and result.get("status") != "committed":

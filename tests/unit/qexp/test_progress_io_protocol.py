@@ -75,10 +75,8 @@ def _request(tmp_path, version, *, publish=False):
     )
 
 
-@pytest.mark.parametrize("version", [1, 2, 3])
-@pytest.mark.parametrize("publish", [False, True])
-def test_progress_protocol_round_trip_exact_identity_and_snapshot(tmp_path, version, publish):
-    request = _request(tmp_path, version, publish=publish)
+def test_progress_protocol_round_trip_exact_identity_and_snapshot(tmp_path):
+    request = _request(tmp_path, 3, publish=True)
     snapshot = _snapshot(request.parameters["context"])
     binding = {
         key: snapshot[key]
@@ -86,13 +84,14 @@ def test_progress_protocol_round_trip_exact_identity_and_snapshot(tmp_path, vers
         if key not in {"protocol_version", "source_update_id", "sequence", "reported_at", "advanced_at", "progress"}
     }
     binding["terminal"] = False
-    evidence = {"state": "published" if publish else "observed", "binding": binding, "snapshot": snapshot}
-    result = ProjectIOResult(request, "completed", None, request.prepared_at, evidence)
-    assert ProjectIORequest.from_dict(request.to_dict()) == request
-    assert ProjectIOResult.from_dict(result.to_dict()) == result
+    for publish in (False, True):
+        req = _request(tmp_path, 3, publish=publish)
+        evidence = {"state": "published" if publish else "observed", "binding": binding, "snapshot": snapshot}
+        result = ProjectIOResult(req, "completed", None, req.prepared_at, evidence)
+        assert ProjectIORequest.from_dict(req.to_dict()) == req
+        assert ProjectIOResult.from_dict(result.to_dict()) == result
 
 
-@pytest.mark.parametrize("version", [1, 2, 3])
 @pytest.mark.parametrize(
     "field,value",
     [
@@ -103,8 +102,8 @@ def test_progress_protocol_round_trip_exact_identity_and_snapshot(tmp_path, vers
         ("extra", "arbitrary"),
     ],
 )
-def test_progress_context_is_closed_and_typed(tmp_path, version, field, value):
-    request = _request(tmp_path, version)
+def test_progress_context_is_closed_and_typed(tmp_path, field, value):
+    request = _request(tmp_path, 3)
     parameters = {**request.parameters, "context": {**request.parameters["context"], field: value}}
     with pytest.raises(ValueError):
         replace(request, parameters=parameters)
@@ -113,12 +112,11 @@ def test_progress_context_is_closed_and_typed(tmp_path, version, field, value):
 @pytest.mark.parametrize("changes", [{"source_revisions": {"task": 1}}, {"provisional_offer_id": "offer-a"}])
 def test_progress_cannot_transport_authority_or_resource_offer(tmp_path, changes):
     with pytest.raises(ValueError):
-        replace(_request(tmp_path, 1), **changes)
+        replace(_request(tmp_path, 3), **changes)
 
 
-@pytest.mark.parametrize("version", [1, 2, 3])
-def test_progress_success_cannot_acknowledge_a_different_publication(tmp_path, version):
-    request = _request(tmp_path, version, publish=True)
+def test_progress_success_cannot_acknowledge_a_different_publication(tmp_path):
+    request = _request(tmp_path, 3, publish=True)
     snapshot = _snapshot(request.parameters["context"])
     binding = {
         key: snapshot[key]
@@ -139,7 +137,7 @@ def test_progress_success_cannot_acknowledge_a_different_publication(tmp_path, v
 
 @pytest.mark.parametrize("state", ["blocked", "retired", "stale"])
 def test_progress_unavailable_cannot_return_reusable_identity(tmp_path, state):
-    request = _request(tmp_path, 1)
+    request = _request(tmp_path, 3)
     with pytest.raises(ValueError):
         ProjectIOResult(
             request,

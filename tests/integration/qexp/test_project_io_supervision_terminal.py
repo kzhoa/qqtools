@@ -1008,3 +1008,4 @@ def test_advance_all_retires_orphaned_terminal_observe_after_local_drain(tmp_pat
         )
     finally:
         coordinator.close()
+        executor.shutdown()

@@ -34,8 +34,14 @@ from qqtools.plugins.qexp.runtime.project_activation import (
 from qqtools.plugins.qexp.runtime.project_activation_consumers import ack_consumer, read_consumer_progress
 from qqtools.plugins.qexp.runtime.store import atomic_replace
 from scripts.qualification import profile_qexp_working_set as working_set_profile
+from tests.helpers.qexp.resources import track_and_shutdown_project_io_executors
 
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
+
+
+@pytest.fixture(autouse=True)
+def _cleanup_direct_project_io_executors(monkeypatch: pytest.MonkeyPatch):
+    yield from track_and_shutdown_project_io_executors(monkeypatch)
 
 
 def test_working_set_qualification_uses_current_activation_protocol(tmp_path: Path) -> None:

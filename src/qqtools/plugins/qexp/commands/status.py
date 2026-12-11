@@ -639,9 +639,7 @@ def observe_project_status(
             warnings.append(f"local registry unavailable (malformed_record:{type(exc).__name__}).")
     if inventory_raw is not None:
         try:
-            _, inventory = decode_inventory(
-                inventory_raw, agent_name=configured_agent.name if configured_agent else None
-            )
+            _, inventory = decode_inventory(inventory_raw)
         except RuntimeError as exc:
             inventory_failed = True
             warnings.append(f"local inventory unavailable (malformed_record:{type(exc).__name__}).")

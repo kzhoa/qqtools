@@ -70,6 +70,19 @@ Use the standard entry point with explicit paths or node IDs for narrow checks:
 ./scripts/dev test tests/integration/qexp/test_resource_isolation.py -q
 ```
 
+Use this three-tier local feedback loop during development:
+
+```bash
+# 1. Fast inner loop (pure unit suite)
+./scripts/dev test tests/unit
+
+# 2. Fast qexp in-process loop (excluding multi-participant machine labs)
+./scripts/dev test tests/integration/qexp -m "qexp_fast_io and not machine_lab" -n auto
+
+# 3. Full local verification
+./scripts/dev preflight
+```
+
 Without explicit paths, `test` selects Unit tests. Maintainers may invoke tox or
 pytest directly with the correct interpreter and dependencies; source checks
 must import the current checkout. Do not widen a check solely to use a named

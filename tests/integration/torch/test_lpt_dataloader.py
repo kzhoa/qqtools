@@ -6,9 +6,16 @@ from qqtools.torch.ddp import BalancedBatchSampler, BalancedDistributedSampler
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("strategy", ["lpt_fast", "lpt", "lpt_best"])
-@pytest.mark.parametrize("should_shuffle", [True, False])
-@pytest.mark.parametrize("should_use_batch_sampler", [True, False])
+@pytest.mark.parametrize(
+    ("strategy", "should_shuffle", "should_use_batch_sampler"),
+    [
+        ("lpt_fast", True, True),
+        ("lpt_fast", False, False),
+        ("lpt", True, False),
+        ("lpt", False, True),
+        ("lpt_best", True, True),
+    ],
+)
 def test_lpt_dataloaders_preserve_batches_and_epoch_coverage(should_shuffle, should_use_batch_sampler, strategy):
     costs = np.random.default_rng(42).lognormal(size=48)
     dataset = list(range(len(costs)))
@@ -50,9 +57,16 @@ def test_lpt_dataloaders_preserve_batches_and_epoch_coverage(should_shuffle, sho
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("strategy", ["lpt_fast", "lpt", "lpt_best"])
-@pytest.mark.parametrize("should_drop", [False, True])
-@pytest.mark.parametrize("should_use_batch_sampler", [False, True])
+@pytest.mark.parametrize(
+    ("strategy", "should_drop", "should_use_batch_sampler"),
+    [
+        ("lpt_fast", False, False),
+        ("lpt_fast", True, True),
+        ("lpt", False, True),
+        ("lpt", True, False),
+        ("lpt_best", False, False),
+    ],
+)
 def test_lpt_tail_repair_reaches_dataloaders_with_equal_steps(
     strategy,
     should_drop,

@@ -257,7 +257,6 @@ def inspect_up_plan(
                 pass
             else:
                 raise RuntimeError("A local machine identity replacement is pending.")
-            runtime.assert_no_pending_project_registration()
             roster = observe_live_bindings(runtime, runtime_id=runtime_id)
             entries = roster.entries
             bindings = roster.bindings

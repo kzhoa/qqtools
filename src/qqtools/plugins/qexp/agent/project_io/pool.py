@@ -104,16 +104,11 @@ class ProjectIOWorkerPool:
                 for identity in occupied
             )
 
-    def spawn(
-        self, root: Path, epoch: str, diagnostics: RuntimeDiagnostics, processes: dict[str, ProjectIOProcess]
-    ) -> ProjectIOWorker | None:
+    def spawn(self, root: Path, epoch: str, diagnostics: RuntimeDiagnostics) -> ProjectIOWorker | None:
         # A child stuck importing can outlive its controller. Hold a machine-local
         # slot from before exec until the child's final exit.
-        with self._slots(create=True) as (free, occupied):
-            slotted_pids = {identity[0] for identity in occupied if identity is not None}
-            # Outgoing one-shot children have durable process records without slot locks.
-            unslotted = sum(process.pid not in slotted_pids for process in processes.values())
-            if len(free) <= unslotted:
+        with self._slots(create=True) as (free, _occupied):
+            if not free:
                 return None
             fd = free[0]
             os.ftruncate(fd, 0)

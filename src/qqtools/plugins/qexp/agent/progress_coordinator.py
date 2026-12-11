@@ -14,8 +14,7 @@ from qqtools.qexp._progress_protocol import read_advisory_snapshot, replace_advi
 
 from ..config_types import RootConfig
 from ..runtime.directory_capture import read_directory_entry
-from ..runtime.progress import ProgressProjector, _mailbox_signature
-from ..runtime.progress_v2 import ProgressV2Projector
+from ..runtime.progress import _mailbox_signature
 from ..runtime.progress_v3 import ProgressV3Projector
 from .bindings import ProjectBinding
 from .progress_transport import progress_context
@@ -36,14 +35,13 @@ _CADENCE_FLAGS = (
 class _ProjectProgress:
     binding: ProjectBinding
     projectors: dict[int, Any] = field(default_factory=dict)
-    offsets: dict[int, int] = field(default_factory=lambda: {1: 0, 2: 0, 3: 0})
-    next_version: int = 1
+    offset: int = 0
     parameters: dict[str, Any] | None = None
     observed_binding: dict[str, Any] | None = None
     snapshot: dict[str, Any] | None = None
     retry_at: float = 0.0
     can_evict: bool = True
-    scan_checkpoint: tuple[int, int, int, int, float] = (0, 0, 0, 1, 0.0)
+    scan_checkpoint: tuple[int, float] = (0, 0.0)
     parking_retry_at: float = 0.0
 
     def close(self) -> None:
@@ -76,31 +74,27 @@ class ProgressObservationCoordinator:
     def _restore_scan(self, entry: _ProjectProgress) -> None:
         try:
             saved = read_advisory_snapshot(self._checkpoint_root(entry) / "scan.json", max_bytes=4096)
-            offsets = saved["offsets"]
+            offset = saved["offset"]
             if (
                 saved["clock_scope"] != self._clock_scope
                 or saved["generation"] != entry.binding.registration_generation
                 or saved["shared_root"] != str(entry.binding.shared_root)
-                or type(saved["next_version"]) is not int
-                or saved["next_version"] not in (1, 2, 3)
-                or not isinstance(offsets, dict)
-                or set(offsets) != {"1", "2", "3"}
-                or any(type(value) is not int or not 0 <= value < (1 << 63) for value in offsets.values())
+                or type(offset) is not int
+                or not 0 <= offset < (1 << 63)
                 or type(saved["retry_at"]) not in (int, float)
                 or not math.isfinite(saved["retry_at"])
                 or saved["retry_at"] < 0
             ):
                 return
-            entry.offsets = {version: offsets[str(version)] for version in (1, 2, 3)}
-            entry.next_version = saved["next_version"]
+            entry.offset = offset
             entry.retry_at = saved["retry_at"]
             entry.scan_checkpoint = self._scan_signature(entry)
         except (OSError, ValueError, KeyError, TypeError, RecursionError):
             pass
 
     @staticmethod
-    def _scan_signature(entry: _ProjectProgress) -> tuple[int, int, int, int, float]:
-        return entry.offsets[1], entry.offsets[2], entry.offsets[3], entry.next_version, entry.retry_at
+    def _scan_signature(entry: _ProjectProgress) -> tuple[int, float]:
+        return entry.offset, entry.retry_at
 
     def _park(self, entry: _ProjectProgress) -> bool:
         if not entry.can_evict or entry.parking_retry_at > self._clock():
@@ -117,8 +111,7 @@ class ProgressObservationCoordinator:
                     "clock_scope": self._clock_scope,
                     "generation": entry.binding.registration_generation,
                     "shared_root": str(entry.binding.shared_root),
-                    "offsets": {str(version): offset for version, offset in entry.offsets.items()},
-                    "next_version": entry.next_version,
+                    "offset": entry.offset,
                     "retry_at": entry.retry_at,
                 },
             )
@@ -199,32 +192,25 @@ class ProgressObservationCoordinator:
 
     def _capture(self, entry: _ProjectProgress) -> None:
         root = self.runtime.project_paths(entry.binding.project_id)["root"]
-        # Count every local name and alternate protocol directories. Streams
-        # close on each entry, so neither idle projects nor eviction retain FDs.
+        # Count every local name. Streams close on each entry, so neither idle
+        # projects nor eviction retain FDs.
+        directory = Path(root) / "progress-v3-contexts"
         for _ in range(_MAX_LOCAL_ENTRIES_PER_SLICE):
-            version = entry.next_version
-            entry.next_version = version % 3 + 1
-            directory = Path(root) / ("progress-contexts" if version == 1 else f"progress-v{version}-contexts")
             try:
-                name, offset = read_directory_entry(directory, entry.offsets[version])
+                name, offset = read_directory_entry(directory, entry.offset)
             except FileNotFoundError:
-                entry.offsets[version] = 0
-                continue
-            entry.offsets[version] = offset if name is not None else 0
+                entry.offset = 0
+                return
+            entry.offset = offset if name is not None else 0
             if name is None or not name.endswith(".json"):
                 continue
             try:
                 context = progress_context(read_advisory_snapshot(directory / name))
-                if context["attempt_id"] != name[:-5] or context["protocol_version"] != version:
+                if context["attempt_id"] != name[:-5] or context["protocol_version"] != 3:
                     continue
                 if context["machine_name"] != entry.binding.machine_name:
                     continue
-                mailbox = (
-                    Path(root)
-                    / "progress"
-                    / context["attempt_id"]
-                    / ("latest.json" if version == 1 else f"latest-v{version}.json")
-                )
+                mailbox = Path(root) / "progress" / context["attempt_id"] / "latest-v3.json"
                 if _mailbox_signature(mailbox) is None:
                     continue
             except (OSError, ValueError, TypeError, RecursionError):
@@ -233,7 +219,7 @@ class ProgressObservationCoordinator:
             self.runtime.working_set.activate(entry.binding, "local_progress")
             return
 
-    def _projector(self, entry: _ProjectProgress, version: int) -> Any:
+    def _projector(self, entry: _ProjectProgress, version: int = 3) -> Any:
         projector = entry.projectors.get(version)
         if projector is not None:
             return projector
@@ -249,18 +235,13 @@ class ProgressObservationCoordinator:
             entry.parameters = {"context": dict(context), "projection": dict(latest)}
             return "deferred"
 
-        cls = {
-            1: ProgressProjector,
-            2: ProgressV2Projector,
-            3: ProgressV3Projector,
-        }[version]
         cfg = RootConfig.from_canonical_paths(
             entry.binding.shared_root,
             entry.binding.shared_root.parent,
             entry.binding.machine_name,
             self.runtime.project_paths(entry.binding.project_id)["root"],
         )
-        projector = cls(
+        projector = ProgressV3Projector(
             cfg,
             registration_generation=entry.binding.registration_generation,
             resolver=resolve,
@@ -278,9 +259,8 @@ class ProgressObservationCoordinator:
         context = parameters["context"]
         version = context["protocol_version"]
         root = self.runtime.project_paths(entry.binding.project_id)["root"]
-        directory = "progress-contexts" if version == 1 else f"progress-v{version}-contexts"
         try:
-            if read_advisory_snapshot(Path(root) / directory / f"{context['attempt_id']}.json") != context:
+            if read_advisory_snapshot(Path(root) / "progress-v3-contexts" / f"{context['attempt_id']}.json") != context:
                 entry.parameters = None
                 return
         except (OSError, ValueError, TypeError, RecursionError):
@@ -307,10 +287,7 @@ class ProgressObservationCoordinator:
             entry.observed_binding = dict(evidence["binding"])
             entry.snapshot = None if evidence["snapshot"] is None else dict(evidence["snapshot"])
             self._restore_cadence(entry, projector, context)
-            if version == 1:
-                projector.observe(attempt_id)
-            else:
-                projector._observe(attempt_id)
+            projector._observe(attempt_id)
             if entry.parameters is not None and entry.parameters["projection"] is None:
                 entry.parameters = None
         self._save_cadence(entry, context)
@@ -356,7 +333,7 @@ class ProgressObservationCoordinator:
                 try:
                     self._capture(entry)
                 except (OSError, RuntimeError, ValueError, TypeError):
-                    entry.offsets = {1: 0, 2: 0, 3: 0}
+                    entry.offset = 0
             self._entries.move_to_end(key)
         if count:
             self._cursor = (self._cursor + min(_MAX_PROJECTS_PER_SLICE, count)) % count

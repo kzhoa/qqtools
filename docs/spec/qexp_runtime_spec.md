@@ -64,10 +64,7 @@ every target registration mutation, not merely a matching runtime string.
 ### Retired per-Project rename records
 
 Releases after 1.4.0 never write the machine-local
-`project-registration-replacement.json` slot. A file left there by a 1.4.0 rename
-or takeover is an upgrade fence (QQTOOLS-COMPAT-0032): agent startup, inventory
-reconciliation and Project enrollment fail before mutation and direct the
-operator to finish or cancel it with 1.4.0. Project-owned
+`project-registration-replacement.json` slot. Project-owned
 `project/registration-reservations/NAME.json` remains part of Project format 7.
 Current releases write no reservation, but ordinary registration, adoption and
 peer retirement still refuse a reserved name inside the
@@ -333,9 +330,7 @@ operator enablement. A registry binding contains the same stable identity and pa
 rejected under the registry guard while any binding uses another one. A binding that differs (left
 by 1.4.0) is `name_mismatch`. The agent keeps supervising and renewing it, excludes it from
 admission, and CLI Project writes fail before mutation. Inventory is reusable intent and never
-proves current registration authority. A version-1 inventory is accepted only when each entry's
-legacy name override is absent or equals `agent.name`. It is rewritten as version 2 on the next
-save (QQTOOLS-COMPAT-0032).
+proves current registration authority.
 The effective runtime identity combines the runtime-local random identity with the current Linux
 host identity. Copying only a machine-runtime directory to another host therefore cannot renew its
 registration generation; uncertain continuity must use explicit adoption after eligibility expires.
@@ -1792,7 +1787,7 @@ request and active epoch to assess the existing 10-second overdue threshold.
 A missing diagnostic sample grants no additional time and has no effect on
 the live decision.
 
-Each request runs in a fresh interpreter via `python -m qqtools.plugins.qexp.agent.project_io_worker`.
+Each request runs in a persistent pooled worker via `python -m qqtools.plugins.qexp.agent.project_io_worker --pool-fd ... --slot-fd ...`.
 This module name is stable across package upgrades so the outgoing agent can publish its final
 Project snapshots using the newly installed worker. The agent never forks
 its multithreaded controller and does not use a thread pool for this boundary. The controller:
@@ -1931,7 +1926,7 @@ does not start the former shared-I/O maintenance thread. Possible partial writes
 remain `outcome_unknown` until worker absence permits a journal-backed retry;
 restarting loses only disposable traversal progress, never the canonical proof.
 
-`progress_projection` observes or publishes exactly one captured v1/v2/v3 producer
+`progress_projection` observes or publishes exactly one captured v3 producer
 context through common background admission. Context discovery, payload sampling,
 local accepted observations, diagnostics, retirement, and cadence remain in the
 MachineRuntime coordinator; it never resolves shared identity inline. At most 64
@@ -5047,12 +5042,10 @@ and terminal samples share enrichment within a snapshot.
 
 ## Scoped progress v3 and bounded list observations
 
-Progress v3 is the canonical advisory writer for new Attempts. Frozen
+Progress v3 is the canonical advisory writer and reader for Attempts. Frozen
 live-progress selection controls detailed authorization and rendering. Basic
-activity uses v3 even when detail is disabled. Existing v1 and v2
-channels remain readable during the machine-rolling transition
-(QQTOOLS-COMPAT-0031). An outgoing viewer may omit basic progress from a new
-v3-only Attempt. The writer uses QEXP_PROGRESS_V3_PATH, local progress/<attempt>/latest-v3.json,
+activity uses v3 even when detail is disabled. The v1/v2 read-only rollout
+transition has been purged. The writer uses QEXP_PROGRESS_V3_PATH, local progress/<attempt>/latest-v3.json,
 progress-v3-contexts/, progress-v3-observed/, shared progress-v3/<task>/<attempt>.json,
 and progress-coordinator/v3/<attempt>.json. No Task/Attempt schema changes.
 Context and snapshot envelopes retain exact v2 identity fields with version 3.
@@ -5063,7 +5056,7 @@ V2 text, metric, completeness, 8 KiB payload and 16 KiB snapshot bounds apply.
 Semantic deduplication includes all values; advanced_at changes only for
 activity stage/counter/unit or overall counter/unit, not label/message/metrics.
 Independent channel retries retain one source update ID and cannot block
-execution or another channel. Rotate three protocols within existing budgets.
+execution or another channel.
 Cleanup shares the Task progress lock without renumbering durable cursor stages.
 
 Observation policy resolution is distinct from safe-off launch resolution.
@@ -5515,5 +5508,4 @@ The controller reuses the PID only after verifying a completed result, that
 acknowledgement, and the current executor epoch. Failures close the worker
 channel and retain the existing PID-absence reconciliation path. Machine-local
 slot locks survive a controller exit while the process holds them. The active
-and abandoned process budget is four workers, including outgoing one-shot
-processes with durable process records.
+and abandoned process budget is four workers.

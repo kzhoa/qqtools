@@ -60,6 +60,12 @@ from qqtools.plugins.qexp.runtime.resources.reservations import (
 )
 from qqtools.plugins.qexp.runtime.running_publication import publish_running_registration
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
+from tests.helpers.qexp.resources import track_and_shutdown_project_io_executors
+
+
+@pytest.fixture(autouse=True)
+def _cleanup_direct_project_io_executors(monkeypatch: pytest.MonkeyPatch):
+    yield from track_and_shutdown_project_io_executors(monkeypatch)
 
 
 def test_fresh_worker_import_does_not_load_executor_or_group_commands() -> None:
@@ -3414,61 +3420,6 @@ def test_prewarms_without_request_records_hold_slots_after_restart(tmp_path: Pat
         assert all(child.poll() is None for child in abandoned[1:])
     finally:
         for child in abandoned:
-            if child.poll() is None:
-                child.kill()
-                child.wait(timeout=5)
-        restarted.shutdown()
-
-
-def test_outgoing_durable_worker_shares_capacity_with_prior_epoch_prewarms(tmp_path):
-    runtime = MachineRuntime(tmp_path / "machine")
-    initialize_machine(runtime, "gpu-1")
-    _, legacy, _ = _registered(tmp_path, "outgoing", runtime)
-    _, healthy, revision = _registered(tmp_path, "healthy", runtime)
-    real_popen = subprocess.Popen
-    old_workers = []
-
-    def hung_import(_command, **kwargs):
-        return real_popen([sys.executable, "-c", "import time; time.sleep(60)"], **kwargs)
-
-    restarted = ProjectIOExecutor(runtime)
-    try:
-        # The outgoing controller publishes its request and exact identity without a slot lock.
-        outgoing = ProjectIOExecutor(runtime)
-        with patch.object(outgoing._pool, "spawn", return_value=None):
-            outgoing.begin_epoch()
-        request = outgoing.prepare_validate_binding(legacy, revision)
-        legacy_child = hung_import(None)
-        old_workers.append(legacy_child)
-        ticks = outgoing._worker_start_ticks(legacy_child)
-        assert ticks is not None
-        outgoing._write_record(
-            outgoing._record_path("processes", request.request_id),
-            ProjectIOProcess(request, legacy_child.pid, ticks, utc_now(), "running").to_dict(),
-            "project_io_process",
-        )
-        with patch.object(subprocess, "Popen", side_effect=hung_import):
-            for _ in range(3):
-                old = ProjectIOExecutor(runtime)
-                old.begin_epoch()
-                worker = old._pool.idle()
-                assert worker is not None
-                worker.channel.close()
-                old_workers.append(worker.child)
-        restarted.begin_epoch()
-        assert restarted._pool.idle() is None
-        assert restarted.status_view()["free_slot_count"] == 0
-        with pytest.raises(ProjectIOProtocolError, match="capacity"):
-            restarted.prepare_validate_binding(healthy, revision)
-
-        legacy_child.kill()
-        legacy_child.wait(timeout=5)
-        assert restarted.poll()["free_slot_count"] == 1
-        next_request = restarted.prepare_validate_binding(healthy, revision)
-        assert restarted.start(next_request.request_id) is not None
-        assert _wait_for_consumed(restarted, next_request).status == "completed"
-    finally:
-        for child in old_workers:
             if child.poll() is None:
                 child.kill()
                 child.wait(timeout=5)

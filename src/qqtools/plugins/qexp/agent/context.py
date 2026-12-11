@@ -932,10 +932,6 @@ class MachineRuntime:
     def set_enabled(self, identifier: str | Path, enabled: bool) -> ProjectBinding:
         return self.registration.set_enabled(identifier, enabled)
 
-    def assert_no_pending_project_registration(self) -> None:
-        """Reject machine mutations while a Project registration replacement is active."""
-        self.registration._assert_no_pending_project_registration()
-
     def remove_binding(self, identifier: str | Path) -> ProjectBinding:
         """Remove a disabled partition, allowing an active capture to finish first."""
         deadline = time.monotonic() + 30.0
@@ -957,17 +953,13 @@ class MachineRuntime:
         identifier: str | Path,
         *,
         before_retire: Callable[[], None] | None = None,
-        replacement_fence: bool = False,
     ) -> ProjectBinding:
         from ..runtime.responsibility_capture import capture_cleanup_guard
         from ..runtime.responsibility_completion import COMPLETION_FILE, release_completed_source
-        from .legacy_naming import require_no_legacy_registration_intent
         from .project_recovery import assert_binding_mutation_allowed
 
         with self.migration_guard():
             with self.registry_guard():
-                if not replacement_fence:
-                    require_no_legacy_registration_intent(self)
                 revision, bindings = self.load_registry()
                 binding = self._find_binding(bindings, identifier)
                 assert_binding_mutation_allowed(self.root, binding.project_id, binding)

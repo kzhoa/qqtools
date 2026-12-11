@@ -598,38 +598,20 @@ def _serve_pool(root: Path, channel: socket.socket) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--runtime-root", required=True)
-    mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--pool-fd", type=int)
-    # QQTOOLS-COMPAT-0030: outgoing controllers can still launch this worker.
-    mode.add_argument("--request-id")
-    for flag in _RECONCILE_FLAGS:
-        parser.add_argument("--" + flag.replace("_", "-"), action="store_true")
-    parser.add_argument("--idle-guard-fd", type=int)
-    parser.add_argument("--slot-fd", type=int)
+    parser.add_argument("--pool-fd", type=int, required=True)
+    parser.add_argument("--slot-fd", type=int, required=True)
     args = parser.parse_args(argv)
     try:
         root = Path(args.runtime_root).expanduser().resolve()
         if not root.is_absolute() or str(root) != args.runtime_root:
             return 2
-        reconcile_flags = {flag: getattr(args, flag) for flag in _RECONCILE_FLAGS}
-        if args.pool_fd is not None:
-            if args.pool_fd < 3 or args.idle_guard_fd is not None or any(reconcile_flags.values()):
-                return 2
-            if args.slot_fd is None or args.slot_fd < 3 or args.slot_fd == args.pool_fd:
-                return 2
-            # Keep the slot through worker exit, including a stuck import. Do
-            # not transfer it to subprocesses launched by a request.
-            os.set_inheritable(args.slot_fd, False)
-            with socket.socket(fileno=args.pool_fd) as channel:
-                return _serve_pool(root, channel)
-        if args.slot_fd is not None or not _REQUEST_ID.fullmatch(args.request_id):
+        if args.pool_fd < 3 or args.slot_fd < 3 or args.slot_fd == args.pool_fd:
             return 2
-        return _run(
-            root,
-            args.request_id,
-            idle_guard_fd=args.idle_guard_fd,
-            **reconcile_flags,
-        )
+        # Keep the slot through worker exit, including a stuck import. Do
+        # not transfer it to subprocesses launched by a request.
+        os.set_inheritable(args.slot_fd, False)
+        with socket.socket(fileno=args.pool_fd) as channel:
+            return _serve_pool(root, channel)
     except (OSError, RuntimeError, ValueError, KeyError, TypeError, OverflowError):
         return 1
 

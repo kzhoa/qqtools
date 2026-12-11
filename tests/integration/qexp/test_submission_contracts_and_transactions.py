@@ -7,12 +7,14 @@ from pathlib import Path
 import pytest
 
 from qqtools.plugins.qexp.agent.context import MachineRuntime
+from qqtools.plugins.qexp.agent.setup import initialize_machine, register_projects
 from qqtools.plugins.qexp.cli.entrypoint import main
 from qqtools.plugins.qexp.cli.parser import build_parser
 from qqtools.plugins.qexp.commands.group import create_group
 from qqtools.plugins.qexp.machine_config import init_shared_root
-from qqtools.plugins.qexp.runtime.paths import group_path, submission_path
+from qqtools.plugins.qexp.runtime.paths import group_path, submission_path, task_path
 from qqtools.plugins.qexp.runtime.store import read_json
+from qqtools.plugins.qexp.runtime.tasks import load_task
 
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
 
@@ -807,3 +809,286 @@ def test_committed_group_is_visible_even_when_finalization_is_interrupted(
     recovered = batch_submit(cfg, manifest, idempotency_key="finish")
     assert recovered.state == "committed"
     assert read_group(cfg.shared_root, "committed")["group"]["pending_submission_commit"] is None
+
+
+def test_manifest_omitted_name_fallback_preserves_raw_request_digest(tmp_path: Path) -> None:
+    from qqtools.plugins.qexp.manifest import parse_submission_manifest
+    from qqtools.plugins.qexp.runtime.submission_plan import normalize_submission_request, prepare_submission_plan
+
+    cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
+    manifest_file = tmp_path / "jobs.yaml"
+    manifest_file.write_text(
+        """
+tasks:
+  - key: stage_prep
+    command: ["python", "prep.py"]
+  - command: ["python", "train.py", "--config", "configs/resnet50.yaml"]
+""".strip(),
+        encoding="utf-8",
+    )
+    norm = parse_submission_manifest(manifest_file, project_directory=cfg.project_root)
+    assert norm.specs[0]["name"] is None
+    assert norm.specs[1]["name"] is None
+
+    req = normalize_submission_request(
+        list(norm.specs),
+        group_name=norm.group_name,
+        kind="manifest",
+        worker_set=norm.workers if norm.workers_declared else None,
+    )
+    baseline_specs = [{**dict(item), "name": None} for item in norm.specs]
+    baseline_req = normalize_submission_request(
+        baseline_specs,
+        group_name=None,
+        kind="manifest",
+        worker_set=None,
+    )
+    assert req.raw_request_digest == baseline_req.raw_request_digest
+
+    plan = prepare_submission_plan(cfg, req, idempotency_key="idem-1")
+    assert plan.raw_request_digest == req.raw_request_digest
+    assert plan.task_specs[0]["name"] == "stage_prep"
+    assert plan.task_specs[1]["name"] == "train-resnet50"
+
+
+def test_run_manifest_shlex_only_deps_and_idempotency_digest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    proj_dir = tmp_path / "proj"
+    proj_dir.mkdir()
+    cfg = init_shared_root(proj_dir / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
+    runtime = MachineRuntime(tmp_path / "machine-rt")
+    initialize_machine(runtime, "gpu-1")
+    register_projects(runtime, [cfg.shared_root])
+
+    manifest = proj_dir / "runs.yaml"
+    manifest.write_text(
+        "\n".join(
+            [
+                "tasks:",
+                "  - key: prep",
+                "    command: \"echo 'step zero'\"",
+                "  - key: train",
+                "    depends_on_keys: [prep]",
+                '    command: "echo train"',
+                "  - key: unused",
+                '    command: "echo unused"',
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.chdir(proj_dir)
+    base = ["--machine-runtime-root", str(runtime.root), "--project", str(proj_dir)]
+
+    assert main([*base, "run", "--no-activate", "-f", str(manifest), "--only", "train", "--json"]) == 2
+    err_payload = json.loads(capsys.readouterr().out)
+    assert err_payload["outcome"] == "rejected"
+    assert "--deps include" in err_payload["error"]["message"]
+
+    assert (
+        main(
+            [
+                *base,
+                "run",
+                "--no-activate",
+                "-f",
+                str(manifest),
+                "--only",
+                "train",
+                "--deps",
+                "include",
+                "--idempotency-key",
+                "subset-key-1",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    ok_payload = json.loads(capsys.readouterr().out)
+    assert ok_payload["outcome"] == "committed"
+    assert len(ok_payload["task_ids"]) == 2
+    prep_task = load_task(cfg, ok_payload["task_ids"][0])
+    assert prep_task.spec.command == ["echo", "step zero"]
+
+    assert (
+        main(
+            [
+                *base,
+                "run",
+                "--no-activate",
+                "-f",
+                str(manifest),
+                "--only",
+                "train",
+                "--deps",
+                "ignore",
+                "--idempotency-key",
+                "subset-key-1",
+                "--json",
+            ]
+        )
+        == 1
+    )
+    conflict_payload = json.loads(capsys.readouterr().out)
+    assert conflict_payload["error"]["code"] == "idempotency_conflict"
+
+    assert main([*base, "run", "--no-activate", "--only", "train", "--json", "--", "echo", "hi"]) == 2
+    assert "--only" in json.loads(capsys.readouterr().out)["error"]["message"]
+    assert main([*base, "run", "--no-activate", "-f", str(manifest), "--deps", "ignore", "--json"]) == 2
+    assert "--deps requires --only" in json.loads(capsys.readouterr().out)["error"]["message"]
+
+
+def test_group_submission_stage_failure_retains_aborted_membership_plan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from qqtools.plugins.qexp import batch_submit, observer
+    from qqtools.plugins.qexp.commands.group import create_group
+    from qqtools.plugins.qexp.runtime import submission as submission_runtime
+
+    cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
+    create_group(cfg, "exp")
+    first_manifest = tmp_path / "first.yaml"
+    first_manifest.write_text(
+        "tasks:\n  - key: a\n    command: [echo, a]\n  - key: b\n    command: [echo, b]\n",
+        encoding="utf-8",
+    )
+    prepared: list[str] = []
+
+    def capture_prepared(operation_id: str, _key: str) -> None:
+        prepared.append(operation_id)
+
+    original_save_task = submission_runtime.save_task
+    save_calls = 0
+
+    def fail_on_second_stage(cfg_arg: object, task: object) -> None:
+        nonlocal save_calls
+        save_calls += 1
+        if save_calls == 2:
+            raise OSError("injected stage failure")
+        original_save_task(cfg_arg, task)
+
+    monkeypatch.setattr(submission_runtime, "save_task", fail_on_second_stage)
+    with pytest.raises(OSError, match="injected stage failure"):
+        batch_submit(cfg, first_manifest, group="exp", on_prepared=capture_prepared)
+
+    assert prepared
+    operation_id = prepared[0]
+    operation = read_json(submission_path(cfg.shared_root, operation_id))["submission"]
+    assert operation["state"] == "aborted"
+    assert operation["commit_plan"]["group_membership_sequences"] == [1, 2]
+    for task_id in operation["resolved_context"]["task_ids"]:
+        assert not task_path(cfg.shared_root, task_id).exists()
+    summary = observer.read_dashboard_summary(cfg)
+    assert summary["counts_exact"] and sum(summary["phase_counts"].values()) == 0
+    group = read_json(group_path(cfg.shared_root, "exp"))["group"]
+    assert group["next_membership_sequence"] == 1
+    assert group["pending_submission_commit"] is None
+
+    monkeypatch.setattr(submission_runtime, "save_task", original_save_task)
+    second_manifest = tmp_path / "second.yaml"
+    second_manifest.write_text(
+        "tasks:\n  - key: c\n    command: [echo, c]\n  - key: d\n    command: [echo, d]\n",
+        encoding="utf-8",
+    )
+    second = batch_submit(cfg, second_manifest, group="exp")
+
+    assert second.state == "committed"
+    assert [task.spec.command[-1] for task in second] == ["c", "d"]
+    assert [task.group_membership_sequence for task in second] == [1, 2]
+    assert second.operation_id != operation_id
+    second_operation = read_json(submission_path(cfg.shared_root, second.operation_id))["submission"]
+    assert second_operation["state"] == "committed"
+    assert second_operation["commit_plan"]["group_membership_sequences"] == [1, 2]
+    retained = read_json(submission_path(cfg.shared_root, operation_id))["submission"]
+    assert retained["state"] == "aborted"
+    group = read_json(group_path(cfg.shared_root, "exp"))["group"]
+    assert group["next_membership_sequence"] == 3
+    assert group["pending_submission_commit"] is None
+
+
+def test_group_submission_finalizer_failure_reuses_committed_tasks_and_plan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from qqtools.plugins.qexp import batch_submit
+    from qqtools.plugins.qexp.commands.group import create_group
+    from qqtools.plugins.qexp.runtime import submission as submission_runtime
+    from qqtools.plugins.qexp.runtime.submission import SubmissionFinalizationError
+
+    cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
+    create_group(cfg, "exp")
+    manifest = tmp_path / "manifest.yaml"
+    manifest.write_text(
+        "tasks:\n  - key: a\n    command: [echo, a]\n  - key: b\n    command: [echo, b]\n",
+        encoding="utf-8",
+    )
+    prepared: list[str] = []
+
+    def capture_prepared(operation_id: str, _key: str) -> None:
+        prepared.append(operation_id)
+
+    original_finalize = submission_runtime.finalize_submission_group
+
+    def fail_finalizer(*_args: object, **_kwargs: object) -> None:
+        raise OSError("injected finalizer failure")
+
+    monkeypatch.setattr(submission_runtime, "finalize_submission_group", fail_finalizer)
+    with pytest.raises(SubmissionFinalizationError, match="injected finalizer failure") as failure:
+        batch_submit(
+            cfg,
+            manifest,
+            group="exp",
+            idempotency_key="retained-committed-batch",
+            on_prepared=capture_prepared,
+        )
+    assert failure.value.idempotency_key == "retained-committed-batch"
+    assert isinstance(failure.value.__cause__, OSError)
+
+    assert prepared
+    operation_id = prepared[0]
+    operation = read_json(submission_path(cfg.shared_root, operation_id))["submission"]
+    assert operation["state"] == "committed"
+    task_ids = operation["resolved_context"]["task_ids"]
+    assert len(task_ids) == 2
+    assert operation["commit_plan"]["group_membership_sequences"] == [1, 2]
+    for task_id, sequence in zip(task_ids, (1, 2), strict=True):
+        task = load_task(cfg, task_id)
+        assert task.submission_operation_id == operation_id
+        assert task.group_membership_sequence == sequence
+    group = read_json(group_path(cfg.shared_root, "exp"))["group"]
+    assert group["next_membership_sequence"] == 1
+    assert group["pending_submission_commit"]["operation_id"] == operation_id
+
+    monkeypatch.setattr(submission_runtime, "finalize_submission_group", original_finalize)
+    reissued = batch_submit(
+        cfg,
+        manifest,
+        group="exp",
+        idempotency_key="retained-committed-batch",
+    )
+    assert reissued.operation_id == operation_id
+    assert [task.task_id for task in reissued] == task_ids
+    assert [task.group_membership_sequence for task in reissued] == [1, 2]
+    operation = read_json(submission_path(cfg.shared_root, operation_id))["submission"]
+    assert operation["resolved_context"]["task_ids"] == [task.task_id for task in reissued]
+    assert operation["commit_plan"]["group_membership_sequences"] == [
+        task.group_membership_sequence for task in reissued
+    ]
+    group = read_json(group_path(cfg.shared_root, "exp"))["group"]
+    assert group["next_membership_sequence"] == 3
+    assert group["pending_submission_commit"] is None
+
+    task_paths = sorted((cfg.shared_root / "tasks").glob("*.json"))
+    repeated = batch_submit(
+        cfg,
+        manifest,
+        group="exp",
+        idempotency_key="retained-committed-batch",
+    )
+    assert repeated.operation_id == operation_id
+    assert [task.task_id for task in repeated] == task_ids
+    assert [task.group_membership_sequence for task in repeated] == [1, 2]
+    assert sorted((cfg.shared_root / "tasks").glob("*.json")) == task_paths
+    group = read_json(group_path(cfg.shared_root, "exp"))["group"]
+    assert group["next_membership_sequence"] == 3
+    assert group["pending_submission_commit"] is None

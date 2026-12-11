@@ -257,3 +257,110 @@ def test_dependency_edit_publishes_control_locator_before_task_effect(tmp_path):
     record = locator.read_group_locator(cfg.shared_root, "experiment", "control")
     assert record is not None
     assert record["reason"] == "task_change"
+
+
+def test_empty_project_has_closed_group_quiescence_proof(tmp_path: Path) -> None:
+    from qqtools.plugins.qexp import init_shared_root
+    from qqtools.plugins.qexp.runtime.group_discovery.probe import (
+        initial_group_service_probe_state,
+        probe_group_service,
+    )
+
+    cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
+
+    evidence = probe_group_service(cfg.shared_root, initial_group_service_probe_state())
+
+    assert evidence["state"] == "quiescent"
+    assert evidence["candidate"] is None
+    assert evidence["probe_state"]["mode"] == "locator"
+
+
+def _advance_until_terminal(cfg, candidate, continuation, *, limit=2_000):
+    from qqtools.plugins.qexp.runtime.group_discovery.advance import advance_group_service
+    from qqtools.plugins.qexp.runtime.group_discovery.probe import initial_group_service_probe_state
+
+    for _ in range(limit):
+        result = advance_group_service(cfg, candidate, continuation, initial_group_service_probe_state())
+        continuation = result["continuation"]
+        if result["state"] in {"quiescent", "stale", "blocked"}:
+            return result
+    raise AssertionError(f"Group-service transaction did not converge: {result}")
+
+
+def test_resume_after_failed_active_source_write(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from qqtools.plugins.qexp.runtime.group_discovery import discovery
+    from qqtools.plugins.qexp.runtime.group_discovery.advance import (
+        advance_group_service,
+        initial_discovery_continuation,
+    )
+    from qqtools.plugins.qexp.runtime.group_discovery.probe import initial_group_service_probe_state
+    from qqtools.plugins.qexp.runtime.paths import submission_path
+    from tests.helpers.qexp_discovery import source_file
+
+    cfg = replace(isolated_group(tmp_path, tail=1), runtime_root=tmp_path / "runtime")
+    source_file(submission_path(cfg.shared_root, "batch"), operation="batch")
+    discovery.publish_submission_debt(cfg.shared_root, "experiment", "batch")
+    with group_writer_lock(cfg, "experiment"):
+        record = locator.publish_group_locator_locked(cfg, "experiment", "membership", "submission_commit")
+    candidate = {"group": "experiment", "lane": "membership", "generation": record["generation"]}
+    original = discovery.atomic_replace
+
+    def fail_active(path, value):
+        if path.name == "active-source.json":
+            raise OSError("active source unavailable")
+        return original(path, value)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(discovery, "atomic_replace", fail_active)
+        failed = advance_group_service(
+            cfg, candidate, initial_discovery_continuation(), initial_group_service_probe_state()
+        )
+    assert failed["state"] == "blocked"
+    assert failed["continuation"]["debt_offset"] == 0
+    result = _advance_until_terminal(cfg, candidate, failed["continuation"])
+    assert result["state"] == "quiescent"
+    assert GroupCoverage(cfg.shared_root, "experiment").status().is_complete
+
+
+def test_membership_transaction_retires_exact_locator_generation(tmp_path):
+    from dataclasses import replace
+
+    from qqtools.plugins.qexp.runtime.group_discovery.advance import initial_discovery_continuation
+
+    cfg = isolated_group(tmp_path, tail=0)
+    cfg = replace(cfg, runtime_root=tmp_path / "runtime")
+    assert activation.is_group_service_active(cfg.shared_root)
+    with group_writer_lock(cfg, "experiment"):
+        record = locator.publish_group_locator_locked(cfg, "experiment", "membership", "submission_commit")
+
+    result = _advance_until_terminal(
+        cfg,
+        {"group": "experiment", "lane": "membership", "generation": record["generation"]},
+        initial_discovery_continuation(),
+    )
+
+    assert result["state"] == "quiescent"
+    assert locator.read_group_locator(cfg.shared_root, "experiment", "membership") is None
+
+
+def test_control_transaction_carries_cursor_until_exact_retirement(tmp_path):
+    from dataclasses import replace
+
+    from qqtools.plugins.qexp.runtime.group_discovery.advance import initial_control_continuation
+
+    cfg = isolated_group(tmp_path, tail=0)
+    cfg = replace(cfg, runtime_root=tmp_path / "runtime")
+    assert activation.is_group_service_active(cfg.shared_root)
+    with group_writer_lock(cfg, "experiment"):
+        record = locator.publish_group_locator_locked(cfg, "experiment", "control", "task_change")
+
+    result = _advance_until_terminal(
+        cfg,
+        {"group": "experiment", "lane": "control", "generation": record["generation"]},
+        initial_control_continuation(),
+    )
+
+    assert result["state"] == "quiescent"
+    assert locator.read_group_locator(cfg.shared_root, "experiment", "control") is None

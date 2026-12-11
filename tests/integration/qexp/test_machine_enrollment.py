@@ -178,7 +178,7 @@ def test_registration_uses_the_machine_name_and_pool_inputs_are_exclusive(
     with pytest.raises(SystemExit) as rejected:
         main(_invoke(runtime_root, "project", "register", str(project), "--machine", "trainer"))
     assert rejected.value.code == 2
-    assert "qexp agent name --set-to NAME" in capsys.readouterr().err
+    assert "unrecognized arguments: --machine" in capsys.readouterr().err
     assert main(_invoke(runtime_root, "project", "register", str(project), "--format=json")) == 0
     first = _json(capsys)["projects"][0]
     assert first["machine_name"] == "g1"

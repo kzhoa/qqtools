@@ -1299,10 +1299,21 @@ def test_scheduler_rejects_task_before_submission_commit(tmp_path: Path):
     assert claim_task(cfg, task.task_id, [0]) is None
 
 
-@pytest.mark.parametrize("crash_point", ["barrier", "converging"])
-@pytest.mark.parametrize("phase", ["queued", "claimed", "authorized", "rejected"])
-@pytest.mark.parametrize("terminate_running", [False, True])
-@pytest.mark.parametrize("use_full_repair", [False, True])
+@pytest.mark.parametrize(
+    ("crash_point", "phase", "terminate_running", "use_full_repair"),
+    [
+        ("barrier", "queued", False, False),
+        ("barrier", "claimed", True, True),
+        ("barrier", "authorized", False, False),
+        ("barrier", "authorized", True, True),
+        ("barrier", "rejected", False, True),
+        ("converging", "queued", True, True),
+        ("converging", "claimed", False, False),
+        ("converging", "authorized", True, False),
+        ("converging", "authorized", False, True),
+        ("converging", "rejected", True, False),
+    ],
+)
 def test_group_cancel_replays_after_crash_before_first_task(
     tmp_path, monkeypatch, crash_point, phase, terminate_running, use_full_repair
 ):

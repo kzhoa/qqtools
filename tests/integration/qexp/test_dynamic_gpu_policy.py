@@ -236,3 +236,82 @@ def test_gpus_readonly_rejects_expected_revision(tmp_path, capsys) -> None:
     assert code == 2
     payload = json.loads(capsys.readouterr().out)
     assert payload["error"]["code"] == "invalid_argument"
+
+
+def test_nvml_dispatch_prefer_clean_and_skip_busy_with_why_reason(tmp_path, monkeypatch) -> None:
+    from qqtools.plugins.qexp import gpu_policy, init_shared_root, submit
+    from qqtools.plugins.qexp.agent import external_vram
+    from qqtools.plugins.qexp.agent.config import set_agent_config
+    from qqtools.plugins.qexp.agent.context import MachineRuntime
+    from qqtools.plugins.qexp.agent.dispatch_loop import dispatch_machine_cycle_locked
+    from qqtools.plugins.qexp.agent.project_io.controller import ProjectIOController
+    from qqtools.plugins.qexp.agent.project_io.executor import ProjectIOExecutor
+    from qqtools.plugins.qexp.agent.setup import initialize_machine, register_projects
+    from qqtools.plugins.qexp.cli.output import CliOutput, OutputKind, render
+    from qqtools.plugins.qexp.commands.summary import build_task_why
+    from qqtools.plugins.qexp.gpu_policy import GpuDiscovery, set_gpu_policy
+    from qqtools.plugins.qexp.runtime.resources.reservations import reservation_snapshot
+    from qqtools.plugins.qexp.runtime.tasks import load_task
+
+    monkeypatch.setattr(gpu_policy, "discover_gpu_inventory", lambda: GpuDiscovery((0, 1), "available", None))
+    rt_root = tmp_path / "rt"
+    runtime = MachineRuntime(rt_root)
+    initialize_machine(runtime, "g1")
+    cfg = init_shared_root(tmp_path / "proj" / ".qexp", "g1", runtime_root=rt_root)
+    register_projects(runtime, [cfg.project_root])
+    set_agent_config(runtime, external_vram_threshold_mib=1024, external_vram_policy="prefer-clean")
+
+    # GPU 0 has 4096 MiB external VRAM, GPU 1 has 100 MiB (clean under 1024 MiB threshold).
+    monkeypatch.setattr(
+        external_vram,
+        "probe_nvml_external_vram",
+        lambda gpu_ids: ("available", {gid: (4096 if gid == 0 else 100) for gid in gpu_ids}, None),
+    )
+
+    set_gpu_policy(runtime, [0, 1])
+    t1 = submit(cfg, ["sleep", "5"], name="job-prefer-clean", requested_gpus=1)
+    executor = ProjectIOExecutor(runtime)
+    executor.begin_epoch()
+    runtime.project_io_executor = executor
+    runtime.project_io_controller = ProjectIOController(runtime, executor)
+    _, bindings = runtime.load_registry()
+    runtime.authority_ready_generations = {b.project_id: b.registration_generation for b in bindings}
+    try:
+        deadline = time.monotonic() + 10.0
+        active_gpus: list[int] = []
+        while time.monotonic() < deadline:
+            dispatch_machine_cycle_locked(
+                runtime, available_gpus=[0, 1], executor=executor, supervise=False, publish_snapshots=False
+            )
+            snap = reservation_snapshot(runtime.root)
+            active_gpus = [gpu_id for rec in (*snap.active, *snap.provisional) for gpu_id in rec.get("gpu_ids", [])]
+            if active_gpus:
+                break
+            time.sleep(0.02)
+        # Prefer-clean must pick clean GPU 1 before busy GPU 0.
+        assert active_gpus == [1]
+        assert [rec.get("task_id") for rec in (*snap.active, *snap.provisional)] == [t1.task_id]
+
+        # Now flip policy to skip-busy when only GPU 0 is free and externally busy (4096 MiB >= 1024 MiB).
+        set_agent_config(runtime, external_vram_threshold_mib=1024, external_vram_policy="skip-busy")
+        t2 = submit(cfg, ["sleep", "5"], name="job-skip-busy", requested_gpus=1)
+        deadline = time.monotonic() + 10.0
+        why = build_task_why(cfg, runtime, t2.task_id)
+        holds = why.get("external_vram_holds") or []
+        while not holds and time.monotonic() < deadline:
+            dispatch_machine_cycle_locked(
+                runtime, available_gpus=[0, 1], executor=executor, supervise=False, publish_snapshots=False
+            )
+            time.sleep(0.02)
+            why = build_task_why(cfg, runtime, t2.task_id)
+            holds = why.get("external_vram_holds") or []
+        assert load_task(cfg, t2.task_id).state["projection"] == "queued"
+
+        assert holds and holds[0]["machine_name"] == "g1"
+        assert holds[0]["policy"] == "skip-busy"
+        assert 0 in holds[0]["blocked_gpu_ids"]
+        rendered_why = render(CliOutput(OutputKind.TASK_WHY, why), "human")
+        assert "VRAM Hold: machine g1 policy skip-busy" in rendered_why
+        assert "4096 MiB" in rendered_why
+    finally:
+        executor.shutdown()

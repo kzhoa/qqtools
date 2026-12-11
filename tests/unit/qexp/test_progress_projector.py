@@ -8,7 +8,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from qqtools.plugins.qexp.runtime import progress as runtime
+from qqtools.plugins.qexp.runtime import progress as progress_runtime
+from qqtools.plugins.qexp.runtime import progress_cleanup_v3 as cleanup_v3
+from qqtools.plugins.qexp.runtime import progress_v3 as runtime
 from qqtools.qexp._progress_protocol import read_advisory_snapshot, replace_advisory_snapshot
 
 
@@ -16,8 +18,10 @@ from qqtools.qexp._progress_protocol import read_advisory_snapshot, replace_advi
 def channel(tmp_path):
     cfg = SimpleNamespace(runtime_root=tmp_path / "rt", shared_root=tmp_path / "shared", machine_name="m1")
     task = SimpleNamespace(task_id="task")
-    attempt = SimpleNamespace(attempt_id="a1", attempt_number=1, authorization={"launch_id": "launch-1"})
-    path = runtime.prepare_progress_channel(cfg, task, attempt, wrapper_start_time_ticks=100)
+    attempt = SimpleNamespace(
+        task_id="task", attempt_id="a1", attempt_number=1, authorization={"launch_id": "launch-1"}
+    )
+    path = runtime.prepare_progress_v3_channel(cfg, task, attempt, wrapper_start_time_ticks=100, interval_seconds=30)
     assert path is not None
     clock = [0.0]
     flags = {"fencing_token": 1, "terminal": False, "retired": False}
@@ -31,7 +35,7 @@ def channel(tmp_path):
         return (datetime(2026, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=clock[0])).isoformat()
 
     def projector(generation="generation-1"):
-        return runtime.ProgressProjector(
+        return runtime.ProgressV3Projector(
             cfg,
             clock=lambda: clock[0],
             wall_clock=wall,
@@ -41,29 +45,42 @@ def channel(tmp_path):
 
     def send(update_id, *, stage="train", current=1, total=10, message=None):
         replace_advisory_snapshot(
-            runtime.local_progress_path(cfg.runtime_root, "a1"),
+            Path(path),
             {
-                "protocol_version": 1,
+                "protocol_version": 3,
                 "update_id": update_id,
-                "stage": stage,
-                "current": current,
-                "total": total,
-                "unit": "step",
-                "message": message,
+                "activity": {
+                    "stage": stage,
+                    "current": current,
+                    "total": total,
+                    "unit": "step",
+                    "message": message,
+                },
+                "overall": None,
+                "metrics": {},
+                "completeness": {"complete": True, "omitted_metrics": 0, "reasons": []},
             },
         )
 
-    shared = runtime.shared_progress_path(cfg.shared_root, "task", "a1")
-    return SimpleNamespace(cfg=cfg, clock=clock, flags=flags, projector=projector, send=send, shared=shared)
+    shared = runtime._shared_path(cfg, "task", "a1")
+    return SimpleNamespace(
+        cfg=cfg,
+        clock=clock,
+        flags=flags,
+        projector=projector,
+        send=send,
+        shared=shared,
+        mailbox=Path(path),
+    )
 
 
 def test_current_snapshot_and_restart_dedupe(channel):
     c = channel
     c.send("one")
-    c.projector().observe("a1")
+    c.projector()._observe("a1")
     first = read_advisory_snapshot(c.shared)
     c.clock[0] = 100
-    c.projector().observe("a1")
+    c.projector()._observe("a1")
     assert read_advisory_snapshot(c.shared) == first
     assert first["fencing_token"] == 1
     assert first["registration_generation"] == "generation-1"
@@ -74,17 +91,17 @@ def test_message_reports_without_advancing(channel):
     c = channel
     p = c.projector()
     c.send("one", message="a")
-    p.observe("a1")
+    p._observe("a1")
     first = read_advisory_snapshot(c.shared)
     c.clock[0] = p._entries["a1"]["cache_next_due"]
     c.send("two", message="b")
-    p.observe("a1")
+    p._observe("a1")
     second = read_advisory_snapshot(c.shared)
     assert second["reported_at"] != first["reported_at"]
     assert second["advanced_at"] == first["advanced_at"]
     c.clock[0] = p._entries["a1"]["cache_next_due"]
     c.send("three", current=2)
-    p.observe("a1")
+    p._observe("a1")
     assert read_advisory_snapshot(c.shared)["advanced_at"] != first["advanced_at"]
 
 
@@ -92,8 +109,10 @@ def test_shared_writes_are_coalesced_and_stage_bursts_bounded(channel, monkeypat
     c = channel
     p = c.projector()
     writes = {"cache": [], "shared": []}
-    original = runtime.replace_advisory_snapshot
-    cache = c.cfg.runtime_root / "progress-observed" / "a1.json"
+    from qqtools.plugins.qexp.runtime import progress_v2 as v2_runtime
+
+    original = v2_runtime.replace_advisory_snapshot
+    cache = c.cfg.runtime_root / "progress-v3-observed" / "a1.json"
 
     def record(path, value, **kwargs):
         if path == c.shared:
@@ -102,11 +121,11 @@ def test_shared_writes_are_coalesced_and_stage_bursts_bounded(channel, monkeypat
             writes["cache"].append(c.clock[0])
         return original(path, value, **kwargs)
 
-    monkeypatch.setattr(runtime, "replace_advisory_snapshot", record)
+    monkeypatch.setattr(v2_runtime, "replace_advisory_snapshot", record)
     for i in range(26):
         c.clock[0] = i * 4
         c.send(f"update-{i}", current=i, total=5000)
-        p.observe("a1")
+        p._observe("a1")
     for output_writes in writes.values():
         assert output_writes[0] == 0
         assert all(b - a >= 30 - 1e-9 for a, b in zip(output_writes, output_writes[1:]))
@@ -114,7 +133,7 @@ def test_shared_writes_are_coalesced_and_stage_bursts_bounded(channel, monkeypat
     for i in range(1, 101):
         c.clock[0] = 100 + i / 20
         c.send(f"stage-{i}", stage=f"stage-{i}")
-        p.observe("a1")
+        p._observe("a1")
     assert writes == {"cache": [], "shared": []}
 
 
@@ -122,25 +141,27 @@ def test_stage_change_waits_for_configured_interval(channel):
     c = channel
     p = c.projector()
     c.send("one")
-    p.observe("a1")
+    p._observe("a1")
     c.clock[0] = 1
     c.send("two", stage="validation", current=None, total=None)
-    p.observe("a1")
-    assert read_advisory_snapshot(c.shared)["progress"]["stage"] == "train"
+    p._observe("a1")
+    assert read_advisory_snapshot(c.shared)["progress"]["activity"]["stage"] == "train"
     c.clock[0] = p._entries["a1"]["cache_next_due"]
-    p.observe("a1")
-    assert read_advisory_snapshot(c.shared)["progress"]["stage"] == "validation"
+    p._observe("a1")
+    assert read_advisory_snapshot(c.shared)["progress"]["activity"]["stage"] == "validation"
 
 
 def test_slow_cache_and_shared_writes_preserve_phase_and_minimum_spacing(channel, monkeypatch):
+    from qqtools.plugins.qexp.runtime import progress_v2 as v2_runtime
+
     c = channel
     p = c.projector()
     c.send("one")
-    p.observe("a1")
+    p._observe("a1")
     c.send("two", current=2)
     c.clock[0] = p._entries["a1"]["cache_next_due"]
-    cache = c.cfg.runtime_root / "progress-observed" / "a1.json"
-    original = runtime.replace_advisory_snapshot
+    cache = c.cfg.runtime_root / "progress-v3-observed" / "a1.json"
+    original = v2_runtime.replace_advisory_snapshot
     completed = {}
 
     def slow(path, value, **kwargs):
@@ -152,42 +173,25 @@ def test_slow_cache_and_shared_writes_preserve_phase_and_minimum_spacing(channel
             completed["shared"] = c.clock[0]
         return original(path, value, **kwargs)
 
-    monkeypatch.setattr(runtime, "replace_advisory_snapshot", slow)
-    p.observe("a1")
+    monkeypatch.setattr(v2_runtime, "replace_advisory_snapshot", slow)
+    p._observe("a1")
 
     state = p._entries["a1"]
     assert state["cache_next_due"] >= completed["cache"] + 30
     assert state["shared_next_due"] >= completed["shared"] + 30
 
 
-def test_context_without_policy_fields_keeps_legacy_stage_acceleration(channel):
-    c = channel
-    context = c.cfg.runtime_root / "progress-contexts" / "a1.json"
-    value = read_advisory_snapshot(context)
-    value.pop("reporting_policy_version")
-    value.pop("interval_seconds")
-    replace_advisory_snapshot(context, value)
-
-    p = c.projector()
-    c.send("one")
-    p.observe("a1")
-    c.clock[0] = 1
-    c.send("two", stage="validation", current=None, total=None)
-    p.observe("a1")
-    assert read_advisory_snapshot(c.shared)["progress"]["stage"] == "validation"
-
-
 def test_fencing_recovery_preserves_freshness(channel):
     c = channel
     c.send("one")
-    c.projector().observe("a1")
+    c.projector()._observe("a1")
     first = read_advisory_snapshot(c.shared)
     c.clock[0] = 100
     c.flags["fencing_token"] = 2
     restarted = c.projector()
-    restarted.observe("a1")
+    restarted._observe("a1")
     c.clock[0] = restarted._entries["a1"]["shared_next_due"]
-    restarted.observe("a1")
+    restarted._observe("a1")
     second = read_advisory_snapshot(c.shared)
     assert second["fencing_token"] == 2
     assert second["reported_at"] == first["reported_at"]
@@ -198,14 +202,14 @@ def test_fencing_recovery_preserves_freshness(channel):
 def test_registration_generation_fences_old_projection_without_fabricating_freshness(channel):
     c = channel
     c.send("one")
-    c.projector("generation-1").observe("a1")
+    c.projector("generation-1")._observe("a1")
     first = read_advisory_snapshot(c.shared)
     assert first["registration_generation"] == "generation-1"
     c.clock[0] = 10
     restarted = c.projector("generation-2")
-    restarted.observe("a1")
+    restarted._observe("a1")
     c.clock[0] = restarted._entries["a1"]["shared_next_due"]
-    restarted.observe("a1")
+    restarted._observe("a1")
     second = read_advisory_snapshot(c.shared)
     assert second["registration_generation"] == "generation-2"
     assert second["reported_at"] == first["reported_at"]
@@ -217,14 +221,14 @@ def test_superseded_attempt_does_not_publish(channel):
     c = channel
     p = c.projector()
     c.send("one")
-    p.observe("a1")
+    p._observe("a1")
     first = read_advisory_snapshot(c.shared)
     c.flags["retired"] = True
     c.clock[0] = 10
     c.send("old-writer", current=9)
-    p.observe("a1")
+    p._observe("a1")
     assert read_advisory_snapshot(c.shared) == first
-    assert not (c.cfg.runtime_root / "progress-contexts" / "a1.json").exists()
+    assert not (c.cfg.runtime_root / "progress-v3-contexts" / "a1.json").exists()
 
 
 def test_fast_terminal_keeps_final_snapshot_without_process_records(channel):
@@ -232,48 +236,52 @@ def test_fast_terminal_keeps_final_snapshot_without_process_records(channel):
     c.send("one", current=10)
     c.flags["terminal"] = True
     c.projector().tick()
-    assert read_advisory_snapshot(c.shared)["progress"]["current"] == 10
-    for name in runtime._LOCAL_DIRS:
+    assert read_advisory_snapshot(c.shared)["progress"]["activity"]["current"] == 10
+    for name in ("progress", "progress-v3-contexts", "progress-v3-observed"):
         assert list((c.cfg.runtime_root / name).iterdir()) == []
 
 
 def test_unintegrated_terminal_has_no_fabricated_progress(channel):
     c = channel
     c.flags["terminal"] = True
-    c.projector().observe("a1")
+    c.projector()._observe("a1")
     assert not c.shared.exists()
 
 
 def test_projection_failure_recovers_latest_state(channel, monkeypatch):
+    from qqtools.plugins.qexp.runtime import progress_v2 as v2_runtime
+
     c = channel
     p = c.projector()
     c.send("one")
-    p.observe("a1")
-    original = runtime.replace_advisory_snapshot
+    p._observe("a1")
+    original = v2_runtime.replace_advisory_snapshot
 
     def fail_shared(path, *args, **kwargs):
         if path == c.shared:
             raise OSError("shared filesystem unavailable")
         return original(path, *args, **kwargs)
 
-    monkeypatch.setattr(runtime, "replace_advisory_snapshot", fail_shared)
+    monkeypatch.setattr(v2_runtime, "replace_advisory_snapshot", fail_shared)
     c.clock[0] = p._entries["a1"]["cache_next_due"]
     c.send("two", current=2)
-    p.observe("a1")
-    assert read_advisory_snapshot(c.shared)["progress"]["current"] == 1
-    monkeypatch.setattr(runtime, "replace_advisory_snapshot", original)
+    p._observe("a1")
+    assert read_advisory_snapshot(c.shared)["progress"]["activity"]["current"] == 1
+    monkeypatch.setattr(v2_runtime, "replace_advisory_snapshot", original)
     c.clock[0] = p._entries["a1"]["shared_next_due"]
-    p.observe("a1")
-    assert read_advisory_snapshot(c.shared)["progress"]["current"] == 2
+    p._observe("a1")
+    assert read_advisory_snapshot(c.shared)["progress"]["activity"]["current"] == 2
 
 
 def test_terminal_cache_and_shared_failures_retry_without_publishing_uncheckpointed_time(channel, monkeypatch):
+    from qqtools.plugins.qexp.runtime import progress_v2 as v2_runtime
+
     c = channel
     p = c.projector()
     c.send("final", current=10)
     c.flags["terminal"] = True
-    cache = c.cfg.runtime_root / "progress-observed" / "a1.json"
-    original = runtime.replace_advisory_snapshot
+    cache = c.cfg.runtime_root / "progress-v3-observed" / "a1.json"
+    original = v2_runtime.replace_advisory_snapshot
     failures = {cache: 1, c.shared: 1}
 
     def fail_once(path, value, **kwargs):
@@ -282,52 +290,50 @@ def test_terminal_cache_and_shared_failures_retry_without_publishing_uncheckpoin
             raise OSError("temporary")
         return original(path, value, **kwargs)
 
-    monkeypatch.setattr(runtime, "replace_advisory_snapshot", fail_once)
-    p.observe("a1")
+    monkeypatch.setattr(v2_runtime, "replace_advisory_snapshot", fail_once)
+    p._observe("a1")
     assert not c.shared.exists()
-    p.observe("a1")
+    p._observe("a1")
     assert cache.exists()
     assert not c.shared.exists()
-    p.observe("a1")
-    assert read_advisory_snapshot(c.shared)["progress"]["current"] == 10
-    assert not (c.cfg.runtime_root / "progress-contexts" / "a1.json").exists()
+    p._observe("a1")
+    assert read_advisory_snapshot(c.shared)["progress"]["activity"]["current"] == 10
+    assert not (c.cfg.runtime_root / "progress-v3-contexts" / "a1.json").exists()
 
 
 def test_bad_payload_preserves_last_good_value_and_bounded_diagnostic(channel):
     c = channel
     p = c.projector()
     c.send("one")
-    p.observe("a1")
+    p._observe("a1")
     first = read_advisory_snapshot(c.shared)
-    path = runtime.local_progress_path(c.cfg.runtime_root, "a1")
-    path.write_bytes(b"x" * 10000)
+    c.mailbox.write_bytes(b"x" * 10000)
     for _ in range(100):
-        p.observe("a1")
+        p._observe("a1")
     assert read_advisory_snapshot(c.shared) == first
-    assert len(list((c.cfg.runtime_root / "progress-diagnostics").iterdir())) == 1
 
 
 def test_cleanup_and_no_recreation(channel):
     c = channel
     c.send("one")
     p = c.projector()
-    p.observe("a1")
-    runtime.cleanup_local_progress(c.cfg, "task", {"a1"})
-    runtime.cleanup_shared_progress(c.cfg, "task")
+    p._observe("a1")
+    cleanup_v3.cleanup_local_progress_v3(c.cfg, "task", {"a1"})
+    cleanup_v3.cleanup_shared_progress_v3(c.cfg, "task")
     p.tick()
     assert not c.shared.parent.exists()
-    assert not runtime.local_progress_path(c.cfg.runtime_root, "a1").parent.exists()
+    assert not c.mailbox.exists()
     with pytest.raises(FileNotFoundError):
+        c.mailbox.parent.rmdir()
         replace_advisory_snapshot(
-            runtime.local_progress_path(c.cfg.runtime_root, "a1"),
+            c.mailbox,
             {
-                "protocol_version": 1,
+                "protocol_version": 3,
                 "update_id": "late",
-                "stage": "train",
-                "current": 2,
-                "total": 10,
-                "unit": "step",
-                "message": None,
+                "activity": {"stage": "train", "current": 2, "total": 10, "unit": "step", "message": None},
+                "overall": None,
+                "metrics": {},
+                "completeness": {"complete": True, "omitted_metrics": 0, "reasons": []},
             },
         )
 
@@ -335,7 +341,7 @@ def test_cleanup_and_no_recreation(channel):
 def test_local_cleanup_io_failure_is_advisory(channel, monkeypatch):
     c = channel
     c.send("one")
-    context = c.cfg.runtime_root / "progress-contexts" / "a1.json"
+    context = c.cfg.runtime_root / "progress-v3-contexts" / "a1.json"
     original_unlink = Path.unlink
 
     def fail_context(self, *args, **kwargs):
@@ -344,22 +350,24 @@ def test_local_cleanup_io_failure_is_advisory(channel, monkeypatch):
         return original_unlink(self, *args, **kwargs)
 
     monkeypatch.setattr(Path, "unlink", fail_context)
-    assert isinstance(runtime.cleanup_local_progress(c.cfg, "task", {"a1"}), list)
+    assert isinstance(cleanup_v3.cleanup_local_progress_v3(c.cfg, "task", {"a1"}), list)
 
 
 def test_shared_cleanup_lock_failure_is_advisory(channel, monkeypatch):
     def fail_lock(*args, **kwargs):
         raise OSError("shared filesystem unavailable")
 
-    monkeypatch.setattr(runtime, "exclusive", fail_lock)
-    assert runtime.cleanup_shared_progress(channel.cfg, "task") == []
+    monkeypatch.setattr(cleanup_v3, "exclusive", fail_lock)
+    assert cleanup_v3.cleanup_shared_progress_v3(channel.cfg, "task") == []
 
 
 def test_shared_cleanup_waits_for_projection_and_wins(channel, monkeypatch):
+    from qqtools.plugins.qexp.runtime import progress_v2 as v2_runtime
+
     c = channel
     c.send("one")
     p = c.projector()
-    original = runtime.replace_advisory_snapshot
+    original = v2_runtime.replace_advisory_snapshot
     entered, release, cleaned = threading.Event(), threading.Event(), threading.Event()
 
     def blocked(path, value, **kwargs):
@@ -368,14 +376,14 @@ def test_shared_cleanup_waits_for_projection_and_wins(channel, monkeypatch):
             release.wait(2)
         return original(path, value, **kwargs)
 
-    monkeypatch.setattr(runtime, "replace_advisory_snapshot", blocked)
-    publisher = threading.Thread(target=p.observe, args=("a1",))
+    monkeypatch.setattr(v2_runtime, "replace_advisory_snapshot", blocked)
+    publisher = threading.Thread(target=p._observe, args=("a1",))
     publisher.start()
     assert entered.wait(1)
     c.flags["retired"] = True
 
     def clean():
-        runtime.cleanup_shared_progress(c.cfg, "task")
+        cleanup_v3.cleanup_shared_progress_v3(c.cfg, "task")
         cleaned.set()
 
     cleaner = threading.Thread(target=clean)
@@ -387,24 +395,26 @@ def test_shared_cleanup_waits_for_projection_and_wins(channel, monkeypatch):
     cleaner.join(2)
     assert cleaned.is_set()
     assert not c.shared.parent.exists()
-    p.observe("a1")
+    p._observe("a1")
     assert not c.shared.parent.exists()
 
 
 def test_cleanup_race_cannot_resurrect_local_observation(channel, monkeypatch):
+    from qqtools.plugins.qexp.runtime import progress_v2 as v2_runtime
+
     c = channel
     c.send("one")
-    original = runtime.replace_advisory_snapshot
-    observed = c.cfg.runtime_root / "progress-observed" / "a1.json"
-    context = c.cfg.runtime_root / "progress-contexts" / "a1.json"
+    original = v2_runtime.replace_advisory_snapshot
+    observed = c.cfg.runtime_root / "progress-v3-observed" / "a1.json"
+    context = c.cfg.runtime_root / "progress-v3-contexts" / "a1.json"
 
     def racing_write(path, value, **kwargs):
         if path == observed:
             context.unlink()
         return original(path, value, **kwargs)
 
-    monkeypatch.setattr(runtime, "replace_advisory_snapshot", racing_write)
-    c.projector().observe("a1")
+    monkeypatch.setattr(v2_runtime, "replace_advisory_snapshot", racing_write)
+    c.projector()._observe("a1")
     assert not observed.exists()
     assert not c.shared.exists()
 
@@ -413,14 +423,14 @@ def test_cleanup_race_cannot_resurrect_local_observation(channel, monkeypatch):
 def test_corrupt_restore_does_not_prevent_new_report(channel, field, value):
     c = channel
     c.send("one")
-    c.projector().observe("a1")
-    local = c.cfg.runtime_root / "progress-observed" / "a1.json"
+    c.projector()._observe("a1")
+    local = c.cfg.runtime_root / "progress-v3-observed" / "a1.json"
     bad = read_advisory_snapshot(local)
     bad[field] = value
     replace_advisory_snapshot(local, bad)
     restarted = c.projector()
-    restarted.observe("a1")
+    restarted._observe("a1")
     c.clock[0] = restarted._entries["a1"]["cache_next_due"]
     c.send("two", current=2)
-    restarted.observe("a1")
-    assert read_advisory_snapshot(c.shared)["progress"]["current"] == 2
+    restarted._observe("a1")
+    assert read_advisory_snapshot(c.shared)["progress"]["activity"]["current"] == 2

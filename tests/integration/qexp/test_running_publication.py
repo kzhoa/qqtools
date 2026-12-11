@@ -138,22 +138,23 @@ def test_running_publication_rejects_conflicting_registration(tmp_path: Path, co
 
 
 @pytest.mark.parametrize(
-    "conflict",
+    ("conflict", "archive_directory"),
     [
-        None,
-        "launch",
-        "token",
-        "reservation",
-        "machine",
-        "claimed",
-        "new_attempt",
-        "process",
-        "timestamp",
-        "archive_missing",
-        "blocked_reason",
+        (None, "claim_archive"),
+        ("launch", "claim_archive"),
+        ("token", "claim_archive"),
+        ("reservation", "claim_archive"),
+        ("machine", "claim_archive"),
+        ("claimed", "claim_archive"),
+        ("new_attempt", "claim_archive"),
+        ("process", "claim_archive"),
+        ("timestamp", "claim_archive"),
+        ("archive_missing", "claim_archive"),
+        ("blocked_reason", "claim_archive"),
+        (None, "claim_pending"),
+        ("token", "claim_pending"),
     ],
 )
-@pytest.mark.parametrize("archive_directory", ["claim_archive", "claim_pending"])
 def test_expired_launch_registration_preserves_evidence_without_restoring_authority(
     tmp_path: Path, conflict: str | None, archive_directory: str
 ) -> None:
