@@ -14,7 +14,7 @@ from types import MappingProxyType
 from typing import Any, Literal, Mapping
 
 ProjectSource = Literal["cli", "environment", "manifest_ancestor", "cwd_ancestor", "saved"]
-GroupSource = Literal["cli", "manifest", "none", None]
+GroupSource = Literal["cli", "manifest", "inherited", "none", None]
 SubmissionMode = Literal["command", "file"]
 SubmissionOutcome = Literal["committed", "rejected", "pending", "unknown", "preview"]
 
@@ -112,7 +112,7 @@ class SubmissionRequest:
             raise ValueError("--quiet cannot be combined with --format json.")
         if self.quiet and self.dry_run:
             raise ValueError("--quiet cannot be combined with --dry-run.")
-        if self.group_source not in {"cli", "manifest", "none", None}:
+        if self.group_source not in {"cli", "manifest", "inherited", "none", None}:
             raise ValueError(f"invalid submission group source {self.group_source!r}.")
         if len(self.field_sources) == 0:
             object.__setattr__(self, "field_sources", tuple({} for _ in self.specs))

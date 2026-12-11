@@ -462,6 +462,124 @@ def _add_run_parser(commands: argparse._SubParsersAction) -> None:
     )
 
 
+def _add_clone_parser(commands: argparse._SubParsersAction) -> None:
+    clone_parser = commands.add_parser(
+        "clone",
+        help="Clone an existing Task into a new Task with optional overrides.",
+        description=(
+            "Fork an existing Task into a new Task with inherited defaults and overrides.\n"
+            "Does not modify the source Task; pass -- NEW_COMMAND... to override command."
+        ),
+    )
+    clone_parser.add_argument(
+        "target",
+        metavar="TARGET",
+        help="Source Task ID, proven-unique prefix, or @last.",
+    )
+    clone_basic = clone_parser.add_argument_group("Basic Options")
+    clone_basic.add_argument(
+        "-p", "--project", dest="project", default=argparse.SUPPRESS, help="Project directory or .qexp root."
+    )
+    clone_basic.add_argument(
+        "--name",
+        default=None,
+        help="Human-readable Task name (inherits source Task name if omitted).",
+    )
+    clone_basic.add_argument(
+        "-e",
+        "--env",
+        dest="env_assignments",
+        action="append",
+        default=None,
+        metavar="KEY=VALUE",
+        help="Set or override an environment variable for the cloned Task (repeatable).",
+    )
+    clone_basic.add_argument(
+        "--unset-env",
+        dest="unset_env",
+        action="append",
+        default=None,
+        metavar="KEY",
+        help="Remove an inherited environment variable (repeatable).",
+    )
+    clone_group_sel = clone_basic.add_mutually_exclusive_group()
+    clone_group_sel.add_argument(
+        "--group", default=None, help="Group name to attach the cloned Task to (inherits source Group if omitted)."
+    )
+    clone_group_sel.add_argument(
+        "--no-group", action="store_true", help="Detach the cloned Task from the source Task's Group."
+    )
+    clone_basic.add_argument("--workers", default=None, help="Group Worker Set (<m1,m2> or @all).")
+    clone_basic.add_argument("--gpus", type=int, default=None, help="Number of GPUs requested for the cloned Task.")
+    clone_basic.add_argument("--cpus", type=int, default=None, help="Number of CPU slots requested.")
+    clone_basic.add_argument("--cpu", action="store_true", help="Run on the CPU lane with 1 CPU slot and 0 GPUs.")
+    clone_basic.add_argument(
+        "--depends-on",
+        action="append",
+        default=None,
+        metavar="TARGET",
+        help="Upstream dependency (@last, full Task ID, or unique prefix; repeatable; source dependencies are not copied).",
+    )
+    clone_basic.add_argument("--cwd", default=None, help="Working directory for the cloned Task.")
+    clone_basic.add_argument("--dry-run", action="store_true", help="Validate and preview clone without writing.")
+    clone_basic.add_argument("-q", "--quiet", action="store_true", help="Print only committed Task ID to stdout.")
+
+    clone_advanced = clone_parser.add_argument_group("Advanced Options")
+    clone_advanced.add_argument("--home-machine", default=None, help="Target home machine name for scheduling.")
+    clone_advanced.add_argument(
+        "--sharing",
+        choices=("private", "spillover"),
+        default=None,
+        help="Placement sharing mode (private or spillover).",
+    )
+    clone_advanced.add_argument(
+        "--offer-after",
+        dest="offer_after_seconds",
+        type=_duration_seconds,
+        default=None,
+        help="Delay before offering spillover work.",
+    )
+    clone_advanced.add_argument(
+        "--idempotency-key", metavar="KEY", help="Client key to deduplicate retried submissions."
+    )
+    clone_advanced.add_argument("--no-activate", action="store_true", help="Submit without activating the local agent.")
+    clone_advanced.add_argument(
+        "--no-input", action="store_true", default=argparse.SUPPRESS, help="Disable interactive TTY bootstrap prompts."
+    )
+    clone_prog = clone_advanced.add_mutually_exclusive_group()
+    clone_prog.add_argument(
+        "--live-progress", dest="live_progress_override", action="store_true", help="Enable live progress."
+    )
+    clone_prog.add_argument(
+        "--no-live-progress", dest="live_progress_override", action="store_false", help="Disable live progress."
+    )
+    clone_parser.set_defaults(live_progress_override=None)
+    clone_env_inherit = clone_advanced.add_mutually_exclusive_group()
+    clone_env_inherit.add_argument(
+        "--no-inherit-env",
+        dest="inherit_env",
+        action="store_const",
+        const="none",
+        help="Do not inherit curated submission shell variables.",
+    )
+    clone_env_inherit.add_argument(
+        "--inherit-local-env",
+        dest="inherit_env",
+        action="store_const",
+        const="local",
+        help="Apply curated local toolchain variables on remote hosts.",
+    )
+    clone_parser.set_defaults(inherit_env=None, argv=[])
+    _add_output_format(clone_parser)
+    bind_command(
+        clone_parser,
+        handler="porcelain_clone",
+        context=ContextKind.PROJECT_WRITE,
+        modes={OutputMode.FINITE, OutputMode.RAW},
+        output_kinds=OutputKind.SUBMISSION,
+    )
+
+
 def _add_logs_parser(commands: argparse._SubParsersAction) -> None:
     logs_parser = commands.add_parser("logs", help="View or stream logs for @last or a target Task.")
     logs_parser.add_argument(
@@ -1760,6 +1878,7 @@ _COMMAND_BUILDERS = {
     "ps": _add_ps_parser,
     "history": _add_history_parser,
     "run": _add_run_parser,
+    "clone": _add_clone_parser,
     "logs": _add_logs_parser,
     "show": _add_show_parser,
     "why": _add_why_parser,

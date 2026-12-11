@@ -126,7 +126,10 @@ cancellation history and are ineligible for same-Task retry.
 
 `qexp retry TASK_ID --project PATH --format json` rejects cancelled Tasks
 without rewriting Task or Attempt history or allocating a successor. Its finite
-error names the Task and blocking Attempt and includes a `show` next action.
+error names the Task and blocking Attempt and includes a `show` next action
+(and adds `qexp clone <task_id>` remediation only when `reason` is
+`retry_not_eligible` or `unsupported_evidence`, never when unresolved
+recovery/cleanup or conflicting evidence blocks cloning).
 `unsupported_evidence` identifies retained agent termination with missing historical
 intent proof; `retry_not_eligible` identifies other cancelled execution;
 `termination_recovery_pending` identifies unresolved ownership or missing terminal
@@ -1700,7 +1703,7 @@ Human output is the default. `--format json` returns the submission schema versi
 pending, unknown, and preview results never present provisional IDs as committed output.
 
 `project` is null before resolution or contains canonical Project `path` and its resolution
-`source`. `group` always contains nullable `name`, `source`, and committed-only `disposition`.
+`source`. `group` always contains nullable `name`, `source` (`"cli"`, `"manifest"`, `"inherited"`, `"none"`, or `null`), and committed-only `disposition`.
 `operation` is null before durable identification or contains `id` and nullable verified `state`.
 `task_ids` contains committed IDs in input order only for `committed`; `preview` is non-null only
 for successful preview; and `error` is null on success or contains stable `code` and `message`, plus
@@ -1735,6 +1738,7 @@ Required meanings:
 
 - `qexp run`: create one new logical Task
 - `qexp run -f` (`--file`): create several logical Tasks through the same `TaskSpec` contract
+- `qexp clone`: fork any committed existing Task into a new logical Task with optional overrides without mutating the source Task or its Attempt history
 - `qexp retry`: queue the next Attempt under one existing Task
 - `qexp cancel`: cancel one Task's current queued or active work
 - `qexp group retry`: retry Tasks whose current Attempt is failed
@@ -2420,6 +2424,7 @@ not make them general execution objects.
 - `qexp project enable | disable | remove <project-id-or-root>`
 - `qexp use --project PATH | --show | --clear`
 - `qexp run [--file MANIFEST | [--] COMMAND...]`
+- `qexp clone <TARGET> [OPTIONS] [-- NEW_COMMAND...]`
 - `qexp project status`
 - `qexp machine list | show NAME`
 - `qexp project config show [SECTION]`
@@ -2761,7 +2766,10 @@ validation-failed and admission-blocked states retain precedence and next action
       or manual `qexp task availability set TASK_ID --offer-now`.
 - [ ] `--group` overrides manifest `group.name`; omission of both permits ungrouped private work.
 - [ ] Submission never implicitly adds its origin machine to a Group Worker Set; `qexp run --workers`
-      rejects mismatched Worker Sets on existing Groups and enforces `private` for ungrouped Tasks.
+      rejects mismatched Worker Sets on existing Groups and enforces `private` for ungrouped Tasks,
+      while `qexp clone --workers` explicitly appends declared active/new workers to an existing
+      Group without removing or replacing existing members (and rejects listed `draining`/`removing`
+      workers).
 - [ ] `group create --workers` uses an exact explicit Worker Set and defaults to `{current}` only
       when the option is omitted.
 - [ ] Both submission input modes may transactionally create a missing named Group without exposing
@@ -3064,15 +3072,29 @@ rebind, resume, confirmation and agent startup commands.
 Surface rules, target/option grammar, and human-output contracts
 are governed by [`qexp_cli_design.md`](qexp_cli_design.md).
 
-`qexp` exposes one canonical command tree organized into Everyday commands (`ps`, `history`, `run`, `show`, `why`, `logs`, `cancel`, `retry`, `wait`, `gpus`, `cpus`, `notify`, `use`, `up`, `down`, `doctor`), Management resources (`project`, `agent`, `task`, `group`, `machine`), and single-word `admin` diagnostics/recovery commands (`check`, `repair`, `clean`, `binding`, `ready`, `operation`, `log`, `attempts`, `retire`, `rebind`, `unstick`, `upgrade`, `migrate`). Bare `qexp` prints grouped help split across Everyday, Management, and Admin & Recovery commands without side effects. Common aliases are command-local: `--json` is equivalent to `--format json`, `-p` aliases `--project`, `-q` aliases `--quiet` where submission or `retry` supports quiet IDs, `-y` aliases `--yes` on confirming mutations and initialization, and `-w` aliases `--watch` on `ps` and `show`. Raw/continuous commands (`logs`, `show --watch`, `ps --watch`, `agent run`) reject both `--format` and `--json` before performing domain work, while redirected log output preserves application bytes verbatim including non-UTF-8 sequences.
+`qexp` exposes one canonical command tree organized into Everyday commands (`ps`, `history`, `run`, `clone`, `show`, `why`, `logs`, `cancel`, `retry`, `wait`, `gpus`, `cpus`, `notify`, `use`, `up`, `down`, `doctor`), Management resources (`project`, `agent`, `task`, `group`, `machine`), and single-word `admin` diagnostics/recovery commands (`check`, `repair`, `clean`, `binding`, `ready`, `operation`, `log`, `attempts`, `retire`, `rebind`, `unstick`, `upgrade`, `migrate`). Bare `qexp` prints grouped help split across Everyday, Management, and Admin & Recovery commands without side effects. Common aliases are command-local: `--json` is equivalent to `--format json`, `-p` aliases `--project`, `-q` aliases `--quiet` where submission or `retry` supports quiet IDs, `-y` aliases `--yes` on confirming mutations and initialization, and `-w` aliases `--watch` on `ps` and `show`. Raw/continuous commands (`logs`, `show --watch`, `ps --watch`, `agent run`) reject both `--format` and `--json` before performing domain work, while redirected log output preserves application bytes verbatim including non-UTF-8 sequences.
 
-After a freshly committed `run` (never on `--dry-run`, failed
+After a freshly committed `run` or `clone` (never on `--dry-run`, failed
 submissions, or idempotent key replays), `qexp` serializes and atomically records
 a machine-local `@last` pointer keyed by `(MachineRuntime, project_id)` to the
 committed `task_id` (the last Task in input order for manifest batches). A local
 pointer write error warns on stderr without failing or un-committing the
 submission; resolving a missing or cleaned `@last` Task fails with
 `target_unavailable` (exit 1).
+
+`qexp clone <TARGET>` follows mutating single-target resolution (full Task ID,
+proven-unique prefix, or `@last`, rejecting names, globs, and phase handles
+with exit 2), fails closed on uncommitted or cleanup-blocked tasks or missing/corrupt
+`SubmissionOperation` metadata (exit 1), inherits task-level `spec`, `name`,
+`group`, `sharing`, `live_progress`, and task-layer `env`/`inherit_mode` while
+resampling submit-side runtime capture and omitting source `depends_on_task_ids`
+by default, supports GPU↔CPU lane switching via `--gpus` / `--cpus` / `--cpu`,
+sanitizes inherited placement on `--no-group` / `--sharing` / `--group` /
+cross-machine home changes, appends missing active/new workers to an existing
+Group under `--workers` without removing or replacing existing members (rejecting
+listed `draining`/`removing` workers, whereas `qexp run --workers` keeps exact-match
+semantics), and emits `OutputKind.SUBMISSION` (`schema_version: 1`,
+`mode: "command"`) with `env` values strictly redacted to `env_keys`.
 
 Task-scoped Attempt inspection (`qexp admin attempts TASK_ID`, `qexp admin attempts
 TASK_ID NUMBER`) performs bounded numeric paging and direct O(1) lookup of
@@ -3098,8 +3120,8 @@ Passing `--details` on finite human observations (`show`, `ps`, `why`, `project 
 diagnostic evidence and copyable follow-up commands while emitting
 identical finite JSON to non-`--details` calls. Target resolution distinguishes
 read-only lookups (interactive TTY numbered picker for `logs`, `show`, `why`,
-`wait`) from mutations (`cancel`, `retry`, which accept exact full ID, `@last`,
-or a proven-unique ID prefix; phase handles are available for their bulk selections)
+`wait`) from mutations (`clone`, `cancel`, `retry`, which accept exact full ID, `@last`,
+or a proven-unique ID prefix; phase handles are available for bulk `cancel`/`retry` selections)
 and rejects names, substrings, globs, or incomplete/ambiguous lookups with exit 2,
 even on TTY.
 Guarded mutations freeze full IDs,

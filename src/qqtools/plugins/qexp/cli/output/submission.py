@@ -163,6 +163,14 @@ def _render_submission(result: Mapping[str, Any], presentation: Mapping[str, obj
             res = f"{cpus} CPU" if (cpus and not gpus) else f"{gpus or 0} GPU"
             home = _value(task.get("home_machine"))
             lines.append(f"  {index}. {style_bold(_value(task.get('name')), color=color)}  ({res} · home {home})")
+            cloned_from = presentation.get("cloned_from")
+            if isinstance(cloned_from, str) and cloned_from:
+                lines.append(f"     {style_dim('cloned from:', color=color)} {encode_display_text(cloned_from)}")
+                overrides_summary = presentation.get("clone_overrides")
+                if isinstance(overrides_summary, str) and overrides_summary:
+                    lines.append(
+                        f"     {style_dim('overrides:', color=color)} {encode_display_text(overrides_summary)}"
+                    )
             lines.append(f"     {style_dim('cmd:', color=color)} {command_text}")
             lines.append(f"     {style_dim('cwd:', color=color)} {_value(task.get('working_directory'))}")
             if task.get("env_keys"):
@@ -181,6 +189,10 @@ def _render_submission(result: Mapping[str, Any], presentation: Mapping[str, obj
         if gaps:
             lines.append(
                 "  Restore the home machine's Project registration or use --home-machine current before submitting."
+            )
+        if presentation.get("cloned_from") and presentation.get("dry_run_group_paused") and group_name:
+            lines.append(
+                encode_display_text(f"Note: Group '{group_name}' is paused (task will stay queued until resumed).")
             )
         return "\n".join(lines)
     if outcome == "committed":
@@ -201,8 +213,15 @@ def _render_submission(result: Mapping[str, Any], presentation: Mapping[str, obj
             name = _value(task.get("name")) if isinstance(task, Mapping) else tid
             res_text = _value(presentation.get("resource_summary"))
             machine = _value(presentation.get("machine_name"))
-            submitted_label = style_text("Submitted", GREEN, color=color)
-            lines = [f"{submitted_label} {encode_display_text(f'{tid} ({name}) · {res_text} · {machine}')}"]
+            cloned_from = presentation.get("cloned_from")
+            if isinstance(cloned_from, str) and cloned_from:
+                cloned_label = style_text("Cloned", GREEN, color=color)
+                lines = [
+                    f"{cloned_label} {encode_display_text(f'{cloned_from} -> {tid} ({name}) · {res_text} · {machine}')}"
+                ]
+            else:
+                submitted_label = style_text("Submitted", GREEN, color=color)
+                lines = [f"{submitted_label} {encode_display_text(f'{tid} ({name}) · {res_text} · {machine}')}"]
             if presentation.get("pointer_warning"):
                 lines.append(style_warning(str(presentation["pointer_warning"]), color=color))
             home_blocked = next(
@@ -213,9 +232,25 @@ def _render_submission(result: Mapping[str, Any], presentation: Mapping[str, obj
                 ),
                 None,
             )
+            group_paused = (
+                next(
+                    (
+                        scheduling
+                        for scheduling in result.get("scheduling_readiness", ())
+                        if scheduling.get("task_id") == tid and scheduling.get("reason") == "group_dispatch_paused"
+                    ),
+                    None,
+                )
+                if cloned_from
+                else None
+            )
             if home_blocked is not None:
                 lines.append(style_warning(encode_display_text(f"Warning: {home_blocked['message']}"), color=color))
                 lines.append(style_dim(encode_display_text(f"  {home_blocked['next_action']}"), color=color))
+            if group_paused is not None and group_name:
+                lines.append(
+                    encode_display_text(f"Note: Group '{group_name}' is paused (task will stay queued until resumed).")
+                )
             if activation_outcome == "failed":
                 reason = encode_display_text(str(error.get("message") or "agent failed to start")).rstrip(".")
                 lines.append(
@@ -238,13 +273,17 @@ def _render_submission(result: Mapping[str, Any], presentation: Mapping[str, obj
                 show = format_action((*prefix, *task_action("show", tid)), presentation, project=project_path)
                 lines.extend((style_dim(f"Next: {start}", color=color), style_dim(f"Next: {show}", color=color)))
             else:
+                if home_blocked is not None:
+                    next_candidates: list[tuple[str, ...]] = [task_action("show", tid)]
+                elif group_paused is not None and group_name:
+                    next_candidates = [("group", "resume", str(group_name)), ("ps",)]
+                else:
+                    next_candidates = [task_action("logs", tid, "-f"), ("ps",)]
                 lines.append(
                     style_dim(
                         format_next(
-                            [task_action("show", tid)]
-                            if home_blocked is not None
-                            else [task_action("logs", tid, "-f"), ("ps",)],
-                            current=("run",),
+                            next_candidates,
+                            current=("clone",) if cloned_from else ("run",),
                             presentation=presentation,
                             project=project_path,
                         ),
@@ -428,7 +467,7 @@ def _validate_submission(result: Any) -> None:
         raise ValueError("submission payload.group fields are invalid")
     if group["name"] is not None and not isinstance(group["name"], str):
         raise ValueError("submission payload.group.name must be a string or null")
-    if group["source"] not in {"cli", "manifest", "none", None}:
+    if group["source"] not in {"cli", "manifest", "inherited", "none", None}:
         raise ValueError("submission payload.group.source is invalid")
     if group["disposition"] not in {"created", "reused", "none", None}:
         raise ValueError("submission payload.group.disposition is invalid")

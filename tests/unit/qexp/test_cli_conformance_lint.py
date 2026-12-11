@@ -17,7 +17,7 @@ APPENDIX_A_ALLOWLIST = frozenset(
         "qexp admin retire: --machine",
     }
 )
-_EVERYDAY = set("ps history run logs show why cancel retry wait gpus cpus notify use up down doctor".split())
+_EVERYDAY = set("ps history run clone logs show why cancel retry wait gpus cpus notify use up down doctor".split())
 _TIER3 = re.compile(
     r"\b(fencing|cas|tombstone|generation|writer_floor|journal|reconciliation|machineruntime|schema-6|control-plane|snapshot|activation|lease|idempotency|plumbing)\b",
     re.I,
@@ -57,7 +57,7 @@ def _violations(parser):
         if path and ("(Porcelain)" in text or "(Plumbing)" in text or "(Admin)" in text):
             findings.add(f"{node.prog}: heading")
         if path and path[0] in _EVERYDAY:
-            prose = text.replace("--idempotency-key", "") if path == ["run"] else text
+            prose = text.replace("--idempotency-key", "") if path in (["run"], ["clone"]) else text
             if _TIER3.search(prose):
                 findings.add(f"{node.prog}: jargon")
         if path:
@@ -257,6 +257,27 @@ def test_emitted_examples_and_next_hints_parse_cleanly():
                 "progress": {},
             },
             {"details": True, "project_root": "/tmp/proj"},
+        ),
+        CliOutput(
+            OutputKind.TASK_SHOW,
+            {
+                "task": {
+                    "task_id": "task_abc",
+                    "name": "train",
+                    "group_name": None,
+                    "depends_on_task_ids": [],
+                    "spec": {"command": ["python", "train.py"], "requested_gpus": 1},
+                    "placement_policy": {"home_machine": "gpu-1"},
+                    "placement_runtime": {"queue_scope": "home"},
+                    "state": {"projection": "cancelled", "reason": "cancelled_by_user"},
+                    "control": {"cancellation_operation_id": "op-c1"},
+                    "attempt_control": {"current_attempt_id": "att-1"},
+                },
+                "attempts": [{"attempt": {"attempt_id": "att-1", "attempt_number": 1, "machine_name": "gpu-1"}}],
+                "dependency_gate": {},
+                "progress": {},
+            },
+            {"details": False, "project_root": "/tmp/proj"},
         ),
         CliOutput(
             OutputKind.TASK_ATTEMPTS,

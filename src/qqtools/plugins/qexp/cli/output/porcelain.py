@@ -742,6 +742,8 @@ def _render_task_why(result: Mapping[str, Any], presentation: Mapping[str, objec
         actions = [("project", "status"), show_details]
     elif phase == "failed":
         actions = [show_details if result.get("log_error") else logs, task_action("retry", task_id)]
+    elif phase == "cancelled":
+        actions = [show_details if result.get("log_error") else logs, ("clone", task_id)]
     elif result.get("log_error"):
         actions = [show_details]
     else:
@@ -843,6 +845,15 @@ def _render_batch_mutation(result: Mapping[str, Any], presentation: Mapping[str,
         for item in skipped
         if item.get("reason") == "state_changed_since_preview" and item.get("task_id")
     ]
+    cancelled_ids = [
+        str(item["task_id"])
+        for item in skipped
+        if item.get("task_id")
+        and (
+            item.get("reason") in {"already_cancelled", "ineligible_state_cancelled"}
+            or str(item.get("reason") or "").startswith(("unsupported_evidence:", "retry_not_eligible:"))
+        )
+    ]
     if action == "cancel" and changed_ids:
         first_id = changed_ids[0]
         show_cmd = format_action(task_action("show", first_id), presentation, project=project)
@@ -851,10 +862,27 @@ def _render_batch_mutation(result: Mapping[str, Any], presentation: Mapping[str,
         next_lines.append(style_dim(f"If you still want to cancel it, run: {cancel_cmd}", color=color))
     elif action == "retry" and accepted:
         first_id = str(accepted[0]["task_id"])
+        retry_actions: list[tuple[str, ...]] = (
+            [task_action("logs", first_id, "-f"), ("clone", cancelled_ids[0])]
+            if cancelled_ids
+            else [task_action("logs", first_id, "-f"), ("ps",)]
+        )
         next_lines.append(
             style_dim(
                 format_next(
-                    [task_action("logs", first_id, "-f"), ("ps",)],
+                    retry_actions,
+                    current=("retry",),
+                    presentation=presentation,
+                    project=project,
+                ),
+                color=color,
+            )
+        )
+    elif action == "retry" and cancelled_ids:
+        next_lines.append(
+            style_dim(
+                format_next(
+                    [("clone", cancelled_ids[0]), ("ps",)],
                     current=("retry",),
                     presentation=presentation,
                     project=project,

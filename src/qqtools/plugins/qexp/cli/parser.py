@@ -32,6 +32,7 @@ _ORDINARY_COMMANDS = frozenset(
         "ps",
         "history",
         "run",
+        "clone",
         "logs",
         "show",
         "why",
@@ -50,6 +51,7 @@ _EVERYDAY_COMMANDS_ORDER = (
     "ps",
     "history",
     "run",
+    "clone",
     "logs",
     "show",
     "why",
@@ -117,8 +119,18 @@ class _QexpArgumentParser(argparse.ArgumentParser):
         if conflict is not None:
             self.error(conflict)
         prefix, payload = _split_run_argv(raw)
-        parse_argv = [*prefix, "--", *payload] if payload and payload[0] != "--" else raw
+        clone_prefix, clone_payload = _split_clone_argv(raw)
+        if clone_payload:
+            parse_argv = clone_prefix
+        elif payload and payload[0] != "--":
+            parse_argv = [*prefix, "--", *payload]
+        else:
+            parse_argv = raw
         parsed, unknown = super().parse_known_args(parse_argv, namespace)
+        if clone_payload:
+            if clone_payload == ["--"]:
+                self.error("clone requires a command after '--'.")
+            parsed.argv = clone_payload
         if unknown:
             self.error(f"unrecognized arguments: {' '.join(unknown)}")
         if parsed.project is not None and _ignores_project(parsed.command_spec.handler):
@@ -232,6 +244,24 @@ _RUN_BOOL_FLAGS = _INTERACTION_FLAGS | frozenset(
         "--help",
     }
 )
+_CLONE_VALUE_OPTIONS = _COMMON_VALUE_OPTIONS | frozenset(
+    {
+        "--name",
+        "-e",
+        "--env",
+        "--unset-env",
+        "--group",
+        "--workers",
+        "--gpus",
+        "--cpus",
+        "--cwd",
+        "--home-machine",
+        "--sharing",
+        "--offer-after",
+        "--idempotency-key",
+        "--depends-on",
+    }
+)
 
 
 def _normalized_common_value(name: str, value: str) -> str:
@@ -295,11 +325,38 @@ def _split_run_argv(argv: list[str]) -> tuple[list[str], list[str]]:
     return argv, []
 
 
+def _split_clone_argv(argv: list[str]) -> tuple[list[str], list[str]]:
+    """Split `qexp ... clone ...` at the explicit `--` command separator."""
+    index = _root_command_index(argv)
+    if argv[index : index + 1] != ["clone"]:
+        return argv, []
+    cur = index + 1
+    while cur < len(argv):
+        tok = argv[cur]
+        if tok == "--":
+            return argv[:cur], argv[cur:]
+        if tok.startswith("-e") and tok != "-e":
+            cur += 1
+            continue
+        if tok.startswith("-p") and tok != "-p":
+            cur += 1
+            continue
+        head, eq, _ = tok.partition("=")
+        if head in _CLONE_VALUE_OPTIONS:
+            cur += 1 if eq else 2
+            continue
+        cur += 1
+    return argv, []
+
+
 def _cli_arguments(argv: list[str]) -> list[str]:
     """Exclude the submitted application's argv from qexp option handling."""
     index = _root_command_index(argv)
     if argv[index : index + 1] == ["run"]:
         prefix, _ = _split_run_argv(argv)
+        return prefix
+    if argv[index : index + 1] == ["clone"]:
+        prefix, _ = _split_clone_argv(argv)
         return prefix
     return argv
 
@@ -373,9 +430,9 @@ def _wait_arguments(argv: list[str]) -> list[str] | None:
 
 
 def _submission_raw_prefix(argv: list[str]) -> list[str]:
-    """Return run options before the literal command separator or command positional."""
+    """Return run/clone options before the literal command separator or command positional."""
     index = _root_command_index(argv)
-    if argv[index : index + 1] != ["run"]:
+    if argv[index : index + 1] not in (["run"], ["clone"]):
         return []
     return _cli_arguments(argv)[index + 1 :]
 
@@ -396,7 +453,7 @@ def parse_error_mode(argv: list[str]) -> Iterator[None]:
     error_type = None
     if _is_json_argv(argv):
         index = _root_command_index(argv)
-        error_type = _SubmissionParseError if argv[index : index + 1] == ["run"] else _JsonParseError
+        error_type = _SubmissionParseError if argv[index : index + 1] in (["run"], ["clone"]) else _JsonParseError
     token = _PARSE_ERROR_TYPE.set(error_type)
     try:
         yield
@@ -538,6 +595,7 @@ _TOP_LEVEL_HELP: dict[str, str] = {
     "ps": "Show a one-screen summary of GPUs, CPUs, and active Tasks.",
     "history": "Show completed Tasks in this Project, newest first.",
     "run": "Submit a command or manifest with inferred defaults.",
+    "clone": "Clone an existing Task into a new Task with optional overrides.",
     "logs": "View or stream logs for @last or a target Task.",
     "show": "Inspect one Task summary (--details for full evidence).",
     "why": "Diagnose why a Task is waiting, blocked, or failed.",

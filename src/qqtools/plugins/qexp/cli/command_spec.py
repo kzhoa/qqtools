@@ -134,7 +134,7 @@ def _detailed_help(parser: argparse.ArgumentParser, spec: CommandSpec) -> str:
         "group_cancel",
         "group_worker_remove",
     }
-    if spec.handler == "porcelain_run":
+    if spec.handler in {"porcelain_run", "porcelain_clone"}:
         activation = "Activates the local agent after commit by default.\n--dry-run and --no-activate suppress it."
     elif spec.handler == "project_recover":
         activation = (
@@ -221,6 +221,7 @@ def _detailed_help(parser: argparse.ArgumentParser, spec: CommandSpec) -> str:
         "porcelain_ps": "qexp ps",
         "porcelain_history": "qexp history",
         "porcelain_run": "qexp run --gpus 1 -- python train.py",
+        "porcelain_clone": "qexp clone @last --gpus 2 -- python train.py",
         "porcelain_logs": "qexp logs @last -n 50",
         "porcelain_show": "qexp show @last",
         "porcelain_why": "qexp why @last",

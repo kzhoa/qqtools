@@ -46,7 +46,7 @@ from ..runtime.task_env import (
     validate_inherit_mode,
 )
 from ..submission_contracts import UNSET, ProjectSelection, SubmissionRequest
-from .errors import CliOperationalError, CliUsageError
+from .errors import CliOperationalError, CliUsageError, RemediationStep
 from .interaction import ask_yes_no as _prompt_confirm
 from .interaction import is_interactive_session
 from .naming import derive_task_name
@@ -191,6 +191,7 @@ def _resolve_run_workers(
     *,
     shared_root: Path,
     group_name: str | None,
+    allow_additions: bool = False,
 ) -> tuple[dict[str, dict[str, Any]], bool]:
     if group_name is None:
         raise SubmissionInputError("--workers requires --group (ungrouped Tasks must remain private).")
@@ -224,28 +225,39 @@ def _resolve_run_workers(
             normalize_group_record(group)
         except (GroupRecordNotFound, OSError, TypeError, ValueError) as exc:
             raise SubmissionInputError(str(exc)) from exc
-        active_workers = {
-            machine: worker
-            for machine, worker in group["group"]["worker_set"].items()
-            if worker.get("state") == "active"
-        }
+        all_workers = group["group"]["worker_set"]
+        active_workers = {machine: worker for machine, worker in all_workers.items() if worker.get("state") == "active"}
         requested = set(worker_names)
         existing = set(active_workers)
-        if requested != existing:
-            raise SubmissionInputError(
-                f"Group {group_name!r} already exists with Worker Set {sorted(existing)}, "
-                f"which does not match --workers {sorted(requested)}."
+        if not allow_additions:
+            if requested != existing:
+                raise SubmissionInputError(
+                    f"Group {group_name!r} already exists with Worker Set {sorted(existing)}, "
+                    f"which does not match --workers {sorted(requested)}."
+                )
+            return (
+                {
+                    machine: {
+                        "scheduling_role": active_workers[machine].get("scheduling_role", "primary"),
+                        "gpu_limit_gpus": active_workers[machine].get("gpu_limit_gpus"),
+                    }
+                    for machine in sorted(active_workers)
+                },
+                True,
             )
-        return (
-            {
-                machine: {
+        resolved: dict[str, dict[str, Any]] = {}
+        for machine in sorted(requested):
+            existing_worker = all_workers.get(machine)
+            if existing_worker is not None and existing_worker.get("state") != "active":
+                raise SubmissionInputError(f"machine {machine!r} is not a claimable Group worker.")
+            if machine in active_workers:
+                resolved[machine] = {
                     "scheduling_role": active_workers[machine].get("scheduling_role", "primary"),
                     "gpu_limit_gpus": active_workers[machine].get("gpu_limit_gpus"),
                 }
-                for machine in sorted(active_workers)
-            },
-            True,
-        )
+            else:
+                resolved[machine] = {"scheduling_role": "primary", "gpu_limit_gpus": None}
+        return resolved, True
     return (
         {machine: {"scheduling_role": "primary", "gpu_limit_gpus": None} for machine in sorted(worker_names)},
         True,
@@ -703,7 +715,7 @@ def dispatch_porcelain_project(
             )
         return CommandOutcome(0, CliOutput(OutputKind.HISTORY, page, presentation))
 
-    if handler == "porcelain_run":
+    if handler in {"porcelain_run", "porcelain_clone"}:
         return dispatch_submission(args, cfg, execution_context, porcelain_run=True)
 
     if handler == "porcelain_logs":
@@ -872,11 +884,7 @@ def dispatch_porcelain_project(
             try:
                 task_value = task_commands.retry(cfg, task_id, supersede_attempt=supersede_attempt)
             except HistoricalRetryError as exc:
-                raise CliOperationalError(
-                    str(exc),
-                    code=exc.reason,
-                    next_action=shlex.join(["qexp", "show", exc.task_id, "--project", str(cfg.project_root)]),
-                ) from exc
+                raise _cancelled_retry_error(args, cfg, exc) from exc
             except FileNotFoundError as exc:
                 raise CliOperationalError(str(exc), code="task_not_found") from exc
             except ValueError as exc:
@@ -931,11 +939,7 @@ def dispatch_porcelain_project(
                 raise_single_historical_error=True,
             )
         except HistoricalRetryError as exc:
-            raise CliOperationalError(
-                str(exc),
-                code=exc.reason,
-                next_action=shlex.join(["qexp", "show", exc.task_id, "--project", str(cfg.project_root)]),
-            ) from exc
+            raise _cancelled_retry_error(args, cfg, exc) from exc
         if payload["accepted"]:
             ensure_local_agent_active(cfg, reason="retry", machine_runtime=runtime)
         if quiet:
@@ -1004,6 +1008,28 @@ def dispatch_porcelain_project(
         return dispatch_porcelain_notify(args, cfg=cfg, runtime=runtime)
 
     raise ValueError(f"unsupported project porcelain handler {handler!r}.")
+
+
+def _cancelled_retry_error(args: argparse.Namespace, cfg: RootConfig, exc: Any) -> CliOperationalError:
+    """Build a cancelled-retry operational error keeping JSON next_action=show and gating clone remediation."""
+    show_next = shlex.join(["qexp", "show", exc.task_id, "--project", str(cfg.project_root)])
+    if exc.reason not in {"retry_not_eligible", "unsupported_evidence"}:
+        return CliOperationalError(str(exc), code=exc.reason, next_action=show_next)
+    presentation = {
+        "implicit_directory": implicit_project_directory(),
+        "machine_runtime_root": getattr(args, "machine_runtime_root", None),
+    }
+    show_human = format_action(task_action("show", exc.task_id), presentation, project=str(cfg.project_root))
+    clone_human = format_action(("clone", exc.task_id), presentation, project=str(cfg.project_root))
+    return CliOperationalError(
+        str(exc),
+        code=exc.reason,
+        next_action=show_next,
+        remediation=(
+            RemediationStep(summary="Inspect the cancelled Task", command=show_human),
+            RemediationStep(summary="Clone into a new Task", command=clone_human),
+        ),
+    )
 
 
 def dispatch_porcelain_notify(

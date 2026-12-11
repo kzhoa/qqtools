@@ -43,7 +43,8 @@ from ..submission_contracts import ProjectSelection, SubmissionRequest, submissi
 from ..task_scheduling_readiness import TaskSchedulingObserver
 from .outcome import CommandOutcome
 from .output import CliOutput, OutputKind
-from .parser import _split_run_argv, _submission_raw_prefix
+from .output.primitives import _format_bounded_list
+from .parser import _root_command_index, _split_run_argv, _submission_raw_prefix
 
 
 class SubmissionCommandError(Exception):
@@ -56,6 +57,14 @@ class SubmissionCommandError(Exception):
 
 class SubmissionInputError(ValueError):
     """A recognized submission invocation or manifest error."""
+
+
+class SubmissionOperationalError(RuntimeError):
+    """A recognized operational or metadata failure preventing submission."""
+
+    def __init__(self, message: str, *, code: str = "submission_aborted") -> None:
+        super().__init__(message)
+        self.code = code
 
 
 def resolve_submission_dependencies(
@@ -236,6 +245,8 @@ def _submission_error_payload(args: argparse.Namespace, exc: BaseException) -> t
         group_source = request.group_source
         key = known.get("idempotency_key", request.idempotency_key)
         group_name = known.get("target_group", group_name)
+    elif (selection := getattr(args, "_submission_project_selection", None)) is not None:
+        project = {"path": str(selection.path), "source": selection.source}
     name = type(exc).__name__
     if name == "IdempotencyConflict" or "idempotency key" in str(exc).lower():
         code, outcome, exit_code = "idempotency_conflict", "rejected", 1
@@ -264,6 +275,8 @@ def _submission_error_payload(args: argparse.Namespace, exc: BaseException) -> t
         code, outcome, exit_code = "submission_pending", "pending", 1
     elif operation_id is not None:
         code, outcome, exit_code = "commit_unknown", "unknown", 1
+    elif isinstance(exc, SubmissionOperationalError):
+        code, outcome, exit_code = exc.code, "rejected", 1
     else:
         code, outcome, exit_code = "submission_aborted", "rejected", 1
     disposition = None
@@ -319,6 +332,20 @@ def _submission_raw_option(raw_argv: list[str], name: str) -> str | None:
 
 def _submission_parse_failure_payload(raw_argv: list[str], message: str) -> dict[str, Any]:
     """Build the complete result schema when argparse cannot create a Namespace."""
+    index = _root_command_index(raw_argv)
+    if raw_argv[index : index + 1] == ["clone"]:
+        group_name = _submission_raw_option(raw_argv, "--group")
+        return submission_result_payload(
+            mode="command",
+            outcome="rejected",
+            project=None,
+            group={"name": group_name, "source": "cli" if group_name is not None else None, "disposition": None},
+            operation=None,
+            idempotency_key=_submission_raw_option(raw_argv, "--idempotency-key"),
+            task_ids=[],
+            preview=None,
+            error={"code": "invalid_input", "message": message},
+        )
     has_file = _submission_option_supplied(raw_argv, "--file", "-f")
     _, payload = _split_run_argv(raw_argv)
     has_command = bool(payload)
@@ -536,6 +563,13 @@ def dispatch_submission(
         cwd_hint = _missing_cwd_script_hint(request)
         if cwd_hint is not None:
             print(cwd_hint, file=sys.stderr)
+        uncopied_deps = getattr(args, "_clone_uncopied_deps", None)
+        if uncopied_deps:
+            formatted_deps = _format_bounded_list(list(uncopied_deps), limit=3)
+            print(
+                f"qexp: Note: source dependencies ({formatted_deps}) were not copied (pass --depends-on to keep).",
+                file=sys.stderr,
+            )
     if not request.quiet and (request.dry_run or payload["outcome"] == "committed"):
         all_env_keys = {
             key for spec in request.normalized_specs if isinstance(spec.get("env"), dict) for key in spec["env"]
@@ -548,5 +582,13 @@ def dispatch_submission(
             )
 
     presentation["manifest_keys"] = [item.get("key") for item in request.normalized_specs]
+    cloned_from = getattr(args, "_clone_source_task_id", None)
+    if isinstance(cloned_from, str) and cloned_from:
+        presentation["cloned_from"] = cloned_from
+        clone_overrides = getattr(args, "_clone_overrides_summary", None)
+        if isinstance(clone_overrides, str) and clone_overrides:
+            presentation["clone_overrides"] = clone_overrides
+        if getattr(args, "_clone_dry_run_group_paused", False):
+            presentation["dry_run_group_paused"] = True
     output = None if request.quiet else CliOutput(OutputKind.SUBMISSION, payload, presentation)
     return CommandOutcome(exit_code, output)

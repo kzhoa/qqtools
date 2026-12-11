@@ -24,6 +24,7 @@ _HANDLE_DESCRIPTIONS: tuple[tuple[str, str], ...] = (
 )
 
 _TASK_HANDLE_SETS: dict[str, tuple[str, ...]] = {
+    "porcelain_clone": ("@last",),
     "porcelain_logs": ("@last",),
     "porcelain_show": ("@last",),
     "porcelain_why": ("@last",),
@@ -34,6 +35,7 @@ _TASK_HANDLE_SETS: dict[str, tuple[str, ...]] = {
 
 _TASK_TARGET_HANDLERS = frozenset(
     {
+        "porcelain_clone",
         "porcelain_logs",
         "porcelain_show",
         "porcelain_why",
@@ -211,6 +213,26 @@ def _read_group_candidates(shared_root: Path | None, *, deadline: float) -> list
                     break
                 if entry.name.endswith(".json") and entry.is_file(follow_symlinks=False):
                     results.append((entry.name[:-5], "Group"))
+    except OSError:
+        return []
+    results.sort(key=lambda pair: pair[0])
+    return results
+
+
+def _read_machine_candidates(shared_root: Path | None, *, deadline: float) -> list[tuple[str, str]]:
+    if shared_root is None or time.monotonic() >= deadline:
+        return []
+    machines_dir = shared_root / "machines"
+    if not machines_dir.is_dir():
+        return []
+    results: list[tuple[str, str]] = []
+    try:
+        with os.scandir(machines_dir) as it:
+            for entry in it:
+                if time.monotonic() >= deadline or len(results) >= 40:
+                    break
+                if entry.is_dir(follow_symlinks=False) and not entry.name.startswith("."):
+                    results.append((entry.name, "Machine"))
     except OSError:
         return []
     results.sort(key=lambda pair: pair[0])
@@ -473,6 +495,8 @@ def complete_command_line(
             raw_candidates = _project_candidates(runtime_root)
         elif pending_opt == "--group":
             raw_candidates = _read_group_candidates(shared_root, deadline=deadline)
+        elif pending_opt == "--home-machine":
+            raw_candidates = _read_machine_candidates(shared_root, deadline=deadline)
         elif pending_opt == "--depends-on":
             raw_candidates = _task_selector_candidates(
                 "porcelain_run",

@@ -229,7 +229,7 @@ active local agent on `g3`.
   - `Next: qexp logs c5zxbmxv5h0m -f`
   - `Next: qexp ps`
 - **Decides:** Watch the new Attempt.
-- **Failure branch:** Task is not in a retryable state -> reports `skipped` with reason, exit 1, and suggests `qexp show <task_id>`.
+- **Failure branch:** Task is not in a retryable state -> reports `skipped` with reason, exit 1, and suggests `qexp show <task_id>` (or `qexp clone <task_id>` when cancelled).
 
 **S3 Metrics (target):** 5 steps, 0 unsuggested commands, 0 Tier-3 concepts, 0 tier crossings, 0 failing hints.
 
@@ -314,11 +314,11 @@ Rules:
 
 ### 4.1 Everyday Commands
 
-- **Purpose:** Daily stories (S1, S3, S4, S6, S7, S8, S8b, S8c) and scripting. Flat verbs (17):
-  `ps` (`--watch`), `history`, `run`, `show`, `why`, `logs`, `cancel`, `retry`, `wait`,
+- **Purpose:** Daily stories (S1, S3, S4, S6, S7, S8, S8b, S8c) and scripting. Flat verbs (18):
+  `ps` (`--watch`), `history`, `run`, `clone`, `show`, `why`, `logs`, `cancel`, `retry`, `wait`,
   `gpus`, `cpus`, `notify`, `use`, `completion`, `up`, `down`, `doctor`. (`__complete` is a hidden `OutputMode.RAW`, `CommandAudience.DEBUG` leaf backing shell tab completion.)
 - **Capabilities:** Each everyday command carries both human-friendly defaults/targets and the full
-  machine-contract options (such as `run --idempotency-key`, `retry --quiet` / `--supersede-attempt`,
+  machine-contract options (such as `run --idempotency-key`, `clone --name` / `--unset-env` / `--no-group` / `--idempotency-key`, `retry --quiet` / `--supersede-attempt`,
   `wait --json`, `gpus --expected-revision`, and `notify set`/`reset`).
 - **Stability:** Command names, option names, JSON payloads, exit codes, and stdout byte streams
   are stable. Human wording follows §6.
@@ -536,7 +536,7 @@ include:
 | Test | Mechanism | Fails when |
 | --- | --- | --- |
 | Parser lint | Walk `build_parser()` | A reserved option has a conflicting meaning; a duration option carries a unit suffix outside registered aliases; an operation pair (§4.4) diverges outside the allowlist; a command accepts an ignored option |
-| Help lint | Render every `--help` | Expert globals appear in default help; Everyday help uses Tier-3 vocabulary (except allowlisted `--idempotency-key` on `run`); examples are missing; top-level headings leak into subcommands |
+| Help lint | Render every `--help` | Expert globals appear in default help; Everyday help uses Tier-3 vocabulary (except allowlisted `--idempotency-key` on `run` and `clone`); examples are missing; top-level headings leak into subcommands |
 | Story-line & hint tests | Integration tests driving the real CLI and parsing emitted `Next:` hints | A step's `Next:` omits the story's next command; a printed hint fails when parsed or executed |
 | Output snapshots | Golden human outputs per command/state at 80 cols, 120 cols, and non-TTY | Unreviewed human-output regression |
 | Contract tests | Existing JSON, exit-code, and stdout-byte tests | Any machine-contract change without a recorded decision |
@@ -578,6 +578,7 @@ that have not yet had a dedicated HCI pass.
 | `qexp ps` | Porcelain | State-grouped summary (`Running`/`Queued`/`Failed`), project binding-name header alignment, inline queue/failure hints, `history` link, and repair options for a machine-name mismatch (`test_cli_human_polish.py`, `test_binding_porcelain.py`, `test_unified_machine_naming.py`). |
 | `qexp history` | Porcelain | Newest-first terminal task list with cursor continuation and empty-page hint (`test_cli_human_polish.py`). |
 | `qexp run` / `qexp run --dry-run` | Porcelain | Concise submission confirmation, multi-line dry-run preview, Porcelain activation-failure guidance, warnings and follow-up for an ineligible remote home machine, and grouped `--help` at 80/120 cols (`test_cli_human_polish.py`, `test_unified_machine_naming.py`). |
+| `qexp clone` / `qexp clone --dry-run` | Porcelain | Provenance `Cloned <src> -> <new>` receipt, dry-run `cloned from:` + compact redacted `overrides:` summary, non-blocking paused-group and uncopied-dependency notes, and grouped `--help` (`test_qexp_clone_unit.py`, `test_qexp_clone.py`). |
 | `qexp why` | Porcelain | Human-readable failure summary with direct `logs` / `retry` or missing-log fallback hints (`test_cli_story_lines.py`, `test_cli_porcelain_journeys.py`). |
 | `qexp cancel` / `qexp retry` | Porcelain | Plain-language batch mutation outcomes and safe separated `Next:` hints (`test_cli_human_polish.py`). |
 | `qexp use` | Porcelain | Single-sentence context confirmation hiding internal fields (`test_cli_human_polish.py`). |

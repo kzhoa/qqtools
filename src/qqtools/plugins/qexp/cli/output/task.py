@@ -337,6 +337,14 @@ def _render_task_show(result: Mapping[str, Any], presentation: Mapping[str, obje
         if isinstance(deps, Sequence) and not isinstance(deps, (str, bytes, bytearray)) and deps
         else None
     )
+    raw_env_keys = submission.get("env_keys") if isinstance(submission, Mapping) else None
+    has_env_keys = (
+        isinstance(raw_env_keys, Sequence)
+        and not isinstance(raw_env_keys, (str, bytes, bytearray))
+        and bool(raw_env_keys)
+    )
+    env_keys_compact = _format_bounded_list(raw_env_keys, limit=8) if has_env_keys else None
+    env_keys_full = _format_bounded_list(raw_env_keys, limit=len(raw_env_keys)) if has_env_keys else None
     terminal = state.get("projection") in {"succeeded", "failed", "cancelled"}
     progress_observation, progress_version = _task_progress(result)
     if not presentation.get("details"):
@@ -356,6 +364,7 @@ def _render_task_show(result: Mapping[str, Any], presentation: Mapping[str, obje
             ("Elapsed", elapsed_text),
             ("Dependencies", deps_text),
             ("Group", task.get("group_name")),
+            ("Env keys", env_keys_compact),
             ("Progress", " · ".join(str(progress[k]) for k in ("Stage", "Progress") if progress.get(k))),
             ("Overall", progress.get("Overall") if progress.get("Overall") != "not provided" else None),
             ("Message", _truncate_text(_sanitize(progress["Message"]), 68)[0] if progress.get("Message") else None),
@@ -365,10 +374,12 @@ def _render_task_show(result: Mapping[str, Any], presentation: Mapping[str, obje
         rendered = _details(tuple(compact_lines))
         if phase == "failed":
             actions = [task_action("why", task_id), task_action("retry", task_id)]
+        elif phase == "cancelled":
+            actions = [task_action("logs", task_id, "--tail", "50"), ("clone", task_id)]
         else:
             if phase in {"queued", "blocked"}:
                 first = task_action("why", task_id)
-            elif phase in {"succeeded", "cancelled"}:
+            elif phase == "succeeded":
                 first = task_action("logs", task_id, "--tail", "50")
             elif phase in {"running", "starting", "claimed"}:
                 first = task_action("logs", task_id, "-f")
@@ -420,6 +431,7 @@ def _render_task_show(result: Mapping[str, Any], presentation: Mapping[str, obje
             "Configuration",
             (
                 (f"{resource_unit}s", spec[resource_key]),
+                ("Env keys", env_keys_full),
                 ("Dependencies", deps_text),
                 ("Dependency gate", result.get("dependency_gate")),
             ),

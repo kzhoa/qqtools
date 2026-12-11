@@ -495,11 +495,21 @@ def inspect_task(
     if operation_id:
         operation_path = submission_path(cfg.shared_root, operation_id)
         if operation_path.exists():
-            submission = read_json(operation_path).get("submission", {})
-            result["submission"] = {
+            op_doc = read_json(operation_path)
+            submission = op_doc.get("submission", {}) if isinstance(op_doc, Mapping) else {}
+            sub_info: dict[str, Any] = {
                 "operation_id": operation_id,
                 "original_submitting_machine": submission.get("original_submitting_machine"),
             }
+            task_env_doc = op_doc.get("task_env") if isinstance(op_doc, Mapping) else None
+            if isinstance(task_env_doc, Mapping) and isinstance(task_env_doc.get("tasks"), list):
+                for entry in task_env_doc["tasks"]:
+                    if isinstance(entry, Mapping) and entry.get("task_id") == task_id:
+                        explicit_env = entry.get("explicit_env")
+                        if isinstance(explicit_env, Mapping) and explicit_env:
+                            sub_info["env_keys"] = sorted(str(key) for key in explicit_env)
+                        break
+            result["submission"] = sub_info
     return result
 
 

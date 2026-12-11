@@ -67,11 +67,14 @@ _LAZY_IMPORTS: dict[str, tuple[str, str | None]] = {
     "dispatch_down": (".lifecycle_down", "dispatch_down"),
     "dispatch_doctor": (".lifecycle_doctor", "dispatch_doctor"),
     "is_interactive_session": (".interaction", "is_interactive_session"),
+    "prepare_porcelain_clone_request": (".clone_request", "prepare_porcelain_clone_request"),
     "prepare_porcelain_run_request": (".porcelain_handlers", "prepare_porcelain_run_request"),
+    "resolve_clone_project": (".clone_request", "resolve_clone_project"),
     "_validate_continuous_options": (".project_handlers", "_validate_continuous_options"),
     "dispatch_project": (".project_handlers", "dispatch_project"),
     "SubmissionCommandError": (".submission", "SubmissionCommandError"),
     "SubmissionInputError": (".submission", "SubmissionInputError"),
+    "SubmissionOperationalError": (".submission", "SubmissionOperationalError"),
     "_submission_error_payload": (".submission", "_submission_error_payload"),
     "_submission_parse_failure_payload": (".submission", "_submission_parse_failure_payload"),
     "_submission_presentation": (".submission", "_submission_presentation"),
@@ -441,7 +444,7 @@ def _active_mode(args: argparse.Namespace) -> OutputMode:
         return OutputMode.CONTINUOUS if bool(getattr(args, "watch", False)) else OutputMode.FINITE
     if handler == "porcelain_logs":
         return OutputMode.CONTINUOUS if bool(getattr(args, "follow", False)) else OutputMode.RAW
-    if handler in {"porcelain_run", "porcelain_retry"} and bool(getattr(args, "quiet", False)):
+    if handler in {"porcelain_run", "porcelain_clone", "porcelain_retry"} and bool(getattr(args, "quiet", False)):
         return OutputMode.RAW
     if OutputMode.FINITE in spec.modes:
         return OutputMode.FINITE
@@ -613,7 +616,9 @@ def _resolve_cfg(
         try:
             execution_context = machine_runtime.verified_execution_context(selection.shared_root)
         except project_binding_required as exc:
-            if args.command_spec.handler == "porcelain_run" and getattr(args, "no_activate", False):
+            if args.command_spec.handler in {"porcelain_run", "porcelain_clone"} and getattr(
+                args, "no_activate", False
+            ):
                 from ..agent.identity import MachineRuntimeUninitializedError
 
                 try:
@@ -632,7 +637,7 @@ def _resolve_cfg(
                     load_mach_rec(cfg)
                     if load_mach_reg(cfg) is None:
                         return cfg, exec_ctx_cls(cfg, machine_runtime)
-            if args.command_spec.handler == "porcelain_run":
+            if args.command_spec.handler in {"porcelain_run", "porcelain_clone"}:
                 shared_root = selection.shared_root
                 blocker = str(exc).removesuffix(f"; run 'qexp project register {shared_root}'.")
                 command = shlex.join(
@@ -673,7 +678,7 @@ def _resolve_cfg(
             cfg.shared_root,
             machine_runtime.root,
             allow_current_log_incident=args.command_spec.handler
-            in {"porcelain_run", "group_cancel", "porcelain_cancel"},
+            in {"porcelain_run", "porcelain_clone", "group_cancel", "porcelain_cancel"},
         )
         return cfg, execution_context
 
@@ -922,18 +927,25 @@ def dispatch_command(args: argparse.Namespace, raw_argv: list[str]) -> int:
                 requires_project=requires_proj,
             )
         ctx_commands = _lazy("context_commands")
-        if handler == "porcelain_run":
+        if handler in {"porcelain_run", "porcelain_clone"}:
             sub_input_err = _lazy("SubmissionInputError")
             sub_cmd_err = _lazy("SubmissionCommandError")
             try:
-                _lazy("prepare_porcelain_run_request")(
-                    args,
-                    invocation_cwd=invocation_cwd,
-                    on_project_resolved=present_submission_selection,
-                )
+                if handler == "porcelain_run":
+                    _lazy("prepare_porcelain_run_request")(
+                        args,
+                        invocation_cwd=invocation_cwd,
+                        on_project_resolved=present_submission_selection,
+                    )
+                    submission_selection = args._submission_request.project
+                else:
+                    submission_selection = _lazy("resolve_clone_project")(
+                        args,
+                        invocation_cwd=invocation_cwd,
+                        on_project_resolved=present_submission_selection,
+                    )
             except sub_input_err as exc:
                 raise sub_cmd_err(exc) from exc
-            submission_selection = args._submission_request.project
             selection = ctx_commands.ProjectSelection(
                 submission_selection.control_root,
                 submission_selection.source,
@@ -957,13 +969,29 @@ def dispatch_command(args: argparse.Namespace, raw_argv: list[str]) -> int:
                 require_binding=_requires_verified_binding(args),
             )
         except (CliUsageError, unsupported_format) as exc:
-            if handler == "porcelain_run":
+            if handler in {"porcelain_run", "porcelain_clone"}:
                 raise _lazy("SubmissionCommandError")(_lazy("SubmissionInputError")(str(exc))) from exc
             raise
         resolved_cfg = cfg
         notif_runtime = _lazy("notification_runtime")
-        if handler == "porcelain_run":
+        if handler in {"porcelain_run", "porcelain_clone"}:
             args._submission_cfg_resolved = True
+            if handler == "porcelain_clone":
+                sub_input_err = _lazy("SubmissionInputError")
+                sub_op_err = _lazy("SubmissionOperationalError")
+                sub_cmd_err = _lazy("SubmissionCommandError")
+                from ..runtime.submission_plan import SubmissionTargetInvalid
+                from ..runtime.task_env import TaskEnvError
+
+                try:
+                    _lazy("prepare_porcelain_clone_request")(
+                        args,
+                        cfg,
+                        execution_context,
+                        invocation_cwd=invocation_cwd,
+                    )
+                except (sub_input_err, sub_op_err, SubmissionTargetInvalid, TaskEnvError) as exc:
+                    raise sub_cmd_err(exc) from exc
             with notif_runtime(execution_context.machine_runtime.root):
                 return _finalize_outcome(args, _lazy("dispatch_porcelain_project")(args, cfg, execution_context))
         is_watch = handler == "porcelain_show" and args.watch
@@ -1016,7 +1044,7 @@ def dispatch_command(args: argparse.Namespace, raw_argv: list[str]) -> int:
             )
         return _emit_user_error(exc, getattr(args, "format", "human"))
     except KeyboardInterrupt as exc:
-        if handler == "porcelain_run":
+        if handler in {"porcelain_run", "porcelain_clone"}:
             payload, _exit_code = _lazy("_submission_error_payload")(args, exc)
             committed = payload["outcome"] == "committed"
             message = (
