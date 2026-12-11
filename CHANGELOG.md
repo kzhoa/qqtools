@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## v1.4.3
+
+- qpipeline:
+  - Fail fast on missing `ema_state_dict` during checkpoint resume when EMA is enabled, rather than silently skipping EMA state restoration.
+
 - torch.qdataset (compatibility level L0):
   - Consolidate `qDictDataset`, `qLmdbDataset`, `qLmdbDatasetBase`, and `_BalancedDatasetProvider` under `qqtools.torch.qdataset`, with `FutureWarning` forwarding shims at `qqtools.torch.qlmdbdataset` and `qqtools.torch.qbalanceddataset` (`QQTOOLS-COMPAT-0033`, scheduled for removal in `1.6.0`).
   - Add `qSubView` deterministic index-subset artifact format (`subview.yaml` + `indices.npz`) and integrate `from_subview()` / `with_subview()` / `load_data()` across `qDictDataset` and `qLmdbDataset`, including single-pass `data.lmdb` / `data.pt` materialization, `balance_meta.npz` (`logical_costs` + `sample_costs`) caching, seed-independent `rewrite` reload, and one-time `FutureWarning` for legacy `qDictDataset` subclasses without `load_data()` (`QQTOOLS-COMPAT-0034`, scheduled for removal in `1.6.0`).
