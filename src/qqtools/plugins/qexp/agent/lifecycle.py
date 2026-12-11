@@ -424,6 +424,8 @@ def run_machine_agent_loop(
     if current_identity is not None and current_identity[0] != os.getpid():
         raise MachineAgentStartError(f"machine agent is already running with pid {current_identity[0]}.")
     started_at = utc_now()
+    started_monotonic = time.monotonic()
+    has_reported_ready = False
     control_plane: _MachineControlPlane | None = None
     project_io_executor: ProjectIOExecutor | None = None
     idle_job_supervisor: IdleJobSupervisor | None = None
@@ -759,6 +761,9 @@ def run_machine_agent_loop(
                 except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
                     log_observation_failure("gpu_policy", exc)
                 enablement_view_converged = False
+                ready = False
+                lifecycle_lock_missed = False
+                partition_observation: str | None = None
                 try:
                     reconciliation = None
                     with machine_runtime.agent_lifecycle_guard(blocking=False) as lifecycle_acquired:
@@ -767,6 +772,7 @@ def run_machine_agent_loop(
                                 with machine_runtime.registry_guard():
                                     reconciliation = reconcile_live_bindings_locked(machine_runtime)
                     if reconciliation is None:
+                        lifecycle_lock_missed = True
                         raise RuntimeError("machine lifecycle is changing; readiness will be retried.")
                     observed_inventory_revision = reconciliation.inventory_revision
                     registry_revision = reconciliation.registry_revision
@@ -882,6 +888,8 @@ def run_machine_agent_loop(
                             )
                         )
                     )
+                    if ready:
+                        has_reported_ready = True
                     for warning in project_io_executor.scan_stalls.take_warnings():
                         write_managed_log(
                             json.dumps({"event": "ready_scan_stalled", "level": "warning", **warning}) + "\n"
@@ -980,6 +988,16 @@ def run_machine_agent_loop(
                     not capture.is_parked for capture in recovery_enrollment._captures.values()
                 ):
                     wait_seconds = min(wait_seconds, 0.1)
+                if lifecycle_lock_missed or partition_observation == "pending":
+                    wait_seconds = min(wait_seconds, 0.1)
+                elif (
+                    not has_reported_ready
+                    and not ready
+                    and idle_since is None
+                    and (observed_agent_mode == "daemon" or bool(enabled_project_ids) or not enablement_view_converged)
+                    and time.monotonic() - started_monotonic < min(loop_interval * 3.0, 15.0)
+                ):
+                    wait_seconds = min(wait_seconds, 0.2)
                 scheduler_wakeup.wait(wait_seconds)
         except BaseException as exc:
             primary_exception = exc

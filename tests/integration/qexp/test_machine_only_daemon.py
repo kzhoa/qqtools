@@ -415,3 +415,25 @@ def test_agent_status_never_recreates_missing_layout_or_identity(
     observed = status["project_readiness"]
     assert observed["state"] == ("inventory_unknown" if lose_identity_during_observation else "inactive")
     assert set(runtime.root.rglob("*")) == before
+
+
+def test_daemon_startup_retries_quickly_after_lifecycle_lock_contention(tmp_path):
+    """A transient agent_lifecycle_guard miss during startup must not sleep a full loop_interval."""
+    import time
+
+    runtime = MachineRuntime(tmp_path / "machine")
+    initialize_machine(runtime, "test-machine")
+    started = time.monotonic()
+    with runtime.agent_lifecycle_guard():
+        # Hold the lifecycle guard briefly after spawning so iteration 1 observes
+        # blocking=False lock contention under the default 5.0s loop_interval.
+        lifecycle._start_machine_agent_locked(runtime, loop_interval=5.0)
+        time.sleep(0.4)
+    try:
+        snapshot = readiness.capture_readiness_snapshot(runtime)
+        result = readiness.wait_for_readiness(runtime, snapshot, timeout_seconds=4.0)
+        elapsed = time.monotonic() - started
+        assert result["ready"], result
+        assert elapsed < 4.5, f"startup readiness slept too long after lock contention: {elapsed:.2f}s"
+    finally:
+        stop_machine_agent(runtime)

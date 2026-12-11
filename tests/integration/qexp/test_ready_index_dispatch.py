@@ -3,6 +3,7 @@ from __future__ import annotations
 import threading
 import time
 from collections import Counter
+from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -999,13 +1000,35 @@ def test_unprobeable_enabled_project_blocks_borrow_admission(tmp_path: Path) -> 
     (blocked_cfg.shared_root / "schema" / "version.json").write_text("{corrupt", encoding="utf-8")
     executor = _RecordingExecutor()
 
+    def _borrow_candidate_observed(project_id: str, task_id: str) -> bool:
+        controller = getattr(runtime, "project_io_controller", None)
+        if controller is None:
+            return False
+        driver = controller._scheduler_driver
+        if "gpu" in driver.borrow_grants:
+            return False
+        return any(
+            key[0].project_id == project_id
+            and key[1] == "scheduler_observe"
+            and key[2] == "gpu"
+            and key[3] == "borrow"
+            and isinstance(ev, Mapping)
+            and isinstance(ev.get("candidate"), Mapping)
+            and ev["candidate"].get("task_id") == task_id
+            for key, ev in driver.observations.items()
+        )
+
     with attached_project_io_executor(runtime) as io_executor:
         results = run_isolated_dispatch_until(
             runtime,
-            lambda _items: (
+            lambda items: (
                 runtime.authority_ready_generations.get(allowed_binding.project_id)
                 == allowed_binding.registration_generation
-                and not io_executor.has_unfinished_work()
+                and any(
+                    item["project_id"] == blocked_binding.project_id and item["status"] == "binding_validation_pending"
+                    for item in items
+                )
+                and _borrow_candidate_observed(allowed_binding.project_id, allowed_task.task_id)
             ),
             available_gpus=[0],
             executor=executor,
@@ -1013,6 +1036,7 @@ def test_unprobeable_enabled_project_blocks_borrow_admission(tmp_path: Path) -> 
         result_by_project = {item["project_id"]: item for item in results}
         assert result_by_project.get(allowed_binding.project_id, {}).get("launched", []) == []
         assert executor.launched == []
+        assert "gpu" not in runtime.project_io_controller._scheduler_driver.borrow_grants
 
         runtime.set_enabled(blocked_binding.project_id, False)
         disabled_results = run_isolated_dispatch_until(
