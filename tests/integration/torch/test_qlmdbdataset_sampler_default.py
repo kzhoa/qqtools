@@ -37,7 +37,7 @@ def dataset(tmp_path):
 @pytest.mark.parametrize("should_shuffle", [False, True])
 @pytest.mark.parametrize("should_subset", [False, True])
 def test_loader_delegates_strategy_and_order(dataset, monkeypatch, should_shuffle, should_subset):
-    module = importlib.import_module("qqtools.torch.qlmdbdataset")
+    module = importlib.import_module("qqtools.torch.qdataset.qlmdbdataset")
     calls = []
 
     def build_sampler(*args, **kwargs):

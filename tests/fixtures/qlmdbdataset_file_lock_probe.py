@@ -6,7 +6,8 @@ from pathlib import Path
 
 import lmdb
 
-from qqtools.torch.qlmdbdataset import _FileLockWriteGuard, qLmdbDataset
+from qqtools.torch.qdataset import qLmdbDataset
+from qqtools.utils.qfilelock import _FileLockWriteGuard
 
 
 class _RewriteDataset(qLmdbDataset):

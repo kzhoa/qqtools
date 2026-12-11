@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from qqtools.torch.qlmdbdataset import qLmdbDataset
+from qqtools.torch.qdataset import qLmdbDataset
 
 lmdb = pytest.importorskip("lmdb")
 pytestmark = pytest.mark.integration
@@ -23,7 +23,7 @@ class _Dataset(qLmdbDataset):
 
 def _read_in_child(dataset, queue):
     try:
-        storage = importlib.import_module("qqtools.torch.qlmdbdataset")
+        storage = importlib.import_module("qqtools.torch.qdataset.qlmdbdataset")
         assert storage._environment_pid == os.getpid()
         assert storage._environments == {}
         queue.put(dataset.get(0))
@@ -115,7 +115,7 @@ def test_concurrent_readers_and_symlink_alias_share_environment(root):
 
 
 def test_failed_transaction_acquisition_releases_its_environment(root, monkeypatch):
-    from qqtools.torch.qlmdbdataset import _ReadonlyEnvironmentLease
+    from qqtools.torch.qdataset.qlmdbdataset import _ReadonlyEnvironmentLease
 
     dataset = _Dataset(root)
     assert len(dataset) == 1
@@ -138,7 +138,7 @@ def test_failed_transaction_acquisition_releases_its_environment(root, monkeypat
 
 
 def _collect_reader_during_registry_update(root, phase):
-    storage = importlib.import_module("qqtools.torch.qlmdbdataset")
+    storage = importlib.import_module("qqtools.torch.qdataset.qlmdbdataset")
     gc.disable()
     try:
         reader = _Dataset(root)
@@ -169,7 +169,7 @@ def _collect_reader_during_registry_update(root, phase):
         lease = storage._ReadonlyEnvironmentLease(root / "data.lmdb")
         try:
             assert storage._environments.has_collected
-            assert storage._environments[(root / "data.lmdb").resolve()][1] == 1
+            assert storage._environments[lease._cache_key][1] == 1
             with lease.begin() as transaction:
                 assert pickle.loads(transaction.get(b"0")) == {"id": 7}
         finally:

@@ -5,7 +5,7 @@ import pytest
 import torch
 from torch.utils.data import BatchSampler, SequentialSampler
 
-import qqtools.torch.qdataset as qdataset
+import qqtools.torch.qdataset.qdictdataset as qdictdataset
 from qqtools.torch.qdataset import qDictDataloader, qDictDataset
 
 
@@ -59,8 +59,8 @@ def test_qdictdataloader_graph_collate_uses_cached_key_types(monkeypatch):
         assert key_types == {"node": {"x"}, "edge": set(), "graph": set()}
         return {"batch_size": len(batch_list)}
 
-    monkeypatch.setattr(qdataset, "determine_graph_key_types", fake_determine)
-    monkeypatch.setattr(qdataset, "collate_graph_samples", fake_collate)
+    monkeypatch.setattr(qdictdataset, "determine_graph_key_types", fake_determine)
+    monkeypatch.setattr(qdictdataset, "collate_graph_samples", fake_collate)
 
     samples = [
         {"x": torch.randn(2, 1), "num_nodes": 2},
@@ -83,7 +83,7 @@ def test_qdictdataloader_graph_collator_is_pickle_safe():
 
     restored = pickle.loads(pickle.dumps(loader.collate_fn))
 
-    assert isinstance(restored, qdataset._StatefulGraphCollator)
+    assert isinstance(restored, qdictdataset._StatefulGraphCollator)
 
 
 @pytest.mark.parametrize("start_method", ["spawn", "forkserver"])

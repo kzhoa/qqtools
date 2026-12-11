@@ -1,11 +1,12 @@
 import copy
+import json
 import multiprocessing
 import warnings
 from abc import ABC, abstractmethod
 from collections import defaultdict
 from multiprocessing.reduction import ForkingPickler
 from pathlib import Path
-from typing import List, Sequence, Union
+from typing import Any, List, Self, Sequence, Union
 
 import numpy as np
 import torch
@@ -14,9 +15,22 @@ from torch import Tensor
 
 import qqtools as qt
 
-from ..qimport import LazyImport
-from ..utils.warning import QDataWarning
-from .qsplit import get_data_splits
+from ...qimport import LazyImport
+from ...utils.warning import QDataWarning
+from ..qsplit import get_data_splits
+from .qsubview import (
+    _atomic_write_text,
+    _build_meta_payload,
+    _materialize_under_lock,
+    _read_meta_json,
+    _resolve_subview_source_and_target,
+    _SubviewRequest,
+    _validate_offline_meta,
+    _validate_online_meta,
+    qSubView,
+)
+
+_LOAD_DATA_WARNED_CLASSES: set[type] = set()
 
 lmdb = LazyImport("lmdb")
 
@@ -788,7 +802,8 @@ class qDictDataset(torch.utils.data.Dataset, ABC):
 
     2. Advanced:
         Initialize with qDictDataset(root='/path/to/root')
-        Override `self.processed_file_names` and `self.process`
+        Override `self.processed_file_names`, `self.process`, and `self.load_data`
+        to return `data_list` (skipped on materialized subview cache hits)
         We employ the same filepath convention with the pyg package
 
     3. Custom:
@@ -796,10 +811,15 @@ class qDictDataset(torch.utils.data.Dataset, ABC):
     """
 
     def __init__(self, data_list=None, root=None):
-
         self.data_list: List[dict] = []
         self._indices = None
+        self._subview_materialized = False
         self.root = root
+
+        req = getattr(self, "_subview_request", None)
+        if req is not None and not req.handled and req.materialize:
+            self._init_materialized_subview(data_list=data_list, req=req)
+            return
 
         # naive init
         if data_list is not None:
@@ -807,8 +827,231 @@ class qDictDataset(torch.utils.data.Dataset, ABC):
 
         # advanced init
         if self.root is not None:
-            self.processed_dir.mkdir(exist_ok=True, parents=True)
-            self.maybe_process()
+            if self.processed_dir is not None:
+                try:
+                    self.processed_dir.mkdir(exist_ok=True, parents=True)
+                except OSError:
+                    pass
+            if not getattr(self, "_suppress_base_process", False):
+                self.maybe_process()
+
+        if not getattr(self, "_suppress_base_process", False) and data_list is None:
+            if qt.is_override(self, "load_data", qDictDataset):
+                loaded = self.load_data()
+                if loaded is not None:
+                    self.data_list = loaded
+            elif type(self) is not qDictDataset and not qt.is_override(self, "get", qDictDataset):
+                cls = type(self)
+                if cls not in _LOAD_DATA_WARNED_CLASSES:  # QQTOOLS-COMPAT-0034
+                    _LOAD_DATA_WARNED_CLASSES.add(cls)
+                    warnings.warn(
+                        f"{cls.__name__} initializes data_list without overriding load_data() or get(). "
+                        "Override load_data(self) -> list[dict] | None for qSubView materialization; "
+                        "direct post-super().__init__ loading without load_data() is deprecated and "
+                        "scheduled for removal in 1.6.0.",
+                        FutureWarning,
+                        stacklevel=2,
+                    )
+
+    def load_data(self) -> list[dict] | None:
+        """Optional lifecycle hook returning full data_list. Skipped on materialized subview hits."""
+        return None
+
+    def _resolve_subview_dir(
+        self,
+        subview_id: str,
+        subview_processed_dir: str | Path | None = None,
+    ) -> Path | None:
+        if subview_processed_dir is not None:
+            return Path(subview_processed_dir).expanduser().absolute()
+        if self.processed_dir is not None:
+            return Path(self.processed_dir) / "subviews" / subview_id
+        return None
+
+    def _init_materialized_subview(self, *, data_list: Any, req: _SubviewRequest) -> None:
+        if qt.is_override(self, "get", qDictDataset):
+            raise NotImplementedError(f"{type(self).__name__} overrides get() and does not support materialize=True.")
+        has_load_data = qt.is_override(self, "load_data", qDictDataset)
+        if data_list is None and not has_load_data and qt.is_override(self, "__init__", qDictDataset):
+            raise ValueError(
+                f"{type(self).__name__} overrides __init__ without data_list or load_data(); "
+                "cannot materialize subview."
+            )
+        if self.root is None and req.subview_processed_dir is None:
+            raise ValueError("`materialize=True` requires `root` or `subview_processed_dir`.")
+
+        root_path = Path(self.root) if self.root is not None else None
+        processed_dir = Path(self.processed_dir) if self.processed_dir is not None else None
+        sv, target, used_bare_id = _resolve_subview_source_and_target(
+            req.subview,
+            root=root_path,
+            processed_dir=processed_dir,
+            materialize=True,
+            subview_processed_dir=req.subview_processed_dir,
+            verify=req.verify,
+        )
+        assert target is not None
+
+        if sv is None:
+            _validate_offline_meta(
+                target / "meta.json",
+                expected_kind="view",
+                expected_storage="pt",
+                expected_subview_id=str(req.subview) if used_bare_id else None,
+            )
+            data_pt = target / "data.pt"
+            if not data_pt.is_file():
+                raise ValueError(f"Missing materialized payload: {data_pt}")
+            self.data_list = torch.load(data_pt, weights_only=False)
+            self._subview_materialized = True
+            self._indices = None
+            req.handled = True
+            return
+
+        def is_ready() -> bool:
+            meta_path = target / "meta.json"
+            data_pt = target / "data.pt"
+            if not meta_path.is_file() or not data_pt.is_file():
+                return False
+            meta = _read_meta_json(meta_path)
+            if meta is None:
+                return False
+            return (
+                meta.get("kind") == "view"
+                and meta.get("storage") == "pt"
+                and meta.get("subview_id") == sv.id
+                and meta.get("source_size") == sv.source_size
+                and meta.get("npz_sha256") == sv.sha256
+            )
+
+        def check_existing_mismatch() -> None:
+            meta_path = target / "meta.json"
+            if not meta_path.is_file():
+                return
+            meta = _read_meta_json(meta_path)
+            if meta is not None:
+                _validate_online_meta(meta, sv=sv, expected_kind="view", expected_storage="pt", target=target)
+
+        if is_ready():
+            self.data_list = torch.load(target / "data.pt", weights_only=False)
+            self._subview_materialized = True
+            self._indices = None
+            req.handled = True
+            return
+
+        check_existing_mismatch()
+        if data_list is None and not has_load_data:
+            raise ValueError("qDictDataset materialization requires `data_list` or a `load_data()` override.")
+
+        subviews_root = (processed_dir / "subviews") if processed_dir is not None else None
+
+        def build_into_staging(staging: Path) -> list[dict]:
+            if data_list is not None:
+                source_data = data_list
+            else:
+                if self.root is not None and self.processed_dir is not None:
+                    try:
+                        self.processed_dir.mkdir(exist_ok=True, parents=True)
+                    except OSError:
+                        pass
+                    self.maybe_process()
+                loaded = self.load_data()
+                if loaded is None:
+                    raise ValueError(f"{type(self).__name__}.load_data() returned None during subview materialization.")
+                source_data = loaded
+
+            self.data_list = source_data
+            if req.verify:
+                sv.verify_against_dataset(self)
+            subset = [source_data[int(i)] for i in sv.indices]
+            torch.save(subset, staging / "data.pt")
+            _atomic_write_text(
+                staging / "meta.json",
+                json.dumps(_build_meta_payload(kind="view", storage="pt", sv=sv), indent=2),
+            )
+            return subset
+
+        wrote, built_subset = _materialize_under_lock(
+            target=target,
+            subviews_root=subviews_root,
+            is_ready=is_ready,
+            check_existing_mismatch=check_existing_mismatch,
+            build_into_staging=build_into_staging,
+        )
+        if wrote:
+            self.data_list = built_subset
+        else:
+            self.data_list = torch.load(target / "data.pt", weights_only=False)
+        self._subview_materialized = True
+        self._indices = None
+        req.handled = True
+
+    @classmethod
+    def from_subview(
+        cls,
+        subview: str | Path | qSubView | None,
+        *,
+        materialize: bool = False,
+        subview_processed_dir: str | Path | None = None,
+        verify: bool = True,
+        **dataset_kwargs: Any,
+    ) -> Self:
+        """Construct a dataset instance restricted to a named or path-referenced ``qSubView``."""
+        if subview is None:
+            if materialize or subview_processed_dir is not None:
+                raise ValueError("`materialize=True` and `subview_processed_dir` require a non-None `subview`.")
+            return cls(**dataset_kwargs)
+
+        req = _SubviewRequest(
+            subview=subview,
+            materialize=bool(materialize),
+            subview_processed_dir=subview_processed_dir,
+            verify=bool(verify),
+        )
+        obj = cls.__new__(cls)
+        obj._subview_request = req
+        try:
+            obj.__init__(**dataset_kwargs)
+        finally:
+            if hasattr(obj, "_subview_request"):
+                delattr(obj, "_subview_request")
+
+        if req.finalize is not None:
+            req.finalize()
+        if not req.handled:
+            obj = obj.with_subview(req.subview, verify=req.verify)
+        return obj
+
+    def with_subview(
+        self,
+        subview: str | Path | qSubView,
+        *,
+        verify: bool = True,
+    ) -> Self:
+        """Return a non-mutating view of this dataset restricted to ``subview``."""
+        if self._indices is not None:
+            raise ValueError("Cannot attach a subview to an already-indexed dataset.")
+        if getattr(self, "_subview_materialized", False):
+            raise ValueError("Cannot attach a subview to an already-materialized subview dataset.")
+        if getattr(self, "_is_rewrite_active", False):
+            raise ValueError("Cannot attach a subview to a dataset with active balance_mode='rewrite'.")
+
+        root_path = Path(self.root) if self.root is not None else None
+        processed_dir = Path(self.processed_dir) if self.processed_dir is not None else None
+        sv, _, _ = _resolve_subview_source_and_target(
+            subview,
+            root=root_path,
+            processed_dir=processed_dir,
+            materialize=False,
+            subview_processed_dir=None,
+            verify=verify,
+        )
+        assert sv is not None
+        if verify:
+            sv.verify_against_dataset(self)
+        dataset = copy.copy(self)
+        dataset._indices = sv.indices
+        return dataset
 
     @property
     def raw_file_names(self):
@@ -843,7 +1086,7 @@ class qDictDataset(torch.utils.data.Dataset, ABC):
         return [str(self.processed_dir / fn) for fn in self.processed_file_names]
 
     def maybe_process(self):
-        if not has_override(qDictDataset, self, "processed_file_names"):
+        if not qt.is_override(self, "processed_file_names", qDictDataset):
             return
 
         if not self.processed_files_exist():
@@ -878,8 +1121,8 @@ class qDictDataset(torch.utils.data.Dataset, ABC):
         return range(self.len()) if self._indices is None else self._indices
 
     def __iter__(self):
-        for idx in self.indices():
-            yield self.__getitem__(idx)
+        for i in range(len(self)):
+            yield self[i]
 
     def index_select(self, idx: Union[slice, Tensor, np.ndarray, Sequence]) -> torch.utils.data.Dataset:
         indices = self.indices()

@@ -1,4 +1,4 @@
-next_id = 33
+next_id = 35
 
 [[items]]
 id = "QQTOOLS-COMPAT-0029"
@@ -23,3 +23,31 @@ normal_commands = ["python -m qqtools.plugins.qexp.task_id_migration --project P
 machine_status_command = "python -m qqtools.plugins.qexp.task_id_migration --project PATH --dry-run"
 recovery_command = "python -m qqtools.plugins.qexp.task_id_migration --project PATH --exclusive-storage --machines-drained"
 workload_continuity = false
+
+[[items]]
+id = "QQTOOLS-COMPAT-0033"
+component = "torch.qdataset"
+kind = "public_api"
+status = "compatibility_active"
+summary = "Forwarding shims at qqtools.torch.qlmdbdataset and qqtools.torch.qbalanceddataset warn with FutureWarning and re-export from qqtools.torch.qdataset until removal in 1.6.0."
+introduced_in = "1.4.2"
+legacy_removed_in = "1.6.0"
+transition_purged_in = "1.6.0"
+marker = "QQTOOLS-COMPAT-0033"
+owner = "torch"
+verification = ["tests/unit/torch/qdataset/test_qdataset_compat_imports.py"]
+extensions = []
+
+[[items]]
+id = "QQTOOLS-COMPAT-0034"
+component = "torch.qdataset.load-data"
+kind = "public_api"
+status = "compatibility_active"
+summary = "qDictDataset subclasses overriding neither get() nor load_data() emit a one-time FutureWarning per class until 1.6.0 convergence on the load_data() lifecycle hook."
+introduced_in = "1.4.2"
+legacy_removed_in = "1.6.0"
+transition_purged_in = "1.6.0"
+marker = "QQTOOLS-COMPAT-0034"
+owner = "torch"
+verification = ["tests/unit/torch/qdataset/test_qsubview.py"]
+extensions = []

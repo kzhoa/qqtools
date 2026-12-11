@@ -624,7 +624,7 @@ def test_empty_staged_dataset_skips_large_space_preflight(tmp_path: Path, monkey
     root = tmp_path / "dataset"
     _write_lmdb(root / "raw" / "data.lmdb", [])
     monkeypatch.setattr(
-        "qqtools.torch.qlmdbdataset.shutil.disk_usage",
+        "qqtools.torch.qdataset.qlmdbdataset.shutil.disk_usage",
         lambda path: type("Usage", (), {"free": 0})(),
     )
 
@@ -715,7 +715,7 @@ def test_dataloader_context_falls_back_to_spawn(tmp_path: Path, monkeypatch):
     _write_lmdb(root / "raw" / "data.lmdb", _samples([1.0]))
     dataset = _PlainDataset(root, ["raw/data.lmdb"])
     monkeypatch.setattr(
-        "qqtools.torch.qlmdbdataset.multiprocessing.get_all_start_methods",
+        "qqtools.torch.qdataset.qlmdbdataset.multiprocessing.get_all_start_methods",
         lambda: ["spawn"],
     )
 

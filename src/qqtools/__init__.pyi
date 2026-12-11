@@ -33,11 +33,12 @@ from .torch.qcontextprovider import qContextProvider as qContextProvider
 from .torch.qdataset import qData as qData
 from .torch.qdataset import qDictDataloader as qDictDataloader
 from .torch.qdataset import qDictDataset as qDictDataset
+from .torch.qdataset import qLmdbDataset as qLmdbDataset
+from .torch.qdataset import qSubView as qSubView
 from .torch.qfreeze import freeze_module as freeze_module
 from .torch.qfreeze import freeze_rand as freeze_rand
 from .torch.qfreeze import unfreeze_module as unfreeze_module
 from .torch.qgpu import parse_device as parse_device
-from .torch.qlmdbdataset import qLmdbDataset as qLmdbDataset
 from .torch.qmgraph import qtriplets as qtriplets
 from .torch.qscatter import scatter as scatter
 from .torch.qscatter import softmax as softmax

@@ -1034,3 +1034,57 @@ The integrated unit/DataLoader suite passed 776 tests; the separate experimental
 passed 443 tests (including 328 experimental checks). Both exact runs and the timing smoke
 matrix passed. No high-confidence review findings remain; retaining an additional old-start
 best search is a separate quality/latency tradeoff, not part of this integration.
+
+## qSubView Balance Integration
+
+When `qLmdbDataset.from_subview(...)` is used with `balance_mode != "none"`, balance
+metadata and cost resolution are scoped to the subview (never scanning full `source_size`
+or writing to `<root>/processed/`). See [qsubview.md](qsubview.md) for the `qSubView`
+artifact format and materialization lifecycle.
+
+### Cost Resolution
+
+`qLmdbDataset` invokes `get_sample_cost(idx)` over the subview's active index space only
+(`subview.indices` when unmaterialized; `range(len(subview))` when already materialized),
+never scanning full `source_size`.
+
+### `balance_meta.npz` Cache Format (`<processed_dir>/subviews/<subview_id>/`)
+
+To avoid order collisions between logical-order `runtime` reads and physically reordered
+`rewrite` LMDBs in the same flat directory, `balance_meta.npz` stores distinct array keys
+alongside `npz_sha256`:
+
+- `logical_costs`: 1D `float64` costs in logical `subview.indices` order. Written and
+  read by `balance_mode="runtime"`, and also written alongside `sample_costs` by
+  `balance_mode="rewrite"` (allowing bidirectional cache reuse without rescanning).
+- `sample_costs`: 1D `float64` costs in physical `0..k-1` order aligned with a
+  `kind == "rewrite"` `data.lmdb`. Written and read only by `balance_mode="rewrite"`.
+- `npz_sha256`: source `.npz` SHA-256 fingerprint.
+
+Writes are serialized with the per-target `FileLock` and published via atomic
+`tmp -> os.replace`. If the target directory is unavailable (`root=None` without
+`subview_processed_dir`) or read-only (`OSError`), `materialize=False, balance_mode="runtime"`
+warns and keeps `logical_costs` in memory.
+
+### `materialize` × `balance_mode` Matrix
+
+| `materialize` | `balance_mode` | Behavior |
+| --- | --- | --- |
+| `False` | `"none"` | Zero disk writes, zero locks. |
+| `False` | `"runtime"` | Caches `logical_costs` in `balance_meta.npz` (graceful in-memory fallback on read-only/`root=None`). |
+| `False` | `"rewrite"` | **Fail-fast `ValueError`** (`rewrite` requires `materialize=True`). |
+| `True` | `"none"` | Materializes `<target>/` (`kind: "view"`, no `balance_meta.npz`). |
+| `True` | `"runtime"` | Materializes `<target>/` (`kind: "view"`) and caches `logical_costs` in `balance_meta.npz`. Changing `balance_seed` never rebuilds `data.lmdb`. |
+| `True` | `"rewrite"` | Single-pass materialization into `<target>/` (`kind: "rewrite"`): writes physically reordered `data.lmdb`, `balance_meta.npz` (`sample_costs` + `logical_costs`), and `meta.json`. |
+
+### Boundary Rules
+
+- **Seed-independent `rewrite` reuse**: `balance_strategy` and `balance_seed` are
+  recorded in `rewrite`'s `meta.json` for provenance only. Subsequent runs with any
+  `balance_seed` reuse the materialized `rewrite` directory directly; `BalancedBatchSampler`
+  applies the current run's `balance_seed` in memory.
+- **`rewrite_staging_dir` exclusion**: Passing `rewrite_staging_dir` with a non-None
+  `subview` raises `ValueError` (subview rewrite is already single-pass).
+- **DDP `to_dataloader()` note**: When `balance_mode="none"`, `qLmdbDataset.to_dataloader()`
+  does not attach a `DistributedSampler`; callers requiring DDP sharding for unbalanced
+  loaders should pass an explicit sampler or external loader builder.

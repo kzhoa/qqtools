@@ -28,8 +28,7 @@ lazy_export(".data.qdatalist", "qDataList", "qList")
 
 # -- torch related class--
 lazy_export(".qtimer", "Timer")
-lazy_export(".torch.qdataset", "qData", "qDictDataloader", "qDictDataset")
-lazy_export(".torch.qlmdbdataset", "qLmdbDataset")
+lazy_export(".torch.qdataset", "qData", "qDictDataloader", "qDictDataset", "qLmdbDataset", "qSubView")
 lazy_export(".torch.nn.donothing", "Donothing")
 
 # first-class module
