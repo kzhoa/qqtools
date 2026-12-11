@@ -459,7 +459,8 @@ def test_doctor_fix_confirms_on_terminal_and_rechecks_after_repair(machine, stal
         declined = cli("doctor", str(alias), "--fix", *flags, tty=tty, answers=answers)
         assert declined.code != 0 and record.read_bytes() == before, declined
     fixed = cli("doctor", str(alias), "--fix", tty=True, answers="y\n")
-    assert fixed.code == 0 and "repair completed" in fixed.out, fixed.out + fixed.err
+    plain_out = re.sub(r"\x1b\[[0-9;]*m", "", fixed.out)
+    assert fixed.code == 0 and "repair completed" in plain_out, fixed.out + fixed.err
     (current,) = machine.load_registry()[1]
     assert current.enabled and current.generation == binding.generation
     assert machine.registration_status(current)["write_eligible"]

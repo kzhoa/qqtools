@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import builtins
 import fcntl
+import gc
 import io as io_module
 import json
 import os
@@ -73,6 +74,10 @@ class _SyscallRecorder:
         self.fd_positions: dict[int, int] = {}
         self.source_read_positions: list[int] = []
         self.calls: list[tuple[str, str]] = []
+        # Flush deferred finalizers from earlier tests in the same worker before
+        # installing global os.stat interception (linecache calls os.stat when
+        # formatting unraisable exceptions or warnings).
+        gc.collect()
 
         for name in self._COUNTED_OS_CALLS:
             original = getattr(os, name)
