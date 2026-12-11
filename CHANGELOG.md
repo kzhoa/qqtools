@@ -6,6 +6,8 @@
 
 - qpipeline:
   - Fail fast on missing `ema_state_dict` during checkpoint resume when EMA is enabled, rather than silently skipping EMA state restoration.
+- Developer tooling and CI:
+  - Harden `qexp` integration tests against ANSI color output on TTY terminals and deferred cross-test GC finalizers during syscall budget checks.
 
 - torch.qdataset (compatibility level L0):
   - Consolidate `qDictDataset`, `qLmdbDataset`, `qLmdbDatasetBase`, and `_BalancedDatasetProvider` under `qqtools.torch.qdataset`, with `FutureWarning` forwarding shims at `qqtools.torch.qlmdbdataset` and `qqtools.torch.qbalanceddataset` (`QQTOOLS-COMPAT-0033`, scheduled for removal in `1.6.0`).
