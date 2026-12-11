@@ -18,6 +18,9 @@ GroupSource = Literal["cli", "manifest", "none", None]
 SubmissionMode = Literal["command", "file"]
 SubmissionOutcome = Literal["committed", "rejected", "pending", "unknown", "preview"]
 
+# Shared sentinel for omitted submission override parameters (distinct from None).
+UNSET = object()
+
 
 def _freeze(value: Any) -> Any:
     """Recursively freeze JSON-like request data without copying Path values."""
@@ -239,5 +242,6 @@ __all__ = [
     "SubmissionOutcome",
     "SubmissionRequest",
     "SubmissionResult",
+    "UNSET",
     "submission_result_payload",
 ]

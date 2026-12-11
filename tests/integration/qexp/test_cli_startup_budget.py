@@ -107,3 +107,60 @@ for name in ("dispatch_loop", "control_plane", "idle_job", "project_io.controlle
     assert "qqtools.plugins.qexp.agent." + name not in sys.modules, name
 """
     subprocess.run([sys.executable, "-c", script], check=True)
+
+
+_FORBIDDEN_HEAVY_PACKAGES = ("torch", "scipy", "numpy", "rich", "yaml", "matplotlib", "pandas")
+
+
+def test_import_qqtools_qexp_stays_within_import_budget() -> None:
+    env = dict(os.environ)
+    pythonpath = env.get("PYTHONPATH")
+    env["PYTHONPATH"] = f"{_SRC_ROOT}{os.pathsep}{pythonpath}" if pythonpath else str(_SRC_ROOT)
+    for mod in ("qqtools.qexp", "qqtools.plugins.qexp"):
+        script = (
+            "import json, sys\n"
+            f"import {mod}\n"
+            f"forbidden = {_FORBIDDEN_HEAVY_PACKAGES!r}\n"
+            "leaked = sorted(m for m in sys.modules if any(m == pkg or m.startswith(pkg + '.') for pkg in forbidden))\n"
+            "assert not leaked, f'unexpected heavy imports for " + mod + ": {leaked}'\n"
+        )
+        subprocess.run([sys.executable, "-c", script], check=True, env=env)
+
+
+def test_hot_cli_json_paths_do_not_load_heavy_or_yaml_packages(tmp_path: Path) -> None:
+    from qqtools.plugins.qexp import init_shared_root, submit
+    from qqtools.plugins.qexp.agent.context import MachineRuntime
+    from qqtools.plugins.qexp.agent.setup import initialize_machine, register_projects
+
+    proj_dir = tmp_path / "proj"
+    proj_dir.mkdir()
+    cfg = init_shared_root(proj_dir / ".qexp", "gpu-1", runtime_root=tmp_path / "init-rt")
+    runtime = MachineRuntime(tmp_path / "machine-rt")
+    initialize_machine(runtime, "gpu-1")
+    register_projects(runtime, [cfg.shared_root])
+    task = submit(cfg, ["echo", "ok"], name="budget-task")
+
+    env = dict(os.environ)
+    pythonpath = env.get("PYTHONPATH")
+    env["PYTHONPATH"] = f"{_SRC_ROOT}{os.pathsep}{pythonpath}" if pythonpath else str(_SRC_ROOT)
+    env["HOME"] = str(tmp_path)
+
+    for subcommand in (
+        ["-p", str(proj_dir), "--machine-runtime-root", str(runtime.root), "ps", "--json"],
+        ["-p", str(proj_dir), "--machine-runtime-root", str(runtime.root), "project", "status", "--json"],
+        ["-p", str(proj_dir), "--machine-runtime-root", str(runtime.root), "show", task.task_id, "--json"],
+    ):
+        script = (
+            "import io, json, sys\n"
+            "from contextlib import redirect_stdout, redirect_stderr\n"
+            "from qqtools.plugins.qexp.cli.entrypoint import main\n"
+            "out, err = io.StringIO(), io.StringIO()\n"
+            "with redirect_stdout(out), redirect_stderr(err):\n"
+            f"    rc = main({subcommand!r})\n"
+            "assert rc == 0, f'exit={rc} err={err.getvalue()}'\n"
+            "json.loads(out.getvalue())\n"
+            f"forbidden = {_FORBIDDEN_HEAVY_PACKAGES!r}\n"
+            "leaked = sorted(m for m in sys.modules if any(m == pkg or m.startswith(pkg + '.') for pkg in forbidden))\n"
+            "assert not leaked, f'command {" + repr(subcommand) + "} loaded forbidden modules: {leaked}'\n"
+        )
+        subprocess.run([sys.executable, "-c", script], check=True, env=env)

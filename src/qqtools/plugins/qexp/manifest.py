@@ -19,6 +19,7 @@ from yaml.nodes import MappingNode
 
 from .runtime.records import validate_gpu_limit, validate_group_name, validate_identifier
 from .runtime.task_env import _check_env_wrapper_smuggling, validate_explicit_env, validate_inherit_mode
+from .submission_contracts import UNSET as UNSET
 
 _ROOT_KEYS = {"group", "defaults", "tasks"}
 _GROUP_KEYS = {"name", "workers"}
@@ -323,9 +324,6 @@ class ManifestNormalization:
             "field_sources": [dict(item) for item in self.field_sources],
             "manifest_path": str(self.manifest_path),
         }
-
-
-UNSET = object()
 
 
 def _placement(value: Any, path: str) -> dict[str, Any]:

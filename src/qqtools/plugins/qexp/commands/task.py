@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING, Any, Callable
 
 from ..config_types import RootConfig
 from ..layout import ensure_machine_layout, ensure_shared_layout, validate_root_contract
-from ..manifest import UNSET, parse_submission_manifest
 from ..runtime.availability import (
     AvailabilityTransitionRequest,
     AvailabilityTransitionResult,
@@ -46,7 +45,7 @@ from ..runtime.supersession import (
     supersession_operation_id,
 )
 from ..runtime.tasks import load_task, save_task
-from ..submission_contracts import SubmissionRequest
+from ..submission_contracts import UNSET, SubmissionRequest
 
 if TYPE_CHECKING:
     from ..agent.context import ExecutionContext
@@ -138,6 +137,8 @@ def batch_submit(
     idempotency_key: str | None = None,
     on_prepared: Callable[[str, str], None] | None = None,
 ) -> RuntimeSubmissionResult:
+    from ..manifest import parse_submission_manifest
+
     group_name = validate_group_name(group)
     manifest = parse_submission_manifest(
         Path(manifest_path),

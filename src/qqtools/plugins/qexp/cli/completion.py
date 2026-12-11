@@ -12,6 +12,8 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from ..infrastructure.cache_path import iter_cache_db_candidates
+
 _HANDLE_DESCRIPTIONS: tuple[tuple[str, str], ...] = (
     ("@last", "Most recently submitted Task"),
     ("@running", "Currently running Tasks"),
@@ -215,7 +217,12 @@ def _read_group_candidates(shared_root: Path | None, *, deadline: float) -> list
     return results
 
 
-def _read_recent_tasks(shared_root: Path | None, *, deadline: float) -> list[tuple[str, str]]:
+def _read_recent_tasks(
+    shared_root: Path | None,
+    *,
+    deadline: float,
+    machine_runtime_root: Path | None = None,
+) -> list[tuple[str, str]]:
     if shared_root is None or time.monotonic() >= deadline:
         return []
     # Fast path: query the local read-only SQLite observation cache when available.
@@ -223,25 +230,36 @@ def _read_recent_tasks(shared_root: Path | None, *, deadline: float) -> list[tup
         identity = json.loads((shared_root / "project" / "identity.json").read_text(encoding="utf-8"))
         pid = (identity.get("project") or {}).get("project_id")
         if isinstance(pid, str) and pid:
-            db_path = Path("/tmp") / f"qqtools-qexp-{os.getuid()}" / "observation-cache" / f"{pid}.sqlite3"
-            st = db_path.lstat()
-            if stat.S_ISREG(st.st_mode):
-                conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=0.02)
+            project_runtime_root = machine_runtime_root / "projects" / pid if machine_runtime_root is not None else None
+            for db_path in iter_cache_db_candidates(
+                project_id_value=pid,
+                runtime_root=project_runtime_root,
+                read_only=True,
+            ):
+                if time.monotonic() >= deadline:
+                    break
                 try:
-                    rows = conn.execute(
-                        "SELECT task_id, COALESCE(name, ''), COALESCE(phase, '') "
-                        "FROM task_obs WHERE deleted = 0 "
-                        "ORDER BY CASE WHEN phase IN ('running','starting','claimed','queued','blocked') "
-                        "THEN 0 ELSE 1 END, phase_changed_at DESC, created_at DESC LIMIT 20"
-                    ).fetchall()
-                finally:
-                    conn.close()
-                if rows:
-                    return [
-                        (task_id, f"{name} · {phase}" if name and phase else name or phase)
-                        for task_id, name, phase in rows
-                        if isinstance(task_id, str)
-                    ]
+                    st = db_path.lstat()
+                    if not stat.S_ISREG(st.st_mode):
+                        continue
+                    conn = sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True, timeout=0.02)
+                    try:
+                        rows = conn.execute(
+                            "SELECT task_id, COALESCE(name, ''), COALESCE(phase, '') "
+                            "FROM task_obs WHERE deleted = 0 "
+                            "ORDER BY CASE WHEN phase IN ('running','starting','claimed','queued','blocked') "
+                            "THEN 0 ELSE 1 END, phase_changed_at DESC, created_at DESC LIMIT 20"
+                        ).fetchall()
+                    finally:
+                        conn.close()
+                    if rows:
+                        return [
+                            (task_id, f"{name} · {phase}" if name and phase else name or phase)
+                            for task_id, name, phase in rows
+                            if isinstance(task_id, str)
+                        ]
+                except (OSError, ValueError, TypeError, sqlite3.Error):
+                    continue
     except (OSError, ValueError, TypeError, sqlite3.Error):
         pass
 
@@ -280,14 +298,25 @@ def _read_recent_tasks(shared_root: Path | None, *, deadline: float) -> list[tup
 
 
 def _task_selector_candidates(
-    handler: str, shared_root: Path | None, *, include_handles: bool, deadline: float
+    handler: str,
+    shared_root: Path | None,
+    *,
+    include_handles: bool,
+    deadline: float,
+    machine_runtime_root: Path | None = None,
 ) -> list[tuple[str, str]]:
     candidates: list[tuple[str, str]] = []
     if include_handles:
         allowed_handles = _TASK_HANDLE_SETS.get(handler, ("@last",))
         handle_desc = dict(_HANDLE_DESCRIPTIONS)
         candidates.extend((handle, handle_desc.get(handle, "Task selector")) for handle in allowed_handles)
-    candidates.extend(_read_recent_tasks(shared_root, deadline=deadline))
+    candidates.extend(
+        _read_recent_tasks(
+            shared_root,
+            deadline=deadline,
+            machine_runtime_root=machine_runtime_root,
+        )
+    )
     return candidates
 
 
@@ -446,7 +475,11 @@ def complete_command_line(
             raw_candidates = _read_group_candidates(shared_root, deadline=deadline)
         elif pending_opt == "--depends-on":
             raw_candidates = _task_selector_candidates(
-                "porcelain_run", shared_root, include_handles=True, deadline=deadline
+                "porcelain_run",
+                shared_root,
+                include_handles=True,
+                deadline=deadline,
+                machine_runtime_root=runtime_root,
             )
         if eq_prefix:
             raw_candidates = [(f"{eq_prefix}{val}", desc) for val, desc in raw_candidates]
@@ -477,7 +510,13 @@ def complete_command_line(
         candidates = [(str(c), "") for c in active_pos.choices]
     elif handler in _TASK_TARGET_HANDLERS and pos_idx == 0:
         include_handles = handler != "task_availability_set" and not handler.startswith("task_dependencies_")
-        candidates = _task_selector_candidates(handler, shared_root, include_handles=include_handles, deadline=deadline)
+        candidates = _task_selector_candidates(
+            handler,
+            shared_root,
+            include_handles=include_handles,
+            deadline=deadline,
+            machine_runtime_root=runtime_root,
+        )
     elif handler.startswith("group_") and pos_idx == 0:
         candidates = _read_group_candidates(shared_root, deadline=deadline)
     elif handler in _PROJECT_TARGET_HANDLERS and pos_idx == 0:

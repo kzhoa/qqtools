@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-import os
+import logging
 import sqlite3
-import stat
 from pathlib import Path
 from typing import Any
 
+from ...infrastructure.cache_path import LOCAL_FS_TYPES, is_local_fs, iter_cache_db_candidates, resolve_cache_db_path
+from ...infrastructure.cache_path import ensure_secure_dir as _ensure_secure_dir
 from ..locks import shared
-from ..project_format import project_id
 from ..records import TASK_PHASES
 from .event_log import (
     compaction_lock_path,
@@ -20,6 +20,7 @@ from .event_log import (
 )
 
 _CACHE_SCHEMA_VERSION = 2
+_LOGGER = logging.getLogger(__name__)
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS cache_meta (
@@ -80,63 +81,22 @@ CREATE TABLE IF NOT EXISTS closed_segment_sizes (
 """
 
 
-def _ensure_secure_dir(path: Path, *, enforce_private_mode: bool = False) -> Path:
-    """Ensure `path` is a real directory owned by the current UID (never a symlink)."""
-    uid = os.getuid()
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
+def _connect(db_path: Path | None) -> sqlite3.Connection:
+    target = ":memory:" if db_path is None else str(db_path)
+    conn = sqlite3.connect(target, timeout=5.0, isolation_level=None)
     try:
-        os.mkdir(path, 0o700)
-    except FileExistsError:
-        pass
-    fd = os.open(path, flags)
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISDIR(info.st_mode):
-            raise PermissionError(f"Observation cache path is not a directory: {path}")
-        if info.st_uid != uid:
-            raise PermissionError(f"Observation cache directory {path} is not owned by uid {uid}.")
-        if enforce_private_mode and (info.st_mode & 0o077) != 0:
-            os.fchmod(fd, 0o700)
-            info = os.fstat(fd)
-            if (info.st_mode & 0o077) != 0:
-                raise PermissionError(f"Observation cache directory {path} has unsafe permissions.")
-    finally:
-        os.close(fd)
-    return path
-
-
-def _tmp_cache_db_path(cfg: object) -> Path:
-    pid = project_id(cfg.shared_root)
-    uid = os.getuid()
-    tmp_base = _ensure_secure_dir(Path("/tmp") / f"qqtools-qexp-{uid}", enforce_private_mode=True)
-    cache_dir = _ensure_secure_dir(tmp_base / "observation-cache", enforce_private_mode=True)
-    return cache_dir / f"{pid}.sqlite3"
-
-
-def resolve_cache_db_path(cfg: object) -> Path:
-    """Resolve the local SQLite WAL cache path, falling back to a private /tmp directory."""
-    pid = project_id(cfg.shared_root)
-    runtime_root = getattr(cfg, "runtime_root", None)
-    if isinstance(runtime_root, Path):
-        try:
-            runtime_root.mkdir(parents=True, exist_ok=True)
-            cache_dir = _ensure_secure_dir(runtime_root / "observation-cache", enforce_private_mode=False)
-            return cache_dir / f"{pid}.sqlite3"
-        except OSError:
-            pass
-    return _tmp_cache_db_path(cfg)
-
-
-def _connect(db_path: Path) -> sqlite3.Connection:
-    conn = sqlite3.connect(str(db_path), timeout=5.0, isolation_level=None)
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA synchronous=NORMAL")
-    conn.execute("PRAGMA busy_timeout=5000")
-    version_row = conn.execute("PRAGMA user_version").fetchone()
-    current_version = int(version_row[0]) if version_row is not None else 0
-    if current_version != _CACHE_SCHEMA_VERSION:
-        conn.executescript(_SCHEMA_SQL)
-        conn.execute(f"PRAGMA user_version = {_CACHE_SCHEMA_VERSION}")
+        if db_path is not None:
+            conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA busy_timeout=5000")
+        version_row = conn.execute("PRAGMA user_version").fetchone()
+        current_version = int(version_row[0]) if version_row is not None else 0
+        if current_version != _CACHE_SCHEMA_VERSION:
+            conn.executescript(_SCHEMA_SQL)
+            conn.execute(f"PRAGMA user_version = {_CACHE_SCHEMA_VERSION}")
+    except Exception:
+        conn.close()
+        raise
     return conn
 
 
@@ -361,25 +321,66 @@ def _prefix_upper_bound(prefix: str) -> str:
 class LocalObservationCache:
     """Incremental local SQLite WAL projection over a shared task-events epoch."""
 
-    def __init__(self, cfg: object, *, db_path: Path | None = None) -> None:
+    def __init__(
+        self,
+        cfg: object,
+        *,
+        db_path: Path | None = None,
+        cache_root: str | Path | None = None,
+        mountinfo_text: str | None = None,
+    ) -> None:
         self._cfg = cfg
         if db_path is not None:
-            self._db_path = db_path
+            self._db_path: Path | None = db_path
             self._conn = _connect(self._db_path)
             return
-        primary = resolve_cache_db_path(cfg)
-        try:
-            self._conn = _connect(primary)
-            self._db_path = primary
-        except (OSError, sqlite3.Error):
-            fallback = _tmp_cache_db_path(cfg)
-            if fallback == primary:
-                raise
-            self._conn = _connect(fallback)
-            self._db_path = fallback
+        candidates = iter_cache_db_candidates(
+            cfg,
+            cache_root=cache_root,
+            mountinfo_text=mountinfo_text,
+        )
+        tried_any = False
+        last_error: BaseException | None = None
+        previous_candidate: Path | None = None
+        for candidate in candidates:
+            if previous_candidate is not None:
+                _LOGGER.warning(
+                    "Observation cache DB at %s failed to open or verify (%s); "
+                    "falling back to next local candidate without unlinking.",
+                    previous_candidate,
+                    last_error,
+                )
+            tried_any = True
+            try:
+                self._conn = _connect(candidate)
+                self._db_path = candidate
+                return
+            except (OSError, sqlite3.Error) as exc:
+                last_error = exc
+                previous_candidate = candidate
+
+        if not tried_any:
+            _LOGGER.warning(
+                "No verified local filesystem candidate is available for the qexp observation cache "
+                "(checked runtime_root, cache_root/QEXP_CACHE_ROOT, XDG_RUNTIME_DIR, and /tmp); "
+                "falling back to ':memory:', which replays event segments on each call while holding "
+                "shared(compaction_lock). Configure an explicit local cache_root (e.g., QEXP_CACHE_ROOT) "
+                "to enable persistent local caching."
+            )
+            self._db_path = None
+            self._conn = _connect(None)
+            return
+
+        _LOGGER.warning(
+            "Observation cache DB at %s failed to open or verify (%s); no remaining local file candidates.",
+            previous_candidate,
+            last_error,
+        )
+        assert last_error is not None
+        raise last_error
 
     @property
-    def db_path(self) -> Path:
+    def db_path(self) -> Path | None:
         return self._db_path
 
     def close(self) -> None:
@@ -684,6 +685,8 @@ class LocalObservationCache:
 
 
 __all__ = [
+    "LOCAL_FS_TYPES",
     "LocalObservationCache",
+    "is_local_fs",
     "resolve_cache_db_path",
 ]

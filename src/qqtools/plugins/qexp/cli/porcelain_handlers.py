@@ -32,7 +32,6 @@ from ..commands.summary import build_ps_summary, build_task_why
 from ..config_types import RootConfig
 from ..gpu_policy import parse_gpu_id_list, reset_gpu_policy, set_gpu_policy, show_gpu_policy
 from ..layout import load_context, project_id
-from ..manifest import UNSET, normalize_command_submission, parse_submission_manifest, read_submission_manifest
 from ..project_resolution import resolve_submission_project
 from ..runtime.group_namespace import GroupRecordNotFound, read_group
 from ..runtime.observation.api import ObservationError
@@ -46,7 +45,7 @@ from ..runtime.task_env import (
     validate_explicit_env,
     validate_inherit_mode,
 )
-from ..submission_contracts import ProjectSelection, SubmissionRequest
+from ..submission_contracts import UNSET, ProjectSelection, SubmissionRequest
 from .errors import CliOperationalError, CliUsageError
 from .interaction import ask_yes_no as _prompt_confirm
 from .interaction import is_interactive_session
@@ -260,6 +259,8 @@ def prepare_porcelain_run_request(
     on_project_resolved: Callable[[ProjectSelection], None] | None = None,
 ) -> SubmissionRequest:
     """Build a canonical SubmissionRequest for `qexp run` using submit's Project resolution."""
+    from ..manifest import normalize_command_submission, parse_submission_manifest, read_submission_manifest
+
     if getattr(args, "manifest_file", None) and getattr(args, "argv", None):
         raise SubmissionInputError("-f/--file cannot be combined with an inline COMMAND.")
 

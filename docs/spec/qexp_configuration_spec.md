@@ -156,6 +156,7 @@ Every configurable field in `qexp` MUST bind to exactly one primary scope accord
 | `QEXP_SHARED_ROOT` | Project dir or `.qexp` path | Unset | Active Project selector. | `-p/--project PATH` |
 | `QEXP_MACHINE` | Logical machine name | Unset | Machine identity assertion (conflicts with differing `--expect-machine`). | `--expect-machine NAME` |
 | `QEXP_RUNTIME_ROOT` | Directory path | Unset | Overrides project-local runtime root for unbound observation. | `--runtime-root PATH` |
+| `QEXP_CACHE_ROOT` | Verified local-filesystem directory path | Unset | Explicit local override for `LocalObservationCache` SQLite WAL storage when `runtime_root` resides on a network/parallel filesystem (fallback order: local `runtime_root` → local `QEXP_CACHE_ROOT` → local `0o700` `XDG_RUNTIME_DIR` → local `/tmp/qqtools-qexp-<uid>` → `:memory:` with warning). | None (env or `cache_root` kwarg) |
 | `NO_COLOR` | Any non-empty string | Unset | Disables ANSI color output in human CLI views. | `--json` / `--format json` |
 | `TERM` | Standard terminal type (`"dumb"` disables color/curses) | OS default | Controls ANSI color and interactive watch rendering. | None |
 | `<webhook_env>`, `<signing.env>` | User-chosen `[A-Za-z_][A-Za-z0-9_]*` | None | Dynamically read at notification delivery when configured via `qexp notify`. | `qexp notify setup/set` |

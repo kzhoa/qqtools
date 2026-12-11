@@ -48,6 +48,8 @@ def _qexp_integration_prerequisites(
     environment = qexp_resource_scope.child_environment()
     monkeypatch.delenv("TMUX", raising=False)
     monkeypatch.delenv("TMUX_PANE", raising=False)
+    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+    monkeypatch.delenv("QEXP_CACHE_ROOT", raising=False)
     for name in (
         "TMPDIR",
         "TMP",
