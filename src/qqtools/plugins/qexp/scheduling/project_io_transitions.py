@@ -114,9 +114,14 @@ def _persist_starting_pair_locked(
     def write_attempt(value: AttemptRecord) -> None:
         target = attempt_path(cfg.shared_root, value.task_id, value.attempt_number)
         if mutation_fence is None:
-            atomic_replace(target, value.to_dict())
+            atomic_replace(target, value.to_dict(), verify_inode=False)
         else:
-            atomic_replace(target, value.to_dict(), before_replace=lambda _stat: mutation_fence())
+            atomic_replace(
+                target,
+                value.to_dict(),
+                before_replace=lambda _stat: mutation_fence(),
+                verify_inode=False,
+            )
 
     result = transition_attempt_ownership(
         cfg,
@@ -142,6 +147,59 @@ def _persist_starting_pair_locked(
         setattr(attempt, field, copy.deepcopy(getattr(result.attempt, field)))
 
 
+def committed_claim_evidence_locked(
+    cfg: object,
+    candidate: Mapping[str, Any],
+    offer: Mapping[str, Any],
+    task: TaskRecord,
+) -> dict[str, Any] | None:
+    """Recover only an exact claim that still owns current execution authority under authority_locks."""
+    claim = task.claim_control.get("active_claim") or {}
+    owns_current_authority = (
+        claim.get("attempt_id") == candidate["attempt_id"]
+        and claim.get("attempt_number") == candidate["attempt_number"]
+        and claim.get("reservation_id") == offer["reservation_id"]
+        and claim.get("fencing_token") == candidate["fencing_token"]
+        and task.attempt_control.get("current_attempt_id") == candidate["attempt_id"]
+        and task.attempt_control.get("current_attempt_number") == candidate["attempt_number"]
+    )
+    if not owns_current_authority:
+        return None
+    if claim.get("machine_name") != cfg.machine_name:
+        raise RuntimeError("matching shared claim belongs to another machine")
+
+    path = attempt_path(cfg.shared_root, candidate["task_id"], candidate["attempt_number"])
+    try:
+        attempt = read_json(path)["attempt"]
+    except FileNotFoundError as exc:
+        raise RuntimeError("matching shared claim is not yet durably materialized") from exc
+    if not isinstance(attempt, dict):
+        raise RuntimeError("matching shared claim has invalid attempt evidence")
+    gpu_ids = list(offer["gpu_ids"])
+    exact_attempt = (
+        attempt.get("machine_name") == cfg.machine_name
+        and attempt.get("attempt_id") == candidate["attempt_id"]
+        and attempt.get("task_id") == candidate["task_id"]
+        and attempt.get("attempt_number") == candidate["attempt_number"]
+        and attempt.get("reservation_id") == offer["reservation_id"]
+        and attempt.get("current_fencing_token") == candidate["fencing_token"]
+        and attempt.get("assigned_gpus") == gpu_ids
+    )
+    if not exact_attempt:
+        raise RuntimeError("matching shared claim has inconsistent attempt evidence")
+    if attempt.get("phase") not in {"claimed", "starting", "running"}:
+        raise RuntimeError("matching shared claim is awaiting authority reconciliation")
+    return {
+        "outcome": "claimed",
+        "attempt_id": candidate["attempt_id"],
+        "attempt_number": candidate["attempt_number"],
+        "fencing_token": candidate["fencing_token"],
+        "reservation_id": offer["reservation_id"],
+        "gpu_ids": gpu_ids,
+        "cpu_slots": offer["cpu_slots"],
+    }
+
+
 def claim_project_io_candidate(
     cfg: RootConfig,
     candidate: dict[str, Any],
@@ -152,6 +210,8 @@ def claim_project_io_candidate(
     admission_role: str,
     source_revisions: dict[str, int],
     mutation_fence: Callable[[], None],
+    initial_task: TaskRecord | None = None,
+    checked_under_lock: bool = False,
 ) -> dict[str, Any]:
     """Commit one observed candidate using its already-owned local resource offer.
 
@@ -160,16 +220,35 @@ def claim_project_io_candidate(
     """
     no_claim = lambda reason: {"outcome": "no_claim", "reason": reason}
     task_id = candidate.get("task_id")
+
+    def pre_lock_no_claim(reason: str) -> dict[str, Any]:
+        if not checked_under_lock and isinstance(task_id, str) and task_id:
+            try:
+                probe_task = initial_task if initial_task is not None else load_task(cfg, task_id)
+            except (FileNotFoundError, KeyError, ValueError):
+                probe_task = None
+            if probe_task is not None and probe_task.task_id == task_id:
+                with authority_locks(cfg, probe_task):
+                    try:
+                        locked_task = load_task(cfg, task_id)
+                    except (FileNotFoundError, KeyError, ValueError):
+                        locked_task = None
+                    if locked_task is not None:
+                        committed = committed_claim_evidence_locked(cfg, candidate, offer, locked_task)
+                        if committed is not None:
+                            return committed
+        return no_claim(reason)
+
     if not isinstance(task_id, str) or not task_id:
         return no_claim("offer_mismatch")
     if admission_role not in {"primary", "borrow"}:
-        return no_claim("admission_role_changed")
+        return pre_lock_no_claim("admission_role_changed")
     if candidate.get("admission_role") != admission_role or (
         candidate.get("group_name") is not None and offer.get("worker_scheduling_role") != admission_role
     ):
-        return no_claim("admission_role_changed")
+        return pre_lock_no_claim("admission_role_changed")
     if admission_role == "borrow" and (candidate.get("group_name") is None or offer.get("group_name") is None):
-        return no_claim("admission_role_changed")
+        return pre_lock_no_claim("admission_role_changed")
     expected_source_revisions = {
         "ready_index": source_revisions.get("ready_index"),
         "task": candidate.get("task_revision"),
@@ -179,10 +258,10 @@ def claim_project_io_candidate(
     if candidate.get("group_revision") is not None:
         expected_source_revisions["group"] = candidate.get("group_revision")
     if source_revisions != expected_source_revisions:
-        return no_claim("ready_changed")
+        return pre_lock_no_claim("ready_changed")
     ready_status = read_ready_index_status(cfg)
     if ready_status.get("state") != "active" or ready_status.get("revision") != source_revisions["ready_index"]:
-        return no_claim("ready_changed")
+        return pre_lock_no_claim("ready_changed")
     if not offer_matches_claim_candidate(
         candidate,
         offer,
@@ -191,10 +270,10 @@ def claim_project_io_candidate(
         registration_generation=registration_generation,
         admission_role=admission_role,
     ):
-        return no_claim("offer_mismatch")
+        return pre_lock_no_claim("offer_mismatch")
 
     if log_admission_status(cfg.shared_root)["state"] != "ready":
-        return no_claim("attempt_logs_unverified")
+        return pre_lock_no_claim("attempt_logs_unverified")
     policy = load_lease_policy(cfg)
     capability = clock_capability(cfg, policy)
     authority_mode = "bounded_lease" if capability.is_healthy else "holder_bound"
@@ -204,229 +283,245 @@ def claim_project_io_candidate(
         persist_clock_observation(cfg, capability.observation)
         clock_evidence = _clock_evidence(capability.observation)
 
-    initial = load_task(cfg, task_id)
+    initial = initial_task if initial_task is not None else load_task(cfg, task_id)
     if initial.group_name != candidate.get("group_name"):
-        return no_claim("group_changed")
-    with authority_locks(cfg, initial), claim_log_admission(cfg.shared_root) as ready:
-        if not ready:
-            return no_claim("attempt_logs_unverified")
-        registration_envelope = load_machine_registration(cfg) or {}
-        registration = registration_envelope.get("registration")
-        if (
-            not isinstance(registration, dict)
-            or registration.get("project_id") != project_id
-            or registration.get("shared_root") != str(cfg.shared_root)
-            or registration.get("machine_name") != cfg.machine_name
-            or registration.get("generation") != registration_generation
-            or not _registration_is_current(registration, project_id, cfg)
-        ):
-            return no_claim("candidate_stale")
+        return pre_lock_no_claim("group_changed")
+    with authority_locks(cfg, initial):
         task = load_task(cfg, task_id)
-        if task.group_name != initial.group_name:
-            return no_claim("group_changed")
-        if task.meta.get("revision") != candidate.get("task_revision"):
-            return no_claim("task_changed")
-        if task.ready_generation != candidate.get("ready_generation"):
-            return no_claim("ready_changed")
-        if (
-            task.attempt_control.get("next_attempt_number") != candidate.get("attempt_number")
-            or task.claim_control.get("fencing_epoch", -1) + 1 != candidate.get("fencing_token")
-            or candidate.get("attempt_id") != f"{task_id}-attempt-{candidate.get('attempt_number')}"
-        ):
-            return no_claim("task_changed")
-        if (
-            (candidate.get("lane") == "cpu") != task.spec.is_cpu_only
-            or (candidate.get("lane") == "gpu" and task.spec.requested_gpus != candidate.get("requested_gpus"))
-            or (candidate.get("lane") == "cpu" and (task.spec.requested_cpus or 0) != candidate.get("requested_cpus"))
-        ):
-            return no_claim("task_changed")
-        if not is_task_claim_eligible(cfg, task):
-            return no_claim("candidate_stale")
-        if not dependency_gate(cfg, task).is_ready:
-            return no_claim("dependency_not_ready")
-
-        reference = ReadyMarkerRef(
-            task_id=task_id,
-            generation=candidate["ready_generation"],
-            queue_scope=candidate["ready_scope"],
-            home_machine=candidate["home_machine"],
-            partition=candidate["partition"],
-            catalog_page=candidate["catalog_page"],
-            marker_name=candidate["marker_name"],
-        )
-        if (
-            reference.identity != candidate.get("ready_identity")
-            or reference.marker_name != f"{task_id}.{reference.generation}.json"
-            or reference.queue_scope != task.placement_runtime.get("queue_scope")
-            or reference.home_machine != task.placement_policy.get("home_machine")
-        ):
-            return no_claim("ready_changed")
-        classification = classify_ready_marker(cfg, reference, read_only=True, locked_task=task)
-        if classification.classification != "claimable" or classification.task is None:
-            return no_claim(
-                "dependency_not_ready" if classification.reason.startswith("dependency_") else "ready_changed"
-            )
-        if classification.task.meta.get("revision") != candidate.get("task_revision"):
-            return no_claim("task_changed")
-        route = ready_routes.route_key(reference.queue_scope, cfg.machine_name)
-        catalog = read_json(ready_routes.catalog_path(cfg.shared_root, route, reference.catalog_page))["ready_catalog"]
-        partition = read_json(
-            ready_routes.partition_record_path(
-                cfg.shared_root,
-                reference.queue_scope,
-                cfg.machine_name,
-                reference.partition,
-            )
-        )["ready_partition"]
-        if (
-            catalog.get("route") != route
-            or catalog.get("page") != reference.catalog_page
-            or reference.partition not in catalog.get("partitions", [])
-            or partition.get("route") != route
-            or partition.get("partition") != reference.partition
-            or partition.get("catalog_page") != reference.catalog_page
-            or reference.marker_name not in partition.get("slots", [])
-        ):
-            return no_claim("ready_changed")
-        if catalog.get("revision") != candidate.get("catalog_revision") or partition.get("revision") != candidate.get(
-            "ready_revision"
-        ):
-            return no_claim("ready_changed")
-
-        group: dict[str, Any] | None = None
-        worker: dict[str, Any] | None = None
-        if task.group_name:
-            try:
-                group_value = normalize_group_record(read_group(cfg.shared_root, task.group_name))
-            except FileNotFoundError:
-                return no_claim("group_changed")
-            group = group_value["group"]
-            group_meta = group_value.get("meta")
-            worker = group["worker_set"].get(cfg.machine_name)
+        if not checked_under_lock:
+            committed = committed_claim_evidence_locked(cfg, candidate, offer, task)
+            if committed is not None:
+                return committed
+        with claim_log_admission(cfg.shared_root) as ready:
+            if not ready:
+                return no_claim("attempt_logs_unverified")
+            registration_envelope = load_machine_registration(cfg) or {}
+            registration = registration_envelope.get("registration")
             if (
-                not isinstance(group_meta, dict)
-                or group_meta.get("revision") != candidate.get("group_revision")
-                or group.get("dispatch_epoch") != candidate.get("group_dispatch_epoch")
-                or group.get("worker_set_epoch") != candidate.get("group_worker_set_epoch")
+                not isinstance(registration, dict)
+                or registration.get("project_id") != project_id
+                or registration.get("shared_root") != str(cfg.shared_root)
+                or registration.get("machine_name") != cfg.machine_name
+                or registration.get("generation") != registration_generation
+                or not _registration_is_current(registration, project_id, cfg)
             ):
+                return no_claim("candidate_stale")
+            fence_owner = getattr(mutation_fence, "__self__", None)
+            if hasattr(fence_owner, "try_cache_registration") and hasattr(fence_owner, "invalidate_registration_cache"):
+                if authority_mode == "bounded_lease":
+                    fence_owner.try_cache_registration(cfg, registration, require_eligible=True, policy=policy)
+                else:
+                    fence_owner.invalidate_registration_cache()
+            if task.group_name != initial.group_name:
                 return no_claim("group_changed")
-            if worker is None or worker.get("state") != "active" or worker.get("scheduling_role") != admission_role:
-                return no_claim("admission_role_changed")
+            if task.meta.get("revision") != candidate.get("task_revision"):
+                return no_claim("task_changed")
+            if task.ready_generation != candidate.get("ready_generation"):
+                return no_claim("ready_changed")
             if (
-                worker.get("state_epoch", 0) != candidate.get("worker_state_epoch")
-                or worker.get("scheduling_role") != candidate.get("worker_scheduling_role")
-                or worker.get("gpu_limit_gpus") != candidate.get("gpu_limit_gpus")
+                task.attempt_control.get("next_attempt_number") != candidate.get("attempt_number")
+                or task.claim_control.get("fencing_epoch", -1) + 1 != candidate.get("fencing_token")
+                or candidate.get("attempt_id") != f"{task_id}-attempt-{candidate.get('attempt_number')}"
             ):
-                return no_claim("group_changed")
-            if task.spec.is_cpu_only is False and worker.get("gpu_limit_gpus") is not None:
-                if task.spec.requested_gpus > worker["gpu_limit_gpus"]:
+                return no_claim("task_changed")
+            if (
+                (candidate.get("lane") == "cpu") != task.spec.is_cpu_only
+                or (candidate.get("lane") == "gpu" and task.spec.requested_gpus != candidate.get("requested_gpus"))
+                or (
+                    candidate.get("lane") == "cpu"
+                    and (task.spec.requested_cpus or 0) != candidate.get("requested_cpus")
+                )
+            ):
+                return no_claim("task_changed")
+            if not is_task_claim_eligible(cfg, task):
+                return no_claim("candidate_stale")
+            if not dependency_gate(cfg, task).is_ready:
+                return no_claim("dependency_not_ready")
+
+            reference = ReadyMarkerRef(
+                task_id=task_id,
+                generation=candidate["ready_generation"],
+                queue_scope=candidate["ready_scope"],
+                home_machine=candidate["home_machine"],
+                partition=candidate["partition"],
+                catalog_page=candidate["catalog_page"],
+                marker_name=candidate["marker_name"],
+            )
+            if (
+                reference.identity != candidate.get("ready_identity")
+                or reference.marker_name != f"{task_id}.{reference.generation}.json"
+                or reference.queue_scope != task.placement_runtime.get("queue_scope")
+                or reference.home_machine != task.placement_policy.get("home_machine")
+            ):
+                return no_claim("ready_changed")
+            classification = classify_ready_marker(cfg, reference, read_only=True, locked_task=task)
+            if classification.classification != "claimable" or classification.task is None:
+                return no_claim(
+                    "dependency_not_ready" if classification.reason.startswith("dependency_") else "ready_changed"
+                )
+            if classification.task.meta.get("revision") != candidate.get("task_revision"):
+                return no_claim("task_changed")
+            route = ready_routes.route_key(reference.queue_scope, cfg.machine_name)
+            catalog = read_json(ready_routes.catalog_path(cfg.shared_root, route, reference.catalog_page))[
+                "ready_catalog"
+            ]
+            partition = read_json(
+                ready_routes.partition_record_path(
+                    cfg.shared_root,
+                    reference.queue_scope,
+                    cfg.machine_name,
+                    reference.partition,
+                )
+            )["ready_partition"]
+            if (
+                catalog.get("route") != route
+                or catalog.get("page") != reference.catalog_page
+                or reference.partition not in catalog.get("partitions", [])
+                or partition.get("route") != route
+                or partition.get("partition") != reference.partition
+                or partition.get("catalog_page") != reference.catalog_page
+                or reference.marker_name not in partition.get("slots", [])
+            ):
+                return no_claim("ready_changed")
+            if catalog.get("revision") != candidate.get("catalog_revision") or partition.get(
+                "revision"
+            ) != candidate.get("ready_revision"):
+                return no_claim("ready_changed")
+
+            group: dict[str, Any] | None = None
+            worker: dict[str, Any] | None = None
+            if task.group_name:
+                try:
+                    group_value = normalize_group_record(read_group(cfg.shared_root, task.group_name))
+                except FileNotFoundError:
                     return no_claim("group_changed")
-        elif admission_role != "primary" or candidate.get("admission_role") != "primary":
-            return no_claim("admission_role_changed")
-        if not task_machine_matches(task, cfg.machine_name):
-            return no_claim("candidate_stale")
-        if task.group_name and group is not None and has_active_cancellation(cfg, task, group_value):
-            return no_claim("candidate_stale")
+                group = group_value["group"]
+                group_meta = group_value.get("meta")
+                worker = group["worker_set"].get(cfg.machine_name)
+                if (
+                    not isinstance(group_meta, dict)
+                    or group_meta.get("revision") != candidate.get("group_revision")
+                    or group.get("dispatch_epoch") != candidate.get("group_dispatch_epoch")
+                    or group.get("worker_set_epoch") != candidate.get("group_worker_set_epoch")
+                ):
+                    return no_claim("group_changed")
+                if worker is None or worker.get("state") != "active" or worker.get("scheduling_role") != admission_role:
+                    return no_claim("admission_role_changed")
+                if (
+                    worker.get("state_epoch", 0) != candidate.get("worker_state_epoch")
+                    or worker.get("scheduling_role") != candidate.get("worker_scheduling_role")
+                    or worker.get("gpu_limit_gpus") != candidate.get("gpu_limit_gpus")
+                ):
+                    return no_claim("group_changed")
+                if task.spec.is_cpu_only is False and worker.get("gpu_limit_gpus") is not None:
+                    if task.spec.requested_gpus > worker["gpu_limit_gpus"]:
+                        return no_claim("group_changed")
+            elif admission_role != "primary" or candidate.get("admission_role") != "primary":
+                return no_claim("admission_role_changed")
+            if not task_machine_matches(task, cfg.machine_name):
+                return no_claim("candidate_stale")
+            if task.group_name and group is not None and has_active_cancellation(cfg, task, group_value):
+                return no_claim("candidate_stale")
 
-        gpu_ids = list(offer["gpu_ids"])
-        if (task.spec.is_cpu_only and (gpu_ids or offer.get("cpu_slots") != (task.spec.requested_cpus or 0))) or (
-            not task.spec.is_cpu_only and (len(gpu_ids) != task.spec.requested_gpus or offer.get("cpu_slots") != 0)
-        ):
-            return no_claim("offer_mismatch")
-        attempt_number = candidate["attempt_number"]
-        attempt_file = attempt_path(cfg.shared_root, task_id, attempt_number)
-        if attempt_file.exists():
-            return no_claim("task_changed")
-        token = candidate["fencing_token"]
-        attempt = AttemptRecord.claimed(
-            task,
-            cfg.machine_name,
-            gpu_ids,
-            offer["reservation_id"],
-            token,
-            authority_mode=authority_mode,
-            clock_evidence=clock_evidence,
-            lease_seconds=policy.ttl_seconds,
-            attempt_id=candidate["attempt_id"],
-        )
-        claim = {
-            "claim_id": attempt.attempt_id,
-            "attempt_id": attempt.attempt_id,
-            "attempt_number": attempt_number,
-            "machine_name": cfg.machine_name,
-            "reservation_id": offer["reservation_id"],
-            "queue_origin": task.placement_runtime["queue_scope"],
-            "fencing_token": token,
-            "claimed_at": utc_now(),
-            "authority_mode": authority_mode,
-            "clock_error_bound_seconds": (clock_evidence or {}).get("clock_error_bound_seconds"),
-            "clock_provider": (clock_evidence or {}).get("provider"),
-            "clock_observation_id": (clock_evidence or {}).get("observation_id"),
-            "lease_expires_at": attempt.lease["expires_at"],
-            "launch_state": "claimed",
-            "launch_authorized_at": None,
-            "group_dispatch_epoch": None,
-            "group_worker_set_epoch": None,
-        }
-        if task.group_name and group is not None and worker is not None:
-            claim.update(
-                {
-                    "group_dispatch_epoch": group["dispatch_epoch"],
-                    "group_worker_set_epoch": group["worker_set_epoch"],
-                    "worker_state_epoch": worker["state_epoch"],
-                    "worker_scheduling_role": worker["scheduling_role"],
-                    "gpu_limit_gpus": worker["gpu_limit_gpus"],
-                    "admitted_as_borrow": admission_role == "borrow",
-                }
+            gpu_ids = list(offer["gpu_ids"])
+            if (task.spec.is_cpu_only and (gpu_ids or offer.get("cpu_slots") != (task.spec.requested_cpus or 0))) or (
+                not task.spec.is_cpu_only and (len(gpu_ids) != task.spec.requested_gpus or offer.get("cpu_slots") != 0)
+            ):
+                return no_claim("offer_mismatch")
+            attempt_number = candidate["attempt_number"]
+            attempt_file = attempt_path(cfg.shared_root, task_id, attempt_number)
+            if attempt_file.exists():
+                return no_claim("task_changed")
+            token = candidate["fencing_token"]
+            attempt = AttemptRecord.claimed(
+                task,
+                cfg.machine_name,
+                gpu_ids,
+                offer["reservation_id"],
+                token,
+                authority_mode=authority_mode,
+                clock_evidence=clock_evidence,
+                lease_seconds=policy.ttl_seconds,
+                attempt_id=candidate["attempt_id"],
             )
-            attempt.authorization.update(
-                {
-                    "group_dispatch_epoch": group["dispatch_epoch"],
-                    "group_worker_set_epoch": group["worker_set_epoch"],
-                    "worker_state_epoch": worker["state_epoch"],
-                    "worker_scheduling_role": worker["scheduling_role"],
-                    "gpu_limit_gpus": worker["gpu_limit_gpus"],
-                    "admitted_as_borrow": admission_role == "borrow",
-                }
-            )
-        attempt_persisted = False
-        mutation_fence()
-        with record_task_change(
-            cfg,
-            task,
-            "claim",
-            details={"attempt_id": attempt.attempt_id, "attempt_number": attempt_number, "fencing_token": token},
-        ):
+            claim = {
+                "claim_id": attempt.attempt_id,
+                "attempt_id": attempt.attempt_id,
+                "attempt_number": attempt_number,
+                "machine_name": cfg.machine_name,
+                "reservation_id": offer["reservation_id"],
+                "queue_origin": task.placement_runtime["queue_scope"],
+                "fencing_token": token,
+                "claimed_at": utc_now(),
+                "authority_mode": authority_mode,
+                "clock_error_bound_seconds": (clock_evidence or {}).get("clock_error_bound_seconds"),
+                "clock_provider": (clock_evidence or {}).get("provider"),
+                "clock_observation_id": (clock_evidence or {}).get("observation_id"),
+                "lease_expires_at": attempt.lease["expires_at"],
+                "launch_state": "claimed",
+                "launch_authorized_at": None,
+                "group_dispatch_epoch": None,
+                "group_worker_set_epoch": None,
+            }
+            if task.group_name and group is not None and worker is not None:
+                claim.update(
+                    {
+                        "group_dispatch_epoch": group["dispatch_epoch"],
+                        "group_worker_set_epoch": group["worker_set_epoch"],
+                        "worker_state_epoch": worker["state_epoch"],
+                        "worker_scheduling_role": worker["scheduling_role"],
+                        "gpu_limit_gpus": worker["gpu_limit_gpus"],
+                        "admitted_as_borrow": admission_role == "borrow",
+                    }
+                )
+                attempt.authorization.update(
+                    {
+                        "group_dispatch_epoch": group["dispatch_epoch"],
+                        "group_worker_set_epoch": group["worker_set_epoch"],
+                        "worker_state_epoch": worker["state_epoch"],
+                        "worker_scheduling_role": worker["scheduling_role"],
+                        "gpu_limit_gpus": worker["gpu_limit_gpus"],
+                        "admitted_as_borrow": admission_role == "borrow",
+                    }
+                )
+            attempt_persisted = False
             mutation_fence()
-            task.claim_control.update({"fencing_epoch": token, "active_claim": claim})
-            task.attempt_control.update(
-                {
-                    "current_attempt_id": attempt.attempt_id,
-                    "current_attempt_number": attempt_number,
-                    "next_attempt_number": attempt_number + 1,
-                }
-            )
-            task.state["projection"] = "running"
-            task.meta["revision"] += 1
-            task.meta["updated_at"] = utc_now()
-            save_task(cfg, task)
-            try:
-                atomic_replace(attempt_file, attempt.to_dict())
-                attempt_persisted = True
-            except Exception:
-                _rollback_project_io_claim_locked(cfg, task, token, attempt_file, attempt_persisted)
-                raise
-        mutation_fence()
-        retire_current_ready_generation(cfg, task)
-        return {
-            "outcome": "claimed",
-            "attempt_id": attempt.attempt_id,
-            "attempt_number": attempt_number,
-            "fencing_token": token,
-            "reservation_id": offer["reservation_id"],
-            "gpu_ids": gpu_ids,
-            "cpu_slots": offer["cpu_slots"],
-        }
+            with record_task_change(
+                cfg,
+                task,
+                "claim",
+                details={"attempt_id": attempt.attempt_id, "attempt_number": attempt_number, "fencing_token": token},
+            ):
+                mutation_fence()
+                task.claim_control.update({"fencing_epoch": token, "active_claim": claim})
+                task.attempt_control.update(
+                    {
+                        "current_attempt_id": attempt.attempt_id,
+                        "current_attempt_number": attempt_number,
+                        "next_attempt_number": attempt_number + 1,
+                    }
+                )
+                task.state["projection"] = "running"
+                task.meta["revision"] += 1
+                task.meta["updated_at"] = utc_now()
+                save_task(cfg, task, mutation_fence=mutation_fence)
+                try:
+                    atomic_replace(attempt_file, attempt.to_dict(), verify_inode=False)
+                    attempt_persisted = True
+                except Exception:
+                    _rollback_project_io_claim_locked(cfg, task, token, attempt_file, attempt_persisted)
+                    raise
+            mutation_fence()
+            retire_current_ready_generation(cfg, task)
+            return {
+                "outcome": "claimed",
+                "attempt_id": attempt.attempt_id,
+                "attempt_number": attempt_number,
+                "fencing_token": token,
+                "reservation_id": offer["reservation_id"],
+                "gpu_ids": gpu_ids,
+                "cpu_slots": offer["cpu_slots"],
+            }
 
 
 def _rollback_project_io_claim_locked(

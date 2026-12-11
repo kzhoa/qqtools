@@ -478,10 +478,10 @@ def test_dispatch_resumes_starting_attempt_after_authorization_write_crash(tmp_p
     path = attempt_path(cfg.shared_root, task.task_id, attempt.attempt_number)
     original_atomic_replace = atomic_replace
 
-    def crash_before_attempt_write(target, value):
+    def crash_before_attempt_write(target, value, *args, **kwargs):
         if target == path:
             raise SystemExit("simulated crash after Task launch authorization")
-        original_atomic_replace(target, value)
+        return original_atomic_replace(target, value, *args, **kwargs)
 
     monkeypatch.setattr(project_io_transitions, "atomic_replace", crash_before_attempt_write)
     with pytest.raises(SystemExit):
@@ -528,10 +528,10 @@ def test_cancelling_stranded_starting_attempt_prevents_relaunch(tmp_path: Path, 
     path = attempt_path(cfg.shared_root, task.task_id, attempt.attempt_number)
     original_atomic_replace = atomic_replace
 
-    def crash_before_attempt_write(target, value):
+    def crash_before_attempt_write(target, value, *args, **kwargs):
         if target == path:
             raise SystemExit("simulated crash after Task launch authorization")
-        original_atomic_replace(target, value)
+        return original_atomic_replace(target, value, *args, **kwargs)
 
     monkeypatch.setattr(project_io_transitions, "atomic_replace", crash_before_attempt_write)
     with pytest.raises(SystemExit):

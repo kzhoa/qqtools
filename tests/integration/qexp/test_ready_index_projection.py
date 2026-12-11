@@ -257,7 +257,7 @@ def test_interrupted_publication_commit_is_retryable(tmp_path: Path, monkeypatch
     original_atomic_replace = routes.atomic_replace
     failed = False
 
-    def fail_commit(path, value):
+    def fail_commit(path, value, *args, **kwargs):
         nonlocal failed
         if (
             path == shared_paths(cfg.shared_root)["ready_reservations"] / f"{stored.task_id}.{generation}.json"
@@ -265,7 +265,7 @@ def test_interrupted_publication_commit_is_retryable(tmp_path: Path, monkeypatch
         ):
             failed = True
             raise OSError("publication commit interrupted")
-        return original_atomic_replace(path, value)
+        return original_atomic_replace(path, value, *args, **kwargs)
 
     monkeypatch.setattr(routes, "atomic_replace", fail_commit)
     first = classify_ready_marker(cfg, reference)

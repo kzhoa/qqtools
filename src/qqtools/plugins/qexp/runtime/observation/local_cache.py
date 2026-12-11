@@ -13,12 +13,13 @@ from ..project_format import project_id
 from ..records import TASK_PHASES
 from .event_log import (
     compaction_lock_path,
-    current_stream_watermark,
-    list_machine_streams,
+    compute_stream_watermark,
     machine_stream_dir,
     read_latest_snapshot,
     read_segment_frames,
 )
+
+_CACHE_SCHEMA_VERSION = 2
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS cache_meta (
@@ -69,6 +70,13 @@ CREATE INDEX IF NOT EXISTS idx_task_obs_group ON task_obs(deleted, group_name, t
 CREATE INDEX IF NOT EXISTS idx_task_obs_phase_group ON task_obs(deleted, phase, group_name, task_id);
 CREATE INDEX IF NOT EXISTS idx_task_obs_name ON task_obs(deleted, name, task_id);
 CREATE INDEX IF NOT EXISTS idx_task_obs_recency ON task_obs(deleted, phase, phase_changed_at DESC, task_id ASC);
+CREATE TABLE IF NOT EXISTS closed_segment_sizes (
+    epoch TEXT NOT NULL,
+    machine_name TEXT NOT NULL,
+    segment_seq INTEGER NOT NULL,
+    byte_size INTEGER NOT NULL,
+    PRIMARY KEY (epoch, machine_name, segment_seq)
+);
 """
 
 
@@ -124,7 +132,11 @@ def _connect(db_path: Path) -> sqlite3.Connection:
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA busy_timeout=5000")
-    conn.executescript(_SCHEMA_SQL)
+    version_row = conn.execute("PRAGMA user_version").fetchone()
+    current_version = int(version_row[0]) if version_row is not None else 0
+    if current_version != _CACHE_SCHEMA_VERSION:
+        conn.executescript(_SCHEMA_SQL)
+        conn.execute(f"PRAGMA user_version = {_CACHE_SCHEMA_VERSION}")
     return conn
 
 
@@ -381,8 +393,30 @@ class LocalObservationCache:
 
     def sync(self, epoch: str) -> int:
         """Incrementally sync from the shared event-log epoch and return its watermark."""
+        cached_epoch = _get_meta(self._conn, "epoch")
+        cached_watermark = _get_meta(self._conn, "watermark")
+        if cached_epoch == epoch and cached_watermark is not None:
+            closed_sizes = {
+                (row[0], int(row[1])): int(row[2])
+                for row in self._conn.execute(
+                    "SELECT machine_name, segment_seq, byte_size FROM closed_segment_sizes WHERE epoch = ?",
+                    (epoch,),
+                )
+            }
+            try:
+                optimistic_watermark, _streams, _obs = compute_stream_watermark(
+                    self._cfg,
+                    epoch,
+                    closed_segment_sizes=closed_sizes,
+                )
+            except FileNotFoundError:
+                pass
+            else:
+                if cached_watermark == str(optimistic_watermark):
+                    return optimistic_watermark
+
         with shared(compaction_lock_path(self._cfg, epoch)):
-            watermark = current_stream_watermark(self._cfg, epoch)
+            watermark, streams, observed_closed = compute_stream_watermark(self._cfg, epoch)
             cached_epoch = _get_meta(self._conn, "epoch")
             cached_watermark = _get_meta(self._conn, "watermark")
             if cached_epoch == epoch and cached_watermark == str(watermark):
@@ -391,7 +425,6 @@ class LocalObservationCache:
             latest_snapshot = read_latest_snapshot(self._cfg, epoch)
             latest_snap_seq = latest_snapshot["snapshot_seq"] if latest_snapshot is not None else 0
 
-            streams = list_machine_streams(self._cfg, epoch)
             existing_offsets = {
                 row[0]: (row[1], row[2])
                 for row in self._conn.execute("SELECT machine_name, segment_seq, byte_offset FROM stream_offsets")
@@ -420,7 +453,9 @@ class LocalObservationCache:
 
             self._conn.execute("BEGIN IMMEDIATE")
             try:
+                self._conn.execute("DELETE FROM closed_segment_sizes WHERE epoch != ?", (epoch,))
                 if needs_full_reload:
+                    self._conn.execute("DELETE FROM closed_segment_sizes WHERE epoch = ?", (epoch,))
                     self._conn.execute("DELETE FROM task_obs")
                     self._conn.execute("DELETE FROM stream_offsets")
                     self._conn.execute("DELETE FROM rolled_back_submissions")
@@ -536,6 +571,14 @@ class LocalObservationCache:
                 if any_truncated:
                     self._conn.execute("DELETE FROM cache_meta WHERE key = 'watermark'")
                 else:
+                    if observed_closed:
+                        self._conn.executemany(
+                            "INSERT INTO closed_segment_sizes(epoch, machine_name, segment_seq, byte_size) "
+                            "VALUES(?, ?, ?, ?) "
+                            "ON CONFLICT(epoch, machine_name, segment_seq) "
+                            "DO UPDATE SET byte_size = excluded.byte_size",
+                            [(epoch, m, s, sz) for (m, s), sz in observed_closed.items()],
+                        )
                     _set_meta(self._conn, "watermark", str(watermark))
                 self._conn.execute("COMMIT")
             except Exception:

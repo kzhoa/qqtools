@@ -277,6 +277,7 @@ def _commit_terminal_transition_locked(
                 path,
                 attempt.to_dict(),
                 before_replace=(lambda _stat: mutation_fence()) if mutation_fence is not None else None,
+                verify_inode=False,
             )
         if transition.claim_mode == "active" and active_claim:
             if mutation_fence is not None:

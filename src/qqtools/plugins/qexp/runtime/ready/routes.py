@@ -99,15 +99,15 @@ def load_or_create_allocator_under_lock(root: Path, route: str) -> tuple[Path, d
         if "primary_revision" not in control:
             control["primary_revision"] = control["revision"]
             control["primary_state"] = "active"
-            atomic_replace(path, value)
+            atomic_replace(path, value, verify_inode=False)
         elif "primary_state" not in control:
             control["primary_state"] = "active"
-            atomic_replace(path, value)
+            atomic_replace(path, value, verify_inode=False)
         if ensure_primary_lane_revisions(control):
-            atomic_replace(path, value)
+            atomic_replace(path, value, verify_inode=False)
         return path, value
     value = _new_allocator(route)
-    atomic_replace(path, value)
+    atomic_replace(path, value, verify_inode=False)
     return path, value
 
 
@@ -133,7 +133,7 @@ def _append_catalog_partition(root: Path, route: str, allocator: dict[str, Any],
         successor = page_number + 1
         catalog["successor"] = successor
         catalog["revision"] += 1
-        atomic_replace(path, page)
+        atomic_replace(path, page, verify_inode=False)
         page_number = successor
         control["current_catalog_page"] = page_number
         path = catalog_path(root, route, page_number)
@@ -150,13 +150,12 @@ def _append_catalog_partition(root: Path, route: str, allocator: dict[str, Any],
         catalog = page["ready_catalog"]
     catalog["partitions"].append(partition)
     catalog["revision"] += 1
-    atomic_replace(path, page)
+    atomic_replace(path, page, verify_inode=False)
     return page_number
 
 
 def reserve_slot(cfg: object, task_id: str, generation: int, scope: ReadyScope, home_machine: str) -> ReadyMarkerRef:
     """Reserve one route slot; validates neither Task authority nor public inputs."""
-    state.ensure_ready_layout(cfg)
     root = cfg.shared_root
     reservation = reservation_path(root, task_id, generation)
     if reservation.exists():
@@ -201,9 +200,11 @@ def reserve_slot(cfg: object, task_id: str, generation: int, scope: ReadyScope, 
         if len(partition_record["ready_partition"]["slots"]) >= READY_PARTITION_SLOTS:
             partition_record["ready_partition"]["sealed"] = True
         partition_record["ready_partition"]["revision"] += 1
-        atomic_replace(partition_record_path(root, scope, home_machine, partition), partition_record)
+        atomic_replace(
+            partition_record_path(root, scope, home_machine, partition), partition_record, verify_inode=False
+        )
         control["revision"] += 1
-        atomic_replace(allocator_file, allocator)
+        atomic_replace(allocator_file, allocator, verify_inode=False)
         reference = ReadyMarkerRef(task_id, generation, scope, home_machine, partition, catalog_page, marker_name)
         atomic_replace(
             reservation,
@@ -222,6 +223,7 @@ def reserve_slot(cfg: object, task_id: str, generation: int, scope: ReadyScope, 
                     "created_at": utc_now(),
                 }
             },
+            verify_inode=False,
         )
         return reference
 
@@ -312,7 +314,7 @@ def commit_publication(cfg: object, reference: ReadyMarkerRef) -> bool:
         raise ValueError("ready reservation publication identity is invalid.")
     record["publication_state"] = READY_PUBLICATION_COMMITTED
     record["published_at"] = utc_now()
-    atomic_replace(path, value)
+    atomic_replace(path, value, verify_inode=False)
     return True
 
 
@@ -392,7 +394,6 @@ def primary_route_update_transaction(
     cfg: object, routes: list[tuple[ReadyScope, str]], *, lanes: tuple[str, ...] = ("gpu", "cpu")
 ):
     """Fence affected route watermarks while a primary projection is updated."""
-    state.ensure_ready_layout(cfg)
     route_keys = sorted({route_key(scope, machine) for scope, machine in routes})
     locks = []
     allocators: list[tuple[Path, dict[str, Any]]] = []
@@ -408,13 +409,13 @@ def primary_route_update_transaction(
         with activation:
             for allocator_file, allocator in allocators:
                 allocator["ready_allocator"]["primary_state"] = "updating"
-                atomic_replace(allocator_file, allocator)
+                atomic_replace(allocator_file, allocator, verify_inode=False)
             try:
                 yield
             except BaseException:
                 for allocator_file, allocator in allocators:
                     allocator["ready_allocator"]["primary_state"] = "degraded"
-                    atomic_replace(allocator_file, allocator)
+                    atomic_replace(allocator_file, allocator, verify_inode=False)
                 raise
             else:
                 for allocator_file, allocator in allocators:
@@ -424,7 +425,7 @@ def primary_route_update_transaction(
                     for lane in lanes:
                         control["primary_lane_revisions"][lane] += 1
                     control["primary_state"] = "active"
-                    atomic_replace(allocator_file, allocator)
+                    atomic_replace(allocator_file, allocator, verify_inode=False)
     finally:
         for lock in reversed(locks):
             lock.__exit__(None, None, None)

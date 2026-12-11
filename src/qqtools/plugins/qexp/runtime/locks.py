@@ -16,7 +16,35 @@ from .work_budget import diagnostic_span
 from .worker_lock_wait import acquire_observed_lock
 
 GROUP_READY_MEMBERS_CAPABILITY = "group-ready-members-v1"
-_schema_writer_roots: ContextVar[frozenset[Path]] = ContextVar("qexp_schema_writer_roots", default=frozenset())
+_schema_writer_roots: ContextVar[dict[Path, dict[str, bool]]] = ContextVar("qexp_schema_writer_roots", default={})
+
+
+def _canonical_shared_root(cfg: object) -> Path:
+    from ..config_types import RootConfig
+
+    return cfg.shared_root if isinstance(cfg, RootConfig) else cfg.shared_root.resolve()
+
+
+def is_schema_writer_lock_held(cfg: object) -> bool:
+    """Return whether the current execution context holds schema_writer_lock for cfg."""
+    return _canonical_shared_root(cfg) in _schema_writer_roots.get()
+
+
+def _group_ready_members_narrow_active(cfg: object) -> bool:
+    state_path = shared_paths(cfg.shared_root)["ready"] / "group-members" / "state.json"
+    try:
+        state = read_json(state_path).get("group_ready_members")
+    except (FileNotFoundError, KeyError, TypeError, ValueError):
+        return False
+    if not isinstance(state, dict):
+        return False
+    return (
+        state.get("schema_version") == 1
+        and state.get("required_capability") == GROUP_READY_MEMBERS_CAPABILITY
+        and state.get("state") == "active"
+        and type(state.get("revision")) is int
+        and state["revision"] >= 0
+    )
 
 
 def is_schema_narrow_protocol_active(cfg: object) -> bool:
@@ -41,10 +69,29 @@ def is_schema_narrow_protocol_active(cfg: object) -> bool:
     )
 
 
+_DEFAULT_IS_SCHEMA_NARROW_PROTOCOL_ACTIVE = is_schema_narrow_protocol_active
+
+
+def _narrow_protocol_active(cfg: object) -> bool:
+    if is_schema_narrow_protocol_active is _DEFAULT_IS_SCHEMA_NARROW_PROTOCOL_ACTIVE:
+        return _group_ready_members_narrow_active(cfg)
+    return is_schema_narrow_protocol_active(cfg)
+
+
+def _probe_narrow_protocol(cfg: object) -> bool:
+    from .project_format import validate_project_format
+
+    validate_project_format(cfg)
+    return _narrow_protocol_active(cfg)
+
+
 @contextmanager
 def exclusive(path: Path, *, blocking: bool = True) -> Iterator[bool]:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    handle = path.open("a+")
+    try:
+        handle = path.open("a+")
+    except FileNotFoundError:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        handle = path.open("a+")
     has_lock = False
     try:
         flags = fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB
@@ -68,8 +115,11 @@ def exclusive(path: Path, *, blocking: bool = True) -> Iterator[bool]:
 def shared(path: Path, *, blocking: bool = True, create: bool = True) -> Iterator[bool]:
     """Hold a shared filesystem lock, optionally observing an existing lock only."""
     if create:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        handle = path.open("a+")
+        try:
+            handle = path.open("a+")
+        except FileNotFoundError:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            handle = path.open("a+")
     else:
         try:
             handle = path.open("r")
@@ -114,8 +164,31 @@ def schema_writer_lock(cfg: object, *, blocking: bool = True, require_narrow: bo
     from .project_format import validate_project_format
     from .ready.state import assert_ready_writer_compatible
 
-    validate_project_format(cfg)
-    if require_narrow and not is_schema_narrow_protocol_active(cfg):
+    root = _canonical_shared_root(cfg)
+    held_roots = _schema_writer_roots.get()
+    held_entry = held_roots.get(root)
+    if held_entry is not None:
+        if not require_narrow or held_entry["narrow_validated"]:
+            yield True
+            return
+        if not _narrow_protocol_active(cfg):
+            if not blocking:
+                yield False
+                return
+            from .ready.group_members import assert_group_ready_members_writable
+
+            assert_group_ready_members_writable(cfg)
+            raise RuntimeError("group-ready-members projection is not active; ordinary mutation is disabled.")
+        updated = {**held_roots, root: {"narrow_validated": True, "exclusive": held_entry["exclusive"]}}
+        token = _schema_writer_roots.set(updated)
+        try:
+            yield True
+        finally:
+            _schema_writer_roots.reset(token)
+        return
+
+    narrow_active = _probe_narrow_protocol(cfg)
+    if require_narrow and not narrow_active:
         if not blocking:
             yield False
             return
@@ -123,35 +196,38 @@ def schema_writer_lock(cfg: object, *, blocking: bool = True, require_narrow: bo
 
         assert_group_ready_members_writable(cfg)
         raise RuntimeError("group-ready-members projection is not active; ordinary mutation is disabled.")
-    root = cfg.shared_root.resolve()
-    held_roots = _schema_writer_roots.get()
-    if root in held_roots:
-        yield True
-        return
-    if is_schema_narrow_protocol_active(cfg):
+
+    if narrow_active:
         with schema_reader_lock(cfg.shared_root, blocking=blocking) as acquired:
-            if acquired and is_schema_narrow_protocol_active(cfg):
-                assert_ready_writer_compatible(cfg)
-                token = _schema_writer_roots.set(held_roots | {root})
+            if not acquired:
+                yield False
+                return
+            validate_project_format(cfg)
+            if _narrow_protocol_active(cfg):
+                assert_ready_writer_compatible(cfg, require_schema_gate=False)
+                updated = {**held_roots, root: {"narrow_validated": True, "exclusive": False}}
+                token = _schema_writer_roots.set(updated)
                 try:
                     yield True
                 finally:
                     _schema_writer_roots.reset(token)
                 return
+
     with schema_lock(cfg.shared_root, blocking=blocking) as acquired:
         if not acquired:
             yield False
             return
-        if require_narrow and not is_schema_narrow_protocol_active(cfg):
-            validate_project_format(cfg)
+        validate_project_format(cfg)
+        if require_narrow and not _narrow_protocol_active(cfg):
             if not blocking:
                 yield False
                 return
             raise RuntimeError(
                 "group-ready-members projection changed before writer admission; ordinary mutation is disabled."
             )
-        assert_ready_writer_compatible(cfg)
-        token = _schema_writer_roots.set(held_roots | {root})
+        assert_ready_writer_compatible(cfg, require_schema_gate=False)
+        updated = {**held_roots, root: {"narrow_validated": bool(require_narrow), "exclusive": True}}
+        token = _schema_writer_roots.set(updated)
         try:
             yield True
         finally:

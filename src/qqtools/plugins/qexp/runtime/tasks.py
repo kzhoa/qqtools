@@ -5,9 +5,10 @@ from __future__ import annotations
 from contextlib import nullcontext
 from typing import Callable
 
+from .locks import is_schema_writer_lock_held
 from .paths import task_path
 from .project_format import validate_project_format
-from .records import TASK_ID_PATTERN, TaskRecord, utc_now
+from .records import TaskRecord, utc_now
 from .store import atomic_replace, fenced_mutations, read_json, sync_directory_fenced
 from .work_budget import diagnostic_increment, diagnostic_span
 
@@ -17,18 +18,6 @@ def load_task(cfg: object, task_id: str) -> TaskRecord:
         diagnostic_increment("task_json_read.records")
         value = read_json(task_path(cfg.shared_root, task_id))
         return TaskRecord.from_dict(value)
-
-
-def _load_previous_task_for_fast_path(path: object, task_id: str) -> TaskRecord | None:
-    if not isinstance(task_id, str) or TASK_ID_PATTERN.fullmatch(task_id) is None:
-        return None
-    try:
-        previous = TaskRecord.from_dict(read_json(path))
-    except (FileNotFoundError, KeyError, TypeError, ValueError):
-        return None
-    if previous.task_id != task_id:
-        return None
-    return previous
 
 
 def _observation_membership_unchanged(previous: TaskRecord | None, current: TaskRecord) -> bool:
@@ -50,13 +39,14 @@ def save_task(
     *,
     mutation_fence: Callable[[], None] | None = None,
 ) -> None:
-    from .observation.projection import publish_task
+    from .observation import projection as observation_projection
     from .project_activation import project_activation_transaction
     from .ready import assert_ready_writer_compatible
     from .ready.index import task_should_have_ready_marker
 
-    assert_ready_writer_compatible(cfg)
-    validate_project_format(cfg)
+    if not is_schema_writer_lock_held(cfg):
+        assert_ready_writer_compatible(cfg)
+        validate_project_format(cfg)
     path = task_path(cfg.shared_root, task.task_id)
 
     def write_truth(previous: TaskRecord | None) -> None:
@@ -83,15 +73,18 @@ def save_task(
                 path,
                 value,
                 before_replace=(lambda _stat: mutation_fence()) if mutation_fence is not None else None,
+                verify_inode=False,
             )
             task.state["phase_changed_at"] = phase_changed_at
 
     with fenced_mutations(cfg.shared_root, mutation_fence):
-        previous = _load_previous_task_for_fast_path(path, task.task_id)
+        observation_projection._validate_task_id(task.task_id)
+        previous = observation_projection._load_previous_task(cfg, task.task_id)
         if _observation_membership_unchanged(previous, task):
             write_truth(previous)
             return
-        publish_task(cfg, task, write_truth)
+        with observation_projection._preloaded_previous_task_scope(cfg, task.task_id, previous):
+            observation_projection.publish_task(cfg, task, write_truth)
 
 
 def _unlink_task_truth(cfg: object, task_id: str) -> None:

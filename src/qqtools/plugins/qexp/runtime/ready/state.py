@@ -221,8 +221,11 @@ def assert_ready_writer_compatible(
     allow_absent: bool = False,
 ) -> None:
     """Validate the root writer fence and the current ready-index writer."""
+    from ..locks import is_schema_writer_lock_held
     from ..project_format import validate_project_format
 
+    if writer_capability == CURRENT_READY_WRITER_CAPABILITY and not allow_absent and is_schema_writer_lock_held(cfg):
+        return
     if require_schema_gate:
         validate_project_format(cfg)
     try:

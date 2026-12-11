@@ -2,16 +2,23 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import stat
+import time
 from collections.abc import Callable
 from contextlib import AbstractContextManager, contextmanager
-from dataclasses import dataclass
-from datetime import datetime, timezone
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
+from ...infrastructure.clock import ClockObservation, _boot_id, holder_safe_deadline
+from ...infrastructure.filesystem import read_regular_bytes_limited
 from ...layout import load_machine_registration, load_root_config, validate_root_contract
-from ...runtime.paths import machine_runtime_paths, shared_paths
+from ...runtime.lease import LeasePolicy, load_lease_policy
+from ...runtime.paths import machine_project_paths, machine_runtime_paths, shared_paths
 from ...runtime.registration_authority import registration_state
 from ...runtime.registration_protocol import validate_registration as validate_registration_record
 from ...runtime.store import fenced_mutations, read_json_limited
@@ -25,6 +32,9 @@ from .protocol import (
 )
 
 MAX_SHARED_RECORD_BYTES = 8 * 1024 * 1024
+_REGISTRATION_CACHE_MAX_MONOTONIC_SECONDS = 0.5
+_REGISTRATION_WRITE_BUDGET_SECONDS = 0.5
+_active_mutation_fence: ContextVar[MutationFence | None] = ContextVar("qexp_active_mutation_fence", default=None)
 
 _ALLOWS_DISABLED_BINDING_OPERATIONS = frozenset(
     {
@@ -144,17 +154,112 @@ def registry_binding_is_current(request: ProjectIORequest, runtime_root: Path) -
         return False
 
 
+def _local_recovery_or_rename_pending(runtime_root: Path, project_id: str) -> bool:
+    """Return whether local recovery or logical-rename transactions are unconfirmed."""
+    try:
+        runtime_paths = machine_runtime_paths(runtime_root)
+    except (OSError, ValueError):
+        return True
+    try:
+        runtime_paths["registration_transaction"].lstat()
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return True
+    else:
+        return True
+    digest = hashlib.sha256(json.dumps(project_id, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    recovery_path = runtime_paths["root"] / "project-recovery" / f"current-{digest}.json"
+    try:
+        metadata = recovery_path.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    if not stat.S_ISREG(metadata.st_mode):
+        return True
+    try:
+        encoded = read_regular_bytes_limited(
+            recovery_path, max_bytes=MAX_SHARED_RECORD_BYTES, record_type="project_recovery"
+        )
+        document = json.loads(encoded.decode("utf-8"))
+        recovery = document.get("project_recovery")
+        return not isinstance(recovery, dict) or recovery.get("phase") != "confirmed"
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return True
+
+
+def _read_healthy_clock_observation(runtime_root: Path, project_id: str) -> ClockObservation | None:
+    """Read-only check of cached local clock_health; never invokes clock_capability."""
+    try:
+        clock_path = machine_project_paths(runtime_root, project_id)["clock_health"]
+        encoded = read_regular_bytes_limited(clock_path, max_bytes=65536, record_type="clock_health")
+        document = json.loads(encoded.decode("utf-8"))
+        cached = document.get("clock_capability")
+        if not isinstance(cached, dict) or cached.get("status") != "healthy":
+            return None
+        observation = ClockObservation.from_dict(cached["observation"])
+        if observation.boot_id != _boot_id():
+            return None
+        return observation
+    except (KeyError, OSError, RuntimeError, TypeError, ValueError):
+        return None
+
+
+def _clock_observation_within_policy(
+    observation: ClockObservation | None,
+    *,
+    max_clock_skew_seconds: float,
+    clock_observation_max_age_seconds: float,
+) -> bool:
+    if observation is None:
+        return False
+    now_mono = time.monotonic()
+    return (
+        0.0 <= now_mono - observation.monotonic_observed_at <= clock_observation_max_age_seconds
+        and observation.bound_at(now_mono) <= max_clock_skew_seconds
+    )
+
+
+def _cached_clock_is_healthy(
+    runtime_root: Path,
+    project_id: str,
+    *,
+    max_clock_skew_seconds: float,
+    clock_observation_max_age_seconds: float,
+) -> bool:
+    """Read-only check of cached local clock_health; never invokes clock_capability."""
+    observation = _read_healthy_clock_observation(runtime_root, project_id)
+    return _clock_observation_within_policy(
+        observation,
+        max_clock_skew_seconds=max_clock_skew_seconds,
+        clock_observation_max_age_seconds=clock_observation_max_age_seconds,
+    )
+
+
+def _read_lease_policy_for_fence(cfg: object) -> LeasePolicy | None:
+    try:
+        return load_lease_policy(cfg)
+    except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
+        return None
+
+
 def claim_binding_is_current(
     request: ProjectIORequest, runtime_root: Path, cfg: object, *, require_eligible: bool = True
 ) -> bool:
     """Revalidate both local binding generation and its Project registration."""
+    fence = _active_mutation_fence.get()
     if not registry_binding_is_current(request, runtime_root):
+        if fence is not None:
+            fence.invalidate_registration_cache()
         return False
+    if fence is not None and fence.has_valid_cached_registration(require_eligible=require_eligible):
+        return True
     try:
         envelope = load_machine_registration(cfg) or {}
         registration = envelope.get("registration")
         validate_registration_record(registration, request.project_id, cfg)
-        return bool(
+        is_valid = bool(
             isinstance(registration, dict)
             and registration.get("project_id") == request.project_id
             and registration.get("shared_root") == request.canonical_shared_root
@@ -171,7 +276,15 @@ def claim_binding_is_current(
                 )
             )
         )
+        if fence is not None:
+            if is_valid:
+                fence.try_cache_registration(cfg, registration, require_eligible=require_eligible)
+            else:
+                fence.invalidate_registration_cache()
+        return is_valid
     except (FileNotFoundError, KeyError, OSError, RuntimeError, TypeError, ValueError):
+        if fence is not None:
+            fence.invalidate_registration_cache()
         return False
 
 
@@ -256,6 +369,15 @@ def validate_binding(
     return evidence
 
 
+@dataclass(frozen=True, slots=True)
+class _CachedRegistrationValidity:
+    generation: str
+    safe_deadline_utc: datetime
+    cached_monotonic: float
+    max_clock_skew_seconds: float
+    clock_observation_max_age_seconds: float
+
+
 @dataclass(slots=True)
 class MutationFence:
     """Per-request shared-mutation fence integrated with runtime.store.fenced_mutations."""
@@ -269,10 +391,105 @@ class MutationFence:
     binding_checker: Callable[[], bool] | None = None
     before_mark_write: Callable[[], None] | None = None
     authorize_io: Callable[[], AbstractContextManager[None]] | None = None
+    _registration_cache: _CachedRegistrationValidity | None = field(default=None, init=False, repr=False)
+    _cached_lease_policy: LeasePolicy | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
         if self.expected_epoch is None:
             self.expected_epoch = self.request.executor_epoch
+
+    @contextmanager
+    def registration_cache_scope(self) -> Iterator[None]:
+        token = _active_mutation_fence.set(self)
+        try:
+            yield
+        finally:
+            _active_mutation_fence.reset(token)
+
+    def invalidate_registration_cache(self) -> None:
+        self._registration_cache = None
+
+    def try_cache_registration(
+        self,
+        cfg: object,
+        registration: dict[str, Any],
+        *,
+        require_eligible: bool = True,
+        policy: LeasePolicy | None = None,
+    ) -> None:
+        if not require_eligible or registration_state(registration) != "eligible":
+            self._registration_cache = None
+            return
+        if _local_recovery_or_rename_pending(self.runtime_root, self.request.project_id):
+            self._registration_cache = None
+            return
+        observation = _read_healthy_clock_observation(self.runtime_root, self.request.project_id)
+        if observation is None:
+            self._registration_cache = None
+            return
+        resolved_policy = policy if policy is not None else self._cached_lease_policy
+        if resolved_policy is None:
+            resolved_policy = _read_lease_policy_for_fence(cfg)
+            if resolved_policy is None:
+                self._registration_cache = None
+                return
+        self._cached_lease_policy = resolved_policy
+        if not _clock_observation_within_policy(
+            observation,
+            max_clock_skew_seconds=resolved_policy.max_clock_skew_seconds,
+            clock_observation_max_age_seconds=resolved_policy.clock_observation_max_age_seconds,
+        ):
+            self._registration_cache = None
+            return
+        try:
+            safe_deadline_utc = holder_safe_deadline(
+                registration["eligibility_expires_at"],
+                2 * resolved_policy.max_clock_skew_seconds + resolved_policy.renewal_commit_margin_seconds,
+            )
+        except (KeyError, OverflowError, TypeError, ValueError):
+            self._registration_cache = None
+            return
+        if datetime.now(timezone.utc) + timedelta(seconds=_REGISTRATION_WRITE_BUDGET_SECONDS) >= safe_deadline_utc:
+            self._registration_cache = None
+            return
+        self._registration_cache = _CachedRegistrationValidity(
+            generation=self.request.registration_generation,
+            safe_deadline_utc=safe_deadline_utc,
+            cached_monotonic=time.monotonic(),
+            max_clock_skew_seconds=resolved_policy.max_clock_skew_seconds,
+            clock_observation_max_age_seconds=resolved_policy.clock_observation_max_age_seconds,
+        )
+
+    def has_valid_cached_registration(self, *, require_eligible: bool = True) -> bool:
+        cached = self._registration_cache
+        if not require_eligible or cached is None:
+            self._registration_cache = None
+            return False
+        if cached.generation != self.request.registration_generation:
+            self._registration_cache = None
+            return False
+        now_mono = time.monotonic()
+        if not (0.0 <= now_mono - cached.cached_monotonic <= _REGISTRATION_CACHE_MAX_MONOTONIC_SECONDS):
+            self._registration_cache = None
+            return False
+        if (
+            datetime.now(timezone.utc) + timedelta(seconds=_REGISTRATION_WRITE_BUDGET_SECONDS)
+            >= cached.safe_deadline_utc
+        ):
+            self._registration_cache = None
+            return False
+        if _local_recovery_or_rename_pending(self.runtime_root, self.request.project_id):
+            self._registration_cache = None
+            return False
+        if not _cached_clock_is_healthy(
+            self.runtime_root,
+            self.request.project_id,
+            max_clock_skew_seconds=cached.max_clock_skew_seconds,
+            clock_observation_max_age_seconds=cached.clock_observation_max_age_seconds,
+        ):
+            self._registration_cache = None
+            return False
+        return True
 
     def check_epoch(self) -> None:
         epoch = read_epoch(self.paths)
@@ -284,8 +501,10 @@ class MutationFence:
             raise ExecutorEpochFenced
 
     def check_binding(self) -> None:
-        if self.binding_checker is not None and not self.binding_checker():
-            raise BindingAuthorityChanged
+        if self.binding_checker is not None:
+            with self.registration_cache_scope():
+                if not self.binding_checker():
+                    raise BindingAuthorityChanged
 
     def require_current(self) -> None:
         if self.authorize_io is not None:
@@ -316,5 +535,6 @@ class MutationFence:
     @contextmanager
     def scope(self, shared_root: Path) -> Iterator[None]:
         """Fence all shared writes under shared_root through this fence."""
-        with fenced_mutations(shared_root, self.before_write):
-            yield
+        with self.registration_cache_scope():
+            with fenced_mutations(shared_root, self.before_write):
+                yield

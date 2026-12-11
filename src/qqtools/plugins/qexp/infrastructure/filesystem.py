@@ -34,18 +34,25 @@ def atomic_replace_bytes_advisory(
     encoded: bytes,
     *,
     before_replace: Callable[[], None] | None = None,
+    before_mkdir: Callable[[], None] | None = None,
 ) -> None:
     """Atomically replace an advisory file without file or directory fsync."""
-    path.parent.mkdir(parents=True, exist_ok=True)
     temporary: str | None = None
     try:
-        fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+        try:
+            fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+        except FileNotFoundError:
+            if before_mkdir is not None:
+                before_mkdir()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
         with os.fdopen(fd, "wb") as handle:
             handle.write(encoded)
             handle.flush()
         if before_replace is not None:
             before_replace()
         os.replace(temporary, path)
+        temporary = None
     finally:
         if temporary is not None and os.path.exists(temporary):
             try:

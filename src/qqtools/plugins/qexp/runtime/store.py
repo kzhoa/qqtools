@@ -115,6 +115,7 @@ def atomic_replace(
     on_persisted_bytes: Callable[[bytes], None] | None = None,
     io_step_observer: Callable[[str], None] | None = None,
     dir_sync_batch: DirectorySyncBatch | None = None,
+    verify_inode: bool = True,
 ) -> os.stat_result | None:
     return _atomic_replace_json(
         path,
@@ -123,6 +124,7 @@ def atomic_replace(
         on_persisted_bytes=on_persisted_bytes,
         io_step_observer=io_step_observer,
         dir_sync_batch=dir_sync_batch,
+        verify_inode=verify_inode,
     )
 
 
@@ -133,6 +135,7 @@ def atomic_replace_encoded_json(
     *,
     before_replace: Callable[[os.stat_result], None] | None = None,
     dir_sync_batch: DirectorySyncBatch | None = None,
+    verify_inode: bool = True,
 ) -> os.stat_result | None:
     """Persist bytes from persisted_json_bytes after the caller has admitted their exact size."""
     return _atomic_replace_json(
@@ -140,6 +143,7 @@ def atomic_replace_encoded_json(
         lambda: encoded,
         before_replace=before_replace,
         dir_sync_batch=dir_sync_batch,
+        verify_inode=verify_inode,
     )
 
 
@@ -151,7 +155,10 @@ def _atomic_replace_json(
     on_persisted_bytes: Callable[[bytes], None] | None = None,
     io_step_observer: Callable[[str], None] | None = None,
     dir_sync_batch: DirectorySyncBatch | None = None,
+    verify_inode: bool = True,
 ) -> os.stat_result | None:
+    if not verify_inode and on_persisted_bytes is not None:
+        raise ValueError("on_persisted_bytes requires verify_inode=True")
     _require_migration_json_io_authorization()
     temporary: str | None = None
     temporary_stat: os.stat_result | None = None
@@ -162,9 +169,13 @@ def _atomic_replace_json(
     failure_traceback = None
     try:
         check_mutation_fence(path)
-        path.parent.mkdir(parents=True, exist_ok=True)
         encoded = encode()
-        fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+        try:
+            fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+        except FileNotFoundError:
+            check_mutation_fence(path)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
         with os.fdopen(fd, "wb") as handle:
             if io_step_observer is not None:
                 io_step_observer("temp_write")
@@ -174,7 +185,8 @@ def _atomic_replace_json(
                 if io_step_observer is not None:
                     io_step_observer("file_fsync")
                 os.fsync(handle.fileno())
-            temporary_stat = os.fstat(handle.fileno())
+            if verify_inode or before_replace is not None:
+                temporary_stat = os.fstat(handle.fileno())
         if before_replace is not None:
             before_replace(temporary_stat)
         if io_step_observer is not None:
@@ -187,9 +199,11 @@ def _atomic_replace_json(
                 check_mutation_fence(path)
                 replace_started = True
                 os.replace(temporary, path)
+                temporary = None
         else:
             replace_started = True
             os.replace(temporary, path)
+            temporary = None
         replace_completed = True
         if dir_sync_batch is not None:
             dir_sync_batch.add(path.parent)
@@ -198,15 +212,16 @@ def _atomic_replace_json(
                 io_step_observer("directory_fsync")
             with diagnostic_span("store.fsync"):
                 fsync_directory(path.parent)
-        try:
-            post_stat = os.lstat(path)
-        except OSError:
-            result = None
-        else:
-            if temporary_stat is None or not _same_inode_witness(temporary_stat, post_stat):
+        if verify_inode:
+            try:
+                post_stat = os.lstat(path)
+            except OSError:
                 result = None
             else:
-                result = post_stat
+                if temporary_stat is None or not _same_inode_witness(temporary_stat, post_stat):
+                    result = None
+                else:
+                    result = post_stat
     except BaseException as exc:
         failure = exc
         failure_traceback = exc.__traceback__
@@ -261,6 +276,7 @@ def atomic_replace_advisory(path: Path, value: dict[str, Any]) -> None:
         path,
         encoded,
         before_replace=lambda: check_mutation_fence(path),
+        before_mkdir=lambda: check_mutation_fence(path),
     )
 
 

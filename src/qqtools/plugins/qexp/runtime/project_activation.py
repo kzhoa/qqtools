@@ -299,8 +299,9 @@ def _read_checkpoint_record(root: Path, project_id: str) -> dict[str, Any] | Non
     return _validate_checkpoint(value, project_id)
 
 
-def _read_snapshot_record(root: Path, project_id: str) -> dict[str, Any] | None:
-    _validate_checkpoint_directories(root)
+def _read_snapshot_record(root: Path, project_id: str, *, validate_dirs: bool = True) -> dict[str, Any] | None:
+    if validate_dirs:
+        _validate_checkpoint_directories(root)
     path = activation_snapshot_path(root)
     try:
         value = _read_regular_json(path)
@@ -589,8 +590,9 @@ def read_project_activation_events(
     return events
 
 
-def _read_pending(root: Path, project_id: str) -> dict[str, Any] | None:
-    _validate_checkpoint_directories(root)
+def _read_pending(root: Path, project_id: str, *, validate_dirs: bool = True) -> dict[str, Any] | None:
+    if validate_dirs:
+        _validate_checkpoint_directories(root)
     path = activation_pending_path(root)
     try:
         value = _read_regular_json(path)
@@ -663,6 +665,7 @@ def _ensure_pending_event(
     activation: dict[str, Any],
     *,
     before_write: Callable[[], None] | None = None,
+    validate_dirs: bool = True,
 ) -> None:
     """Ensure a pending activation has one exact, durable event record."""
     epoch = activation["epoch"]
@@ -670,8 +673,9 @@ def _ensure_pending_event(
     path = activation_event_path(root, epoch, sequence)
     if before_write is not None:
         before_write()
-    _ensure_real_directory_chain(root, path.parent)
-    _validate_event_directories(root, epoch)
+    if validate_dirs:
+        _ensure_real_directory_chain(root, path.parent, before_write=before_write)
+        _validate_event_directories(root, epoch)
     expected = {"project_activation_event": activation.copy()}
     try:
         value = _read_regular_json(path)
@@ -679,7 +683,8 @@ def _ensure_pending_event(
         if before_write is not None:
             before_write()
         _write_durable_record(path, expected, record_type="project_activation_event")
-        value = _read_regular_json(path)
+        _validate_event(expected, project_id=activation["identity"]["project_id"], epoch=epoch, sequence=sequence)
+        return
     _validate_event(value, project_id=activation["identity"]["project_id"], epoch=epoch, sequence=sequence)
     if value != expected:
         raise RuntimeError(f"Project activation pending record conflicts with its event: {path}")
@@ -778,10 +783,25 @@ def _recover_pending_locked(
     project_id: str,
     *,
     before_write: Callable[[], None] | None = None,
+    known_checkpoint: dict[str, Any] | None = None,
+    known_pending: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Recover or validate activation state while holding the writer lock."""
+    if known_pending is not None:
+        checkpoint = known_checkpoint
+        activation = known_pending
+        current_activation = checkpoint.get("project_activation") if checkpoint is not None else None
+        committed = {"project_activation": activation.copy()}
+        if current_activation != activation:
+            checkpoint_path = activation_checkpoint_path(root)
+            if before_write is not None:
+                before_write()
+            _write_durable_record(checkpoint_path, committed, record_type="project_activation")
+        _remove_pending(root, before_write=before_write)
+        return committed
+
     checkpoint = _read_checkpoint_record(root, project_id)
-    pending = _read_pending(root, project_id)
+    pending = _read_pending(root, project_id, validate_dirs=False)
     if pending is None:
         if checkpoint is not None:
             try:
@@ -795,7 +815,7 @@ def _recover_pending_locked(
                     checkpoint,
                     before_write=before_write,
                 )
-        elif _read_snapshot_record(root, project_id) is not None:
+        elif _read_snapshot_record(root, project_id, validate_dirs=False) is not None:
             raise RuntimeError("Project activation snapshot has no matching checkpoint.")
         _assert_no_orphan_event(root, checkpoint)
         return checkpoint
@@ -880,10 +900,7 @@ def project_activation_transaction(
         event_path = activation_event_path(root, epoch, sequence)
         if before_write is not None:
             before_write()
-        _ensure_real_directory_chain(root, pending_path.parent)
-        if before_write is not None:
-            before_write()
-        _ensure_real_directory_chain(root, event_path.parent)
+        _ensure_real_directory_chain(root, event_path.parent, before_write=before_write)
         try:
             pending_path.lstat()
         except FileNotFoundError:
@@ -893,7 +910,7 @@ def project_activation_transaction(
         if before_write is not None:
             before_write()
         _write_durable_record(pending_path, pending, record_type="project_activation_pending")
-        _ensure_pending_event(root, activation, before_write=before_write)
+        _ensure_pending_event(root, activation, before_write=before_write, validate_dirs=False)
         record = {"project_activation": activation.copy()}
 
         try:
@@ -913,7 +930,13 @@ def project_activation_transaction(
                 raise body_error from finalize_error
             raise
         else:
-            committed = _recover_pending_locked(root, project_id, before_write=before_write)
+            committed = _recover_pending_locked(
+                root,
+                project_id,
+                before_write=before_write,
+                known_checkpoint=current,
+                known_pending=activation,
+            )
             if committed != record:
                 raise RuntimeError("Project activation transaction did not commit its pending record.")
             if before_write is None:
@@ -977,6 +1000,7 @@ def _delete_compacted_prefix_locked(
     after_sequence: int,
     through_sequence: int,
     allow_missing: bool,
+    already_validated: bool = False,
 ) -> None:
     if through_sequence <= after_sequence:
         return
@@ -986,19 +1010,25 @@ def _delete_compacted_prefix_locked(
     directory = activation_event_path(root, epoch, through_sequence).parent
     for sequence in range(after_sequence + 1, through_sequence + 1):
         path = activation_event_path(root, epoch, sequence)
+        if not already_validated:
+            try:
+                metadata = path.lstat()
+            except FileNotFoundError:
+                if allow_missing:
+                    continue
+                raise RuntimeError(f"Project activation event disappeared during compaction: {path}") from None
+            if not stat.S_ISREG(metadata.st_mode) or metadata.st_size > MAX_RECORD_BYTES:
+                raise RuntimeError(f"Project activation event is not a bounded regular file: {path}")
+            # Validate before unlinking so compaction never masks a corrupted retained event.
+            value = _read_regular_json(path)
+            _validate_event(value, project_id=project_id, epoch=epoch, sequence=sequence)
+        check_mutation_fence(path)
         try:
-            metadata = path.lstat()
+            path.unlink()
         except FileNotFoundError:
             if allow_missing:
                 continue
             raise RuntimeError(f"Project activation event disappeared during compaction: {path}") from None
-        if not stat.S_ISREG(metadata.st_mode) or metadata.st_size > MAX_RECORD_BYTES:
-            raise RuntimeError(f"Project activation event is not a bounded regular file: {path}")
-        # Validate before unlinking so compaction never masks a corrupted retained event.
-        value = _read_regular_json(path)
-        _validate_event(value, project_id=project_id, epoch=epoch, sequence=sequence)
-        check_mutation_fence(path)
-        path.unlink()
     _sync_directory(directory)
 
 
@@ -1086,8 +1116,16 @@ def _compact_activation_locked(
         after_sequence=floor,
         through_sequence=target_floor,
         allow_missing=False,
+        already_validated=True,
     )
-    return _finish_compaction_deletion_locked(root, project_id, durable_snapshot)
+    completed = {
+        "project_activation_snapshot": {
+            **durable_snapshot["project_activation_snapshot"],
+            "previous_floor_sequence": target_floor,
+            "updated_at": utc_now(),
+        }
+    }
+    return _write_snapshot_locked(root, completed, project_id)
 
 
 def _current_snapshot_floor_locked(root: Path, project_id: str, epoch: str) -> int:

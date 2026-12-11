@@ -111,6 +111,40 @@ def remove_candidate_from_all_routes_under_lock(cfg: object, identity: str) -> N
             path.unlink(missing_ok=True)
 
 
+def remove_candidate_for_reference_under_lock(
+    cfg: object,
+    reference: ReadyMarkerRef,
+    *,
+    keep_routes: set[str] | None = None,
+) -> None:
+    """Remove a candidate only from routes valid for its queue_scope under lock."""
+    if reference.queue_scope == "home":
+        candidate_route = route_key("home", reference.home_machine)
+        if keep_routes is not None and candidate_route in keep_routes:
+            return
+        path = candidate_path(cfg, candidate_route, reference.identity)
+        check_mutation_fence(path)
+        path.unlink(missing_ok=True)
+        return
+    routes = shared_paths(cfg.shared_root)["ready_primary"] / "routes"
+    if not routes.exists():
+        return
+    for route in os.scandir(routes):
+        if (
+            route.name.startswith("shared.")
+            and (keep_routes is None or route.name not in keep_routes)
+            and route.is_dir()
+        ):
+            path = candidate_path(cfg, route.name, reference.identity)
+            check_mutation_fence(path)
+            path.unlink(missing_ok=True)
+
+
+def remove_candidate_for_reference(cfg: object, reference: ReadyMarkerRef) -> None:
+    with projection_lock(cfg):
+        remove_candidate_for_reference_under_lock(cfg, reference)
+
+
 def remove_candidate_from_all_routes(cfg: object, identity: str) -> None:
     with projection_lock(cfg):
         remove_candidate_from_all_routes_under_lock(cfg, identity)
@@ -138,14 +172,18 @@ def sync_task_candidate_under_lock(
     """Synchronize one candidate while the caller holds the projection lock."""
     if should_require_active and not can_update_projection_under_lock(cfg):
         return
-    remove_candidate_from_all_routes_under_lock(cfg, reference.identity)
-    for machine in _primary_machines_for_task(cfg, task):
-        candidate_route = route_key(reference.queue_scope, machine)
+    target_routes = [route_key(reference.queue_scope, machine) for machine in _primary_machines_for_task(cfg, task)]
+    remove_candidate_for_reference_under_lock(cfg, reference, keep_routes=set(target_routes))
+    for candidate_route in target_routes:
         route = route_path(cfg, candidate_route)
         if not route.exists():
             check_mutation_fence(route)
             route.mkdir(parents=True, exist_ok=True)
-        atomic_replace(candidate_path(cfg, candidate_route, reference.identity), _serialize_candidate(reference))
+        atomic_replace(
+            candidate_path(cfg, candidate_route, reference.identity),
+            _serialize_candidate(reference),
+            verify_inode=False,
+        )
 
 
 def sync_task_candidate(cfg: object, task: TaskRecord, reference: ReadyMarkerRef) -> None:
@@ -180,7 +218,11 @@ def sync_member_candidate_under_lock(
         if not route.exists():
             check_mutation_fence(route)
             route.mkdir(parents=True, exist_ok=True)
-        atomic_replace(candidate_path(cfg, candidate_route, reference.identity), _serialize_candidate(reference))
+        atomic_replace(
+            candidate_path(cfg, candidate_route, reference.identity),
+            _serialize_candidate(reference),
+            verify_inode=False,
+        )
 
 
 def _fsync_directory(path: Path) -> None:
@@ -296,7 +338,11 @@ def rebuild_primary_ready_candidate(
             if not route.exists():
                 check_mutation_fence(route)
                 route.mkdir(parents=True, exist_ok=True)
-            atomic_replace(candidate_path(cfg, candidate_route, reference.identity), _serialize_candidate(reference))
+            atomic_replace(
+                candidate_path(cfg, candidate_route, reference.identity),
+                _serialize_candidate(reference),
+                verify_inode=False,
+            )
 
 
 def complete_primary_ready_index_rebuild(cfg: object, build_id: str) -> None:

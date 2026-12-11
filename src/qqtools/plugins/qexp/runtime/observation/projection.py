@@ -8,12 +8,14 @@ import shutil
 import sqlite3
 import stat
 import uuid
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any, Callable, Iterator
 
-from ..locks import exclusive, schema_lock
+from ..locks import _canonical_shared_root, exclusive, is_schema_writer_lock_held, schema_lock
 from ..paths import shared_paths, task_path
 from ..project_format import TASK_EVENTS_CAPABILITY, project_id, schema_version_path, validate_project_format
 from ..records import TASK_ID_PATTERN, TASK_PHASES
@@ -41,6 +43,22 @@ _STATE_FIELDS = frozenset({"version", "project_id", "generation", "state", "revi
 _STATES = frozenset({"building", "active", "degraded"})
 _MAX_RECENCY_SECOND = 253_402_300_799  # 9999-12-31T23:59:59Z
 _RECENCY_KEY_PATTERN = re.compile(r"([0-9]{12})-(.+)")
+_preloaded_previous_task: ContextVar[tuple[Path, str, TaskRecord | None] | None] = ContextVar(
+    "qexp_preloaded_previous_task", default=None
+)
+
+
+@contextmanager
+def _preloaded_previous_task_scope(
+    cfg: object,
+    task_id: str,
+    previous: TaskRecord | None,
+) -> Iterator[None]:
+    token = _preloaded_previous_task.set((_canonical_shared_root(cfg), task_id, previous))
+    try:
+        yield
+    finally:
+        _preloaded_previous_task.reset(token)
 
 
 @dataclass(frozen=True, slots=True)
@@ -310,9 +328,6 @@ def _append_or_degrade(
         _degrade_and_activate_repair(cfg, state, anchor_task_id)
         return
     epoch = state["generation"]
-    if not event_log.epoch_dir(cfg, epoch).is_dir():
-        _degrade_and_activate_repair(cfg, state, anchor_task_id)
-        return
     try:
         event_log.append_events(cfg, epoch, events)
     except (OSError, ValueError, TypeError, KeyError, RuntimeError):
@@ -325,8 +340,18 @@ def _append_or_degrade(
 def publish_task(cfg: object, task: TaskRecord, write_truth: Callable[[TaskRecord | None], None]) -> None:
     """Publish Task truth and append its observation upsert event."""
     _validate_task_id(task.task_id)
-    validate_project_format(cfg)
-    previous = _load_previous_task(cfg, task.task_id)
+    if not is_schema_writer_lock_held(cfg):
+        validate_project_format(cfg)
+    preloaded = _preloaded_previous_task.get()
+    if preloaded is not None:
+        _preloaded_previous_task.set(None)
+        preloaded_root, preloaded_task_id, preloaded_previous = preloaded
+        if preloaded_root == _canonical_shared_root(cfg) and preloaded_task_id == task.task_id:
+            previous = preloaded_previous
+        else:
+            previous = _load_previous_task(cfg, task.task_id)
+    else:
+        previous = _load_previous_task(cfg, task.task_id)
     write_truth(previous)
     try:
         event = event_log.task_to_upsert_event(task)
@@ -343,7 +368,8 @@ def publish_new_tasks_batch(cfg: object, tasks: list[TaskRecord]) -> None:
         return
     for task in tasks:
         _validate_task_id(task.task_id)
-    validate_project_format(cfg)
+    if not is_schema_writer_lock_held(cfg):
+        validate_project_format(cfg)
     try:
         events = [event_log.task_to_upsert_event(task) for task in tasks]
     except (OSError, ValueError, TypeError, KeyError, RuntimeError):
@@ -363,7 +389,8 @@ def delete_task_truth(
 ) -> None:
     """Publish durable Task deletion and append its observation delete tombstone."""
     _validate_task_id(task_id)
-    validate_project_format(cfg)
+    if not is_schema_writer_lock_held(cfg):
+        validate_project_format(cfg)
     # Read Task truth directly before unlink regardless of observation state.
     previous = _load_previous_task(cfg, task_id)
     write_truth()

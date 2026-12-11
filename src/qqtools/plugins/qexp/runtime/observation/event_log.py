@@ -6,11 +6,14 @@ import json
 import os
 import re
 import stat
+import threading
 import zlib
-from collections.abc import Sequence
+from collections import OrderedDict
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from ...config_types import RootConfig
 from ..locks import exclusive
 from ..paths import shared_paths
 from ..project_format import project_id
@@ -27,6 +30,29 @@ MAX_FRAME_BYTES = 256 * 1024
 _SEGMENT_PATTERN = re.compile(r"^([0-9]{8})\.jsonl$")
 _SNAPSHOT_PATTERN = re.compile(r"^([0-9]{8})\.json$")
 _CRC32_PATTERN = re.compile(r"^[0-9a-f]{8}$")
+_LAST_WRITTEN_SEGMENT_MAX = 256
+_LAST_WRITTEN_SEGMENT: OrderedDict[tuple[Path, str, str], tuple[int, int, int, int, int]] = OrderedDict()
+_LAST_WRITTEN_SEGMENT_LOCK = threading.Lock()
+
+
+def _canonical_root(cfg: object) -> Path:
+    return cfg.shared_root if isinstance(cfg, RootConfig) else cfg.shared_root.resolve()
+
+
+def _pop_cached_segment(key: tuple[Path, str, str]) -> tuple[int, int, int, int, int] | None:
+    with _LAST_WRITTEN_SEGMENT_LOCK:
+        return _LAST_WRITTEN_SEGMENT.pop(key, None)
+
+
+def _set_cached_segment(key: tuple[Path, str, str], witness: tuple[int, int, int, int, int]) -> None:
+    with _LAST_WRITTEN_SEGMENT_LOCK:
+        if key in _LAST_WRITTEN_SEGMENT:
+            _LAST_WRITTEN_SEGMENT.move_to_end(key)
+        elif len(_LAST_WRITTEN_SEGMENT) >= _LAST_WRITTEN_SEGMENT_MAX:
+            _LAST_WRITTEN_SEGMENT.popitem(last=False)
+        _LAST_WRITTEN_SEGMENT[key] = witness
+
+
 _EVENT_FIELDS = frozenset(
     {
         "op",
@@ -379,13 +405,68 @@ def append_events(
     encoded = b"".join(encode_frame(event) for event in events)
     stream_dir = machine_stream_dir(cfg, epoch, machine)
     lock_file = stream_lock_path(cfg, machine)
+    cache_key = (_canonical_root(cfg), epoch, machine)
 
     with exclusive(lock_file):
+        cached = _pop_cached_segment(cache_key)
+        if cached is not None:
+            cached_seq, cached_dev, cached_ino, cached_size, cached_mtime_ns = cached
+            next_path = stream_dir / f"{cached_seq + 1:08d}.jsonl"
+            rotated = False
+            try:
+                next_path.lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                rotated = True
+
+            if not rotated:
+                active_path = stream_dir / f"{cached_seq:08d}.jsonl"
+                fast_flags = os.O_WRONLY | os.O_APPEND | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
+                fd: int | None = None
+                try:
+                    fd = os.open(active_path, fast_flags)
+                except OSError:
+                    fd = None
+                if fd is not None:
+                    try:
+                        info = os.fstat(fd)
+                        witness_matches = (
+                            stat.S_ISREG(info.st_mode)
+                            and (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+                            == (cached_dev, cached_ino, cached_size, cached_mtime_ns)
+                            and info.st_size < max_segment_bytes
+                        )
+                        if witness_matches:
+                            check_mutation_fence(active_path)
+                            _write_all(fd, encoded)
+                            os.fsync(fd)
+                            new_info = os.fstat(fd)
+                            _set_cached_segment(
+                                cache_key,
+                                (
+                                    cached_seq,
+                                    new_info.st_dev,
+                                    new_info.st_ino,
+                                    new_info.st_size,
+                                    new_info.st_mtime_ns,
+                                ),
+                            )
+                            return cached_seq, new_info.st_size
+                    finally:
+                        os.close(fd)
+
         check_mutation_fence(stream_dir)
-        created_dir = not stream_dir.exists()
-        if created_dir:
-            stream_dir.mkdir(parents=True, exist_ok=True)
+        created_dir = False
+        try:
+            stream_dir.mkdir(exist_ok=False)
+        except FileExistsError:
+            if not stat.S_ISDIR(stream_dir.lstat().st_mode):
+                raise NotADirectoryError(f"Task event stream path is not a directory: {stream_dir}")
+        else:
+            created_dir = True
             sync_directory_fenced(stream_dir.parent)
+
         seqs = _list_segment_seqs(stream_dir)
         if seqs:
             active_seq = seqs[-1]
@@ -408,12 +489,16 @@ def append_events(
         try:
             _write_all(fd, encoded)
             os.fsync(fd)
-            new_size = os.fstat(fd).st_size
+            new_info = os.fstat(fd)
         finally:
             os.close(fd)
         if created_segment or created_dir:
             sync_directory_fenced(stream_dir)
-        return active_seq, new_size
+        _set_cached_segment(
+            cache_key,
+            (active_seq, new_info.st_dev, new_info.st_ino, new_info.st_size, new_info.st_mtime_ns),
+        )
+        return active_seq, new_info.st_size
 
 
 def initialize_epoch(
@@ -511,23 +596,46 @@ def list_machine_streams(cfg: object, epoch: str) -> list[tuple[str, list[int]]]
     return result
 
 
-def current_stream_watermark(cfg: object, epoch: str) -> int:
-    """Compute a fast stat-only monotonic watermark for `epoch`."""
-    snaps = _list_snapshot_seqs(snapshots_dir(cfg, epoch))
-    latest_snap = snaps[-1] if snaps else 0
+def compute_stream_watermark(
+    cfg: object,
+    epoch: str,
+    *,
+    closed_segment_sizes: Mapping[tuple[str, int], int] | None = None,
+    streams: list[tuple[str, list[int]]] | None = None,
+) -> tuple[int, list[tuple[str, list[int]]], dict[tuple[str, int], int]]:
+    """Compute a fast monotonic watermark by scanning streams before snapshots."""
+    resolved_streams = list_machine_streams(cfg, epoch) if streams is None else streams
     total_bytes = 0
     total_segments = 0
-    for machine_name, seqs in list_machine_streams(cfg, epoch):
+    observed_closed: dict[tuple[str, int], int] = {}
+    for machine_name, seqs in resolved_streams:
+        if not seqs:
+            continue
+        max_seq = seqs[-1]
         stream_dir = machine_stream_dir(cfg, epoch, machine_name)
         for seq in seqs:
-            try:
-                st = (stream_dir / f"{seq:08d}.jsonl").lstat()
-            except FileNotFoundError:
-                continue
+            if closed_segment_sizes is not None and seq < max_seq:
+                cached_size = closed_segment_sizes.get((machine_name, seq))
+                if cached_size is not None:
+                    total_bytes += cached_size
+                    total_segments += seq
+                    continue
+            st = (stream_dir / f"{seq:08d}.jsonl").lstat()
             if stat.S_ISREG(st.st_mode):
                 total_bytes += st.st_size
                 total_segments += seq
-    return (latest_snap << 48) + (total_segments << 32) + total_bytes
+                if seq < max_seq:
+                    observed_closed[(machine_name, seq)] = st.st_size
+    snaps = _list_snapshot_seqs(snapshots_dir(cfg, epoch))
+    latest_snap = snaps[-1] if snaps else 0
+    watermark = (latest_snap << 48) + (total_segments << 32) + total_bytes
+    return watermark, resolved_streams, observed_closed
+
+
+def current_stream_watermark(cfg: object, epoch: str) -> int:
+    """Compute a fast stat-only monotonic watermark for `epoch`."""
+    watermark, _streams, _observed_closed = compute_stream_watermark(cfg, epoch)
+    return watermark
 
 
 def merge_event_into_map(

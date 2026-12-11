@@ -40,54 +40,12 @@ from ..transport import ProjectIOProtocolError
 def _committed_claim_evidence(cfg: object, candidate: dict[str, Any], offer: dict[str, Any]) -> dict[str, Any] | None:
     """Recover only an exact claim that still owns current execution authority."""
     from ....runtime.tasks import load_task
+    from ....scheduling.project_io_transitions import committed_claim_evidence_locked
 
     initial = load_task(cfg, candidate["task_id"])
     with authority_locks(cfg, initial):
         task = load_task(cfg, candidate["task_id"])
-        claim = task.claim_control.get("active_claim") or {}
-        owns_current_authority = (
-            claim.get("attempt_id") == candidate["attempt_id"]
-            and claim.get("attempt_number") == candidate["attempt_number"]
-            and claim.get("reservation_id") == offer["reservation_id"]
-            and claim.get("fencing_token") == candidate["fencing_token"]
-            and task.attempt_control.get("current_attempt_id") == candidate["attempt_id"]
-            and task.attempt_control.get("current_attempt_number") == candidate["attempt_number"]
-        )
-        if not owns_current_authority:
-            return None
-        if claim.get("machine_name") != cfg.machine_name:
-            raise RuntimeError("matching shared claim belongs to another machine")
-
-        path = attempt_path(cfg.shared_root, candidate["task_id"], candidate["attempt_number"])
-        try:
-            attempt = read_json(path)["attempt"]
-        except FileNotFoundError as exc:
-            raise RuntimeError("matching shared claim is not yet durably materialized") from exc
-        if not isinstance(attempt, dict):
-            raise RuntimeError("matching shared claim has invalid attempt evidence")
-        gpu_ids = list(offer["gpu_ids"])
-        exact_attempt = (
-            attempt.get("machine_name") == cfg.machine_name
-            and attempt.get("attempt_id") == candidate["attempt_id"]
-            and attempt.get("task_id") == candidate["task_id"]
-            and attempt.get("attempt_number") == candidate["attempt_number"]
-            and attempt.get("reservation_id") == offer["reservation_id"]
-            and attempt.get("current_fencing_token") == candidate["fencing_token"]
-            and attempt.get("assigned_gpus") == gpu_ids
-        )
-        if not exact_attempt:
-            raise RuntimeError("matching shared claim has inconsistent attempt evidence")
-        if attempt.get("phase") not in {"claimed", "starting", "running"}:
-            raise RuntimeError("matching shared claim is awaiting authority reconciliation")
-        return {
-            "outcome": "claimed",
-            "attempt_id": candidate["attempt_id"],
-            "attempt_number": candidate["attempt_number"],
-            "fencing_token": candidate["fencing_token"],
-            "reservation_id": offer["reservation_id"],
-            "gpu_ids": gpu_ids,
-            "cpu_slots": offer["cpu_slots"],
-        }
+        return committed_claim_evidence_locked(cfg, candidate, offer, task)
 
 
 def _scheduler_claim(
@@ -96,32 +54,58 @@ def _scheduler_claim(
     fence: MutationFence,
 ) -> dict[str, Any]:
     from ....runtime.attempt_logs import log_admission_status
+    from ....runtime.tasks import load_task
+    from ....scheduling.project_io_transitions import claim_project_io_candidate
 
     parameters = request.parameters
     candidate = parameters["candidate"]
     offer = parameters["offer"]
     cfg = load_root_config(Path(request.canonical_shared_root), parameters["machine_name"])
     cfg = replace(cfg, runtime_root=machine_project_paths(runtime_root, request.project_id)["root"])
-    committed = _committed_claim_evidence(cfg, candidate, offer)
-    if committed is not None:
-        return committed
-    if log_admission_status(cfg.shared_root)["state"] != "ready":
-        return {"outcome": "no_claim", "reason": "attempt_logs_unverified"}
-    if not claim_binding_is_current(request, runtime_root, cfg):
-        return {"outcome": "no_claim", "reason": "candidate_stale"}
-    from ....scheduling.project_io_transitions import claim_project_io_candidate
 
-    fence.binding_checker = lambda: claim_binding_is_current(request, runtime_root, cfg)
-    return claim_project_io_candidate(
-        cfg,
-        candidate,
-        offer,
-        project_id=request.project_id,
-        registration_generation=request.registration_generation,
-        admission_role=parameters["admission_role"],
-        source_revisions=dict(request.source_revisions),
-        mutation_fence=fence.require_current,
-    )
+    task_id = candidate.get("task_id")
+    initial = load_task(cfg, task_id) if isinstance(task_id, str) and task_id else None
+    checked_under_lock = False
+    if initial is not None:
+        claim = initial.claim_control.get("active_claim") or {}
+        if (
+            claim.get("attempt_id") == candidate.get("attempt_id")
+            and claim.get("attempt_number") == candidate.get("attempt_number")
+            and claim.get("reservation_id") == offer.get("reservation_id")
+            and claim.get("fencing_token") == candidate.get("fencing_token")
+        ):
+            checked_under_lock = True
+            committed = _committed_claim_evidence(cfg, candidate, offer)
+            if committed is not None:
+                return committed
+
+    with fence.registration_cache_scope():
+        if log_admission_status(cfg.shared_root)["state"] != "ready":
+            if not checked_under_lock and initial is not None:
+                committed = _committed_claim_evidence(cfg, candidate, offer)
+                if committed is not None:
+                    return committed
+            return {"outcome": "no_claim", "reason": "attempt_logs_unverified"}
+        if not claim_binding_is_current(request, runtime_root, cfg):
+            if not checked_under_lock and initial is not None:
+                committed = _committed_claim_evidence(cfg, candidate, offer)
+                if committed is not None:
+                    return committed
+            return {"outcome": "no_claim", "reason": "candidate_stale"}
+
+        fence.binding_checker = lambda: claim_binding_is_current(request, runtime_root, cfg)
+        return claim_project_io_candidate(
+            cfg,
+            candidate,
+            offer,
+            project_id=request.project_id,
+            registration_generation=request.registration_generation,
+            admission_role=parameters["admission_role"],
+            source_revisions=dict(request.source_revisions),
+            mutation_fence=fence.require_current,
+            initial_task=initial,
+            checked_under_lock=checked_under_lock,
+        )
 
 
 def _scheduler_claim_op(

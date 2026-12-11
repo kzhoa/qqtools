@@ -224,11 +224,11 @@ def write_ready_marker(
     marker = {"ready_marker": marker_value}
     if _has_primary_ready_demand(cfg, task):
         with routes.primary_route_update_transaction(cfg, [(scope, reference.home_machine)], lanes=(task.spec.lane,)):
-            atomic_replace(routes.marker_path(cfg.shared_root, reference), marker)
+            atomic_replace(routes.marker_path(cfg.shared_root, reference), marker, verify_inode=False)
             publish_group_ready_member(cfg, task, reference)
             primary_candidates.sync_task_candidate(cfg, task, reference)
     else:
-        atomic_replace(routes.marker_path(cfg.shared_root, reference), marker)
+        atomic_replace(routes.marker_path(cfg.shared_root, reference), marker, verify_inode=False)
         publish_group_ready_member(cfg, task, reference)
     return reference
 
@@ -289,10 +289,15 @@ def delete_ready_marker(cfg: object, task_id: str, generation: int) -> bool:
     route_key = routes.route_key(reference.queue_scope, reference.home_machine)
     lock_path = shared_paths(cfg.shared_root)["ready_locks"] / f"{route_key}.lock"
     with exclusive(lock_path):
+        allocator_path: Path | None = None
+        allocator: dict[str, Any] | None = None
         if is_primary:
             allocator_path, allocator = routes.load_or_create_allocator_under_lock(cfg.shared_root, route_key)
-            allocator["ready_allocator"]["primary_state"] = "updating"
-            atomic_replace(allocator_path, allocator)
+            control = allocator["ready_allocator"]
+            routes.ensure_primary_lane_revisions(control)
+            control["primary_state"] = "updating"
+            control["revision"] += 1
+            atomic_replace(allocator_path, allocator, verify_inode=False)
         marker_path = routes.marker_path(cfg.shared_root, reference)
         check_mutation_fence(marker_path)
         marker_path.unlink(missing_ok=True)
@@ -307,7 +312,8 @@ def delete_ready_marker(cfg: object, task_id: str, generation: int) -> bool:
             partition = partition_record["ready_partition"]
             partition["slots"] = [name for name in partition["slots"] if name != reference.marker_name]
             partition["revision"] += 1
-            if not partition["slots"] and partition.get("sealed"):
+            sealed_empty = not partition["slots"] and bool(partition.get("sealed"))
+            if sealed_empty:
                 check_mutation_fence(partition_path)
                 partition_path.unlink(missing_ok=True)
                 catalog_path = routes.catalog_path(cfg.shared_root, route_key, reference.catalog_page)
@@ -316,35 +322,40 @@ def delete_ready_marker(cfg: object, task_id: str, generation: int) -> bool:
                     catalog = page["ready_catalog"]
                     catalog["partitions"] = [item for item in catalog["partitions"] if item != reference.partition]
                     catalog["revision"] += 1
-                    atomic_replace(catalog_path, page)
-                allocator_path = routes.allocator_path(cfg.shared_root, route_key)
-                if allocator_path.exists():
-                    allocator = read_json(allocator_path)
+                    atomic_replace(catalog_path, page, verify_inode=False)
+                if allocator is not None:
                     control = allocator["ready_allocator"]
-                    control["revision"] += 1
                     if control.get("current_partition") == reference.partition:
                         control["current_partition"] = None
-                    atomic_replace(allocator_path, allocator)
+                else:
+                    non_primary_alloc_path = routes.allocator_path(cfg.shared_root, route_key)
+                    if non_primary_alloc_path.exists():
+                        non_primary_alloc = read_json(non_primary_alloc_path)
+                        control = non_primary_alloc["ready_allocator"]
+                        control["revision"] += 1
+                        if control.get("current_partition") == reference.partition:
+                            control["current_partition"] = None
+                        atomic_replace(non_primary_alloc_path, non_primary_alloc, verify_inode=False)
             else:
-                atomic_replace(partition_path, partition_record)
-                allocator_path = routes.allocator_path(cfg.shared_root, route_key)
-                if allocator_path.exists():
-                    allocator = read_json(allocator_path)
-                    allocator["ready_allocator"]["revision"] += 1
-                    atomic_replace(allocator_path, allocator)
+                atomic_replace(partition_path, partition_record, verify_inode=False)
+                if allocator is None:
+                    non_primary_alloc_path = routes.allocator_path(cfg.shared_root, route_key)
+                    if non_primary_alloc_path.exists():
+                        non_primary_alloc = read_json(non_primary_alloc_path)
+                        non_primary_alloc["ready_allocator"]["revision"] += 1
+                        atomic_replace(non_primary_alloc_path, non_primary_alloc, verify_inode=False)
         check_mutation_fence(path)
         path.unlink(missing_ok=True)
         if group_name:
             retire_group_ready_member(cfg, group_name, task_id, generation)
-        primary_candidates.remove_candidate_from_all_routes(cfg, reference.identity)
-        if is_primary:
-            allocator_path, allocator = routes.load_or_create_allocator_under_lock(cfg.shared_root, route_key)
+        primary_candidates.remove_candidate_for_reference(cfg, reference)
+        if is_primary and allocator_path is not None and allocator is not None:
             control = allocator["ready_allocator"]
+            control["revision"] += 1
             control["primary_revision"] = control.get("primary_revision", control["revision"]) + 1
-            routes.ensure_primary_lane_revisions(control)
             control["primary_lane_revisions"][lane] += 1
             control["primary_state"] = "active"
-            atomic_replace(allocator_path, allocator)
+            atomic_replace(allocator_path, allocator, verify_inode=False)
     return True
 
 
@@ -786,7 +797,6 @@ def batch_stage_new_tasks(
         return
     state.assert_ready_writer_compatible(cfg)
     validate_project_format(cfg)
-    state.ensure_ready_layout(cfg)
     root = cfg.shared_root
 
     # Clean up any orphaned generation-1 reservation from an earlier crash before Task truth existed.
@@ -940,6 +950,7 @@ def batch_stage_new_tasks(
                         }
                     },
                     dir_sync_batch=stage_batch,
+                    verify_inode=False,
                 )
                 staged_cleanup_paths.append(res_path)
                 marker_value: dict[str, Any] = {
@@ -960,7 +971,7 @@ def batch_stage_new_tasks(
                 else:
                     marker_value.update({"lane": "gpu", "requested_gpus": task.spec.requested_gpus})
                 m_path = routes.marker_path(root, ref)
-                atomic_replace(m_path, {"ready_marker": marker_value}, dir_sync_batch=stage_batch)
+                atomic_replace(m_path, {"ready_marker": marker_value}, dir_sync_batch=stage_batch, verify_inode=False)
                 staged_cleanup_paths.append(m_path)
 
         # Publish group-ready-members before writing Task truth so ReadyMemberPublicationError
@@ -982,7 +993,7 @@ def batch_stage_new_tasks(
                 value = task.to_dict()
                 value["task"]["state"] = {**task.state, "phase_changed_at": phase_now}
                 t_path = task_path(root, task.task_id)
-                atomic_replace(t_path, value, dir_sync_batch=task_batch)
+                atomic_replace(t_path, value, dir_sync_batch=task_batch, verify_inode=False)
                 written_task_paths.append(t_path)
         staged_cleanup_paths.clear()
         published_group_members.clear()
@@ -1010,11 +1021,12 @@ def batch_stage_new_tasks(
                         allocator_file,
                         {"ready_allocator": pre_control},
                         dir_sync_batch=pre_alloc_batch,
+                        verify_inode=False,
                     )
             try:
                 with DirectorySyncBatch() as part_batch:
                     for part_path, part_record in dirty_partitions.items():
-                        atomic_replace(part_path, part_record, dir_sync_batch=part_batch)
+                        atomic_replace(part_path, part_record, dir_sync_batch=part_batch, verify_inode=False)
                 for route, new_partition in pending_catalog_partitions:
                     _allocator_file, allocator = allocators[route]
                     routes._append_catalog_partition(root, route, allocator, new_partition)
@@ -1038,7 +1050,7 @@ def batch_stage_new_tasks(
                             "primary_state": "degraded",
                         }
                     }
-                    atomic_replace(allocator_file, degraded)
+                    atomic_replace(allocator_file, degraded, verify_inode=False)
                 raise
             else:
                 with DirectorySyncBatch() as alloc_batch:
@@ -1053,7 +1065,7 @@ def batch_stage_new_tasks(
                             for lane in sorted(primary_routes_lanes[route]):
                                 control["primary_lane_revisions"][lane] += 1
                             control["primary_state"] = "active"
-                        atomic_replace(allocator_file, allocator, dir_sync_batch=alloc_batch)
+                        atomic_replace(allocator_file, allocator, dir_sync_batch=alloc_batch, verify_inode=False)
     except BaseException:
         for group_name, task_id, generation in reversed(published_group_members):
             try:
