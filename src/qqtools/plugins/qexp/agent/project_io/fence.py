@@ -248,7 +248,8 @@ def claim_binding_is_current(
     request: ProjectIORequest, runtime_root: Path, cfg: object, *, require_eligible: bool = True
 ) -> bool:
     """Revalidate both local binding generation and its Project registration."""
-    fence = _active_mutation_fence.get()
+    active_fence = _active_mutation_fence.get()
+    fence = active_fence if active_fence is not None and active_fence.matches_request(request, runtime_root) else None
     if not registry_binding_is_current(request, runtime_root):
         if fence is not None:
             fence.invalidate_registration_cache()
@@ -409,6 +410,16 @@ class MutationFence:
     def invalidate_registration_cache(self) -> None:
         self._registration_cache = None
 
+    def matches_request(self, request: ProjectIORequest, runtime_root: Path) -> bool:
+        return (
+            self.runtime_root == runtime_root
+            and self.request.project_id == request.project_id
+            and self.request.canonical_shared_root == request.canonical_shared_root
+            and self.request.registration_generation == request.registration_generation
+            and self.request.runtime_id == request.runtime_id
+            and self.request.parameters.get("machine_name") == request.parameters.get("machine_name")
+        )
+
     def try_cache_registration(
         self,
         cfg: object,
@@ -417,12 +428,24 @@ class MutationFence:
         require_eligible: bool = True,
         policy: LeasePolicy | None = None,
     ) -> None:
-        if not require_eligible or registration_state(registration) != "eligible":
+        if (
+            not require_eligible
+            or not isinstance(registration, dict)
+            or registration_state(registration) != "eligible"
+            or registration.get("project_id") != self.request.project_id
+            or registration.get("shared_root") != self.request.canonical_shared_root
+            or registration.get("machine_name") != getattr(cfg, "machine_name", None)
+            or registration.get("generation") != self.request.registration_generation
+            or registration.get("runtime_instance_id") != self.request.runtime_id
+            or registration.get("runtime_root") != str(self.runtime_root)
+        ):
             self._registration_cache = None
             return
         if _local_recovery_or_rename_pending(self.runtime_root, self.request.project_id):
             self._registration_cache = None
             return
+        # _read_healthy_clock_observation only accepts cached status == "healthy",
+        # which implicitly excludes holder_bound / unhealthy-clock authority modes.
         observation = _read_healthy_clock_observation(self.runtime_root, self.request.project_id)
         if observation is None:
             self._registration_cache = None

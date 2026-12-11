@@ -235,9 +235,10 @@ def test_nested_schema_writer_lock_narrow_and_ready_state_guards(
     with locks.schema_writer_lock(cfg, require_narrow=False):
         with pytest.raises(ready_state.ReadyWriterError):
             ready_state.assert_ready_writer_compatible(cfg, writer_capability="legacy-v1")
-        monkeypatch.setattr(ready_state, "read_state_record", lambda _c: (_ for _ in ()).throw(FileNotFoundError()))
-        with pytest.raises(ready_state.ReadyWriterError):
-            ready_state.assert_ready_writer_compatible(cfg, allow_absent=True)
+        with monkeypatch.context() as patch:
+            patch.setattr(ready_state, "read_state_record", lambda _c: (_ for _ in ()).throw(FileNotFoundError()))
+            with pytest.raises(ready_state.ReadyWriterError):
+                ready_state.assert_ready_writer_compatible(cfg, allow_absent=True)
 
     # Non-RootConfig test doubles still resolve shared_root safely
     target = tmp_path / "real_qexp"
@@ -251,6 +252,10 @@ def test_nested_schema_writer_lock_narrow_and_ready_state_guards(
     assert locks._canonical_shared_root(alias_cfg) == locks._canonical_shared_root(real_cfg)
     rc = RootConfig.from_canonical_paths(cfg.shared_root, cfg.project_root, cfg.machine_name, cfg.runtime_root)
     assert locks._canonical_shared_root(rc) is rc.shared_root
+    # Nested schema_writer_lock recognizes RootConfig.from_canonical_paths re-entry without deadlocking.
+    with locks.schema_writer_lock(cfg, require_narrow=False):
+        with locks.schema_writer_lock(rc, blocking=False, require_narrow=False) as reentered:
+            assert reentered is True
 
 
 def test_ready_state_absent_and_writer_capability_transitions_require_exclusive_schema_lock(

@@ -288,7 +288,7 @@ def test_primary_candidates_targeted_removal_and_scope_transition_generation_bum
         assert ghost_in_home.exists()
 
     # Pin invariant: home <-> shared transitions bump ready_generation and identity == f"{task_id}.{generation}".
-    t = submit(cfg, ["echo", "scope"], group="grp", sharing_mode="spillover", offer_after_seconds=0)
+    t = submit(cfg, ["echo", "scope"], group="grp", sharing_mode="private")
     gen_home = t.ready_generation
     availability_transitions.apply_availability_transition(
         cfg,
@@ -753,6 +753,30 @@ def test_mutation_fence_registration_caching_and_invalidation_boundaries(
         renew_fence,
         allow_reactivation=True,
     ):
+        reg_reads = 0
         renew_fence.before_write()
         renew_fence.before_write()
-    assert reg_reads >= 2
+    assert reg_reads == 2
+
+    # 8. Mismatched request/runtime_root or registration runtime fields never hit or populate cache.
+    valid_expiry = (
+        (datetime.now(timezone.utc) + timedelta(minutes=30)).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    )
+    env["registration"]["eligibility_expires_at"] = valid_expiry
+    save_machine_registration(cfg, env)
+    reg_reads = 0
+    with fence.scope(cfg.shared_root):
+        fence.before_write()
+        assert reg_reads == 1
+        # Calling claim_binding_is_current with a different request identity must bypass fence cache.
+        from dataclasses import replace as dc_replace
+
+        other_req = dc_replace(req, registration_generation="other-generation")
+        assert fence_module.claim_binding_is_current(other_req, runtime.root, cfg) is False
+        # try_cache_registration rejects registration whose runtime_instance_id or runtime_root mismatches.
+        bad_reg = dict(env["registration"], runtime_instance_id="wrong-runtime-id")
+        fence.try_cache_registration(cfg, bad_reg, require_eligible=True)
+        assert fence.has_valid_cached_registration(require_eligible=True) is False
+        bad_root_reg = dict(env["registration"], runtime_root="/tmp/other-runtime-root")
+        fence.try_cache_registration(cfg, bad_root_reg, require_eligible=True)
+        assert fence.has_valid_cached_registration(require_eligible=True) is False
