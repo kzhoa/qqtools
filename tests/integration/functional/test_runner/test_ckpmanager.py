@@ -5,6 +5,7 @@ import pytest
 import torch
 import torch.optim as optim
 
+from qqtools.plugins.qpipeline.entry_utils.qema import qEMA
 from qqtools.plugins.qpipeline.runner.runner_utils.ckp_manager import CheckpointManager
 from qqtools.plugins.qpipeline.runner.runner_utils.types import RunningState
 
@@ -204,3 +205,107 @@ class TestCheckpointManager:
 
             assert Path(first_path).exists()
             assert Path(second_path).exists()
+
+    def test_load_raises_when_ema_enabled_but_checkpoint_lacks_ema_state(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            manager = CheckpointManager(save_dir=tmpdir)
+            ckp_path = manager.save(
+                self.state,
+                self.model,
+                self.task,
+                self.optimizer,
+                self.scheduler,
+                ema_model=None,
+                early_stopper=self.early_stopper,
+                best_model_manager=self.best_model_manager,
+                is_best=False,
+            )
+
+            model2 = SimpleModel(input_dim=10)
+            original_weight = model2.fc1.weight.detach().clone()
+            ema_model2 = qEMA(model2, decay=0.99, device=self.device)
+            state2 = RunningState()
+            task2 = SimpleTask(num_samples=10, num_features=10)
+
+            with pytest.raises(ValueError, match="ema_state_dict"):
+                manager.load(
+                    ckp_path,
+                    self.device,
+                    model2,
+                    task2,
+                    optimizer=None,
+                    scheduler=None,
+                    ema_model=ema_model2,
+                    state=state2,
+                )
+
+            assert torch.equal(model2.fc1.weight, original_weight)
+            assert state2.epoch == 0
+
+    def test_load_raises_when_ema_state_dict_is_none(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            manager = CheckpointManager(save_dir=tmpdir)
+            ckp_path = manager.save(
+                self.state,
+                self.model,
+                self.task,
+                self.optimizer,
+                self.scheduler,
+                ema_model=None,
+                early_stopper=self.early_stopper,
+                best_model_manager=self.best_model_manager,
+                is_best=False,
+            )
+            payload = torch.load(ckp_path)
+            payload["ema_state_dict"] = None
+            torch.save(payload, ckp_path)
+
+            model2 = SimpleModel(input_dim=10)
+            ema_model2 = qEMA(model2, decay=0.99, device=self.device)
+            task2 = SimpleTask(num_samples=10, num_features=10)
+
+            with pytest.raises(ValueError, match="ema_state_dict"):
+                manager.load(
+                    ckp_path,
+                    self.device,
+                    model2,
+                    task2,
+                    ema_model=ema_model2,
+                )
+
+    def test_save_and_load_checkpoint_with_ema(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            manager = CheckpointManager(save_dir=tmpdir)
+            ema_model = qEMA(self.model, decay=0.9, device=self.device)
+            with torch.no_grad():
+                self.model.fc1.weight.add_(1.0)
+            ema_model.update()
+            ema_model.update()
+
+            ckp_path = manager.save(
+                self.state,
+                self.model,
+                self.task,
+                self.optimizer,
+                self.scheduler,
+                ema_model=ema_model,
+                early_stopper=self.early_stopper,
+                best_model_manager=self.best_model_manager,
+                is_best=False,
+            )
+
+            model2 = SimpleModel(input_dim=10)
+            ema_model2 = qEMA(model2, decay=0.9, device=self.device)
+            task2 = SimpleTask(num_samples=10, num_features=10)
+
+            manager.load(
+                ckp_path,
+                self.device,
+                model2,
+                task2,
+                ema_model=ema_model2,
+            )
+
+            assert torch.equal(self.model.fc1.weight, model2.fc1.weight)
+            assert torch.equal(ema_model.module.fc1.weight, ema_model2.module.fc1.weight)
+            assert torch.equal(ema_model.n_averaged, ema_model2.n_averaged)

@@ -66,6 +66,17 @@ Both preparation methods receive the configuration arguments. The pipeline
 places the model on the configured device and invokes `task.to(args.device)`
 when the task implements that optional method.
 
+In training mode, a `qTaskBase` subclass may also implement the optional hook
+`init_train_model(self, model, args) -> None` for custom model initialization or
+non-strict/partial weight loading. `qPipeline.init_for_train()` invokes it after
+device placement (passing the unwrapped `nn.Module` under DDP) and before `qEMA`
+is constructed, so initialized weights also seed the initial EMA copy. When
+implemented, `init_train_model` takes precedence over the default
+`args.init_file` loader—if the task needs `args.init_file`, it should read it
+inside the hook. If `args.ckp_file` is also set, checkpoint resume in the runner
+subsequently overrides the initialized weights. `init_train_model` is not called
+during `init_for_test()`.
+
 `pipe.regist_extra_ckp_caches({"key": value})` adds run-wide information to
 checkpoints. `pipe.regist_middleware(callback)` invokes a callback with the
 pipeline; it also accepts a list or tuple of callbacks.

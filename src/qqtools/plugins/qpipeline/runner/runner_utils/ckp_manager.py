@@ -172,6 +172,13 @@ class CheckpointManager:
         if best_model_tracker is None:
             best_model_tracker = best_model_manager
 
+        if ema_model is not None and checkpoint.get("ema_state_dict") is None:
+            raise ValueError(
+                f"EMA is enabled for checkpoint resume, but checkpoint '{checkpoint_path}' "
+                "does not contain 'ema_state_dict'. Disable EMA to resume this checkpoint, "
+                "or use 'init_file' to start a new EMA run from its model weights."
+            )
+
         # Load model state
         model.load_state_dict(checkpoint["model_state_dict"])
 
@@ -184,7 +191,7 @@ class CheckpointManager:
             scheduler.load_state_dict(checkpoint["scheduler_state_dict"])
 
         # Load EMA state
-        if "ema_state_dict" in checkpoint and ema_model is not None:
+        if ema_model is not None:
             ema_model.load_state_dict(checkpoint["ema_state_dict"])
 
         # Load training state
