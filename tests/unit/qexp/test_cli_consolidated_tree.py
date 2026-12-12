@@ -30,6 +30,7 @@ def _leaf_spec_map(
         spec = parser.get_default("command_spec")
         assert isinstance(spec, CommandSpec)
         dynamic_outputs = {
+            frozenset({OutputKind.PROJECT_DOCTOR, OutputKind.MACHINE_DOCTOR}): "doctor",
             frozenset({OutputKind.AGENT_OPERATION, OutputKind.AGENT_READINESS}): "agent-operation",
             frozenset({OutputKind.DOCTOR_VERIFY, OutputKind.MACHINE_IDENTITY_DIAGNOSIS}): "doctor-check",
             frozenset({OutputKind.GROUP_SHOW, OutputKind.GROUP_PROGRESS_POLICY}): "group-show",
@@ -93,7 +94,8 @@ def test_every_command_leaf_retains_its_frozen_dispatch_contract() -> None:
         ("__complete",): ("__complete", "none", "raw-logs"),
         ("up",): ("porcelain_up", "setup", "project-up"),
         ("down",): ("porcelain_down", "setup", "project-down"),
-        ("doctor",): ("porcelain_doctor", "setup", "project-doctor"),
+        ("status",): ("porcelain_status", "machine", "machine-status"),
+        ("doctor",): ("porcelain_doctor", "setup", "doctor"),
         ("ps",): ("porcelain_ps", "project-read", "summary"),
         ("history",): ("porcelain_history", "project-read", "history"),
         ("run",): ("porcelain_run", "project-write", "submission"),
@@ -196,7 +198,7 @@ def test_normalized_leaf_help_matches_the_characterization_baseline() -> None:
     # argparse produces distinct stable normalized forms on Python 3.12 and the
     # standard Python 3.13 toolchain even though the parser definitions match.
     assert hashlib.sha256(text.encode()).hexdigest() in {
-        "a90fa9339bc3aa51c9e111d3606dd1c61404f5942026d8a1872b5f4833b54901",
+        "51a31427191ed77f5ed557588065d72c8a4c5f3fd8e2c5b43dcd862b2b4ef72b",
     }
 
 
@@ -338,7 +340,9 @@ def test_parser_leaf_modes_and_output_kinds_are_explicit() -> None:
 
 
 def test_every_leaf_help_discloses_its_operational_contract() -> None:
-    everyday = set("ps history run clone logs show why cancel retry wait gpus cpus notify use up down doctor".split())
+    everyday = set(
+        "ps history run clone logs show why cancel retry wait gpus cpus notify use up down doctor status".split()
+    )
     root = build_parser()
     for parser in _leaf_parsers(root):
         help_text = parser.format_help()

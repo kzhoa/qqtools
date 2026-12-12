@@ -126,7 +126,7 @@ def test_lint_detects_regressions_and_obsolete_exceptions():
         ["notifications", "show"],
         ["resolve"],
         ["init", "--machine", "x"],
-        ["status"],
+        ["status", "--verbose"],
         ["config", "show"],
         ["submit", "--", "true"],
         ["task", "show", "t1"],

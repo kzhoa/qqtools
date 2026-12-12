@@ -616,3 +616,23 @@ def test_up_init_previews_before_confirm_and_healthy_up_skips_redundant_prompt(m
 
     stopped = journey("down", str(project), "--wait", "--stop-agent")
     assert stopped.code == 0, stopped.out + stopped.err
+
+
+def test_doctor_yes_does_not_select_an_inferred_repair(machine, stale_binding, monkeypatch):
+    binding, alias = stale_binding
+    monkeypatch.chdir(alias)
+    cli = Journey("doctor")
+    record = binding.shared_root / "machines/g2/registration.json"
+    before = record.read_bytes()
+    # Inferred target requires confirmation even with -y.
+    result = cli("doctor", "--fix", "-y", tty=True, answers="n\n")
+    assert result.code == 1 and "Repair target:" in result.err and record.read_bytes() == before, result
+    # Explicit target still requires confirmation with -y when repair would start a stopped machine agent.
+    declined_start = cli("doctor", "--fix", "-p", str(alias), "-y", tty=True, answers="n\n")
+    assert declined_start.code == 1 and "MACHINE-WIDE EFFECT" in declined_start.err and record.read_bytes() == before, (
+        declined_start
+    )
+    confirmed_start = cli("doctor", "--fix", "-p", str(alias), "-y", tty=True, answers="y\n")
+    assert confirmed_start.code == 0 and machine.registration_status(machine.load_registry()[1][0])["write_eligible"], (
+        confirmed_start
+    )

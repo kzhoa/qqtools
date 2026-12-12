@@ -1088,6 +1088,35 @@ class SchedulerDiagnosticStore:
                 continue
             yield path, record
 
+    def intake_faults(self, summary: Mapping[str, Any]) -> list[dict[str, Any]] | None:
+        """Return all fault identities, never treating a display sample as exhaustive."""
+        if summary.get("status") != "available":
+            return None
+        if (
+            not summary["active_count"]
+            and not summary["active_findings"]
+            and summary.get("reason") != "recovery_pending"
+        ):
+            return []
+        try:
+            with self._reader_lock() as acquired:
+                if not acquired or _has_pending_transition(self.paths["scheduler_diagnostics_pending"]):
+                    return None
+                metadata = self._load_metadata()
+                if metadata["snapshot_revision"] != summary["snapshot_revision"]:
+                    return None
+                faults = []
+                count = 0
+                for _, record in self._active_records_locked(metadata):
+                    if record is None or record["observation_revision"] > metadata["snapshot_revision"]:
+                        return None
+                    count += 1
+                    if record["severity"] == "fault":
+                        faults.append(record["identity"])
+                return faults if count == summary["active_count"] else None
+        except (OSError, RuntimeError, TypeError, ValueError, KeyError):
+            return None
+
     def active_findings_for_target(
         self, *, producer: str, runtime_id: str, target_id: str, reason: str | None = None
     ) -> dict[str, object]:
@@ -1587,6 +1616,7 @@ class SchedulerDiagnosticStore:
         apply: bool = False,
         automatic: bool = False,
         mutation_allowed: Callable[[], bool] | None = None,
+        expected_revision: int | None = None,
     ) -> dict[str, Any]:
         """Preview or archive findings provably superseded by the verified agent."""
         result = {
@@ -1628,6 +1658,7 @@ class SchedulerDiagnosticStore:
                     apply=apply,
                     automatic=automatic,
                     mutation_allowed=mutation_allowed,
+                    expected_revision=expected_revision,
                 )
         except _DiagnosticLockUnavailable:
             result.update(state="blocked", reason="lock_unavailable")
@@ -1656,6 +1687,7 @@ class SchedulerDiagnosticStore:
         apply: bool,
         automatic: bool,
         mutation_allowed: Callable[[], bool] | None,
+        expected_revision: int | None,
     ) -> None:
         for name in ("active", "decisions", "history", "history_segments", "pending"):
             if not stat.S_ISDIR(self.paths[f"scheduler_diagnostics_{name}"].lstat().st_mode):
@@ -1673,6 +1705,12 @@ class SchedulerDiagnosticStore:
         pending = _pending_paths(pending_dir)
         temporaries = _diagnostic_temporaries(self.paths["scheduler_diagnostics"])
         result["pending_transition"] = bool(pending or temporaries)
+        # A doctor confirmation covers one observed revision, never new pending work.
+        if expected_revision is not None and (
+            metadata["snapshot_revision"] != expected_revision or pending or temporaries
+        ):
+            result.update(state="blocked", reason="repair_plan_changed")
+            return
         retirement_limit = MAX_AUTOMATIC_RETIREMENTS if automatic else MAX_ACTIVE_RECORDS
         cleanup_turns = retirement_limit if automatic else MAX_ACTIVE_RECORDS + MAX_HISTORY_ENTRIES // 4
         budget = None

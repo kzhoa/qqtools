@@ -1155,3 +1155,14 @@ def test_compaction_recovery_retains_other_layout_if_indexed_evidence_is_damaged
         store.recover()
     assert (directory / "1-1.json").exists() and (directory / "1-8.json").exists()
     assert (store.paths["scheduler_diagnostics_pending"] / COMPACTION_MARKER).exists()
+
+
+def test_intake_checks_beyond_display_limit_and_rejects_snapshot_drift(tmp_path):
+    store = SchedulerDiagnosticStore(MachineRuntime(tmp_path / "machine-runtime"))
+    for index in range(1, 20):
+        _observe(store, index, project_id=f"project-{index}")
+    summary = store.summary_view()
+    assert len(summary["active_findings"]) < 19
+    assert {i["project_id"] for i in store.intake_faults(summary)} == {f"project-{i}" for i in range(1, 20)}
+    _observe(store, 20)
+    assert store.intake_faults(summary) is None

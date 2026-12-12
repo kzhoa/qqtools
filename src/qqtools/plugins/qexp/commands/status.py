@@ -22,12 +22,13 @@ from ..agent.control_plane_health import (
 )
 from ..agent.diagnostic_recovery import diagnostics_repair_command, read_scheduler_recovery
 from ..agent.identity import decode_identity_record
-from ..agent.inventory import ProjectInventoryEntry, decode_inventory
+from ..agent.inventory import DuplicateInventoryEntry, ProjectInventoryEntry, decode_inventory
 from ..agent.machine_snapshot_publication_health import (
     SNAPSHOT_COVERAGE_FILENAME,
     observation_freshness,
     observation_timestamp,
 )
+from ..agent.roster_issue import record_issue
 from ..agent.scheduler_diagnostics import SchedulerDiagnosticStore, unavailable_summary
 from ..config_types import RootConfig
 from ..layout import machine_path, project_id
@@ -466,8 +467,7 @@ def _follow_up_actions(
     elif participation in {"unregistered", "inventory_only"}:
         suggest("project", "register", str(project))
     elif participation == "unavailable":
-        # Project list can initialize a missing inventory. Inspect the files directly.
-        actions.append(shlex.join(["ls", "-ld", "--", str(runtime.paths["registry"]), str(runtime.paths["inventory"])]))
+        suggest("doctor", "-p", str(project))
 
     actions.extend(action["command"] for action in prelaunch_actions)
     repair_blocked = diagnostic_recovery is not None and diagnostic_recovery.get("state") == "blocked"
@@ -523,7 +523,7 @@ def _primary_status_action(
     if participation in {"unregistered", "inventory_only"}:
         return {"command": actions[0], "explanation": "Enroll this Project on the selected runtime."}
     if participation == "unavailable":
-        return {"command": actions[0], "explanation": "Inspect the local registry and inventory files."}
+        return {"command": actions[0], "explanation": "Diagnose the local registration problem."}
     if binding is None or not binding["enabled"] or binding["write_eligibility"] == "expired":
         return {"command": agent_status, "explanation": "Inspect this runtime's registration status."}
 
@@ -634,15 +634,18 @@ def observe_project_status(
     if registry_raw is not None:
         try:
             _, registry = decode_registry(registry_raw)
-        except RuntimeError as exc:
+        except RuntimeError:
             registry_failed = True
-            warnings.append(f"local registry unavailable (malformed_record:{type(exc).__name__}).")
+            warnings.append(record_issue(registry_path, registry_raw)["message"])
     if inventory_raw is not None:
         try:
             _, inventory = decode_inventory(inventory_raw)
-        except RuntimeError as exc:
+        except DuplicateInventoryEntry:
             inventory_failed = True
-            warnings.append(f"local inventory unavailable (malformed_record:{type(exc).__name__}).")
+            warnings.append(record_issue(inventory_path, inventory_raw, code="duplicate_identity")["message"])
+        except RuntimeError:
+            inventory_failed = True
+            warnings.append(record_issue(inventory_path, inventory_raw)["message"])
 
     participation_state, participation_reason, binding = _matching_participation(
         cfg,
@@ -779,7 +782,17 @@ def observe_project_status(
         "budget": reader.as_dict(),
         "warnings": warnings,
     }
-    result["primary_action"] = _primary_status_action(machine_runtime, result, prelaunch_actions)
+    if inventory_failed or registry_failed:
+        action = shlex.join(
+            ["qexp", "--machine-runtime-root", str(machine_runtime.root), "doctor", "-p", str(cfg.project_root)]
+        )
+        result["next_actions"] = [action, *[item for item in result["next_actions"] if item != action]]
+        result["primary_action"] = {
+            "command": action,
+            "explanation": "Local enrollment could not be verified. Diagnose the registration problem.",
+        }
+    else:
+        result["primary_action"] = _primary_status_action(machine_runtime, result, prelaunch_actions)
     return result, agent_record["instance_id"] if snapshot_warning is not None else None
 
 

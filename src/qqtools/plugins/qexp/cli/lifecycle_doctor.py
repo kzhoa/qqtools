@@ -3,19 +3,25 @@
 from __future__ import annotations
 
 import argparse
+import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from ..agent.bindings import ProjectBinding
 from ..agent.context import MachineRuntime
+from ..agent.diagnostic_recovery import repair_scheduler_diagnostics
 from ..agent.drain_inspection import inspect_local_drain
 from ..agent.identity import load_identity_record
+from ..agent.intake import assess_machine, match_project
 from ..agent.inventory import BindingIndex, InventoryReconciliation, ProjectInventoryEntry, observe_live_bindings
+from ..agent.project_recovery import RecoveryMutationBlocked, RecoveryOperationalError, assert_binding_mutation_allowed
 from ..agent.setup import _load_project_identity
 from ..layout import load_root_config
 from ..runtime.project_format import PROJECT_FORMAT_VERSION
+from .command_format import lifecycle_command as command
 from .errors import CliOperationalError, CliUsageError
-from .interaction import ask_yes_no, is_interactive_session
+from .intake import machine_issue_command, next_action
+from .interaction import ask_yes_no, is_interactive_session, read_prompt
 from .lifecycle_doctor_evidence import (
     EVIDENCE_ERRORS,
     journal_evidence,
@@ -24,11 +30,18 @@ from .lifecycle_doctor_evidence import (
     schema_version,
 )
 from .lifecycle_porcelain import UpPlan, _adoption_required, _project_root, _up_command, apply_up_plan, inspect_up_plan
-from .lifecycle_porcelain import lifecycle_command as command
 from .project_presentation import encode_display_text
 
 if TYPE_CHECKING:
     from .outcome import CommandOutcome
+
+_UNSET: Any = object()
+
+
+def _is_interactive_repair(args: argparse.Namespace) -> bool:
+    interactive = argparse.Namespace(**vars(args))
+    interactive.yes = False
+    return is_interactive_session(interactive)
 
 
 def _finding(
@@ -89,9 +102,14 @@ def _record_shared_findings(
     findings: list[dict[str, Any]],
     *,
     registered: bool,
+    expect_machine: str | None = None,
 ) -> dict[str, Any]:
     upgrade, pending = journal_evidence(root, project_id)
-    upgrade_command = command(runtime, "admin", "upgrade", "status", "--project", project_id) if registered else None
+    upgrade_command = (
+        command(runtime, "admin", "upgrade", "status", "--project", project_id, expect_machine=expect_machine)
+        if registered
+        else None
+    )
     for entry in pending:
         findings.append(
             _finding(
@@ -144,7 +162,13 @@ def _record_shared_findings(
 
 
 def _record_drain_findings(
-    runtime: MachineRuntime, project: str, drain: dict[str, Any], version: int, findings: list[dict[str, Any]]
+    runtime: MachineRuntime,
+    project: str,
+    drain: dict[str, Any],
+    version: int,
+    findings: list[dict[str, Any]],
+    *,
+    expect_machine: str | None = None,
 ) -> None:
     if drain["state"] == "draining" or (version == 6 and (drain["enabled"] or any(drain["counts"].values()))):
         if version == 6:
@@ -152,10 +176,10 @@ def _record_drain_findings(
                 "Use the released bridge on this machine to disable new work and drain retained reservations "
                 "and recovery responsibilities before running the migration dry run."
             )
-            next_action = command(runtime, "agent", "reservations")
+            next_action = command(runtime, "agent", "reservations", expect_machine=expect_machine)
         else:
             disposition = "Keep this Project disabled while the local agent drains its retained work."
-            next_action = command(runtime, "down", project, "--wait")
+            next_action = command(runtime, "down", project, "--wait", expect_machine=expect_machine)
         findings.append(
             _finding(
                 "project_draining", "Local work and recovery evidence are still draining.", disposition, next_action
@@ -167,13 +191,18 @@ def _record_drain_findings(
                 "local_drain_unavailable",
                 "Local drain evidence could not be verified.",
                 "Preserve the local evidence and inspect the machine before taking further action.",
-                command(runtime, "agent", "status", "--details"),
+                command(runtime, "agent", "status", "--details", expect_machine=expect_machine),
             )
         )
 
 
 def _inspect(
-    runtime: MachineRuntime, root: Path, entry: ProjectInventoryEntry | None, roster: InventoryReconciliation | None
+    runtime: MachineRuntime,
+    root: Path,
+    entry: ProjectInventoryEntry | None,
+    roster: InventoryReconciliation | None,
+    *,
+    expect_machine: str | None = None,
 ) -> tuple[dict[str, Any], UpPlan | None, ProjectBinding | None]:
     findings: list[dict[str, Any]] = []
     project = str(root.parent)
@@ -197,6 +226,7 @@ def _inspect(
         "findings": findings,
         "affected_projects": [],
         "remediation": [],
+        "optional_actions": [],
         "repair": {"status": "not_requested"},
     }
 
@@ -242,7 +272,7 @@ def _inspect(
                     "project_identity_conflict",
                     "The local registry or inventory conflicts with the selected Project.",
                     "Inspect the local binding and preserve both records.",
-                    command(runtime, "admin", "binding", project),
+                    command(runtime, "admin", "binding", project, expect_machine=expect_machine),
                 )
             )
             return report, None, None
@@ -260,7 +290,7 @@ def _inspect(
                         "agent_unavailable",
                         f"The local agent state could not be verified ({exc}).",
                         "Inspect the local agent.",
-                        command(runtime, "agent", "status", "--details"),
+                        command(runtime, "agent", "status", "--details", expect_machine=expect_machine),
                     )
                 )
         if binding is not None:
@@ -272,9 +302,9 @@ def _inspect(
         else:
             drain = inspect_local_drain(runtime, project_id, root, binding)
         report["drain"] = drain
-        _record_drain_findings(runtime, project, drain, version, findings)
+        _record_drain_findings(runtime, project, drain, version, findings, expect_machine=expect_machine)
         report["upgrade"] = _record_shared_findings(
-            runtime, root, project_id, version, findings, registered=binding is not None
+            runtime, root, project_id, version, findings, registered=binding is not None, expect_machine=expect_machine
         )
 
         if version != PROJECT_FORMAT_VERSION:
@@ -284,7 +314,7 @@ def _inspect(
                         "schema_upgrade_required",
                         f"The Project uses schema {version} and requires the offline migration.",
                         "After verifying all bound machines are drained, check the offline migration blockers.",
-                        command(runtime, "admin", "migrate", project, "--dry-run"),
+                        command(runtime, "admin", "migrate", project, "--dry-run", expect_machine=expect_machine),
                     )
                 )
             else:
@@ -312,7 +342,7 @@ def _inspect(
             return report, None, None
         report.update(machine_name=plan.machine_name, registration_state=plan.registration_state)
         if plan.foreign_owner is not None:
-            exc = _adoption_required(plan)
+            exc = _adoption_required(plan, expect_machine=expect_machine)
             action = None if not exc.remediation else exc.remediation[0].command
             findings.append(_finding(exc.code, str(exc), "Verify ownership before explicitly activating.", action))
         elif binding is None:
@@ -321,7 +351,7 @@ def _inspect(
                     "project_not_registered",
                     "This Project has no exact local binding.",
                     "Review the explicit activation plan if you intend to enroll this machine.",
-                    _up_command(plan),
+                    _up_command(plan, expect_machine=expect_machine),
                 )
             )
         elif binding != plan.binding:
@@ -334,7 +364,7 @@ def _inspect(
                     "registration_expired",
                     f"The exact local registration for {binding.machine_name} has expired.",
                     "Renew its current registration as part of explicit Project activation.",
-                    _up_command(plan),
+                    _up_command(plan, expect_machine=expect_machine),
                     generation=binding.generation,
                 )
             )
@@ -344,10 +374,35 @@ def _inspect(
                     "agent_stopped",
                     "The local agent is stopped while this Project is enabled.",
                     "Bring the Project up to resume local work.",
-                    _up_command(plan),
+                    _up_command(plan, expect_machine=expect_machine),
                 )
             )
         return report, plan, binding
+
+
+_INDEPENDENT_MACHINE_DIAGNOSTIC_CODES = frozenset(
+    {"recovery_blocked", "diagnostics_incomplete", "machine_fault", "gpu_unavailable"}
+)
+
+
+def _project_repair_codes(findings: list[dict[str, Any]]) -> set[str]:
+    return {item["code"] for item in findings if item["code"] not in _INDEPENDENT_MACHINE_DIAGNOSTIC_CODES}
+
+
+def _repair_action(
+    findings: list[dict[str, Any]],
+    plan: UpPlan | None,
+    binding: ProjectBinding | None,
+    roster: InventoryReconciliation | None,
+) -> str | None:
+    if plan is None or binding is None or roster is None or plan.binding != binding:
+        return None
+    codes = _project_repair_codes(findings)
+    if codes == {"registration_expired"}:
+        return "Renew and activate"
+    if codes == {"project_draining"} and not binding.enabled:
+        return "Continue draining"
+    return None
 
 
 def _repair(
@@ -357,43 +412,70 @@ def _repair(
     plan: UpPlan | None,
     binding: ProjectBinding | None,
     roster: InventoryReconciliation | None,
+    *,
+    project_findings: list[dict[str, Any]] | None = None,
 ) -> None:
     report["repair"] = {"status": "unavailable"}
-    codes = {item["code"] for item in report["findings"]}
+    codes = _project_repair_codes(report["findings"])
     if not codes:
         report["repair"] = {"status": "not_needed"}
         return
-    if plan is None or binding is None or roster is None or plan.binding != binding:
-        return
-    if codes == {"registration_expired"}:
-        action = "Renew and activate"
-    elif codes == {"project_draining"} and not binding.enabled:
-        action = "Continue draining"
-    else:
+    action = _repair_action(report["findings"], plan, binding, roster)
+    if action is None:
         return
 
-    interactive_args = argparse.Namespace(**vars(args))
-    interactive_args.yes = False
-    if not is_interactive_session(interactive_args):
+    if not _is_interactive_repair(args):
         report["repair"] = {"status": "confirmation_required", "reason": "interactive_terminal_required"}
         return
     target = encode_display_text(report["project"])
     machine = encode_display_text(binding.machine_name)
-    if not args.yes and not ask_yes_no(f"{action} {target} on {machine}? [y/N] ", default_yes=False):
+    explicit = args.project is not None or args.path is not None
+    starts_agent = codes == {"registration_expired"} and report["agent_state"] != "running"
+    if starts_agent:
+        affected_count = max(1, sum(b.enabled for b in roster.bindings) + (0 if binding.enabled else 1))
+        print(
+            f"MACHINE-WIDE EFFECT: starts the local agent on {machine}\n"
+            f"Repair target: Project {target} on {machine} · {encode_display_text(str(runtime.root))}\n"
+            f"Scope: machine-wide (starts local agent; affects {affected_count} enabled {'project' if affected_count == 1 else 'projects'})\n"
+            f"Operation: {action}",
+            file=sys.stderr,
+        )
+    else:
+        print(
+            f"Repair target: Project {target} on {machine} · {encode_display_text(str(runtime.root))}\n"
+            f"Scope: project (1 project: {target})\n"
+            f"Operation: {action}",
+            file=sys.stderr,
+        )
+    allow_yes = explicit and args.yes and not starts_agent
+    prompt = (
+        f"Confirm machine-wide agent start and {action.lower()} {target} on {machine}? [y/N] "
+        if starts_agent
+        else f"{action} {target} on {machine}? [y/N] "
+    )
+    if not allow_yes and not ask_yes_no(prompt, default_yes=False):
         report["repair"] = {"status": "declined"}
         return
 
+    expected_findings = report["findings"] if project_findings is None else project_findings
     try:
         current_roster, error = _observe_roster(runtime)
         if error or current_roster != roster:
             raise RuntimeError("The local roster changed during confirmation. Rerun doctor.")
         root = binding.shared_root
         entry = next((item for item in roster.entries if item.shared_root == root), None)
-        before, current_plan, current_binding = _inspect(runtime, root, entry, current_roster)
-        if current_binding != binding or current_plan != plan or before["findings"] != report["findings"]:
+        before, current_plan, current_binding = _inspect(
+            runtime, root, entry, current_roster, expect_machine=args.expect_machine
+        )
+        if (
+            current_binding != binding
+            or current_plan != plan
+            or before["findings"] != expected_findings
+            or (codes == {"registration_expired"} and before["agent_state"] != report["agent_state"])
+        ):
             raise RuntimeError("Project findings changed during confirmation. Rerun doctor.")
         if codes == {"registration_expired"}:
-            result = apply_up_plan(plan)
+            result = apply_up_plan(plan, allow_agent_start=starts_agent)
             report["repair"] = {
                 "status": "applied" if result["status"] == "ready" else result["status"],
                 "result": result,
@@ -413,13 +495,217 @@ def _repair(
             if error or refreshed is None:
                 raise RuntimeError("The current Project roster could not be verified after repair.")
             repair = report["repair"]
-            fresh, _, _ = _inspect(runtime, root, entry, refreshed)
+            fresh, _, _ = _inspect(runtime, root, entry, refreshed, expect_machine=args.expect_machine)
             report.update(fresh, repair=repair)
     except (CliOperationalError, *EVIDENCE_ERRORS) as exc:
         report["repair"] = {"status": "failed", "reason": str(exc), "cause": getattr(exc, "cause", None)}
 
 
-def dispatch_doctor(args: argparse.Namespace, *, invocation_cwd: Path) -> CommandOutcome:
+def _machine_preview(runtime: MachineRuntime, report: dict) -> dict | None:
+    if (
+        not report["roster_known"]
+        or report["agent"] != "running"
+        or any(i["code"] == "pending_transaction" for i in report["issues"])
+    ):
+        return None
+    summary = report["details"]["scheduler"]
+    if not summary.get("active_count") or type(summary.get("snapshot_revision")) is not int:
+        return None
+    preview = repair_scheduler_diagnostics(runtime, apply=False)
+    if preview["state"] == "blocked" or not preview["eligible"] or preview["pending_transition"]:
+        return None
+    return preview
+
+
+def _machine_repair(args: argparse.Namespace, runtime: MachineRuntime, report: dict, preview: dict) -> dict:
+    if not _is_interactive_repair(args):
+        return {"status": "confirmation_required"}
+    target = encode_display_text(f"{report['machine']} · {runtime.root}")
+    affected_paths = [encode_display_text(p["path"]) for p in report["projects"][:5]]
+    extra = len(report["projects"]) - len(affected_paths)
+    affected_summary = ", ".join(affected_paths) + (f", and {extra} more" if extra > 0 else "")
+    affected_detail = f": {affected_summary}" if affected_summary else ""
+    print(
+        f"MACHINE-WIDE REPAIR\n"
+        f"Repair target: Machine {target}\n"
+        f"Scope: machine-wide (all {len(report['projects'])} projects{affected_detail})\n"
+        f"Operation: Archive {preview['eligible']} superseded scheduler findings.",
+        file=sys.stderr,
+    )
+    if not ask_yes_no("Confirm machine-wide repair? [y/N] ", default_yes=False):
+        return {"status": "declined"}
+    current = assess_machine(runtime)
+    if (
+        any(current.get(key) != report.get(key) for key in ("runtime_id", "machine", "projects"))
+        or repair_scheduler_diagnostics(runtime, apply=False) != preview
+    ):
+        return {"status": "failed", "reason": "The repair plan changed. No repair attempted."}
+    result = repair_scheduler_diagnostics(
+        runtime,
+        apply=True,
+        expected_owner=(report["runtime_id"], report["details"]["recovery"]["agent_instance_id"]),
+        expected_revision=report["details"]["scheduler"]["snapshot_revision"],
+    )
+    report.update(assess_machine(runtime))
+    return {
+        "status": "applied" if result["state"] != "blocked" and not result["apply_needed"] else "failed",
+        "result": result,
+    }
+
+
+def _machine_doctor(
+    args: argparse.Namespace, runtime: MachineRuntime, report: dict, *, preview: dict | None = _UNSET
+) -> CommandOutcome:
+    from .outcome import CommandOutcome
+    from .output import CliOutput, OutputKind
+
+    report.update(kind="machine_doctor", scope="machine")
+    report.pop("project", None)
+    report.pop("check", None)
+    resolved_preview = _machine_preview(runtime, report) if preview is _UNSET else preview
+    report["repair_available"] = bool(resolved_preview and not args.fix)
+    report["repair"] = (
+        _machine_repair(args, runtime, report, resolved_preview)
+        if args.fix and resolved_preview
+        else {"status": "unavailable" if args.fix else "not_requested"}
+    )
+    for issue in report["issues"]:
+        if issue.get("record") == "inventory":
+            issue["impact"] = (
+                "Cannot verify enabled projects or safely change registrations. Dispatch from existing bindings may continue."
+            )
+        elif issue.get("record") == "registry":
+            issue["impact"] = "New tasks may remain queued and completion reports may be delayed. Do not resubmit."
+    blocked = (
+        report["requires_action"]
+        or report["intake"] in {"blocked", "degraded", "unknown"}
+        or report["repair"]["status"] in {"declined", "failed", "confirmation_required"}
+    )
+    report["status"] = "blocked" if blocked else "maintenance" if report["intake"] == "inactive" else "healthy"
+    report["next_action"] = next_action(runtime, report, args.expect_machine)
+    return CommandOutcome(int(blocked), CliOutput(OutputKind.MACHINE_DOCTOR, report, {"details": args.details}))
+
+
+def _append_machine_issues(
+    runtime: MachineRuntime,
+    report: dict[str, Any],
+    machine: dict[str, Any],
+    *,
+    expect_machine: str | None,
+    repair_available: bool,
+) -> None:
+    existing = {item["code"] for item in report["findings"]}
+    for issue in machine["issues"]:
+        if issue["code"] == "uninitialized" or issue["code"] in existing:
+            continue
+        report["findings"].append(
+            _finding(
+                issue["code"],
+                issue["message"],
+                issue["guidance"],
+                machine_issue_command(
+                    runtime,
+                    issue["code"],
+                    expect_machine,
+                    repair_available=repair_available,
+                ),
+                path=issue.get("path"),
+            )
+        )
+        existing.add(issue["code"])
+
+
+def _record_disabled_removal_guidance(
+    runtime: MachineRuntime,
+    entry: ProjectInventoryEntry,
+    local: ProjectBinding,
+    report: dict[str, Any],
+    *,
+    expect_machine: str | None,
+) -> None:
+    """Attach optional drain/remove guidance or removal blockers for an already-disabled Project."""
+    from .lifecycle_down import inspect_project_drain
+
+    abs_path = str(entry.shared_root.parent)
+    report.update(project_id=entry.project_id, machine_name=local.machine_name, enabled=False)
+    drain = report["drain"]
+    if drain is None:
+        drain = inspect_project_drain(runtime, local)
+        report["drain"] = drain
+    if any(runtime.paths[key].exists() for key in ("registration_transaction", "replacement_transaction")):
+        if not any(item["code"] == "pending_transaction" for item in report["findings"]):
+            report["findings"].append(
+                _finding(
+                    "pending_transaction",
+                    "Local removal is blocked by an unfinished local registration or machine change.",
+                    "Resolve the interrupted local transaction before removing this project.",
+                    command(runtime, "admin", "binding", abs_path, expect_machine=expect_machine),
+                )
+            )
+        return
+    try:
+        assert_binding_mutation_allowed(runtime.root, local.project_id, local)
+    except RecoveryMutationBlocked as exc:
+        next_cmd = (
+            exc.next_actions[0]
+            if exc.next_actions
+            else command(runtime, "admin", "binding", abs_path, expect_machine=expect_machine)
+        )
+        report["findings"].append(
+            _finding(
+                "project_remove_blocked",
+                f"Local removal is blocked by pending recovery ({exc}).",
+                "Complete or confirm the pending recovery before removing this project.",
+                next_cmd,
+            )
+        )
+        return
+    except RecoveryOperationalError as exc:
+        report["findings"].append(
+            _finding(
+                "project_remove_blocked",
+                f"Local removal is blocked ({exc}).",
+                "Inspect the local binding before removing this project.",
+                command(runtime, "admin", "binding", abs_path, expect_machine=expect_machine),
+            )
+        )
+        return
+
+    if not drain["inspection_complete"] or drain["state"] == "unavailable":
+        if not any(item["code"] == "local_drain_unavailable" for item in report["findings"]):
+            detail = "; ".join(drain["errors"][:2]) if drain["errors"] else "local drain evidence is incomplete"
+            report["findings"].append(
+                _finding(
+                    "local_drain_unavailable",
+                    f"Local removal is blocked because drain evidence could not be verified ({detail}).",
+                    "Preserve the local evidence and inspect the machine before removing this project.",
+                    command(runtime, "agent", "status", "--details", expect_machine=expect_machine),
+                )
+            )
+        return
+
+    if drain["state"] == "draining" or drain["blockers"] or any(drain["counts"].values()):
+        report["optional_actions"].append(
+            {
+                "code": "optional_drain",
+                "label": "Optional local removal (drain first)",
+                "summary": "Wait for local drain before removing this project locally.",
+                "command": command(runtime, "project", "drain", abs_path, "--wait", expect_machine=expect_machine),
+            }
+        )
+        return
+
+    report["optional_actions"].append(
+        {
+            "code": "optional_remove",
+            "label": "Optional local removal (shared data is preserved)",
+            "summary": "Remove only the local registration; shared project data is preserved.",
+            "command": command(runtime, "project", "remove", abs_path, expect_machine=expect_machine),
+        }
+    )
+
+
+def dispatch_doctor(args: argparse.Namespace, *, invocation_cwd: Path | None) -> CommandOutcome:
     from .outcome import CommandOutcome
     from .output import CliOutput, OutputKind
 
@@ -429,32 +715,126 @@ def dispatch_doctor(args: argparse.Namespace, *, invocation_cwd: Path) -> Comman
         raise CliUsageError("Pass a positional Project or --project, whichever is convenient.")
     try:
         runtime = MachineRuntime(args.machine_runtime_root)
-        roster, roster_error = _observe_roster(runtime)
+        machine = assess_machine(runtime)
+        if args.expect_machine and args.expect_machine != machine["machine"]:
+            raise CliUsageError("The local machine does not match --expect-machine.")
         selector = args.path if args.path is not None else args.project
+        if selector is None:
+            current = match_project(machine["projects"], None, invocation_cwd)
+            if current is None:
+                return _machine_doctor(args, runtime, machine)
+            selector = current["path"]
+        if not selector or (invocation_cwd is None and not Path(selector).is_absolute()):
+            raise CliUsageError("Use an absolute registered Project path.")
+        roster, roster_error = _observe_roster(runtime)
         root, entry = _project_root(
-            selector, entries=roster.entries if roster else (), cwd=invocation_cwd, validate_contract=False
+            selector, entries=roster.entries if roster else (), cwd=invocation_cwd or Path("/"), validate_contract=False
         )
     except EVIDENCE_ERRORS as exc:
         raise CliOperationalError(
             "The selected Project could not be located.", code="project_unavailable", cause=str(exc)
         ) from exc
 
-    report, plan, binding = _inspect(runtime, root, entry, roster)
-    if args.expect_machine and report["machine_name"] != args.expect_machine:
+    report, plan, binding = _inspect(runtime, root, entry, roster, expect_machine=args.expect_machine)
+    project_findings = list(report["findings"])
+    if args.expect_machine and report["machine_name"] is not None and report["machine_name"] != args.expect_machine:
         raise CliUsageError(
             f"Expected this Project's machine to be {args.expect_machine!r}, found {report['machine_name']!r}."
         )
-    if roster_error:
+    if roster_error and not machine["issues"]:
         report["findings"].append(
             _finding(
                 "machine_roster_unavailable",
-                f"The local roster could not be verified ({roster_error}).",
+                "The local roster could not be verified.",
                 "Inspect the local machine identity and inventory.",
-                command(runtime, "admin", "check", "--identity"),
             )
         )
-    if args.fix:
-        _repair(args, runtime, report, plan, binding, roster)
+    machine_preview = _machine_preview(runtime, machine) if args.project is None and args.path is None else None
+    _append_machine_issues(
+        runtime,
+        report,
+        machine,
+        expect_machine=args.expect_machine,
+        repair_available=bool(machine_preview and not args.fix),
+    )
+    if args.fix and machine_preview:
+        project_action = _repair_action(report["findings"], plan, binding, roster)
+        if project_action is None:
+            return _machine_doctor(args, runtime, machine, preview=machine_preview)
+        if not _is_interactive_repair(args):
+            report["repair"] = {"status": "confirmation_required", "reason": "interactive_terminal_required"}
+        else:
+            print(
+                "Independent safe repairs available:\n"
+                f"  1) Project repair: {project_action} ({encode_display_text(report['project'])} on {encode_display_text(binding.machine_name)})\n"
+                f"  2) MACHINE-WIDE repair: Archive {machine_preview['eligible']} superseded scheduler findings "
+                f"({encode_display_text(str(machine['machine']))} · all {len(machine['projects'])} projects)",
+                file=sys.stderr,
+            )
+            choice = read_prompt("Choose repair 1, 2, or press Enter to cancel: ", prompt_fn=None, stderr=None).strip()
+            if choice == "2":
+                return _machine_doctor(args, runtime, machine, preview=machine_preview)
+            if choice != "1":
+                report["repair"] = {"status": "declined"}
+    if roster and roster.converged and entry:
+        local, conflict = BindingIndex(roster.bindings).match(entry)
+        if local and not conflict:
+            if args.expect_machine and local.machine_name != args.expect_machine:
+                raise CliUsageError(
+                    f"Expected this Project's machine to be {args.expect_machine!r}, found {local.machine_name!r}."
+                )
+            if (
+                entry.enabled
+                and local.enabled
+                and any(f["code"] in {"project_unavailable", "schema_lock_unavailable"} for f in report["findings"])
+            ):
+                report.update(project_id=entry.project_id, machine_name=local.machine_name, enabled=True)
+                report["findings"].append(
+                    _finding(
+                        "optional_disable",
+                        "Still using this project? Restore the mount or check directory access.",
+                        "Only if retired here: disable new work locally. Running tasks will not be cancelled.",
+                        command(
+                            runtime,
+                            "project",
+                            "disable",
+                            str(entry.shared_root.parent),
+                            expect_machine=args.expect_machine,
+                        ),
+                    )
+                )
+            elif not entry.enabled and not local.enabled:
+                _record_disabled_removal_guidance(runtime, entry, local, report, expect_machine=args.expect_machine)
+    if args.fix and report["repair"]["status"] not in {"declined", "confirmation_required"}:
+        _repair(args, runtime, report, plan, binding, roster, project_findings=project_findings)
+    if report["repair"]["status"] == "applied":
+        machine = assess_machine(runtime)
+        refreshed_preview = _machine_preview(runtime, machine) if args.project is None and args.path is None else None
+        _append_machine_issues(
+            runtime,
+            report,
+            machine,
+            expect_machine=args.expect_machine,
+            repair_available=bool(refreshed_preview),
+        )
+    local_project = next((p for p in machine["projects"] if p["project_id"] == report["project_id"]), None)
+    unverified_states = (
+        {"unknown", "blocked", "starting"} if report["repair"]["status"] == "applied" else {"unknown", "blocked"}
+    )
+    if (
+        not report["findings"]
+        and local_project
+        and local_project["enabled"]
+        and local_project["intake"] in unverified_states
+    ):
+        report["findings"].append(
+            _finding(
+                "intake_unverified",
+                local_project["reason"],
+                "Inspect current scheduling evidence.",
+                command(runtime, "agent", "status", "--details", expect_machine=args.expect_machine),
+            )
+        )
 
     if roster is not None and (report["schema_lock"] or {}).get("state") not in {"unavailable", "busy"}:
         report["affected_projects"] = _siblings(
@@ -491,13 +871,13 @@ def dispatch_doctor(args: argparse.Namespace, *, invocation_cwd: Path) -> Comman
                     "machine_drain_incomplete",
                     f"Machine maintenance is blocked ({', '.join(blockers)}).",
                     "Inspect the local agent and outstanding work.",
-                    command(runtime, "agent", "status", "--details"),
+                    command(runtime, "agent", "status", "--details", expect_machine=args.expect_machine),
                 )
             )
     report["remediation"] = [
         {"summary": item["disposition"], "command": item["command"]}
         for item in report["findings"]
-        if item["command"] is not None
+        if item["command"] is not None and item["code"] != "optional_disable"
     ]
     report["next_action"] = next((step["command"] for step in report["remediation"]), None)
     report["status"] = (
@@ -509,4 +889,7 @@ def dispatch_doctor(args: argparse.Namespace, *, invocation_cwd: Path) -> Comman
         if report["maintenance"]
         else "healthy"
     )
-    return CommandOutcome(int(report["status"] == "blocked"), CliOutput(OutputKind.PROJECT_DOCTOR, report))
+    report.update(kind="project_doctor", scope="project")
+    return CommandOutcome(
+        int(report["status"] == "blocked"), CliOutput(OutputKind.PROJECT_DOCTOR, report, {"details": args.details})
+    )

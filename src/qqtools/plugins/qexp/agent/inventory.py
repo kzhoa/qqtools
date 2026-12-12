@@ -135,6 +135,10 @@ def _inventory_path(runtime: Any) -> Path:
     return _as_runtime(runtime).paths["inventory"]
 
 
+class DuplicateInventoryEntry(RuntimeError):
+    """Multiple local entries identify the same Project or shared root."""
+
+
 def decode_inventory(value: dict[str, Any]) -> tuple[int, list[ProjectInventoryEntry]]:
     """Decode the machine Project inventory."""
     raw = value.get("inventory")
@@ -152,7 +156,7 @@ def decode_inventory(value: dict[str, Any]) -> tuple[int, list[ProjectInventoryE
     ids = [entry.project_id for entry in parsed]
     roots = [entry.shared_root for entry in parsed]
     if len(ids) != len(set(ids)) or len(roots) != len(set(roots)):
-        raise RuntimeError("machine Project inventory contains duplicate identity or path.")
+        raise DuplicateInventoryEntry("machine Project inventory contains duplicate identity or path.")
     return revision, parsed
 
 

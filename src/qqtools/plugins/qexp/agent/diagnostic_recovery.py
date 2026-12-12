@@ -116,10 +116,16 @@ def _repair_store(
     apply: bool,
     automatic: bool = False,
     mutation_allowed: Callable[[], bool] | None = None,
+    expected_revision: int | None = None,
 ) -> dict[str, Any]:
     try:
         return SchedulerDiagnosticStore(runtime).repair(
-            runtime_id=runtime_id, owner=owner, apply=apply, automatic=automatic, mutation_allowed=mutation_allowed
+            runtime_id=runtime_id,
+            owner=owner,
+            apply=apply,
+            automatic=automatic,
+            mutation_allowed=mutation_allowed,
+            expected_revision=expected_revision,
         )
     except PermissionError:
         return _blocked("permission_denied")
@@ -127,7 +133,13 @@ def _repair_store(
         return _blocked("store_unavailable")
 
 
-def repair_scheduler_diagnostics(runtime: MachineRuntime, *, apply: bool) -> dict[str, Any]:
+def repair_scheduler_diagnostics(
+    runtime: MachineRuntime,
+    *,
+    apply: bool,
+    expected_owner: tuple[str, str] | None = None,
+    expected_revision: int | None = None,
+) -> dict[str, Any]:
     """Inspect or repair the local scheduler diagnostic store under live ownership."""
 
     def repair() -> dict[str, Any]:
@@ -137,6 +149,8 @@ def repair_scheduler_diagnostics(runtime: MachineRuntime, *, apply: bool) -> dic
             return _blocked("ownership_unverified")
 
         identity = _verified_agent(runtime, runtime_id)
+        if expected_owner is not None and (identity is None or expected_owner != (runtime_id, identity[1])):
+            return _blocked("ownership_unverified")
 
         def owner() -> str | None:
             if identity is None or _verified_agent(runtime, runtime_id) != identity:
@@ -152,7 +166,11 @@ def repair_scheduler_diagnostics(runtime: MachineRuntime, *, apply: bool) -> dic
         with exclusive(_report_lock_path(runtime), blocking=False) as acquired:
             if not acquired:
                 return _blocked("lock_unavailable")
-            result = _repair_store(runtime, runtime_id=runtime_id, owner=owner, apply=True)
+            result = _repair_store(
+                runtime, runtime_id=runtime_id, owner=owner, apply=True, expected_revision=expected_revision
+            )
+            if result["reason"] == "repair_plan_changed":
+                return result
             if owner() is None:
                 if result["state"] == "idle":
                     result.update(state="blocked", reason="ownership_unverified")
@@ -257,24 +275,28 @@ def read_scheduler_recovery(
     runtime: MachineRuntime,
     *,
     instance_id: str | None,
+    runtime_id: str | None = None,
     read_json: Callable[[Path], dict | None] | None = None,
 ) -> dict[str, Any]:
     """Read bounded recovery evidence for the specified live agent instance."""
     reader = _read_bounded_json if read_json is None else read_json
-    fallback = _report(runtime_id=None, instance_id=instance_id, state="pending" if instance_id else "idle")
+    fallback = _report(runtime_id=runtime_id, instance_id=instance_id, state="pending" if instance_id else "idle")
     report = fallback
     if instance_id:
         try:
-            raw_identity = reader(runtime.paths["identity"])
-            identity = decode_identity_record(raw_identity) if isinstance(raw_identity, dict) else None
-            if identity is not None:
-                runtime_id = _effective_runtime_id(identity["instance_id"], identity.get("runtime_id"))
-                fallback["runtime_id"] = runtime_id
+            resolved_runtime_id = runtime_id
+            if resolved_runtime_id is None:
+                raw_identity = reader(runtime.paths["identity"])
+                identity = decode_identity_record(raw_identity) if isinstance(raw_identity, dict) else None
+                if identity is not None:
+                    resolved_runtime_id = _effective_runtime_id(identity["instance_id"], identity.get("runtime_id"))
+            if resolved_runtime_id is not None:
+                fallback["runtime_id"] = resolved_runtime_id
                 raw = reader(runtime.paths["agent"] / _REPORT_NAME)
                 if (
                     isinstance(raw, dict)
                     and raw.keys() >= fallback.keys()
-                    and raw.get("runtime_id") == runtime_id
+                    and raw.get("runtime_id") == resolved_runtime_id
                     and raw.get("agent_instance_id") == instance_id
                     and _report_is_valid(raw)
                 ):

@@ -1,7 +1,7 @@
 ---
 doc_type: spec
 status: active
-updated_at: 2026-12-09
+updated_at: 2026-12-12
 archived_at:
 ---
 
@@ -1841,6 +1841,19 @@ qexp project status
 qexp machine list
 ```
 
+`qexp status` reports local machine intake, not immediate GPU availability or
+whether a submitted Task will run. It does not visit shared Project directories.
+The default `--check` covers all enabled Projects and required machine actions,
+independent of cwd. `-p PATH` narrows the check to that Project and applicable
+machine issues. A live process alone cannot establish readiness. Unreadable
+registration records do not establish that there are no enabled Projects.
+
+`qexp doctor` can diagnose the machine without a Project. It includes a recognized
+current Project or an explicit target, not a saved or environment-selected one.
+See the [CLI design](qexp_cli_design.md) for selection, JSON and exit contracts.
+This L0 observation change does not migrate local files, alter dispatch or change
+shared lifecycle and ownership rules.
+
 `project status` is a bounded Project overview. It reports the resolved Project path, stable identity and
 selection source; exact local participation; machine-wide local-agent evidence; Task observation
 index state; configured machine-global agent mode; separately observed mode when it differs; and
@@ -1851,12 +1864,12 @@ larger than 256 KiB, and reads at most 2 MiB in total. Missing optional evidence
 partial result with null totals and reasons, never invented zero totals or an inferred stopped
 agent. Invalid required Project identity remains an error.
 
-When Project selection is implicit, human `status` renders the source in its existing Project row
+When Project selection is implicit, human `project status` renders the source in its existing Project row
 and omits a duplicate Selection source row. JSON status retains the structured selection source and
 receives the ordinary Project notice on stderr. If status fails after selection but before rendering,
 the selected Project line is emitted on stderr before the error.
 
-Human `status` starts with the selected Project, local enrollment and the
+Human `project status` starts with the selected Project, local enrollment and the
 verified local binding name. It reports when the binding is disabled, expired
 or unverified. It distinguishes local agent heartbeat, Project snapshot
 freshness, Task index state and diagnostic coverage. An active Task index and
@@ -3072,7 +3085,7 @@ rebind, resume, confirmation and agent startup commands.
 Surface rules, target/option grammar, and human-output contracts
 are governed by [`qexp_cli_design.md`](qexp_cli_design.md).
 
-`qexp` exposes one canonical command tree organized into Everyday commands (`ps`, `history`, `run`, `clone`, `show`, `why`, `logs`, `cancel`, `retry`, `wait`, `gpus`, `cpus`, `notify`, `use`, `up`, `down`, `doctor`), Management resources (`project`, `agent`, `task`, `group`, `machine`), and single-word `admin` diagnostics/recovery commands (`check`, `repair`, `clean`, `binding`, `ready`, `operation`, `log`, `attempts`, `retire`, `rebind`, `unstick`, `upgrade`, `migrate`). Bare `qexp` prints grouped help split across Everyday, Management, and Admin & Recovery commands without side effects. Common aliases are command-local: `--json` is equivalent to `--format json`, `-p` aliases `--project`, `-q` aliases `--quiet` where submission or `retry` supports quiet IDs, `-y` aliases `--yes` on confirming mutations and initialization, and `-w` aliases `--watch` on `ps` and `show`. Raw/continuous commands (`logs`, `show --watch`, `ps --watch`, `agent run`) reject both `--format` and `--json` before performing domain work, while redirected log output preserves application bytes verbatim including non-UTF-8 sequences.
+`qexp` exposes one canonical command tree organized into Everyday commands (`ps`, `history`, `run`, `clone`, `show`, `why`, `logs`, `cancel`, `retry`, `wait`, `gpus`, `cpus`, `notify`, `use`, `up`, `down`, `status`, `doctor`), Management resources (`project`, `agent`, `task`, `group`, `machine`), and single-word `admin` diagnostics/recovery commands (`check`, `repair`, `clean`, `binding`, `ready`, `operation`, `log`, `attempts`, `retire`, `rebind`, `unstick`, `upgrade`, `migrate`). Bare `qexp` prints grouped help split across Everyday, Management, and Admin & Recovery commands without side effects. Common aliases are command-local: `--json` is equivalent to `--format json`, `-p` aliases `--project`, `-q` aliases `--quiet` where submission or `retry` supports quiet IDs, `-y` aliases `--yes` on confirming mutations and initialization, and `-w` aliases `--watch` on `ps` and `show`. Raw/continuous commands (`logs`, `show --watch`, `ps --watch`, `agent run`) reject both `--format` and `--json` before performing domain work, while redirected log output preserves application bytes verbatim including non-UTF-8 sequences.
 
 After a freshly committed `run` or `clone` (never on `--dry-run`, failed
 submissions, or idempotent key replays), `qexp` serializes and atomically records
@@ -3115,7 +3128,7 @@ ellipsis and suffix. Follow-up hints contain at most two distinct actions chosen
 view and Task state. They omit the Project locator only when ordinary selection would resolve
 the same Project from the same directory and environment.
 
-Passing `--details` on finite human observations (`show`, `ps`, `why`, `project status`, `agent status`,
+Passing `--details` on finite human observations (`show`, `ps`, `why`, `status`, `doctor`, `project status`, `agent status`,
 `project config show`) and resource shortcuts (`gpus`, `cpus`, including edits) adds
 diagnostic evidence and copyable follow-up commands while emitting
 identical finite JSON to non-`--details` calls. Target resolution distinguishes

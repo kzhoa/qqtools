@@ -866,13 +866,21 @@ def dispatch_command(args: argparse.Namespace, raw_argv: list[str]) -> int:
                 _lazy("wait_commands").parse_wait_timeout(args.timeout)
             except ValueError as exc:
                 raise CliUsageError(str(exc)) from exc
+        if handler == "porcelain_status":
+            from .intake import dispatch_status
+
+            return _finalize_outcome(args, dispatch_status(args))
+        if handler == "porcelain_doctor":
+            try:
+                cwd = Path(os.getcwd())
+            except OSError:
+                cwd = None
+            return _finalize_outcome(args, _lazy("dispatch_doctor")(args, invocation_cwd=cwd))
         invocation_cwd = Path.cwd().expanduser().resolve()
         if handler == "porcelain_up":
             return _finalize_outcome(args, _lazy("dispatch_up")(args, invocation_cwd=invocation_cwd))
         if handler == "porcelain_down":
             return _finalize_outcome(args, _lazy("dispatch_down")(args, invocation_cwd=invocation_cwd))
-        if handler == "porcelain_doctor":
-            return _finalize_outcome(args, _lazy("dispatch_doctor")(args, invocation_cwd=invocation_cwd))
         if handler.startswith("porcelain_notify_") and args.effective_scope == "global":
             if _lazy("is_interactive_session")(args):
                 _lazy("maybe_bootstrap_for_porcelain")(

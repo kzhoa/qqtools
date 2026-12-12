@@ -58,6 +58,7 @@ _PROJECT_TARGET_HANDLERS = frozenset(
         "use",
         "porcelain_up",
         "porcelain_down",
+        "porcelain_status",
         "porcelain_doctor",
         "project_register",
         "project_enable",

@@ -293,3 +293,104 @@ def test_large_agent_roster_keeps_repair_bounded_and_invalidates_stale_identity(
     result = diagnostic_recovery.repair_scheduler_diagnostics(runtime, apply=True)
     assert result["backup_verified"] is True
     assert result["retired"] == 1
+
+
+@pytest.mark.parametrize("choice", ["decline", "drift", "confirm", "redirected"])
+def test_machine_doctor_never_uses_yes_as_machine_consent(store, monkeypatch, capsys, choice):
+    from qqtools.plugins.qexp.cli import lifecycle_doctor
+
+    runtime = MachineRuntime(store.runtime_root)
+    initialize_machine(runtime, "g1", agent_mode="daemon")
+    _observe(store, overdue_identity(runtime, "selected", "generation", 1))
+    pid = os.getpid()
+    runtime.paths["pid"].write_text(str(pid))
+    _publish_process_status(
+        runtime,
+        instance_id="successor",
+        pid=pid,
+        start_ticks=_pid_start_time_ticks(pid),
+        waiting_for_first_registration=False,
+        runtime_id=runtime.instance_id,
+    )
+    command = ["--machine-runtime-root", str(runtime.root), "doctor"]
+    prompts = []
+
+    def confirm(prompt, **kwargs):
+        prompts.append(prompt)
+        if choice == "drift":
+            _observe(store, overdue_identity(runtime, "changed", "generation", 2))
+        return choice != "decline"
+
+    monkeypatch.setattr(lifecycle_doctor, "ask_yes_no", confirm)
+    monkeypatch.setattr(
+        lifecycle_doctor, "is_interactive_session", lambda args: choice != "redirected" and not args.yes
+    )
+    code = main([*command, "--fix", "-y"])
+    text = capsys.readouterr()
+    assert len(prompts) == int(choice != "redirected"), text
+    assert (code == 0) == (choice == "confirm"), text.out
+    assert store.active_view()["total"] == {"drift": 2, "confirm": 0}.get(choice, 1)
+    if prompts:
+        assert "Machine g1" in text.err and "machine-wide" in prompts[0]
+
+
+def test_doctor_fix_in_project_dir_does_not_offer_unrepairable_project_choice(store, tmp_path, monkeypatch, capsys):
+    from qqtools.plugins.qexp.agent.setup import initialize_project, register_projects
+    from qqtools.plugins.qexp.cli import lifecycle_doctor
+
+    runtime = MachineRuntime(store.runtime_root)
+    initialize_machine(runtime, "g1", agent_mode="daemon")
+    project = tmp_path / "proj"
+    initialize_project(project)
+    register_projects(runtime, [project])
+    monkeypatch.chdir(project)
+    _observe(store, overdue_identity(runtime, "selected", "generation", 1))
+    pid = os.getpid()
+    runtime.paths["pid"].write_text(str(pid))
+    _publish_process_status(
+        runtime,
+        instance_id="successor",
+        pid=pid,
+        start_ticks=_pid_start_time_ticks(pid),
+        waiting_for_first_registration=False,
+        runtime_id=runtime.instance_id,
+    )
+    # Mark local registration expired while machine recovery is also blocked.
+    reg_path = project / ".qexp/machines/g1/registration.json"
+    reg = json.loads(reg_path.read_text())
+    reg["registration"]["expires_at"] = "2020-01-01T00:00:00Z"
+    reg_path.write_text(json.dumps(reg))
+
+    from qqtools.plugins.qexp.agent import intake
+
+    read_recovery = intake.read_scheduler_recovery
+    monkeypatch.setattr(
+        intake,
+        "read_scheduler_recovery",
+        lambda rt, **kw: {**read_recovery(rt, **kw), "state": "blocked"},
+    )
+    menu_called = False
+
+    def unexpected_menu(*args, **kwargs):
+        nonlocal menu_called
+        menu_called = True
+        return "1"
+
+    monkeypatch.setattr(lifecycle_doctor, "read_prompt", unexpected_menu)
+    monkeypatch.setattr(lifecycle_doctor, "ask_yes_no", lambda *a, **kw: True)
+    monkeypatch.setattr(lifecycle_doctor, "is_interactive_session", lambda args: not args.yes)
+
+    # Read-only doctor in project dir should surface actionable doctor --fix for the repairable machine issue.
+    code = main(["--machine-runtime-root", str(runtime.root), "doctor", "--json"])
+    doc = json.loads(capsys.readouterr().out)
+    assert code == 1 and doc["kind"] == "project_doctor"
+    assert any(
+        f["code"] == "recovery_blocked" and f["command"] and "doctor --fix" in f["command"] for f in doc["findings"]
+    )
+
+    # doctor --fix should go straight to machine repair instead of offering an unrepairable project choice.
+    code = main(["--machine-runtime-root", str(runtime.root), "doctor", "--fix", "--json"])
+    repaired = json.loads(capsys.readouterr().out)
+    assert not menu_called
+    assert repaired["kind"] == "machine_doctor" and repaired["repair"]["status"] == "applied"
+    assert store.active_view()["total"] == 0

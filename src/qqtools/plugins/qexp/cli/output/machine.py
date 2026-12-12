@@ -600,6 +600,16 @@ def _render_machine_show(result: Mapping[str, Any], _presentation: Mapping[str, 
     summary = result.get("summary")
     readiness = result.get("scheduling_readiness")
 
+    intake = ()
+    if isinstance(readiness, Mapping):
+        stamp = _parse_iso_timestamp(readiness.get("last_confirmed_at"))
+        age = _status_age(max(0, (datetime.now(timezone.utc) - stamp).total_seconds())) if stamp else None
+        intake = (
+            ("Last observed project intake", readiness.get("status")),
+            ("Observation age", age or "unknown"),
+            ("Current machine health", "Not verified from this Project."),
+        ) + project_readiness_fields(readiness)[1:]
+
     def section(label: str, value: Any, keys: Sequence[str], available: str) -> tuple[tuple[str, Any], ...]:
         if not isinstance(value, Mapping) or not value:
             return ((label, "unavailable"),)
@@ -615,7 +625,7 @@ def _render_machine_show(result: Mapping[str, Any], _presentation: Mapping[str, 
             ("Complete", result.get("complete")),
         ),
         section("Declaration", declaration, ("machine_name", "agent_mode", "runtime_id"), "declared"),
-        project_readiness_fields(readiness) if isinstance(readiness, Mapping) else (),
+        intake,
         section("Agent", agent, ("observed_state", "heartbeat_at", "heartbeat_interval_seconds"), "observed"),
         section("GPU", gpu, ("visible_gpu_ids", "reserved_gpu_ids", "free_gpu_ids"), "observed"),
         section("Summary", summary, ("agent_state", "task_count", "machine_reservations"), "observed"),

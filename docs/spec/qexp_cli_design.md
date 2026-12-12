@@ -289,7 +289,39 @@ An unreachable enabled sibling is reported separately during `up`. A healthy sel
 
 `qexp down [PATH]` closes admission. While local work is draining, `ps` shows the binding as draining. Use `down --wait --stop-agent` to wait for existing work and recovery evidence to settle. Stopping requires every local Project to be disabled and the machine-wide drain to complete.
 
-`qexp doctor [PATH]` observes the selected Project, shared maintenance records and machine-local evidence together. Its default invocation is read-only. `doctor --fix` offers guarded local recovery on an interactive terminal. Check lock ownership on the holding node when doctor reports an external lock.
+`qexp status` answers “Can this machine accept new tasks?” Restoring this
+Everyday verb intentionally revises the v1.4.3 simplification. It is not an alias:
+`qexp project status` inspects one Project in depth, while `qexp agent status`
+inspects the agent process and runtime.
+
+- `status` uses local evidence only, including with `--details`, `--json` and
+  `--check`. The machine remains the default target even inside a Project.
+  A recognized current Project adds a second verdict. Use `-p PATH` to target it.
+  Relative paths start at the physical working directory. Match the deepest
+  unique registered directory lexically; never probe the shared path for aliases.
+- `doctor` is read-only by default. It diagnoses the machine and, when recognized,
+  the current Project. `doctor -p PATH` (also `doctor PATH`) can inspect shared
+  maintenance records. Check external lock ownership on the holding node.
+  Neither command inherits `qexp use` or `QEXP_SHARED_ROOT`. An invalid explicit
+  target or failed `--expect-machine` assertion never falls back to another target.
+- A completed `status` query exits 0. `status --check` exits 0 only for ready
+  intake without required intervention in scope; otherwise it exits 1. A blocked
+  `doctor` exits 1; clean maintenance can exit 0 even without enabled Projects.
+  `--json` does not change exit behavior. Usage and operational errors remain distinct.
+- `status --json` has `kind: status`, `scope: machine|project`, a machine assessment
+  at the top level and an optional `project` assessment. `check` is null unless
+  requested, then contains `passed` and `reason` for the selected scope. Assessments
+  separate `intake` (ready, degraded, blocked, starting, unknown, inactive) from
+  `recovery` and `requires_action`. `projects` and `issues` supply the breakdown;
+  an unknown roster is not an empty roster (`roster_known: false`).
+- Machine-only `doctor --json` uses `kind: machine_doctor`, `scope: machine`,
+  the machine assessment, diagnostic `status` and `repair`. With a Project it
+  retains the Project Doctor fields and adds `kind: project_doctor`, `scope: project`,
+  and `optional_actions` (for example, offering only the next safe local drain or
+  removal step on an already-disabled Project using its exact registered absolute path).
+  `doctor --fix` requires an interactive terminal. `-y` can skip confirmation
+  only for an authorized repair confined to an explicitly selected Project.
+  It cannot select a target or authorize a machine-wide repair.
 
 These commands use existing registration, reservation and recovery records. The daemon changes take effect with a machine-rolling agent restart (L1).
 
@@ -314,9 +346,9 @@ Rules:
 
 ### 4.1 Everyday Commands
 
-- **Purpose:** Daily stories (S1, S3, S4, S6, S7, S8, S8b, S8c) and scripting. Flat verbs (18):
+- **Purpose:** Daily stories (S1, S3, S4, S6, S7, S8, S8b, S8c) and scripting. Flat verbs (19):
   `ps` (`--watch`), `history`, `run`, `clone`, `show`, `why`, `logs`, `cancel`, `retry`, `wait`,
-  `gpus`, `cpus`, `notify`, `use`, `completion`, `up`, `down`, `doctor`. (`__complete` is a hidden `OutputMode.RAW`, `CommandAudience.DEBUG` leaf backing shell tab completion.)
+  `gpus`, `cpus`, `notify`, `use`, `completion`, `up`, `down`, `status`, `doctor`. (`__complete` is a hidden `OutputMode.RAW`, `CommandAudience.DEBUG` leaf backing shell tab completion.)
 - **Capabilities:** Each everyday command carries both human-friendly defaults/targets and the full
   machine-contract options (such as `run --idempotency-key`, `clone --name` / `--unset-env` / `--no-group` / `--idempotency-key`, `retry --quiet` / `--supersede-attempt`,
   `wait --json`, `gpus --expected-revision`, and `notify set`/`reset`).
@@ -582,6 +614,7 @@ that have not yet had a dedicated HCI pass.
 | `qexp why` | Porcelain | Human-readable failure summary with direct `logs` / `retry` or missing-log fallback hints (`test_cli_story_lines.py`, `test_cli_porcelain_journeys.py`). |
 | `qexp cancel` / `qexp retry` | Porcelain | Plain-language batch mutation outcomes and safe separated `Next:` hints (`test_cli_human_polish.py`). |
 | `qexp use` | Porcelain | Single-sentence context confirmation hiding internal fields (`test_cli_human_polish.py`). |
+| `qexp status` | Everyday | Machine intake, scoped checks and local-only selection (`test_machine_intake.py`). |
 | `qexp up` / `qexp down` / `qexp doctor` | Porcelain | Guided lifecycle workflows with TTY confirmation, non-interactive remediation commands, and end-to-end journey coverage (`test_cli_porcelain_journeys.py`). |
 | `qexp project list` | Plumbing | Compact list hiding internal revision/convergence columns by default and surfacing `draining` when blockers remain. Both the compact view and `--details` show repair options for name mismatches (`test_cli_human_polish.py`, `test_binding_porcelain.py`, `test_unified_machine_naming.py`). |
 | `qexp project enable` / `disable` / `register` / `remove` | Plumbing | Symlink/basename/cwd selection and guided expired-registration remediation. Registration lists compact failure reasons and shows name repairs below the table (`test_binding_porcelain.py`, `test_unified_machine_naming.py`). |

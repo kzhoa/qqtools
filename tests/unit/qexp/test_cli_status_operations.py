@@ -46,7 +46,7 @@ def test_project_status_marks_oversized_optional_record_unavailable(tmp_path: Pa
     result = project_status(cfg, selection_source="environment", machine_runtime=runtime)
 
     actions = [shlex.split(command) for command in result["next_actions"]]
-    assert actions[0] == ["ls", "-ld", "--", str(runtime.paths["registry"]), str(runtime.paths["inventory"])]
+    assert actions[0] == ["qexp", "--machine-runtime-root", str(runtime.root), "doctor", "-p", str(cfg.project_root)]
     assert all("init" not in args and "register" not in args for args in actions)
     assert result["status"] == "partial"
     assert result["local_participation"]["state"] == "unavailable"

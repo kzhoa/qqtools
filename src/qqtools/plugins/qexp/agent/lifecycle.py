@@ -342,6 +342,10 @@ def get_machine_agent_status(
         "project_io_isolation": project_io_isolation,
         "warnings": list(gpu_policy.get("warnings", [])),
     }
+    if reconciliation is None:
+        from .roster_issue import roster_issues
+
+        result["roster_issues"] = roster_issues(machine_runtime)
     if diagnostics is not None:
         result["diagnostics"] = diagnostics
     result["control_plane_health"] = read_control_plane_health(
@@ -1321,6 +1325,7 @@ def ensure_machine_agent_started(
     stderr=None,
     inspect_projects: bool = True,
     verify_locked: Callable[[], object] | None = None,
+    allow_start: bool = True,
 ):
     """Return the running agent status, starting it atomically when absent."""
     machine_runtime = runtime if isinstance(runtime, MachineRuntime) else MachineRuntime(runtime)
@@ -1335,6 +1340,10 @@ def ensure_machine_agent_started(
         status = get_machine_agent_status(machine_runtime, **status_options)
         if status["is_running"]:
             return None, status
+        if not allow_start:
+            raise MachineAgentStartBlockedError(
+                "The local agent is stopped; starting the machine agent requires explicit confirmation. Run qexp agent start to start it."
+            )
         try:
             process = _start_machine_agent_locked(
                 machine_runtime,

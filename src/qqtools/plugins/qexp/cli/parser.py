@@ -28,6 +28,7 @@ _ORDINARY_COMMANDS = frozenset(
         "admin",
         "up",
         "down",
+        "status",
         "doctor",
         "ps",
         "history",
@@ -47,6 +48,7 @@ _ORDINARY_COMMANDS = frozenset(
 _EVERYDAY_COMMANDS_ORDER = (
     "up",
     "down",
+    "status",
     "doctor",
     "ps",
     "history",
@@ -395,6 +397,9 @@ def _common_option_conflict(argv: list[str]) -> str | None:
         conflict_name = "--project" if name == "-p" else name
         previous = values.get(conflict_name)
         if previous is not None and previous != value:
+            root = _root_command_index(argv)
+            if conflict_name == "--project" and argv[root : root + 1] == ["status"]:
+                return "Conflicting project selectors; pass -p PATH once."
             if _normalized_common_value(name, previous) != _normalized_common_value(name, value):
                 return f"conflicting values for {conflict_name}: {previous!r} and {value!r}."
         values[conflict_name] = value
@@ -591,7 +596,8 @@ def _positive_int(value: str) -> int:
 _TOP_LEVEL_HELP: dict[str, str] = {
     "up": "Bring an existing Project up on this machine.",
     "down": "Disable new work and inspect the local Project drain.",
-    "doctor": "Diagnose one Project and its local lifecycle.",
+    "status": "Check whether this machine can accept new tasks.",
+    "doctor": "Diagnose local problems and find safe repairs.",
     "ps": "Show a one-screen summary of GPUs, CPUs, and active Tasks.",
     "history": "Show completed Tasks in this Project, newest first.",
     "run": "Submit a command or manifest with inferred defaults.",

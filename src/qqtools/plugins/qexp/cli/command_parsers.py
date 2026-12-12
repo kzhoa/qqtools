@@ -273,12 +273,36 @@ def _add_down_parser(commands: argparse._SubParsersAction) -> None:
     )
 
 
+def _add_status_parser(commands: argparse._SubParsersAction) -> None:
+    status = commands.add_parser("status", help="Check whether this machine can accept new tasks.")
+    status.add_argument(
+        "--check",
+        action="store_true",
+        help="Exit 1 unless ready without required intervention. Check the machine unless -p selects a Project.",
+    )
+    status.add_argument(
+        "--details", action="store_true", help="Expand local observations without probing shared directories."
+    )
+    bind_command(
+        status,
+        handler="porcelain_status",
+        context=ContextKind.MACHINE,
+        modes=OutputMode.FINITE,
+        output_kinds=OutputKind.MACHINE_STATUS,
+    )
+
+
 def _add_doctor_parser(commands: argparse._SubParsersAction) -> None:
-    doctor = commands.add_parser("doctor", help="Diagnose one Project and its local lifecycle.")
+    doctor = commands.add_parser("doctor", help="Diagnose local problems and find safe repairs.")
+    doctor.add_argument("--details", action="store_true", help="Show diagnostic evidence and scope.")
     doctor.add_argument("path", metavar="PATH", nargs="?", help="Project path, ID, or unique local Project name.")
     doctor.add_argument("--fix", action="store_true", help="Offer a guarded repair in an interactive session.")
     doctor.add_argument(
-        "-y", "--yes", action="store_true", default=argparse.SUPPRESS, help="Confirm a repair on this terminal."
+        "-y",
+        "--yes",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Confirm only a repair confined to an explicitly selected Project on this terminal.",
     )
     doctor.add_argument(
         "--no-input", action="store_true", default=argparse.SUPPRESS, help="Disable interactive repair."
@@ -288,7 +312,7 @@ def _add_doctor_parser(commands: argparse._SubParsersAction) -> None:
         handler="porcelain_doctor",
         context=ContextKind.SETUP,
         modes=OutputMode.FINITE,
-        output_kinds=OutputKind.PROJECT_DOCTOR,
+        output_kinds=(OutputKind.PROJECT_DOCTOR, OutputKind.MACHINE_DOCTOR),
     )
 
 
@@ -1874,6 +1898,7 @@ _COMMAND_BUILDERS = {
     "project": _add_project_parser,
     "up": _add_up_parser,
     "down": _add_down_parser,
+    "status": _add_status_parser,
     "doctor": _add_doctor_parser,
     "ps": _add_ps_parser,
     "history": _add_history_parser,

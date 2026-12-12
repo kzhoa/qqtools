@@ -4,6 +4,7 @@ import threading
 import time
 from collections import Counter
 from enum import StrEnum
+from pathlib import Path
 
 import pytest
 
@@ -286,10 +287,11 @@ def test_large_finite_interval_keeps_writer_alive_and_final_flushes(tmp_path, mo
 
 
 @pytest.mark.parametrize("interval", [30.0, 60.0])
-def test_producer_path_phases_bound_synthetic_scale_bursts(tmp_path, interval):
+def test_producer_path_phases_bound_synthetic_scale_bursts(interval):
+    base = Path("/virtual/scale-bursts")
     bursts = Counter()
     for index in range(1000):
-        path = tmp_path / f"attempt-{index}" / "latest.json"
+        path = base / f"attempt-{index}" / "latest.json"
         deadline = interval + progress._path_offset(path, interval)
         writes = 0
         while deadline < 11 * interval:

@@ -256,6 +256,13 @@ def _detailed_help(parser: argparse.ArgumentParser, spec: CommandSpec) -> str:
     is_everyday = spec.handler.startswith("porcelain_") or spec.handler == "use"
     if is_everyday:
         notes = []
+        if spec.handler in {"porcelain_status", "porcelain_doctor"}:
+            notes.append("Saved selections from qexp use and QEXP_SHARED_ROOT are ignored. Use -p PATH explicitly.")
+            notes.append(
+                "Local observations only. The current Project is a summary, not the default check target."
+                if spec.handler == "porcelain_status"
+                else "Inspect the machine and, when recognized, the current Project. Machine repairs always require confirmation."
+            )
         if spec.handler.startswith("porcelain_notify_") or spec.handler in {"porcelain_gpus", "porcelain_cpus"}:
             notes.append(prerequisite)
         if activation:

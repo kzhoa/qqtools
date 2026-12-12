@@ -1,7 +1,7 @@
 ---
 doc_type: spec
 status: active
-updated_at: 2026-12-09
+updated_at: 2026-12-12
 archived_at:
 ---
 
@@ -18,6 +18,25 @@ Fresh installations can initialize a Project directly on 1.4.0.
 Projects created with 1.3.35 start with a verified empty Attempt log inventory.
 Existing Projects acquire the writer fence and verify their historical Attempts
 through the upgrade coordinator.
+
+## Check each machine after an upgrade
+
+Run `qexp status --check` on each host. Exit 0 means the machine can accept
+new work and needs no intervention, not that GPUs are free. For a failed
+check, read the reason and run `qexp doctor` outside a Project for machine-only
+diagnosis. An intentionally inactive host can fail the check without needing repair.
+
+For Project-specific checks use `qexp status --check -p /shared/project` or
+`qexp doctor -p /shared/project`. Neither command selects a Project from
+`qexp use` or `QEXP_SHARED_ROOT`. Scripts relying on the previous implicit
+Doctor selection must pass the intended path explicitly. Use `qexp project status`
+for the detailed Project overview, not the new machine-first `qexp status`.
+
+An unsupported local inventory can prevent verification even when existing
+registrations still dispatch work. An unreadable registry can stall dispatch
+and delay completion reports. Preserve the files and check the reported path,
+permissions and installed version before attempting recovery. Do not edit the
+version number, resubmit queued work or assume `doctor --fix` migrates inventory.
 
 ## One machine name per MachineRuntime
 

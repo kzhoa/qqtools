@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 
 from ..agent.bindings import ProjectBinding
 from ..agent.config import load_agent_config, validate_agent_name
-from ..agent.context import MachineRuntime, default_machine_runtime_root
+from ..agent.context import MachineRuntime
 from ..agent.identity import load_identity_record, require_fresh_runtime
 from ..agent.inventory import (
     BindingIndex,
@@ -37,9 +37,9 @@ from ..runtime.registration_authority import RegistrationIdentity, registration_
 from ..runtime.registration_protocol import assert_name_unreserved
 from ..saved_context import normalize_project_path
 from .bootstrap import _has_legacy_project_markers
+from .command_format import lifecycle_command
 from .errors import CliOperationalError, CliUsageError, RemediationStep
 from .interaction import ask_yes_no, is_interactive_session
-from .output.primitives import format_action
 from .project_presentation import encode_display_text
 
 _OBSERVATION_ERRORS = (OSError, RuntimeError, ValueError, KeyError, TypeError, RecursionError)
@@ -90,26 +90,33 @@ class UpPlan:
         return tuple(steps)
 
 
-def lifecycle_command(runtime: MachineRuntime, *args: str) -> str:
-    """Build a copyable command scoped to the selected machine."""
-    scope = {} if runtime.root == default_machine_runtime_root() else {"machine_runtime_root": str(runtime.root)}
-    return format_action(args, scope)
-
-
 def _machine_args(machine_name: str | None) -> list[str]:
     if machine_name is None:
         return []
     return [f"--machine={machine_name}"] if machine_name.startswith("-") else ["--machine", machine_name]
 
 
-def _up_command(plan: UpPlan, *, machine_name: str | None = None, adopt: bool = False) -> str:
+def _up_command(
+    plan: UpPlan,
+    *,
+    machine_name: str | None = None,
+    adopt: bool = False,
+    expect_machine: str | None = None,
+) -> str:
     name = machine_name or plan.requested_machine
     if plan.runtime_id is None or adopt:
         name = name or plan.machine_name
     init_flag = ["--init"] if plan.needs_init else []
     adoption = ["--adopt-existing"] if adopt else []
     return lifecycle_command(
-        plan.runtime, "up", str(plan.project_directory), *init_flag, "--yes", *_machine_args(name), *adoption
+        plan.runtime,
+        "up",
+        str(plan.project_directory),
+        *init_flag,
+        "--yes",
+        *_machine_args(name),
+        *adoption,
+        expect_machine=expect_machine,
     )
 
 
@@ -356,23 +363,32 @@ def _available_machine_name(plan: UpPlan) -> str | None:
     return None
 
 
-def _adoption_required(plan: UpPlan) -> CliOperationalError:
+def _adoption_required(plan: UpPlan, *, expect_machine: str | None = None) -> CliOperationalError:
     active = plan.registration_state == "eligible"
     remediation = []
     if not active:
         remediation.append(
-            RemediationStep("Explicitly adopt the inactive registration.", _up_command(plan, adopt=True))
+            RemediationStep(
+                "Explicitly adopt the inactive registration.",
+                _up_command(plan, adopt=True, expect_machine=expect_machine),
+            )
         )
     alternative = _available_machine_name(plan)
-    if alternative is not None:
+    if alternative is not None and (expect_machine is None or alternative == expect_machine):
         remediation.append(
-            RemediationStep(f"Register this machine as {alternative}.", _up_command(plan, machine_name=alternative))
+            RemediationStep(
+                f"Register this machine as {alternative}.",
+                _up_command(plan, machine_name=alternative, expect_machine=expect_machine),
+            )
         )
     detail = "still has active write eligibility" if active else "requires explicit adoption"
+    cause = f"The existing registration {detail}."
+    if alternative is not None and expect_machine is not None and alternative != expect_machine:
+        cause += f" Choose another machine name without --expect-machine {expect_machine!r} to register a different identity."
     return CliOperationalError(
         f"Another machine owns the registration as {plan.machine_name!r}.",
         code="active_registration_conflict" if active else "adoption_required",
-        cause=f"The existing registration {detail}.",
+        cause=cause,
         remediation=tuple(remediation),
     )
 
@@ -445,7 +461,7 @@ def _apply_registration(plan: UpPlan, runtime_id: str) -> ProjectBinding:
     return replace(binding, enabled=True)
 
 
-def apply_up_plan(plan: UpPlan, *, adopt_existing: bool = False) -> dict[str, Any]:
+def apply_up_plan(plan: UpPlan, *, adopt_existing: bool = False, allow_agent_start: bool = True) -> dict[str, Any]:
     """Apply an authorized plan, then wait for the exact selected Project."""
     from ..agent.lifecycle import ensure_machine_agent_started
     from ..agent.readiness import capture_readiness_snapshot, wait_for_readiness
@@ -489,7 +505,12 @@ def apply_up_plan(plan: UpPlan, *, adopt_existing: bool = False) -> dict[str, An
                 raise RuntimeError("The confirmed Project binding changed before startup.")
 
         snapshot["expected_binding"] = prepared.to_dict()
-        process, _status = ensure_machine_agent_started(runtime, inspect_projects=False, verify_locked=verify_prepared)
+        process, _status = ensure_machine_agent_started(
+            runtime,
+            inspect_projects=False,
+            verify_locked=verify_prepared,
+            allow_start=allow_agent_start,
+        )
         readiness = wait_for_readiness(runtime, snapshot)
     except _OBSERVATION_ERRORS as exc:
         raise CliOperationalError(

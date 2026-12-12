@@ -384,11 +384,25 @@ def _readiness_card(result: Mapping[str, Any], *, restarting: bool = False) -> t
         return [f"Project readiness verified for {scope}."], None
     if state == "inactive" and not restarting and result.get("agent_state") == "stopped":
         return ["Project readiness is unavailable while the agent is stopped."], None
+    if restarting and state == "pending":
+        fresh = readiness.get("fresh_count") or 0
+        checked = readiness.get("checked_count")
+        total = enabled if type(enabled) is int and enabled > 0 else checked
+        lines = ["Starting up."]
+        if total:
+            lines.append(f"Checking project readiness: {fresh} of {total} ready. No action needed.")
+        else:
+            lines.append("Checking project readiness. No action needed.")
+        return lines, ("Check machine readiness.", _machine_command(result, "status"))
 
     lines = ["Project readiness has not been verified."]
     reason = readiness.get("reason")
     if state == "inventory_unknown":
-        lines.append(_reason_text(reason or "project_roster_unavailable"))
+        if result.get("roster_issues") and reason != "replacement_observation_unavailable":
+            for issue in result["roster_issues"]:
+                lines.extend((issue["message"], encode_display_text(issue["path"]), issue["guidance"]))
+        else:
+            lines.append(_reason_text(reason or "project_roster_unavailable"))
     elif state == "inactive":
         lines.append("A current agent process identity could not be verified.")
     elif state == "pending":
@@ -416,11 +430,7 @@ def _readiness_card(result: Mapping[str, Any], *, restarting: bool = False) -> t
     if len(affected) > 3:
         lines.append(f"  {len(affected) - 3} more checked Projects need attention.")
     if state == "inventory_unknown" and reason != "replacement_observation_unavailable":
-        root = Path(result["machine_runtime_root"])
-        return lines, (
-            "Inspect the Project inventory and registry paths.",
-            shlex.join(("ls", "-ld", "--", str(root / "inventory.json"), str(root / "registry.json"))),
-        )
+        return lines, ("Diagnose the local registration problem.", _machine_command(result, "doctor"))
     if reason == "project_sample_limited" and (path := readiness.get("first_unchecked_project")):
         step = (
             "Inspect the first Project outside this sample.",
@@ -476,7 +486,7 @@ def _render_agent_restart(result: Mapping[str, Any]) -> str:
     else:
         recovery, recovery_step = _diagnostic_recovery_card(result)
     lines.extend(recovery)
-    if step := recovery_step or readiness_step:
+    if step := readiness_step if result.get("roster_issues") else recovery_step or readiness_step:
         lines.extend(_next_step(*step))
     return "\n".join(lines)
 
@@ -759,6 +769,8 @@ def _render_agent_status(result: Mapping[str, Any], _presentation: Mapping[str, 
     step = (
         control_step or lock_step or recovery_step or readiness_step or publication_step or idle_step or warnings_step
     )
+    if result.get("roster_issues") and readiness_step:
+        step = readiness_step
     action_shown = step is not None and step[1] != _machine_command(result, "agent", "status")
     if action_shown:
         argv = shlex.split(step[1])
@@ -804,7 +816,7 @@ def _render_scheduler_diagnostics(result: Mapping[str, Any], _presentation: Mapp
         )
     items = [item for item in result.get("items", []) if isinstance(item, Mapping)]
     show_disposition = result.get("action") == "diagnostics_history" and any("disposition" in item for item in items)
-    headers = ("Producer", "Reason", "Project", "Scope", "Observed/resolved")
+    headers = ("Producer", "Reason", "Severity", "Outcome", "Project", "Scope", "Observed/resolved")
     if show_disposition:
         headers += ("Disposition",)
     rows = []
@@ -814,6 +826,8 @@ def _render_scheduler_diagnostics(result: Mapping[str, Any], _presentation: Mapp
         row = (
             identity.get("producer"),
             identity.get("reason_code"),
+            item.get("severity"),
+            identity.get("outcome") or (item.get("details") or {}).get("outcome"),
             identity.get("project_id"),
             identity.get("scope_type"),
             item.get("last_observed_at", item.get("resolved_at")),
@@ -870,7 +884,11 @@ def _render_agent_readiness(result: Mapping[str, Any], presentation: Mapping[str
     paths = paths if isinstance(paths, Mapping) else {}
     step = ("Inspect the latest agent state and Project readiness.", _machine_command(result, "agent", "status"))
     blockers = [item for item in result["projects"] if isinstance(item, Mapping) and item.get("reason")]
-    if not blockers and (reason := result.get("reason")):
+    if result.get("roster_issues"):
+        for issue in result["roster_issues"]:
+            lines.extend((issue["message"], encode_display_text(issue["path"]), issue["guidance"]))
+        step = ("Inspect local registration and recovery options.", _machine_command(result, "doctor"))
+    elif not blockers and (reason := result.get("reason")):
         lines.append(_reason_text(reason))
     for project in blockers[:3]:
         project_id = str(project.get("project_id"))

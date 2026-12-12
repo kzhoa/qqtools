@@ -188,6 +188,9 @@ def _render_doctor(result: Mapping[str, Any], _presentation: Mapping[str, object
         "repaired": f"Project {styled_project} repair {style_text('completed', GREEN, color=color)}.",
     }
     lines = [heading[result["status"]]]
+    if _presentation.get("details"):
+        lines.append("Machine runtime: " + _sanitize(result["machine_runtime_root"]))
+        lines.append("Registration: " + _sanitize(result["registration_state"]))
     count = result["enabled_project_count"]
     if count is not None:
         lines.append(f"{count} {'Project' if count == 1 else 'Projects'} enabled on this machine.")
@@ -199,7 +202,8 @@ def _render_doctor(result: Mapping[str, Any], _presentation: Mapping[str, object
     for item in result["findings"]:
         lines.extend((style_warning(_sanitize(item["message"]), color=color), _sanitize(item["disposition"])))
         if item["command"]:
-            lines.append(style_dim(f"Next: {item['command']}", color=color))
+            label = "If retired" if item["code"] == "optional_disable" else "Next"
+            lines.append(style_dim(f"{label}: {item['command']}", color=color))
     for item in result["affected_projects"]:
         lines.append(
             style_warning(
@@ -207,6 +211,8 @@ def _render_doctor(result: Mapping[str, Any], _presentation: Mapping[str, object
                 color=color,
             )
         )
+    for item in result.get("optional_actions") or ():
+        lines.append(style_dim(f"{_sanitize(item['label'])}: {item['command']}", color=color))
     repair = result["repair"]
     if repair["status"] == "confirmation_required":
         lines.append("Repair requires confirmation in an interactive human session.")

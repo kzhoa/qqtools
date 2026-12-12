@@ -15,6 +15,7 @@ import pytest
 from qqtools.plugins.qexp import init_shared_root, submit
 from qqtools.plugins.qexp.agent.context import MachineRuntime
 from qqtools.plugins.qexp.agent.lifecycle import (
+    MachineAgentStartError,
     get_machine_agent_status,
     restart_machine_agent,
     start_machine_agent,
@@ -1997,4 +1998,60 @@ lifecycle.run_machine_agent_loop(sys.argv[1], loop_interval=0.1, available_gpus=
         assert process.wait(timeout=10) == 0
         assert not runtime.load_registry()[1]
     finally:
+        _cleanup(runtime, process)
+
+
+@pytest.mark.parametrize("cold", [False, True], ids=["running", "cold"])
+@pytest.mark.parametrize("fault", ["v1", "inventory", "registry"])
+def test_roster_failure_during_dispatch(tmp_path: Path, cold: bool, fault: str):
+    cfg, runtime, first, marker, process = _start_case(tmp_path, should_wait=True)
+    path = runtime.paths["registry" if fault == "registry" else "inventory"]
+    original = read_json(path)
+    try:
+        _wait_running(cfg, first.task_id, marker)
+        if cold:
+            stop_machine_agent(runtime)
+            process.wait(timeout=10)
+        if fault == "v1":
+            raw = read_json(path)
+            raw["inventory"]["version"] = 1
+            for entry in raw["inventory"]["entries"]:
+                entry.update(name_source="default", name_override=None)
+            atomic_replace(path, raw)
+        else:
+            path.write_text("{")
+        launched = tmp_path / "second"
+        second = submit(
+            cfg,
+            [sys.executable, "-c", f"from pathlib import Path; Path({str(launched)!r}).touch()"],
+            working_dir=cfg.shared_root.parent,
+        )
+        assert second.state["projection"] == "queued"
+        marker.with_suffix(".finish").touch()
+        if fault == "registry":
+            if cold:
+                with pytest.raises(MachineAgentStartError, match="MachineRegistryError"):
+                    start_machine_agent(runtime, available_gpus=[0], loop_interval=0.1)
+            else:
+                status = read_json(runtime.paths["agent"] / "status.json")["machine_agent"]
+                log = Path(status["diagnostic_log_path"])
+                _wait_for(lambda: "dispatch failed: MachineRegistryError" in log.read_text())
+                assert process.poll() is None
+            pending = load_task(cfg, second.task_id)
+            assert pending.state["projection"] == "queued"
+            assert pending.claim_control.get("active_claim") is None
+            assert pending.attempt_control["next_attempt_number"] == 1
+            assert not launched.exists()
+            atomic_replace(path, original)
+        if cold:
+            process = start_machine_agent(runtime, available_gpus=[0], loop_interval=0.1)
+        for task in (first, second):
+            terminal = _wait_terminal(cfg, task.task_id)
+            assert terminal.state["projection"] == "succeeded"
+            assert terminal.attempt_control["next_attempt_number"] == 2
+        assert marker.read_text() == "1"
+        assert launched.exists()
+    finally:
+        marker.with_suffix(".finish").touch()
+        atomic_replace(path, original)
         _cleanup(runtime, process)

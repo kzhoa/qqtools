@@ -9,7 +9,7 @@ from ..project_presentation import encode_display_text
 
 _PROJECT_REASON = {
     "activation_consumer_generation_retired": "Project activation consumer registration generation retired",
-    "scheduling_path_verified": "Project intake verified",
+    "scheduling_path_verified": "Project intake was verified at the last observation",
     "recovery_waiting_precheck": "Waiting for the offline recovery precheck",
     "recovery_precheck_failed": "The offline recovery precheck failed",
     "recovery_waiting_enable": "Waiting for administrator enable confirmation",
