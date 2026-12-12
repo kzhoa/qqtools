@@ -571,7 +571,7 @@ A tight training entry:
 ```python
 import torch
 from qqtools.plugins.qpipeline import prepare_cmd_args, qPipeline
-from qqtools.nn import qMLP
+from qqtools.torch.nn import qMLP
 
 class MyTask:
     def __init__(self, args):

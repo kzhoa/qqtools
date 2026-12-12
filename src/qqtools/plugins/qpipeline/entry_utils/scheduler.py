@@ -6,6 +6,7 @@ from torch.optim import Optimizer
 from torch.optim.lr_scheduler import LambdaLR, LinearLR, LRScheduler, ReduceLROnPlateau
 
 import qqtools as qt
+from qqtools.torch.nn import DoNothing
 
 __all__ = [
     "prepare_scheduler",
@@ -409,14 +410,14 @@ def build_null_scheduler() -> LRScheduler:
     Returns:
         A qWarmupScheduler instance that performs no scheduling operations.
     """
-    main_scheduler = qt.nn.DoNothing()
+    main_scheduler = DoNothing()
     warmup_steps = -1
     warmup_factor = 0
     optimizer = NullOptimizer()
     return qWarmupScheduler(optimizer, warmup_steps, warmup_factor, main_scheduler)
 
 
-class NullOptimizer(Optimizer, qt.nn.DoNothing):
+class NullOptimizer(Optimizer, DoNothing):
     """
     A no-op optimizer for null scheduler scenarios.
 
@@ -478,7 +479,7 @@ class qWarmupScheduler(LRScheduler):
             TypeError: If main_scheduler is not a valid scheduler type.
             ValueError: If warmup_factor is not in valid range.
         """
-        if not isinstance(main_scheduler, (LRScheduler, ReduceLROnPlateau, qt.nn.DoNothing)):
+        if not isinstance(main_scheduler, (LRScheduler, ReduceLROnPlateau, DoNothing)):
             raise TypeError(
                 f"main_scheduler must be an instance of LRScheduler, ReduceLROnPlateau, "
                 f"or DoNothing, got {type(main_scheduler).__name__}"
@@ -498,7 +499,7 @@ class qWarmupScheduler(LRScheduler):
                 total_iters=warmup_steps,
             )
         else:
-            self.warmup_scheduler = qt.nn.DoNothing()
+            self.warmup_scheduler = DoNothing()
 
         self.main_scheduler: Union[LRScheduler, ReduceLROnPlateau, object] = main_scheduler
         self.current_step = 0
@@ -524,7 +525,7 @@ class qWarmupScheduler(LRScheduler):
         Returns:
             True if the object is a DoNothing instance, False otherwise.
         """
-        return isinstance(obj, qt.nn.DoNothing) or obj.__class__.__name__ == "DoNothing"
+        return isinstance(obj, DoNothing) or obj.__class__.__name__ == "DoNothing"
 
     def _initial_step(self) -> None:
         """

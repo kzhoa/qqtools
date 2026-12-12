@@ -305,6 +305,38 @@ def _lazy_exported_names(module: ast.Module) -> set[str]:
     return names
 
 
+def _lazy_submodule_names(module: ast.Module) -> set[str]:
+    """Return names registered through lazy-submodule declarations."""
+    names: set[str] = set()
+    for node in module.body:
+        if not isinstance(node, ast.Expr) or not isinstance(node.value, ast.Call):
+            continue
+        if not isinstance(node.value.func, ast.Name) or node.value.func.id not in {
+            "lazy_submodule",
+            "_lazy_submodule",
+        }:
+            continue
+        if not node.value.args and not node.value.keywords:
+            raise ReleaseCommitError(f"{node.value.func.id} requires at least one submodule name.")
+        for argument in node.value.args:
+            if not isinstance(argument, ast.Constant) or not isinstance(argument.value, str):
+                raise ReleaseCommitError(
+                    f"{node.value.func.id} positional arguments must be literal submodule names for preflight validation."
+                )
+            names.add(argument.value)
+        for keyword in node.value.keywords:
+            if (
+                keyword.arg is None
+                or not isinstance(keyword.value, ast.Constant)
+                or not isinstance(keyword.value.value, str)
+            ):
+                raise ReleaseCommitError(
+                    f"{node.value.func.id} keyword arguments must map names to literal module paths for preflight validation."
+                )
+            names.add(keyword.arg)
+    return names
+
+
 def _lazy_imported_names(module: ast.Module) -> set[str]:
     """Return names assigned to LazyImport proxies."""
     names: set[str] = set()
@@ -321,7 +353,12 @@ def _lazy_imported_names(module: ast.Module) -> set[str]:
 
 def _runtime_exported_names(module: ast.Module) -> set[str]:
     """Return public names made available by a package initializer."""
-    names = _imported_names(module) | _lazy_exported_names(module) | _lazy_imported_names(module)
+    names = (
+        _imported_names(module)
+        | _lazy_exported_names(module)
+        | _lazy_submodule_names(module)
+        | _lazy_imported_names(module)
+    )
     for getattr_node in (
         node for node in module.body if isinstance(node, ast.FunctionDef) and node.name == "__getattr__"
     ):
@@ -354,7 +391,11 @@ def _check_lazy_export_stubs() -> None:
         except (OSError, SyntaxError) as exc:
             raise ReleaseCommitError(f"Could not inspect {package_name} runtime/stub exports: {exc}") from exc
         runtime_exports = _runtime_exported_names(runtime_module)
-        lazy_exports = _lazy_exported_names(runtime_module) | _lazy_imported_names(runtime_module)
+        lazy_exports = (
+            _lazy_exported_names(runtime_module)
+            | _lazy_submodule_names(runtime_module)
+            | _lazy_imported_names(runtime_module)
+        )
         stub_exports = _imported_names(stub_module)
         missing_lazy_exports = lazy_exports - stub_exports
         stale_stub_exports = stub_exports - runtime_exports

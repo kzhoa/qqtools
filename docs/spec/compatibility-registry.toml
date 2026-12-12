@@ -1,4 +1,4 @@
-next_id = 36
+next_id = 37
 
 [[items]]
 id = "QQTOOLS-COMPAT-0029"
@@ -78,3 +78,17 @@ machine_status_command = "qexp status --json"
 recovery_command = "qexp doctor --fix"
 workload_continuity = true
 interruption_budget_seconds = 30.0
+
+[[items]]
+id = "QQTOOLS-COMPAT-0036"
+component = "torch.nn"
+kind = "public_api"
+status = "compatibility_active"
+summary = "Top-level forwarding shim at qqtools.nn (and qt.nn attribute access) warns with FutureWarning and re-exports from qqtools.torch.nn and qqtools.torch.qscatter until removal in 1.5.0."
+introduced_in = "1.4.4"
+legacy_removed_in = "1.5.0"
+transition_purged_in = "1.5.0"
+marker = "QQTOOLS-COMPAT-0036"
+owner = "torch"
+verification = ["tests/unit/torch/nn/test_nn_compat_imports.py"]
+extensions = []

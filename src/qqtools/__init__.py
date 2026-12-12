@@ -3,7 +3,7 @@
 import importlib
 import sys
 
-_lazy_exports: dict[str, tuple[str, str]] = {}
+_lazy_exports: dict[str, tuple[str, str | None]] = {}
 
 
 def lazy_export(module_name: str, *object_names: str) -> None:
@@ -14,6 +14,17 @@ def lazy_export(module_name: str, *object_names: str) -> None:
         if object_name in _lazy_exports:
             raise ValueError(f"lazy export {object_name!r} is already registered")
         _lazy_exports[object_name] = (module_name, object_name)
+
+
+def lazy_submodule(*names: str, **aliases: str) -> None:
+    if not names and not aliases:
+        raise ValueError("lazy_submodule requires at least one submodule name")
+
+    entries = [(name, f".{name}") for name in names] + list(aliases.items())
+    for export_name, module_name in entries:
+        if export_name in _lazy_exports:
+            raise ValueError(f"lazy export {export_name!r} is already registered")
+        _lazy_exports[export_name] = (module_name, None)
 
 
 # first-class instance
@@ -32,9 +43,7 @@ lazy_export(".torch.qdataset", "qData", "qDictDataloader", "qDictDataset", "qLmd
 lazy_export(".torch.nn.donothing", "Donothing")
 
 # first-class module
-nn = LazyImport("qqtools.torch.nn")
-qdist = LazyImport("qqtools.torch.qdist")
-data = LazyImport("qqtools.data")
+lazy_submodule("data", "o3", "plugins", qdist=".torch.qdist")
 
 # first-class function
 lazy_export(".qimport", "import_common")
@@ -89,16 +98,16 @@ from .utils.qattr import hasattr_safe, getmultiattr, is_override
 lazy_export(".config.fetch.gdown", "download_from_gdrive_sharelink")
 
 
-# plugins
 def __getattr__(name):
-    if name == "plugins":
-        return importlib.import_module(".plugins", __name__)
+    if name == "nn":  # QQTOOLS-COMPAT-0036
+        return importlib.import_module(".nn", __name__)
 
     try:
         module_name, object_name = _lazy_exports[name]
     except KeyError:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}") from None
 
-    value = getattr(importlib.import_module(module_name, __name__), object_name)
+    module = importlib.import_module(module_name, __name__)
+    value = module if object_name is None else getattr(module, object_name)
     setattr(sys.modules[__name__], name, value)
     return value

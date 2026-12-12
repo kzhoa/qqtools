@@ -239,3 +239,28 @@ def test_release_validation_requires_owner(monkeypatch, tmp_path):
 
     with pytest.raises((RuntimeError, ValueError, SystemExit)):
         check_release_commit.main(["validate", "--base-ref", base, "--head-ref", head, "--actor", "other"])
+
+
+def test_live_repository_lazy_export_stubs_are_in_sync():
+    check_release_commit._check_lazy_export_stubs()
+
+
+def test_lazy_submodule_declarations_are_validated_against_stubs(monkeypatch, tmp_path):
+    root, _base = _release_repo(tmp_path)
+    (root / "src/qqtools/__init__.py").write_text(
+        'lazy_submodule("o3", "plugins", qdist=".torch.qdist")\n',
+        encoding="utf-8",
+    )
+    (root / "src/qqtools/__init__.pyi").write_text(
+        "from . import o3 as o3\nfrom . import plugins as plugins\nfrom .torch import qdist as qdist\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(check_release_commit, "REPO_ROOT", root)
+    check_release_commit._check_lazy_export_stubs()
+
+    (root / "src/qqtools/__init__.pyi").write_text(
+        "from . import o3 as o3\nfrom . import plugins as plugins\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(check_release_commit.ReleaseCommitError, match="missing lazy exports: \\['qdist'\\]"):
+        check_release_commit._check_lazy_export_stubs()

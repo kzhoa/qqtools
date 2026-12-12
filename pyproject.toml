@@ -91,6 +91,12 @@ src = ["src"]
 select = ["E713", "E741", "E9", "F541", "F821", "F822", "F823", "F841", "I"]
 # E731 is a stylistic preference; assigned lambdas are allowed in this project.
 
+[tool.ruff.lint.per-file-ignores]
+# Angular momentum degree `l` is standard notation in O(3) spherical-harmonic math.
+"src/qqtools/o3/**/*.py" = ["E741"]
+"tests/unit/o3/**/*.py" = ["E741"]
+"perf/speed/qo3/**/*.py" = ["E741"]
+
 [tool.ruff.lint.isort]
 # Match the legacy isort project's first-party module grouping.
 known-first-party = ["qqtools", "tests", "scripts"]

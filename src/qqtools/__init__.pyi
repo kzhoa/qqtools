@@ -1,4 +1,5 @@
 from . import data as data
+from . import o3 as o3
 from . import plugins as plugins
 from .config.fetch.gdown import download_from_gdrive_sharelink as download_from_gdrive_sharelink
 from .config.qjson import load_json as load_json
@@ -23,7 +24,6 @@ from .qimport import LazyImport as LazyImport
 from .qimport import import_common as import_common
 from .qm.refe import calc_refe as calc_refe
 from .qtimer import Timer as Timer
-from .torch import nn as nn
 from .torch import qdist as qdist
 from .torch.nn.donothing import Donothing as Donothing
 from .torch.nn.donothing import donothing as donothing

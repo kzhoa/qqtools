@@ -1,0 +1,364 @@
+"""Pure PyTorch Clebsch-Gordan tensor product (``CGTP``) for channel-last tensors ``(..., M, C)``.
+
+Uses prepacked CG matrices, explicit static two-step ``torch.matmul`` contractions
+(zero 3-operand ``einsum``, zero ``opt_einsum``, zero FX ``CodeGenMixin``),
+fused output accumulation, and a single structured ``(num_paths, ...)`` internal weight parameter.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import Literal, Sequence
+
+import torch
+import torch.nn as nn
+
+from ..core.irreps import Irreps, coupling_paths
+from ..core.wigner import wigner_3j
+
+TPMode = Literal["uvu", "uuu", "uvw"]
+Weighting = Literal["learned", "external", "none"]
+
+
+@dataclass(frozen=True)
+class _CompiledPath:
+    i1: int
+    i2: int
+    i_out: int
+    d1: int
+    d2: int
+    d3: int
+    w3j_name: str
+    scale: float
+
+
+def _uniform_channels(irreps: Irreps, name: str) -> int:
+    if not irreps:
+        raise ValueError(f"{name} must contain at least one irrep block")
+    for b in irreps:
+        if b.mul == 0:
+            raise ValueError(f"{name} contains a zero-multiplicity block ({b}); remove empty blocks first")
+    muls = {b.mul for b in irreps}
+    if len(muls) > 1:
+        raise ValueError(
+            f"Channel-last CGTP requires uniform channel width across blocks in {name}, "
+            f"got multiplicities {sorted(muls)} from {irreps}"
+        )
+    return next(iter(muls))
+
+
+def _magnetic_slices(irreps: Irreps) -> tuple[slice, ...]:
+    out: list[slice] = []
+    offset = 0
+    for _, ir in irreps:
+        out.append(slice(offset, offset + ir.dim))
+        offset += ir.dim
+    return tuple(out)
+
+
+def _pack_cg(cg: torch.Tensor, mode: TPMode, c_in2: int, d1: int, d2: int, d3: int) -> torch.Tensor:
+    """Prepack CG tensor ``(d1, d2, d3)`` into the exact contiguous 2D matrix used by forward."""
+    if mode in ("uvu", "uvw") and c_in2 == 1:
+        return cg.permute(1, 2, 0).contiguous().view(d2, d3 * d1)
+    if mode == "uvw":
+        return cg.permute(2, 0, 1).contiguous().view(d3 * d1, d2)
+    # uuu, or uvu with c_in2 > 1
+    if d1 <= d2:
+        return cg.permute(0, 2, 1).contiguous().view(d1 * d3, d2)
+    return cg.permute(1, 2, 0).contiguous().view(d2 * d3, d1)
+
+
+def _contract_uuu(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    cg_pack: torch.Tensor,
+    d1: int,
+    d2: int,
+    d3: int,
+) -> torch.Tensor:
+    """Two-step matmul contraction ``sum_{i,j} a[..., i, u] * b[..., j, u] * cg[i, j, k] -> (..., k, u)``."""
+    if d1 <= d2:
+        b_cg = torch.matmul(cg_pack, b).unflatten(-2, (d1, d3))
+        return (a.unsqueeze(-2) * b_cg).sum(dim=-3)
+    a_cg = torch.matmul(cg_pack, a).unflatten(-2, (d2, d3))
+    return (b.unsqueeze(-2) * a_cg).sum(dim=-3)
+
+
+def _contract_c2_one(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    cg_pack: torch.Tensor,
+    d1: int,
+    d3: int,
+) -> torch.Tensor:
+    """Two-step matmul contraction for ``c_in2 == 1``: ``(..., d2) @ (d2, d3*d1) -> (..., d3, d1) @ (..., d1, c_in1)``."""
+    M = torch.matmul(b[..., 0], cg_pack).unflatten(-1, (d3, d1))
+    return torch.matmul(M, a)
+
+
+def _contract_uvw(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    cg_pack: torch.Tensor,
+    wp: torch.Tensor,
+    d1: int,
+    d3: int,
+) -> torch.Tensor:
+    """Two-step matmul contraction for general ``uvw`` (``c_in2 > 1``), directly in ``(k, u, v)`` order."""
+    # (d3*d1, d2) @ (..., d2, c_in2) -> (..., d3, d1, c_in2)
+    b_cg = torch.matmul(cg_pack, b).unflatten(-2, (d3, d1))
+    # (..., 1, c_in1, d1) @ (..., d3, d1, c_in2) -> (..., d3, c_in1, c_in2)
+    geom = torch.matmul(a.transpose(-1, -2).unsqueeze(-3), b_cg)
+    return torch.matmul(geom.flatten(-2), wp.flatten(-3, -2))
+
+
+class CGTP(nn.Module):
+    """SO(3)/O(3)-equivariant Clebsch-Gordan tensor product on channel-last tensors ``(..., M, C)``.
+
+    Input tensors have shape:
+    - ``x1``: ``(..., mdim_in1, c_in1)``
+    - ``x2``: ``(..., mdim_in2, c_in2)``
+    - output: ``(..., mdim_out, c_out)``
+
+    Note: for strict FP64 precision, construct directly with ``dtype=torch.float64`` rather than
+    constructing in FP32 and calling ``.double()`` afterward.
+
+    Parameters
+    ----------
+    irreps_in1, irreps_in2, irreps_out : Irreps or str
+        O(3) representations with uniform positive channel width per tensor.
+    mode : {"uvu", "uuu", "uvw"}, default="uvu"
+        Channel contraction pattern:
+        - ``"uvu"``: preserve ``c_in1`` (requires ``c_out == c_in1``), contract ``c_in2``.
+        - ``"uuu"``: elementwise channel pairing (requires ``c_in1 == c_in2 == c_out``).
+        - ``"uvw"``: fully connected mixing ``(c_in1, c_in2) -> c_out`` (requires weights).
+    weighting : {"learned", "external", "none"}, default="learned"
+        Weight ownership:
+        - ``"learned"``: module owns a single structured ``self.weight`` of shape ``(num_paths, *path_shape)``.
+        - ``"external"``: caller passes flat ``weight`` of shape ``(..., weight_numel)`` to ``forward``.
+        - ``"none"``: geometry-only unweighted contraction (``weight_numel == 0``).
+    paths : Sequence[tuple[int, int, int]] or None, default=None
+        Optional explicit subset of allowed ``(i1, i2, i_out)`` block index triples.
+        Defaults to all parity- and triangle-allowed paths from ``qo3.coupling_paths``.
+    path_normalization : bool, default=True
+        If ``True``, divides each path by ``sqrt(num_paths_to_i_out * fan_in)`` in addition to
+        the geometric ``sqrt(2 * l_out + 1)`` factor so unit-variance inputs yield unit-variance outputs.
+    """
+
+    def __init__(
+        self,
+        irreps_in1: Irreps | str,
+        irreps_in2: Irreps | str,
+        irreps_out: Irreps | str,
+        *,
+        mode: TPMode = "uvu",
+        weighting: Weighting = "learned",
+        paths: Sequence[tuple[int, int, int]] | None = None,
+        path_normalization: bool = True,
+        device: torch.device | str | None = None,
+        dtype: torch.dtype | None = None,
+    ):
+        super().__init__()
+        if mode not in ("uvu", "uuu", "uvw"):
+            raise ValueError(f"Unknown mode {mode!r}; expected 'uvu', 'uuu', or 'uvw'")
+        if weighting not in ("learned", "external", "none"):
+            raise ValueError(f"Unknown weighting mode {weighting!r}; expected 'learned', 'external', or 'none'")
+        if not isinstance(path_normalization, bool):
+            raise TypeError(f"path_normalization must be a bool, got {path_normalization!r}")
+
+        self.irreps_in1 = Irreps(irreps_in1)
+        self.irreps_in2 = Irreps(irreps_in2)
+        self.irreps_out = Irreps(irreps_out)
+        self.mode: TPMode = mode
+        self.weighting: Weighting = weighting
+        self.path_normalization = path_normalization
+
+        self.c_in1 = _uniform_channels(self.irreps_in1, "irreps_in1")
+        self.c_in2 = _uniform_channels(self.irreps_in2, "irreps_in2")
+        self.c_out = _uniform_channels(self.irreps_out, "irreps_out")
+
+        if self.mode == "uvu" and self.c_out != self.c_in1:
+            raise ValueError(f"mode='uvu' requires c_out == c_in1, got c_in1={self.c_in1}, c_out={self.c_out}")
+        if self.mode == "uuu" and not (self.c_in1 == self.c_in2 == self.c_out):
+            raise ValueError(
+                f"mode='uuu' requires c_in1 == c_in2 == c_out, got ({self.c_in1}, {self.c_in2}, {self.c_out})"
+            )
+        if self.mode == "uvw" and weighting == "none":
+            raise ValueError("mode='uvw' requires weighting ('learned' or 'external')")
+        if self.mode == "uvu" and weighting == "none" and self.c_in2 != 1:
+            raise ValueError(f"Unweighted mode='uvu' requires c_in2 == 1, got c_in2={self.c_in2}")
+
+        self._slices_in1 = _magnetic_slices(self.irreps_in1)
+        self._slices_in2 = _magnetic_slices(self.irreps_in2)
+        self._slices_out = _magnetic_slices(self.irreps_out)
+        self.mdim_in1 = sum(ir.dim for _, ir in self.irreps_in1)
+        self.mdim_in2 = sum(ir.dim for _, ir in self.irreps_in2)
+        self.mdim_out = sum(ir.dim for _, ir in self.irreps_out)
+
+        allowed = tuple(coupling_paths(self.irreps_in1, self.irreps_in2, self.irreps_out))
+        if paths is None:
+            raw_paths = allowed
+        else:
+            allowed_set = set(allowed)
+            raw_paths = tuple(tuple(p) for p in paths)
+            for p in raw_paths:
+                if p not in allowed_set:
+                    raise ValueError(f"Path {p} is not allowed by O(3) selection rules")
+        if not raw_paths:
+            raise ValueError(
+                f"No O(3)-allowed coupling paths exist for {self.irreps_in1} x {self.irreps_in2} -> {self.irreps_out}"
+            )
+
+        self.paths: tuple[tuple[int, int, int], ...] = raw_paths
+        self.num_paths = len(raw_paths)
+
+        has_weight = weighting != "none"
+        path_fan_in = {"uvw": self.c_in1 * self.c_in2, "uvu": self.c_in2, "uuu": 1}[self.mode]
+        count_per_out: dict[int, int] = {}
+        for _, _, k in raw_paths:
+            count_per_out[k] = count_per_out.get(k, 0) + 1
+
+        target_dtype = dtype or torch.get_default_dtype()
+        compiled: list[_CompiledPath] = []
+        registered: set[str] = set()
+
+        for i1, i2, i_out in raw_paths:
+            l1 = self.irreps_in1[i1].ir.l
+            l2 = self.irreps_in2[i2].ir.l
+            l3 = self.irreps_out[i_out].ir.l
+            d1, d2, d3 = 2 * l1 + 1, 2 * l2 + 1, 2 * l3 + 1
+            w3j_name = f"_w3j_{l1}_{l2}_{l3}"
+            if w3j_name not in registered:
+                with torch.inference_mode(False):
+                    cg = wigner_3j(l1, l2, l3, dtype=torch.float64, device="cpu")
+                    cg_packed = _pack_cg(cg, self.mode, self.c_in2, d1, d2, d3).to(dtype=target_dtype, device=device)
+                self.register_buffer(w3j_name, cg_packed, persistent=False)
+                registered.add(w3j_name)
+
+            alpha = math.sqrt(d3)
+            if path_normalization:
+                denom = count_per_out[i_out] * (path_fan_in if has_weight else 1)
+                alpha /= math.sqrt(denom)
+
+            compiled.append(
+                _CompiledPath(
+                    i1=i1,
+                    i2=i2,
+                    i_out=i_out,
+                    d1=d1,
+                    d2=d2,
+                    d3=d3,
+                    w3j_name=w3j_name,
+                    scale=alpha,
+                )
+            )
+
+        self._paths: tuple[_CompiledPath, ...] = tuple(compiled)
+
+        if has_weight:
+            self.path_shape: tuple[int, ...] = {
+                "uuu": (self.c_in1,),
+                "uvu": (self.c_in1, self.c_in2),
+                "uvw": (self.c_in1, self.c_in2, self.c_out),
+            }[self.mode]
+            self.weight_shape: tuple[int, ...] = (self.num_paths, *self.path_shape)
+            self.weight_numel = math.prod(self.weight_shape)
+        else:
+            self.path_shape = ()
+            self.weight_shape = ()
+            self.weight_numel = 0
+
+        if weighting == "learned":
+            self.weight = nn.Parameter(torch.empty(self.weight_shape, device=device, dtype=target_dtype))
+            self.reset_parameters()
+        else:
+            self.register_parameter("weight", None)
+
+    def reset_parameters(self) -> None:
+        if self.weight is not None:
+            nn.init.normal_(self.weight)
+
+    def _resolve_weight(self, weight: torch.Tensor | None) -> torch.Tensor | None:
+        if self.weighting == "external":
+            if weight is None:
+                raise ValueError("weight tensor must be provided when weighting='external'")
+            if weight.ndim == 0 or weight.shape[-1] != self.weight_numel:
+                raise ValueError(f"Expected weight shape (..., {self.weight_numel}), got {tuple(weight.shape)}")
+            return weight.unflatten(-1, self.weight_shape)
+        if weight is not None:
+            raise ValueError(f"Cannot pass external weight when weighting={self.weighting!r}")
+        return self.weight
+
+    def forward(
+        self,
+        x1: torch.Tensor,
+        x2: torch.Tensor,
+        weight: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if x1.ndim < 2 or x1.shape[-2] != self.mdim_in1 or x1.shape[-1] != self.c_in1:
+            raise ValueError(f"Expected x1 shape (..., {self.mdim_in1}, {self.c_in1}), got {tuple(x1.shape)}")
+        if x2.ndim < 2 or x2.shape[-2] != self.mdim_in2 or x2.shape[-1] != self.c_in2:
+            raise ValueError(f"Expected x2 shape (..., {self.mdim_in2}, {self.c_in2}), got {tuple(x2.shape)}")
+
+        w_struct = self._resolve_weight(weight)
+        lead = torch.broadcast_shapes(x1.shape[:-2], x2.shape[:-2])
+        if w_struct is not None:
+            w_rank = len(self.weight_shape)
+            lead = torch.broadcast_shapes(lead, w_struct.shape[:-w_rank])
+            path_weights = w_struct.unbind(dim=-w_rank)
+        else:
+            path_weights = None
+
+        x1_b = x1.expand(*lead, self.mdim_in1, self.c_in1)
+        x2_b = x2.expand(*lead, self.mdim_in2, self.c_in2)
+
+        in1_blocks = [x1_b[..., sl, :] for sl in self._slices_in1]
+        in2_blocks = [x2_b[..., sl, :] for sl in self._slices_in2]
+        accum: list[torch.Tensor | None] = [None] * len(self.irreps_out)
+
+        for idx, p in enumerate(self._paths):
+            a = in1_blocks[p.i1]
+            b = in2_blocks[p.i2]
+            cg_pack = getattr(self, p.w3j_name).to(dtype=a.dtype)
+            wp = path_weights[idx] if path_weights is not None else None
+
+            if self.mode == "uvu":
+                if self.c_in2 == 1:
+                    val = _contract_c2_one(a, b, cg_pack, p.d1, p.d3)
+                    if wp is not None:
+                        val = val * wp[..., :, 0].unsqueeze(-2)
+                else:
+                    assert wp is not None
+                    b_proj = torch.matmul(b, wp.transpose(-1, -2))
+                    val = _contract_uuu(a, b_proj, cg_pack, p.d1, p.d2, p.d3)
+            elif self.mode == "uvw":
+                assert wp is not None
+                if self.c_in2 == 1:
+                    geom = _contract_c2_one(a, b, cg_pack, p.d1, p.d3)
+                    val = torch.matmul(geom, wp[..., :, 0, :])
+                else:
+                    val = _contract_uvw(a, b, cg_pack, wp, p.d1, p.d3)
+            else:  # uuu
+                val = _contract_uuu(a, b, cg_pack, p.d1, p.d2, p.d3)
+                if wp is not None:
+                    val = val * wp.unsqueeze(-2)
+
+            prev = accum[p.i_out]
+            accum[p.i_out] = val * p.scale if prev is None else torch.add(prev, val, alpha=p.scale)
+
+        out_blocks = [
+            x1.new_zeros((*lead, ir_out.dim, self.c_out)) if val is None else val
+            for val, (_, ir_out) in zip(accum, self.irreps_out)
+        ]
+        return torch.cat(out_blocks, dim=-2)
+
+    def extra_repr(self) -> str:
+        return (
+            f"{self.irreps_in1} x {self.irreps_in2} -> {self.irreps_out}, "
+            f"mode={self.mode!r}, weighting={self.weighting!r}, "
+            f"paths={self.num_paths}, weight_shape={self.weight_shape}"
+        )
+
+
+__all__ = ["CGTP"]

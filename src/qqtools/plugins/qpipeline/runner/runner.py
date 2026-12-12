@@ -18,6 +18,7 @@ from torch.profiler import ProfilerActivity, profile
 from torch.utils.data import DataLoader
 
 import qqtools as qt
+from qqtools.torch.nn import DoNothing
 
 from ..entry_utils.optimizer import prepare_optimizer
 from ..entry_utils.qema import qEMA
@@ -642,7 +643,7 @@ def train_runner(
         if not scheduler_name:
             logger.info("[Scheduler] Learning rate scheduler is disabled")
             effective_scheduler = qWarmupScheduler(
-                optimizer=optimizer, warmup_steps=0, warmup_factor=1.0, main_scheduler=qt.nn.DoNothing()
+                optimizer=optimizer, warmup_steps=0, warmup_factor=1.0, main_scheduler=DoNothing()
             )
         else:
             effective_scheduler = prepare_scheduler(args, optimizer)
