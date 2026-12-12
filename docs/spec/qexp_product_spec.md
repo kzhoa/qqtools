@@ -2418,6 +2418,36 @@ qexp records:
 Training logs, metrics, checkpoints, and scientific artifacts remain owned by the training
 stack.
 
+### 15.7 Machine-Local Scheduling Boundary
+
+Every scheduling decision made by a machine agent must satisfy the following locality boundary:
+
+> A machine agent must be able to make and explain the decision from bounded local observations
+> and authoritative Project facts alone, without predicting future execution or coordinating a
+> global dispatch plan.
+
+This establishes a strict division of responsibility:
+
+- **`qexp` owns local execution mechanics:** eligibility, ordering, admission, exclusive claims,
+  and honest observation of authoritative facts, machine capacity, and observation freshness.
+- **The operator (or external orchestration) owns macro campaign optimization:** wall-clock ETA
+  estimation, multi-machine timing, deciding which experiment matters most next, and adjusting
+  explicit Task or Group controls.
+
+Under this boundary, qexp scheduling must not introduce:
+
+- implicit global scheduling or cross-machine dispatch planning
+- distributed capacity withholding (multiple machines simultaneously draining or holding GPUs
+  for one shared Task that only one machine can claim)
+- runtime-duration or ETA-driven dispatch heuristics
+- hidden scheduling state (such as invisible aging, skip counters, or restart-sensitive
+  preference rules)
+- preemption of running Attempts
+
+Any proposed scheduling capability that cannot be decided and explained locally under these
+constraints is outside the normal qexp model and requires an explicit product-level
+architectural exception.
+
 ## 16. CLI Surface
 
 The CLI surface is organized into Porcelain, Plumbing, and Admin tiers governed by
@@ -2845,6 +2875,7 @@ validation-failed and admission-blocked states retain precedence and next action
 - automatic failover after ambiguous machine loss
 - arbitrary workflow DAGs
 - Slurm-style partitions, priorities, quotas, reservations, or preemption
+- global multi-machine dispatch planning, distributed capacity withholding, or macro campaign optimization
 - mandatory cross-server log streaming
 - hostile multi-tenant authorization and isolation
 - backward compatibility or migration for Batch-era `.qexp` data
