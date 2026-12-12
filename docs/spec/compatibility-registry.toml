@@ -1,4 +1,4 @@
-next_id = 35
+next_id = 36
 
 [[items]]
 id = "QQTOOLS-COMPAT-0029"
@@ -51,3 +51,30 @@ marker = "QQTOOLS-COMPAT-0034"
 owner = "torch"
 verification = ["tests/unit/torch/qdataset/test_qsubview.py"]
 extensions = []
+
+[[items]]
+id = "QQTOOLS-COMPAT-0035"
+component = "qexp.inventory-v1-migration"
+kind = "cli_and_local_state"
+status = "legacy_removed"
+summary = "Automatic L1 machine-local inventory v1 to v2 migration for provably equivalent entries during agent start, restart, and run, with private byte-exact backup and read-only status/doctor diagnosis (plus guarded doctor --fix for enablement mirror divergence)."
+introduced_in = "1.4.0"
+legacy_removed_in = "1.4.3"
+transition_purged_in = "1.5.0"
+marker = "QQTOOLS-COMPAT-0035"
+owner = "qexp"
+verification = [
+    "tests/unit/qexp/test_inventory_v1_migration.py",
+    "tests/integration/qexp/test_inventory_v1_to_v2_migration.py",
+]
+extensions = []
+normal_level = "L1"
+recovery_level = "L2"
+source_versions = ["1.4.0", "1.4.1", "1.4.2", "1.4.3"]
+target_version = "1.4.4"
+mixed_version_range = ["1.4.0-1.4.4 across machines sharing a format-7 Project"]
+normal_commands = ["python -m pip install --upgrade qqtools", "qexp agent restart"]
+machine_status_command = "qexp status --json"
+recovery_command = "qexp doctor --fix"
+workload_continuity = true
+interruption_budget_seconds = 30.0

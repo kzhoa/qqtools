@@ -15,12 +15,25 @@ from .output import CliOutput, OutputKind
 
 
 def machine_issue_command(
-    runtime: MachineRuntime, code: str, guard: str | None, *, repair_available: bool = False
+    runtime: MachineRuntime,
+    code: str,
+    guard: str | None,
+    *,
+    repair_available: bool = False,
+    issue: dict | None = None,
+    agent_state: str | None = None,
 ) -> str | None:
     if code == "uninitialized":
         return None
     if code == "identity_unavailable":
         return lifecycle_command(runtime, "admin", "check", "--identity", expect_machine=guard)
+    if code == "unsupported_version" and isinstance(issue, dict) and issue.get("record") == "inventory":
+        if issue.get("migration_eligible") is True:
+            action = "start" if agent_state == "stopped" else "restart"
+            return lifecycle_command(runtime, "agent", action, expect_machine=guard)
+        if repair_available and issue.get("migration_status") == "repairable":
+            return lifecycle_command(runtime, "doctor", "--fix", expect_machine=guard)
+        return None
     if repair_available and code in {"recovery_blocked", "diagnostics_incomplete", "machine_fault"}:
         return lifecycle_command(runtime, "doctor", "--fix", expect_machine=guard)
     if code == "recovery_blocked":
@@ -38,14 +51,25 @@ def _next_action_with_prompt(runtime: MachineRuntime, report: dict, guard: str |
     if doctor and report.get("repair_available"):
         return lifecycle_command(runtime, "doctor", "--fix", expect_machine=guard), False
     if report["issues"]:
-        code = report["issues"][0]["code"]
+        first_issue = report["issues"][0]
+        code = first_issue["code"]
         if code in {"uninitialized", "identity_unavailable"}:
             return machine_issue_command(runtime, code, guard), False
         if not doctor:
             if report["scope"] == "project":
                 return lifecycle_command(runtime, "doctor", "-p", project["path"], expect_machine=guard), False
             return lifecycle_command(runtime, "doctor", expect_machine=guard), False
-        return machine_issue_command(runtime, code, guard), False
+        return (
+            machine_issue_command(
+                runtime,
+                code,
+                guard,
+                repair_available=bool(report.get("repair_available")),
+                issue=first_issue,
+                agent_state=report.get("agent"),
+            ),
+            False,
+        )
     explicit = report["scope"] == "project"
     target = project if explicit else report
     if target["intake"] == "inactive" and not target["requires_action"]:

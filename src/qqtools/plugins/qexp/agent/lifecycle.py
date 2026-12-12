@@ -389,10 +389,18 @@ def run_machine_agent_loop(
         raise MachineAgentStartBlockedError("machine agent activation is blocked by a pending machine replacement.")
     machine_runtime.ensure_layout(create_identity=False)
 
-    with machine_runtime.inventory_guard():
-        with machine_runtime.registry_guard():
-            machine_runtime.load_registry_uncached()
-            machine_runtime.registration.rollback_pending_locked()
+    with machine_runtime.agent_lifecycle_guard(blocking=(startup_sequence is None)) as lifecycle_acquired:
+        with machine_runtime.config_guard():
+            with machine_runtime.inventory_guard():
+                with machine_runtime.registry_guard():
+                    machine_runtime.load_registry_uncached()
+                    machine_runtime.registration.rollback_pending_locked()
+                    if lifecycle_acquired:
+                        from .inventory_migration import migrate_v1_inventory_locked
+
+                        outcome = migrate_v1_inventory_locked(machine_runtime)
+                        if outcome.status == "failed":
+                            raise MachineAgentStartError(outcome.error or "Local v1 inventory migration failed.")
     agent_config = load_agent_config(machine_runtime)
     instance_id = instance_id or uuid.uuid4().hex
     if effective_log_max_bytes is None:
@@ -1264,6 +1272,18 @@ def run_machine_agent_loop(
             raise MachineAgentStopError("machine agent cleanup failed in step(s): " + ", ".join(cleanup_failures))
 
 
+def _prepare_runtime_inventory_locked(machine_runtime: MachineRuntime) -> None:
+    """Convert an eligible local v1 inventory before spawning the agent."""
+    from .inventory_migration import migrate_v1_inventory_locked
+
+    with machine_runtime.config_guard():
+        with machine_runtime.inventory_guard():
+            with machine_runtime.registry_guard():
+                outcome = migrate_v1_inventory_locked(machine_runtime)
+    if outcome.status == "failed":
+        raise MachineAgentStartError(outcome.error or "Local v1 inventory migration failed.")
+
+
 def _start_machine_agent_locked(
     machine_runtime: MachineRuntime,
     *,
@@ -1278,6 +1298,7 @@ def _start_machine_agent_locked(
     status = get_machine_agent_status(machine_runtime, **status_options)
     if status["is_running"]:
         raise RuntimeError(f"machine agent is already running with pid {status['pid']}.")
+    _prepare_runtime_inventory_locked(machine_runtime)
     from .process import spawn_machine_agent_process
 
     return spawn_machine_agent_process(

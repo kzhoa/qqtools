@@ -148,9 +148,15 @@ def capture_readiness_snapshot(
     scope = {"project_scoped": True} if project_ids else {}
     try:
         with machine_runtime.agent_lifecycle_guard():
-            with machine_runtime.inventory_guard():
-                with machine_runtime.registry_guard():
-                    reconciliation = reconcile_live_bindings_locked(machine_runtime)
+            with machine_runtime.config_guard():
+                with machine_runtime.inventory_guard():
+                    with machine_runtime.registry_guard():
+                        from .inventory_migration import migrate_v1_inventory_locked
+
+                        migration = migrate_v1_inventory_locked(machine_runtime)
+                        if migration.status == "failed":
+                            raise RuntimeError(migration.error or "Local v1 inventory migration failed.")
+                        reconciliation = reconcile_live_bindings_locked(machine_runtime)
     except (OSError, RuntimeError, ValueError, KeyError, TypeError):
         return {
             "inventory_revision": None,
@@ -247,9 +253,15 @@ def evaluate_readiness(runtime: MachineRuntime | str | Path | None, snapshot: di
         }
     try:
         with machine_runtime.agent_lifecycle_guard():
-            with machine_runtime.inventory_guard():
-                with machine_runtime.registry_guard():
-                    reconciliation = reconcile_live_bindings_locked(machine_runtime)
+            with machine_runtime.config_guard():
+                with machine_runtime.inventory_guard():
+                    with machine_runtime.registry_guard():
+                        from .inventory_migration import migrate_v1_inventory_locked
+
+                        migration = migrate_v1_inventory_locked(machine_runtime)
+                        if migration.status == "failed":
+                            raise RuntimeError(migration.error or "Local v1 inventory migration failed.")
+                        reconciliation = reconcile_live_bindings_locked(machine_runtime)
     except (OSError, RuntimeError, ValueError, KeyError, TypeError):
         from .roster_issue import roster_issues
 

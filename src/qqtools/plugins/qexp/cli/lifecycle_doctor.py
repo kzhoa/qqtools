@@ -14,6 +14,7 @@ from ..agent.drain_inspection import inspect_local_drain
 from ..agent.identity import load_identity_record
 from ..agent.intake import _assess_machine_with_roster, assess_machine, match_project
 from ..agent.inventory import BindingIndex, InventoryReconciliation, ProjectInventoryEntry, observe_live_bindings
+from ..agent.inventory_migration import inspect_v1_inventory_migration, migrate_v1_inventory_locked
 from ..agent.project_recovery import RecoveryMutationBlocked, RecoveryOperationalError, assert_binding_mutation_allowed
 from ..agent.setup import _load_project_identity
 from ..layout import load_root_config
@@ -502,11 +503,28 @@ def _repair(
 
 
 def _machine_preview(runtime: MachineRuntime, report: dict) -> dict | None:
-    if (
-        not report["roster_known"]
-        or report["agent"] != "running"
-        or any(i["code"] == "pending_transaction" for i in report["issues"])
-    ):
+    if not report["roster_known"]:
+        # QQTOOLS-COMPAT-0035: Offer guarded interactive recovery only when v1
+        # inventory is blocked solely by enablement mirror divergence.
+        if any(i.get("record") == "inventory" and i.get("code") == "unsupported_version" for i in report["issues"]):
+            plan = inspect_v1_inventory_migration(runtime)
+            if plan.status == "enablement_mismatch" and plan.repairable_enablement_mismatch:
+                return {
+                    "kind": "inventory_v1_to_v2_enablement_repair",
+                    "machine": plan.agent_name,
+                    "runtime_root": str(runtime.root),
+                    "runtime_id": plan.runtime_id,
+                    "source_version": 1,
+                    "target_version": 2,
+                    "source_revision": plan.source_revision,
+                    "target_revision": plan.target_revision,
+                    "source_sha256": plan.source_sha256,
+                    "backup_path": str(plan.backup_path),
+                    "affected_entries": [dict(item) for item in plan.enablement_mismatches],
+                    "total_entries": len(plan.source_entries),
+                }
+        return None
+    if report["agent"] != "running" or any(i["code"] == "pending_transaction" for i in report["issues"]):
         return None
     summary = report["details"]["scheduler"]
     if not summary.get("active_count") or type(summary.get("snapshot_revision")) is not int:
@@ -520,6 +538,61 @@ def _machine_preview(runtime: MachineRuntime, report: dict) -> dict | None:
 def _machine_repair(args: argparse.Namespace, runtime: MachineRuntime, report: dict, preview: dict) -> dict:
     if not _is_interactive_repair(args):
         return {"status": "confirmation_required"}
+    if preview.get("kind") == "inventory_v1_to_v2_enablement_repair":
+        target = encode_display_text(f"{preview['machine']} · {runtime.root}")
+        entries = preview["affected_entries"]
+        affected_lines = [
+            f"  - {encode_display_text(item['project_id'])}: "
+            f"inventory enabled={item['inventory_enabled']} -> registry enabled={item['effective_enabled']}"
+            for item in entries[:5]
+        ]
+        if len(entries) > 5:
+            affected_lines.append(f"  - and {len(entries) - 5} more entries")
+        print(
+            f"MACHINE-WIDE REPAIR\n"
+            f"Repair target: Machine {target}\n"
+            f"Scope: machine-wide (all {preview['total_entries']} inventory entries; {len(entries)} enablement mirror(s) updated)\n"
+            f"Operation: Migrate v1 inventory to v2 (revision {preview['source_revision']} -> {preview['target_revision']}) "
+            f"using authoritative registry enablement.\n"
+            f"Backup: {encode_display_text(preview['backup_path'])}\n" + "\n".join(affected_lines),
+            file=sys.stderr,
+        )
+        if not ask_yes_no("Confirm machine-wide inventory v1 -> v2 enablement repair? [y/N] ", default_yes=False):
+            return {"status": "declined"}
+        with runtime.agent_lifecycle_guard():
+            with runtime.config_guard():
+                with runtime.inventory_guard():
+                    with runtime.registry_guard():
+                        current_plan = inspect_v1_inventory_migration(runtime)
+                        if (
+                            current_plan.status != "enablement_mismatch"
+                            or current_plan.source_sha256 != preview["source_sha256"]
+                            or current_plan.runtime_id != preview["runtime_id"]
+                            or current_plan.agent_name != preview["machine"]
+                            or [dict(item) for item in current_plan.enablement_mismatches]
+                            != preview["affected_entries"]
+                        ):
+                            return {"status": "failed", "reason": "The repair plan changed. No repair attempted."}
+                        outcome = migrate_v1_inventory_locked(
+                            runtime,
+                            repair_enablement_mismatch=True,
+                            expected_source_sha256=preview["source_sha256"],
+                        )
+        report.update(assess_machine(runtime))
+        if outcome.status == "migrated":
+            return {
+                "status": "applied",
+                "inventory_converted": True,
+                "intake_verified": report["intake"] == "ready",
+                "inventory_revision": outcome.inventory_revision,
+                "backup_path": str(outcome.backup_path),
+            }
+        return {
+            "status": "failed",
+            "inventory_converted": False,
+            "intake_verified": False,
+            "reason": outcome.error or "Inventory migration repair failed.",
+        }
     target = encode_display_text(f"{report['machine']} · {runtime.root}")
     affected_paths = [encode_display_text(p["path"]) for p in report["projects"][:5]]
     extra = len(report["projects"]) - len(affected_paths)
@@ -569,9 +642,25 @@ def _machine_doctor(
     )
     for issue in report["issues"]:
         if issue.get("record") == "inventory":
-            issue["impact"] = (
-                "Cannot verify enabled projects or safely change registrations. Dispatch from existing bindings may continue."
-            )
+            if issue.get("migration_status") == "eligible":
+                issue["impact"] = (
+                    "Local inventory is v1; intake verification is blocked until converted to v2. "
+                    "Restarting or starting the agent will automatically migrate it."
+                )
+            elif issue.get("migration_status") == "repairable":
+                issue["impact"] = (
+                    "Local inventory is v1 with enablement divergence against the registry; "
+                    "intake verification is blocked until repaired with doctor --fix."
+                )
+            elif issue.get("migration_status") == "blocked":
+                issue["impact"] = (
+                    "Local inventory cannot be migrated automatically; intake verification is blocked "
+                    "and restarting will not convert it."
+                )
+            else:
+                issue["impact"] = (
+                    "Cannot verify enabled projects or safely change registrations. Dispatch from existing bindings may continue."
+                )
         elif issue.get("record") == "registry":
             issue["impact"] = "New tasks may remain queued and completion reports may be delayed. Do not resubmit."
     blocked = (
@@ -606,6 +695,8 @@ def _append_machine_issues(
                     issue["code"],
                     expect_machine,
                     repair_available=repair_available,
+                    issue=issue,
+                    agent_state=machine.get("agent"),
                 ),
                 path=issue.get("path"),
             )
