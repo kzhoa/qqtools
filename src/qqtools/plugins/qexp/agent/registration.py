@@ -46,7 +46,14 @@ from ..runtime.registration_authority import (
 from ..runtime.registration_protocol import TARGET_REGISTRATION_VERSION, assert_name_unreserved, has_recovery_protocol
 from ..runtime.responsibility_store import DurableIO
 from ..runtime.store import atomic_replace, read_json
-from .bindings import RECOVERY_REGISTRY_VERSION, REGISTRY_VERSION, MachineRegistryError, ProjectBinding, decode_registry
+from .bindings import (
+    RECOVERY_REGISTRY_VERSION,
+    REGISTRY_VERSION,
+    MachineRegistryError,
+    ProjectBinding,
+    decode_registry,
+    read_registry_uncached,
+)
 
 
 def _is_path_present(path: Path) -> bool:
@@ -192,38 +199,7 @@ class MachineRegistration:
 
     def load_registry_uncached(self) -> tuple[int, list[ProjectBinding]]:
         """Read and validate the physical registry without consulting process cache."""
-        path = self.paths["registry"]
-        while True:
-            try:
-                metadata = path.lstat()
-            except FileNotFoundError:
-                if self.paths["inventory"].exists():
-                    raise MachineRegistryError("machine registry is missing.")
-                return 0, []
-            if not stat.S_ISREG(metadata.st_mode):
-                raise MachineRegistryError("machine registry must be a regular non-symlink file.")
-            witness = (
-                metadata.st_dev,
-                metadata.st_ino,
-                metadata.st_size,
-                metadata.st_mtime_ns,
-                metadata.st_ctime_ns,
-            )
-            revision, parsed = self._read_registry_record(path)
-            try:
-                after = path.lstat()
-            except FileNotFoundError:
-                continue
-            after_witness = (
-                after.st_dev,
-                after.st_ino,
-                after.st_size,
-                after.st_mtime_ns,
-                after.st_ctime_ns,
-            )
-            if not stat.S_ISREG(after.st_mode) or after_witness != witness:
-                continue
-            return revision, list(parsed)
+        return read_registry_uncached(self.paths["registry"], self.paths["inventory"])
 
     def save_registry_locked(
         self,

@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import stat
 from dataclasses import InitVar, dataclass, field, replace
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
-from ..config_types import RootConfig
-from ..layout import load_machine_record, load_root_config
+from ..runtime.store import read_json
+
+if TYPE_CHECKING:
+    from ..config_types import RootConfig
 
 REGISTRY_VERSION = 2
 RECOVERY_REGISTRY_VERSION = 3
@@ -142,6 +145,8 @@ class ProjectBinding:
         )
 
     def root_config(self, *, require_initialized: bool = True) -> RootConfig:
+        from ..layout import load_machine_record, load_root_config
+
         cfg = load_root_config(self.shared_root, self.machine_name, require_initialized=require_initialized)
         record = load_machine_record(cfg) or {}
         machine = record.get("machine")
@@ -173,3 +178,42 @@ def decode_registry(value: dict[str, Any]) -> tuple[int, tuple[ProjectBinding, .
     except (TypeError, ValueError) as exc:
         raise MachineRegistryError("machine registry contains a malformed project binding.") from exc
     return revision, parsed
+
+
+def read_registry_uncached(registry_path: Path, inventory_path: Path) -> tuple[int, list[ProjectBinding]]:
+    """Read and validate the physical registry without consulting process cache."""
+    while True:
+        try:
+            metadata = registry_path.lstat()
+        except FileNotFoundError:
+            if inventory_path.exists():
+                raise MachineRegistryError("machine registry is missing.")
+            return 0, []
+        if not stat.S_ISREG(metadata.st_mode):
+            raise MachineRegistryError("machine registry must be a regular non-symlink file.")
+        witness = (
+            metadata.st_dev,
+            metadata.st_ino,
+            metadata.st_size,
+            metadata.st_mtime_ns,
+            metadata.st_ctime_ns,
+        )
+        try:
+            value = read_json(registry_path)
+        except (ValueError, RecursionError) as exc:
+            raise MachineRegistryError(f"machine registry is unreadable at {registry_path}: {exc}") from exc
+        revision, parsed = decode_registry(value)
+        try:
+            after = registry_path.lstat()
+        except FileNotFoundError:
+            continue
+        after_witness = (
+            after.st_dev,
+            after.st_ino,
+            after.st_size,
+            after.st_mtime_ns,
+            after.st_ctime_ns,
+        )
+        if not stat.S_ISREG(after.st_mode) or after_witness != witness:
+            continue
+        return revision, list(parsed)

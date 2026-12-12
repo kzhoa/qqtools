@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import os
-import re
-import shlex
 import stat
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
@@ -14,60 +12,35 @@ from typing import Any
 
 from ..runtime.locks import exclusive
 from ..runtime.store import atomic_replace, read_json_limited, require_json_size
-from .context import MachineRuntime, _effective_runtime_id
-from .helpers import _MAX_REPAIR_STATUS_BYTES, _REPAIR_IDENTITY_FILE, _pid_start_time_ticks, _status_file_witness
-from .identity import decode_identity_record
+from .context import MachineRuntime
+from .helpers import _MAX_REPAIR_STATUS_BYTES, _REPAIR_IDENTITY_FILE, _status_file_witness
+from .intake_evidence import (
+    _COUNT_FIELDS,
+    _MAX_REPORT_BYTES,
+    _READ_ERRORS,
+    _REASON_CODE,
+    _RECOVERY_STATES,
+    _REPORT_NAME,
+    _ActiveIdentity,
+    _is_count,
+    _is_utc_timestamp,
+    _machine_command,
+    _pid_start_time_ticks,
+    _read_bounded_json,
+    _report,
+    _report_is_valid,
+    _scope,
+    _verify_live_agent_status,
+    diagnostics_repair_command,
+    read_scheduler_recovery,
+)
 from .scheduler_diagnostics import SchedulerDiagnosticStore
-
-_REPORT_NAME = "scheduler-recovery.json"
-_MAX_REPORT_BYTES = 4096
-_RECOVERY_STATES = {"pending", "progressing", "awaiting_observation", "blocked", "idle"}
-_COUNT_FIELDS = ("eligible", "deferred", "retained_current", "retained_uncertain")
-_REASON_CODE = re.compile(r"[a-z][a-z0-9_]{0,63}")
-_READ_ERRORS = (OSError, RuntimeError, ValueError, TypeError)
-_ActiveIdentity = tuple[int, str, int]
-
-
-def diagnostics_repair_command(runtime: MachineRuntime, *, apply: bool = False) -> str:
-    """Build a copyable repair command tied to this MachineRuntime."""
-    return _machine_command(runtime, ["agent", "diagnostics", "repair", "--apply" if apply else "--dry-run"])
-
-
-def _machine_command(runtime: MachineRuntime, command: list[str]) -> str:
-    root = str(runtime.root)
-    if root.isprintable():
-        return shlex.join(["qexp", "--machine-runtime-root", root, *command])
-
-    # The suffix keeps command substitution from stripping trailing newlines.
-    encoded_root = "".join(f"\\0{byte:03o}" for byte in os.fsencode(root))
-    return (
-        f"(qexp_runtime_root=$(printf '%b' '{encoded_root}_'); "
-        f'qexp --machine-runtime-root "${{qexp_runtime_root%_}}" {shlex.join(command)})'
-    )
-
-
-def _scope(runtime: MachineRuntime) -> dict[str, Any]:
-    return {"schema_version": 1, "scope": "machine_runtime", "machine_runtime_root": str(runtime.root)}
-
-
-def _read_bounded_json(path: Path) -> dict[str, Any]:
-    if not stat.S_ISREG(path.lstat().st_mode):
-        raise ValueError("expected a regular local JSON record")
-    return read_json_limited(path, max_bytes=_MAX_REPORT_BYTES, record_type="scheduler_recovery")
 
 
 def _verified_agent(runtime: MachineRuntime, runtime_id: str) -> _ActiveIdentity | None:
     try:
         if runtime.observe_instance_id() != runtime_id:
             return None
-        pid_path = runtime.paths["pid"]
-        if not stat.S_ISREG(pid_path.lstat().st_mode):
-            return None
-        with pid_path.open("rb") as handle:
-            pid_record = handle.read(32)
-        if len(pid_record) >= 32:
-            return None
-        pid = int(pid_record)
         status_path = runtime.paths["agent"] / "status.json"
         info = status_path.lstat()
         if not stat.S_ISREG(info.st_mode):
@@ -78,19 +51,7 @@ def _verified_agent(runtime: MachineRuntime, runtime_id: str) -> _ActiveIdentity
                 return None
         else:
             record = read_json_limited(status_path, max_bytes=_MAX_REPAIR_STATUS_BYTES, record_type="machine_agent")
-        status = record.get("machine_agent")
-        if not isinstance(status, dict) or status.get("state") != "active" or status.get("runtime_id") != runtime_id:
-            return None
-        instance_id = status.get("instance_id")
-        start_ticks = status.get("pid_start_time_ticks")
-        if (
-            status.get("pid") != pid
-            or not isinstance(instance_id, str)
-            or type(start_ticks) is not int
-            or _pid_start_time_ticks(pid) != start_ticks
-        ):
-            return None
-        return pid, instance_id, start_ticks
+        return _verify_live_agent_status(runtime.paths["pid"], record.get("machine_agent"), runtime_id)
     except _READ_ERRORS:
         return None
 
@@ -210,103 +171,6 @@ def repair_scheduler_diagnostics(
         "action": "diagnostics_repair",
         "apply_needed": apply_needed,
         "next_action": next_action,
-    }
-
-
-def _is_utc_timestamp(value: object) -> bool:
-    if not isinstance(value, str) or len(value) > 40 or not value.endswith("Z"):
-        return False
-    try:
-        timestamp = datetime.fromisoformat(value)
-    except ValueError:
-        return False
-    return timestamp.utcoffset() == timedelta(0)
-
-
-def _is_count(value: object) -> bool:
-    return type(value) is int and value >= 0
-
-
-def _report_is_valid(report: dict[str, Any]) -> bool:
-    state = report.get("state")
-    reason = report.get("reason")
-    return (
-        type(report.get("schema_version")) is int
-        and report["schema_version"] == 1
-        and isinstance(state, str)
-        and state in _RECOVERY_STATES
-        and (reason is None or (isinstance(reason, str) and _REASON_CODE.fullmatch(reason) is not None))
-        and _is_count(report.get("retired"))
-        and all(report.get(key) is None or _is_count(report[key]) for key in _COUNT_FIELDS)
-        and type(report.get("pending_transition")) is bool
-        and all(
-            report.get(key) is None or _is_utc_timestamp(report[key]) for key in ("last_progress_at", "next_check_at")
-        )
-        and (report.get("next_check_at") is None or state == "blocked")
-    )
-
-
-def _report(
-    *,
-    runtime_id: str | None,
-    instance_id: str | None,
-    state: str,
-    result: dict[str, Any] | None = None,
-    retired: int = 0,
-    last_progress_at: str | None = None,
-    next_check_at: str | None = None,
-) -> dict[str, Any]:
-    result = result or {}
-    return {
-        "schema_version": 1,
-        "runtime_id": runtime_id,
-        "agent_instance_id": instance_id,
-        "state": state,
-        "reason": result.get("reason"),
-        "retired": retired,
-        **{key: result.get(key) for key in _COUNT_FIELDS},
-        "pending_transition": bool(result.get("pending_transition")),
-        "last_progress_at": last_progress_at,
-        "next_check_at": next_check_at,
-    }
-
-
-def read_scheduler_recovery(
-    runtime: MachineRuntime,
-    *,
-    instance_id: str | None,
-    runtime_id: str | None = None,
-    read_json: Callable[[Path], dict | None] | None = None,
-) -> dict[str, Any]:
-    """Read bounded recovery evidence for the specified live agent instance."""
-    reader = _read_bounded_json if read_json is None else read_json
-    fallback = _report(runtime_id=runtime_id, instance_id=instance_id, state="pending" if instance_id else "idle")
-    report = fallback
-    if instance_id:
-        try:
-            resolved_runtime_id = runtime_id
-            if resolved_runtime_id is None:
-                raw_identity = reader(runtime.paths["identity"])
-                identity = decode_identity_record(raw_identity) if isinstance(raw_identity, dict) else None
-                if identity is not None:
-                    resolved_runtime_id = _effective_runtime_id(identity["instance_id"], identity.get("runtime_id"))
-            if resolved_runtime_id is not None:
-                fallback["runtime_id"] = resolved_runtime_id
-                raw = reader(runtime.paths["agent"] / _REPORT_NAME)
-                if (
-                    isinstance(raw, dict)
-                    and raw.keys() >= fallback.keys()
-                    and raw.get("runtime_id") == resolved_runtime_id
-                    and raw.get("agent_instance_id") == instance_id
-                    and _report_is_valid(raw)
-                ):
-                    report = {key: raw.get(key) for key in fallback}
-        except _READ_ERRORS:
-            pass
-    return {
-        **report,
-        **_scope(runtime),
-        "next_action": diagnostics_repair_command(runtime) if report["state"] == "blocked" else None,
     }
 
 

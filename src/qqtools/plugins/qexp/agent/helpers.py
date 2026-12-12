@@ -28,6 +28,7 @@ from ..runtime.store import atomic_replace, iter_json, read_json, read_json_limi
 from ..runtime.work_budget import diagnostic_increment, diagnostic_span
 from .config import load_agent_config
 from .context import MachineRuntime, ProjectBinding
+from .intake_evidence import _pid_start_time_ticks
 
 if TYPE_CHECKING:
     from ..executor import Executor
@@ -39,19 +40,6 @@ def _pid_alive(pid: int) -> bool:
     except OSError:
         return False
     return True
-
-
-def _pid_start_time_ticks(pid: int | None) -> int | None:
-    """Return Linux process start ticks, used to reject a reused PID."""
-    if not pid:
-        return None
-    try:
-        fields = (Path("/proc") / str(pid) / "stat").read_text(encoding="utf-8").rsplit(")", 1)[1].split()
-        if fields[0] == "Z":
-            return None
-        return int(fields[19])
-    except (FileNotFoundError, IndexError, OSError, ValueError):
-        return None
 
 
 def _read_pid(runtime: MachineRuntime) -> int | None:

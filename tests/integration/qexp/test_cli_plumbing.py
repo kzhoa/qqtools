@@ -193,7 +193,6 @@ def test_index_tree_prefix_candidates_and_retired_commands(
         ["top"],
         ["notifications", "show"],
         ["submit", "--", "true"],
-        ["status"],
         ["config", "show"],
         ["init", "--machine", "g1"],
         ["project", "binding"],

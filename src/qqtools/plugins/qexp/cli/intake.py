@@ -32,38 +32,38 @@ def machine_issue_command(
     return None
 
 
-def next_action(runtime: MachineRuntime, report: dict, guard: str | None) -> str | None:
+def _next_action_with_prompt(runtime: MachineRuntime, report: dict, guard: str | None) -> tuple[str | None, bool]:
     doctor = report["kind"] == "machine_doctor"
     project = report.get("project")
     if doctor and report.get("repair_available"):
-        return lifecycle_command(runtime, "doctor", "--fix", expect_machine=guard)
+        return lifecycle_command(runtime, "doctor", "--fix", expect_machine=guard), False
     if report["issues"]:
         code = report["issues"][0]["code"]
         if code in {"uninitialized", "identity_unavailable"}:
-            return machine_issue_command(runtime, code, guard)
+            return machine_issue_command(runtime, code, guard), False
         if not doctor:
             if report["scope"] == "project":
-                return lifecycle_command(runtime, "doctor", "-p", project["path"], expect_machine=guard)
-            return lifecycle_command(runtime, "doctor", expect_machine=guard)
-        return machine_issue_command(runtime, code, guard)
+                return lifecycle_command(runtime, "doctor", "-p", project["path"], expect_machine=guard), False
+            return lifecycle_command(runtime, "doctor", expect_machine=guard), False
+        return machine_issue_command(runtime, code, guard), False
     explicit = report["scope"] == "project"
     target = project if explicit else report
     if target["intake"] == "inactive" and not target["requires_action"]:
         if project and not project["enabled"]:
-            return lifecycle_command(runtime, "project", "enable", project["path"], expect_machine=guard)
-        return None
+            return lifecycle_command(runtime, "project", "enable", project["path"], expect_machine=guard), True
+        return None, False
     if report["agent"] == "stopped" and target["intake"] != "inactive":
-        return lifecycle_command(runtime, "agent", "start", expect_machine=guard)
+        return lifecycle_command(runtime, "agent", "start", expect_machine=guard), False
     if target["intake"] == "starting":
-        return None
+        return None, False
     if (
         target["intake"] == "unknown"
         and target["recovery"] in {"waiting", "retrying"}
         and not target["requires_action"]
     ):
         if doctor and report.get("repair", {}).get("status") == "applied":
-            return lifecycle_command(runtime, "status", expect_machine=guard)
-        return None
+            return lifecycle_command(runtime, "status", expect_machine=guard), False
+        return None, False
     if target["intake"] != "ready" or target["requires_action"]:
         failed = (
             project
@@ -75,13 +75,17 @@ def next_action(runtime: MachineRuntime, report: dict, guard: str | None) -> str
             or next((p for p in report["projects"] if p["requires_action"]), None)
         )
         if failed:
-            return lifecycle_command(runtime, "doctor", "-p", failed["path"], expect_machine=guard)
+            return lifecycle_command(runtime, "doctor", "-p", failed["path"], expect_machine=guard), False
         if doctor:
-            return lifecycle_command(runtime, "agent", "status", "--details", expect_machine=guard)
-        return lifecycle_command(runtime, "doctor", expect_machine=guard)
+            return lifecycle_command(runtime, "agent", "status", "--details", expect_machine=guard), False
+        return lifecycle_command(runtime, "doctor", expect_machine=guard), False
     if project and not project["enabled"]:
-        return lifecycle_command(runtime, "project", "enable", project["path"], expect_machine=guard)
-    return None
+        return lifecycle_command(runtime, "project", "enable", project["path"], expect_machine=guard), True
+    return None, False
+
+
+def next_action(runtime: MachineRuntime, report: dict, guard: str | None) -> str | None:
+    return _next_action_with_prompt(runtime, report, guard)[0]
 
 
 def dispatch_status(args: argparse.Namespace) -> CommandOutcome:
@@ -119,7 +123,11 @@ def dispatch_status(args: argparse.Namespace) -> CommandOutcome:
         project=project,
         check={"passed": passed, "reason": reason} if args.check else None,
     )
-    report["next_action"] = None if (args.check and passed) else next_action(runtime, report, args.expect_machine)
-    return CommandOutcome(
-        int(args.check and not passed), CliOutput(OutputKind.MACHINE_STATUS, report, {"details": args.details})
+    action, enable_prompt = (
+        (None, False) if (args.check and passed) else _next_action_with_prompt(runtime, report, args.expect_machine)
     )
+    report["next_action"] = action
+    presentation: dict[str, object] = {"details": args.details}
+    if enable_prompt:
+        presentation["next_action_label"] = "To accept tasks for this project"
+    return CommandOutcome(int(args.check and not passed), CliOutput(OutputKind.MACHINE_STATUS, report, presentation))

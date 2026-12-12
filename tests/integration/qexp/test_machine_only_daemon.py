@@ -274,7 +274,11 @@ def test_restart_cli_reports_only_fresh_observations_for_the_replaced_agent(tmp_
     assert main(prefix) == 0
     human = capsys.readouterr().out
     assert "restarted" in human.splitlines()[0].lower()
-    assert "stale project" in human and "old agent project" in human
+    assert "Checking project readiness: 1 of 3 ready. No action needed." in human
+    assert "Check machine readiness." in human
+    assert ["qexp", *prefix[:2], "status"] in [
+        shlex.split(line) for line in human.splitlines() if line.lstrip().startswith("qexp ")
+    ]
     assert "0/0" not in human
     assert "do not repeat" not in human.lower()
 

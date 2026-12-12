@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from ..agent.context import default_machine_runtime_root
+from ..agent.identity import default_machine_runtime_root
 from .output.primitives import format_action
 
 if TYPE_CHECKING:

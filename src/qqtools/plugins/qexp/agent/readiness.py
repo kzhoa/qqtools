@@ -6,64 +6,26 @@ import time
 from datetime import datetime, timezone
 from math import isfinite
 from pathlib import Path
-from stat import S_ISREG
 from typing import Any, Callable
 
 from ..layout import validate_root_contract
 from ..models import AGENT_MODE_DAEMON
-from ..runtime.store import read_json, read_json_limited
+from ..runtime.store import read_json
 from .config import load_agent_config
 from .context import MachineRuntime
 from .helpers import _active_machine_identity
+from .intake_evidence import DEFAULT_START_TIMEOUT_SECONDS, _observe_snapshot_receipt
 from .inventory import BindingIndex, InventoryReconciliation, ProjectInventoryEntry, reconcile_live_bindings_locked
-from .machine_snapshot_publication_health import observation_freshness, observation_timestamp
 
-DEFAULT_START_TIMEOUT_SECONDS = 30.0
 _PROJECT_STATUS_SAMPLE = 8
-_SNAPSHOT_RECEIPT_BYTES = 4096
 
 
 def _snapshot_observation_reason(
     path: Path, *, runtime_id: str, instance_id: str, generation: str, now: datetime
 ) -> str | None:
-    try:
-        if path.parent.is_symlink() or path.parent.parent.is_symlink() or not S_ISREG(path.lstat().st_mode):
-            return "snapshot_observation_unavailable"
-        receipt = read_json_limited(path, max_bytes=_SNAPSHOT_RECEIPT_BYTES, record_type="snapshot_observation").get(
-            "snapshot_observation"
-        )
-    except (OSError, ValueError, RecursionError):
-        return "snapshot_observation_unavailable"
-    if not isinstance(receipt, dict):
-        return "snapshot_observation_unavailable"
-    if (
-        receipt.get("runtime_id") != runtime_id
-        or receipt.get("agent_instance_id") != instance_id
-        or receipt.get("registration_generation") != generation
-    ):
-        return "snapshot_observation_identity_mismatch"
-    freshness = observation_freshness(
-        receipt.get("snapshot_at"), receipt.get("heartbeat_interval_seconds"), now=now, intervals=3
-    )
-    return {"unknown": "snapshot_observation_invalid", "stale": "snapshot_observation_expired"}.get(freshness)
-
-
-def _snapshot_observation_age_seconds(path: Path, *, now: datetime) -> int | None:
-    """Return non-negative age in seconds for a local snapshot observation receipt, or None."""
-    try:
-        if path.parent.is_symlink() or path.parent.parent.is_symlink() or not S_ISREG(path.lstat().st_mode):
-            return None
-        receipt = read_json_limited(path, max_bytes=_SNAPSHOT_RECEIPT_BYTES, record_type="snapshot_observation").get(
-            "snapshot_observation"
-        )
-        if not isinstance(receipt, dict):
-            return None
-        stamp = observation_timestamp(receipt.get("snapshot_at"))
-        if stamp is None or stamp > now:
-            return None
-        return max(0, int((now - stamp).total_seconds()))
-    except (OSError, ValueError, RecursionError, TypeError, OverflowError):
-        return None
+    return _observe_snapshot_receipt(
+        path, runtime_id=runtime_id, instance_id=instance_id, generation=generation, now=now
+    )[0]
 
 
 def machine_project_readiness(

@@ -1,4 +1,4 @@
-"""Diagnose one selected Project and offer guarded local lifecycle repairs."""
+"""Diagnose local machine or selected Project state and offer guarded lifecycle repairs."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from ..agent.context import MachineRuntime
 from ..agent.diagnostic_recovery import repair_scheduler_diagnostics
 from ..agent.drain_inspection import inspect_local_drain
 from ..agent.identity import load_identity_record
-from ..agent.intake import assess_machine, match_project
+from ..agent.intake import _assess_machine_with_roster, assess_machine, match_project
 from ..agent.inventory import BindingIndex, InventoryReconciliation, ProjectInventoryEntry, observe_live_bindings
 from ..agent.project_recovery import RecoveryMutationBlocked, RecoveryOperationalError, assert_binding_mutation_allowed
 from ..agent.setup import _load_project_identity
@@ -560,8 +560,6 @@ def _machine_doctor(
     from .output import CliOutput, OutputKind
 
     report.update(kind="machine_doctor", scope="machine")
-    report.pop("project", None)
-    report.pop("check", None)
     resolved_preview = _machine_preview(runtime, report) if preview is _UNSET else preview
     report["repair_available"] = bool(resolved_preview and not args.fix)
     report["repair"] = (
@@ -705,6 +703,11 @@ def _record_disabled_removal_guidance(
     )
 
 
+def _check_expected_project_machine(expected_machine: str | None, actual_machine: str | None) -> None:
+    if expected_machine and actual_machine is not None and actual_machine != expected_machine:
+        raise CliUsageError(f"Expected this Project's machine to be {expected_machine!r}, found {actual_machine!r}.")
+
+
 def dispatch_doctor(args: argparse.Namespace, *, invocation_cwd: Path | None) -> CommandOutcome:
     from .outcome import CommandOutcome
     from .output import CliOutput, OutputKind
@@ -715,7 +718,7 @@ def dispatch_doctor(args: argparse.Namespace, *, invocation_cwd: Path | None) ->
         raise CliUsageError("Pass a positional Project or --project, whichever is convenient.")
     try:
         runtime = MachineRuntime(args.machine_runtime_root)
-        machine = assess_machine(runtime)
+        machine, roster = _assess_machine_with_roster(runtime)
         if args.expect_machine and args.expect_machine != machine["machine"]:
             raise CliUsageError("The local machine does not match --expect-machine.")
         selector = args.path if args.path is not None else args.project
@@ -726,7 +729,9 @@ def dispatch_doctor(args: argparse.Namespace, *, invocation_cwd: Path | None) ->
             selector = current["path"]
         if not selector or (invocation_cwd is None and not Path(selector).is_absolute()):
             raise CliUsageError("Use an absolute registered Project path.")
-        roster, roster_error = _observe_roster(runtime)
+        roster_error = None
+        if roster is None:
+            roster, roster_error = _observe_roster(runtime)
         root, entry = _project_root(
             selector, entries=roster.entries if roster else (), cwd=invocation_cwd or Path("/"), validate_contract=False
         )
@@ -737,10 +742,7 @@ def dispatch_doctor(args: argparse.Namespace, *, invocation_cwd: Path | None) ->
 
     report, plan, binding = _inspect(runtime, root, entry, roster, expect_machine=args.expect_machine)
     project_findings = list(report["findings"])
-    if args.expect_machine and report["machine_name"] is not None and report["machine_name"] != args.expect_machine:
-        raise CliUsageError(
-            f"Expected this Project's machine to be {args.expect_machine!r}, found {report['machine_name']!r}."
-        )
+    _check_expected_project_machine(args.expect_machine, report["machine_name"])
     if roster_error and not machine["issues"]:
         report["findings"].append(
             _finding(
@@ -779,10 +781,7 @@ def dispatch_doctor(args: argparse.Namespace, *, invocation_cwd: Path | None) ->
     if roster and roster.converged and entry:
         local, conflict = BindingIndex(roster.bindings).match(entry)
         if local and not conflict:
-            if args.expect_machine and local.machine_name != args.expect_machine:
-                raise CliUsageError(
-                    f"Expected this Project's machine to be {args.expect_machine!r}, found {local.machine_name!r}."
-                )
+            _check_expected_project_machine(args.expect_machine, local.machine_name)
             if (
                 entry.enabled
                 and local.enabled

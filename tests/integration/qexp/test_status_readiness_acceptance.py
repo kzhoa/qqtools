@@ -839,6 +839,30 @@ def test_doctor_fix_multi_repair_choice_banner_y_scope_and_non_green_recheck(run
     assert "MACHINE-WIDE repair" in captured.err
     assert "Repair declined." in captured.out
 
+    # 2b. Interactive multi-repair choice: choose 1 (project repair), then decline execution (n) -> writes nothing
+    declined_writes: list[object] = []
+    declined_asked: list[str] = []
+
+    def decline_project_confirm(prompt: str, *, default_yes: bool = False) -> bool:
+        declined_asked.append(prompt)
+        return False
+
+    with monkeypatch.context() as decline_patch:
+        decline_patch.setattr(
+            "qqtools.plugins.qexp.cli.lifecycle_doctor.apply_up_plan",
+            lambda *a, **kw: declined_writes.append((a, kw)),
+        )
+        decline_patch.setattr("qqtools.plugins.qexp.cli.lifecycle_doctor.read_prompt", lambda *_a, **_kw: "1")
+        decline_patch.setattr("qqtools.plugins.qexp.cli.lifecycle_doctor.ask_yes_no", decline_project_confirm)
+        assert main(["--machine-runtime-root", str(runtime.root), "doctor", "--fix"]) == 1
+        declined_cap = capsys.readouterr()
+    assert declined_asked and "Repair target: Project" in declined_cap.err
+    assert "Scope: project" in declined_cap.err
+    assert "Repair declined." in declined_cap.out
+    assert not declined_writes
+    assert not runtime.load_registry()[1][0].enabled
+    assert store.active_view()["total"] == 1
+
     # 3. Choose 2 (machine-wide repair) with -y: MUST still ask confirmation & show MACHINE-WIDE REPAIR banner!
     asked: list[str] = []
     monkeypatch.setattr("qqtools.plugins.qexp.cli.lifecycle_doctor.read_prompt", lambda *_a, **_kw: "2")
@@ -1064,7 +1088,12 @@ def test_ux_polish_and_cold_start_import_boundary(runtime, tmp_path, monkeypatch
                 "bad = [m for m in ("
                 "'qqtools.plugins.qexp.cli.lifecycle_porcelain', "
                 "'qqtools.plugins.qexp.agent.lifecycle', "
-                "'qqtools.plugins.qexp.agent.setup') if m in sys.modules]; "
+                "'qqtools.plugins.qexp.agent.setup', "
+                "'qqtools.plugins.qexp.layout', "
+                "'qqtools.plugins.qexp.agent.diagnostic_recovery', "
+                "'qqtools.plugins.qexp.agent.readiness', "
+                "'qqtools.plugins.qexp.agent.helpers', "
+                "'qqtools.plugins.qexp.agent.registration') if m in sys.modules]; "
                 "assert not bad, bad"
             ),
         ],
@@ -1161,3 +1190,125 @@ def test_adoption_conflict_never_emits_contradictory_expect_machine_command(runt
     tokens = shlex.split(adopt["command"])
     parsed = parser.parse_args(tokens[1:])
     assert parsed.up_machine == "g1" and parsed.expect_machine == "g1" and parsed.adopt_existing is True
+
+
+def test_large_status_over_64kib_witness_and_restart_guards(runtime, tmp_path, monkeypatch, capsys):
+    from qqtools.plugins.qexp.agent import diagnostic_recovery
+    from qqtools.plugins.qexp.agent.helpers import (
+        _MAX_REPAIR_STATUS_BYTES,
+        _REPAIR_IDENTITY_FILE,
+        _publish_process_status,
+    )
+    from qqtools.plugins.qexp.agent.intake import _process
+
+    proj = tmp_path / "proj-large"
+    initialize_project(proj)
+    register_projects(runtime, [proj])
+    runtime_id, _ = _seed_running_agent(runtime, projects=[proj])
+    inv_rev, _ = load_inventory(runtime)
+    _, bindings = runtime.load_registry()
+    config_rev = load_agent_config(runtime).revision
+    pid = os.getpid()
+    ticks = _pid_start_time_ticks(pid)
+    assert ticks is not None
+
+    # (a) status.json > 64 KiB: qexp status still reports ready, and _verified_agent uses projection + witness.
+    padding = [{"project_id": f"pad-{i}", "reason": "x" * 128} for i in range(500)]
+    _seed_running_agent(runtime, projects=[proj], instance_id="inst-large")
+    _publish_process_status(
+        runtime,
+        instance_id="inst-large",
+        pid=pid,
+        start_ticks=ticks,
+        waiting_for_first_registration=False,
+        ready_scan_stalls=padding,
+        runtime_id=runtime_id,
+        configured_agent_mode="daemon",
+        observed_agent_mode="daemon",
+        policy_revision_requested=config_rev,
+        policy_revision_acknowledged=config_rev,
+        inventory_revision=inv_rev,
+        reconciled_project_ids=[b.project_id for b in bindings if b.enabled],
+        ready=True,
+    )
+    status_path = runtime.paths["agent"] / "status.json"
+    identity_path = status_path.with_name(_REPAIR_IDENTITY_FILE)
+    assert status_path.stat().st_size > _MAX_REPAIR_STATUS_BYTES
+    assert identity_path.is_file()
+
+    status_report = json.loads(_run(runtime, capsys, "status", "--json", code=0))
+    assert status_report["agent"] == "running"
+    assert status_report["intake"] == "ready"
+
+    bounded_reads: list[Path] = []
+    orig_bounded = diagnostic_recovery._read_bounded_json
+
+    def spy_bounded(path: Path):
+        bounded_reads.append(path)
+        return orig_bounded(path)
+
+    with monkeypatch.context() as m:
+        m.setattr(diagnostic_recovery, "_read_bounded_json", spy_bounded)
+        verified = diagnostic_recovery._verified_agent(runtime, runtime_id)
+    assert verified == (pid, "inst-large", ticks)
+    assert bounded_reads == [identity_path]
+
+    # (b) Stale identity projection (status_witness mismatch) -> _verified_agent rejects stale projection.
+    raw_large = json.loads(status_path.read_text(encoding="utf-8"))
+    raw_large["machine_agent"]["ready_scan_stalls"].append({"project_id": "pad-extra", "reason": "y" * 64})
+    atomic_replace(status_path, raw_large)
+    assert status_path.stat().st_size > _MAX_REPAIR_STATUS_BYTES
+    assert diagnostic_recovery._verified_agent(runtime, runtime_id) is None
+
+    # (c) Agent restart (pid or pid_start_time_ticks changed) -> both _process() and _verified_agent() reject stale identity.
+    _seed_running_agent(runtime, projects=[proj], instance_id="inst-restart")
+    runtime.paths["pid"].write_text(f"{pid + 99999}\n", encoding="utf-8")
+    assert _process(runtime, runtime_id) == ("unknown", {})
+    assert diagnostic_recovery._verified_agent(runtime, runtime_id) is None
+
+    runtime.paths["pid"].write_text(f"{pid}\n", encoding="utf-8")
+    status_payload = read_json(status_path)
+    status_payload["machine_agent"]["pid_start_time_ticks"] = ticks + 1
+    atomic_replace(status_path, status_payload)
+    assert _process(runtime, runtime_id) == ("unknown", {})
+    assert diagnostic_recovery._verified_agent(runtime, runtime_id) is None
+
+
+def test_f2_single_read_expired_receipt_and_doctor_roster_reuse(runtime, tmp_path, monkeypatch, capsys):
+    from qqtools.plugins.qexp.agent import intake_evidence
+    from qqtools.plugins.qexp.cli import lifecycle_doctor
+
+    proj = tmp_path / "proj-f2"
+    initialize_project(proj)
+    register_projects(runtime, [proj])
+    _seed_running_agent(
+        runtime,
+        projects=[proj],
+        snapshot_at="2020-01-01T00:00:00Z",
+        pid_age_seconds=DEFAULT_START_TIMEOUT_SECONDS + 10,
+    )
+
+    read_calls: list[Path] = []
+    orig_read_limited = intake_evidence.read_json_limited
+
+    def spy_read_limited(path: Path, **kwargs):
+        read_calls.append(path)
+        return orig_read_limited(path, **kwargs)
+
+    with monkeypatch.context() as m:
+        m.setattr(intake_evidence, "read_json_limited", spy_read_limited)
+        report = json.loads(_run(runtime, capsys, "status", "--json", code=0))
+    assert report["projects"][0]["observation_error"] == "snapshot_observation_expired"
+    assert isinstance(report["projects"][0]["observation_age_seconds"], int)
+    assert len(read_calls) == 1
+
+    # Project-scoped doctor reuses the converged roster observed by assess_machine().
+    _seed_running_agent(runtime, projects=[proj])
+    with monkeypatch.context() as m:
+        m.setattr(
+            lifecycle_doctor,
+            "_observe_roster",
+            lambda _rt: (_ for _ in ()).throw(AssertionError("_observe_roster should not be called")),
+        )
+        doc = json.loads(_run(runtime, capsys, "doctor", "-p", str(proj), "--json", code=0))
+    assert doc["kind"] == "project_doctor" and doc["status"] == "healthy"

@@ -1088,6 +1088,38 @@ class SchedulerDiagnosticStore:
                 continue
             yield path, record
 
+    def _collect_intake_faults_locked(
+        self,
+        summary: Mapping[str, Any],
+        metadata: Mapping[str, Any],
+        *,
+        has_pending: bool,
+    ) -> list[dict[str, Any]] | None:
+        if summary.get("status") != "available":
+            return None
+        if (
+            not summary["active_count"]
+            and not summary["active_findings"]
+            and summary.get("reason") != "recovery_pending"
+        ):
+            return []
+        if has_pending:
+            return None
+        try:
+            if metadata["snapshot_revision"] != summary["snapshot_revision"]:
+                return None
+            faults = []
+            count = 0
+            for _, record in self._active_records_locked(metadata):
+                if record is None or record["observation_revision"] > metadata["snapshot_revision"]:
+                    return None
+                count += 1
+                if record["severity"] == "fault":
+                    faults.append(record["identity"])
+            return faults if count == summary["active_count"] else None
+        except (OSError, RuntimeError, TypeError, ValueError, KeyError):
+            return None
+
     def intake_faults(self, summary: Mapping[str, Any]) -> list[dict[str, Any]] | None:
         """Return all fault identities, never treating a display sample as exhaustive."""
         if summary.get("status") != "available":
@@ -1103,17 +1135,7 @@ class SchedulerDiagnosticStore:
                 if not acquired or _has_pending_transition(self.paths["scheduler_diagnostics_pending"]):
                     return None
                 metadata = self._load_metadata()
-                if metadata["snapshot_revision"] != summary["snapshot_revision"]:
-                    return None
-                faults = []
-                count = 0
-                for _, record in self._active_records_locked(metadata):
-                    if record is None or record["observation_revision"] > metadata["snapshot_revision"]:
-                        return None
-                    count += 1
-                    if record["severity"] == "fault":
-                        faults.append(record["identity"])
-                return faults if count == summary["active_count"] else None
+                return self._collect_intake_faults_locked(summary, metadata, has_pending=False)
         except (OSError, RuntimeError, TypeError, ValueError, KeyError):
             return None
 
@@ -1348,6 +1370,96 @@ class SchedulerDiagnosticStore:
         except (OSError, RuntimeError, TypeError, ValueError):
             return _history_empty(self.runtime_root, project_id, reason="store_corrupt")
 
+    def _read_summary_bundle_locked(
+        self,
+        *,
+        project_id: str | None = None,
+        limit: int = MAX_SUMMARY_LIMIT,
+        read_json: Callable[[Path], dict[str, Any] | None] | None = None,
+    ) -> tuple[dict[str, Any], dict[str, Any], bool]:
+        summary_root = _read_summary_dependency(
+            self.paths["scheduler_diagnostics_summary"],
+            read_json=read_json,
+            record_type="scheduler_diagnostics_summary",
+        )
+        metadata_root = _read_summary_dependency(
+            self.paths["scheduler_diagnostics_metadata"],
+            read_json=read_json,
+            record_type="scheduler_diagnostics_metadata",
+        )
+        index_root = _read_summary_dependency(
+            self.paths["scheduler_diagnostics_history_index"],
+            read_json=read_json,
+            record_type="scheduler_diagnostics_history_index",
+        )
+        record = summary_root.get("diagnostics") if isinstance(summary_root, dict) else None
+        metadata = metadata_root.get("diagnostics")
+        index = index_root.get("diagnostics")
+        if not isinstance(record, dict) or not isinstance(metadata, dict) or not isinstance(index, dict):
+            raise _StoreReadError("store_corrupt")
+        if any(item.get("schema_version") != SCHEMA_VERSION for item in (record, metadata, index)):
+            raise _StoreReadError("store_unsupported_version")
+        if (
+            record.get("kind") != "summary"
+            or not _valid_summary(record)
+            or not _valid_metadata(metadata)
+            or not _valid_index(index)
+        ):
+            raise _StoreReadError("store_corrupt")
+        has_pending = _has_pending_transition(self.paths["scheduler_diagnostics_pending"])
+        if record.get("epoch") != metadata.get("epoch") or index.get("epoch") != metadata.get("epoch"):
+            raise _StoreReadError("store_corrupt")
+        if not has_pending and (
+            record.get("snapshot_revision") != metadata.get("snapshot_revision")
+            or record.get("active_count") != metadata.get("active_count")
+            or metadata.get("retained_min_sequence") != index.get("retained_min_sequence")
+            or metadata.get("retained_max_sequence") != index.get("retained_max_sequence")
+        ):
+            raise _StoreReadError("store_corrupt")
+
+        active_samples = record["active_samples"]
+        decision_samples = record["decision_samples"]
+        if project_id is not None:
+            active_samples = [item for item in active_samples if item.get("project_id") == project_id]
+            decision_samples = [
+                item for item in decision_samples if item.get("identity", {}).get("project_id") == project_id
+            ]
+            active_count = record["project_active_counts"].get(project_id, 0)
+        else:
+            active_count = record["active_count"]
+        active_samples = sorted(active_samples, key=_summary_active_sort_key)
+        decision_samples = sorted(decision_samples, key=_summary_decision_sort_key)
+        summary = {
+            "schema_version": SCHEMA_VERSION,
+            "status": "available",
+            "coverage": "incomplete" if has_pending else record["coverage"],
+            "observed_at": record["observed_at"],
+            "producer_coverage_complete": record.get("producer_coverage_complete"),
+            "last_retirement_at": record.get("last_retirement_at"),
+            "snapshot_revision": record["snapshot_revision"],
+            "truncated": has_pending
+            or bool(record.get("truncated"))
+            or active_count > min(len(active_samples), limit)
+            or len(decision_samples) > limit,
+            "reason": "recovery_pending" if has_pending else record.get("reason"),
+            "machine_runtime_root": str(self.runtime_root),
+            "project_id": project_id,
+            "active_count": active_count,
+            "active_findings": active_samples[:limit],
+            "decision_samples": decision_samples[:limit],
+            "counters": record.get("counters", {}),
+            "timings": record.get("timings", {}),
+            "working_set": record.get("working_set", {}),
+            "overflow": {
+                "count": record.get("overflow_count", 0),
+                "omitted_observations": record.get("omitted_observations", 0),
+                "omitted_scopes": record.get("omitted_scopes", []),
+                "latest_observed_at": record.get("latest_overflow_at"),
+            },
+            "retention": _retention_summary(index) if index["entry_count"] else record.get("retention", {}),
+        }
+        return summary, metadata, has_pending
+
     def summary_view(
         self,
         *,
@@ -1366,91 +1478,38 @@ class SchedulerDiagnosticStore:
             with self._reader_lock() as acquired:
                 if not acquired:
                     return unavailable_summary(self.runtime_root, "store_unavailable")
-                summary_root = _read_summary_dependency(
-                    summary_path,
-                    read_json=read_json,
-                    record_type="scheduler_diagnostics_summary",
+                summary, _metadata, _has_pending = self._read_summary_bundle_locked(
+                    project_id=project_id, limit=limit, read_json=read_json
                 )
-                metadata_root = _read_summary_dependency(
-                    self.paths["scheduler_diagnostics_metadata"],
-                    read_json=read_json,
-                    record_type="scheduler_diagnostics_metadata",
-                )
-                index_root = _read_summary_dependency(
-                    self.paths["scheduler_diagnostics_history_index"],
-                    read_json=read_json,
-                    record_type="scheduler_diagnostics_history_index",
-                )
-                record = summary_root.get("diagnostics") if isinstance(summary_root, dict) else None
-                metadata = metadata_root.get("diagnostics")
-                index = index_root.get("diagnostics")
-                if not isinstance(record, dict) or not isinstance(metadata, dict) or not isinstance(index, dict):
-                    raise _StoreReadError("store_corrupt")
-                if any(item.get("schema_version") != SCHEMA_VERSION for item in (record, metadata, index)):
-                    raise _StoreReadError("store_unsupported_version")
-                if (
-                    record.get("kind") != "summary"
-                    or not _valid_summary(record)
-                    or not _valid_metadata(metadata)
-                    or not _valid_index(index)
-                ):
-                    raise _StoreReadError("store_corrupt")
-                has_pending = _has_pending_transition(self.paths["scheduler_diagnostics_pending"])
-                if record.get("epoch") != metadata.get("epoch") or index.get("epoch") != metadata.get("epoch"):
-                    raise _StoreReadError("store_corrupt")
-                if not has_pending and (
-                    record.get("snapshot_revision") != metadata.get("snapshot_revision")
-                    or record.get("active_count") != metadata.get("active_count")
-                    or metadata.get("retained_min_sequence") != index.get("retained_min_sequence")
-                    or metadata.get("retained_max_sequence") != index.get("retained_max_sequence")
-                ):
-                    raise _StoreReadError("store_corrupt")
-
-                active_samples = record["active_samples"]
-                decision_samples = record["decision_samples"]
-                if project_id is not None:
-                    active_samples = [item for item in active_samples if item.get("project_id") == project_id]
-                    decision_samples = [
-                        item for item in decision_samples if item.get("identity", {}).get("project_id") == project_id
-                    ]
-                    active_count = record["project_active_counts"].get(project_id, 0)
-                else:
-                    active_count = record["active_count"]
-                active_samples = sorted(active_samples, key=_summary_active_sort_key)
-                decision_samples = sorted(decision_samples, key=_summary_decision_sort_key)
-                return {
-                    "schema_version": SCHEMA_VERSION,
-                    "status": "available",
-                    "coverage": "incomplete" if has_pending else record["coverage"],
-                    "observed_at": record["observed_at"],
-                    "producer_coverage_complete": record.get("producer_coverage_complete"),
-                    "last_retirement_at": record.get("last_retirement_at"),
-                    "snapshot_revision": record["snapshot_revision"],
-                    "truncated": has_pending
-                    or bool(record.get("truncated"))
-                    or active_count > min(len(active_samples), limit)
-                    or len(decision_samples) > limit,
-                    "reason": "recovery_pending" if has_pending else record.get("reason"),
-                    "machine_runtime_root": str(self.runtime_root),
-                    "project_id": project_id,
-                    "active_count": active_count,
-                    "active_findings": active_samples[:limit],
-                    "decision_samples": decision_samples[:limit],
-                    "counters": record.get("counters", {}),
-                    "timings": record.get("timings", {}),
-                    "working_set": record.get("working_set", {}),
-                    "overflow": {
-                        "count": record.get("overflow_count", 0),
-                        "omitted_observations": record.get("omitted_observations", 0),
-                        "omitted_scopes": record.get("omitted_scopes", []),
-                        "latest_observed_at": record.get("latest_overflow_at"),
-                    },
-                    "retention": _retention_summary(index) if index["entry_count"] else record.get("retention", {}),
-                }
+                return summary
         except _StoreReadError as exc:
             return unavailable_summary(self.runtime_root, exc.reason)
         except (OSError, JSONRecordSizeError, RuntimeError, TypeError, ValueError):
             return unavailable_summary(self.runtime_root, "summary_unavailable")
+
+    def summary_and_intake_faults(
+        self,
+        *,
+        limit: int = MAX_SUMMARY_LIMIT,
+        read_json: Callable[[Path], dict[str, Any] | None] | None = None,
+    ) -> tuple[dict[str, Any], list[dict[str, Any]] | None]:
+        """Read the materialized summary and all active fault identities under one reader lock."""
+        if type(limit) is not int or not 1 <= limit <= MAX_SUMMARY_LIMIT:
+            raise ValueError(f"limit must be an integer from 1 through {MAX_SUMMARY_LIMIT}")
+        summary_path = self.paths["scheduler_diagnostics_summary"]
+        if not _is_regular_file(summary_path):
+            return unavailable_summary(self.runtime_root, _missing_summary_reason(self.paths)), None
+        try:
+            with self._reader_lock() as acquired:
+                if not acquired:
+                    return unavailable_summary(self.runtime_root, "store_unavailable"), None
+                summary, metadata, has_pending = self._read_summary_bundle_locked(limit=limit, read_json=read_json)
+                identities = self._collect_intake_faults_locked(summary, metadata, has_pending=has_pending)
+                return summary, identities
+        except _StoreReadError as exc:
+            return unavailable_summary(self.runtime_root, exc.reason), None
+        except (OSError, JSONRecordSizeError, RuntimeError, TypeError, ValueError):
+            return unavailable_summary(self.runtime_root, "summary_unavailable"), None
 
     def publish_cycle(
         self,

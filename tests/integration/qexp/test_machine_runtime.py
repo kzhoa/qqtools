@@ -465,7 +465,7 @@ def test_runtime_copy_cannot_renew_registration_on_another_host(
 ) -> None:
     host_identity = ["host-a"]
     monkeypatch.setattr(
-        "qqtools.plugins.qexp.agent.context._host_instance_id",
+        "qqtools.plugins.qexp.agent.identity._host_instance_id",
         lambda: host_identity[0],
     )
     cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "legacy")

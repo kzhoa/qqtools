@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import os
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
+from ..infrastructure.host import host_instance_id as _host_instance_id
 from ..runtime.store import read_json
 
 _DIAGNOSIS_GUIDANCE = " Run 'qexp admin check --identity' for a read-only diagnosis."
@@ -17,6 +19,23 @@ class MachineRuntimeIdentityError(RuntimeError):
 
 class MachineRuntimeUninitializedError(MachineRuntimeIdentityError):
     """A machine-scoped command requires an initialized runtime identity."""
+
+
+def default_machine_runtime_root() -> Path:
+    """Return the canonical runtime root without consulting environment overrides."""
+    return (Path.home() / ".qqtools" / "qexp-machine").resolve()
+
+
+def _effective_runtime_id(seed: str, effective_id: object) -> str:
+    # Compatibility imports preserve an already-effective ID. New identities
+    # retain the random seed and derive the public value on the current host.
+    if (
+        isinstance(effective_id, str)
+        and len(effective_id) == 64
+        and all(char in "0123456789abcdef" for char in effective_id)
+    ):
+        return effective_id
+    return sha256(f"{seed}\0{_host_instance_id()}".encode()).hexdigest()
 
 
 def load_identity_record(path: Path) -> dict[str, Any] | None:

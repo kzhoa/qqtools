@@ -15,32 +15,34 @@ from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
-from hashlib import sha256
+from functools import cached_property
 from pathlib import Path
 from threading import Lock, RLock
-from typing import Any, Iterator
+from typing import TYPE_CHECKING, Any, Iterator
 
-from ..config_types import RootConfig
-from ..infrastructure.host import host_instance_id as _host_instance_id
-from ..layout import load_machine_record, load_machine_registration, load_root_config
-from ..runtime.authority_scan import EvidenceScan, is_path_present, iter_evidence_files
-from ..runtime.group_discovery.session_owner import GroupSourceOwner
 from ..runtime.locks import exclusive, shared
 from ..runtime.paths import local_paths, machine_project_paths, machine_runtime_paths, shared_paths
-from ..runtime.project_format import UnsupportedFormatError
-from ..runtime.records import utc_now
-from ..runtime.registration_authority import RegistrationIdentity
-from ..runtime.responsibility_capture import CaptureBusy
 from ..runtime.store import atomic_replace, read_json
-from ..runtime.work_budget import AdaptiveBatchSizer
-from .activation_consumer_retirement import ActivationConsumerRetirements
-from .activation_wake import ActivationWakeFence
-from .bindings import ProjectBinding
-from .dispatch_probe import PrimaryProbeSession
-from .identity import MachineRuntimeUninitializedError, load_identity_record, require_fresh_runtime
-from .launch_handoff_state import LaunchHandoffState
-from .registration import MachineRegistration
-from .working_set import BindingWorkingSet
+from .bindings import ProjectBinding, read_registry_uncached
+from .identity import (
+    MachineRuntimeUninitializedError,
+    _effective_runtime_id,
+    default_machine_runtime_root,
+    load_identity_record,
+    require_fresh_runtime,
+)
+
+if TYPE_CHECKING:
+    from ..config_types import RootConfig
+    from ..runtime.authority_scan import EvidenceScan
+    from ..runtime.registration_authority import RegistrationIdentity
+    from ..runtime.work_budget import AdaptiveBatchSizer
+    from .activation_consumer_retirement import ActivationConsumerRetirements
+    from .activation_wake import ActivationWakeFence
+    from .dispatch_probe import PrimaryProbeSession
+    from .launch_handoff_state import LaunchHandoffState
+    from .registration import MachineRegistration
+    from .working_set import BindingWorkingSet
 
 MACHINE_RUNTIME_ENV = "QEXP_MACHINE_RUNTIME_ROOT"
 
@@ -55,7 +57,7 @@ class ProjectRemovalBlocked(RuntimeError):
         self.blockers = tuple(item[:160] for item in blockers[:5])
 
 
-class _RemovalCaptureBusy(CaptureBusy):
+class _RemovalCaptureBusy(Exception):
     def __init__(self, refusal: ProjectRemovalBlocked) -> None:
         super().__init__(str(refusal))
         self.refusal = refusal
@@ -74,23 +76,6 @@ def resolve_machine_runtime_root(value: str | Path | None = None) -> Path:
     if root.exists() and not root.is_dir():
         raise ValueError("QEXP_MACHINE_RUNTIME_ROOT must be a directory.")
     return root
-
-
-def default_machine_runtime_root() -> Path:
-    """Return the canonical runtime root without consulting environment overrides."""
-    return (Path.home() / ".qqtools" / "qexp-machine").resolve()
-
-
-def _effective_runtime_id(seed: str, effective_id: object) -> str:
-    # Compatibility imports preserve an already-effective ID. New identities
-    # retain the random seed and derive the public value on the current host.
-    if (
-        isinstance(effective_id, str)
-        and len(effective_id) == 64
-        and all(char in "0123456789abcdef" for char in effective_id)
-    ):
-        return effective_id
-    return sha256(f"{seed}\0{_host_instance_id()}".encode()).hexdigest()
 
 
 @dataclass(frozen=True, slots=True)
@@ -159,6 +144,8 @@ def resolve_execution_context(cfg: RootConfig, machine_runtime_root: str | Path 
 
 def cleanup_capture_roots(cfg: RootConfig, reservation_runtime_root: Path | None) -> list[Path]:
     """Keep migration source coverage after individual memberships retire."""
+    from ..runtime.authority_scan import is_path_present
+
     roots = [cfg.runtime_root]
     if reservation_runtime_root == cfg.runtime_root:
         return roots
@@ -203,7 +190,6 @@ class MachineRuntime:
         self.last_scheduler_diagnostic_probes: tuple[dict[str, object], ...] = ()
         self.last_enablement_reconciliation_probe: dict[str, object] | None = None
         self.ready_batch_sizers: dict[str, AdaptiveBatchSizer] = {}
-        self.primary_probe = PrimaryProbeSession()
         # Set by the most recent bounded dispatch cycle for on-demand idle exit.
         self.cycle_gpu_observation = None
         self.cycle_external_vram_observation: dict[str, Any] | None = None
@@ -238,22 +224,58 @@ class MachineRuntime:
         self.authority_process_intents: dict[str, dict[str, Any]] = {}
         self.authority_process_observations: dict[str, dict[str, Any]] = {}
         self.authority_process_next_due: dict[tuple[str, ...], float] = {}
+
+    @cached_property
+    def primary_probe(self) -> PrimaryProbeSession:
+        from .dispatch_probe import PrimaryProbeSession
+
+        return PrimaryProbeSession()
+
+    @cached_property
+    def pending_launch_handoffs(self) -> LaunchHandoffState:
         # A direct runner may need more than one scheduler cycle to publish its
         # durable launch intent.  Keep those handoffs in process memory while
         # the machine reservation remains authoritative.  The dispatch layer
         # owns the record shape; this map deliberately stores opaque values so
         # context.py does not depend on the executor implementation.
-        self.pending_launch_handoffs = LaunchHandoffState()
-        self.group_source_owner = GroupSourceOwner()
-        self.activation_consumer_retirements = ActivationConsumerRetirements(self.root)
-        self.registration = MachineRegistration(
+        from .launch_handoff_state import LaunchHandoffState
+
+        return LaunchHandoffState()
+
+    @cached_property
+    def group_source_owner(self) -> Any:
+        from ..runtime.group_discovery.session_owner import GroupSourceOwner
+
+        return GroupSourceOwner()
+
+    @cached_property
+    def activation_consumer_retirements(self) -> ActivationConsumerRetirements:
+        from .activation_consumer_retirement import ActivationConsumerRetirements
+
+        return ActivationConsumerRetirements(self.root)
+
+    @cached_property
+    def registration(self) -> MachineRegistration:
+        from .registration import MachineRegistration
+
+        return MachineRegistration(
             self.root,
             ensure_layout=self.ensure_layout,
             current_instance_id=lambda: self.instance_id,
             recover_removed_consumer=self._recover_removed_consumer_locked,
         )
-        self.working_set = BindingWorkingSet(self)
-        self.activation_wake = ActivationWakeFence(self)
+
+    @cached_property
+    def working_set(self) -> BindingWorkingSet:
+        from .working_set import BindingWorkingSet
+
+        return BindingWorkingSet(self)
+
+    @cached_property
+    def activation_wake(self) -> ActivationWakeFence:
+        from .activation_wake import ActivationWakeFence
+
+        return ActivationWakeFence(self)
 
     def request_recovery_snapshots(self, progress_at: str) -> None:
         """Request one post-retirement coverage receipt per current enabled generation."""
@@ -592,7 +614,7 @@ class MachineRuntime:
 
     def load_registry_uncached(self) -> tuple[int, list[ProjectBinding]]:
         """Read the physical registry for outcome classification under its guard."""
-        return self.registration.load_registry_uncached()
+        return read_registry_uncached(self.paths["registry"], self.paths["inventory"])
 
     def load_registry_snapshot(self) -> tuple[int, tuple[ProjectBinding, ...]]:
         """Return the cached immutable registry view and recover retirement intents."""
@@ -700,6 +722,8 @@ class MachineRuntime:
         bindings: list[ProjectBinding],
     ) -> bool:
         """Report an exact durable retirement before registration may reuse it."""
+        from ..layout import load_machine_registration
+
         raw = load_machine_registration(cfg)
         record = raw.get("registration") if isinstance(raw, dict) else None
         if not isinstance(record, dict):
@@ -790,10 +814,14 @@ class MachineRuntime:
         cfg: RootConfig,
         replacement_generation: str,
     ) -> None:
+        from .registration import MachineRegistration
+
         MachineRegistration._supersede_registration_locked(binding, cfg, replacement_generation)
 
     @staticmethod
     def _validate_registration_record(record: dict[str, Any], project_id: str, cfg: RootConfig) -> None:
+        from .registration import MachineRegistration
+
         MachineRegistration.validate_registration_record(record, project_id, cfg)
 
     def prepare_recovery_registration(self, binding: ProjectBinding, *, blocking: bool = False) -> bool:
@@ -813,6 +841,8 @@ class MachineRuntime:
             return self._prepare_recovery_registration(binding, blocking=blocking)
 
     def _prepare_recovery_registration(self, binding: ProjectBinding, *, blocking: bool) -> bool:
+        from ..runtime.authority_scan import is_path_present
+
         with self.migration_read_guard(blocking=blocking) as acquired:
             if not acquired:
                 return False
@@ -837,6 +867,8 @@ class MachineRuntime:
 
     @staticmethod
     def _registration_state(record: dict[str, Any]) -> str:
+        from .registration import MachineRegistration
+
         return MachineRegistration.registration_state(record)
 
     def registration_status(self, binding: ProjectBinding, *, runtime_id: str | None = None) -> dict[str, Any]:
@@ -908,6 +940,8 @@ class MachineRuntime:
         return binding
 
     def _legacy_evidence_paths(self, binding: ProjectBinding) -> dict[str, Path] | None:
+        from ..runtime.authority_scan import is_path_present
+
         migration_path = self.migration_path(binding.project_id)
         if not is_path_present(migration_path):
             return None
@@ -954,6 +988,7 @@ class MachineRuntime:
         *,
         before_retire: Callable[[], None] | None = None,
     ) -> ProjectBinding:
+        from ..runtime.authority_scan import is_path_present
         from ..runtime.responsibility_capture import capture_cleanup_guard
         from ..runtime.responsibility_completion import COMPLETION_FILE, release_completed_source
         from .project_recovery import assert_binding_mutation_allowed
@@ -1059,6 +1094,8 @@ class MachineRuntime:
         )
 
     def binding_blockers(self, binding: ProjectBinding, *, read_only: bool = False) -> list[str]:
+        from ..runtime.authority_scan import iter_evidence_files
+
         blockers: list[str] = []
         for name in ("provisional", "active", "cpu_provisional", "cpu_active"):
             for path in iter_evidence_files(self.paths[name], recursive=True):
@@ -1091,6 +1128,7 @@ class MachineRuntime:
         inspect_ledger: bool = True,
     ) -> Iterator[str]:
         """Retain local, imported and incomplete-migration recovery obligations."""
+        from ..runtime.authority_scan import is_path_present, iter_evidence_files
         from ..runtime.responsibility import responsibility_root
         from ..runtime.responsibility_capture import has_pending_writer_capture
         from ..runtime.responsibility_cleanup import FLAT_EVIDENCE
@@ -1194,6 +1232,8 @@ class MachineRuntime:
         return value if isinstance(value, str) else None
 
     def save_cursor(self, project_id: str | None) -> None:
+        from ..runtime.records import utc_now
+
         try:
             value = read_json(self.paths["cursor"])
             cursor = value.get("cursor", {}) if isinstance(value, dict) else {}
@@ -1213,6 +1253,8 @@ class MachineRuntime:
         return cursor if isinstance(cursor, str) else None
 
     def save_maintenance_cursor(self, project_id: str | None) -> None:
+        from ..runtime.records import utc_now
+
         try:
             value = read_json(self.paths["cursor"])
             cursor = value.get("cursor", {}) if isinstance(value, dict) else {}
@@ -1265,6 +1307,8 @@ class MachineRuntime:
 
     def resolve_project_binding(self, shared_root: str | Path) -> ProjectBinding:
         """Resolve and validate the unique local binding for a shared project root."""
+        from ..layout import load_machine_record, load_root_config
+
         root = Path(shared_root).expanduser().resolve()
         identity_path = shared_paths(root)["project"] / "identity.json"
         if not identity_path.exists():
@@ -1313,6 +1357,8 @@ class MachineRuntime:
 
     def verified_execution_context(self, shared_root: str | Path) -> ExecutionContext:
         """Build an operational context from the binding-owned local runtime partition."""
+        from ..layout import load_root_config
+
         binding = self.resolve_project_binding(shared_root)
         local_root = self.project_paths(binding.project_id)["root"]
         cfg = load_root_config(

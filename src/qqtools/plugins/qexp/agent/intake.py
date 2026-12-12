@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import re
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -13,10 +12,15 @@ from ..runtime.store import read_regular_json_limited
 from .config import AgentConfig, load_agent_config
 from .context import MachineRuntime
 from .control_plane_health import read_control_plane_health
-from .diagnostic_recovery import _verified_agent, read_scheduler_recovery
+from .intake_evidence import (
+    _REASON_CODE,
+    DEFAULT_START_TIMEOUT_SECONDS,
+    _observe_snapshot_receipt,
+    _verify_live_agent_status,
+    read_scheduler_recovery,
+)
 from .inventory import BindingIndex, InventoryReconciliation, observe_live_bindings
 from .machine_snapshot_publication_health import observation_freshness, observation_timestamp
-from .readiness import DEFAULT_START_TIMEOUT_SECONDS, _snapshot_observation_age_seconds, _snapshot_observation_reason
 from .roster_issue import ROSTER_LIMIT, roster_issues
 from .scheduler_diagnostics import SchedulerDiagnosticStore
 
@@ -81,21 +85,18 @@ def _process(runtime: MachineRuntime, runtime_id: str) -> tuple[str, dict]:
         data = read_regular_json_limited(runtime.paths["agent"] / "status.json", max_bytes=ROSTER_LIMIT)[
             "machine_agent"
         ]
-        if data.get("state") == "stopped" and not runtime.paths["pid"].exists():
-            return "stopped", {}
-        identity = _verified_agent(runtime, runtime_id)
-        if (
-            identity
-            and identity == (data.get("pid"), data.get("instance_id"), data.get("pid_start_time_ticks"))
-            and data.get("runtime_id") == runtime_id
-            and data.get("state") == "active"
-        ):
-            return "running", data
     except FileNotFoundError:
         if not runtime.paths["pid"].exists():
             return "stopped", {}
+        return "unknown", {}
     except _ERRORS:
-        pass
+        return "unknown", {}
+    if not isinstance(data, dict):
+        return "unknown", {}
+    if data.get("state") == "stopped" and not runtime.paths["pid"].exists():
+        return "stopped", {}
+    if _verify_live_agent_status(runtime.paths["pid"], data, runtime_id) is not None:
+        return "running", data
     return "unknown", {}
 
 
@@ -116,7 +117,7 @@ def _gpu_observation(runtime: MachineRuntime, process: dict) -> dict | None:
 
 
 def _cached_gpus(observed: dict | None) -> dict | None:
-    """No live GPU discovery or reservation locks on the overview path."""
+    """Extract the visible GPU count and timestamp from a cached GPU observation."""
     if observed is None:
         return None
     try:
@@ -127,9 +128,6 @@ def _cached_gpus(observed: dict | None) -> dict | None:
         return {"visible": len(set(visible)), "observed_at": observed["observed_at"]}
     except _ERRORS:
         return None
-
-
-_SAFE_REASON_RE = re.compile(r"[a-z][a-z0-9_]{0,63}")
 
 
 def _format_age(seconds: int) -> str:
@@ -151,7 +149,7 @@ def _gpu_fault_issue(observed: dict | None) -> dict[str, Any] | None:
     raw_reason = discovery.get("reason")
     reason = (
         raw_reason.replace("_", " ")
-        if isinstance(raw_reason, str) and _SAFE_REASON_RE.fullmatch(raw_reason) is not None
+        if isinstance(raw_reason, str) and _REASON_CODE.fullmatch(raw_reason) is not None
         else ""
     )
     message = f"GPU discovery failed ({reason})." if reason else "GPU discovery failed."
@@ -186,8 +184,7 @@ def _independent_roster_failure_faults(runtime: MachineRuntime, runtime_id: str,
     try:
         instance = process["instance_id"]
         store = SchedulerDiagnosticStore(runtime)
-        summary = store.summary_view()
-        identities = store.intake_faults(summary)
+        summary, identities = store.summary_and_intake_faults()
         for identity in _relevant_fault_identities(identities, runtime_id, instance):
             if identity.get("producer") == "enablement_reconciliation" and identity.get("reason_code") in {
                 "registry_enablement_unknown",
@@ -267,7 +264,7 @@ def _projects(
             verdict = _verdict("unknown", "A scheduling fault needs investigation.", "action_required")
         else:
             receipt_path = runtime.project_paths(pid)["root"] / "snapshot-observation.json"
-            reason = _snapshot_observation_reason(
+            reason, age_seconds = _observe_snapshot_receipt(
                 receipt_path,
                 runtime_id=report["runtime_id"],
                 instance_id=process["instance_id"],
@@ -289,7 +286,6 @@ def _projects(
                 verdict = _verdict("starting", "Checking project readiness.", "waiting")
             else:
                 if reason == "snapshot_observation_expired":
-                    age_seconds = _snapshot_observation_age_seconds(receipt_path, now=now)
                     if age_seconds is not None:
                         row["observation_age_seconds"] = age_seconds
                         expired_msg = f"The last project observation expired ({_format_age(age_seconds)} ago)."
@@ -301,7 +297,7 @@ def _projects(
         yield {**row, **verdict}
 
 
-def assess_machine(runtime: MachineRuntime) -> dict[str, Any]:
+def _assess_machine_with_roster(runtime: MachineRuntime) -> tuple[dict[str, Any], InventoryReconciliation | None]:
     """Collect local evidence independently of Project selection or agent activation."""
     issues = []
     report = {
@@ -335,7 +331,7 @@ def assess_machine(runtime: MachineRuntime) -> dict[str, Any]:
                     guidance="Check access to the local machine runtime.",
                 )
             )
-        return {**report, **_verdict("unknown", "Machine setup not verified", "action_required")}
+        return {**report, **_verdict("unknown", "Machine setup not verified", "action_required")}, None
     report.update(machine=config.name, runtime_id=runtime_id)
     report["agent"], process = _process(runtime, runtime_id)
     try:
@@ -367,7 +363,7 @@ def assess_machine(runtime: MachineRuntime) -> dict[str, Any]:
                 if blocked
                 else _verdict("unknown", "Task intake not verified", "action_required")
             ),
-        }
+        }, None
     try:
         summary, recovery, lanes = {}, {}, {}
         faults = set()
@@ -380,8 +376,7 @@ def assess_machine(runtime: MachineRuntime) -> dict[str, Any]:
             if gpu_issue := _gpu_fault_issue(observed_gpu):
                 issues.append(gpu_issue)
             store = SchedulerDiagnosticStore(runtime)
-            summary = store.summary_view()
-            identities = store.intake_faults(summary)
+            summary, identities = store.summary_and_intake_faults()
             generations = {b.project_id: b.registration_generation for b in roster.bindings}
             for identity in _relevant_fault_identities(identities, runtime_id, instance):
                 project_id = identity.get("project_id")
@@ -457,7 +452,7 @@ def assess_machine(runtime: MachineRuntime) -> dict[str, Any]:
             report.update(requires_action=True, recovery="action_required")
         elif recovery.get("state") == "progressing" and not report["requires_action"]:
             report.update(recovery="retrying")
-        return report
+        return report, roster
     except _ERRORS:
         issues.append(
             dict(
@@ -466,4 +461,9 @@ def assess_machine(runtime: MachineRuntime) -> dict[str, Any]:
                 guidance="Inspect the agent and local runtime.",
             )
         )
-        return {**report, **_verdict("unknown", "Task intake not verified", "unknown")}
+        return {**report, **_verdict("unknown", "Task intake not verified", "unknown")}, roster
+
+
+def assess_machine(runtime: MachineRuntime) -> dict[str, Any]:
+    """Collect local evidence independently of Project selection or agent activation."""
+    return _assess_machine_with_roster(runtime)[0]

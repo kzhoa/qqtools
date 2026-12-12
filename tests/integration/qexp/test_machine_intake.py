@@ -173,12 +173,13 @@ def test_live_agent_and_broken_sibling(runtime, tmp_path, capsys, monkeypatch, c
         with monkeypatch.context() as patch:
             from qqtools.plugins.qexp.agent import scheduler_diagnostics
 
-            summary_view = scheduler_diagnostics.SchedulerDiagnosticStore.summary_view
+            orig_summary_and_faults = scheduler_diagnostics.SchedulerDiagnosticStore.summary_and_intake_faults
 
             def pending_summary(self):
-                return {**summary_view(self), "reason": "recovery_pending"}
+                summary, faults = orig_summary_and_faults(self)
+                return {**summary, "reason": "recovery_pending"}, faults
 
-            patch.setattr(scheduler_diagnostics.SchedulerDiagnosticStore, "summary_view", pending_summary)
+            patch.setattr(scheduler_diagnostics.SchedulerDiagnosticStore, "summary_and_intake_faults", pending_summary)
             report = json.loads(run(runtime, capsys, "status", "--check", "--json", code=1))
             assert report["intake"] == "unknown" and not report["requires_action"]
             assert report["recovery"] == "waiting" and not report["issues"]
@@ -189,9 +190,9 @@ def test_live_agent_and_broken_sibling(runtime, tmp_path, capsys, monkeypatch, c
         receipt = runtime.project_paths(binding.project_id)["root"] / "snapshot-observation.json"
         original = read_json(receipt)
         with monkeypatch.context() as patch:
-            from qqtools.plugins.qexp.agent import readiness
+            from qqtools.plugins.qexp.agent import intake_evidence
 
-            read = readiness.read_json_limited
+            read = intake_evidence.read_json_limited
 
             def stale(path, **kwargs):
                 if path == receipt:
@@ -203,7 +204,7 @@ def test_live_agent_and_broken_sibling(runtime, tmp_path, capsys, monkeypatch, c
                     }
                 return read(path, **kwargs)
 
-            patch.setattr(readiness, "read_json_limited", stale)
+            patch.setattr(intake_evidence, "read_json_limited", stale)
             text = run(runtime, capsys, "status")
             assert "1 of 2 projects ready" in text and "project A · Ready to accept tasks" in text
             assert "Machine check: FAILED" in run(runtime, capsys, "status", "--check", code=1)

@@ -833,14 +833,14 @@ def test_binding_removal_finishes_empty_source_release_without_another_agent_pas
 
 @pytest.mark.parametrize("has_source", [False, True])
 def test_qualified_idle_does_not_scan_attempt_history_or_sync(project, monkeypatch, has_source):
-    from qqtools.plugins.qexp.agent import context
+    from qqtools.plugins.qexp.runtime import authority_scan
 
     runtime, binding, cfg, root, _proc = project
     if has_source:
         legacy(project)
     assert finish(RecoveryCapture(runtime, binding))
     runtime.last_cycle_had_demand = False
-    original = context.iter_evidence_files
+    original = authority_scan.iter_evidence_files
     allowed = {local_paths(root)["events"]}
     if has_source:
         allowed.update(
@@ -856,7 +856,7 @@ def test_qualified_idle_does_not_scan_attempt_history_or_sync(project, monkeypat
         pytest.fail("healthy idle check synchronized unchanged capture")
 
     with monkeypatch.context() as patch:
-        patch.setattr(context, "iter_evidence_files", guarded)
+        patch.setattr(authority_scan, "iter_evidence_files", guarded)
         patch.setattr(DurableIO, "sync_directory", no_sync)
         for _ in range(3):
             assert can_exit_when_idle(runtime, has_consumed_binding=True)

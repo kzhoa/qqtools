@@ -115,15 +115,7 @@ def _render(report, presentation):
         for p in projects:
             lines.append(f"  {_sanitize(p['path'])}: {p['reason']}")
     if report.get("next_action"):
-        label = (
-            "To accept tasks for this project"
-            if current
-            and not current["enabled"]
-            and target["intake"] in {"inactive", "ready"}
-            and not target["requires_action"]
-            and not report["issues"]
-            else "Next"
-        )
+        label = _sanitize(str(presentation.get("next_action_label") or "Next"))
         lines.append(f"{label}: {_sanitize(report['next_action'])}")
     return "\n".join(lines)
 

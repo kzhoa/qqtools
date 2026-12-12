@@ -394,3 +394,29 @@ def test_doctor_fix_in_project_dir_does_not_offer_unrepairable_project_choice(st
     assert not menu_called
     assert repaired["kind"] == "machine_doctor" and repaired["repair"]["status"] == "applied"
     assert store.active_view()["total"] == 0
+
+
+def test_summary_and_intake_faults_acquires_reader_lock_once(store, monkeypatch):
+    from contextlib import contextmanager
+
+    runtime = MachineRuntime(store.runtime_root)
+    initialize_machine(runtime, "g1", agent_mode="daemon")
+    identity = overdue_identity(runtime, "selected", "generation", 1)
+    _observe(store, identity)
+
+    lock_calls = 0
+    orig_lock = store._reader_lock
+
+    @contextmanager
+    def counted_lock():
+        nonlocal lock_calls
+        lock_calls += 1
+        with orig_lock() as acquired:
+            yield acquired
+
+    monkeypatch.setattr(store, "_reader_lock", counted_lock)
+    summary, faults = store.summary_and_intake_faults()
+    assert lock_calls == 1
+    assert summary["status"] == "available"
+    assert summary["active_count"] == 1
+    assert faults == [identity]
