@@ -139,7 +139,7 @@ def _watch_ps_loop(
                     on_project_presented()
                 rendered_first = True
                 while True:
-                    time.sleep(interval)
+                    _watch_sleep(interval)
                     live.update(Text.from_ansi(_next_frame()), refresh=True)
         while True:
             frame = _next_frame()
@@ -150,9 +150,13 @@ def _watch_ps_loop(
             if not rendered_first and on_project_presented is not None:
                 on_project_presented()
             rendered_first = True
-            time.sleep(interval)
+            _watch_sleep(interval)
     except KeyboardInterrupt:
         return CommandOutcome(130)
+
+
+def _watch_sleep(interval: float) -> None:
+    time.sleep(interval)
 
 
 def _registered_project_machines(shared_root: Path) -> list[str]:

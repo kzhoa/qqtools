@@ -198,7 +198,7 @@ def test_live_overview_renders_before_interrupt(tmp_path, monkeypatch, capsys, c
     def interrupt(_seconds):
         raise KeyboardInterrupt
 
-    monkeypatch.setattr("qqtools.plugins.qexp.cli.porcelain_handlers.time.sleep", interrupt)
+    monkeypatch.setattr("qqtools.plugins.qexp.cli.porcelain_handlers._watch_sleep", interrupt)
     code, output, _ = _run_cli([*command, "-p", str(workspace["project_root"])], capsys)
     assert code == 130
     assert "g1" in output
@@ -1290,7 +1290,7 @@ def test_dashboard_project_notice_per_flushed_frame(tmp_path, monkeypatch, capsy
         if len(frames) == 2:
             raise KeyboardInterrupt
 
-    monkeypatch.setattr("qqtools.plugins.qexp.cli.porcelain_handlers.time.sleep", capture_frame)
+    monkeypatch.setattr("qqtools.plugins.qexp.cli.porcelain_handlers._watch_sleep", capture_frame)
     assert main(command) == 130
     line = f"Project: {workspace['project_root']} (from $QEXP_SHARED_ROOT)"
     for frame in frames:
