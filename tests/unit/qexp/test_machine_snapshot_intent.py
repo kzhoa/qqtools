@@ -536,3 +536,119 @@ def test_renewal_prepare_backoff_retires_each_batch_until_deadline(tmp_path, mon
     for _ in range(2):
         dispatch_loop._advance_registration_renewals(runtime, controller, 1, bindings)
     assert prepares == [failed, failed]
+
+
+def test_empty_snapshot_intent_still_advances_to_prune_dormant_health(tmp_path: Path) -> None:
+    runtime = MachineRuntime(tmp_path / "machine")
+    binding = ProjectBinding("project-a", tmp_path / "project" / ".qexp", "gpu-1", registration_generation="gen")
+    runtime.publish_machine_snapshot_intent(
+        bindings=(),
+        registry_revision=7,
+        instance_id="agent-1",
+        pid=123,
+        visible_gpu_ids=[0],
+        reservations=[],
+        heartbeat_interval_seconds=2.0,
+        started_at="2026-12-12T00:00:00Z",
+        gpu_policy={"mode": "auto"},
+    )
+    calls: list[tuple[tuple[ProjectBinding, ...], int]] = []
+    controller = SimpleNamespace(
+        prune_machine_snapshot_observations=lambda bindings: None,
+        is_binding_validated=lambda candidate, revision: False,
+        advance_machine_snapshot_publications=lambda bindings, revision, **kwargs: calls.append(
+            (tuple(bindings), revision)
+        ),
+    )
+    dispatch_loop._advance_machine_snapshot_publications(runtime, controller, (), registry_snapshot=(7, [binding]))
+    assert calls == [((), 7)]
+
+
+def test_dormant_snapshot_receipt_stays_valid_after_agent_start_but_rejects_prestart_stamp(tmp_path: Path) -> None:
+    from qqtools.plugins.qexp.agent.intake_evidence import _dormant_snapshot_floor, _observe_snapshot_receipt
+    from qqtools.plugins.qexp.runtime.store import atomic_replace
+
+    receipt_path = tmp_path / "proj" / "snapshot-observation.json"
+    receipt_path.parent.mkdir(parents=True)
+    started_at = "2026-12-12T10:00:00Z"
+    now = datetime(2026, 12, 12, 10, 5, 0, tzinfo=timezone.utc)
+    process = {"dormant_project_ids": ["project-a"], "started_at": started_at}
+    dormant_floor = _dormant_snapshot_floor(process, "project-a", now=now)
+    assert dormant_floor == datetime(2026, 12, 12, 10, 0, 0, tzinfo=timezone.utc)
+    assert _dormant_snapshot_floor(process, "project-b", now=now) is None
+
+    atomic_replace(
+        receipt_path,
+        {
+            "snapshot_observation": {
+                "runtime_id": "rt-1",
+                "agent_instance_id": "inst-1",
+                "registration_generation": "gen-1",
+                "snapshot_at": "2026-12-12T10:00:02Z",
+                "heartbeat_interval_seconds": 2.0,
+            }
+        },
+    )
+    assert _observe_snapshot_receipt(
+        receipt_path,
+        runtime_id="rt-1",
+        instance_id="inst-1",
+        generation="gen-1",
+        now=now,
+        dormant_floor=dormant_floor,
+    ) == (None, None)
+    reason, age = _observe_snapshot_receipt(
+        receipt_path,
+        runtime_id="rt-1",
+        instance_id="inst-1",
+        generation="gen-1",
+        now=now,
+        dormant_floor=None,
+    )
+    assert reason == "snapshot_observation_expired" and age == 298
+
+    atomic_replace(
+        receipt_path,
+        {
+            "snapshot_observation": {
+                "runtime_id": "rt-1",
+                "agent_instance_id": "inst-1",
+                "registration_generation": "gen-1",
+                "snapshot_at": "2020-01-01T00:00:00Z",
+                "heartbeat_interval_seconds": 2.0,
+            }
+        },
+    )
+    reason_old, _ = _observe_snapshot_receipt(
+        receipt_path,
+        runtime_id="rt-1",
+        instance_id="inst-1",
+        generation="gen-1",
+        now=now,
+        dormant_floor=dormant_floor,
+    )
+    assert reason_old == "snapshot_observation_expired"
+
+
+def test_working_set_reconcile_wakes_enabled_dormant_binding_on_registry_revision_advance(tmp_path: Path) -> None:
+    from qqtools.plugins.qexp.agent.setup import initialize_machine
+    from qqtools.plugins.qexp.agent.working_set import BindingWorkingSet
+
+    runtime = MachineRuntime(tmp_path / "machine")
+    initialize_machine(runtime, "gpu-1")
+    enabled_binding = ProjectBinding("project-a", tmp_path / "a" / ".qexp", "gpu-1", registration_generation="gen-a")
+    disabled_binding = ProjectBinding(
+        "project-b", tmp_path / "b" / ".qexp", "gpu-1", registration_generation="gen-b", enabled=False
+    )
+    working_set = BindingWorkingSet(runtime, process_fence="proc-1")
+    working_set.reconcile([enabled_binding, disabled_binding], revision=1)
+    assert len(working_set._states) == 2
+    for ident, state in working_set._states.items():
+        state.state = "dormant"
+        working_set._add_dormant_locked(ident)
+    assert working_set.dormant_enabled_project_ids() == ["project-a"]
+    assert working_set.resident_bindings() == []
+
+    working_set.reconcile([enabled_binding, disabled_binding], revision=2)
+    assert [b.project_id for b in working_set.resident_bindings()] == ["project-a"]
+    assert working_set.dormant_enabled_project_ids() == []

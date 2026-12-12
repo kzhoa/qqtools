@@ -14,17 +14,28 @@ from ..runtime.store import read_json
 from .config import load_agent_config
 from .context import MachineRuntime
 from .helpers import _active_machine_identity
-from .intake_evidence import DEFAULT_START_TIMEOUT_SECONDS, _observe_snapshot_receipt
+from .intake_evidence import DEFAULT_START_TIMEOUT_SECONDS, _dormant_snapshot_floor, _observe_snapshot_receipt
 from .inventory import BindingIndex, InventoryReconciliation, ProjectInventoryEntry, reconcile_live_bindings_locked
 
 _PROJECT_STATUS_SAMPLE = 8
 
 
 def _snapshot_observation_reason(
-    path: Path, *, runtime_id: str, instance_id: str, generation: str, now: datetime
+    path: Path,
+    *,
+    runtime_id: str,
+    instance_id: str,
+    generation: str,
+    now: datetime,
+    dormant_floor: datetime | None = None,
 ) -> str | None:
     return _observe_snapshot_receipt(
-        path, runtime_id=runtime_id, instance_id=instance_id, generation=generation, now=now
+        path,
+        runtime_id=runtime_id,
+        instance_id=instance_id,
+        generation=generation,
+        now=now,
+        dormant_floor=dormant_floor,
     )[0]
 
 
@@ -108,6 +119,7 @@ def machine_project_readiness(
                 instance_id=identity[1],
                 generation=binding.registration_generation,
                 now=now,
+                dormant_floor=_dormant_snapshot_floor(process_status, project_id, now=now),
             )
             if reason is None:
                 fresh += 1
@@ -381,6 +393,7 @@ def evaluate_readiness(runtime: MachineRuntime | str | Path | None, snapshot: di
                     instance_id=identity[1],
                     generation=binding.registration_generation,
                     now=observed_at,
+                    dormant_floor=_dormant_snapshot_floor(status, project_id, now=observed_at),
                 )
                 project.update(status="registered", reason=reason)
             else:

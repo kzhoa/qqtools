@@ -174,6 +174,9 @@ class BindingWorkingSet:
             self._dormant_renewal_roster.clear()
             self._dormant_members.clear()
             self._dormant_enabled.clear()
+            revision_advanced = (
+                revision is not None and self._registry_revision is not None and revision > self._registry_revision
+            )
             for identity in current:
                 state = retained.get(identity)
                 if state is None:
@@ -187,6 +190,8 @@ class BindingWorkingSet:
                     self._add_dormant_locked(identity)
                     if not previous_enabled and state.binding.enabled:
                         self._wake_locked(identity, state, reason="binding_enabled", unknown=False)
+                    elif revision_advanced and state.binding.enabled:
+                        self._wake_locked(identity, state, reason="registry_revision_changed", unknown=False)
                 else:
                     self._add_resident_locked(identity)
             self._wake_generations = {
@@ -235,6 +240,11 @@ class BindingWorkingSet:
         """Return whether borrow proof omits any enabled dormant binding."""
         with self._lock:
             return bool(self._dormant_enabled)
+
+    def dormant_enabled_project_ids(self) -> list[str]:
+        """Return sorted project IDs for enabled bindings currently dormant."""
+        with self._lock:
+            return sorted({project_id for _, project_id, _ in self._dormant_enabled})
 
     @property
     def process_fence(self) -> str:

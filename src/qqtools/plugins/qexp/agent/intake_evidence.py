@@ -67,8 +67,25 @@ def _verify_live_agent_status(pid_path: Path, status: Any, runtime_id: str) -> _
     return pid, instance_id, start_ticks
 
 
+def _dormant_snapshot_floor(process: dict[str, Any], project_id: str, *, now: datetime) -> datetime | None:
+    """Return the minimum valid snapshot timestamp for an enabled dormant project."""
+    dormant = process.get("dormant_project_ids")
+    if not isinstance(dormant, list) or project_id not in dormant:
+        return None
+    started = observation_timestamp(process.get("started_at"))
+    if started is None or started > now:
+        return None
+    return started
+
+
 def _observe_snapshot_receipt(
-    path: Path, *, runtime_id: str, instance_id: str, generation: str, now: datetime
+    path: Path,
+    *,
+    runtime_id: str,
+    instance_id: str,
+    generation: str,
+    now: datetime,
+    dormant_floor: datetime | None = None,
 ) -> tuple[str | None, int | None]:
     """Read a snapshot observation receipt once and return ``(reason, age_seconds)``."""
     try:
@@ -97,6 +114,8 @@ def _observe_snapshot_receipt(
         stamp = observation_timestamp(receipt.get("snapshot_at"))
         if stamp is None or stamp > now:
             return reason, None
+        if dormant_floor is not None and stamp >= dormant_floor:
+            return None, None
         return reason, max(0, int((now - stamp).total_seconds()))
     except (TypeError, OverflowError):
         return reason, None

@@ -234,6 +234,20 @@ def _project_io_controller(runtime: MachineRuntime) -> ProjectIOController:
     return controller
 
 
+def _validated_enabled_project_ids(
+    controller: ProjectIOController,
+    registered_bindings: Sequence[ProjectBinding],
+    validated_configs: Mapping[str, Any],
+    registry_revision: int,
+) -> frozenset[str]:
+    """Retain current-generation validation for dormant enabled bindings."""
+    validated = set(validated_configs)
+    for binding in registered_bindings:
+        if binding.enabled and controller.is_binding_validated(binding, registry_revision):
+            validated.add(binding.project_id)
+    return frozenset(validated)
+
+
 def _advance_machine_snapshot_publications(
     runtime: MachineRuntime,
     controller: ProjectIOController,
@@ -251,8 +265,10 @@ def _advance_machine_snapshot_publications(
             # Heartbeat intents also cover validated dormant bindings. The
             # resident scheduler window may contain none of their Project IDs.
             intent = runtime.machine_snapshot_intent()
-            if intent is not None and not any(
-                controller.is_binding_validated(binding, revision) for binding in intent.bindings
+            if (
+                intent is not None
+                and intent.bindings
+                and not any(controller.is_binding_validated(binding, revision) for binding in intent.bindings)
             ):
                 return
         else:
@@ -1207,7 +1223,9 @@ def _dispatch_isolated_machine_cycle(
     controller.register_idle_job_guard_service(
         tuple(registered_bindings), registry_revision, can_start=idle_capacity is not None
     )
-    runtime.last_cycle_validated_project_ids = frozenset(validated_configs)
+    runtime.last_cycle_validated_project_ids = _validated_enabled_project_ids(
+        controller, registered_bindings, validated_configs, registry_revision
+    )
     diagnostic_probes: list[dict[str, object]] = []
     if runtime.last_enablement_reconciliation_probe is not None:
         diagnostic_probes.append(runtime.last_enablement_reconciliation_probe)
@@ -1273,7 +1291,9 @@ def _dispatch_machine_cycle_locked(
     launch_batch.poll(isolated=True)
     if getattr(runtime, "pending_launch_handoffs", {}):
         runtime.last_cycle_had_demand = True
-    runtime.last_cycle_validated_project_ids = frozenset(validated_configs)
+    runtime.last_cycle_validated_project_ids = _validated_enabled_project_ids(
+        project_io_controller, registered, validated_configs, registry_revision
+    )
     omitted_dormant_enabled = runtime.working_set.has_dormant_enabled_binding()
     return _dispatch_isolated_machine_cycle(
         runtime,

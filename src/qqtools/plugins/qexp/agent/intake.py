@@ -16,6 +16,7 @@ from .control_plane_health import read_control_plane_health
 from .intake_evidence import (
     _REASON_CODE,
     DEFAULT_START_TIMEOUT_SECONDS,
+    _dormant_snapshot_floor,
     _observe_snapshot_receipt,
     _verify_live_agent_status,
     read_scheduler_recovery,
@@ -271,6 +272,7 @@ def _projects(
                 instance_id=process["instance_id"],
                 generation=binding.registration_generation,
                 now=now,
+                dormant_floor=_dormant_snapshot_floor(process, pid, now=now),
             )
             row["observation_error"] = reason
             project_verified = verified and pid in ids and reason is None and current_cycle and fresh
