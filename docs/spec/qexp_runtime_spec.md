@@ -5142,6 +5142,21 @@ future timestamps. Malformed identity/time fields invalidate optional detail.
 Elapsed duration additionally requires non-null `since <= observed_at`. These
 freshness rules are display-only and never cause writes or affect scheduling.
 
+Machine intake and doctor assessments compose `capabilities.idle_job` (`L0`
+additive observation-only) across all return paths using directory-descriptor-
+anchored (`O_DIRECTORY | O_NOFOLLOW`), non-blocking (`O_NONBLOCK`), strictly
+bounded regular-file reads without calling `get_machine_agent_status()` or
+creating locks or runtime directories; host and Linux boot-ID lookups are
+similarly bounded. They share the agent-liveness (`agent_unavailable`) and
+`display_demand_detail()` freshness verification against the already-verified
+running agent identity. Authoritative `blocked` evidence, invalid configuration,
+and contradictory active records are preserved over retained ownership
+reconciliation (never downgraded to `disabled` or false `healthy`), setting
+`detail.training_admission_impact: "may_block"` when unresolved ownership or
+cleanup uncertainty can block admission; cleanly stopped agents never report
+`healthy`. Capability assessment failures are isolated and never mutate
+`intake`, `issues`, `requires_action`, or command exit codes.
+
 An optional sibling `idle_job_interval_detail` in the same v1 status envelope
 records `idle_elapsed_seconds` at publication and nullable `last_reset` and
 `last_stop`. A supervisor-issued stop records its check, instance ID, and UTC

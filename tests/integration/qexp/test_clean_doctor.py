@@ -996,3 +996,197 @@ def test_reconcile_running_tasks_group_cancel_fires_lifecycle_hook(tmp_path: Pat
     assert op_state["state"] in {"converging", "waiting_ack", "completed"}
     assert {event.task_id for event in events} == {running_task.task_id, claimed_task.task_id}
     assert all(event.phase == "cancelled" for event in events)
+
+
+def test_doctor_variants_and_fix_isolate_idle_job_capability(tmp_path, monkeypatch, capsys):
+    import json
+    import os
+    import uuid
+    from datetime import datetime, timezone
+
+    from qqtools.plugins.qexp.agent.config import load_agent_config
+    from qqtools.plugins.qexp.agent.context import MachineRuntime
+    from qqtools.plugins.qexp.agent.control_plane_health import HEALTH_FILENAME, HEALTH_SCHEMA_VERSION
+    from qqtools.plugins.qexp.agent.diagnostic_recovery import _pid_start_time_ticks
+    from qqtools.plugins.qexp.agent.idle_job_config import set_idle_job_config
+    from qqtools.plugins.qexp.agent.idle_job_process import current_boot_id
+    from qqtools.plugins.qexp.agent.inventory import load_inventory
+    from qqtools.plugins.qexp.agent.scheduler_diagnostics import SchedulerDiagnosticStore
+    from qqtools.plugins.qexp.agent.setup import initialize_machine, initialize_project, register_projects
+    from qqtools.plugins.qexp.cli.entrypoint import main
+    from qqtools.plugins.qexp.runtime.resources.idle_job import idle_job_guard, write_idle_job_ownership
+
+    runtime = MachineRuntime(tmp_path / "machine")
+    initialize_machine(runtime, "g1", agent_mode="daemon")
+    project = tmp_path / "proj"
+    initialize_project(project)
+    register_projects(runtime, [project])
+
+    now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    runtime_id = runtime.observe_instance_id()
+    inv_rev, _ = load_inventory(runtime)
+    _, bindings = runtime.load_registry()
+    pid = os.getpid()
+    ticks = _pid_start_time_ticks(pid)
+    cfg_rev = load_agent_config(runtime).revision
+    runtime.paths["agent"].mkdir(parents=True, exist_ok=True)
+    runtime.paths["pid"].write_text(f"{pid}\n", encoding="utf-8")
+    atomic_replace(
+        runtime.paths["agent"] / "status.json",
+        {
+            "machine_agent": {
+                "state": "active",
+                "pid": pid,
+                "instance_id": "inst-doc",
+                "pid_start_time_ticks": ticks,
+                "runtime_id": runtime_id,
+                "inventory_revision": inv_rev,
+                "observed_agent_mode": "daemon",
+                "policy_revision_requested": cfg_rev,
+                "policy_revision_acknowledged": cfg_rev,
+                "reconciled_project_ids": [b.project_id for b in bindings],
+                "ready": True,
+                "heartbeat_at": now_iso,
+            }
+        },
+    )
+    lane = {
+        "state": "healthy",
+        "thread_alive": True,
+        "last_cycle_started_at": now_iso,
+        "last_cycle_completed_at": now_iso,
+        "last_success_at": now_iso,
+        "last_failure_at": None,
+        "consecutive_failures": 0,
+        "last_failure": None,
+        "cycle_sequence": 1,
+        "cycle_duration_seconds": 0.01,
+        "missed_deadlines": 0,
+        "effective_stale_after_seconds": 60,
+        "diagnostic_coverage_loss_count": 0,
+        "diagnostic_coverage_degraded": False,
+        "last_liveness_failure": None,
+    }
+    atomic_replace(
+        runtime.root / HEALTH_FILENAME,
+        {
+            "schema_version": HEALTH_SCHEMA_VERSION,
+            "instance_id": "inst-doc",
+            "persisted_at": now_iso,
+            "state": "healthy",
+            "heartbeat": lane,
+            "authority": {**lane, "thread_alive": None},
+            "project_snapshot_publications": {"total": 0, "omitted_count": 0, "items": []},
+        },
+    )
+    atomic_replace(
+        runtime.paths["gpu_policy_observation"],
+        {
+            "gpu_policy_observation": {
+                "instance_id": "inst-doc",
+                "pid": pid,
+                "revision": 1,
+                "fingerprint": "fp-1",
+                "discovery": {"gpu_ids": [0], "status": "available", "reason": None},
+                "view": {"visible_gpu_ids": [0], "reserved_gpu_ids": [], "draining_gpu_ids": []},
+                "observed_at": now_iso,
+            }
+        },
+    )
+    atomic_replace(
+        runtime.project_paths(bindings[0].project_id)["root"] / "snapshot-observation.json",
+        {
+            "snapshot_observation": {
+                "runtime_id": runtime_id,
+                "agent_instance_id": "inst-doc",
+                "project_id": bindings[0].project_id,
+                "registration_generation": bindings[0].registration_generation,
+                "snapshot_at": now_iso,
+                "heartbeat_interval_seconds": 5.0,
+            }
+        },
+    )
+    SchedulerDiagnosticStore(runtime).record_decision(
+        identity={
+            "producer": "primary_probe",
+            "scope_type": "machine",
+            "runtime_id": runtime_id,
+            "reason_code": "healthy",
+        },
+        outcome="allowed",
+    )
+
+    set_idle_job_config(runtime, enabled=True, command="python -c pass")
+    with idle_job_guard(runtime.root):
+        write_idle_job_ownership(
+            runtime.root,
+            {
+                "version": 2,
+                "runtime_id": "foreign-runtime",
+                "boot_id": current_boot_id(),
+                "instance_id": uuid.uuid4().hex,
+                "phase": "running",
+                "config_revision": 1,
+                "gpu_ids": [0],
+                "parent_pid": pid,
+                "parent_start_ticks": ticks,
+                "created_at": now_iso,
+            },
+        )
+
+    # 1. machine_doctor: exit 0, healthy machine status, separate blocked capability + admission warning
+    monkeypatch.chdir(tmp_path)
+    assert main(["--machine-runtime-root", str(runtime.root), "doctor", "--json"]) == 0
+    md = json.loads(capsys.readouterr().out)
+    assert md["kind"] == "machine_doctor" and md["status"] == "healthy"
+    assert md["issues"] == []
+    assert md["capabilities"]["idle_job"]["status"] == "blocked"
+    assert md["capabilities"]["idle_job"]["detail"]["training_admission_impact"] == "may_block"
+    assert main(["--machine-runtime-root", str(runtime.root), "doctor"]) == 0
+    md_human = capsys.readouterr().out
+    assert "Idle job Blocked" in md_human and "training admission may be blocked" in md_human
+
+    # 2. project_doctor & --fix: exit 0, findings empty, repair not_requested, human shows Machine idle job
+    assert main(["--machine-runtime-root", str(runtime.root), "doctor", "-p", str(project), "--json"]) == 0
+    pd = json.loads(capsys.readouterr().out)
+    assert pd["kind"] == "project_doctor" and pd["status"] == "healthy"
+    assert pd["findings"] == []
+    assert pd["capabilities"]["idle_job"]["status"] == "blocked"
+    assert main(["--machine-runtime-root", str(runtime.root), "doctor", "-p", str(project), "--fix", "--json"]) == 0
+    pd_fix = json.loads(capsys.readouterr().out)
+    assert pd_fix["repair"]["status"] == "not_needed"
+    assert pd_fix["findings"] == []
+    assert main(["--machine-runtime-root", str(runtime.root), "doctor", "-p", str(project)]) == 0
+    pd_human = capsys.readouterr().out
+    assert "Machine idle job Blocked" in pd_human and "training admission may be blocked" in pd_human
+
+    # 3. Real machine_doctor --fix and project_doctor --fix repair candidates remain isolated from capability faults
+    from qqtools.plugins.qexp.agent.scheduler_diagnostics import SchedulerDiagnosticStore
+    from qqtools.plugins.qexp.cli import lifecycle_doctor as doc_cli
+    from tests.helpers.qexp.scheduler_recovery import overdue_identity
+
+    store = SchedulerDiagnosticStore(runtime)
+    store.observe_finding(
+        identity=overdue_identity(runtime, "selected", "generation", 1),
+        severity="fault",
+        source_revision={"registry_revision": 1},
+        details={},
+    )
+
+    # Machine doctor --fix with real scheduler repair candidate (confirmation_required non-interactively)
+    assert main(["--machine-runtime-root", str(runtime.root), "doctor", "--fix", "--json"]) == 1
+    md_fix = json.loads(capsys.readouterr().out)
+    assert md_fix["kind"] == "machine_doctor" and md_fix["repair"]["status"] == "confirmation_required"
+    assert md_fix["capabilities"]["idle_job"]["status"] == "blocked"
+
+    # Project doctor --fix with real project repair candidate selects only project repair
+    from tests.fixtures.qexp_fault_worlds import expire_registration
+
+    expire_registration(project, "g1")
+    with monkeypatch.context() as patch:
+        patch.setattr(doc_cli, "_is_interactive_repair", lambda _args: False)
+        assert main(["--machine-runtime-root", str(runtime.root), "doctor", "-p", str(project), "--fix", "--json"]) == 1
+        pd_real_fix = json.loads(capsys.readouterr().out)
+        assert pd_real_fix["repair"]["status"] == "confirmation_required"
+        assert [item["code"] for item in pd_real_fix["findings"]] == ["registration_expired"]
+        assert pd_real_fix["capabilities"]["idle_job"]["status"] == "blocked"

@@ -109,3 +109,72 @@ def test_unsupported_owner_blocks_training_without_rewrite(tmp_path, version, ph
         reserve(tmp_path, "training", [0])
     assert path.read_bytes() == original
     assert not reservation_snapshot(tmp_path).reservations
+
+
+def test_ownership_faults_surface_admission_impact_without_blocking_intake(tmp_path):
+    from qqtools.plugins.qexp.agent.context import MachineRuntime
+    from qqtools.plugins.qexp.agent.idle_job_config import set_idle_job_config
+    from qqtools.plugins.qexp.agent.idle_job_process import current_boot_id
+    from qqtools.plugins.qexp.agent.intake import assess_machine
+    from qqtools.plugins.qexp.agent.setup import initialize_machine
+
+    runtime = MachineRuntime(tmp_path / "machine")
+    initialize_machine(runtime, "g1", agent_mode="daemon")
+    runtime_id = runtime.observe_instance_id()
+    boot_id = current_boot_id()
+
+    def base_owner(**changes):
+        return {
+            "version": 2,
+            "runtime_id": runtime_id,
+            "boot_id": boot_id,
+            "instance_id": uuid.uuid4().hex,
+            "phase": "running",
+            "config_revision": 1,
+            "gpu_ids": [0],
+            "parent_pid": 123,
+            "parent_start_ticks": 1,
+            "created_at": "2026-11-04T00:00:00Z",
+            **changes,
+        }
+
+    # 1. Foreign ownership
+    with idle_job_guard(runtime.root):
+        write_idle_job_ownership(runtime.root, base_owner(runtime_id="foreign-runtime"))
+    cap = assess_machine(runtime)["capabilities"]["idle_job"]
+    assert cap["status"] == "blocked" and cap["code"] == "foreign_ownership"
+    assert cap["requires_action"] is True and cap["detail"]["training_admission_impact"] == "may_block"
+
+    # 2. Foreign boot
+    with idle_job_guard(runtime.root):
+        write_idle_job_ownership(runtime.root, base_owner(boot_id=str(uuid.uuid4())))
+    cap = assess_machine(runtime)["capabilities"]["idle_job"]
+    assert cap["status"] == "blocked" and cap["code"] == "foreign_boot"
+    assert cap["requires_action"] is True and cap["detail"]["training_admission_impact"] == "may_block"
+
+    # 3. Malformed ownership & unsupported owner version
+    path = runtime.root / "idle-job" / "ownership.json"
+    atomic_replace(path, {"idle_job": {"instance_id": "../bad"}})
+    with pytest.raises(ValueError):
+        reserve(runtime.root, "training", [0])
+    cap = assess_machine(runtime)["capabilities"]["idle_job"]
+    assert cap["status"] == "blocked" and cap["code"] == "malformed_ownership"
+    assert cap["detail"]["training_admission_impact"] == "may_block"
+
+    atomic_replace(path, {"idle_job": {**base_owner(), "version": 99}})
+    with pytest.raises(ValueError):
+        reserve(runtime.root, "training", [0])
+    cap = assess_machine(runtime)["capabilities"]["idle_job"]
+    assert cap["status"] == "blocked" and cap["code"] == "malformed_ownership"
+    assert cap["detail"]["training_admission_impact"] == "may_block"
+
+    # 4. Disabled config with retained valid ownership (stopped agent)
+    set_idle_job_config(runtime, enabled=False)
+    with idle_job_guard(runtime.root):
+        write_idle_job_ownership(runtime.root, base_owner())
+    with pytest.raises(IdleJobAdmissionBlocked):
+        reserve(runtime.root, "training", [0])
+    cap = assess_machine(runtime)["capabilities"]["idle_job"]
+    assert cap["status"] == "blocked"
+    assert cap["requires_action"] is True
+    assert cap["detail"]["training_admission_impact"] == "may_block"

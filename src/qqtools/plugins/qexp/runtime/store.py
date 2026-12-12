@@ -10,7 +10,12 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Callable, Iterator, Literal, TypeVar
 
-from ..infrastructure.filesystem import atomic_replace_bytes_advisory, fsync_directory, read_regular_bytes_limited
+from ..infrastructure.filesystem import (
+    atomic_replace_bytes_advisory,
+    fsync_directory,
+    read_regular_bytes_limited,
+    read_regular_bytes_limited_at,
+)
 from .work_budget import diagnostic_increment, diagnostic_span
 
 T = TypeVar("T")
@@ -314,6 +319,38 @@ class DirectorySyncBatch:
             self.flush()
 
 
+def _decode_regular_json_object(encoded: bytes, *, record_type: str, label: Path | str) -> dict[str, Any]:
+    value = json.loads(encoded.decode("utf-8"))
+    if type(value) is not dict:
+        raise ValueError(f"{record_type} must be a JSON object: {label}")
+    return value
+
+
+@diagnostic_span("store.read_json_limited")
+def read_regular_json_limited_at(
+    dir_fd: int,
+    name: str,
+    *,
+    max_bytes: int,
+    record_type: str = "json_record",
+    display_path: Path | None = None,
+) -> dict[str, Any]:
+    """Read one bounded regular JSON object inside dir_fd without following symlinks."""
+    _require_migration_json_io_authorization()
+    encoded = read_regular_bytes_limited_at(
+        dir_fd,
+        name,
+        max_bytes=max_bytes,
+        record_type=record_type,
+        display_path=display_path,
+    )
+    return _decode_regular_json_object(
+        encoded,
+        record_type=record_type,
+        label=display_path if display_path is not None else name,
+    )
+
+
 @diagnostic_span("store.read_json_limited")
 def read_regular_json_limited(
     path: Path,
@@ -324,10 +361,7 @@ def read_regular_json_limited(
     """Read one bounded regular JSON object without following symlinks."""
     _require_migration_json_io_authorization()
     encoded = read_regular_bytes_limited(path, max_bytes=max_bytes, record_type=record_type)
-    value = json.loads(encoded.decode("utf-8"))
-    if type(value) is not dict:
-        raise ValueError(f"{record_type} must be a JSON object: {path}")
-    return value
+    return _decode_regular_json_object(encoded, record_type=record_type, label=path)
 
 
 def replace_snapshot_if_changed(path: Path, value: dict[str, Any]) -> bool:

@@ -257,3 +257,336 @@ def test_malformed_registry_blocked_and_unavailable_cwd_guidance(runtime, tmp_pa
     atomic_replace(registry_path, raw)
     report = json.loads(run(runtime, capsys, "status", "--json"))
     assert report["intake"] == "blocked" and report["issues"][0]["code"] == "malformed_record"
+
+
+def test_capability_paths_isolation_and_cli_precedence(runtime, tmp_path, monkeypatch, capsys):
+    import socket
+    from datetime import datetime, timezone
+
+    from qqtools.plugins.qexp.agent import capabilities as cap_mod
+    from qqtools.plugins.qexp.agent import intake as intake_mod
+    from qqtools.plugins.qexp.agent.config import load_agent_config
+    from qqtools.plugins.qexp.agent.control_plane_health import HEALTH_FILENAME, HEALTH_SCHEMA_VERSION
+    from qqtools.plugins.qexp.agent.diagnostic_recovery import _pid_start_time_ticks
+    from qqtools.plugins.qexp.agent.idle_job_config import set_idle_job_config
+    from qqtools.plugins.qexp.agent.idle_job_process import current_boot_id
+    from qqtools.plugins.qexp.agent.inventory import load_inventory
+    from qqtools.plugins.qexp.agent.scheduler_diagnostics import SchedulerDiagnosticStore
+    from qqtools.plugins.qexp.runtime.resources.idle_job import idle_job_guard, write_idle_job_ownership
+
+    # 1. Early-return path 1: uninitialized runtime (disabled, no files created) + lingering ownership.json
+    fresh = MachineRuntime(tmp_path / "uninit-cap")
+    fresh_rep = intake_mod.assess_machine(fresh)
+    assert fresh_rep["capabilities"]["idle_job"]["status"] == "disabled"
+    assert not fresh.root.exists()
+
+    orphan_dir = tmp_path / "orphan-ident"
+    initialize_machine(MachineRuntime(orphan_dir), "g-orphan", agent_mode="daemon")
+    (orphan_dir / "identity.json").unlink()
+    atomic_replace(orphan_dir / "idle-job" / "ownership.json", {"idle_job": {"bad": True}})
+    orphan_rep = intake_mod.assess_machine(MachineRuntime(orphan_dir))
+    assert orphan_rep["issues"][0]["code"] == "identity_unavailable"
+    assert orphan_rep["capabilities"]["idle_job"]["status"] == "blocked"
+    assert orphan_rep["capabilities"]["idle_job"]["detail"]["training_admission_impact"] == "may_block"
+
+    # 2. Early-return path 2: roster failure still populates capabilities.idle_job
+    proj = tmp_path / "proj"
+    initialize_project(proj)
+    register_projects(runtime, [proj])
+    inv_bytes = runtime.paths["inventory"].read_bytes()
+    runtime.paths["inventory"].write_text("{corrupt")
+    roster_fail_rep = intake_mod.assess_machine(runtime)
+    assert not roster_fail_rep["roster_known"]
+    assert roster_fail_rep["capabilities"]["idle_job"]["status"] == "disabled"
+    runtime.paths["inventory"].write_bytes(inv_bytes)
+
+    # 3. Early-return path 3: observation_failed still populates capabilities.idle_job
+    with monkeypatch.context() as patch:
+        patch.setattr(intake_mod, "_projects", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("boom")))
+        obs_fail_rep = intake_mod.assess_machine(runtime)
+        assert obs_fail_rep["issues"][0]["code"] == "observation_failed"
+        assert obs_fail_rep["capabilities"]["idle_job"]["status"] == "disabled"
+
+    # 4. Seed a ready running agent and test disabled / healthy / blocked CLI isolation & precedence
+    now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    runtime_id = runtime.observe_instance_id()
+    inv_rev, _ = load_inventory(runtime)
+    _, bindings = runtime.load_registry()
+    pid = os.getpid()
+    ticks = _pid_start_time_ticks(pid)
+    cfg_rev = load_agent_config(runtime).revision
+    runtime.paths["agent"].mkdir(parents=True, exist_ok=True)
+    runtime.paths["pid"].write_text(f"{pid}\n", encoding="utf-8")
+    atomic_replace(
+        runtime.paths["agent"] / "status.json",
+        {
+            "machine_agent": {
+                "state": "active",
+                "pid": pid,
+                "instance_id": "inst-1",
+                "pid_start_time_ticks": ticks,
+                "runtime_id": runtime_id,
+                "inventory_revision": inv_rev,
+                "observed_agent_mode": "daemon",
+                "policy_revision_requested": cfg_rev,
+                "policy_revision_acknowledged": cfg_rev,
+                "reconciled_project_ids": [b.project_id for b in bindings],
+                "ready": True,
+                "heartbeat_at": now_iso,
+            }
+        },
+    )
+    lane = {
+        "state": "healthy",
+        "thread_alive": True,
+        "last_cycle_started_at": now_iso,
+        "last_cycle_completed_at": now_iso,
+        "last_success_at": now_iso,
+        "last_failure_at": None,
+        "consecutive_failures": 0,
+        "last_failure": None,
+        "cycle_sequence": 1,
+        "cycle_duration_seconds": 0.01,
+        "missed_deadlines": 0,
+        "effective_stale_after_seconds": 60,
+        "diagnostic_coverage_loss_count": 0,
+        "diagnostic_coverage_degraded": False,
+        "last_liveness_failure": None,
+    }
+    atomic_replace(
+        runtime.root / HEALTH_FILENAME,
+        {
+            "schema_version": HEALTH_SCHEMA_VERSION,
+            "instance_id": "inst-1",
+            "persisted_at": now_iso,
+            "state": "healthy",
+            "heartbeat": lane,
+            "authority": {**lane, "thread_alive": None},
+            "project_snapshot_publications": {"total": 0, "omitted_count": 0, "items": []},
+        },
+    )
+    atomic_replace(
+        runtime.paths["gpu_policy_observation"],
+        {
+            "gpu_policy_observation": {
+                "instance_id": "inst-1",
+                "pid": pid,
+                "revision": 1,
+                "fingerprint": "fp-1",
+                "discovery": {"gpu_ids": [0], "status": "available", "reason": None},
+                "view": {"visible_gpu_ids": [0], "reserved_gpu_ids": [], "draining_gpu_ids": []},
+                "observed_at": now_iso,
+            }
+        },
+    )
+    atomic_replace(
+        runtime.project_paths(bindings[0].project_id)["root"] / "snapshot-observation.json",
+        {
+            "snapshot_observation": {
+                "runtime_id": runtime_id,
+                "agent_instance_id": "inst-1",
+                "project_id": bindings[0].project_id,
+                "registration_generation": bindings[0].registration_generation,
+                "snapshot_at": now_iso,
+                "heartbeat_interval_seconds": 5.0,
+            }
+        },
+    )
+    SchedulerDiagnosticStore(runtime).record_decision(
+        identity={
+            "producer": "primary_probe",
+            "scope_type": "machine",
+            "runtime_id": runtime_id,
+            "reason_code": "healthy",
+        },
+        outcome="allowed",
+    )
+
+    # Disabled: quiet in compact human output, visible in --details & --json
+    disabled_out = run(runtime, capsys, "status")
+    assert "Idle job" not in disabled_out
+    assert "Idle job: disabled" in run(runtime, capsys, "status", "--details")
+
+    # Healthy: compact line in machine scope, omitted in compact project scope
+    set_idle_job_config(runtime, enabled=True, command="python -c pass")
+    atomic_replace(
+        runtime.root / "idle-job" / "status.json",
+        {
+            "idle_job_status": {
+                "version": 1,
+                "state": "running",
+                "reason": "running",
+                "configured_gpu_ids": [-1],
+                "resolved_gpu_ids": [0],
+                "process": None,
+                "started_at": now_iso,
+                "last_exit_reason": None,
+                "next_retry_at": None,
+                "log_path": None,
+                "config_revision": 1,
+                "supervision_active": True,
+                "runtime_id": runtime_id,
+                "failure_count": 0,
+            }
+        },
+    )
+    with idle_job_guard(runtime.root):
+        write_idle_job_ownership(
+            runtime.root,
+            {
+                "version": 2,
+                "runtime_id": runtime_id,
+                "boot_id": current_boot_id(),
+                "instance_id": "a" * 32,
+                "phase": "running",
+                "config_revision": 1,
+                "gpu_ids": [0],
+                "parent_pid": pid,
+                "parent_start_ticks": ticks,
+                "created_at": now_iso,
+            },
+        )
+    healthy_out = run(runtime, capsys, "status")
+    assert "Idle job Healthy (running)" in healthy_out
+    assert "Idle job" not in run(runtime, capsys, "status", "-p", str(proj))
+
+    # Blocked (foreign_ownership) while intake is ready: --check still passes (exit 0),
+    # intake/issues/requires_action stay isolated, admission impact + Next: are surfaced.
+    with idle_job_guard(runtime.root):
+        write_idle_job_ownership(
+            runtime.root,
+            {
+                "version": 2,
+                "runtime_id": "foreign-runtime",
+                "boot_id": current_boot_id(),
+                "instance_id": "b" * 32,
+                "phase": "running",
+                "config_revision": 1,
+                "gpu_ids": [0],
+                "parent_pid": pid,
+                "parent_start_ticks": ticks,
+                "created_at": now_iso,
+            },
+        )
+    chk_json = json.loads(run(runtime, capsys, "status", "--check", "--json", code=0))
+    assert chk_json["intake"] == "ready"
+    assert chk_json["requires_action"] is False
+    assert chk_json["issues"] == []
+    assert chk_json["check"]["passed"] is True
+    assert chk_json["capabilities"]["idle_job"]["status"] == "blocked"
+    assert chk_json["capabilities"]["idle_job"]["detail"]["training_admission_impact"] == "may_block"
+
+    blocked_human = run(runtime, capsys, "status")
+    assert "Idle job Blocked" in blocked_human
+    assert "training admission may be blocked" in blocked_human
+    assert "Next:" in blocked_human and "agent status --details" in blocked_human
+    proj_blocked_human = run(runtime, capsys, "status", "-p", str(proj))
+    assert "training admission may be blocked" in proj_blocked_human
+    assert json.loads(run(runtime, capsys, "status", "--check", "-p", str(proj), "--json", code=0))["check"]["passed"]
+    with monkeypatch.context() as cwd_patch:
+        cwd_patch.chdir(proj)
+        cwd_out = run(runtime, capsys, "status")
+        assert "Idle job Blocked" in cwd_out
+        assert json.loads(run(runtime, capsys, "status", "--check", "--json", code=0))["check"]["passed"]
+
+    # next_action precedence: intake issue takes priority over capability next_action,
+    # and starting/failed --check never promote an unrelated idle_job Next: command.
+    runtime.paths["registration_transaction"].write_text("{}")
+    with_issue = json.loads(run(runtime, capsys, "status", "--json"))
+    assert "doctor" in with_issue["next_action"]
+    assert "agent status --details" in with_issue["capabilities"]["idle_job"]["next_action"]
+    runtime.paths["registration_transaction"].unlink()
+
+    from qqtools.plugins.qexp.cli import intake as cli_intake
+
+    starting_report = {
+        "intake": "starting",
+        "requires_action": False,
+        "scope": "machine",
+        "check": None,
+        "capabilities": {
+            "idle_job": {"status": "degraded", "next_action": "qexp agent status --details", "detail": {}}
+        },
+    }
+    assert cli_intake.promote_capability_next_action(starting_report, None) is None
+    assert (
+        cli_intake.promote_capability_next_action(
+            {**starting_report, "intake": "ready", "check": {"passed": False}}, None
+        )
+        is None
+    )
+
+    # Injected capability-reader failure never changes intake, recovery, issues, requires_action, or exit codes
+    baseline_status = json.loads(run(runtime, capsys, "status", "--check", "--json", code=0))
+    baseline_md = json.loads(run(runtime, capsys, "doctor", "--json", code=0))
+    baseline_pd = json.loads(run(runtime, capsys, "doctor", "-p", str(proj), "--json", code=0))
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            cap_mod, "classify_idle_job_capability", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("x"))
+        )
+        inj_status = json.loads(run(runtime, capsys, "status", "--check", "--json", code=0))
+        assert inj_status["intake"] == baseline_status["intake"]
+        assert inj_status["recovery"] == baseline_status["recovery"]
+        assert inj_status["issues"] == baseline_status["issues"]
+        assert inj_status["requires_action"] == baseline_status["requires_action"]
+        assert inj_status["check"] == baseline_status["check"]
+        inj_md = json.loads(run(runtime, capsys, "doctor", "--json", code=0))
+        assert inj_md["status"] == baseline_md["status"] and inj_md["issues"] == baseline_md["issues"]
+        inj_pd = json.loads(run(runtime, capsys, "doctor", "-p", str(proj), "--json", code=0))
+        assert inj_pd["status"] == baseline_pd["status"] and inj_pd["findings"] == baseline_pd["findings"]
+
+    # Explicit isolation: record prohibited calls outside exception boundaries
+    prohibited_calls: list[tuple[str, object]] = []
+    orig_open = os.open
+    orig_path_open = Path.open
+    orig_read_text = Path.read_text
+    orig_mkdir = Path.mkdir
+
+    def no_write_open(path, flags, *args, **kwargs):
+        if (flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND)) != 0:
+            prohibited_calls.append(("os.open_write", path))
+        if Path(os.path.abspath(path)).is_relative_to(proj):
+            prohibited_calls.append(("os.open_project", path))
+        return orig_open(path, flags, *args, **kwargs)
+
+    def guarded_path_open(self, mode="r", *args, **kwargs):
+        if any(flag in mode for flag in ("w", "a", "x", "+")):
+            prohibited_calls.append(("Path.open_write", self))
+        if Path(os.path.abspath(self)).is_relative_to(proj):
+            prohibited_calls.append(("Path.open_project", self))
+        return orig_path_open(self, mode, *args, **kwargs)
+
+    def guarded_read_text(self, *args, **kwargs):
+        if Path(os.path.abspath(self)).is_relative_to(proj):
+            prohibited_calls.append(("Path.read_text_project", self))
+        return orig_read_text(self, *args, **kwargs)
+
+    def guarded_mkdir(self, *args, **kwargs):
+        prohibited_calls.append(("Path.mkdir", self))
+        return orig_mkdir(self, *args, **kwargs)
+
+    def record_forbidden(label):
+        def _blocked(*args, **kwargs):
+            prohibited_calls.append((label, args[:2]))
+            raise AssertionError(f"forbidden {label}")
+
+        return _blocked
+
+    with monkeypatch.context() as iso:
+        from qqtools.plugins.qexp import gpu_policy
+        from qqtools.plugins.qexp.runtime import locks
+        from qqtools.plugins.qexp.runtime.resources import idle_job as idle_res
+
+        iso.setattr(os, "open", no_write_open)
+        iso.setattr(Path, "open", guarded_path_open)
+        iso.setattr(Path, "read_text", guarded_read_text)
+        iso.setattr(Path, "mkdir", guarded_mkdir)
+        iso.setattr(locks, "exclusive", record_forbidden("locks.exclusive"))
+        iso.setattr(locks, "shared", record_forbidden("locks.shared"))
+        iso.setattr(idle_res, "idle_job_guard", record_forbidden("idle_job_guard"))
+        iso.setattr(gpu_policy, "show_gpu_policy", record_forbidden("show_gpu_policy"))
+        iso.setattr(gpu_policy, "discover_gpu_inventory", record_forbidden("discover_gpu_inventory"))
+        iso.setattr(socket, "socket", record_forbidden("socket.socket"))
+        run(runtime, capsys, "status", "--json", code=0)
+        run(runtime, capsys, "doctor", "--json", code=0)
+    assert prohibited_calls == []

@@ -85,7 +85,11 @@ def current_boot_id() -> str:
     """Return the current Linux boot identity as a canonical UUID string."""
     _require_linux()
     try:
-        value = _BOOT_ID_PATH.read_text(encoding="ascii").strip()
+        with _BOOT_ID_PATH.open("rb") as handle:
+            raw = handle.read(257)
+        if len(raw) > 256:
+            raise RuntimeError("Linux boot identity exceeds size limit")
+        value = raw.decode("ascii").strip()
     except (OSError, UnicodeError) as exc:
         raise RuntimeError("could not read the Linux boot identity") from exc
     try:

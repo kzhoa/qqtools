@@ -77,7 +77,7 @@ def get_machine_agent_status(
     inspect_projects: bool = True,
 ) -> dict[str, Any]:
     """Return machine-agent process and project-registry status."""
-    from .idle_job_status import idle_job_status
+    from .idle_job_status import observe_idle_job_status
     from .readiness import machine_project_readiness
     from .recovery_capture import inspect_recovery_capture
     from .upgrade_discovery import inspect_registered_upgrades
@@ -283,22 +283,12 @@ def get_machine_agent_status(
             "warnings": [{"reason": "gpu_policy_unavailable", "message": "GPU policy status is unavailable."}],
             "agent_running": running,
         }
-    try:
-        idle_job = idle_job_status(machine_runtime, runtime_id=runtime_id)
-    except (OSError, RuntimeError, TypeError, ValueError, KeyError):
-        idle_job = {
-            "state": "blocked",
-            "reason": "status_unavailable",
-            "supervision_active": False,
-        }
-    if identity is None and idle_job.get("supervision_active") is True:
-        idle_job = dict(idle_job)
-        idle_job["state"] = "stopping" if idle_job.get("state") == "stopping" else "blocked"
-        idle_job["reason"] = "agent_unavailable"
-        idle_job["supervision_active"] = False
-    idle_job["demand_detail"] = display_fn(
-        idle_job.get("demand_detail"),
+    idle_job = observe_idle_job_status(
+        machine_runtime,
+        runtime_id=runtime_id,
+        agent_verified=identity is not None,
         agent_instance_id=identity[1] if running and identity is not None else None,
+        display_fn=display_fn,
     )
     ready = bool(process_status.get("ready")) and running and inventory_converged
     result = {

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import re
 import stat
@@ -11,9 +12,10 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Iterator
 
+from ...infrastructure.filesystem import open_directory_nofollow
 from ..locks import exclusive
 from ..paths import local_paths
-from ..store import atomic_replace, read_json_limited, require_json_size
+from ..store import atomic_replace, read_regular_json_limited_at, require_json_size
 
 IDLE_JOB_RECORD_MAX_BYTES = 64 * 1024
 _INSTANCE_ID_PATTERN = re.compile(r"[0-9a-f]{32}\Z")
@@ -67,16 +69,26 @@ def _require_directory(path: Path, label: str) -> bool:
     return True
 
 
-def _read_record(path: Path, label: str) -> dict[str, Any] | None:
+def _read_record_at(dir_fd: int, name: str, idle_root: Path, label: str) -> dict[str, Any] | None:
+    path = idle_root / name
     try:
-        metadata = path.stat(follow_symlinks=False)
+        metadata = os.lstat(name, dir_fd=dir_fd)
     except FileNotFoundError:
         return None
     except OSError as exc:
         raise OSError(f"{label} is unavailable: {path}") from exc
     if not stat.S_ISREG(metadata.st_mode):
         raise ValueError(f"{label} must be a regular file: {path}")
-    return read_json_limited(path, max_bytes=IDLE_JOB_RECORD_MAX_BYTES, record_type=label)
+    try:
+        return read_regular_json_limited_at(
+            dir_fd,
+            name,
+            max_bytes=IDLE_JOB_RECORD_MAX_BYTES,
+            record_type=label,
+            display_path=path,
+        )
+    except FileNotFoundError:
+        return None
 
 
 def _require_bounded_text(value: object, label: str, *, maximum: int = 128) -> str:
@@ -217,15 +229,26 @@ def idle_job_instance_path(root: Path | Any, instance_id: str) -> Path:
     return _idle_job_root(root) / "instances" / validated
 
 
-def read_idle_job_ownership(root: Path | Any) -> dict[str, Any] | None:
-    """Read and validate the permanent Idle Job ownership record."""
-    idle_root = _idle_job_root(root)
-    if not _require_directory(idle_root, "Idle Job root"):
-        return None
-    value = _read_record(idle_root / "ownership.json", "idle_job_ownership")
+def read_idle_job_ownership_at(dir_fd: int, idle_root: Path) -> dict[str, Any] | None:
+    """Read and validate ownership from an already-opened idle-job directory descriptor."""
+    value = _read_record_at(dir_fd, "ownership.json", idle_root, "idle_job_ownership")
     if value is None:
         return None
     return _validate_ownership(value)
+
+
+def read_idle_job_ownership(root: Path | Any) -> dict[str, Any] | None:
+    """Read and validate the permanent Idle Job ownership record."""
+    idle_root = _idle_job_root(root)
+    try:
+        with open_directory_nofollow(idle_root) as dir_fd:
+            return read_idle_job_ownership_at(dir_fd, idle_root)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        if exc.errno in {errno.ELOOP, errno.ENOTDIR}:
+            raise ValueError(f"Idle Job root must be a directory: {idle_root}") from exc
+        raise OSError(f"Idle Job root is unavailable: {idle_root}") from exc
 
 
 def write_idle_job_ownership(root: Path | Any, record: dict[str, Any]) -> None:
@@ -258,9 +281,15 @@ def clear_idle_job_ownership(root: Path | Any, instance_id: str) -> None:
 def read_idle_job_demand(root: Path | Any) -> int:
     """Read the monotonic Idle Job training-demand revision."""
     idle_root = _idle_job_root(root)
-    if not _require_directory(idle_root, "Idle Job root"):
+    try:
+        with open_directory_nofollow(idle_root) as dir_fd:
+            value = _read_record_at(dir_fd, "demand.json", idle_root, "idle_job_demand")
+    except FileNotFoundError:
         return 0
-    value = _read_record(idle_root / "demand.json", "idle_job_demand")
+    except OSError as exc:
+        if exc.errno in {errno.ELOOP, errno.ENOTDIR}:
+            raise ValueError(f"Idle Job root must be a directory: {idle_root}") from exc
+        raise OSError(f"Idle Job root is unavailable: {idle_root}") from exc
     if value is None:
         return 0
     return _validate_demand(value)
@@ -303,6 +332,7 @@ __all__ = [
     "idle_job_instance_path",
     "read_idle_job_demand",
     "read_idle_job_ownership",
+    "read_idle_job_ownership_at",
     "require_idle_job_released",
     "write_idle_job_ownership",
 ]

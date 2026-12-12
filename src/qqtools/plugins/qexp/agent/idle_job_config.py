@@ -10,7 +10,8 @@ from pathlib import Path
 from typing import Any
 
 from ..config_types import MAX_IDLE_JOB_STOP_TIMEOUT_SECONDS
-from ..runtime.store import atomic_replace, read_json_limited
+from ..infrastructure.filesystem import open_directory_nofollow
+from ..runtime.store import atomic_replace, read_regular_json_limited_at
 
 IDLE_JOB_CONFIG_VERSION = 1
 IDLE_JOB_CONFIG_MAX_BYTES = 65_536
@@ -299,14 +300,16 @@ def _config_path(runtime: Any) -> Path:
     return _runtime_root(runtime) / "idle-job" / "config.json"
 
 
-def load_idle_job_config(runtime: Any) -> IdleJobConfig:
-    """Read the machine-local Idle Job config without requiring initialization."""
-    path = _config_path(runtime)
+def load_idle_job_config_at(dir_fd: int, *, display_root: Path | None = None) -> IdleJobConfig:
+    """Read Idle Job config from an already-opened idle-job directory descriptor."""
+    display_path = (display_root / "config.json") if display_root is not None else None
     try:
-        envelope = read_json_limited(
-            path,
+        envelope = read_regular_json_limited_at(
+            dir_fd,
+            "config.json",
             max_bytes=IDLE_JOB_CONFIG_MAX_BYTES,
             record_type="idle_job_config",
+            display_path=display_path,
         )
     except FileNotFoundError:
         return IdleJobConfig()
@@ -316,6 +319,18 @@ def load_idle_job_config(runtime: Any) -> IdleJobConfig:
     if not isinstance(raw_config, dict):
         raise ValueError("idle job config envelope must contain an object under 'idle_job'.")
     return IdleJobConfig.from_dict(raw_config)
+
+
+def load_idle_job_config(runtime: Any) -> IdleJobConfig:
+    """Read the machine-local Idle Job config without requiring initialization."""
+    path = _config_path(runtime)
+    try:
+        with open_directory_nofollow(path.parent) as dir_fd:
+            return load_idle_job_config_at(dir_fd, display_root=path.parent)
+    except FileNotFoundError:
+        return IdleJobConfig()
+    except OSError as exc:
+        raise OSError(f"idle job config directory is unavailable: {path.parent}") from exc
 
 
 def _as_mutable_runtime(runtime: Any) -> Any:
@@ -359,6 +374,7 @@ __all__ = [
     "IdleJobConfig",
     "command_argv",
     "load_idle_job_config",
+    "load_idle_job_config_at",
     "resolve_idle_job_gpus",
     "set_idle_job_config",
     "validate_idle_job_mode",

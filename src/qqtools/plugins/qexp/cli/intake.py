@@ -112,6 +112,55 @@ def next_action(runtime: MachineRuntime, report: dict, guard: str | None) -> str
     return _next_action_with_prompt(runtime, report, guard)[0]
 
 
+def idle_job_capability_command(runtime: MachineRuntime, capability: dict, guard: str | None) -> str | None:
+    """Return a concrete next command for an unhealthy Idle Job capability."""
+    status = capability.get("status")
+    if status not in {"degraded", "blocked", "unknown"}:
+        return None
+    code = capability.get("code")
+    if code == "agent_stopped":
+        return lifecycle_command(runtime, "agent", "start", expect_machine=guard)
+    if code in {"config_or_state_unavailable", "config_invalid", "invalid_configuration"}:
+        return lifecycle_command(runtime, "agent", "config", "idle-job", "show", expect_machine=guard)
+    if code in {"gpu_policy_unavailable", "gpu_inventory_unavailable"}:
+        return lifecycle_command(runtime, "gpus", expect_machine=guard)
+    return lifecycle_command(runtime, "agent", "status", "--details", expect_machine=guard)
+
+
+def populate_capability_actions(runtime: MachineRuntime, report: dict, guard: str | None) -> None:
+    """Attach copyable capability next_action commands without mutating intake."""
+    capabilities = report.get("capabilities")
+    if not isinstance(capabilities, dict):
+        return
+    idle_job = capabilities.get("idle_job")
+    if isinstance(idle_job, dict):
+        idle_job["next_action"] = idle_job_capability_command(runtime, idle_job, guard)
+
+
+def promote_capability_next_action(report: dict, action: str | None) -> str | None:
+    """Promote capability next_action only when not --check and target intake needs no action."""
+    if action is not None or report.get("check") is not None:
+        return action
+    target = report.get("project") if report.get("scope") == "project" else report
+    if (
+        not isinstance(target, dict)
+        or target.get("requires_action")
+        or target.get("intake") not in {"ready", "inactive"}
+    ):
+        return None
+    idle_cap = report.get("capabilities", {}).get("idle_job")
+    if not isinstance(idle_cap, dict) or idle_cap.get("status") not in {"degraded", "blocked", "unknown"}:
+        return None
+    idle_action = idle_cap.get("next_action")
+    if not isinstance(idle_action, str) or not idle_action:
+        return None
+    if report.get("scope") == "project":
+        detail = idle_cap.get("detail")
+        if not isinstance(detail, dict) or detail.get("training_admission_impact") != "may_block":
+            return None
+    return idle_action
+
+
 def dispatch_status(args: argparse.Namespace) -> CommandOutcome:
     if args.runtime_root is not None:
         raise CliUsageError("Use --machine-runtime-root to select the local machine.")
@@ -121,6 +170,7 @@ def dispatch_status(args: argparse.Namespace) -> CommandOutcome:
         cwd = None
     runtime = MachineRuntime(args.machine_runtime_root)
     report = assess_machine(runtime)
+    populate_capability_actions(runtime, report, args.expect_machine)
     project = match_project(report["projects"], args.project, cwd)
     explicit = args.project is not None
     if explicit and not project:
@@ -150,6 +200,8 @@ def dispatch_status(args: argparse.Namespace) -> CommandOutcome:
     action, enable_prompt = (
         (None, False) if (args.check and passed) else _next_action_with_prompt(runtime, report, args.expect_machine)
     )
+    if not (args.check and passed):
+        action = promote_capability_next_action(report, action)
     report["next_action"] = action
     presentation: dict[str, object] = {"details": args.details}
     if enable_prompt:

@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from .core import OutputContract, OutputKind
+from .intake import idle_job_healthy_label, idle_job_unhealthy_lines, validate_capabilities
 from .primitives import (
     _mapping,
     _required,
@@ -175,6 +176,7 @@ def _validate_doctor(payload: Any) -> None:
         _required_sequence(value, key, label)
     _required_bool(value, "maintenance", label)
     _required_mapping(value, "repair", label)
+    validate_capabilities(value, label)
 
 
 def _render_doctor(result: Mapping[str, Any], _presentation: Mapping[str, object]) -> str:
@@ -222,6 +224,30 @@ def _render_doctor(result: Mapping[str, Any], _presentation: Mapping[str, object
             lines.append(_sanitize(repair["reason"]))
         if repair.get("cause"):
             lines.append(_sanitize(repair["cause"]))
+    idle_cap = result.get("capabilities", {}).get("idle_job", {})
+    idle_status = idle_cap.get("status")
+    if idle_status in {"degraded", "blocked", "unknown"}:
+        suppressed = {item["command"] for item in result["findings"] if item.get("command")}
+        for index, line in enumerate(
+            idle_job_unhealthy_lines(
+                idle_cap,
+                prefix="Machine idle job",
+                top_level_next_action=result.get("next_action"),
+                suppressed_next_actions=suppressed,
+                include_next_action=True,
+            )
+        ):
+            if index == 0 or line.startswith("Warning:"):
+                lines.append(style_warning(line, color=color))
+            elif line.lstrip().startswith("Next:"):
+                lines.append(style_dim(line.strip(), color=color))
+            else:
+                lines.append(line)
+    elif _presentation.get("details"):
+        if idle_status == "disabled":
+            lines.append("Idle job: disabled")
+        elif idle_status == "healthy":
+            lines.append(f"Idle job: healthy ({idle_job_healthy_label(idle_cap)})")
     return "\n".join(lines)
 
 

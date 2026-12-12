@@ -313,12 +313,25 @@ inspects the agent process and runtime.
   requested, then contains `passed` and `reason` for the selected scope. Assessments
   separate `intake` (ready, degraded, blocked, starting, unknown, inactive) from
   `recovery` and `requires_action`. `projects` and `issues` supply the breakdown;
-  an unknown roster is not an empty roster (`roster_known: false`).
+  an unknown roster is not an empty roster (`roster_known: false`). Top-level
+  `capabilities.idle_job` (`disabled`, `healthy`, `degraded`, `blocked`, `unknown`)
+  reports read-only Idle Job health without affecting `intake`, `requires_action`,
+  `issues`, or `--check` exit codes. Human `status` is quiet when `disabled`,
+  renders a compact line when `healthy`, and surfaces translated Tier-1/2 guidance
+  (plus a training-admission warning when `training_admission_impact: "may_block"`
+  and a `Next:` command) when unhealthy; compact `-p` project scope and `--check`
+  surface unhealthy capability warnings only when `training_admission_impact: "may_block"`
+  applies, and top-level `next_action` promotes capability remediation only when
+  `--check` is not requested and the selected target is `ready` or `inactive`
+  without required intake action.
 - Machine-only `doctor --json` uses `kind: machine_doctor`, `scope: machine`,
   the machine assessment, diagnostic `status` and `repair`. With a Project it
   retains the Project Doctor fields and adds `kind: project_doctor`, `scope: project`,
   and `optional_actions` (for example, offering only the next safe local drain or
   removal step on an already-disabled Project using its exact registered absolute path).
+  Both doctor variants include `capabilities` as separate machine context in JSON
+  and render unhealthy capability sections without adding capability findings to
+  `issues`, Project `findings`, `doctor --fix` repair selection, or exit codes.
   `doctor --fix` requires an interactive terminal. `-y` can skip confirmation
   only for an authorized repair confined to an explicitly selected Project.
   It cannot select a target or authorize a machine-wide repair.

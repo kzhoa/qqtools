@@ -21,7 +21,7 @@ from ..layout import load_root_config
 from ..runtime.project_format import PROJECT_FORMAT_VERSION
 from .command_format import lifecycle_command as command
 from .errors import CliOperationalError, CliUsageError
-from .intake import machine_issue_command, next_action
+from .intake import machine_issue_command, next_action, populate_capability_actions, promote_capability_next_action
 from .interaction import ask_yes_no, is_interactive_session, read_prompt
 from .lifecycle_doctor_evidence import (
     EVIDENCE_ERRORS,
@@ -633,6 +633,7 @@ def _machine_doctor(
     from .output import CliOutput, OutputKind
 
     report.update(kind="machine_doctor", scope="machine")
+    populate_capability_actions(runtime, report, args.expect_machine)
     resolved_preview = _machine_preview(runtime, report) if preview is _UNSET else preview
     report["repair_available"] = bool(resolved_preview and not args.fix)
     report["repair"] = (
@@ -640,6 +641,8 @@ def _machine_doctor(
         if args.fix and resolved_preview
         else {"status": "unavailable" if args.fix else "not_requested"}
     )
+    if report["repair"].get("status") == "applied":
+        populate_capability_actions(runtime, report, args.expect_machine)
     for issue in report["issues"]:
         if issue.get("record") == "inventory":
             if issue.get("migration_status") == "eligible":
@@ -669,7 +672,7 @@ def _machine_doctor(
         or report["repair"]["status"] in {"declined", "failed", "confirmation_required"}
     )
     report["status"] = "blocked" if blocked else "maintenance" if report["intake"] == "inactive" else "healthy"
-    report["next_action"] = next_action(runtime, report, args.expect_machine)
+    report["next_action"] = promote_capability_next_action(report, next_action(runtime, report, args.expect_machine))
     return CommandOutcome(int(blocked), CliOutput(OutputKind.MACHINE_DOCTOR, report, {"details": args.details}))
 
 
@@ -980,6 +983,8 @@ def dispatch_doctor(args: argparse.Namespace, *, invocation_cwd: Path | None) ->
         else "healthy"
     )
     report.update(kind="project_doctor", scope="project")
+    populate_capability_actions(runtime, machine, args.expect_machine)
+    report["capabilities"] = machine["capabilities"]
     return CommandOutcome(
         int(report["status"] == "blocked"), CliOutput(OutputKind.PROJECT_DOCTOR, report, {"details": args.details})
     )

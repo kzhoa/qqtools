@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from ..runtime.store import read_regular_json_limited
+from .capabilities import assess_machine_capabilities
 from .config import AgentConfig, load_agent_config
 from .context import MachineRuntime
 from .control_plane_health import read_control_plane_health
@@ -297,6 +298,24 @@ def _projects(
         yield {**row, **verdict}
 
 
+def _with_capabilities(
+    runtime: MachineRuntime,
+    report: dict[str, Any],
+    *,
+    runtime_id: str | None,
+    process: dict[str, Any] | None,
+    identity_available: bool,
+) -> dict[str, Any]:
+    report["capabilities"] = assess_machine_capabilities(
+        runtime,
+        runtime_id=runtime_id,
+        agent_state=report["agent"],
+        process=process,
+        identity_available=identity_available,
+    )
+    return report
+
+
 def _assess_machine_with_roster(runtime: MachineRuntime) -> tuple[dict[str, Any], InventoryReconciliation | None]:
     """Collect local evidence independently of Project selection or agent activation."""
     issues = []
@@ -331,7 +350,16 @@ def _assess_machine_with_roster(runtime: MachineRuntime) -> tuple[dict[str, Any]
                     guidance="Check access to the local machine runtime.",
                 )
             )
-        return {**report, **_verdict("unknown", "Machine setup not verified", "action_required")}, None
+        return (
+            _with_capabilities(
+                runtime,
+                {**report, **_verdict("unknown", "Machine setup not verified", "action_required")},
+                runtime_id=None,
+                process=None,
+                identity_available=False,
+            ),
+            None,
+        )
     report.update(machine=config.name, runtime_id=runtime_id)
     report["agent"], process = _process(runtime, runtime_id)
     try:
@@ -356,14 +384,23 @@ def _assess_machine_with_roster(runtime: MachineRuntime) -> tuple[dict[str, Any]
             and i["code"] in {"invalid_json", "unsupported_version", "malformed_record", "duplicate_identity"}
             for i in issues
         )
-        return {
-            **report,
-            **(
-                _verdict("blocked", "Cannot accept new tasks", "action_required")
-                if blocked
-                else _verdict("unknown", "Task intake not verified", "action_required")
+        return (
+            _with_capabilities(
+                runtime,
+                {
+                    **report,
+                    **(
+                        _verdict("blocked", "Cannot accept new tasks", "action_required")
+                        if blocked
+                        else _verdict("unknown", "Task intake not verified", "action_required")
+                    ),
+                },
+                runtime_id=runtime_id,
+                process=process,
+                identity_available=True,
             ),
-        }, None
+            None,
+        )
     try:
         summary, recovery, lanes = {}, {}, {}
         faults = set()
@@ -452,7 +489,16 @@ def _assess_machine_with_roster(runtime: MachineRuntime) -> tuple[dict[str, Any]
             report.update(requires_action=True, recovery="action_required")
         elif recovery.get("state") == "progressing" and not report["requires_action"]:
             report.update(recovery="retrying")
-        return report, roster
+        return (
+            _with_capabilities(
+                runtime,
+                report,
+                runtime_id=runtime_id,
+                process=process,
+                identity_available=True,
+            ),
+            roster,
+        )
     except _ERRORS:
         issues.append(
             dict(
@@ -461,7 +507,16 @@ def _assess_machine_with_roster(runtime: MachineRuntime) -> tuple[dict[str, Any]
                 guidance="Inspect the agent and local runtime.",
             )
         )
-        return {**report, **_verdict("unknown", "Task intake not verified", "unknown")}, roster
+        return (
+            _with_capabilities(
+                runtime,
+                {**report, **_verdict("unknown", "Task intake not verified", "unknown")},
+                runtime_id=runtime_id,
+                process=process,
+                identity_available=True,
+            ),
+            roster,
+        )
 
 
 def assess_machine(runtime: MachineRuntime) -> dict[str, Any]:

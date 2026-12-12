@@ -1847,6 +1847,12 @@ The default `--check` covers all enabled Projects and required machine actions,
 independent of cwd. `-p PATH` narrows the check to that Project and applicable
 machine issues. A live process alone cannot establish readiness. Unreadable
 registration records do not establish that there are no enabled Projects.
+Top-level `capabilities.idle_job` (`L0` additive observation-only) reports
+machine-local Idle Job health (`disabled`, `healthy`, `degraded`, `blocked`, or
+`unknown`) without mutating `intake`, `requires_action`, `issues`, or `--check`
+exit codes. When unresolved ownership or cleanup uncertainty can block GPU or
+CPU training admission, `capabilities.idle_job.detail.training_admission_impact`
+is `"may_block"` and human output surfaces the warning.
 
 `qexp doctor` can diagnose the machine without a Project. It includes a recognized
 current Project or an explicit target, not a saved or environment-selected one.
@@ -3028,7 +3034,12 @@ outside the first version's coordination contract.
 Machine status exposes `idle_job` independently, with states `disabled`,
 `waiting`, `running`, `stopping`, `backoff`, and `blocked`. It reports configured
 and resolved GPUs, process identity, start time, last exit reason, next retry,
-and a separate log path. Readiness means supervision is initialized when enabled;
+and a separate log path. `qexp status` and `qexp doctor` also expose this
+read-only projection under `capabilities.idle_job` (`disabled`, `healthy`,
+`degraded`, `blocked`, `unknown`) with bounded `detail` and
+`training_admission_impact: "may_block"` when unresolved ownership or cleanup
+uncertainty can block GPU or CPU training admission. Readiness means supervision
+is initialized when enabled;
 it does not wait for the idle delay or guarantee a successful command launch.
 Unexpected exits back off exponentially up to 60 seconds, normal exits also
 wait before relaunch, and every retry rechecks training demand.

@@ -914,3 +914,158 @@ def test_expired_gpu_provisional_allows_idle_and_late_attach_revokes_it(tmp_path
         assert reservation_snapshot(runtime.root).active[0]["attempt_id"] == "attempt"
     finally:
         assert supervisor.shutdown()
+
+
+def test_capability_classification_reflects_lifecycle_transitions(tmp_path, monkeypatch):
+    import os
+
+    from qqtools.plugins.qexp.agent.capabilities import assess_machine_capabilities
+    from qqtools.plugins.qexp.agent.config import load_agent_config
+    from qqtools.plugins.qexp.agent.diagnostic_recovery import _pid_start_time_ticks
+    from qqtools.plugins.qexp.agent.intake import assess_machine
+    from qqtools.plugins.qexp.runtime.store import atomic_replace
+
+    runtime = _runtime(tmp_path)
+    set_idle_job_config(runtime, idle_delay_seconds=60)
+    runtime_id = runtime.observe_instance_id()
+    cfg_rev = load_agent_config(runtime).revision
+    pid = os.getpid()
+    ticks = _pid_start_time_ticks(pid)
+    runtime.paths["agent"].mkdir(parents=True, exist_ok=True)
+    runtime.paths["pid"].write_text(f"{pid}\n", encoding="utf-8")
+    atomic_replace(
+        runtime.paths["agent"] / "status.json",
+        {
+            "machine_agent": {
+                "state": "active",
+                "pid": pid,
+                "instance_id": "inst-live",
+                "pid_start_time_ticks": ticks,
+                "runtime_id": runtime_id,
+                "inventory_revision": 0,
+                "observed_agent_mode": "daemon",
+                "policy_revision_requested": cfg_rev,
+                "policy_revision_acknowledged": cfg_rev,
+                "reconciled_project_ids": [],
+                "ready": True,
+                "heartbeat_at": "2026-11-04T00:00:00Z",
+            }
+        },
+    )
+    supervisor = IdleJobSupervisor(runtime)
+    try:
+        # 1. Daemon mode with no registered Projects: intake inactive, idle_job healthy (idle_delay)
+        supervisor.tick(demand="idle", gpu_policy=POLICY)
+        report = assess_machine(runtime)
+        assert report["intake"] == "inactive"
+        assert report["capabilities"]["idle_job"]["status"] == "healthy"
+        assert report["capabilities"]["idle_job"]["code"] == "idle_delay"
+
+        # 2. Training preemption (busy) -> healthy
+        supervisor.tick(demand="busy", gpu_policy=POLICY)
+        cap_busy = assess_machine(runtime)["capabilities"]["idle_job"]
+        assert cap_busy["status"] == "healthy" and cap_busy["code"] == "busy"
+
+        # 3. unknown_demand during waiting -> degraded
+        supervisor.set_demand_observation(
+            "unknown",
+            {"code": "authority_unready", "project_count": 0, "projects": []},
+            agent_instance_id="inst-live",
+        )
+        supervisor.tick(demand="unknown", gpu_policy=POLICY)
+        cap_wait_unk = assess_machine(runtime)["capabilities"]["idle_job"]
+        assert cap_wait_unk["status"] == "degraded" and cap_wait_unk["code"] == "unknown_demand"
+        assert cap_wait_unk["requires_action"] is False
+
+        # 4. unknown_demand during stopping -> degraded
+        from qqtools.plugins.qexp.agent.idle_job_process import current_boot_id
+        from qqtools.plugins.qexp.runtime.resources.idle_job import (
+            clear_idle_job_ownership,
+            idle_job_guard,
+            write_idle_job_ownership,
+        )
+
+        with idle_job_guard(runtime.root):
+            write_idle_job_ownership(
+                runtime.root,
+                {
+                    "version": 2,
+                    "runtime_id": runtime_id,
+                    "boot_id": current_boot_id(),
+                    "instance_id": "a" * 32,
+                    "phase": "stopping",
+                    "config_revision": load_agent_config(runtime).revision,
+                    "gpu_ids": [0],
+                    "parent_pid": pid,
+                    "parent_start_ticks": ticks,
+                    "created_at": "2026-11-04T00:00:00Z",
+                },
+            )
+        try:
+            supervisor._publish(state="stopping", reason="unknown_demand")
+            cap_stop_unk = assess_machine(runtime)["capabilities"]["idle_job"]
+            assert cap_stop_unk["status"] == "degraded" and cap_stop_unk["code"] == "unknown_demand"
+            assert cap_stop_unk["detail"]["state"] == "stopping"
+        finally:
+            with idle_job_guard(runtime.root):
+                clear_idle_job_ownership(runtime.root, "a" * 32)
+
+        # 5. Backoff -> degraded with failure_count and last_exit_reason
+        supervisor._failure_count = 2
+        supervisor._last_exit = {"reason": "nonzero_exit"}
+        supervisor._retry_at = time.time() + 30
+        supervisor._publish(state="backoff", reason="launch_failed")
+        cap_backoff = assess_machine(runtime)["capabilities"]["idle_job"]
+        assert cap_backoff["status"] == "degraded" and cap_backoff["code"] == "backoff"
+        assert cap_backoff["requires_action"] is False
+        assert cap_backoff["detail"]["failure_count"] == 2
+        assert cap_backoff["detail"]["last_exit_reason"] == "nonzero_exit"
+
+        # 6. cleanup_uncertain, config_invalid, malformed_status with retained running & stopping owners -> blocked + may_block
+        for owner_phase in ("running", "stopping"):
+            with idle_job_guard(runtime.root):
+                write_idle_job_ownership(
+                    runtime.root,
+                    {
+                        "version": 2,
+                        "runtime_id": runtime_id,
+                        "boot_id": current_boot_id(),
+                        "instance_id": "b" * 32,
+                        "phase": owner_phase,
+                        "config_revision": load_agent_config(runtime).revision,
+                        "gpu_ids": [0],
+                        "parent_pid": pid,
+                        "parent_start_ticks": ticks,
+                        "created_at": "2026-11-04T00:00:00Z",
+                    },
+                )
+            try:
+                for blocked_reason in ("cleanup_uncertain", "config_invalid"):
+                    supervisor._publish(state="blocked", reason=blocked_reason)
+                    cap_blocked = assess_machine_capabilities(
+                        runtime,
+                        runtime_id=runtime_id,
+                        agent_state="running",
+                        process={"instance_id": "inst-live"},
+                        identity_available=True,
+                    )["idle_job"]
+                    assert cap_blocked["status"] == "blocked" and cap_blocked["code"] == blocked_reason
+                    assert cap_blocked["requires_action"] is True
+                    assert cap_blocked["detail"]["training_admission_impact"] == "may_block"
+
+                (runtime.root / "idle-job" / "status.json").write_text("{corrupt", encoding="utf-8")
+                cap_malformed = assess_machine_capabilities(
+                    runtime,
+                    runtime_id=runtime_id,
+                    agent_state="running",
+                    process={"instance_id": "inst-live"},
+                    identity_available=True,
+                )["idle_job"]
+                assert cap_malformed["status"] == "blocked" and cap_malformed["code"] == "malformed_status"
+                assert cap_malformed["requires_action"] is True
+                assert cap_malformed["detail"]["training_admission_impact"] == "may_block"
+            finally:
+                with idle_job_guard(runtime.root):
+                    clear_idle_job_ownership(runtime.root, "b" * 32)
+    finally:
+        assert supervisor.shutdown()

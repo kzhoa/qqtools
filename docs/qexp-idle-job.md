@@ -127,6 +127,16 @@ last exit reason, retry time, and the independent log path. A ready agent does
 not imply a running Idle Job. Stop failures must remain visible as stopping or
 blocked, rather than disabled.
 
+`qexp status` and `qexp doctor` also surface `capabilities.idle_job` (`disabled`,
+`healthy`, `degraded`, `blocked`, or `unknown`) independently of primary task
+intake: human output stays quiet when `disabled`, prints a single compact line
+when `healthy`, and shows translated guidance with a `Next:` command (plus an
+admission-impact warning when unresolved ownership or cleanup faults can block
+GPU or CPU training admission) when unhealthy. Compact `-p` project status and
+`qexp status --check` stay focused on the selected scope unless a
+`training_admission_impact: "may_block"` warning applies, and `qexp status --check`
+and `qexp doctor --fix` remain strictly isolated from Idle Job capability status.
+
 When `reason=unknown_demand`, `demand_detail` identifies the first check that
 could not prove idleness. Upgrade discovery, upgrade blockers, scheduling
 authority, recovery, and the training-demand census have distinct explanations.
