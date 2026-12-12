@@ -349,6 +349,14 @@ class _MachineControlPlane:
         self, store: SchedulerDiagnosticStore, snapshot: Mapping[str, object]
     ) -> set[tuple[str, str]]:
         controller = getattr(self._runtime, "project_io_controller", None)
+        disabled_bindings: set[tuple[str, str]] = set()
+        try:
+            _, registered = self._runtime.load_registry_snapshot()
+            disabled_bindings = {
+                (item.project_id, item.registration_generation) for item in registered if not item.enabled
+            }
+        except (OSError, RuntimeError, ValueError):
+            disabled_bindings = set()
         sampled_successes: dict[tuple[str, str], tuple[int | None, str]] = {}
         if not isinstance(controller, ProjectIOController):
             for publication in self._snapshot_publication_items(snapshot):
@@ -360,7 +368,7 @@ class _MachineControlPlane:
                 sequence = self._publication_sequence(publication.get("publication_sequence"))
                 if binding is not None and isinstance(published_at, str) and sequence != 0:
                     sampled_successes[binding] = (sequence, published_at)
-            if not sampled_successes:
+            if not sampled_successes and not disabled_bindings:
                 return set()
         active = store.active_findings_for_target(
             producer="control_plane_health",
@@ -378,17 +386,18 @@ class _MachineControlPlane:
             binding = self._snapshot_finding_binding(identity)
             if binding is None:
                 continue
-            if isinstance(controller, ProjectIOController):
-                success = controller.machine_snapshot_latest_success(
-                    runtime_id=self._runtime.instance_id,
-                    agent_instance_id=self._instance_id,
-                    project_id=binding[0],
-                    registration_generation=binding[1],
-                )
-            else:
-                success = sampled_successes.get(binding)
-            if success is None or not self._has_later_snapshot_success(item, *success):
-                continue
+            if binding not in disabled_bindings:
+                if isinstance(controller, ProjectIOController):
+                    success = controller.machine_snapshot_latest_success(
+                        runtime_id=self._runtime.instance_id,
+                        agent_instance_id=self._instance_id,
+                        project_id=binding[0],
+                        registration_generation=binding[1],
+                    )
+                else:
+                    success = sampled_successes.get(binding)
+                if success is None or not self._has_later_snapshot_success(item, *success):
+                    continue
             if resolution_attempts >= MAX_AUTOMATIC_RETIREMENTS:
                 pending.add(binding)
                 continue

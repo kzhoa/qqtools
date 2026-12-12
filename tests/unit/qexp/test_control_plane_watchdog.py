@@ -297,3 +297,49 @@ def test_process_stop_timeout_reports_recovery_blocked_without_starting_a_succes
     assert "agent-instance" in message
     assert "heartbeat_state='stopped'" in message
     assert "heartbeat_thread_alive=False" in message
+
+
+def test_project_snapshot_overdue_finding_resolves_when_binding_is_disabled(tmp_path) -> None:
+    from qqtools.plugins.qexp.agent.setup import (
+        initialize_machine,
+        initialize_project,
+        register_projects,
+        set_project_enablement,
+    )
+
+    plane, health, _clock = _plane_with_clock(tmp_path)
+    initialize_machine(plane._runtime, "gpu-1")
+    proj = tmp_path / "disabled-proj"
+    initialize_project(proj)
+    register_projects(plane._runtime, [proj])
+    _, (binding,) = plane._runtime.load_registry()
+
+    publication = {
+        "runtime_id": plane._runtime.instance_id,
+        "agent_instance_id": "agent-instance",
+        "registry_revision": 1,
+        "executor_epoch": "a" * 32,
+        "project_id": binding.project_id,
+        "registration_generation": binding.registration_generation,
+        "operation_kind": "machine_snapshot_publish",
+        "request_id": "request-1",
+        "stage": "started",
+        "last_attempt_at": "2026-10-16T00:00:00Z",
+        "last_published_at": None,
+        "publication_sequence": 0,
+        "consecutive_failures": 0,
+        "retry_at": None,
+        "reason_code": None,
+        "worker_elapsed_seconds": 15.1,
+        "overdue": True,
+        "effective_stale_after_seconds": 15.0,
+    }
+    health.update_project_snapshot_publications({"total": 1, "omitted_count": 0, "items": [publication]})
+    plane._reconcile_scheduler_findings(health.snapshot(heartbeat_thread_alive=True))
+    store = SchedulerDiagnosticStore(plane._runtime)
+    assert store.active_view(project_id=binding.project_id, reason="project_snapshot_overdue")["total"] == 1
+
+    set_project_enablement(plane._runtime, proj, enabled=False)
+    health.update_project_snapshot_publications({"total": 0, "omitted_count": 0, "items": []})
+    plane._reconcile_scheduler_findings(health.snapshot(heartbeat_thread_alive=True))
+    assert store.active_view(project_id=binding.project_id, reason="project_snapshot_overdue")["total"] == 0
