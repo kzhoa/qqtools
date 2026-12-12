@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+## v1.4.4
+
+- `qqtools.o3` / `qqtools.nn` (compatibility level L0):
+  - Add `qqtools.o3` equivariant SO(3)/O(3) tensor and neural-network package (`Irreps`, spherical harmonics, Wigner-D rotations, S2 grid transforms, `Linear`, `TensorProduct`, `EquivariantDropout`, and functional helpers), unify top-level `lazy_submodule` exports, and deprecate the top-level `qqtools.nn` forwarding shim (`QQTOOLS-COMPAT-0036`, emitting `FutureWarning` until removal in `1.5.0`).
+- qexp (compatibility level L0 / L1):
+  - Add strictly local-only `qexp status` (with `--check`, `--details`, `--json`, and `-p` Project targeting) and Project-optional `qexp doctor` (with guarded interactive `doctor --fix`, unavailable-Project retirement/drain guidance, and single-read/single-lock I/O and cold-start optimizations).
+  - Add automatic L1 machine-local `inventory.json` v1-to-v2 migration (`QQTOOLS-COMPAT-0035`, `transition_purged_in = "1.5.0"`) during `agent start`, `agent restart`, and `agent run` for provably equivalent entries, with `0o600` byte-exact backups, strict read-only `status`/`doctor` diagnosis, and guarded `doctor --fix` recovery for enablement divergence.
+  - Add Phase 1 machine capability health reporting (`capabilities.idle_job`) across `qexp status`, `machine_doctor`, and `project_doctor` without mutating core `intake` verdicts or `qexp status --check` exit semantics, while flagging `training_admission_impact` when unresolved Idle Job ownership or cleanup faults may block training admission.
+  - Document the qexp machine-local scheduling boundary (§15.7) and global multi-machine dispatch non-goal (§18) in `docs/spec/qexp_product_spec.md`.
+
 ## v1.4.3
 
 - qpipeline:
