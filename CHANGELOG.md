@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## v1.4.6
+
+- qexp (compatibility level L0 / L1):
+  - Add `ranked-queue-v1` opt-in core scheduling contract and bounded First-Fit `ready_v3` sidecar index (`QQTOOLS-COMPAT-0037`, L1 machine-rolling compatible): Fork B+ Task placement (`group` / `machines` / `private`), `qexp run` / `clone` `--worker` and `--front` controls, `qexp task move` (`--front`/`--back`), `qexp task pause`, `qexp task resume`, and `qexp task placement set` (`--group-pool`/`--worker`), monotonic `queue_rank` authority, single-bucket/subset-capped `ready_v3` traversal with resumable compaction and crash-consistent rebuilds, `primary_demand` quiescence and cross-lane reservation guards, and online Project activation (`--enable-ranked-queue`) while preserving legacy `cursor_v1` Projects.
+  - Add strictly read-only `qexp queue` visualization (L0) for inspecting queued Tasks, placement eligibility, machine capacity/budget summaries, and blockers (reporting `completeness: "unsupported"` on `ranked-queue-v1` / `ranked-queue-activating-v1` Projects).
+- `qqtools.torch.qscatter` (compatibility level L0):
+  - Add dispatch-free atomic scatter operations (`scatter_add`, `scatter_sum`, `scatter_mean`, `scatter_max`, `scatter_min`, `scatter_prod`), `SoftmaxLayout`, and `padded_softmax`.
+
 ## v1.4.5
 
 - qexp (compatibility level L0 / L1):
