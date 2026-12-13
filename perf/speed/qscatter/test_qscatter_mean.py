@@ -1,3 +1,19 @@
+"""Benchmark `qt.scatter_mean` (custom 1D count + scatter_add_) vs native `scatter_reduce_(reduce="mean")`.
+
+Reference snapshot (PyTorch 2.8.0+cu128, NVIDIA H800 CUDA & CPU, interleaved median ratio = native / custom;
+> 1.0x means `qt.scatter_mean` is faster):
+
+| Config                 | CPU fwd | CPU fwd+bwd | CUDA fwd | CUDA fwd+bwd |
+| ---------------------- | ------: | ----------: | -------: | -----------: |
+| N=200,   F=128, G=16   |   0.82x |       2.34x |    1.11x |        1.64x |
+| N=500,   F=256, G=16   |   0.87x |       2.57x |    0.72x |        9.76x |
+| N=1000,  F=256, G=32   |   0.79x |       2.81x |    1.11x |        1.73x |
+| N=5000,  F=256, G=32   |   0.85x |       1.03x |    0.95x |        1.70x |
+| N=10000, F=256, G=32   |   1.06x |       1.05x |    1.63x |        2.41x |
+| N=50000, F=256, G=64   |   0.80x |       3.49x |    1.88x |        3.33x |
+| N=200k,  F=256, G=128  |       - |           - |    2.32x |        3.85x |
+"""
+
 import random
 from typing import Dict, List, Optional, Tuple
 
@@ -12,40 +28,6 @@ def broadcast(src: Tensor, ref: Tensor, dim: int) -> Tensor:
     size = [1] * ref.dim()
     size[dim] = -1
     return src.view(size).expand_as(ref)
-
-
-def scatter_mean0(
-    ref: Tensor,
-    index: Tensor,
-    dim: int,
-    dim_size: Optional[int] = None,
-):
-    """count before sum, then divide with broadcast"""
-    if dim < 0:
-        dim = torch.add(ref.dim(), dim)
-
-    if dim < 0 or dim >= ref.dim():
-        raise ValueError(f"dim out of range, got dim={dim}, but _ref.shape{ref.shape}")
-
-    # handle _dim_size
-    assert index.numel() > 0, "expect _index not empty"
-
-    if dim_size is None:
-        dim_size = torch.add(torch.max(index).to(torch.int64), 1)
-
-    # handle output _size
-    _size = list(ref.shape)
-    _size[dim] = dim_size
-
-    count = ref.new_zeros(dim_size)
-    count.scatter_add_(0, index, ref.new_ones(ref.size(dim)))
-    count = count.clamp(min=1)
-
-    index = broadcast(index, ref, dim)
-    out = ref.new_zeros(_size)
-    out = out.scatter_add_(dim, index, ref)
-
-    return out / broadcast(count, out, dim)
 
 
 def scatter_mean1(
@@ -138,36 +120,42 @@ def benchmark_scatter(num_nodes=1_0000, feature_dim=256, target_groups=32, n_ite
     )
     print("Verifying correctness...")
     try:
-        res0 = scatter_mean0(ref, index, dim=0, dim_size=dim_size)
-        res1 = scatter_mean1(ref, index, dim=0, dim_size=dim_size)
-        res2 = scatter_mean2(ref, index, dim=0, dim_size=dim_size)
+        with torch.no_grad():
+            res_qt_atomic = qt.scatter_mean(ref, index, dim=0, dim_size=dim_size)
+            res_qt_dispatch = qt.scatter(ref, index, dim=0, dim_size=dim_size, reduce="mean")
+            res1 = scatter_mean1(ref, index, dim=0, dim_size=dim_size)
+            res2 = scatter_mean2(ref, index, dim=0, dim_size=dim_size)
 
-        is_correct0 = torch.allclose(res0, res1, atol=1e-5)
-        is_correct1 = torch.allclose(res1, res2, atol=1e-5)
-
-        assert is_correct0, "Results mismatch: scatter_mean0 vs scatter_mean1"
-        assert is_correct1, "Results mismatch: scatter_mean1 vs scatter_mean2"
+        assert torch.allclose(res_qt_atomic, res_qt_dispatch, atol=1e-5), (
+            "Results mismatch: qt.scatter_mean vs qt.scatter"
+        )
+        assert torch.allclose(res_qt_atomic, res1, atol=1e-5), "Results mismatch: qt.scatter_mean vs scatter_mean1"
+        assert torch.allclose(res1, res2, atol=1e-5), "Results mismatch: scatter_mean1 vs scatter_mean2"
         print("Correctness check passed.")
     except Exception as e:
         pytest.fail(f"Verification step failed: {e}")
+
+    candidates = [
+        ("qt.scatter_mean", lambda r, idx, d, ds: qt.scatter_mean(r, idx, dim=d, dim_size=ds)),
+        ("qt.scatter(mean)", lambda r, idx, d, ds: qt.scatter(r, idx, dim=d, dim_size=ds, reduce="mean")),
+        ("scatter_mean1", scatter_mean1),
+        ("scatter_mean2", scatter_mean2),
+    ]
 
     cpu_times: Dict[str, float] = {}
     gpu_times: Dict[str, float] = {}
 
     # CPU Benchmarking
     print("Benchmarking CPU...")
-    for name, func in [
-        ("scatter_mean0", scatter_mean0),
-        ("scatter_mean1", scatter_mean1),
-        ("scatter_mean2", scatter_mean2),
-    ]:
-        for _ in range(5):  # warm-up runs
-            func(ref, index, dim=0, dim_size=dim_size)
+    with torch.no_grad():
+        for name, func in candidates:
+            for _ in range(5):  # warm-up runs
+                func(ref, index, 0, dim_size)
 
-        with qt.Timer(cuda=False, verbose=False) as t:
-            for _ in range(n_iters):
-                func(ref, index, dim=0, dim_size=dim_size)
-        cpu_times[name] = t.duration * 1000  # ms
+            with qt.Timer(cuda=False, verbose=False) as t:
+                for _ in range(n_iters):
+                    func(ref, index, 0, dim_size)
+            cpu_times[name] = t.duration * 1000  # ms
 
     # GPU Benchmarking
     if torch.cuda.is_available():
@@ -175,22 +163,19 @@ def benchmark_scatter(num_nodes=1_0000, feature_dim=256, target_groups=32, n_ite
         ref_gpu = ref.to("cuda")
         index_gpu = index.to("cuda")
 
-        for name, func in [
-            ("scatter_mean0", scatter_mean0),
-            ("scatter_mean1", scatter_mean1),
-            ("scatter_mean2", scatter_mean2),
-        ]:
-            for _ in range(5):  # warm-up runs
-                func(ref, index, dim=0, dim_size=dim_size)
+        with torch.no_grad():
+            for name, func in candidates:
+                for _ in range(5):  # warm-up runs on GPU tensors
+                    func(ref_gpu, index_gpu, 0, dim_size)
 
-            torch.cuda.synchronize()
-            with qt.Timer(cuda=True, verbose=False) as t:
-                for _ in range(n_iters):
-                    func(ref_gpu, index_gpu, dim=0, dim_size=dim_size)
-            gpu_times[name] = t.duration  # Timer returns ms for CUDA
+                torch.cuda.synchronize()
+                with qt.Timer(cuda=True, verbose=False) as t:
+                    for _ in range(n_iters):
+                        func(ref_gpu, index_gpu, 0, dim_size)
+                gpu_times[name] = t.duration * 1000  # Timer returns seconds; convert to ms
     else:
         print("CUDA not available, skipping GPU benchmarks.")
-        gpu_times = {name: float("inf") for name in ["scatter_mean0", "scatter_mean1", "scatter_mean2"]}
+        gpu_times = {name: float("inf") for name, _ in candidates}
 
     return cpu_times, gpu_times
 

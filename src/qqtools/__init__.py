@@ -68,7 +68,19 @@ lazy_export(
     "get_data_splits",
 )
 lazy_export(".torch.nn.donothing", "donothing")
-lazy_export(".torch.qscatter", "scatter", "softmax")
+lazy_export(
+    ".torch.qscatter",
+    "SoftmaxLayout",
+    "padded_softmax",
+    "scatter",
+    "scatter_add",
+    "scatter_max",
+    "scatter_mean",
+    "scatter_min",
+    "scatter_prod",
+    "scatter_sum",
+    "softmax",
+)
 
 # type & check
 lazy_export(

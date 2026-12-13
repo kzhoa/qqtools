@@ -40,7 +40,15 @@ from .torch.qfreeze import freeze_rand as freeze_rand
 from .torch.qfreeze import unfreeze_module as unfreeze_module
 from .torch.qgpu import parse_device as parse_device
 from .torch.qmgraph import qtriplets as qtriplets
+from .torch.qscatter import SoftmaxLayout as SoftmaxLayout
+from .torch.qscatter import padded_softmax as padded_softmax
 from .torch.qscatter import scatter as scatter
+from .torch.qscatter import scatter_add as scatter_add
+from .torch.qscatter import scatter_max as scatter_max
+from .torch.qscatter import scatter_mean as scatter_mean
+from .torch.qscatter import scatter_min as scatter_min
+from .torch.qscatter import scatter_prod as scatter_prod
+from .torch.qscatter import scatter_sum as scatter_sum
 from .torch.qscatter import softmax as softmax
 from .torch.qsplit import get_data_splits as get_data_splits
 from .torch.qsplit import random_split_train_valid as random_split_train_valid
