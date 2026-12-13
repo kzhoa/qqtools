@@ -509,6 +509,11 @@ Rules:
 - no code path may acquire the dependency-mutation lock or a Group lock while holding a Task lock
 - ready-index build and repair acquire the schema fence before the ready-index state lock; any
   nested Task repair then continues with Group and Task locks in this same order
+- Task cleanup holds `schema_writer_lock -> [dependency_lock ->] [group_lock ->] task_lock` and
+  must never acquire `registrations.lock` or `machine_lock` (which pre-launch recovery and machine
+  retirement acquire outside Group/Task or schema locks); cleanup waiver checks read peer
+  `machines/<peer>/registration.json` lock-free via atomic `read_registration_document` validation
+  and fail closed on missing, unreadable, corrupt, `eligible`, or `expired` records
 - machine-local reservation locks are outside the shared lock order and must not be held
   while waiting indefinitely for a shared lock
 
@@ -1399,13 +1404,29 @@ truth. The Task record also carries `control.cleanup_operation_id` and
 reject any Task with cleanup intent or a cleanup tombstone. Task IDs are permanently reserved
 by cleanup tombstones and cannot be submitted again.
 
-The cleanup operation freezes `required_machines` to the Task home machine, all historical
-Attempt machines, and the machine that prepared cleanup. It progresses from `preparing` to
-`waiting_ack` and records a per-machine acknowledgement only after that machine has removed
-matching active or provisional reservations, exited process manifests, and logs. Shared Task
-and Attempt truth is deleted only after all acknowledgements exist; the operation then becomes
-`completed`. Agent and doctor reconciliation are idempotent and resume interrupted local
-cleanup or shared finalization. A live or unverifiable local process prevents acknowledgement.
+The cleanup operation freezes `required_machines` to the Task placement/home machines, all
+historical Attempt machines, and the machine that prepared cleanup. It progresses from `preparing`
+to `waiting_ack` and records a per-machine acknowledgement after that machine has removed matching
+active or provisional reservations, exited process manifests, and logs—or after a peer waiver is
+recorded inside `acknowledgements[<machine>]`. To preserve L1 mixed-version compatibility and
+responsibility-ledger tombstone proofs, waivers never remove machines from `required_machines`;
+instead `acknowledgements[<machine>]` records a non-empty UTC `acknowledged_at`, `removed: []`,
+`waived: true`, `waived_reason` (`machine_retired`, `machine_superseded`, or
+`operator_waived_unregistered_machine`), `waived_by_machine`, and additive registration provenance
+(`retired_at` and `retired_generation` for `machine_retired`; `superseded_at`,
+`superseded_by_machine`, `superseded_generation`, or `superseded_by_generation` when present for
+`machine_superseded`). Automatic peer waivers are evaluated lock-free via
+`read_registration_document` during cleanup preparation, `waiting_ack` reconciliation, and
+finalization (`pending_machines` is recomputed from `required_machines - acknowledgements` rather
+than trusted as an immutable cache); `eligible`, `expired`, missing, or corrupt registrations and
+the local machine fail closed. Guarded unregistered-machine waivers validate absence of
+`registration.json`, absence of a name reservation, and zero unresolved shared Task/Attempt
+ownership before cleanup, and re-verify `read_registration_document is None` lock-free under the
+Task lock before writing `acknowledgements[<machine>]`. Shared Task and Attempt truth is deleted
+only after all required machines have entries in `acknowledgements`; the operation then becomes
+`completed`. Agent and doctor reconciliation are idempotent and resume interrupted local cleanup,
+peer-waiver resolution, or shared finalization. A live or unverifiable local process prevents
+acknowledgement.
 Acknowledgement updates, cleanup startup, and final shared deletion acquire
 `Schema -> Group -> Task` for grouped Tasks or `Schema -> Task` for ungrouped Tasks. These
 schema-lock sections ensure cleanup tombstone creation and Task truth deletion cannot interleave
@@ -5476,6 +5497,17 @@ An incomplete inventory or a changed preview prevents publication. The registrat
 `state=retired`, `retired_generation`, `retired_at`, `retired_by_machine`, and `retired_reason`.
 Recovery participant admission omits this generation. Ordinary renewal and reactivation
 cannot restore it. Same-name explicit registration creates a new generation.
+
+Because retirement establishes zero unresolved shared Task or Attempt ownership (and logical
+machine rename similarly leaves the old name in `state=superseded`), terminal Task cleanup
+automatically waives `retired` and `superseded` peers lock-free by populating
+`acknowledgements[<machine>]` with L1-compatible acknowledgement and waiver provenance fields.
+If a retired host later re-registers (`qexp project register --adopt-existing`) reusing its old
+`runtime_root`, stale local reservations self-heal via missing-Task maintenance (`task_missing`)
+and local responsibility-ledger memberships self-heal against the completed cleanup tombstone's
+populated `acknowledgements[<machine>]` entry and final exit observation; residual
+`<runtime_root>/logs/<task_id>-*.log` and `<runtime_root>/progress*` files for already-completed
+cleanup tombstones are not revisited and remain benign, non-blocking local orphans.
 
 A migration waiting at activation on `writer_floor` may declare `allows_idle_census`,
 `allows_recovery_admission`, or `allows_agent_exit` independently in its phase result detail.

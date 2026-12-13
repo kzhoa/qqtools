@@ -99,8 +99,15 @@ with `qexp admin retire PATH --machine NAME --plan`. Inspect the generation, lea
 and unresolved work. Resolve active claims and non-terminal Attempts before running
 `qexp admin retire PATH --machine NAME --apply PLAN_ID`. A changed registration, competing
 reservation, or changed ownership evidence requires a fresh preview. Historical Tasks, Attempts,
-logs and machine metadata stay accessible. On return, the retired machine must run
-`qexp project register PATH` to acquire a fresh generation. Local removal uses `qexp project remove`.
+logs and machine metadata stay accessible. Once a peer registration is `retired` (or `superseded`
+after a logical machine rename), terminal Task cleanup automatically waives that peer's local
+acknowledgement inside `acknowledgements[NAME]` (L1-compatible) without waiting for its offline
+agent. On return, the retired machine must run `qexp project register PATH` to acquire a fresh
+generation. If it re-enrolls reusing its old `runtime_root` (`--adopt-existing`), stale local
+reservations and responsibility-ledger evidence self-heal against missing Task truth and completed
+cleanup tombstones; any residual `<runtime_root>/logs/<task_id>-*.log` or `<runtime_root>/progress*`
+files for Tasks already archived to completed cleanup tombstones remain inert local orphans and do
+not block enrollment or execution. Local removal uses `qexp project remove`.
 
 ## Record schema 6 clock capability and local-safe execution
 
@@ -1814,11 +1821,11 @@ contract and must not silently become an alias for retry.
 - bounded bulk cleanup under a defined retention policy
 - dry-run output
 
-Schema-5 commands are:
+Schema-5/6 commands are:
 
 ```bash
-qexp admin clean --project PATH --task-id <task-id> [--dry-run]
-qexp admin clean --project PATH --older-than DURATION --limit <count> [--dry-run]
+qexp admin clean --project PATH --task-id <task-id> [--waive-unregistered-machine <name> ...] [--dry-run]
+qexp admin clean --project PATH --older-than DURATION --limit <count> [--waive-unregistered-machine <name> ...] [--dry-run]
 ```
 
 Bulk cleanup defaults to a 30-day retention window and a hard limit of 100 Tasks.
@@ -1828,11 +1835,30 @@ Attempt-history pruning remains out of scope.
 
 Cleanup is a durable cross-machine control operation. It freezes the required machine set,
 waits for every required machine agent to remove Task-local reservations, process manifests,
-and logs, and only then removes shared Task and Attempt truth. Required machines are the Task
-home machine, all historical Attempt machines, and the machine that prepared cleanup; unrelated
-registered machines do not block completion. Until all acknowledgements arrive, the operation
-reports `waiting_ack` with `pending_machines`; an offline required machine therefore delays
-cleanup rather than allowing shared truth to be deleted underneath machine-local resources.
+and logs (or obtain an L1-compatible peer waiver), and only then removes shared Task and Attempt
+truth. Required machines are the Task placement/home machines, all historical Attempt machines,
+and the machine that prepared cleanup; unrelated registered machines do not block completion.
+Until all acknowledgements arrive, the operation reports `waiting_ack` with `pending_machines`;
+an offline `eligible` or lease-`expired` required peer therefore delays cleanup rather than
+allowing shared truth to be deleted underneath machine-local resources.
+
+Cleanup waivers are L1-compatible additive entries stored inside `acknowledgements[<machine>]`
+while preserving `required_machines` unchanged (`acknowledged_at`, `removed: []`, `waived: true`,
+`waived_reason`, `waived_by_machine`, and retirement/supersession provenance when present):
+
+- **Automatic peer waiver (`machine_retired` / `machine_superseded`):** during cleanup
+  preparation, `waiting_ack` reconciliation, and finalization, any required peer whose lock-free
+  validated `machines/<peer>/registration.json` is in `retired` or `superseded` state is
+  automatically waived. `eligible`, `expired`, missing, or corrupt/unreadable registrations and
+  the invoking local machine fail closed and are never auto-waived.
+- **Guarded unregistered-machine waiver (`operator_waived_unregistered_machine`):** repeatable
+  `--waive-unregistered-machine <name>` (previewable with `--dry-run`) lets operators waive
+  pre-v1.4 legacy declared or historical offline machines that have no `registration.json` (with
+  or without `machines/<name>/`) without mutating `registration.json`. Cleanup rejects the flag
+  if `<name>` is the local machine, has any `registration.json` (directing `eligible`/`expired`
+  peers to `qexp admin retire`), has an active registration-replacement reservation, or owns any
+  unresolved shared claims or non-terminal Attempts, and re-verifies `registration.json` absence
+  lock-free under `task_lock` before writing the waiver.
 
 While cleanup is pending, the Task carries cleanup intent and cannot be retried, claimed,
 cancelled, or offered. After cleanup completes, the cleanup operation remains as a permanent
@@ -2961,11 +2987,20 @@ storage I/O.
 ## Dashboard observation
 
 `observer.read_dashboard_summary(cfg, *, total_limit=50, active_limit=50,
-recent_failed_limit=10, recent_terminal_limit=5)` returns exact counts for all
-six Task phases as of the reported generation and revision. Active samples
+recent_failed_limit=10, recent_terminal_limit=5, recent_failed_since=None)` returns exact counts
+for all six Task phases as of the reported generation and revision. Active samples
 prioritize running, queued, then blocked Tasks. Failed samples are ordered by
 latest transition. Terminal samples merge failed, succeeded and cancelled in
 the same order. Equal timestamps sort by ascending Task ID.
+
+By default (`recent_failed_since=None`), failed samples remain unfiltered by age so
+callers such as Group settlement notifications continue to observe multi-day failures.
+When `recent_failed_since` (`str | datetime`) is supplied, failed samples are filtered
+against `finished_at or phase_changed_at` (so pre-launch or unreadable-Attempt failures
+with `finished_at=None` still have an authoritative UTC cutoff), `failed_reserve` only
+reserves read budget for qualifying recent failures so older failures do not steal
+active-Task read budget, and `completeness.stop_reason` / truncation accounting excludes
+age-filtered failures from falsely reporting `budget_exhausted`.
 
 Sample membership and phase belong to the count revision. Resource requests,
 names, progress and exit details reflect the available live evidence. In `ps --json`,
@@ -2978,12 +3013,20 @@ object reports truncation for each section and a stop reason of `complete`,
 projection reports its observation state and `counts_exact=false`; an empty
 active Project reports six exact zero counts.
 
-`ps` and `ps --watch` show active Tasks followed by at most five recent failures. An idle
-Project shows its five newest terminal Tasks across phases. Exact counts include Tasks
-outside the display budget. Inexact counts display the observation state. JSON reports
-`observation_generation`, `observation_revision`, `observation_state`, `counts_exact`,
-`completeness` and `reads_consumed` for each Project. Cross-Project pagination charges
-all candidate reads, including retries. This CLI adoption is L0.
+`ps` and `ps --watch` pass a 24-hour `recent_failed_since` window (`now - 24h`): when
+active Tasks exist, they show active Tasks followed by at most five failed Tasks from
+the last 24 hours, reconciling the `Failed` section heading count with the dimmed
+settled footer count whenever older historical failures exist (and omitting the `Failed`
+section while retaining the historical failed count in the footer when zero recent
+failures exist). An idle Project (`active_count == 0`) still shows its five newest
+terminal Tasks across phases regardless of age, while suppressing `qexp why` and
+`qexp retry` follow-up hints for failed Tasks older than 24 hours. Exact counts include
+Tasks outside the display budget or recency window (`ps --json` preserves
+`counts["failed"]` as the exact total historical failed count, with any recency metadata
+added strictly as optional additive L1 fields). Inexact counts display the observation
+state. JSON reports `observation_generation`, `observation_revision`,
+`observation_state`, `counts_exact`, `completeness` and `reads_consumed` for each
+Project. Cross-Project pagination charges all candidate reads, including retries.
 
 ## Task list presentations and scoped progress
 

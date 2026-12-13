@@ -9,6 +9,7 @@ import os
 import re
 import shlex
 from collections.abc import Mapping
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -35,6 +36,7 @@ from .plumbing import inspect_agent_reservations, inspect_ready_index, read_task
 _DEFAULT_PROJECT_LIMIT = 16
 _DEFAULT_TASK_LIMIT = 50
 _DEFAULT_TOTAL_BUDGET = 800
+_PS_RECENT_FAILED_WINDOW_SECONDS = 24 * 60 * 60
 _MAX_GROUP_READS = 5
 _MAX_GROUP_BYTES = 256 * 1024
 _PROJECT_CURSOR_FIELDS = frozenset({"v", "offset"})
@@ -293,6 +295,7 @@ def _summarize_project_tasks(
     task_limit: int,
     group: str | None = None,
 ) -> dict[str, Any]:
+    recent_failed_since = datetime.now(timezone.utc) - timedelta(seconds=_PS_RECENT_FAILED_WINDOW_SECONDS)
     dashboard = observer.read_dashboard_summary(
         cfg,
         total_limit=task_limit,
@@ -300,6 +303,7 @@ def _summarize_project_tasks(
         recent_failed_limit=min(5, task_limit),
         recent_terminal_limit=min(5, task_limit),
         group=group,
+        recent_failed_since=recent_failed_since,
     )
     active = dashboard["active_samples"]
     items = active + dashboard["recent_failed_samples"] if active else dashboard["recent_terminal_samples"]
@@ -326,6 +330,7 @@ def _summarize_project_tasks(
                 "created_at": raw.get("created_at"),
                 "started_at": raw.get("started_at"),
                 "finished_at": raw.get("finished_at"),
+                "phase_changed_at": raw.get("phase_changed_at"),
                 "note": _progress_note(raw),
                 "depends_on_task_ids": raw.get("depends_on_task_ids"),
                 "exit_code": raw.get("exit_code"),
@@ -337,12 +342,16 @@ def _summarize_project_tasks(
     if group is not None:
         cont_cmd.extend(["--group", group])
     machine_ext = _collect_project_external_vram(cfg)
+    raw_recent_failed = dashboard.get("recent_failed_count")
+    recent_failed_count = raw_recent_failed if type(raw_recent_failed) is int else int(counts.get("failed", 0))
     return {
         "project_id": selected_project_id,
         "project_root": str(cfg.project_root),
         "shared_root": str(cfg.shared_root),
         "status": "complete" if dashboard["counts_exact"] else "partial",
         "counts": counts,
+        "recent_failed_count": recent_failed_count,
+        "recent_failed_window_seconds": _PS_RECENT_FAILED_WINDOW_SECONDS,
         "counts_exact": dashboard["counts_exact"],
         "observation_state": dashboard["observation_state"],
         "observation_generation": dashboard["generation"],

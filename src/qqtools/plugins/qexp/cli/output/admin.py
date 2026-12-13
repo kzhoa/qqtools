@@ -479,7 +479,13 @@ def _render_clean(result: Mapping[str, Any], presentation: Mapping[str, object])
             f"Dry run — {len(eligible)} eligible {'candidate' if len(eligible) == 1 else 'candidates'}, "
             f"{len(blockers)} blocked. No metadata deleted."
         ]
-        lines.extend(f"  eligible  {encode_display_text(task_id)}" for task_id in eligible)
+        waiver_preview = result.get("waiver_preview")
+        for task_id in eligible:
+            lines.append(f"  eligible  {encode_display_text(task_id)}")
+            task_waivers = waiver_preview.get(task_id) if isinstance(waiver_preview, Mapping) else None
+            if isinstance(task_waivers, Mapping):
+                for machine, reason in task_waivers.items():
+                    lines.append(f"    waive {encode_display_text(str(machine))} ({encode_display_text(str(reason))})")
     else:
         eligible = []
         removed_count = result.get("removed_count", len(removed))
@@ -496,6 +502,13 @@ def _render_clean(result: Mapping[str, Any], presentation: Mapping[str, object])
         if not isinstance(operation, Mapping):
             continue
         lines.append(f"  {encode_display_text(task_id)} · {str(operation.get('state', 'unknown')).replace('_', ' ')}")
+        waived = operation.get("waived_machines")
+        if isinstance(waived, Mapping) and waived:
+            formatted_waivers = ", ".join(
+                f"{encode_display_text(str(machine))} ({encode_display_text(str(reason))})"
+                for machine, reason in waived.items()
+            )
+            lines.append(f"    Waived acknowledgement from {formatted_waivers}")
         if machines := operation.get("pending_machines"):
             lines.append(f"    Awaiting acknowledgement from {', '.join(map(encode_display_text, machines))}")
         lines.extend(f"    {encode_display_text(reason)}" for reason in operation.get("blockers", ()))
@@ -664,6 +677,12 @@ def _validate_clean(result: Any) -> None:
     _sequence(value["candidates"], "clean payload.candidates")
     _sequence(value["removed"], "clean payload.removed")
     _mapping(value["skipped"], "clean payload.skipped")
+    if "waived_unregistered_machines" in value:
+        _sequence(value["waived_unregistered_machines"], "clean payload.waived_unregistered_machines")
+    if "waiver_preview" in value:
+        preview = _mapping(value["waiver_preview"], "clean payload.waiver_preview")
+        for task_id, waivers in preview.items():
+            _mapping(waivers, f"clean payload.waiver_preview[{task_id}]")
 
 
 def _validate_operation(result: Any) -> None:

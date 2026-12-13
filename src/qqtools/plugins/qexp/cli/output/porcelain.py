@@ -284,6 +284,13 @@ def _failed_task_hints(
     return style_dim(f"    Next: {why}", color=color), style_dim(f"    To retry: {retry}", color=color)
 
 
+def _is_recent_failed_task(task: Mapping[str, Any], *, now: datetime, window_seconds: int) -> bool:
+    stamp = _parse_iso_timestamp(task.get("finished_at")) or _parse_iso_timestamp(task.get("phase_changed_at"))
+    if stamp is None:
+        return True
+    return (now - stamp).total_seconds() <= window_seconds
+
+
 def _validate_summary(result: Any) -> None:
     value = _mapping(result, "summary payload")
     if _required_int(value, "schema_version", "summary payload") != 1:
@@ -429,6 +436,10 @@ def _render_project_summary(
             phase = str(task.get("phase") or "")
             if phase in grouped:
                 grouped[phase].append(task)
+        raw_total_failed = counts.get("failed")
+        total_failed = raw_total_failed if type(raw_total_failed) is int else len(grouped["failed"])
+        raw_recent_failed = proj.get("recent_failed_count")
+        recent_failed = raw_recent_failed if type(raw_recent_failed) is int else total_failed
         for phase, heading in (
             ("running", "Running"),
             ("queued", "Queued"),
@@ -438,8 +449,16 @@ def _render_project_summary(
             items = grouped[phase]
             if not items:
                 continue
-            count = counts.get(phase, len(items))
-            sec_lines = [style_bold_state(f"{heading} ({count})", phase, color=color)]
+            if phase == "failed":
+                heading_text = (
+                    f"{heading} ({recent_failed} recent)"
+                    if recent_failed < total_failed
+                    else f"{heading} ({total_failed})"
+                )
+            else:
+                count = counts.get(phase, len(items))
+                heading_text = f"{heading} ({count})"
+            sec_lines = [style_bold_state(heading_text, phase, color=color)]
             id_width = _aligned_id_width(items, show_state=False, width=width)
             for item in items:
                 sec_lines.append(_format_task_row(item, now=obs_now, color=color, width=width, id_width=id_width))
@@ -447,7 +466,10 @@ def _render_project_summary(
                     tid = str(item.get("task_id") or "")
                     sec_lines.extend(_failed_task_hints(tid, proj["project_root"], presentation, color=color))
             blocks.append("\n".join(sec_lines))
-        settled = _settled_counts_summary(counts, include_failed=(not grouped["failed"]))
+        settled = _settled_counts_summary(
+            counts,
+            include_failed=(not grouped["failed"] or total_failed > len(grouped["failed"])),
+        )
         if settled:
             blocks.append(style_dim(f'{settled} · run "{history_cmd}" to view history', color=color))
     elif total_count == 0:
@@ -455,21 +477,34 @@ def _render_project_summary(
         run = format_action(("run",), presentation, project=proj["project_root"])
         blocks.append(f"Submit your first task with `{run} --` followed by your command.")
     else:
+        raw_window = proj.get("recent_failed_window_seconds")
+        recent_window_seconds = raw_window if type(raw_window) is int and raw_window >= 0 else 86400
+        first_recent_failed = next(
+            (
+                task
+                for task in tasks
+                if task.get("phase") == "failed"
+                and task.get("task_id")
+                and _is_recent_failed_task(task, now=obs_now, window_seconds=recent_window_seconds)
+            ),
+            None,
+        )
+        show_idle_failed_hints = first_recent_failed is not None
         recent_lines = [style_bold(f"No active tasks. Recent completed ({len(tasks)}):", color=color)]
         id_width = _aligned_id_width(tasks, show_state=True, width=width)
         for item in tasks:
             recent_lines.append(
                 _format_task_row(item, now=obs_now, color=color, show_state=True, width=width, id_width=id_width)
             )
-            if item is first_failed and not details:
+            if item is first_recent_failed and not details:
                 recent_lines.extend(
-                    _failed_task_hints(item["task_id"], proj["project_root"], presentation, color=color)
+                    _failed_task_hints(str(item["task_id"]), proj["project_root"], presentation, color=color)
                 )
         blocks.append("\n".join(recent_lines))
         settled = _settled_counts_summary(counts, include_failed=True)
         if settled:
             blocks.append(style_dim(f'{settled} · run "{history_cmd}" to browse more', color=color))
-        if first_failed is None and not details:
+        if not show_idle_failed_hints and not details:
             blocks.append(style_dim(f"Next: {history_cmd}", color=color))
 
     if proj.get("continuation_command"):

@@ -12,6 +12,7 @@ from ..config_types import RootConfig
 from .authority_scan import is_path_present
 from .availability import remove_deadline_index
 from .claims import reconcile_claim_archives
+from .cleanup_waivers import resolve_automatic_cleanup_waivers
 from .dependency_projection import (
     ProjectionUnavailable,
     begin_mutation,
@@ -398,6 +399,7 @@ def advance_cleanup_maintenance_step(
                             _persist_cleanup_child_cursor(operation_path, operation, cleanup)
                             return {"state": "in_progress", "cursor": cursor}
 
+                        resolve_automatic_cleanup_waivers(cfg, required, acknowledgements)
                         cleanup["state"] = "waiting_ack"
                         cleanup["pending_machines"] = sorted(
                             set(required) - (set(acknowledgements) | {cfg.machine_name})
@@ -416,6 +418,7 @@ def advance_cleanup_maintenance_step(
                         cursor.update({"stage": "await_ack", "offset": 0})
                         return {"state": "in_progress", "cursor": cursor}
 
+                    resolve_automatic_cleanup_waivers(cfg, required, acknowledgements)
                     pending = sorted(set(required) - set(acknowledgements))
                     cleanup["pending_machines"] = pending
                     if pending:

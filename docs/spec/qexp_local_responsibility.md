@@ -91,12 +91,20 @@ live group does not satisfy this alternative. These checks do not kill processes
 For deleted Tasks, a
 matching completed cleanup tombstone, required machine acknowledgements, absence
 of matching local reservations, and a valid final exit observation provide the
-alternative proof. Old acknowledgements alone do not prove writer quiescence:
-without that final write or an already stored receipt, cleanup stays unresolved.
-An opaque Attempt identity additionally requires an explicit matching Task ID in
-the final observation. Its operation-bound `task_cleanup` receipt may retain an
-unknown Attempt number; the supervisor does not invent one from the current Task
-counter or treat advisory membership as ownership proof.
+alternative proof. L1-compatible waived peer entries recorded inside
+`acknowledgements[<machine>]` (preserving `<machine>` in `required_machines`
+with a non-empty UTC `acknowledged_at`, `removed: []`, `waived: true`, and
+additive waiver provenance for `machine_retired`, `machine_superseded`, or
+`operator_waived_unregistered_machine`) satisfy the tombstone's per-machine
+acknowledgement invariant, including when a formerly retired machine later
+re-enrolls and reconciles residual local responsibility evidence against its
+valid final exit observation. Old acknowledgements or waivers alone do not prove
+writer quiescence: without that final write or an already stored receipt,
+cleanup stays unresolved. An opaque Attempt identity additionally requires an
+explicit matching Task ID in the final observation. Its operation-bound
+`task_cleanup` receipt may retain an unknown Attempt number; the supervisor does
+not invent one from the current Task counter or treat advisory membership as
+ownership proof.
 
 For a surviving Task, an active membership's captured Attempt number allows direct
 validation of a historical noncanonical identity after a retry. The loaded Attempt

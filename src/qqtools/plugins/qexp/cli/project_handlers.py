@@ -893,16 +893,20 @@ def dispatch_project(
         return CommandOutcome(0, CliOutput(OutputKind.READY_INSPECT, result))
     if handler == "admin_clean":
         context = get_execution_context()
-        result = cleanup.clean(
-            context.local_cfg,
-            task_id=args.task_id,
-            group=args.group,
-            older_than_days=args.older_than / 86400,
-            limit=args.limit,
-            dry_run=args.dry_run,
-            max_work_items=args.max_work_items,
-            reservation_runtime_root=context.reservation_root,
-        )
+        try:
+            result = cleanup.clean(
+                context.local_cfg,
+                task_id=args.task_id,
+                group=args.group,
+                older_than_days=args.older_than / 86400,
+                limit=args.limit,
+                dry_run=args.dry_run,
+                max_work_items=args.max_work_items,
+                waive_unregistered_machines=args.waive_unregistered_machines,
+                reservation_runtime_root=context.reservation_root,
+            )
+        except ValueError as exc:
+            raise CliUsageError(str(exc)) from exc
         operations = result.get("operations")
         if isinstance(operations, dict):
             for task_id, operation in operations.items():
@@ -924,10 +928,17 @@ def dispatch_project(
             selection = (f"--task-id={args.task_id}",) if args.task_id.startswith("-") else ("--task-id", args.task_id)
         elif args.group is not None:
             selection = (f"--group={args.group}",) if args.group.startswith("-") else ("--group", args.group)
+        waive_options: list[str] = []
+        for machine in result.get("waived_unregistered_machines", ()):
+            machine_text = str(machine)
+            if machine_text.startswith("-"):
+                waive_options.append(f"--waive-unregistered-machine={machine_text}")
+            else:
+                waive_options.extend(("--waive-unregistered-machine", machine_text))
         presentation = {
             "project_path": str(cfg.project_root),
             "machine_runtime_root": str(context.machine_runtime.root),
-            "clean_options": (*selection, "--older-than", age_label, "--limit", str(args.limit)),
+            "clean_options": (*selection, "--older-than", age_label, "--limit", str(args.limit), *waive_options),
             "max_work_items": args.max_work_items,
         }
         return CommandOutcome(0, CliOutput(OutputKind.CLEAN, result, presentation))

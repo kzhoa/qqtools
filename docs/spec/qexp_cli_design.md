@@ -176,7 +176,7 @@ A researcher on a second machine has the mounted Project at `/shared/proj`.
 | --- | --- | --- | --- |
 | Identify this machine | `qexp agent init --machine g4` | The machine name and enrollment guidance. Select the existing Project. | An existing identity requires explicit replacement confirmation. |
 | Enroll this machine | `qexp project register /shared/proj` | Registration result and a command to inspect the Project. | A conflicting registration requires a registration decision. |
-| Observe shared work | `qexp ps -p /shared/proj` | Shared phase counts, active Tasks and recent failures. Select a Task by its displayed ID. | An unavailable index reports partial observation. |
+| Observe shared work | `qexp ps -p /shared/proj` | Shared phase counts, active Tasks and recent failures (last 24h when active work exists; older historical failures remain in the settled footer count). Select a Task by its displayed ID. | An unavailable index reports partial observation. |
 
 The dashboard acceptance stories exercise fresh setup (§2.4), failure and retry (§2.5),
 and operational triage (§2.6), respectively.
@@ -197,10 +197,10 @@ active local agent on `g3`.
 - **Failure branch:** Invalid resource spec or syntax -> exit 2 with concise cause and example.
 
 #### Step 2: Check active work
-- **Intent:** See what is running and queued right now (even with 50+ completed historical Tasks).
+- **Intent:** See what is running and queued right now (even with 50+ completed or older failed historical Tasks).
 - **Command:** `qexp ps`
 - **Target Sees:**
-  - Single Project header, GPU/CPU occupancy, observation-revision phase counts, and Active + recent failure Tasks with full, copyable IDs.
+  - Single Project header, GPU/CPU occupancy, observation-revision phase counts, Active Tasks plus at most five recent (<=24h) failed Tasks with full, copyable IDs, and a dimmed settled footer retaining older historical failure counts (`qexp history`). On an idle Project (`active_count == 0`), newest terminal Tasks are shown regardless of age while suppressing `why`/`retry` hints for failures older than 24h.
 - **Decides:** Pick a Task to inspect (`show`/`logs`) or diagnose (`why`).
 - **Failure branch:** Index rebuilding -> shows explicit `(partial)` indicator without inventing zero counts.
 
@@ -622,7 +622,7 @@ that have not yet had a dedicated HCI pass.
 
 | Command | Tier | Coverage / Notes |
 | --- | --- | --- |
-| `qexp ps` | Porcelain | State-grouped summary (`Running`/`Queued`/`Failed`), project binding-name header alignment, inline queue/failure hints, `history` link, and repair options for a machine-name mismatch (`test_cli_human_polish.py`, `test_binding_porcelain.py`, `test_unified_machine_naming.py`). |
+| `qexp ps` | Porcelain | State-grouped summary (`Running`/`Queued`/`Failed`), 24-hour recent-failed window reconciling heading vs. settled-footer failure counts, suppression of >24h retry/why hints on idle Projects, project binding-name header alignment, inline queue/failure hints, `history` link, and repair options for a machine-name mismatch (`test_cli_human_polish.py`, `test_binding_porcelain.py`, `test_unified_machine_naming.py`). |
 | `qexp queue` | Everyday | Strictly zero-side-effect L0 spatial queue view showing per-machine GPU occupancy, waiting order, HoL obstructions, guarded shared-track collapse, responsive 120/80/<70-col + ASCII/`NO_COLOR` layouts, `--watch` TTY/non-TTY refresh, and copyable Task IDs / `Next:` hints (`test_queue_view.py`, `test_queue_output_snapshots.py`, `test_queue_cli.py`). |
 | `qexp history` | Porcelain | Newest-first terminal task list with cursor continuation and empty-page hint (`test_cli_human_polish.py`). |
 | `qexp run` / `qexp run --dry-run` | Porcelain | Concise submission confirmation, multi-line dry-run preview, Porcelain activation-failure guidance, warnings and follow-up for an ineligible remote home machine, and grouped `--help` at 80/120 cols (`test_cli_human_polish.py`, `test_unified_machine_naming.py`). |
@@ -641,7 +641,7 @@ that have not yet had a dedicated HCI pass.
 | `qexp project status` | Management | Bounded enrollment and scheduling evidence, verified binding name, and replay-safe runtime hints (`test_human_output_audit.py`, `test_project_status_binding.py`). |
 | `qexp gpus` / `qexp cpus` | Everyday | Pending scheduling visibility for stopped automatic discovery, scoped daemon startup guidance, draining GPUs, and concise CPU capacity at 80 and 120 columns (`test_human_output_audit.py`). |
 | `qexp admin check` / `repair` | Admin | Project issue codes, bounded repair outcomes, and scoped drill-down or rerun commands. The machine-only identity workflow retains its own diagnostic view (`test_human_output_audit.py`, `test_resumable_index_maintenance.py`). |
-| `qexp admin clean` | Admin | Scoped preview and apply summaries with copyable Task IDs, blocker reasons, pending acknowledgements, and operation follow-up (`test_human_output_audit.py`, `test_admin_output.py`). |
+| `qexp admin clean` | Admin | Scoped preview and apply summaries with copyable Task IDs, blocker reasons, automatic `retired`/`superseded` peer waivers, guarded `--waive-unregistered-machine` preview/apply support, pending acknowledgements, and operation follow-up (`test_human_output_audit.py`, `test_admin_output.py`). |
 
 ### 2. Partially Reviewed
 

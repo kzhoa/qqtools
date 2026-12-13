@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Iterable, Mapping
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -16,6 +17,14 @@ from ..runtime.cleanup_maintenance import (
     _finalize_cleanup_operation,
     _machine_project_id,
     _reservation_matches_task,
+)
+from ..runtime.cleanup_waivers import (
+    WAIVED_REASON_UNREGISTERED_MACHINE,
+    apply_unregistered_machine_waivers,
+    can_apply_unregistered_waiver,
+    preview_automatic_cleanup_waivers,
+    resolve_automatic_cleanup_waivers,
+    validate_unregistered_machine_waiver,
 )
 from ..runtime.dependency_projection import ProjectionUnavailable, mark_degraded, projected_dependents
 from ..runtime.group_namespace import read_group
@@ -124,7 +133,21 @@ def _cleanup_start_locks(cfg: RootConfig, task: TaskRecord):
                     yield
 
 
-def _start_cleanup_operation(cfg: RootConfig, task: TaskRecord) -> dict[str, Any]:
+def _extract_waived_machines(acknowledgements: Mapping[str, Any]) -> dict[str, str]:
+    waived: dict[str, str] = {}
+    for machine, entry in sorted(acknowledgements.items()):
+        if isinstance(entry, Mapping) and entry.get("waived") is True:
+            reason = entry.get("waived_reason")
+            waived[str(machine)] = str(reason) if isinstance(reason, str) and reason else "waived"
+    return waived
+
+
+def _start_cleanup_operation(
+    cfg: RootConfig,
+    task: TaskRecord,
+    *,
+    waived_unregistered_machines: Iterable[str] = (),
+) -> dict[str, Any]:
     from ..events import write_event
 
     references = _dependency_references(cfg, task)
@@ -141,13 +164,31 @@ def _start_cleanup_operation(cfg: RootConfig, task: TaskRecord) -> dict[str, Any
                 # refresh maintenance discovery before
                 # repairing Task cleanup ownership from an existing operation.
                 publish_group_locator_for_transition(cfg, task.group_name, "maintenance", "metadata_cleanup")
+            now = utc_now()
+            required = cleanup.get("required_machines", [])
+            acknowledgements = cleanup.setdefault("acknowledgements", {})
+            auto_waived = resolve_automatic_cleanup_waivers(cfg, required, acknowledgements, now=now)
+            manual_waived = apply_unregistered_machine_waivers(
+                cfg, required, acknowledgements, waived_unregistered_machines, now=now
+            )
+            pending = sorted(set(required) - set(acknowledgements))
+            if auto_waived or manual_waived or cleanup.get("pending_machines") != pending:
+                cleanup["pending_machines"] = pending
+                operation["meta"]["revision"] += 1
+                operation["meta"]["updated_at"] = now
+                atomic_replace(operation_path, operation)
             task.control["cleanup_operation_id"] = cleanup.get("operation_id")
             task.control["cleanup_state"] = cleanup.get("state")
             task.meta["revision"] += 1
-            task.meta["updated_at"] = utc_now()
+            task.meta["updated_at"] = now
             save_task(cfg, task)
         return operation
     now = utc_now()
+    required = _cleanup_required_machines(cfg, task)
+    acknowledgements: dict[str, Any] = {}
+    resolve_automatic_cleanup_waivers(cfg, required, acknowledgements, now=now)
+    apply_unregistered_machine_waivers(cfg, required, acknowledgements, waived_unregistered_machines, now=now)
+    pending = sorted(set(required) - set(acknowledgements))
     operation = {
         "meta": {
             "schema_version": RECORD_SCHEMA_VERSION,
@@ -164,8 +205,9 @@ def _start_cleanup_operation(cfg: RootConfig, task: TaskRecord) -> dict[str, Any
             "submission_operation_id": task.submission_operation_id,
             "terminal_state": task.state["projection"],
             "created_at": now,
-            "required_machines": _cleanup_required_machines(cfg, task),
-            "acknowledgements": {},
+            "required_machines": required,
+            "acknowledgements": acknowledgements,
+            "pending_machines": pending,
             "completed_at": None,
         },
     }
@@ -270,11 +312,15 @@ def _finalize_cleanup_if_ready(cfg: RootConfig, operation_path: Path) -> list[st
         cleanup = operation["cleanup"]
         if cleanup.get("state") not in {"preparing", "waiting_ack"}:
             return []
-        pending = cleanup.get("pending_machines")
-        if pending is None:
-            required = set(cleanup.get("required_machines", []))
-            pending = sorted(required - set(cleanup.get("acknowledgements", {})))
+        required = cleanup.get("required_machines", [])
+        acknowledgements = cleanup.setdefault("acknowledgements", {})
+        now = utc_now()
+        auto_waived = resolve_automatic_cleanup_waivers(cfg, required, acknowledgements, now=now)
+        pending = sorted(set(required) - set(acknowledgements))
+        if auto_waived or cleanup.get("pending_machines") != pending:
             cleanup["pending_machines"] = pending
+            operation["meta"]["revision"] += 1
+            operation["meta"]["updated_at"] = now
             atomic_replace(operation_path, operation)
         if pending:
             return []
@@ -300,16 +346,59 @@ def _finalize_cleanup_if_ready(cfg: RootConfig, operation_path: Path) -> list[st
         return []
 
 
+def _validate_waived_unregistered_machines(
+    cfg: RootConfig,
+    machines: Iterable[str],
+    *,
+    param_name: str,
+) -> list[str]:
+    if isinstance(machines, (str, bytes)):
+        raise ValueError(f"{param_name} must be a sequence of machine names.")
+    seen_waivers: set[str] = set()
+    for raw_machine in machines:
+        if isinstance(raw_machine, str) and raw_machine.strip() in seen_waivers:
+            continue
+        canonical = validate_unregistered_machine_waiver(cfg, raw_machine)
+        seen_waivers.add(canonical)
+    return sorted(seen_waivers)
+
+
 def reconcile_cleanup_operations(
     cfg: RootConfig,
     *,
     reservation_runtime_root: Path | None = None,
     limit: int = 64,
     cursor: dict[str, Any] | None = None,
+    waived_unregistered_machines: Iterable[str] = (),
+    waiver_task_ids: set[str] | frozenset[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Clean machine-local resources and finalize fully acknowledged cleanup operations."""
     if type(limit) is not int or limit <= 0:
         raise ValueError("limit must be a positive integer.")
+    validated_waivers = _validate_waived_unregistered_machines(
+        cfg,
+        waived_unregistered_machines,
+        param_name="waived_unregistered_machines",
+    )
+    return _reconcile_cleanup_operations_guarded(
+        cfg,
+        reservation_runtime_root=reservation_runtime_root,
+        limit=limit,
+        cursor=cursor,
+        waived_unregistered_machines=validated_waivers,
+        waiver_task_ids=waiver_task_ids,
+    )
+
+
+def _reconcile_cleanup_operations_guarded(
+    cfg: RootConfig,
+    *,
+    reservation_runtime_root: Path | None = None,
+    limit: int = 64,
+    cursor: dict[str, Any] | None = None,
+    waived_unregistered_machines: Iterable[str] = (),
+    waiver_task_ids: set[str] | frozenset[str] | None = None,
+) -> list[dict[str, Any]]:
     # Active-operation enumeration writes a local cursor before yielding. Protect
     # that write too, and validate the binding before a stale caller recreates it.
     with cleanup_runtime_guard(cfg.runtime_root):
@@ -320,6 +409,8 @@ def reconcile_cleanup_operations(
             reservation_runtime_root=reservation_runtime_root,
             limit=limit,
             cursor=cursor,
+            waived_unregistered_machines=waived_unregistered_machines,
+            waiver_task_ids=waiver_task_ids,
         )
 
 
@@ -330,7 +421,12 @@ def _reconcile_cleanup_operations(
     reservation_runtime_root: Path | None,
     limit: int,
     cursor: dict[str, Any] | None = None,
+    waived_unregistered_machines: Iterable[str] = (),
+    waiver_task_ids: set[str] | frozenset[str] | None = None,
 ) -> list[dict[str, Any]]:
+    if isinstance(waived_unregistered_machines, (str, bytes)):
+        raise ValueError("waived_unregistered_machines must be a sequence of machine names.")
+    waived_unregistered = tuple(waived_unregistered_machines)
     results: list[dict[str, Any]] = []
     for operation_path in iter_active_operation_paths(cfg, "cleanup", limit=limit, cursor=cursor):
         operation = read_json(operation_path)
@@ -345,6 +441,7 @@ def _reconcile_cleanup_operations(
             "task_id": task_id,
             "state": cleanup.get("state", "waiting_ack"),
             "pending_machines": cleanup.get("pending_machines", []),
+            "waived_machines": _extract_waived_machines(cleanup.get("acknowledgements", {})),
             "removed": [],
             "blockers": [],
         }
@@ -384,6 +481,12 @@ def _reconcile_cleanup_operations(
                         )
                         if not blockers:
                             acknowledgements[cfg.machine_name] = {"acknowledged_at": utc_now(), "removed": removed}
+                    now = utc_now()
+                    resolve_automatic_cleanup_waivers(cfg, required, acknowledgements, now=now)
+                    if waived_unregistered and (waiver_task_ids is None or task_id in waiver_task_ids):
+                        apply_unregistered_machine_waivers(
+                            cfg, required, acknowledgements, waived_unregistered, now=now
+                        )
                     cleanup["state"] = "waiting_ack"
                     cleanup["pending_machines"] = sorted(required - set(acknowledgements))
                     if task_file.exists():
@@ -391,16 +494,17 @@ def _reconcile_cleanup_operations(
                         if task.control.get("cleanup_operation_id") == cleanup.get("operation_id"):
                             task.control["cleanup_state"] = cleanup["state"]
                             task.meta["revision"] += 1
-                            task.meta["updated_at"] = utc_now()
+                            task.meta["updated_at"] = now
                             save_task(cfg, task)
                     operation["meta"]["revision"] += 1
-                    operation["meta"]["updated_at"] = utc_now()
+                    operation["meta"]["updated_at"] = now
                     atomic_replace(operation_path, operation)
                     result = {
                         "operation_id": cleanup["operation_id"],
                         "task_id": task_id,
                         "state": cleanup["state"],
                         "pending_machines": cleanup.get("pending_machines", []),
+                        "waived_machines": _extract_waived_machines(acknowledgements),
                         "removed": removed,
                         "blockers": blockers,
                     }
@@ -410,6 +514,8 @@ def _reconcile_cleanup_operations(
                 finalized = read_json(finalized_path).get("cleanup", {})
                 result["state"] = finalized.get("state", result["state"])
                 result["pending_machines"] = finalized.get("pending_machines", [])
+                if isinstance(finalized_acks := finalized.get("acknowledgements"), Mapping):
+                    result["waived_machines"] = _extract_waived_machines(finalized_acks)
             results.append(result)
     return results
 
@@ -423,6 +529,7 @@ def clean(
     limit: int = 100,
     dry_run: bool = False,
     max_work_items: int = 64,
+    waive_unregistered_machines: Iterable[str] = (),
     reservation_runtime_root: Path | None = None,
 ) -> dict[str, Any]:
     """Remove terminal Task truth exactly or under a bounded retention policy."""
@@ -440,6 +547,11 @@ def clean(
         raise ValueError("limit must be positive.")
     if type(max_work_items) is not int or not 1 <= max_work_items <= 64:
         raise ValueError("max_work_items must be between 1 and 64.")
+    validated_unregistered_waivers = _validate_waived_unregistered_machines(
+        cfg,
+        waive_unregistered_machines,
+        param_name="waive_unregistered_machines",
+    )
     if task_id:
         candidates = [load_task(cfg, task_id)]
     else:
@@ -454,6 +566,7 @@ def clean(
                 candidates.append(task)
         candidates.sort(key=lambda item: (item.meta["updated_at"], item.task_id))
         candidates = candidates[:limit]
+    waiver_preview: dict[str, dict[str, str]] = {}
     result: dict[str, Any] = {
         "dry_run": dry_run,
         "deletion": "none" if dry_run else "requested",
@@ -465,13 +578,18 @@ def clean(
         "pending_task_ids": [],
         "skipped_task_ids": [],
         "blocked_task_ids": [],
+        "waived_unregistered_machines": validated_unregistered_waivers,
     }
+    if dry_run:
+        result["waiver_preview"] = waiver_preview
     from ..runtime.ready.group_members_rebuild import cleanup_group_ready_member_archives
 
     if not dry_run:
         result["group_ready_member_archive_cleanup"] = cleanup_group_ready_member_archives(
             cfg, max_work_items=max_work_items
         )
+
+    eligible_candidate_ids: set[str] = set()
 
     def inspect_candidate(candidate: TaskRecord) -> None:
         task = load_task(cfg, candidate.task_id)
@@ -493,9 +611,45 @@ def clean(
             result["skipped_task_ids"].append(task.task_id)
             result["blocked_task_ids"].append(task.task_id)
             return
-        if not dry_run:
-            operation = _start_cleanup_operation(cfg, task)
-            result.setdefault("operations", {})[task.task_id] = operation["cleanup"]
+        eligible_candidate_ids.add(task.task_id)
+        if dry_run:
+            existing_path = locate_operation_path(cfg, "cleanup", task.task_id)
+            required_machines: Iterable[str]
+            existing_acks: Mapping[str, Any]
+            if existing_path.exists():
+                existing_cleanup = read_json(existing_path).get("cleanup", {})
+                if existing_cleanup.get("state") != "completed":
+                    required_machines = existing_cleanup.get("required_machines", [])
+                    acks_raw = existing_cleanup.get("acknowledgements", {})
+                    existing_acks = acks_raw if isinstance(acks_raw, Mapping) else {}
+                else:
+                    required_machines = _cleanup_required_machines(cfg, task)
+                    existing_acks = {}
+            else:
+                required_machines = _cleanup_required_machines(cfg, task)
+                existing_acks = {}
+            task_waivers = preview_automatic_cleanup_waivers(cfg, required_machines, existing_acks)
+            required_set = {m for m in required_machines if isinstance(m, str) and m}
+            for machine in validated_unregistered_waivers:
+                if (
+                    machine in required_set
+                    and machine not in existing_acks
+                    and machine not in task_waivers
+                    and can_apply_unregistered_waiver(cfg, machine)
+                ):
+                    task_waivers[machine] = WAIVED_REASON_UNREGISTERED_MACHINE
+            if task_waivers:
+                waiver_preview[task.task_id] = dict(sorted(task_waivers.items()))
+        else:
+            operation = _start_cleanup_operation(
+                cfg,
+                task,
+                waived_unregistered_machines=validated_unregistered_waivers,
+            )
+            cleanup_entry = dict(operation["cleanup"])
+            acks = cleanup_entry.get("acknowledgements")
+            cleanup_entry["waived_machines"] = _extract_waived_machines(acks) if isinstance(acks, Mapping) else {}
+            result.setdefault("operations", {})[task.task_id] = cleanup_entry
 
     for candidate in candidates:
         try:
@@ -506,7 +660,12 @@ def clean(
             result["skipped_task_ids"].append(candidate.task_id)
             result["blocked_task_ids"].append(candidate.task_id)
     if not dry_run:
-        for reconciliation in reconcile_cleanup_operations(cfg, reservation_runtime_root=reservation_runtime_root):
+        for reconciliation in _reconcile_cleanup_operations_guarded(
+            cfg,
+            reservation_runtime_root=reservation_runtime_root,
+            waived_unregistered_machines=validated_unregistered_waivers,
+            waiver_task_ids=eligible_candidate_ids,
+        ):
             if reconciliation["task_id"] in result["candidates"]:
                 result["removed"].extend(reconciliation["removed"])
                 result.setdefault("operations", {})[reconciliation["task_id"]] = reconciliation

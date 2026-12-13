@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from heapq import merge
 from itertools import chain, islice
 from typing import Any, NamedTuple
@@ -18,6 +19,41 @@ from .local_cache import LocalObservationCache
 _ACTIVE_PHASES = (PHASE_RUNNING, PHASE_QUEUED, PHASE_BLOCKED)
 _INDEX_READ_ERRORS = (OSError, ValueError, TypeError, KeyError, RuntimeError, RecursionError, sqlite3.Error)
 _TASK_READ_ERRORS = (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError)
+
+
+def _parse_utc_timestamp(value: object) -> datetime | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        return None
+    return parsed.astimezone(timezone.utc)
+
+
+def _normalize_recent_failed_since(value: str | datetime | None) -> tuple[datetime, str] | None:
+    from .api import ObservationError
+
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ObservationError("invalid_argument", "recent_failed_since must be timezone-aware.")
+        utc_dt = value.astimezone(timezone.utc)
+    elif isinstance(value, str):
+        parsed = _parse_utc_timestamp(value)
+        if parsed is None:
+            raise ObservationError(
+                "invalid_argument", "recent_failed_since must be a valid timezone-aware ISO-8601 timestamp."
+            )
+        utc_dt = parsed
+    else:
+        raise ObservationError(
+            "invalid_argument", "recent_failed_since must be a timezone-aware datetime or ISO-8601 timestamp string."
+        )
+    return utc_dt, utc_dt.replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 class _SampleSizes(NamedTuple):
@@ -43,6 +79,7 @@ class _Snapshot:
     active: tuple[_Candidate, ...] = ()
     failed: tuple[_Candidate, ...] = ()
     terminal: tuple[_Candidate, ...] = ()
+    recent_failed_eligible_count: int | None = None
 
     def candidates(self) -> dict[str, _Candidate]:
         selected: dict[str, _Candidate] = {}
@@ -58,10 +95,16 @@ def _read_phase(
     size: int,
     *,
     group: str | None = None,
+    since_phase_changed_at: str | None = None,
 ) -> tuple[_Candidate, ...]:
     if not size:
         return ()
-    rows, _exhausted = cache.query_recency_candidates((phase,), group=group, limit=size)
+    rows, _exhausted = cache.query_recency_candidates(
+        (phase,),
+        group=group,
+        since_phase_changed_at=since_phase_changed_at,
+        limit=size,
+    )
     candidates = []
     for task_id, row_phase, phase_changed_at in rows:
         key = projection._recency_key(task_id, phase_changed_at)
@@ -100,11 +143,14 @@ def _read_samples(
     limits: _SampleSizes,
     *,
     group: str | None = None,
+    recent_failed_since: str | None = None,
+    recent_failed_eligible_count: int | None = None,
 ) -> tuple[tuple[_Candidate, ...], tuple[_Candidate, ...], tuple[_Candidate, ...]]:
+    failed_total = counts[PHASE_FAILED] if recent_failed_eligible_count is None else recent_failed_eligible_count
     has_active = any(counts.get(phase, 0) > 0 for phase in _ACTIVE_PHASES)
     failed_reserve = 0
-    if has_active and counts.get(PHASE_FAILED, 0) > 0 and limits.failed > 0 and reads_left >= 2:
-        failed_reserve = min(counts[PHASE_FAILED], limits.failed, max(1, reads_left // 5))
+    if has_active and failed_total > 0 and limits.failed > 0 and reads_left >= 2:
+        failed_reserve = min(failed_total, limits.failed, max(1, reads_left // 5))
     active_budget = min(limits.active, max(0, reads_left - failed_reserve))
     phase_budgets = _allocate_active_phase_budgets(counts, active_budget)
 
@@ -117,21 +163,31 @@ def _read_samples(
         active.extend(candidates)
 
     reads_left -= len(active)
-    failed_size = min(counts[PHASE_FAILED], reads_left, limits.failed)
+    failed_size = min(failed_total, reads_left, limits.failed)
     terminal_size = min(reads_left, limits.terminal)
-    failed_keys = _read_phase(
-        cache, PHASE_FAILED, min(counts[PHASE_FAILED], max(failed_size, terminal_size)), group=group
-    )
+    if recent_failed_since is None:
+        failed_keys = _read_phase(
+            cache, PHASE_FAILED, min(counts[PHASE_FAILED], max(failed_size, terminal_size)), group=group
+        )
+        recent_failed_keys = failed_keys
+        terminal_failed_keys = failed_keys
+    else:
+        recent_failed_keys = _read_phase(
+            cache, PHASE_FAILED, failed_size, group=group, since_phase_changed_at=recent_failed_since
+        )
+        terminal_failed_keys = _read_phase(cache, PHASE_FAILED, min(counts[PHASE_FAILED], terminal_size), group=group)
     # With no active work, the dashboard shows the newest terminal Tasks.
     # Reserve their reads before filling the independent failed sample.
-    failed = failed_keys[:failed_size] if active else ()
+    failed = recent_failed_keys[:failed_size] if active else ()
     failed_ids = {candidate.task_id for candidate in failed}
     reads_left -= len(failed)
 
     terminal_partitions = []
     for phase in TERMINAL_PHASES:
         size = min(counts[phase], terminal_size)
-        candidates = failed_keys[:size] if phase == PHASE_FAILED else _read_phase(cache, phase, size, group=group)
+        candidates = (
+            terminal_failed_keys[:size] if phase == PHASE_FAILED else _read_phase(cache, phase, size, group=group)
+        )
         terminal_partitions.append(candidates)
 
     terminal = []
@@ -144,7 +200,7 @@ def _read_samples(
     if not active:
         terminal_ids = {candidate.task_id for candidate in terminal}
         selected = []
-        for candidate in failed_keys[:failed_size]:
+        for candidate in recent_failed_keys[:failed_size]:
             if candidate.task_id not in terminal_ids:
                 if not reads_left:
                     break
@@ -160,6 +216,7 @@ def _read_snapshot(
     limits: _SampleSizes,
     *,
     group: str | None = None,
+    recent_failed_since: str | None = None,
 ) -> tuple[_Snapshot, dict[str, _Candidate]]:
     state = None
     try:
@@ -177,8 +234,30 @@ def _read_snapshot(
         with LocalObservationCache(cfg) as cache:
             watermark = cache.sync(generation)
             counts = cache.phase_counts(group=group)
-            active, failed, terminal = _read_samples(cache, counts, reads_left, limits, group=group)
-        snapshot = _Snapshot("active", generation, watermark, counts, active, failed, terminal)
+            eligible_failed = (
+                cache.count_phase_since(PHASE_FAILED, recent_failed_since, group=group)
+                if recent_failed_since is not None
+                else None
+            )
+            active, failed, terminal = _read_samples(
+                cache,
+                counts,
+                reads_left,
+                limits,
+                group=group,
+                recent_failed_since=recent_failed_since,
+                recent_failed_eligible_count=eligible_failed,
+            )
+        snapshot = _Snapshot(
+            "active",
+            generation,
+            watermark,
+            counts,
+            active,
+            failed,
+            terminal,
+            recent_failed_eligible_count=eligible_failed,
+        )
         return snapshot, snapshot.candidates()
     except _INDEX_READ_ERRORS:
         return _Snapshot("degraded", state["generation"] if state else None, state["revision"] if state else None), {}
@@ -248,13 +327,39 @@ def _dashboard_result(
     reads_consumed: int,
     *,
     changed: bool = False,
+    recent_failed_since_dt: datetime | None = None,
 ) -> dict[str, Any]:
     counts = snapshot.counts
     counts_exact = snapshot.observation_state == "active"
+    raw_failed_samples = [hydrated[candidate.task_id] for candidate in snapshot.failed]
+    if recent_failed_since_dt is not None:
+        recent_failed_samples = [
+            row
+            for row in raw_failed_samples
+            if (
+                (
+                    stamp := _parse_utc_timestamp(row.get("finished_at"))
+                    or _parse_utc_timestamp(row.get("phase_changed_at"))
+                )
+                is None
+                or stamp >= recent_failed_since_dt
+            )
+        ]
+        dropped_failed = len(raw_failed_samples) - len(recent_failed_samples)
+        eligible_failed = (
+            snapshot.recent_failed_eligible_count if snapshot.recent_failed_eligible_count is not None else 0
+        )
+        recent_failed_count = max(len(recent_failed_samples), eligible_failed - dropped_failed)
+        failed_total_for_completeness = eligible_failed
+    else:
+        recent_failed_samples = raw_failed_samples
+        recent_failed_count = counts.get(PHASE_FAILED, 0)
+        failed_total_for_completeness = counts.get(PHASE_FAILED, 0)
+
     sizes = (len(snapshot.active), len(snapshot.failed), len(snapshot.terminal))
     totals = (
         sum(counts.get(phase, 0) for phase in _ACTIVE_PHASES),
-        counts.get(PHASE_FAILED, 0),
+        failed_total_for_completeness,
         sum(counts.get(phase, 0) for phase in TERMINAL_PHASES),
     )
     active_truncated, failed_truncated, terminal_truncated = (
@@ -275,8 +380,9 @@ def _dashboard_result(
         "observation_state": snapshot.observation_state,
         "counts_exact": counts_exact,
         "phase_counts": counts,
+        "recent_failed_count": recent_failed_count,
         "active_samples": [hydrated[candidate.task_id] for candidate in snapshot.active],
-        "recent_failed_samples": [hydrated[candidate.task_id] for candidate in snapshot.failed],
+        "recent_failed_samples": recent_failed_samples,
         "recent_terminal_samples": [hydrated[candidate.task_id] for candidate in snapshot.terminal],
         "reads_consumed": reads_consumed,
         "completeness": {
@@ -297,6 +403,7 @@ def read_dashboard_summary(
     recent_failed_limit: int = 10,
     recent_terminal_limit: int = 5,
     group: str | None = None,
+    recent_failed_since: str | datetime | None = None,
 ) -> dict[str, Any]:
     """Read counts and sample identities at one revision with a shared Task read budget."""
     from .api import ObservationError
@@ -310,13 +417,30 @@ def read_dashboard_summary(
         if type(limit) is not int or limit < 0:
             raise ObservationError("invalid_argument", f"{name} must be a nonnegative integer.")
 
+    normalized_since = _normalize_recent_failed_since(recent_failed_since)
+    since_dt = normalized_since[0] if normalized_since is not None else None
+    since_str = normalized_since[1] if normalized_since is not None else None
+
     limits = _SampleSizes(active_limit, recent_failed_limit, recent_terminal_limit)
     reads_left = total_limit
     for _ in range(2):
-        snapshot, candidates = _read_snapshot(cfg, reads_left, limits, group=group)
+        snapshot, candidates = _read_snapshot(
+            cfg,
+            reads_left,
+            limits,
+            group=group,
+            recent_failed_since=since_str,
+        )
         hydrated = _hydrate(cfg, candidates) if candidates else {}
         reads_left -= len(candidates)
         changed = bool(candidates) and not _same_revision(cfg, snapshot)
         if not changed or not reads_left:
             break
-    return _dashboard_result(snapshot, hydrated, limits, total_limit - reads_left, changed=changed)
+    return _dashboard_result(
+        snapshot,
+        hydrated,
+        limits,
+        total_limit - reads_left,
+        changed=changed,
+        recent_failed_since_dt=since_dt,
+    )

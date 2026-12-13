@@ -9,6 +9,7 @@ import re
 import shlex
 import subprocess
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -161,9 +162,10 @@ def _mark_task_phase(
             if phase == "cancelled"
             else "running"
         )
-        attempt.timestamps["running_at"] = "2026-12-01T00:00:00+00:00"
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        attempt.timestamps["running_at"] = (now - timedelta(seconds=10)).isoformat()
         if attempt.phase in {"failed", "succeeded", "cancelled"}:
-            attempt.timestamps["finished_at"] = "2026-12-01T00:00:10+00:00"
+            attempt.timestamps["finished_at"] = now.isoformat()
             attempt.result["exit_code"] = 0 if attempt.phase == "succeeded" else exit_code
             attempt.result["category"] = "completed" if attempt.phase == "succeeded" else "failed"
         att_path = cfg.shared_root / "attempts" / task_id / f"{attempt_number}.json"

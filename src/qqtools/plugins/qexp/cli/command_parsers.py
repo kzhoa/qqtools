@@ -1853,6 +1853,14 @@ def _add_admin_parser(commands: argparse._SubParsersAction) -> None:
         default=64,
         help="Maximum bounded cleanup work items per invocation.",
     )
+    clean.add_argument(
+        "--waive-unregistered-machine",
+        action="append",
+        default=[],
+        dest="waive_unregistered_machines",
+        metavar="MACHINE",
+        help="Waive cleanup acknowledgement for a legacy offline machine with no registration or active work (repeatable).",
+    )
     clean.add_argument("--dry-run", action="store_true", help="Preview cleanup candidates without deleting metadata.")
     _add_output_format(clean)
     bind_command(

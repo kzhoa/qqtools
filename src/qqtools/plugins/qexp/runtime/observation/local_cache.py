@@ -652,11 +652,32 @@ class LocalObservationCache:
         exhausted = len(rows) <= limit
         return tuple(rows[:limit]), exhausted
 
+    def count_phase_since(
+        self,
+        phase: str,
+        since_phase_changed_at: str,
+        *,
+        group: str | None = None,
+    ) -> int:
+        if group is None:
+            row = self._conn.execute(
+                "SELECT COUNT(*) FROM task_obs WHERE deleted = 0 AND phase = ? AND phase_changed_at >= ?",
+                (phase, since_phase_changed_at),
+            ).fetchone()
+        else:
+            row = self._conn.execute(
+                "SELECT COUNT(*) FROM task_obs "
+                "WHERE deleted = 0 AND phase = ? AND group_name = ? AND phase_changed_at >= ?",
+                (phase, group, since_phase_changed_at),
+            ).fetchone()
+        return int(row[0]) if row is not None else 0
+
     def query_recency_candidates(
         self,
         phases: tuple[str, ...],
         *,
         group: str | None = None,
+        since_phase_changed_at: str | None = None,
         after_phase_changed_at: str | None = None,
         after_task_id: str | None = None,
         limit: int = 50,
@@ -670,6 +691,9 @@ class LocalObservationCache:
         if group is not None:
             clauses.append("group_name = ?")
             params.append(group)
+        if since_phase_changed_at is not None:
+            clauses.append("phase_changed_at >= ?")
+            params.append(since_phase_changed_at)
         if after_phase_changed_at is not None and after_task_id is not None:
             clauses.append("(phase_changed_at < ? OR (phase_changed_at = ? AND task_id > ?))")
             params.extend([after_phase_changed_at, after_phase_changed_at, after_task_id])

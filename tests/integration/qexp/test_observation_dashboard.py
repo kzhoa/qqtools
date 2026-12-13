@@ -190,7 +190,8 @@ def test_large_history_rebuild_reproduces_bounded_dashboard(cfg, monkeypatch):
         with monkeypatch.context() as patch:
             patch.setattr(os, "scandir", no_task_inventory)
             ps = _summarize_project_tasks(cfg, selected_project_id="project", task_limit=12)
-        assert _ids(ps, "tasks") == active + failed
+        assert _ids(ps, "tasks") == active
+        assert ps["recent_failed_count"] == 0
         assert ps["counts_exact"] and ps["counts"] == result["phase_counts"]
         assert ps["reads_consumed"] <= 12
         assert _ids(result, "active_samples") == active
