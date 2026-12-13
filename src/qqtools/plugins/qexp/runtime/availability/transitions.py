@@ -456,6 +456,13 @@ def _same_delayed_share(task: TaskRecord, fallback: str | list[str], after_secon
 def apply_availability_transition(
     cfg: RootConfig, request: AvailabilityTransitionRequest
 ) -> AvailabilityTransitionResult:
+    from ..project_format import is_ranked_queue_project
+
+    if is_ranked_queue_project(cfg):
+        raise ValueError(
+            "Legacy task availability transitions (sharing_mode/offer_after) are retired on ranked-queue-v1 Projects. "
+            "Use `qexp task placement set` instead."
+        )
     if request.after_seconds is not None and request.after_seconds < 0:
         raise ValueError("Offer delay must be non-negative.")
     operation_id = request.operation_id or new_id()

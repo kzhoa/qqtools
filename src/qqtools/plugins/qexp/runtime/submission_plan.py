@@ -192,6 +192,8 @@ class SubmissionPlanInput:
     kind: str
     worker_set_additions: Mapping[str, Mapping[str, Any]]
     worker_set_declared: bool = False
+    position_intent: str | None = None
+    default_grouped_placement: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "specs", tuple(_freeze(item) for item in self.specs))
@@ -199,6 +201,12 @@ class SubmissionPlanInput:
         object.__setattr__(self, "kind", self.kind)
         object.__setattr__(self, "worker_set_additions", _freeze(self.worker_set_additions))
         object.__setattr__(self, "worker_set_declared", bool(self.worker_set_declared))
+        if self.position_intent not in {None, "front"}:
+            raise ValueError("position_intent must be None or 'front'.")
+        object.__setattr__(self, "position_intent", self.position_intent)
+        if self.default_grouped_placement not in {None, "group"}:
+            raise ValueError("default_grouped_placement must be None or 'group'.")
+        object.__setattr__(self, "default_grouped_placement", self.default_grouped_placement)
 
     @property
     def target_group(self) -> str | None:
@@ -229,7 +237,25 @@ class SubmissionPlanInput:
         # explicit empty declarations remain semantically distinct.
         if self.worker_set_declared and not self.worker_set_additions:
             value["worker_set_declared"] = True
+        if self.position_intent == "front":
+            value["position_intent"] = "front"
+        if self.default_grouped_placement == "group":
+            value["default_grouped_placement"] = "group"
         return value
+
+    def for_project_model(self, *, ranked: bool) -> SubmissionPlanInput:
+        """Strip ranked-only implicit grouped placement when targeting a legacy cursor_v1 Project."""
+        if ranked or self.default_grouped_placement is None:
+            return self
+        return SubmissionPlanInput(
+            specs=self.specs,
+            group_name=self.group_name,
+            kind=self.kind,
+            worker_set_additions=self.worker_set_additions,
+            worker_set_declared=self.worker_set_declared,
+            position_intent=self.position_intent,
+            default_grouped_placement=None,
+        )
 
     @property
     def raw_request_digest(self) -> str:
@@ -240,8 +266,46 @@ class SubmissionPlanInput:
         return self.raw_request_digest
 
 
+def submission_request_matches_existing(
+    submission: Mapping[str, Any],
+    request: SubmissionPlanInput,
+    *,
+    ranked_project: bool,
+) -> bool:
+    """Compare *request* against a persisted submission's semantic digest.
+
+    On ranked Projects, ``run --group G`` (implicit group-pool) and
+    ``run --group G --sharing private`` (explicit private) produce distinct
+    ``raw_request_digest`` values and never conflate. Historical operations
+    created on legacy ``cursor_v1`` Projects before ranked activation
+    (``scheduling_model is None`` and no ``default_grouped_placement`` in
+    ``resolved_context``) remain replay-compatible across activation.
+    """
+    existing_digest = submission.get("raw_request_digest")
+    if not isinstance(existing_digest, str) or not existing_digest:
+        return False
+    effective_request = request.for_project_model(ranked=ranked_project)
+    if existing_digest == effective_request.raw_request_digest:
+        return True
+    if ranked_project and effective_request.default_grouped_placement == "group":
+        context = submission.get("resolved_context")
+        is_historical_legacy = submission.get("scheduling_model") is None and (
+            not isinstance(context, Mapping) or context.get("default_grouped_placement") is None
+        )
+        if is_historical_legacy:
+            legacy_request = request.for_project_model(ranked=False)
+            return existing_digest == legacy_request.raw_request_digest
+    return False
+
+
 def normalize_submission_request(
-    specs: list[dict[str, Any]], *, group_name: str | None, kind: str, worker_set: list[str] | Mapping[str, Any] | None
+    specs: list[dict[str, Any]],
+    *,
+    group_name: str | None,
+    kind: str,
+    worker_set: list[str] | Mapping[str, Any] | None,
+    position_intent: str | None = None,
+    default_grouped_placement: str | None = None,
 ) -> SubmissionPlanInput:
     """Validate and freeze raw submission semantics without reading runtime state."""
     if not specs:
@@ -250,6 +314,11 @@ def normalize_submission_request(
         raise ValueError("group must be a string or null.")
     if not isinstance(kind, str) or not kind:
         raise ValueError("submission kind must be a non-empty string.")
+    if position_intent not in {None, "back", "front"}:
+        raise ValueError("position_intent must be None, 'back', or 'front'.")
+    if default_grouped_placement not in {None, "group"}:
+        raise ValueError("default_grouped_placement must be None or 'group'.")
+    normalized_position = "front" if position_intent == "front" else None
     additions = _worker_additions(worker_set)
     return SubmissionPlanInput(
         specs=_canonical_specs(specs),
@@ -257,6 +326,8 @@ def normalize_submission_request(
         kind=kind,
         worker_set_additions=additions,
         worker_set_declared=worker_set is not None,
+        position_intent=normalized_position,
+        default_grouped_placement=default_grouped_placement,
     )
 
 
@@ -317,21 +388,24 @@ def _resolved_specs(
                 from .task_naming import derive_task_name
 
                 name = derive_task_name(command)
-        result.append(
-            {
-                "task_id": task_id,
-                "name": name,
-                "home_machine": home_machine,
-                "command": list(command),
-                "working_directory": raw.get("working_directory", working_directory),
-                "requested_gpus": raw.get("requested_gpus", 1),
-                "requested_cpus": raw.get("requested_cpus"),
-                "sharing_mode": raw.get("sharing_mode", "private"),
-                "fallback_machines": raw.get("fallback_machines", "group"),
-                "offer_after_seconds": raw.get("offer_after_seconds"),
-                "depends_on_task_ids": normalize_dependency_ids(raw.get("depends_on_task_ids")),
-            }
-        )
+        resolved_item: dict[str, Any] = {
+            "task_id": task_id,
+            "name": name,
+            "home_machine": home_machine,
+            "command": list(command),
+            "working_directory": raw.get("working_directory", working_directory),
+            "requested_gpus": raw.get("requested_gpus", 1),
+            "requested_cpus": raw.get("requested_cpus"),
+            "sharing_mode": raw.get("sharing_mode", "private"),
+            "fallback_machines": raw.get("fallback_machines", "group"),
+            "offer_after_seconds": raw.get("offer_after_seconds"),
+            "depends_on_task_ids": normalize_dependency_ids(raw.get("depends_on_task_ids")),
+        }
+        if "placement_mode" in raw:
+            resolved_item["placement_mode"] = raw["placement_mode"]
+        if "placement_machines" in raw:
+            resolved_item["placement_machines"] = list(raw["placement_machines"])
+        result.append(resolved_item)
     key_ids = {raw["key"]: item["task_id"] for raw, item in zip(specs, result, strict=True) if "key" in raw}
     explicit = {raw["task_id"]: i for i, raw in enumerate(specs) if raw.get("task_id") is not None}
     external = {dep for item in result for dep in item["depends_on_task_ids"] if dep not in explicit}
@@ -427,13 +501,76 @@ def _planned_worker_set(
 
 
 def _validate_placement_against_workers(
-    resolved: list[Mapping[str, Any]], *, group_name: str | None, planned_workers: Mapping[str, Any]
+    resolved: list[Mapping[str, Any]],
+    *,
+    group_name: str | None,
+    planned_workers: Mapping[str, Any],
+    is_ranked: bool = False,
+    default_grouped_placement: str | None = None,
 ) -> None:
+    from .submission import _ranked_placement_from_resolved
+
     for item in resolved:
         home = item["home_machine"]
+        p_mode = item.get("placement_mode")
         if group_name is None:
+            if p_mode == "group":
+                raise SubmissionTargetInvalid("ungrouped tasks cannot use group-pool placement.")
+            if p_mode == "machines":
+                p_machines = item.get("placement_machines") or ()
+                if not p_machines:
+                    raise SubmissionTargetInvalid("placement_machines cannot be empty for standalone tasks.")
+                continue
             if item["sharing_mode"] != "private":
                 raise SubmissionTargetInvalid("ungrouped tasks must use private placement.")
+            continue
+        if is_ranked:
+            mode, machines = _ranked_placement_from_resolved(
+                dict(item),
+                group_name=group_name,
+                default_grouped_placement=default_grouped_placement,
+            )
+            req_gpus = item.get("requested_gpus", 1)
+            is_gpu = type(req_gpus) is int and req_gpus > 0
+            if mode == "group":
+                if not planned_workers:
+                    raise SubmissionTargetInvalid(f"Group {group_name!r} has no active workers.")
+                if is_gpu and not any(
+                    not isinstance(w, Mapping)
+                    or w.get("gpu_limit_gpus") is None
+                    or req_gpus <= int(w["gpu_limit_gpus"])
+                    for w in planned_workers.values()
+                ):
+                    raise SubmissionTargetInvalid(
+                        f"No active worker in Group {group_name!r} permits {req_gpus} GPU(s)."
+                    )
+                continue
+            eligible_targets = 0
+            for machine in machines:
+                if machine not in planned_workers:
+                    raise SubmissionTargetInvalid(
+                        f"tasks placement target {machine!r} is not an active worker in Group {group_name!r}."
+                    )
+                w_decl = planned_workers[machine]
+                limit = w_decl.get("gpu_limit_gpus") if isinstance(w_decl, Mapping) and is_gpu else None
+                if limit is None or req_gpus <= int(limit):
+                    eligible_targets += 1
+            if is_gpu and eligible_targets == 0:
+                raise SubmissionTargetInvalid(
+                    f"None of target workers {machines!r} in Group {group_name!r} permit {req_gpus} GPU(s)."
+                )
+            continue
+        if p_mode == "group" or (
+            p_mode is None and default_grouped_placement == "group" and item.get("sharing_mode") == "private"
+        ):
+            continue
+        if p_mode == "machines":
+            for machine in item.get("placement_machines") or ():
+                if machine not in planned_workers:
+                    raise SubmissionTargetInvalid(
+                        f"tasks placement_machines contains {machine!r}, which is not an active "
+                        f"worker in Group {group_name!r}."
+                    )
             continue
         if home not in planned_workers:
             raise SubmissionTargetInvalid(
@@ -526,6 +663,7 @@ class SubmissionPlan:
     worker_set_declared: bool = False
     live_progress_selection: Mapping[str, Any] | None = None
     task_env: Mapping[str, Any] | None = None
+    default_grouped_placement: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "task_ids", tuple(self.task_ids))
@@ -580,6 +718,8 @@ def _resolved_context(plan: SubmissionPlan) -> dict[str, Any]:
         # Nonempty declarations predate this field and remain byte-compatible.
         # False is needed only when planning synthesized the default local Worker.
         context["worker_set_declared"] = False
+    if plan.default_grouped_placement == "group":
+        context["default_grouped_placement"] = "group"
     return context
 
 
@@ -613,8 +753,32 @@ def _resolve_submission_plan(
     for item in resolved:
         _task_spec(item, is_canonical=is_canonical)
     staging_order = task_staging_order(resolved) if allocate_task_ids else ()
-    for machine in sorted({item["home_machine"] for item in resolved if item["home_machine"] != submitting_machine}):
-        _validate_target_machine_record(cfg, machine)
+    from .project_format import is_ranked_queue_project
+    from .submission import _ranked_placement_from_resolved
+
+    ranked_project = is_ranked_queue_project(cfg)
+    request = request.for_project_model(ranked=ranked_project)
+    if ranked_project:
+        machines_to_validate: set[str] = set()
+        if not request.group_name:
+            for item in resolved:
+                mode, machines = _ranked_placement_from_resolved(
+                    item,
+                    group_name=None,
+                    default_grouped_placement=None,
+                )
+                if mode == "group":
+                    raise SubmissionTargetInvalid("ungrouped tasks cannot use group-pool placement.")
+                for machine in machines:
+                    if machine != submitting_machine:
+                        machines_to_validate.add(machine)
+        for machine in sorted(machines_to_validate):
+            _validate_target_machine_record(cfg, machine)
+    else:
+        for machine in sorted(
+            {item["home_machine"] for item in resolved if item["home_machine"] != submitting_machine}
+        ):
+            _validate_target_machine_record(cfg, machine)
 
     group = None
     group_precondition = _group_precondition(None)
@@ -622,7 +786,8 @@ def _resolve_submission_plan(
     if request.group_name:
         lock_context = group_lock(cfg.shared_root, request.group_name) if acquire_group_lock else nullcontext()
         with lock_context:
-            assert_group_ready_members_writable(cfg)
+            if not ranked_project:
+                assert_group_ready_members_writable(cfg)
             group_file = group_path(cfg.shared_root, request.group_name)
             if group_file.exists():
                 group_reader = read_group_raw if acquire_group_lock else read_group
@@ -636,12 +801,24 @@ def _resolve_submission_plan(
         if group is None and not request.worker_set_declared:
             worker_additions = {submitting_machine: {"scheduling_role": "primary", "gpu_limit_gpus": None}}
         planned_workers = _planned_worker_set(group, worker_additions)
-        _validate_placement_against_workers(resolved, group_name=request.group_name, planned_workers=planned_workers)
+        _validate_placement_against_workers(
+            resolved,
+            group_name=request.group_name,
+            planned_workers=planned_workers,
+            is_ranked=ranked_project,
+            default_grouped_placement=request.default_grouped_placement,
+        )
     else:
         if request.worker_set_additions:
             raise ValueError("ungrouped submissions cannot declare a Group Worker Set.")
         worker_additions = {}
-        _validate_placement_against_workers(resolved, group_name=None, planned_workers={submitting_machine: {}})
+        _validate_placement_against_workers(
+            resolved,
+            group_name=None,
+            planned_workers={submitting_machine: {}},
+            is_ranked=ranked_project,
+            default_grouped_placement=None,
+        )
 
     live_progress_entries: list[dict[str, Any]] = []
     policy_diagnostic: str | None = None
@@ -790,6 +967,7 @@ def _resolve_submission_plan(
         worker_set_declared=request.worker_set_declared,
         live_progress_selection=live_progress_selection,
         task_env=task_env,
+        default_grouped_placement=request.default_grouped_placement,
     )
     context = _resolved_context(plan)
     return SubmissionPlan(
@@ -810,6 +988,7 @@ def _resolve_submission_plan(
         worker_set_declared=plan.worker_set_declared,
         live_progress_selection=plan.live_progress_selection,
         task_env=plan.task_env,
+        default_grouped_placement=plan.default_grouped_placement,
     )
 
 
@@ -882,7 +1061,7 @@ def _validate_task_spec_for_decode(raw: Mapping[str, Any], index: int) -> dict[s
     missing = sorted(required - set(value))
     if missing:
         raise RuntimeError(f"submission task_specs[{index}] is missing required fields: {', '.join(missing)}.")
-    optional = {"requested_cpus", "offer_eligible_at", "offer_clock_evidence"}
+    optional = {"requested_cpus", "offer_eligible_at", "offer_clock_evidence", "placement_mode", "placement_machines"}
     unknown = sorted(set(value) - required - optional)
     if unknown:
         raise RuntimeError(f"submission task_specs[{index}] has unknown fields: {', '.join(unknown)}.")
@@ -916,6 +1095,22 @@ def _validate_task_spec_for_decode(raw: Mapping[str, Any], index: int) -> dict[s
         names = [validate_identifier(machine, f"task_specs[{index}].fallback_machines") for machine in fallback]
         if len(set(names)) != len(names):
             raise ValueError(f"task_specs[{index}].fallback_machines must not contain duplicates.")
+    if "placement_mode" in value or "placement_machines" in value:
+        p_mode = value.get("placement_mode")
+        p_machines = value.get("placement_machines")
+        if p_mode not in {"group", "machines"}:
+            raise ValueError(f"task_specs[{index}].placement_mode is invalid.")
+        if not isinstance(p_machines, list):
+            raise ValueError(f"task_specs[{index}].placement_machines must be a list.")
+        p_names = [validate_identifier(machine, f"task_specs[{index}].placement_machines") for machine in p_machines]
+        if len(set(p_names)) != len(p_names):
+            raise ValueError(f"task_specs[{index}].placement_machines must not contain duplicates.")
+        if p_mode == "group" and p_names:
+            raise ValueError(f"task_specs[{index}].placement_machines must be empty when placement_mode is 'group'.")
+        if p_mode == "machines" and not p_names:
+            raise ValueError(
+                f"task_specs[{index}].placement_machines must be non-empty when placement_mode is 'machines'."
+            )
     offer_after = value["offer_after_seconds"]
     if offer_after is not None and (type(offer_after) is not int or offer_after < 0):
         raise ValueError(f"task_specs[{index}].offer_after_seconds is invalid.")
@@ -1035,12 +1230,18 @@ def decode_submission_plan(operation: Mapping[str, Any]) -> SubmissionPlan:
         "group_precondition",
         "planned_worker_set",
     }
-    allowed_context = required_context | {"worker_set_declared"}
+    allowed_context = required_context | {"worker_set_declared", "default_grouped_placement"}
     if set(context) - allowed_context or not required_context.issubset(context):
         raise RuntimeError("submission resolved_context has invalid fields.")
     persisted_worker_set_declared = context.get("worker_set_declared")
     if persisted_worker_set_declared is not None and type(persisted_worker_set_declared) is not bool:
         raise ValueError("submission worker_set_declared must be a boolean.")
+    persisted_default_grouped = context.get("default_grouped_placement")
+    if persisted_default_grouped not in {None, "group"}:
+        raise ValueError("submission default_grouped_placement is invalid.")
+    scheduling_model = submission.get("scheduling_model")
+    if scheduling_model is not None and scheduling_model != "ranked_queue_v1":
+        raise ValueError("submission scheduling_model is invalid.")
     try:
         persisted_digest = hashlib.sha256(json.dumps(context, sort_keys=True).encode()).hexdigest()
     except (TypeError, ValueError) as exc:
@@ -1128,6 +1329,12 @@ def decode_submission_plan(operation: Mapping[str, Any]) -> SubmissionPlan:
         canonical_specs,
         group_name=target_group,
         planned_workers={machine: {} for machine in planned_workers},
+        is_ranked=bool(
+            persisted_default_grouped == "group"
+            or scheduling_model == "ranked_queue_v1"
+            or any("placement_mode" in item or "placement_machines" in item for item in canonical_specs)
+        ),
+        default_grouped_placement=persisted_default_grouped,
     )
 
     staged_count = submission.get("staged_task_count")
@@ -1137,11 +1344,21 @@ def decode_submission_plan(operation: Mapping[str, Any]) -> SubmissionPlan:
     if state not in _SUBMISSION_STATES:
         raise RuntimeError("submission state is invalid.")
     commit_plan = submission.get("commit_plan")
-    if not isinstance(commit_plan, Mapping) or set(commit_plan) != {
-        "group_membership_sequences",
-        "pending_group_revision",
-    }:
+    allowed_commit_plan_keys = {"group_membership_sequences", "pending_group_revision", "allocated_ranks"}
+    required_commit_plan_keys = {"group_membership_sequences", "pending_group_revision"}
+    if (
+        not isinstance(commit_plan, Mapping)
+        or not required_commit_plan_keys.issubset(commit_plan)
+        or not set(commit_plan).issubset(allowed_commit_plan_keys)
+    ):
         raise RuntimeError("submission commit_plan is invalid.")
+    allocated_ranks = commit_plan.get("allocated_ranks")
+    if allocated_ranks is not None and (
+        not isinstance(allocated_ranks, list)
+        or len(allocated_ranks) != len(task_ids)
+        or any(type(item) is not int for item in allocated_ranks)
+    ):
+        raise RuntimeError("submission allocated_ranks plan is invalid.")
     sequences = commit_plan["group_membership_sequences"]
     if sequences is not None and (
         not isinstance(sequences, list)
@@ -1168,4 +1385,5 @@ def decode_submission_plan(operation: Mapping[str, Any]) -> SubmissionPlan:
         worker_set_declared=worker_set_declared,
         live_progress_selection=live_progress_selection,
         task_env=task_env,
+        default_grouped_placement=persisted_default_grouped,
     )

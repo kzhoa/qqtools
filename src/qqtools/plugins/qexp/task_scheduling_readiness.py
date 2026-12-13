@@ -94,8 +94,9 @@ class TaskSchedulingObserver:
             base = {
                 "task_id": task.task_id,
                 "project": self.project,
-                "queue_scope": task.placement_runtime.get("queue_scope"),
+                "queue_scope": "ranked_v3" if task.is_ranked_queue else task.placement_runtime.get("queue_scope"),
                 "candidates": [],
+                **({"placement": dict(task.placement)} if task.is_ranked_queue and task.placement else {}),
             }
             if index >= _MAX_TASK_OBSERVATIONS:
                 observations.append(
@@ -132,8 +133,9 @@ class TaskSchedulingObserver:
         base = {
             "task_id": task.task_id,
             "project": self.project,
-            "queue_scope": task.placement_runtime.get("queue_scope"),
+            "queue_scope": "ranked_v3" if task.is_ranked_queue else task.placement_runtime.get("queue_scope"),
             "candidates": [],
+            **({"placement": dict(task.placement)} if task.is_ranked_queue and task.placement else {}),
         }
         if self._observed_tasks >= _MAX_TASK_OBSERVATIONS:
             return _explain(
@@ -158,6 +160,13 @@ class TaskSchedulingObserver:
             return _explain(base, "waiting", "cleanup_in_progress", "Task cleanup prevents scheduling.")
         if task.control.get("cancellation_requested_at"):
             return _explain(base, "waiting", "cancellation_pending", "Task cancellation prevents scheduling.")
+        if task.is_ranked_queue and task.is_paused:
+            return _explain(
+                base,
+                "waiting",
+                "task_paused",
+                "Task is paused in queue; resume with `qexp task resume`.",
+            )
         if not is_committed and not self._is_submission_committed(task):
             return _explain(base, "unknown", "submission_unconfirmed", "A committed submission could not be verified.")
         if gate is None and len(task.depends_on_task_ids) > _MAX_MACHINE_OBSERVATIONS:
@@ -194,78 +203,136 @@ class TaskSchedulingObserver:
         )
 
     def _observe_candidates(self, task: TaskRecord, base: dict[str, Any]) -> dict[str, Any]:
-        home = task.placement_policy["home_machine"]
-        if task.group_name is None:
-            candidates = {home: None} if task_machine_matches(task, home) else {}
-        else:
-            group_name = task.group_name
-            cache_key = (group_name, home if task.placement_runtime["queue_scope"] == "home" else None)
-            if cache_key not in self._groups:
-                raw = read_group_raw(self.cfg.shared_root, group_name)
-                workers = raw["group"]["worker_set"]
-                if cache_key[1] is not None:
-                    raw["group"]["worker_set"] = {home: workers[home]} if home in workers else {}
-                elif len(workers) > _MAX_MACHINE_OBSERVATIONS:
+        if task.is_ranked_queue:
+            assert task.placement is not None
+            if task.group_name is None:
+                candidates = {m: None for m in task.placement["machines"] if task_machine_matches(task, m)}
+            else:
+                group_name = task.group_name
+                cache_key = (group_name, None)
+                if cache_key not in self._groups:
+                    raw = read_group_raw(self.cfg.shared_root, group_name)
+                    workers = raw["group"]["worker_set"]
+                    if len(workers) > _MAX_MACHINE_OBSERVATIONS:
+                        return _explain(
+                            base,
+                            "unknown",
+                            "observation_limit",
+                            "Complete Worker placement exceeds this query's observation budget.",
+                        )
+                    self._groups[cache_key] = group_visibility(
+                        self.cfg.shared_root, group_name, raw, should_request_repair=False
+                    )
+                group = self._groups[cache_key]
+                if group["group"].get("name") != group_name:
+                    raise ValueError("Group identity mismatch.")
+                dispatch = group["group"].get("dispatch_state")
+                if dispatch not in {"active", "paused"}:
+                    raise ValueError("Group dispatch state is invalid.")
+                if dispatch == "paused":
+                    return _explain(
+                        base,
+                        "waiting",
+                        "group_dispatch_paused",
+                        "Group dispatch is paused.",
+                        role="Group maintainer",
+                        action="Check the Group's dispatch state.",
+                    )
+                if len(group["group"].get("cancellation_barriers", [])) > _MAX_MACHINE_OBSERVATIONS:
                     return _explain(
                         base,
                         "unknown",
                         "observation_limit",
-                        "Complete Worker placement exceeds this query's observation budget.",
+                        "The Group cancellation history exceeds the scheduling observation budget.",
                     )
-                self._groups[cache_key] = group_visibility(
-                    self.cfg.shared_root, group_name, raw, should_request_repair=False
+                if has_active_cancellation(self.cfg, task, group):
+                    return _explain(
+                        base, "waiting", "group_cancellation", "A Group cancellation gate prevents scheduling."
+                    )
+                candidates = {
+                    machine: worker
+                    for machine, worker in group["group"]["worker_set"].items()
+                    if group_worker_allows(group["group"], task, machine)
+                }
+            if not candidates:
+                return _explain(
+                    base, "waiting", "no_eligible_worker", "No active eligible Worker matches Task placement."
                 )
-            group = self._groups[cache_key]
-            if group["group"].get("name") != group_name:
-                raise ValueError("Group identity mismatch.")
-            dispatch = group["group"]["dispatch_state"]
-            if dispatch not in {"active", "paused"}:
-                raise ValueError("Group dispatch state is invalid.")
-            if dispatch == "paused":
+        else:
+            home = task.placement_policy["home_machine"]
+            if task.group_name is None:
+                candidates = {home: None} if task_machine_matches(task, home) else {}
+            else:
+                group_name = task.group_name
+                cache_key = (group_name, home if task.placement_runtime["queue_scope"] == "home" else None)
+                if cache_key not in self._groups:
+                    raw = read_group_raw(self.cfg.shared_root, group_name)
+                    workers = raw["group"]["worker_set"]
+                    if cache_key[1] is not None:
+                        raw["group"]["worker_set"] = {home: workers[home]} if home in workers else {}
+                    elif len(workers) > _MAX_MACHINE_OBSERVATIONS:
+                        return _explain(
+                            base,
+                            "unknown",
+                            "observation_limit",
+                            "Complete Worker placement exceeds this query's observation budget.",
+                        )
+                    self._groups[cache_key] = group_visibility(
+                        self.cfg.shared_root, group_name, raw, should_request_repair=False
+                    )
+                group = self._groups[cache_key]
+                if group["group"].get("name") != group_name:
+                    raise ValueError("Group identity mismatch.")
+                dispatch = group["group"]["dispatch_state"]
+                if dispatch not in {"active", "paused"}:
+                    raise ValueError("Group dispatch state is invalid.")
+                if dispatch == "paused":
+                    return _explain(
+                        base,
+                        "waiting",
+                        "group_dispatch_paused",
+                        "Group dispatch is paused.",
+                        role="Group maintainer",
+                        action="Check the Group's dispatch state.",
+                    )
+                if len(group["group"].get("cancellation_barriers", [])) > _MAX_MACHINE_OBSERVATIONS:
+                    return _explain(
+                        base,
+                        "unknown",
+                        "observation_limit",
+                        "The Group cancellation history exceeds the scheduling observation budget.",
+                    )
+                if has_active_cancellation(self.cfg, task, group):
+                    return _explain(
+                        base, "waiting", "group_cancellation", "A Group cancellation gate prevents scheduling."
+                    )
+                candidates = self._group_candidates(group["group"], task, home)
+            if not candidates:
                 return _explain(
                     base,
                     "waiting",
-                    "group_dispatch_paused",
-                    "Group dispatch is paused.",
-                    role="Group maintainer",
-                    action="Check the Group's dispatch state.",
-                )
-            if len(group["group"].get("cancellation_barriers", [])) > _MAX_MACHINE_OBSERVATIONS:
-                return _explain(
-                    base,
-                    "unknown",
-                    "observation_limit",
-                    "The Group cancellation history exceeds the scheduling observation budget.",
-                )
-            if has_active_cancellation(self.cfg, task, group):
-                return _explain(base, "waiting", "group_cancellation", "A Group cancellation gate prevents scheduling.")
-            candidates = self._group_candidates(group["group"], task, home)
-        if not candidates:
-            return _explain(
-                base,
-                "waiting",
-                "no_matching_machines",
-                "No active Machine matches the Task's current placement and Worker limits.",
-                role="Task owner",
-                action="Review Task placement, requested resources, and Group Worker configuration.",
-            )
-
-        if task.placement_runtime["queue_scope"] == "home" and set(candidates) == {home}:
-            if home not in self._home_gaps:
-                self._home_gaps[home] = home_machine_gap(self.cfg, home)
-            gap = self._home_gaps[home]
-            if gap is not None:
-                return _explain(
-                    base,
-                    "blocked",
-                    "home_machine_ineligible",
-                    f"The Task's {gap}.",
+                    "no_matching_machines",
+                    "No active Machine matches the Task's current placement and Worker limits.",
                     role="Task owner",
-                    action=(
-                        f"Start or re-register the agent on {home}, or cancel the Task and resubmit it with "
-                        "--home-machine current."
-                    ),
+                    action="Review Task placement, requested resources, and Group Worker configuration.",
                 )
+
+            if task.placement_runtime["queue_scope"] == "home" and set(candidates) == {home}:
+                if home not in self._home_gaps:
+                    self._home_gaps[home] = home_machine_gap(self.cfg, home)
+                gap = self._home_gaps[home]
+                if gap is not None:
+                    return _explain(
+                        base,
+                        "blocked",
+                        "home_machine_ineligible",
+                        f"The Task's {gap}.",
+                        role="Task owner",
+                        action=(
+                            f"Start or re-register the agent on {home}, or cancel the Task and resubmit it with "
+                            "--home-machine current."
+                        ),
+                    )
         for machine, worker in candidates.items():
             if len(base["candidates"]) >= _MAX_MACHINE_OBSERVATIONS:
                 break

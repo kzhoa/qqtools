@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import re
@@ -21,6 +22,8 @@ TASK_PHASES = ("queued", "running", "succeeded", "failed", "cancelled", "blocked
 ATTEMPT_PHASES = ("claimed", "starting", "running", "succeeded", "failed", "cancelled", "orphaned")
 QUEUE_SCOPES = ("home", "shared")
 SHARING_MODES = ("private", "spillover")
+RANKED_PLACEMENT_MODES = ("group", "machines")
+TERMINAL_TASK_PHASES = frozenset({"succeeded", "failed", "cancelled"})
 GROUP_DISPATCH_STATES = ("active", "paused")
 WORKER_STATES = ("active", "draining", "removing")
 WORKER_ROLES = ("primary", "borrow")
@@ -131,6 +134,67 @@ class TaskSpec:
         return self.lane == "cpu"
 
 
+def _validate_ranked_placement(placement: object, *, group_name: str | None) -> None:
+    if not isinstance(placement, dict) or set(placement) != {"mode", "machines"}:
+        raise ValueError("ranked task placement must have exact fields {'mode', 'machines'}.")
+    mode = placement["mode"]
+    machines = placement["machines"]
+    if mode not in RANKED_PLACEMENT_MODES:
+        raise ValueError("ranked task placement.mode must be 'group' or 'machines'.")
+    if not isinstance(machines, list):
+        raise ValueError("ranked task placement.machines must be a list.")
+    if mode == "group":
+        if group_name is None:
+            raise ValueError("standalone ungrouped tasks cannot use group placement mode.")
+        if machines:
+            raise ValueError("ranked task placement.machines must be empty when mode is 'group'.")
+        return
+    if not machines:
+        raise ValueError("ranked task placement.machines must be non-empty when mode is 'machines'.")
+    normalized = sorted(validate_identifier(item, "placement.machines") for item in machines)
+    if normalized != machines or len(set(normalized)) != len(normalized):
+        raise ValueError("ranked task placement.machines must contain unique sorted machine names.")
+
+
+def _validate_ranked_scheduling(scheduling: object) -> None:
+    if not isinstance(scheduling, dict) or set(scheduling) != {"queue_rank", "paused", "paused_at", "gather"}:
+        raise ValueError(
+            "ranked task scheduling must have exact fields {'queue_rank', 'paused', 'paused_at', 'gather'}."
+        )
+    if type(scheduling["queue_rank"]) is not int:
+        raise ValueError("ranked task scheduling.queue_rank must be an integer.")
+    if type(scheduling["paused"]) is not bool:
+        raise ValueError("ranked task scheduling.paused must be a boolean.")
+    paused_at = scheduling["paused_at"]
+    if scheduling["paused"]:
+        _validate_task_phase_changed_at(paused_at)
+    elif paused_at is not None:
+        raise ValueError("ranked task scheduling.paused_at must be null when paused is false.")
+    gather = scheduling["gather"]
+    if gather is not None:
+        if not isinstance(gather, dict) or set(gather) != {"gather_id", "target_machine", "generation"}:
+            raise ValueError(
+                "ranked task scheduling.gather must have exact fields {'gather_id', 'target_machine', 'generation'}."
+            )
+        if not isinstance(gather["gather_id"], str) or not gather["gather_id"]:
+            raise ValueError("ranked task scheduling.gather.gather_id must be a non-empty string.")
+        validate_identifier(gather["target_machine"], "scheduling.gather.target_machine")
+        if type(gather["generation"]) is not int or gather["generation"] < 1:
+            raise ValueError("ranked task scheduling.gather.generation must be a positive integer.")
+
+
+def validate_task_record_for_project(task: "TaskRecord", *, ranked_queue: bool) -> None:
+    """Enforce context-aware closed-union TaskRecord shape rules for a Project."""
+    if not ranked_queue:
+        if task.is_ranked_queue:
+            raise ValueError(f"Task {task.task_id!r} uses ranked-queue-v1 shape inside a legacy cursor_v1 Project.")
+        return
+    if not task.is_ranked_queue and task.state.get("projection") not in TERMINAL_TASK_PHASES:
+        raise ValueError(
+            f"Task {task.task_id!r} uses legacy cursor_v1 non-terminal shape inside an active ranked-queue-v1 Project."
+        )
+
+
 @dataclass(slots=True)
 class TaskRecord:
     task_id: str
@@ -141,13 +205,31 @@ class TaskRecord:
     depends_on_task_ids: list[str]
     ready_generation: int
     spec: TaskSpec
-    placement_policy: dict[str, Any]
-    placement_runtime: dict[str, Any]
+    placement_policy: dict[str, Any] | None
+    placement_runtime: dict[str, Any] | None
     state: dict[str, Any]
     control: dict[str, Any]
     attempt_control: dict[str, Any]
     claim_control: dict[str, Any]
     meta: dict[str, Any]
+    placement: dict[str, Any] | None = None
+    scheduling: dict[str, Any] | None = None
+
+    @property
+    def is_ranked_queue(self) -> bool:
+        return self.placement is not None and self.scheduling is not None
+
+    @property
+    def is_paused(self) -> bool:
+        return bool(self.scheduling and self.scheduling.get("paused"))
+
+    @property
+    def queue_rank(self) -> int | None:
+        return self.scheduling["queue_rank"] if self.scheduling is not None else None
+
+    @property
+    def gather_state(self) -> dict[str, Any] | None:
+        return self.scheduling.get("gather") if self.scheduling is not None else None
 
     def __post_init__(self) -> None:
         validate_identifier(self.task_id, "task_id")
@@ -169,33 +251,58 @@ class TaskRecord:
         if self.state.get("projection") not in TASK_PHASES:
             raise ValueError("task state projection is invalid.")
         _validate_task_phase_changed_at(self.state.get("phase_changed_at"))
-        if self.placement_policy.get("sharing_mode") not in SHARING_MODES:
-            raise ValueError("task sharing_mode is invalid.")
-        if self.placement_policy["sharing_mode"] == "private" and self.placement_runtime["queue_scope"] == "shared":
-            raise ValueError("private tasks cannot enter the shared queue.")
-        proof = self.placement_runtime.get("offer_clock_evidence")
-        if proof is not None:
-            required = {"creator_observation", "deadline_monotonic_at"}
-            observation_fields = {
-                "observation_id",
-                "provider",
-                "observed_at",
-                "monotonic_observed_at",
-                "boot_id",
-                "lower_error_seconds",
-                "upper_error_seconds",
-                "max_drift_rate",
-                "provider_margin_seconds",
-            }
-            observation = proof.get("creator_observation") if isinstance(proof, dict) else None
-            if (
-                not isinstance(proof, dict)
-                or set(proof) != required
-                or not isinstance(observation, dict)
-                or set(observation) != observation_fields
-                or not isinstance(proof["deadline_monotonic_at"], (int, float))
-            ):
-                raise ValueError("timed offer clock proof is invalid.")
+
+        has_legacy_policy = self.placement_policy is not None
+        has_legacy_runtime = self.placement_runtime is not None
+        has_ranked_placement = self.placement is not None
+        has_ranked_scheduling = self.scheduling is not None
+        has_any_legacy = has_legacy_policy or has_legacy_runtime
+        has_any_ranked = has_ranked_placement or has_ranked_scheduling
+
+        if has_any_legacy and has_any_ranked:
+            raise ValueError(
+                "mixed-shape task record cannot combine legacy placement_policy/runtime with ranked placement/scheduling."
+            )
+        if has_any_ranked:
+            if not (has_ranked_placement and has_ranked_scheduling):
+                raise ValueError("ranked task record must include both placement and scheduling.")
+            _validate_ranked_placement(self.placement, group_name=self.group_name)
+            _validate_ranked_scheduling(self.scheduling)
+        elif has_any_legacy:
+            if not (has_legacy_policy and has_legacy_runtime):
+                raise ValueError("legacy task record must include both placement_policy and placement_runtime.")
+            if self.placement_policy.get("sharing_mode") not in SHARING_MODES:
+                raise ValueError("task sharing_mode is invalid.")
+            if self.placement_policy["sharing_mode"] == "private" and self.placement_runtime["queue_scope"] == "shared":
+                raise ValueError("private tasks cannot enter the shared queue.")
+            proof = self.placement_runtime.get("offer_clock_evidence")
+            if proof is not None:
+                required = {"creator_observation", "deadline_monotonic_at"}
+                observation_fields = {
+                    "observation_id",
+                    "provider",
+                    "observed_at",
+                    "monotonic_observed_at",
+                    "boot_id",
+                    "lower_error_seconds",
+                    "upper_error_seconds",
+                    "max_drift_rate",
+                    "provider_margin_seconds",
+                }
+                observation = proof.get("creator_observation") if isinstance(proof, dict) else None
+                if (
+                    not isinstance(proof, dict)
+                    or set(proof) != required
+                    or not isinstance(observation, dict)
+                    or set(observation) != observation_fields
+                    or not isinstance(proof["deadline_monotonic_at"], (int, float))
+                ):
+                    raise ValueError("timed offer clock proof is invalid.")
+        else:
+            raise ValueError(
+                "task record must provide either legacy placement_policy/runtime or ranked placement/scheduling."
+            )
+
         claim = self.claim_control.get("active_claim")
         if claim is not None:
             if not isinstance(claim, dict) or claim.get("authority_mode") not in {"bounded_lease", "holder_bound"}:
@@ -285,50 +392,163 @@ class TaskRecord:
             meta=_meta(machine),
         )
 
+    @classmethod
+    def new_ranked(
+        cls,
+        *,
+        task_id: str,
+        machine: str,
+        spec: TaskSpec,
+        queue_rank: int,
+        group_name: str | None = None,
+        name: str | None = None,
+        placement_mode: str | None = None,
+        placement_machines: list[str] | None = None,
+        operation_id: str | None = None,
+        depends_on_task_ids: list[str] | None = None,
+        paused: bool = False,
+        paused_at: str | None = None,
+        gather: dict[str, Any] | None = None,
+    ) -> "TaskRecord":
+        validate_identifier(task_id, "task_id")
+        validate_identifier(machine, "machine_name")
+        validate_group_name(group_name)
+        now = utc_now()
+        if placement_mode is None:
+            if group_name is not None:
+                resolved_mode = "group"
+                resolved_machines: list[str] = []
+            else:
+                resolved_mode = "machines"
+                resolved_machines = [machine]
+        else:
+            resolved_mode = placement_mode
+            if resolved_mode == "group":
+                resolved_machines = []
+            else:
+                resolved_machines = sorted(set(placement_machines or [machine]))
+        return cls(
+            task_id=task_id,
+            group_name=group_name,
+            group_membership_sequence=None,
+            submission_operation_id=operation_id,
+            name=name,
+            depends_on_task_ids=sorted(depends_on_task_ids or []),
+            ready_generation=0,
+            spec=spec,
+            placement_policy=None,
+            placement_runtime=None,
+            placement={"mode": resolved_mode, "machines": resolved_machines},
+            scheduling={
+                "queue_rank": queue_rank,
+                "paused": paused,
+                "paused_at": (paused_at or now) if paused else None,
+                "gather": gather,
+            },
+            state={"projection": "queued", "reason": "task_paused" if paused else None, "phase_changed_at": now},
+            control={
+                "cancellation_requested_at": None,
+                "cancellation_operation_id": None,
+                "terminate_running": False,
+                "requested_by": None,
+                "termination_acknowledged_at": None,
+                "termination_result": None,
+                "cleanup_operation_id": None,
+                "cleanup_state": None,
+            },
+            attempt_control={"next_attempt_number": 1, "current_attempt_id": None, "current_attempt_number": None},
+            claim_control={"fencing_epoch": 0, "active_claim": None},
+            meta=_meta(machine),
+        )
+
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "meta": self.meta,
-            "task": {
-                "task_id": self.task_id,
-                "group_name": self.group_name,
-                "group_membership_sequence": self.group_membership_sequence,
-                "submission_operation_id": self.submission_operation_id,
-                "name": self.name,
-                "depends_on_task_ids": list(self.depends_on_task_ids),
-                "ready_generation": self.ready_generation,
-                "spec": self.spec.to_dict(),
-                "placement_policy": self.placement_policy,
-                "placement_runtime": self.placement_runtime,
+        body: dict[str, Any] = {
+            "task_id": self.task_id,
+            "group_name": self.group_name,
+            "group_membership_sequence": self.group_membership_sequence,
+            "submission_operation_id": self.submission_operation_id,
+            "name": self.name,
+            "depends_on_task_ids": list(self.depends_on_task_ids),
+            "ready_generation": self.ready_generation,
+            "spec": self.spec.to_dict(),
+        }
+        if self.is_ranked_queue:
+            body["placement"] = self.placement
+            body["scheduling"] = self.scheduling
+        else:
+            body["placement_policy"] = self.placement_policy
+            body["placement_runtime"] = self.placement_runtime
+        body.update(
+            {
                 "state": self.state,
                 "control": self.control,
                 "attempt_control": self.attempt_control,
                 "claim_control": self.claim_control,
-            },
-        }
+            }
+        )
+        return {"meta": self.meta, "task": body}
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "TaskRecord":
+        if not isinstance(data, dict) or set(data) != {"meta", "task"}:
+            raise ValueError("task document must contain exact top-level keys {'meta', 'task'}.")
         task = data["task"]
+        if not isinstance(task, dict):
+            raise ValueError("task document 'task' section must be an object.")
+        common_keys = {
+            "task_id",
+            "group_name",
+            "group_membership_sequence",
+            "submission_operation_id",
+            "name",
+            "depends_on_task_ids",
+            "ready_generation",
+            "spec",
+            "state",
+            "control",
+            "attempt_control",
+            "claim_control",
+        }
+        legacy_keys = {"placement_policy", "placement_runtime"}
+        ranked_keys = {"placement", "scheduling"}
+        extra_keys = set(task) - common_keys
+        if extra_keys == legacy_keys:
+            placement_policy = task["placement_policy"]
+            placement_runtime = task["placement_runtime"]
+            placement = None
+            scheduling = None
+        elif extra_keys == ranked_keys:
+            placement_policy = None
+            placement_runtime = None
+            placement = task["placement"]
+            scheduling = task["scheduling"]
+        else:
+            raise ValueError(f"task record has invalid or mixed placement/scheduling fields: {sorted(extra_keys)!r}.")
+        raw_deps = task.get("depends_on_task_ids")
+        if "depends_on_task_ids" not in task or type(raw_deps) is not list:
+            raise ValueError("task depends_on_task_ids must be a list.")
         spec_value = dict(task["spec"])
         lane = spec_value.pop("lane")
         if lane == "cpu":
             spec_value.setdefault("requested_gpus", 0)
         return cls(
-            meta=data["meta"],
+            meta=copy.deepcopy(data["meta"]),
             task_id=task["task_id"],
             group_name=task.get("group_name"),
             group_membership_sequence=task.get("group_membership_sequence"),
             submission_operation_id=task.get("submission_operation_id"),
             name=task.get("name"),
-            depends_on_task_ids=task.get("depends_on_task_ids"),
+            depends_on_task_ids=copy.deepcopy(raw_deps),
             ready_generation=task.get("ready_generation", 0),
-            spec=TaskSpec(lane=lane, **spec_value),
-            placement_policy=task["placement_policy"],
-            placement_runtime=task["placement_runtime"],
-            state=task["state"],
-            control=task["control"],
-            attempt_control=task["attempt_control"],
-            claim_control=task["claim_control"],
+            spec=TaskSpec(lane=lane, **copy.deepcopy(spec_value)),
+            placement_policy=copy.deepcopy(placement_policy),
+            placement_runtime=copy.deepcopy(placement_runtime),
+            placement=copy.deepcopy(placement),
+            scheduling=copy.deepcopy(scheduling),
+            state=copy.deepcopy(task["state"]),
+            control=copy.deepcopy(task["control"]),
+            attempt_control=copy.deepcopy(task["attempt_control"]),
+            claim_control=copy.deepcopy(task["claim_control"]),
         )
 
 

@@ -400,6 +400,10 @@ def discard_ready_generation(cfg: object, task_id: str, generation: int) -> None
 
 
 def retire_current_ready_generation(cfg: object, task: TaskRecord) -> None:
+    from ..project_format import is_ranked_queue_project
+
+    if is_ranked_queue_project(cfg):
+        return
     if task.ready_generation > 0:
         try:
             delete_ready_marker(cfg, task.task_id, task.ready_generation)

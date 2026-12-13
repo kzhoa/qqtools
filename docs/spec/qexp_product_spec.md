@@ -537,13 +537,20 @@ Machine load is rarely balanced:
 - GPU counts and Task GPU requirements may differ
 
 Users need local ownership without permanently stranding work on an overloaded machine.
-The required behavior is owner-first work stealing:
+On legacy `cursor_v1` Projects, the required behavior is owner-first work stealing:
 
 1. the home machine gets first refusal
 2. the Task remains unclaimed while waiting locally
 3. policy may offer it to a shared pool
 4. any eligible idle agent may claim it
 5. the home agent may also claim it later if it becomes free
+
+On `ranked-queue-v1` Projects (Fork B+, owner-approved amendment), `home_machine` first-refusal,
+`home-before-shared`, `sharing_mode`, `fallback_machines`, `offer_after`, and `queue_scope` are
+retired in favor of orthogonal Task eligibility (`placement: {mode: "group" | "machines", machines: [...]}`),
+submission-time monotonic logical ordering (`scheduling.queue_rank`, total order `(queue_rank, task_id)`),
+and in-place unclaimed controls (`qexp run --front`, `qexp task move --front|--back`,
+`qexp task pause/resume`, and `qexp task placement set --group-pool|--worker ...`).
 
 Users express this through story-level controls rather than editing placement fields:
 
@@ -1065,10 +1072,16 @@ Defaults:
   only as deprecated aliases for the nested fields; declaring both forms for the same semantic
   field is invalid
 
-`home_machine` expresses first refusal. It must not create an execution claim at
-submission time.
+`home_machine` expresses first refusal on legacy `cursor_v1` Projects. It must not create an
+execution claim at submission time.
 
-Task placement must separate user authorization from scheduler state:
+On `ranked-queue-v1` Projects, Task placement replaces `placement_policy`/`placement_runtime` with
+the mutually exclusive closed-union Fork B+ fields `placement: {mode: "group" | "machines", machines: [...]}`
+and `scheduling: {queue_rank: int, paused: bool, paused_at: str | null, gather: object | null}`,
+while preserving legacy terminal records (`succeeded`/`failed`/`cancelled`) directly readable until
+lazily normalized on `retry` or `clone`.
+
+On legacy `cursor_v1` Projects, Task placement separates user authorization from scheduler state:
 
 ```text
 placement_policy:
@@ -1246,9 +1259,14 @@ Each active Group Worker has one scheduling role:
 
 Worker role is a local admission ordering rule after Task placement authorization. It does not
 broaden a private Task, alter a Task's home/fallback policy, reserve capacity, or preempt an
-existing Attempt. A primary demand that is runnable now or waiting only for qexp GPU aggregation
-blocks new borrow admission. Existing borrow Attempts continue after primary demand appears;
-only later borrow claims stop.
+existing Attempt. On legacy `cursor_v1` Projects, a primary demand that is runnable now or
+waiting only for qexp GPU aggregation blocks new borrow admission. On `ranked-queue-v1` Projects
+(Fork B+ Invariant 2), only currently fitting (`runnable_now`) Primary Tasks—and, when enabled,
+explicitly `Gather`ed Primary Tasks—block `borrow` and `Idle Job` on both GPU and CPU lanes;
+un-gathered wide Primary Tasks that do not fit currently unreserved capacity never withhold
+capacity from fitting `primary` or `borrow` work, while recording `min_aggregation_needed` so
+cached emptiness proofs invalidate as soon as free capacity reaches that width. Existing borrow
+Attempts continue after primary demand appears; only later borrow claims stop.
 
 An enabled Project whose primary demand cannot be established also blocks new
 borrow in that resource lane. Returning failures and bounded maintenance yield
@@ -1263,9 +1281,11 @@ All remaining admission checks still apply before another Project borrows.
 With Project I/O isolation, borrow eligibility comes from independent bounded
 primary scans, not the ordinary dispatch cursor reaching its end. All enabled
 bindings must complete the same scan and verification round. Missing or changed
-evidence denies borrowing without stopping healthy primary work. Waiting for
-resource aggregation still counts as demand; a request exceeding machine
-capacity does not. A proof permits one new local reservation in the current
+evidence denies borrowing without stopping healthy primary work. On legacy `cursor_v1`
+Projects, waiting for resource aggregation still counts as demand; on `ranked-queue-v1`
+Projects, un-gathered wide Primary Tasks do not block borrow (Invariant 2) and instead
+record `min_aggregation_needed` for proof invalidation; a request exceeding machine
+capacity does not count as demand in either model. A proof permits one new local reservation in the current
 controller turn and is discarded after restart or prerequisite changes. CPU and
 GPU borrow reservations retain their actual admission role for later inspection.
 Creating that provisional machine-local reservation is separate from selecting
@@ -2814,9 +2834,15 @@ validation-failed and admission-blocked states retain precedence and next action
 - [ ] Unsupported old schema fails fast and is not read, migrated, or partially imported.
 - [ ] Multiple machine-local submissions can populate one Group.
 - [ ] Omitted home machine resolves to the verified submitting machine.
-- [ ] A private Task may use a non-current home when its current-generation Project machine
-      record is valid, and only that home machine may claim it.
-- [ ] Omitted sharing mode remains private.
+- [ ] On legacy `cursor_v1` Projects, a private Task may use a non-current home when its
+      current-generation Project machine record is valid, and only that home machine may claim it;
+      omitted sharing mode remains private.
+- [ ] On `ranked-queue-v1` Projects (§12 Submission Commands & §16 CLI Surface amendment),
+      `qexp run [--front] [--group G] [--workers g1,g2] [--worker g1 ...]` and
+      `qexp run -f manifest.yaml [--front]` allocate monotonic `queue_rank` blocks (grouped CLI
+      runs default to `placement = {mode: "group", machines: []}` while legacy manifests omitting
+      `sharing` preserve default-private semantics), and `qexp task move|pause|resume|placement set`
+      mutate unclaimed queued Tasks in-place without altering Task ID or breaking Invariants 1–3.
 - [ ] A Task is remotely claimable only when the user permits spillover.
 - [ ] Placement authorization and runtime queue scope are separate validated Task domains.
 - [ ] Agents cannot turn a private Task into spillover or produce `private + shared`.

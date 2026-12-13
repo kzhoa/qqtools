@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import socket
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -123,6 +123,12 @@ def _scheduler_claim_op(
     if claim_evidence.get("outcome") == "claimed":
         return {**claim_evidence, "cursor_routes": None}
     if claim_evidence.get("outcome") == "no_claim":
+        from ....runtime.project_format import is_ranked_queue_project, validate_project_format
+
+        claim_cfg = load_root_config(Path(request.canonical_shared_root), request.parameters["machine_name"])
+        validate_project_format(claim_cfg)
+        if is_ranked_queue_project(claim_cfg) or request.parameters.get("cursor") is None:
+            return {**claim_evidence, "cursor_routes": None}
         fence.mark_substage("cursor_commit_started")
         cursor_evidence = _scheduler_cursor_commit(
             request,
@@ -326,9 +332,14 @@ def _scheduler_cursor_commit(
     should_retain_observed: bool = False,
 ) -> dict[str, Any]:
     """Compare-and-commit both observed route cursors in deterministic order."""
+    from ....runtime.project_format import is_ranked_queue_project, validate_project_format
+
     parameters = request.parameters
     machine_name = parameters["machine_name"]
     cfg = load_root_config(Path(request.canonical_shared_root), machine_name)
+    validate_project_format(cfg)
+    if is_ranked_queue_project(cfg):
+        raise ProjectIOProtocolError("scheduler_cursor_commit is not valid for ranked-queue-v1 Projects.")
     if not claim_binding_is_current(request, runtime_root, cfg):
         if binding_fence_is_error:
             raise BindingAuthorityChanged
@@ -596,8 +607,51 @@ def _scheduler_quiescence_probe(
     request: ProjectIORequest, runtime_root: Path, *, probe_state: dict[str, Any] | None = None
 ) -> dict[str, Any]:
     """Prove complete ready-route absence independently of dispatch positions."""
+    from ....runtime.project_format import is_ranked_queue_project, validate_project_format
+    from ....scheduling.ranked_dispatch import probe_ranked_quiescence
+
     budget = _probe_slice_budget()
     cfg = load_root_config(Path(request.canonical_shared_root), request.parameters["machine_name"])
+    validate_project_format(cfg)
+    if is_ranked_queue_project(cfg):
+        is_idle = request.operation_kind == "idle_job_probe"
+        raw_ps = probe_state if probe_state is not None else request.parameters.get("probe_state")
+        ranked_cont = None
+        ranked_lane = None
+        ranked_pinned_witness = None
+        if isinstance(raw_ps, Mapping) and raw_ps.get("scheduling_model") == "ranked_queue_v1":
+            raw_c = raw_ps.get("continuation")
+            if isinstance(raw_c, Mapping):
+                from ....runtime.ready_v3 import RankedContinuation
+
+                if "lane" in raw_c and (raw_c.get("cursor") is None or isinstance(raw_c.get("cursor"), Mapping)):
+                    ranked_lane = raw_c["lane"]
+                    raw_cur = raw_c.get("cursor")
+                    ranked_cont = RankedContinuation.from_dict(raw_cur) if isinstance(raw_cur, Mapping) else None
+                    raw_pw = raw_c.get("pinned_witness")
+                    ranked_pinned_witness = dict(raw_pw) if isinstance(raw_pw, Mapping) else None
+                else:
+                    ranked_cont = RankedContinuation.from_dict(raw_c)
+        ranked_res = probe_ranked_quiescence(
+            cfg,
+            machine_name=cfg.machine_name,
+            operation_kind=request.operation_kind,
+            gpu_capacity=request.parameters.get("gpu_capacity") if is_idle else None,
+            cpu_capacity=request.parameters.get("cpu_capacity") if is_idle else None,
+            continuation=ranked_cont,
+            continuation_lane=ranked_lane,
+            pinned_witness=ranked_pinned_witness,
+            max_evaluations=int(getattr(getattr(budget, "policy", None), "record_hard_limit", 64) or 64),
+            budget=budget,
+        )
+        return {
+            "state": ranked_res["state"],
+            "probe_state": {
+                "scheduling_model": "ranked_queue_v1",
+                "continuation": ranked_res.get("continuation"),
+            },
+            "scheduling_model": "ranked_queue_v1",
+        }
     # The codec's lane label only namespaces local continuation keys here. Both
     # resource lanes and roles are classified from exact Task/Group truth.
     if probe_state is None:
@@ -703,11 +757,59 @@ def _scheduler_quiescence_probe(
 
 def _scheduler_primary_probe(request: ProjectIORequest, runtime_root: Path) -> dict[str, Any]:
     """Scan primary truth independently of dispatch cursors."""
+    from ....runtime.project_format import is_ranked_queue_project, validate_project_format
+    from ....scheduling.ranked_dispatch import probe_ranked_primary_demand
     from ...primary_demand import probe_primary_demand
 
     parameters = request.parameters
     budget = _probe_slice_budget()
     cfg = load_root_config(Path(request.canonical_shared_root), parameters["machine_name"])
+    validate_project_format(cfg)
+    if is_ranked_queue_project(cfg):
+        from ....scheduling.ranked_dispatch import _is_initial_empty_legacy_probe_state
+
+        lane = parameters["lane"]
+        ranked_probe_state = parameters.get("probe_state")
+        if isinstance(ranked_probe_state, Mapping) and _is_initial_empty_legacy_probe_state(ranked_probe_state):
+            ranked_probe_state = None
+        visible_cap = (
+            int(parameters["visible_capacity"])
+            if "visible_capacity" in parameters
+            else (
+                len(parameters.get("visible_gpu_ids", []))
+                if lane == "gpu"
+                else int(parameters.get("visible_cpu_slots", 0))
+            )
+        )
+        free_cap = (
+            int(parameters["free_capacity"])
+            if "free_capacity" in parameters
+            else (
+                len(parameters.get("free_gpu_ids", [])) if lane == "gpu" else int(parameters.get("free_cpu_slots", 0))
+            )
+        )
+        ranked_res = probe_ranked_primary_demand(
+            cfg,
+            machine_name=cfg.machine_name,
+            lane=lane,
+            visible_capacity=visible_cap,
+            free_capacity=free_cap,
+            group_gpu_usage=parameters.get("group_gpu_usage"),
+            probe_state=ranked_probe_state,
+            max_evaluations=int(getattr(getattr(budget, "policy", None), "record_hard_limit", 64) or 64),
+            budget=budget,
+        )
+        return {
+            "scheduling_model": "ranked_queue_v1",
+            "demand": ranked_res["demand"],
+            "probe_state": ranked_res["probe_state"],
+            "route_revisions": None,
+            **(
+                {"emptiness_witness": ranked_res["emptiness_witness"]}
+                if ranked_res["emptiness_witness"] is not None
+                else {}
+            ),
+        }
     project_id, lane = request.project_id, parameters["lane"]
     session = decode_probe_session(parameters["probe_state"], project_id, parameters["machine_name"], lane)
     keys = [(project_id, scope, lane) for scope in ("shared", "home")]
@@ -793,25 +895,48 @@ def _scheduler_primary_probe(request: ProjectIORequest, runtime_root: Path) -> d
 def _scheduler_verify_primary_emptiness(request: ProjectIORequest) -> dict[str, Any]:
     """Verify durable activation + primary_lane_revisions + projection health across P Projects in one RPC."""
     from ....runtime.project_activation import read_project_activation
+    from ....runtime.project_format import is_ranked_queue_project, validate_project_format
     from ....runtime.project_format import project_id as compute_project_id
-    from ....runtime.project_format import validate_project_format
     from ....runtime.ready import read_ready_index_state
     from ....runtime.ready.group_members import is_group_ready_member_projection_usable
+    from ....scheduling.ranked_dispatch import verify_ranked_primary_emptiness
 
     lane = request.parameters["lane"]
+    budget = _probe_slice_budget()
     verified: list[str] = []
     stale: list[str] = []
     for target in request.parameters["targets"]:
         project_id = target["project_id"]
+        if not budget.can_start_operation():
+            stale.append(project_id)
+            continue
         try:
+            budget.consume_operation()
             cfg = load_root_config(Path(target["shared_root"]), target["machine_name"])
             validate_project_format(cfg)
             if compute_project_id(cfg.shared_root) != project_id:
                 stale.append(project_id)
                 continue
+            if is_ranked_queue_project(cfg):
+                if verify_ranked_primary_emptiness(cfg, target, budget=budget):
+                    verified.append(project_id)
+                else:
+                    stale.append(project_id)
+                continue
+            if target.get("scheduling_model", "cursor_v1") != "cursor_v1":
+                stale.append(project_id)
+                continue
+            if not budget.can_start_operation():
+                stale.append(project_id)
+                continue
+            budget.consume_operation()
             if read_ready_index_state(cfg) != "active" or not is_group_ready_member_projection_usable(cfg):
                 stale.append(project_id)
                 continue
+            if not budget.can_start_operation():
+                stale.append(project_id)
+                continue
+            budget.consume_operation()
             checkpoint = read_project_activation(cfg.shared_root)
             observed_epoch = None
             observed_sequence = None
@@ -822,25 +947,68 @@ def _scheduler_verify_primary_emptiness(request: ProjectIORequest) -> dict[str, 
                 stale.append(project_id)
                 continue
             shared_rev = ready_routes.ready_index_route_revision(
-                cfg, "shared", None, primary_only=True, lane=lane, check_deadline=False
+                cfg, "shared", budget, primary_only=True, lane=lane, check_deadline=False
             )
             home_rev = ready_routes.ready_index_route_revision(
-                cfg, "home", None, primary_only=True, lane=lane, check_deadline=False
+                cfg, "home", budget, primary_only=True, lane=lane, check_deadline=False
             )
             if shared_rev != target["shared_revision"] or home_rev != target["home_revision"]:
                 stale.append(project_id)
                 continue
             verified.append(project_id)
-        except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+        except (ready_routes.ReadyProbeBudgetExhausted, OSError, RuntimeError, ValueError, KeyError, TypeError):
             stale.append(project_id)
     return {"verified_project_ids": verified, "stale_project_ids": stale}
 
 
 def _scheduler_observe(request: ProjectIORequest, runtime_root: Path) -> dict[str, Any]:
     """Observe one bounded candidate slice without changing Project data."""
+    from ....runtime.project_format import is_ranked_queue_project, validate_project_format
+    from ....runtime.ready_v3 import RankedContinuation
+    from ....scheduling.ranked_dispatch import observe_ranked_candidate
+
     machine_name = request.parameters["machine_name"]
     budget = SliceBudget()
     cfg = load_root_config(Path(request.canonical_shared_root), machine_name)
+    validate_project_format(cfg)
+    if is_ranked_queue_project(cfg):
+        lane = request.parameters.get("lane", "gpu")
+        admission_role = request.parameters.get("admission_role", "primary")
+        if "free_capacity" in request.parameters and request.parameters["free_capacity"] is not None:
+            free_capacity = int(request.parameters["free_capacity"])
+        elif lane == "gpu" and "free_gpu_ids" in request.parameters:
+            free_capacity = len(request.parameters["free_gpu_ids"])
+        elif lane == "cpu" and "free_cpu_slots" in request.parameters:
+            free_capacity = int(request.parameters["free_cpu_slots"])
+        else:
+            free_capacity = 4096
+        raw_cont = request.parameters.get("ranked_continuation")
+        cont = RankedContinuation.from_dict(raw_cont) if isinstance(raw_cont, Mapping) else None
+
+        def _observe_mutation_fence() -> None:
+            if not claim_binding_is_current(request, runtime_root, cfg):
+                raise BindingAuthorityChanged
+
+        res = observe_ranked_candidate(
+            cfg,
+            machine_name=machine_name,
+            lane=lane,
+            admission_role=admission_role,
+            free_capacity=free_capacity,
+            group_gpu_usage=request.parameters.get("group_gpu_usage"),
+            continuation=cont,
+            max_evaluations=int(getattr(getattr(budget, "policy", None), "record_hard_limit", 64) or 64),
+            recover_dirty=False,
+            compact_stale=False,
+            mutation_fence=_observe_mutation_fence,
+            budget=budget,
+            binding_generation=request.registration_generation,
+        )
+        return {
+            **res,
+            "source_revisions": {"ready_v3_index": int((res.get("witness") or {}).get("index_revision", 0))},
+            "cursor": None,
+        }
     status = ready_state.read_ready_index_status(cfg)
     state_revision = status.get("revision")
     if type(state_revision) is not int or state_revision < 0:

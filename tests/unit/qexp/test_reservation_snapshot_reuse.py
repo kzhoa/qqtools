@@ -245,7 +245,7 @@ def test_cpu_probe_uses_complete_fresh_capacity(tmp_path, monkeypatch, action, s
     class ReachedCpuProbe(Exception):
         pass
 
-    def observations(bindings, revision, *, lane, admission_role):
+    def observations(bindings, revision, *, lane, admission_role, **_kwargs):
         if lane == "cpu" and admission_role == "primary":
             assert bindings == ([binding] if expected else [])
             raise ReachedCpuProbe

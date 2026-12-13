@@ -4,7 +4,9 @@ from collections.abc import Callable
 from typing import Any
 
 from ....config_types import RootConfig
+from ....runtime.project_format import is_ranked_queue_project
 from ....runtime.ready import advance_ready_index_build
+from ....runtime.ready_v3 import advance_ranked_ready_index_build
 from ....runtime.store import fenced_mutations
 
 
@@ -17,6 +19,8 @@ def run(kind: str, cfg: RootConfig, before_shared_mutation: Callable[[], None]) 
     if kind != "scheduler_ready_index_build":
         raise ValueError(f"Unknown scheduling operation {kind!r}.")
     with fenced_mutations(cfg.shared_root, before_shared_mutation):
+        if is_ranked_queue_project(cfg):
+            return advance_ranked_ready_index_build(cfg, max_markers=64, mutation_fence=before_shared_mutation)
         status = advance_ready_index_build(cfg, max_tasks=64, bounded_initialization=True)
     state = status.get("state")
     revision = status.get("revision")

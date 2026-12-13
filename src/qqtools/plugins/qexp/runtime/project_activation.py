@@ -360,6 +360,45 @@ def _read_project_activation(root: Path, project_id: str) -> dict[str, Any] | No
     return checkpoint
 
 
+def has_pending_project_activation(root: Path) -> bool:
+    """Return True if an uncommitted activation transaction pending record exists (or cannot be safely stat'd)."""
+    root = Path(root)
+    try:
+        activation_pending_path(root).lstat()
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+
+
+def read_activation_watermark(root: Path) -> tuple[str | None, int | None] | None:
+    """Return (epoch, sequence) iff no pending activation transaction exists and checkpoint is valid.
+
+    Re-checks pending activation after reading checkpoint.json to close TOCTOU windows.
+    Returns None when a pending transaction exists or activation state is unreadable/malformed.
+    """
+    root = Path(root)
+    if has_pending_project_activation(root):
+        return None
+    try:
+        checkpoint = read_project_activation(root)
+    except (OSError, ValueError, RuntimeError):
+        return None
+    if has_pending_project_activation(root):
+        return None
+    if checkpoint is None:
+        return None
+    body = checkpoint.get("project_activation")
+    if not isinstance(body, dict):
+        return None
+    epoch = body.get("epoch")
+    sequence = body.get("sequence")
+    if not isinstance(epoch, str) or type(sequence) is not int:
+        return None
+    return (epoch, sequence)
+
+
 def read_project_activation(root: Path) -> dict[str, Any] | None:
     """Read the bounded checkpoint and verify its Project identity."""
     root = Path(root)

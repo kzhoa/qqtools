@@ -534,18 +534,28 @@ class ProjectIOExecutor:
         admission_role: str,
         cursor_namespace: str,
         source_revisions: Mapping[str, object] | None = None,
+        free_capacity: int | None = None,
+        group_gpu_usage: Mapping[str, int] | None = None,
+        ranked_continuation: Mapping[str, Any] | None = None,
     ) -> ProjectIORequest:
         """Persist one bounded read-only scheduling observation request."""
+        params: dict[str, Any] = {
+            "machine_name": getattr(binding, "machine_name", None),
+            "lane": lane,
+            "admission_role": admission_role,
+            "cursor_namespace": cursor_namespace,
+        }
+        if free_capacity is not None:
+            params["free_capacity"] = int(free_capacity)
+        if group_gpu_usage is not None:
+            params["group_gpu_usage"] = dict(group_gpu_usage)
+        if ranked_continuation is not None:
+            params["ranked_continuation"] = dict(ranked_continuation)
         return self._prepare_request(
             binding,
             registry_revision,
             "scheduler_observe",
-            {
-                "machine_name": getattr(binding, "machine_name", None),
-                "lane": lane,
-                "admission_role": admission_role,
-                "cursor_namespace": cursor_namespace,
-            },
+            params,
             source_revisions=source_revisions,
         )
 

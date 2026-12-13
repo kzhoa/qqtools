@@ -434,7 +434,7 @@ def recover_orphaned_attempt_shared(
                 "attempt_number": attempt_number,
                 "machine_name": machine_name,
                 "reservation_id": reservation_id,
-                "queue_origin": task.placement_runtime["queue_scope"],
+                "queue_origin": "ranked_v3" if task.is_ranked_queue else task.placement_runtime["queue_scope"],
                 "fencing_token": token,
                 "claimed_at": utc_now(),
                 "authority_mode": "bounded_lease",
@@ -596,7 +596,9 @@ def recovery_steps(
                             "attempt_number": number,
                             "machine_name": cfg.machine_name,
                             "reservation_id": attempt.reservation_id,
-                            "queue_origin": task.placement_runtime["queue_scope"],
+                            "queue_origin": "ranked_v3"
+                            if task.is_ranked_queue
+                            else task.placement_runtime["queue_scope"],
                             "fencing_token": token,
                             "claimed_at": utc_now(),
                             "authority_mode": "bounded_lease",

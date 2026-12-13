@@ -72,8 +72,22 @@ def validate_project_layout(cfg: RootConfig) -> None:
         raise RuntimeError(f"qexp Project root is incomplete; missing {missing_subdirs}.")
 
 
-def validate_root_contract(cfg: RootConfig, *, check_attempt_logs: bool = True) -> None:
-    validate_project_format(cfg)
+def validate_root_contract(
+    cfg: RootConfig, *, check_attempt_logs: bool = True, allow_activating_fence: bool = False
+) -> None:
+    if allow_activating_fence:
+        from .project_format import (
+            is_ranked_queue_activating,
+            read_project_schema,
+            validate_project_schema_for_activation,
+        )
+
+        if is_ranked_queue_activating(cfg):
+            validate_project_schema_for_activation(read_project_schema(cfg))
+        else:
+            validate_project_format(cfg)
+    else:
+        validate_project_format(cfg)
     validate_project_layout(cfg)
     if check_attempt_logs:
         readiness = log_admission_status(cfg.shared_root)

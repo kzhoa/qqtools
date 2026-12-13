@@ -770,18 +770,26 @@ task:
     working_directory: str
     lane: gpu | cpu
     requested_gpus: int  # GPU lane only; CPU lane uses requested_cpus instead
-  placement_policy:
+  placement_policy:  # Legacy cursor_v1 shape (mutually exclusive with ranked-queue-v1 placement/scheduling)
     home_machine: str
     sharing_mode: private | spillover
     fallback_constraint: group | list[str]
     offer_after_seconds: int | null
-  placement_runtime:
+  placement_runtime:  # Legacy cursor_v1 shape
     queue_scope: home | shared
     queued_home_at: str | null
     offer_eligible_at: str | null
     offered_at: str | null
     offer_reason: manual | elapsed | null
     offered_by: str | null
+  placement:  # ranked-queue-v1 shape (mutually exclusive with placement_policy/placement_runtime)
+    mode: group | machines
+    machines: list[str]
+  scheduling:  # ranked-queue-v1 shape
+    queue_rank: int
+    paused: bool
+    paused_at: str | null
+    gather: {gather_id: str, target_machine: str, generation: int} | null
   state:
     projection: queued | running | succeeded | failed | cancelled | blocked
     reason: str | null
@@ -1850,10 +1858,15 @@ ambiguous results and live or unverified workers remain retained.
 
 Isolated borrow admission uses a dedicated primary probe, never exhaustion of the
 ordinary dispatch cursor. Its bounded slices retain the existing primary route
-baseline, completion state, and dependency recheck positions. A complete scan
-requires unchanged primary lane watermarks, including a final revalidation of
-both routes. Resource aggregation remains demand; structurally impossible work
-uses the existing primary-candidate policy. Every enabled exact binding must
+baseline, completion state, and dependency recheck positions (or, on `ranked-queue-v1`
+Projects, the versioned `ready_v3` continuation state and slice-persisted
+`min_aggregation_needed`). A complete scan requires unchanged primary lane watermarks,
+including a final revalidation of both routes (or bounded `ready_v3` emptiness witness
+revalidation on `ranked-queue-v1` Projects). On legacy `cursor_v1` Projects, resource
+aggregation remains demand; on `ranked-queue-v1` Projects, un-gathered wide Primary Tasks
+return `"skip"` and accumulate `min_aggregation_needed` on both GPU and CPU lanes without
+blocking borrow (Invariant 2). Structurally impossible work uses the existing
+primary-candidate policy. Every enabled exact binding must
 contribute a successful verification to the same admission round. Missing,
 changed, unvalidated, dormant, or upgrade-blocked participants deny admission.
 The controller binds that round to its registry revision, executor epoch and
@@ -3643,8 +3656,17 @@ If capacity and the work budget remain after a round, the successor of the last 
 starts another round. After dispatch, the cursor persists that successor; after a full round with
 no successful claim, it persists the successor of the starting binding.
 
-After ready-index activation, project selection uses a persistent project cursor and candidate
-selection uses one persistent cursor for each project and queue scope. A marker name is
+After ready-index activation on legacy `cursor_v1` Projects, project selection uses a persistent
+project cursor and candidate selection uses one persistent cursor for each project and queue scope.
+On `ranked-queue-v1` Projects (gated by `required_capabilities: ["ranked-queue-v1"]` and fenced
+during opt-in activation by `"ranked-queue-activating-v1"`), candidate selection uses the sidecar
+`<project>/.qexp/ready_v3/` `(owner_key, eligibility_key, lane, width)` bucket index ordered by
+numeric signed `(queue_rank, task_id)` with byte-bounded (<64 KiB) pages, `<project>/.qexp/scheduling/rank-authority.json`
+guarded by leaf lock `rank_authority.lock` (repaired under exclusive `schema_lock`), lock-owned
+write-ahead dirty markers (`ready_v3/dirty/<op_id>.json`), bounded emptiness witnesses (carrying
+`index_revision`, `rebuild_generation`, `owners_revision`, `owners_digest`, `groups_digest`, and
+activation watermark), and versioned Project-I/O protocol payloads (`ready_v3_bucket_entry` /
+`active_gather_target`) that reject cross-model replay. On `cursor_v1` Projects, a marker name is
 `<task-id>.<ready-generation>.json`. Writers allocate markers into monotonically numbered partition
 records with 64 durable slots. Allocation reserves a slot under the ready allocator lock, releases
 that lock, and performs shared Task/Submission I/O afterward; the allocator lock is never held while

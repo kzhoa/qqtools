@@ -384,6 +384,10 @@ def list_tasks(
     result: list[dict[str, Any]] = []
     tasks: list[TaskRecord] = []
     dependency_requested = fields is None or "dependency" in selected_fields
+    from .runtime.project_format import validate_project_format
+
+    if (cfg.shared_root / "schema" / "version.json").exists():
+        validate_project_format(cfg)
     dependency_observation = DependencyObservation(cfg)
     for path in iter_json(shared_paths(cfg.shared_root)["tasks"]):
         task = TaskRecord.from_dict(read_json(path))
@@ -489,6 +493,10 @@ def inspect_task(
         prelaunch = observe_prelaunch(cfg, machine_runtime, binding, task_id=task_id)
         if prelaunch:
             result["prelaunch"] = prelaunch
+    if task.is_ranked_queue:
+        from .runtime.ready_v3 import compute_task_relative_position
+
+        result["ranked_queue_position"] = compute_task_relative_position(cfg, task)
     attempts_dir = shared_paths(cfg.shared_root)["attempts"] / task_id
     result["attempts"] = [read_json(path) for path in iter_json(attempts_dir)]
     operation_id = task.submission_operation_id

@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Iterable, Iterator
 
 from .paths import lock_path, shared_paths
-from .project_format import PROJECT_FORMAT_VERSION, is_supported_required_capabilities
+from .project_format import PROJECT_FORMAT_VERSION, RANKED_QUEUE_CAPABILITY, is_supported_required_capabilities
 from .store import read_json
 from .work_budget import diagnostic_span
 from .worker_lock_wait import acquire_observed_lock
@@ -28,6 +28,14 @@ def _canonical_shared_root(cfg: object) -> Path:
 def is_schema_writer_lock_held(cfg: object) -> bool:
     """Return whether the current execution context holds schema_writer_lock for cfg."""
     return _canonical_shared_root(cfg) in _schema_writer_roots.get()
+
+
+def is_ranked_queue_held(cfg: object) -> bool | None:
+    """Return cached ranked-queue state when schema_writer_lock is held, else None."""
+    entry = _schema_writer_roots.get().get(_canonical_shared_root(cfg))
+    if entry is None:
+        return None
+    return bool(entry.get("ranked_queue", False))
 
 
 def _group_ready_members_narrow_active(cfg: object) -> bool:
@@ -72,7 +80,16 @@ def is_schema_narrow_protocol_active(cfg: object) -> bool:
 _DEFAULT_IS_SCHEMA_NARROW_PROTOCOL_ACTIVE = is_schema_narrow_protocol_active
 
 
-def _narrow_protocol_active(cfg: object) -> bool:
+def _schema_is_ranked_queue(schema: object) -> bool:
+    if not isinstance(schema, dict):
+        return False
+    caps = schema.get("required_capabilities", [])
+    return isinstance(caps, list) and RANKED_QUEUE_CAPABILITY in caps
+
+
+def _narrow_protocol_active(cfg: object, *, schema: object | None = None) -> bool:
+    if schema is not None and _schema_is_ranked_queue(schema):
+        return True
     if is_schema_narrow_protocol_active is _DEFAULT_IS_SCHEMA_NARROW_PROTOCOL_ACTIVE:
         return _group_ready_members_narrow_active(cfg)
     return is_schema_narrow_protocol_active(cfg)
@@ -81,8 +98,8 @@ def _narrow_protocol_active(cfg: object) -> bool:
 def _probe_narrow_protocol(cfg: object) -> bool:
     from .project_format import validate_project_format
 
-    validate_project_format(cfg)
-    return _narrow_protocol_active(cfg)
+    schema = validate_project_format(cfg)
+    return _narrow_protocol_active(cfg, schema=schema)
 
 
 @contextmanager
@@ -171,7 +188,7 @@ def schema_writer_lock(cfg: object, *, blocking: bool = True, require_narrow: bo
         if not require_narrow or held_entry["narrow_validated"]:
             yield True
             return
-        if not _narrow_protocol_active(cfg):
+        if not held_entry.get("ranked_queue", False) and not _narrow_protocol_active(cfg):
             if not blocking:
                 yield False
                 return
@@ -179,7 +196,14 @@ def schema_writer_lock(cfg: object, *, blocking: bool = True, require_narrow: bo
 
             assert_group_ready_members_writable(cfg)
             raise RuntimeError("group-ready-members projection is not active; ordinary mutation is disabled.")
-        updated = {**held_roots, root: {"narrow_validated": True, "exclusive": held_entry["exclusive"]}}
+        updated = {
+            **held_roots,
+            root: {
+                "narrow_validated": True,
+                "exclusive": held_entry["exclusive"],
+                "ranked_queue": held_entry.get("ranked_queue", False),
+            },
+        }
         token = _schema_writer_roots.set(updated)
         try:
             yield True
@@ -202,10 +226,12 @@ def schema_writer_lock(cfg: object, *, blocking: bool = True, require_narrow: bo
             if not acquired:
                 yield False
                 return
-            validate_project_format(cfg)
-            if _narrow_protocol_active(cfg):
-                assert_ready_writer_compatible(cfg, require_schema_gate=False)
-                updated = {**held_roots, root: {"narrow_validated": True, "exclusive": False}}
+            schema = validate_project_format(cfg)
+            ranked = _schema_is_ranked_queue(schema)
+            if _narrow_protocol_active(cfg, schema=schema):
+                if not ranked:
+                    assert_ready_writer_compatible(cfg, require_schema_gate=False)
+                updated = {**held_roots, root: {"narrow_validated": True, "exclusive": False, "ranked_queue": ranked}}
                 token = _schema_writer_roots.set(updated)
                 try:
                     yield True
@@ -217,16 +243,21 @@ def schema_writer_lock(cfg: object, *, blocking: bool = True, require_narrow: bo
         if not acquired:
             yield False
             return
-        validate_project_format(cfg)
-        if require_narrow and not _narrow_protocol_active(cfg):
+        schema = validate_project_format(cfg)
+        ranked = _schema_is_ranked_queue(schema)
+        if require_narrow and not _narrow_protocol_active(cfg, schema=schema):
             if not blocking:
                 yield False
                 return
             raise RuntimeError(
                 "group-ready-members projection changed before writer admission; ordinary mutation is disabled."
             )
-        assert_ready_writer_compatible(cfg, require_schema_gate=False)
-        updated = {**held_roots, root: {"narrow_validated": bool(require_narrow), "exclusive": True}}
+        if not ranked:
+            assert_ready_writer_compatible(cfg, require_schema_gate=False)
+        updated = {
+            **held_roots,
+            root: {"narrow_validated": bool(require_narrow), "exclusive": True, "ranked_queue": ranked},
+        }
         token = _schema_writer_roots.set(updated)
         try:
             yield True
@@ -377,3 +408,55 @@ def idempotency_lock(root: Path, digest: str, *, blocking: bool = True) -> Itera
 def machine_lock(root: Path, machine_name: str, *, blocking: bool = True) -> Iterator[bool]:
     with exclusive(lock_path(root, "machines", machine_name), blocking=blocking) as acquired:
         yield acquired
+
+
+@contextmanager
+def rank_authority_lock(root: Path, *, blocking: bool = True) -> Iterator[bool]:
+    """Leaf lock guarding scheduling/rank-authority.json (never nested with ready_v3 locks)."""
+    with exclusive(lock_path(root, "rank_authority"), blocking=blocking) as acquired:
+        yield acquired
+
+
+@contextmanager
+def ready_v3_catalog_lock(root: Path, *, blocking: bool = True) -> Iterator[bool]:
+    """Leaf-domain catalog lock guarding ready_v3/state.json and ready_v3/owners.json."""
+    with exclusive(lock_path(root, "ready_v3_catalog"), blocking=blocking) as acquired:
+        yield acquired
+
+
+@contextmanager
+def ready_v3_owner_lock(root: Path, owner_key: str, *, blocking: bool = True) -> Iterator[bool]:
+    """Leaf-domain owner lock guarding one ready_v3 owner's manifest.json and subsets.json."""
+    with exclusive(lock_path(root, "ready_v3_owner", owner_key), blocking=blocking) as acquired:
+        yield acquired
+
+
+@contextmanager
+def sorted_ready_v3_owner_locks(root: Path, owner_keys: Iterable[str], *, blocking: bool = True) -> Iterator[bool]:
+    ordered = sorted({key for key in owner_keys if key})
+    with ExitStack() as stack:
+        for key in ordered:
+            acquired = stack.enter_context(ready_v3_owner_lock(root, key, blocking=blocking))
+            if not acquired:
+                yield False
+                return
+        yield True
+
+
+@contextmanager
+def ready_v3_bucket_lock(root: Path, bucket_key: str, *, blocking: bool = True) -> Iterator[bool]:
+    """Leaf-domain bucket lock guarding one ready_v3 bucket's pages."""
+    with exclusive(lock_path(root, "ready_v3_bucket", bucket_key), blocking=blocking) as acquired:
+        yield acquired
+
+
+@contextmanager
+def sorted_ready_v3_bucket_locks(root: Path, bucket_keys: Iterable[str], *, blocking: bool = True) -> Iterator[bool]:
+    ordered = sorted({key for key in bucket_keys if key})
+    with ExitStack() as stack:
+        for key in ordered:
+            acquired = stack.enter_context(ready_v3_bucket_lock(root, key, blocking=blocking))
+            if not acquired:
+                yield False
+                return
+        yield True

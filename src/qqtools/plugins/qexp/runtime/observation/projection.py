@@ -74,6 +74,24 @@ class CandidateRead:
 def build_task_view(task: TaskRecord) -> dict[str, Any]:
     """Build the canonical summary view dict for an authoritative TaskRecord."""
     claim = task.claim_control.get("active_claim") or {}
+    if task.is_ranked_queue and task.placement is not None and task.scheduling is not None:
+        machines = task.placement.get("machines") or []
+        home_display = "group" if task.placement.get("mode") == "group" else ",".join(machines)
+        return {
+            "task_id": task.task_id,
+            "name": task.name,
+            "group": task.group_name,
+            "phase": task.state["projection"],
+            "reason": task.state.get("reason"),
+            "gpus": task.spec.requested_gpus,
+            "home_machine": home_display,
+            "queue_scope": "ranked_v3",
+            "placement": dict(task.placement),
+            "queue_rank": task.scheduling["queue_rank"],
+            "paused": task.scheduling["paused"],
+            "current_attempt_id": task.attempt_control["current_attempt_id"],
+            "claim_machine": claim.get("machine_name"),
+        }
     return {
         "task_id": task.task_id,
         "name": task.name,

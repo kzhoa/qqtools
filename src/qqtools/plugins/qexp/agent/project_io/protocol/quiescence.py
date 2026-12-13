@@ -15,6 +15,9 @@ _IDLE_JOB_FIELDS = _PROBE_FIELDS | {"gpu_capacity", "cpu_capacity"}
 
 
 def _probe_state(value: object, recheck_error: str) -> dict[str, Any]:
+    if isinstance(value, Mapping) and value.get("scheduling_model") == "ranked_queue_v1":
+        _require_exact_keys(value, frozenset({"scheduling_model", "continuation"}), "ranked quiescence probe_state")
+        return dict(value)
     state = validate_probe_state(value)
     if any(route["recheck"] is not None for route in state["routes"].values()):
         raise ValueError(recheck_error)
@@ -40,6 +43,16 @@ def validate_source(kind: str, revisions: Mapping[str, Any], offer_id: str | Non
 
 
 def validate_evidence(evidence: dict[str, Any]) -> None:
+    if evidence.get("scheduling_model") == "ranked_queue_v1":
+        _require_exact_keys(
+            evidence, frozenset({"state", "probe_state", "scheduling_model"}), "ranked scheduler quiescence evidence"
+        )
+        if evidence["state"] not in {"quiescent", "active", "pending"}:
+            raise ValueError("scheduler quiescence state is invalid.")
+        evidence["probe_state"] = _probe_state(
+            evidence["probe_state"], "scheduler quiescence evidence cannot carry dependency rechecks."
+        )
+        return
     _require_exact_keys(evidence, frozenset({"state", "probe_state"}), "scheduler quiescence evidence")
     if evidence["state"] not in {"quiescent", "active", "pending"}:
         raise ValueError("scheduler quiescence state is invalid.")

@@ -104,18 +104,117 @@ def verify_integrity(
         reservation_runtime_root = context.reservation_root
         project_id = context.project_id
     validate_root_contract(cfg)
+    from .runtime.project_format import is_ranked_queue_project
+
+    ranked_project = is_ranked_queue_project(cfg)
     issues: list[dict[str, Any]] = []
-    ready_state = read_ready_index_state(cfg)
-    if ready_state == "degraded":
-        ready_status = read_ready_index_status(cfg)
-        _issue(
-            issues,
-            "ready_index_degraded",
-            shared_paths(cfg.shared_root)["ready"] / "state.json",
-            "high",
-            ";".join(ready_status.get("degraded_reasons", [])),
+    if ranked_project:
+        from .runtime.ready_v3 import (
+            ReadyV3StorageError,
+            list_dirty_markers,
+            read_bucket_page,
+            read_owner_manifest,
+            read_owner_subsets,
+            read_ready_v3_owners,
+            read_ready_v3_state,
+            ready_v3_dirty_dir,
+            ready_v3_owner_manifest_path,
+            ready_v3_owners_path,
+            ready_v3_state_path,
         )
-    member_state = group_ready_members_state(cfg)
+
+        rv3_state = read_ready_v3_state(cfg)
+        ready_state = rv3_state["state"] if isinstance(rv3_state, dict) else "missing"
+        if ready_state != "active":
+            _issue(
+                issues,
+                "ready_v3_unavailable",
+                ready_v3_state_path(cfg.shared_root),
+                "high",
+                f"ready_v3 state is {ready_state!r}"
+                + (
+                    f" ({rv3_state['degraded_reason']})"
+                    if isinstance(rv3_state, dict) and rv3_state.get("degraded_reason")
+                    else ""
+                ),
+            )
+        else:
+            try:
+                owners_doc = read_ready_v3_owners(cfg, require_present=True)
+            except (ReadyV3StorageError, OSError, ValueError) as exc:
+                _issue(issues, "ready_v3_owners_corrupt", ready_v3_owners_path(cfg.shared_root), "high", str(exc))
+            else:
+                for owner_key, owner_meta in sorted(owners_doc.get("entries", {}).items()):
+                    mpath = ready_v3_owner_manifest_path(cfg.shared_root, owner_key)
+                    try:
+                        manifest = read_owner_manifest(cfg.shared_root, owner_key, require_present=True)
+                    except (ReadyV3StorageError, OSError, ValueError) as exc:
+                        code = "ready_v3_manifest_missing" if not mpath.exists() else "ready_v3_metadata_corrupt"
+                        _issue(issues, code, mpath, "high", str(exc))
+                        continue
+                    exp_rev = owner_meta.get("revision") if isinstance(owner_meta, dict) else None
+                    if int(manifest.get("revision", -1)) != exp_rev:
+                        _issue(
+                            issues,
+                            "ready_v3_metadata_corrupt",
+                            mpath,
+                            "high",
+                            f"manifest revision {manifest.get('revision')!r} != catalog revision {exp_rev!r}",
+                        )
+                    has_subsets = any(
+                        str(bm.get("eligibility_key", "")).startswith("subset.")
+                        for bm in manifest.get("buckets", {}).values()
+                        if isinstance(bm, dict)
+                    )
+                    if has_subsets:
+                        try:
+                            read_owner_subsets(cfg.shared_root, owner_key, require_present=True)
+                        except (ReadyV3StorageError, OSError, ValueError) as exc:
+                            _issue(issues, "ready_v3_metadata_corrupt", mpath.parent / "subsets.json", "high", str(exc))
+                    for bname, bmeta in sorted(manifest.get("buckets", {}).items()):
+                        if not isinstance(bmeta, dict):
+                            continue
+                        p_count = int(bmeta.get("page_count", 0))
+                        b_rev = int(bmeta.get("revision", 0))
+                        bounds = bmeta.get("page_bounds")
+                        for p_idx in range(p_count):
+                            exp_cnt = (
+                                int(bounds[p_idx]["entry_count"])
+                                if isinstance(bounds, list) and p_idx < len(bounds) and isinstance(bounds[p_idx], dict)
+                                else None
+                            )
+                            try:
+                                read_bucket_page(
+                                    cfg.shared_root,
+                                    owner_key,
+                                    bname,
+                                    p_idx,
+                                    expected_revision=b_rev if b_rev > 0 else None,
+                                    expected_entry_count=exp_cnt,
+                                )
+                            except (ReadyV3StorageError, OSError, ValueError) as exc:
+                                _issue(issues, "ready_v3_page_missing", mpath, "high", str(exc))
+        dirty_markers = list_dirty_markers(cfg)
+        if dirty_markers:
+            _issue(
+                issues,
+                "ready_v3_dirty_markers",
+                ready_v3_dirty_dir(cfg.shared_root),
+                "medium",
+                f"{len(dirty_markers)} unrecovered dirty marker(s)",
+            )
+    else:
+        ready_state = read_ready_index_state(cfg)
+        if ready_state == "degraded":
+            ready_status = read_ready_index_status(cfg)
+            _issue(
+                issues,
+                "ready_index_degraded",
+                shared_paths(cfg.shared_root)["ready"] / "state.json",
+                "high",
+                ";".join(ready_status.get("degraded_reasons", [])),
+            )
+    member_state = "active" if ranked_project else group_ready_members_state(cfg)
     member_verification: dict[str, Any] = {"state": member_state}
     if member_state == "degraded":
         _issue(
@@ -275,9 +374,13 @@ def verify_integrity(
                     _issue(issues, "task_group_missing", path, "high")
                 elif task.group_membership_sequence is None:
                     _issue(issues, "task_membership_sequence_missing", path, "high")
-                elif task.placement_policy["home_machine"] not in group_data["group"].get("worker_set", {}):
+                elif (
+                    not task.is_ranked_queue
+                    and task.placement_policy is not None
+                    and task.placement_policy["home_machine"] not in group_data["group"].get("worker_set", {})
+                ):
                     _issue(issues, "task_home_outside_worker_set", path, "high")
-            has_timed_offer = task_should_have_deadline_index(task)
+            has_timed_offer = False if task.is_ranked_queue else task_should_have_deadline_index(task)
             if has_timed_offer and task.task_id not in deadline_task_ids:
                 _issue(issues, "offer_deadline_index_missing", path, "high")
             claim = task.claim_control.get("active_claim") or {}

@@ -20,6 +20,7 @@ class OutputKind(str, Enum):
     TASK_RECOVER_PRELAUNCH = "task-recover-prelaunch"
     DEPENDENCIES = "dependencies"
     AVAILABILITY = "availability"
+    TASK_QUEUE_CONTROL = "task-queue-control"
     GROUP_LIST = "group-list"
     GROUP_SHOW = "group-show"
     GROUP_STATE_CHANGE = "group-state-change"
@@ -149,6 +150,7 @@ _KIND_TO_MODULE: dict[OutputKind, str] = {
     OutputKind.TASK_RECOVER_PRELAUNCH: "task",
     OutputKind.DEPENDENCIES: "task",
     OutputKind.AVAILABILITY: "task",
+    OutputKind.TASK_QUEUE_CONTROL: "task",
     OutputKind.TASK_WAIT: "task",
     OutputKind.GROUP_LIST: "group",
     OutputKind.GROUP_SHOW: "group",

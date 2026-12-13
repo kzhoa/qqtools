@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Iterable, Iterator
+from typing import Any, Iterable, Iterator
 
 from .locks import sorted_group_task_locks
 from .operation_store import operation_exists
@@ -193,10 +193,57 @@ class DependencyObservation:
         """Derive a gate using the query's prerequisite Task reads."""
         return _dependency_gate(self._cfg, task, self)
 
+    def gate_bounded(
+        self,
+        task: TaskRecord,
+        *,
+        budget: Any | None = None,
+        start_index: int = 0,
+    ) -> tuple[DependencyGate | None, int | None]:
+        """Bounded, resumable dependency check honoring *budget*."""
+        return dependency_gate_bounded(
+            self._cfg,
+            task,
+            budget=budget,
+            start_index=start_index,
+            observation=self,
+        )
+
 
 def dependency_gate(cfg: object, task: TaskRecord) -> DependencyGate:
     """Derive the scheduling state from fresh direct prerequisite Task truth."""
     return _dependency_gate(cfg, task, None)
+
+
+def dependency_gate_bounded(
+    cfg: object,
+    task: TaskRecord,
+    *,
+    budget: Any | None = None,
+    start_index: int = 0,
+    observation: DependencyObservation | None = None,
+) -> tuple[DependencyGate | None, int | None]:
+    """Bounded, slice-resumable readiness check for a Task's dependencies.
+
+    Returns ``(gate, resume_index)`` where ``gate is None`` and ``resume_index``
+    is an integer index iff *budget* prevented finishing the dependency scan.
+    Short-circuits immediately on the first non-ready edge.
+    """
+    deps = task.depends_on_task_ids
+    if not deps or start_index >= len(deps):
+        return DependencyGate("ready"), None
+    start = max(0, int(start_index))
+    for idx in range(start, len(deps)):
+        dep_id = deps[idx]
+        is_cached = observation is not None and dep_id in observation._tasks
+        if not is_cached and budget is not None:
+            if not budget.can_start_operation():
+                return None, idx
+            budget.consume_operation()
+        edge = _dependency_edge(cfg, dep_id, observation)
+        if edge.state != "ready":
+            return edge, None
+    return DependencyGate("ready"), None
 
 
 def _dependency_gate(cfg: object, task: TaskRecord, observation: DependencyObservation | None) -> DependencyGate:

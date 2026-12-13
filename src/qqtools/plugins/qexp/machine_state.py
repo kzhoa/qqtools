@@ -13,6 +13,7 @@ from .layout import machine_state_path
 from .runtime import store
 from .runtime.locks import exclusive
 from .runtime.paths import local_paths
+from .runtime.project_format import RANKED_QUEUE_CAPABILITY
 from .runtime.ready import READY_WRITER_CAPABILITY
 from .runtime.ready.group_members import GROUP_READY_MEMBERS_CAPABILITY
 from .runtime.records import utc_now
@@ -179,6 +180,7 @@ def _write_machine_snapshots_locked(
             "writer_capabilities": [
                 READY_WRITER_CAPABILITY,
                 GROUP_READY_MEMBERS_CAPABILITY,
+                RANKED_QUEUE_CAPABILITY,
             ],
             "idle_since_at": idle_since_at,
             "active_attempt_ids": attempts,

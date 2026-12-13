@@ -92,14 +92,33 @@ def _upgrade_service(
     """Use the shared upgrade journal as the sole recovery authority."""
     from ....migration_inspection import RECORD_ERRORS
     from ....project_drain import DRAIN_DIAGNOSTIC, cleanup_pass
+    from ....runtime.project_format import UnsupportedFormatError, is_ranked_queue_activating
     from ....runtime.upgrade.framework import (
         DeterministicUpgradeError,
         UpgradeCoordinator,
         pending_upgrade_requires_completion,
         upgrade_blocks_idle_census,
     )
+    from ....runtime.upgrade.ranked_queue_activation import activate_ranked_queue
 
-    cfg = load_root_config(Path(request.canonical_shared_root), request.parameters["machine_name"])
+    shared_root = Path(request.canonical_shared_root)
+    machine_name = request.parameters["machine_name"]
+    try:
+        cfg = load_root_config(shared_root, machine_name)
+    except UnsupportedFormatError:
+        recovery_cfg = load_root_config(
+            shared_root,
+            machine_name,
+            require_initialized=False,
+            allow_activating_fence=True,
+        )
+        if not is_ranked_queue_activating(recovery_cfg):
+            raise
+        fence.authorize_io = authorized_migration_json_io
+        fence.binding_checker = lambda: claim_binding_is_current(request, runtime_root, recovery_cfg)
+        with fence.scope(recovery_cfg.shared_root):
+            activate_ranked_queue(recovery_cfg, resume_only=True, expected_project_id=request.project_id)
+        cfg = load_root_config(shared_root, machine_name)
     # Authority reads are worker fencing, not migration-owned record I/O.
     fence.authorize_io = authorized_migration_json_io
     fence.binding_checker = lambda: claim_binding_is_current(request, runtime_root, cfg)

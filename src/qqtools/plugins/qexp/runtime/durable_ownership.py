@@ -94,6 +94,8 @@ def _sync_task(target: TaskRecord, source: TaskRecord) -> None:
         "spec",
         "placement_policy",
         "placement_runtime",
+        "placement",
+        "scheduling",
         "state",
         "control",
         "attempt_control",

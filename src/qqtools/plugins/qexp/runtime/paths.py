@@ -32,6 +32,14 @@ def _shared_paths(root: Path) -> dict[str, Path]:
         "upgrade_journal": root / "operations" / "upgrades" / "journal.json",
         "upgrade_pause_intent": root / "operations" / "upgrades" / "pause-intent.json",
         "upgrade_repairs": root / "operations" / "upgrades" / "repairs",
+        "ranked_queue_activation": root / "operations" / "upgrades" / "ranked-queue-activation.json",
+        "scheduling": root / "scheduling",
+        "rank_authority": root / "scheduling" / "rank-authority.json",
+        "ready_v3": root / "ready_v3",
+        "ready_v3_state": root / "ready_v3" / "state.json",
+        "ready_v3_owners": root / "ready_v3" / "owners.json",
+        "ready_v3_dirty": root / "ready_v3" / "dirty",
+        "ready_v3_owners_dir": root / "ready_v3" / "owners",
         "idempotency": root / "idempotency" / "submissions",
         "claim_archive": root / "claims" / "archive",
         "claim_pending": root / "claims" / "pending",
@@ -152,6 +160,19 @@ def lock_path(root: Path, kind: str, identifier: str | None = None) -> Path:
         if identifier is not None:
             raise ValueError("dependency lock does not accept an identifier.")
         return base / "dependency.lock"
+    if kind == "rank_authority":
+        if identifier is not None:
+            raise ValueError("rank_authority lock does not accept an identifier.")
+        return base / "rank_authority.lock"
+    if kind == "ready_v3_catalog":
+        if identifier is not None:
+            raise ValueError("ready_v3_catalog lock does not accept an identifier.")
+        return base / "ready_v3_catalog.lock"
+    if kind in {"ready_v3_owner", "ready_v3_bucket"}:
+        if identifier is None:
+            raise ValueError(f"{kind} lock requires an identifier.")
+        subdir = "ready_v3_owners" if kind == "ready_v3_owner" else "ready_v3_buckets"
+        return base / subdir / f"{identifier}.lock"
     if kind not in {"groups", "tasks", "machines", "idempotency"} or identifier is None:
         raise ValueError("kind must be schema, dependency, groups, tasks, machines, or idempotency with an identifier.")
     return base / kind / f"{identifier}.lock"

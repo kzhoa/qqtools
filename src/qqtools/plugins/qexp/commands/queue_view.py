@@ -30,8 +30,8 @@ from ..runtime.group_namespace import (
 from ..runtime.operation_store import operation_exists
 from ..runtime.paths import local_paths, shared_paths, task_path
 from ..runtime.placement import task_machine_matches
+from ..runtime.project_format import RANKED_QUEUE_ACTIVATING_FENCE, RANKED_QUEUE_CAPABILITY, schema_version_path
 from ..runtime.project_format import project_id as compute_project_id
-from ..runtime.project_format import schema_version_path
 from ..runtime.ready.index import classify_ready_marker
 from ..runtime.ready.traversal import ReadyCursor, _cursor_path, _default_cursor, load_ready_cursor, peek_ready_marker
 from ..runtime.records import TaskRecord, normalize_group_record, utc_now, validate_identifier
@@ -430,6 +430,16 @@ def _detect_scheduling_model(cfg: RootConfig, budget: QueueObservationBudget) ->
             features = schema.get("active_features")
             if isinstance(features, list) and all(isinstance(item, str) for item in features):
                 active_features = list(features)
+            caps = schema.get("required_capabilities")
+            if isinstance(caps, list) and all(isinstance(item, str) for item in caps):
+                if RANKED_QUEUE_ACTIVATING_FENCE in caps and not (isinstance(declared, str) and declared):
+                    model = RANKED_QUEUE_ACTIVATING_FENCE
+                    if not active_features:
+                        active_features = [RANKED_QUEUE_ACTIVATING_FENCE]
+                elif RANKED_QUEUE_CAPABILITY in caps and not (isinstance(declared, str) and declared):
+                    model = "ranked_queue_v1"
+                    if not active_features:
+                        active_features = [RANKED_QUEUE_CAPABILITY]
     except (FileNotFoundError, OSError, TypeError, ValueError, QueueBudgetExhausted):
         pass
     scheduling_path = cfg.shared_root / "project" / "scheduling.json"

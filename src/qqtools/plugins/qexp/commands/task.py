@@ -51,6 +51,80 @@ if TYPE_CHECKING:
     from ..agent.context import ExecutionContext
 
 
+def _stage_ranked_retry(cfg: RootConfig, task: TaskRecord) -> tuple[dict[str, Any], str]:
+    """Compute ranked placement and atomically pre-stage ready_v3 dirty marker before retry/supersession truth writes."""
+    from ..runtime.ready_v3 import bucket_address_for_task, validate_and_stage_dirty_mutation
+
+    if task.is_ranked_queue:
+        target_placement = dict(task.placement)
+    else:
+        home = task.placement_policy["home_machine"]
+        if task.group_name and task.placement_policy.get("sharing_mode") == "spillover":
+            fb = task.placement_policy.get("fallback_constraint", "group")
+            target_placement = (
+                {"mode": "group", "machines": []}
+                if fb == "group"
+                else {"mode": "machines", "machines": sorted({home, *fb})}
+            )
+        else:
+            target_placement = {"mode": "machines", "machines": [home]}
+    staged = TaskRecord.from_dict(task.to_dict())
+    staged.placement = target_placement
+    staged.placement_policy = None
+    staged.placement_runtime = None
+    staged.scheduling = {
+        "queue_rank": 0,
+        "paused": False,
+        "paused_at": None,
+        "gather": None,
+    }
+    staged.ready_generation = task.ready_generation + 1
+    staged.state["projection"] = "queued"
+    target_addr = bucket_address_for_task(staged)
+    dirty_op = validate_and_stage_dirty_mutation(
+        cfg,
+        task_ids=[task.task_id],
+        old_bucket_keys=[],
+        new_buckets=[target_addr],
+        expected_ready_gen={task.task_id: staged.ready_generation},
+    )
+    return target_placement, dirty_op
+
+
+def _commit_ranked_retry_state(
+    cfg: RootConfig,
+    task: TaskRecord,
+    target_placement: dict[str, Any],
+    dirty_op: str,
+    save_fn: Callable[[RootConfig, TaskRecord], None] | None = None,
+) -> None:
+    """Allocate a fresh back rank, persist Task truth, and publish ready_v3 membership under staged dirty marker."""
+    from ..runtime.rank_authority import allocate_back
+    from ..runtime.ready_v3 import apply_task_ready_v3_update
+
+    fresh_rank = allocate_back(cfg, 1)[0]
+    task.placement = target_placement
+    task.placement_policy = None
+    task.placement_runtime = None
+    task.scheduling = {
+        "queue_rank": fresh_rank,
+        "paused": False,
+        "paused_at": None,
+        "gather": None,
+    }
+    task.ready_generation = task.ready_generation + 1
+    task.meta["revision"] += 1
+    task.meta["updated_at"] = utc_now()
+    (save_fn or save_task)(cfg, task)
+    apply_task_ready_v3_update(
+        cfg,
+        previous_task=None,
+        current_task=task,
+        op_id=dirty_op,
+        delete_marker=True,
+    )
+
+
 def reject_cleanup_blocked(cfg: RootConfig, task: TaskRecord, action: str) -> None:
     if is_cleanup_blocked(task) or has_cleanup_operation(cfg, task.task_id):
         raise ValueError(f"Task {task.task_id!r} is being cleaned and cannot be {action}.")
@@ -115,6 +189,8 @@ def submit_request(
             idempotency_key=request.idempotency_key,
             kind="single" if request.mode == "command" else "bulk",
             worker_set=request.worker_set if request.workers_declared else None,
+            position_intent=request.position_intent,
+            default_grouped_placement=request.default_grouped_placement,
         )
     ensure_shared_layout(cfg)
     ensure_machine_layout(cfg)
@@ -125,6 +201,8 @@ def submit_request(
         idempotency_key=request.idempotency_key,
         kind="single" if request.mode == "command" else "bulk",
         worker_set=request.worker_set if request.workers_declared else None,
+        position_intent=request.position_intent,
+        default_grouped_placement=request.default_grouped_placement,
         on_prepared=on_prepared,
     )
 
@@ -135,6 +213,7 @@ def batch_submit(
     *,
     group: str | None = None,
     idempotency_key: str | None = None,
+    position_intent: str | None = None,
     on_prepared: Callable[[str, str], None] | None = None,
 ) -> RuntimeSubmissionResult:
     from ..manifest import parse_submission_manifest
@@ -152,6 +231,7 @@ def batch_submit(
         idempotency_key=idempotency_key,
         kind="bulk",
         worker_set=manifest.workers if manifest.workers_declared else None,
+        position_intent=position_intent,
         on_prepared=on_prepared,
     )
 
@@ -518,13 +598,22 @@ def _retry_superseded_attempt(cfg: RootConfig, task_id: str, requested_attempt_i
             source_revision = task.meta.get("revision")
             if type(source_revision) is not int or source_revision < 0:
                 raise ValueError("Task metadata revision is malformed.")
+            from ..runtime.project_format import is_ranked_queue_project
+            from ..runtime.rank_authority import allocate_back
+            from ..runtime.ready_v3 import apply_task_ready_v3_update, bucket_address_for_task, write_dirty_marker
+
+            ranked_project = is_ranked_queue_project(cfg)
             reserved_generation = task.ready_generation + 1
-            reference = reserve_ready_generation(
-                cfg,
-                task_id,
-                reserved_generation,
-                "home",
-                task.placement_policy["home_machine"],
+            reference = (
+                None
+                if ranked_project
+                else reserve_ready_generation(
+                    cfg,
+                    task_id,
+                    reserved_generation,
+                    "home",
+                    task.placement_policy["home_machine"],
+                )
             )
 
             # Re-read the authoritative pair after ready capacity is reserved so
@@ -569,6 +658,7 @@ def _retry_superseded_attempt(cfg: RootConfig, task_id: str, requested_attempt_i
                 "duplicate_risk_acknowledged": True,
                 "terminate_old_process": False,
             }
+            ranked_stage = _stage_ranked_retry(cfg, task) if ranked_project else None
             with record_task_change(
                 cfg,
                 task,
@@ -598,27 +688,34 @@ def _retry_superseded_attempt(cfg: RootConfig, task_id: str, requested_attempt_i
                         "termination_result": None,
                     }
                 )
-                task.placement_runtime.update(
-                    {
-                        "queue_scope": "home",
-                        "queued_home_at": utc_now(),
-                        "offered_at": None,
-                        "offer_reason": None,
-                        "offered_by": None,
-                    }
-                )
-                old_generation, _ = prepare_ready_transition(cfg, task, "retry", reference=reference)
-                task.meta["revision"] += 1
-                task.meta["updated_at"] = utc_now()
-                save_task(cfg, task)
-                is_committed = True
-            commit_ready_publication(cfg, task)
-            retire_previous_ready_generation(cfg, old_generation, task)
+                if ranked_project:
+                    assert ranked_stage is not None
+                    target_placement, dirty_op = ranked_stage
+                    is_committed = True
+                    _commit_ranked_retry_state(cfg, task, target_placement, dirty_op)
+                else:
+                    task.placement_runtime.update(
+                        {
+                            "queue_scope": "home",
+                            "queued_home_at": utc_now(),
+                            "offered_at": None,
+                            "offer_reason": None,
+                            "offered_by": None,
+                        }
+                    )
+                    old_generation, _ = prepare_ready_transition(cfg, task, "retry", reference=reference)
+                    task.meta["revision"] += 1
+                    task.meta["updated_at"] = utc_now()
+                    save_task(cfg, task)
+                    is_committed = True
+            if not ranked_project:
+                commit_ready_publication(cfg, task)
+                retire_previous_ready_generation(cfg, old_generation, task)
             _project_supersession_annotation(cfg, task_id, receipt)
             _emit_supersession_event(cfg, receipt)
             return task
     finally:
-        if not is_committed and reserved_generation is not None:
+        if not is_committed and reserved_generation is not None and not ranked_project:
             try:
                 from ..runtime.authority_lock import authority_locks
 
@@ -720,13 +817,22 @@ def retry(
                             "current Attempt evidence is unreadable or malformed; preserve it and investigate",
                         ) from exc
                 reject_cancelled_retry(task, current)
+    from ..runtime.project_format import is_ranked_queue_project
+    from ..runtime.rank_authority import allocate_back
+    from ..runtime.ready_v3 import apply_task_ready_v3_update, bucket_address_for_task, write_dirty_marker
+
+    ranked_project = is_ranked_queue_project(cfg)
     reserved_generation = initial.ready_generation + 1
-    reference = reserve_ready_generation(
-        cfg,
-        task_id,
-        reserved_generation,
-        "home",
-        initial.placement_policy["home_machine"],
+    reference = (
+        None
+        if ranked_project
+        else reserve_ready_generation(
+            cfg,
+            task_id,
+            reserved_generation,
+            "home",
+            initial.placement_policy["home_machine"],
+        )
     )
     is_committed = False
     try:
@@ -766,6 +872,7 @@ def retry(
                 raise ValueError(
                     "only a failed Task or a blocked Task with an orphaned current Attempt can be retried."
                 )
+            ranked_stage = _stage_ranked_retry(cfg, task) if ranked_project else None
             with record_task_change(
                 cfg,
                 task,
@@ -801,6 +908,13 @@ def retry(
                         "termination_result": None,
                     }
                 )
+                task.attempt_control["current_attempt_id"] = None
+                if ranked_project:
+                    assert ranked_stage is not None
+                    target_placement, dirty_op = ranked_stage
+                    is_committed = True
+                    _commit_ranked_retry_state(cfg, task, target_placement, dirty_op)
+                    return task
                 task.placement_runtime.update(
                     {
                         "queue_scope": "home",
@@ -810,7 +924,6 @@ def retry(
                         "offered_by": None,
                     }
                 )
-                task.attempt_control["current_attempt_id"] = None
                 old_generation, _ = prepare_ready_transition(cfg, task, "retry", reference=reference)
                 task.meta["revision"] += 1
                 task.meta["updated_at"] = utc_now()
@@ -820,7 +933,7 @@ def retry(
                 retire_previous_ready_generation(cfg, old_generation, task)
                 return task
     finally:
-        if not is_committed:
+        if not is_committed and not ranked_project:
             # A rename can commit Task truth before its durability call raises.
             # Never retire the generation now named by authoritative truth.
             try:

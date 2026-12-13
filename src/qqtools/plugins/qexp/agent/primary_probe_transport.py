@@ -43,7 +43,11 @@ def validate_probe_state(value: object) -> dict[str, Any]:
     for scope in SCOPES:
         raw_route = routes[scope]
         required_route_fields = {"cursor", "revision", "is_complete", "recheck"}
-        optional_route_fields = {"min_exceeded_visible_needed", "limit_blocked_group_usage"}
+        optional_route_fields = {
+            "min_exceeded_visible_needed",
+            "limit_blocked_group_usage",
+            "min_aggregation_needed",
+        }
         if (
             not isinstance(raw_route, Mapping)
             or not required_route_fields.issubset(raw_route)
@@ -68,6 +72,9 @@ def validate_probe_state(value: object) -> dict[str, Any]:
         min_exceeded = route.get("min_exceeded_visible_needed")
         if min_exceeded is not None and (type(min_exceeded) is not int or min_exceeded < 0):
             raise ValueError("primary probe min_exceeded_visible_needed is invalid.")
+        min_agg = route.get("min_aggregation_needed")
+        if min_agg is not None and (type(min_agg) is not int or min_agg < 0):
+            raise ValueError("primary probe min_aggregation_needed is invalid.")
         raw_limit_usage = route.get("limit_blocked_group_usage")
         limit_usage: dict[str, int] = {}
         if raw_limit_usage is not None:
@@ -85,6 +92,8 @@ def validate_probe_state(value: object) -> dict[str, Any]:
         }
         if min_exceeded is not None:
             encoded_route["min_exceeded_visible_needed"] = min_exceeded
+        if min_agg is not None:
+            encoded_route["min_aggregation_needed"] = min_agg
         if limit_usage:
             encoded_route["limit_blocked_group_usage"] = limit_usage
         result["routes"][scope] = encoded_route
@@ -135,6 +144,8 @@ def encode_probe_session(session: PrimaryProbeSession, project_id: str, lane: st
         }
         if route.min_exceeded_visible_needed is not None:
             encoded_route["min_exceeded_visible_needed"] = route.min_exceeded_visible_needed
+        if route.min_aggregation_needed is not None:
+            encoded_route["min_aggregation_needed"] = route.min_aggregation_needed
         if route.limit_blocked_group_usage:
             encoded_route["limit_blocked_group_usage"] = dict(route.limit_blocked_group_usage)
         encoded[scope] = encoded_route
@@ -167,6 +178,7 @@ def decode_probe_session(value: object, project_id: str, machine_name: str, lane
             ),
             route.get("min_exceeded_visible_needed"),
             tuple(sorted((route.get("limit_blocked_group_usage") or {}).items())),
+            route.get("min_aggregation_needed"),
         )
     session = PrimaryProbeSession()
     session.restore_lane(

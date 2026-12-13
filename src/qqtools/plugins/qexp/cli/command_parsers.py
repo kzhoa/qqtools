@@ -465,6 +465,19 @@ def _add_run_parser(commands: argparse._SubParsersAction) -> None:
         default=None,
         help="Group Worker Set (<m1,m2> or @all).",
     )
+    run_basic.add_argument(
+        "--worker",
+        dest="placement_workers",
+        action="append",
+        default=None,
+        metavar="MACHINE",
+        help="Restrict Task placement eligibility to MACHINE (repeatable; ranked-queue-v1).",
+    )
+    run_basic.add_argument(
+        "--front",
+        action="store_true",
+        help="Place submitted Task(s) at the front of the Project logical queue (ranked-queue-v1).",
+    )
     run_basic.add_argument("--gpus", type=int, default=None, help="Number of GPUs requested per Task.")
     run_basic.add_argument("--cpus", type=int, default=None, help="Number of CPU slots requested.")
     run_basic.add_argument("--cpu", action="store_true", help="Run on the CPU lane with 1 CPU slot and 0 GPUs.")
@@ -1107,6 +1120,92 @@ def _add_task_parser(commands: argparse._SubParsersAction) -> None:
         context=ContextKind.PROJECT_WRITE,
         modes=OutputMode.FINITE,
         output_kinds=OutputKind.AVAILABILITY,
+    )
+    task_move = task_sub.add_parser(
+        "move",
+        help="Move unclaimed queued Tasks to the front or back of the logical queue.",
+    )
+    task_move.add_argument("targets", nargs="+", metavar="TASK", help="Unclaimed queued Task ID(s) or @queued.")
+    move_pos = task_move.add_mutually_exclusive_group(required=True)
+    move_pos.add_argument("--front", action="store_true", help="Move target Task(s) to the front as an ordered block.")
+    move_pos.add_argument("--back", action="store_true", help="Move target Task(s) to the back as an ordered block.")
+    task_move.add_argument("--dry-run", action="store_true", help="Preview changes without mutating Task records.")
+    _add_output_format(task_move)
+    bind_command(
+        task_move,
+        handler="task_move",
+        context=ContextKind.PROJECT_WRITE,
+        modes=OutputMode.FINITE,
+        output_kinds=OutputKind.TASK_QUEUE_CONTROL,
+    )
+    task_pause = task_sub.add_parser(
+        "pause",
+        help="Pause unclaimed queued Tasks only (never pauses running processes).",
+    )
+    task_pause.add_argument("targets", nargs="+", metavar="TASK", help="Unclaimed queued Task ID(s) or @queued.")
+    task_pause.add_argument("--dry-run", action="store_true", help="Preview changes without mutating Task records.")
+    _add_output_format(task_pause)
+    bind_command(
+        task_pause,
+        handler="task_pause",
+        context=ContextKind.PROJECT_WRITE,
+        modes=OutputMode.FINITE,
+        output_kinds=OutputKind.TASK_QUEUE_CONTROL,
+    )
+    task_resume = task_sub.add_parser(
+        "resume",
+        help="Resume paused unclaimed queued Tasks in-place without changing queue rank.",
+    )
+    task_resume.add_argument(
+        "targets", nargs="+", metavar="TASK", help="Paused unclaimed queued Task ID(s) or @queued."
+    )
+    task_resume.add_argument("--dry-run", action="store_true", help="Preview changes without mutating Task records.")
+    _add_output_format(task_resume)
+    bind_command(
+        task_resume,
+        handler="task_resume",
+        context=ContextKind.PROJECT_WRITE,
+        modes=OutputMode.FINITE,
+        output_kinds=OutputKind.TASK_QUEUE_CONTROL,
+    )
+    task_placement = task_sub.add_parser(
+        "placement",
+        help="Update placement eligibility for unclaimed queued Tasks.",
+    )
+    task_placement_sub = task_placement.add_subparsers(dest="placement_action", required=True)
+    task_placement_set = task_placement_sub.add_parser(
+        "set",
+        help="Retarget unclaimed queued Tasks without changing Task ID, dependencies, or queue rank.",
+    )
+    task_placement_set.add_argument(
+        "targets", nargs="+", metavar="TASK", help="Unclaimed queued Task ID(s) or @queued."
+    )
+    placement_target = task_placement_set.add_mutually_exclusive_group(required=True)
+    placement_target.add_argument(
+        "--group-pool",
+        action="store_true",
+        help="Allow any active Worker in the Task's Group.",
+    )
+    placement_target.add_argument(
+        "--worker",
+        dest="placement_workers",
+        action="append",
+        default=None,
+        metavar="MACHINE",
+        help="Pin or restrict Task placement to MACHINE (repeatable).",
+    )
+    task_placement_set.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview changes without mutating Task records.",
+    )
+    _add_output_format(task_placement_set)
+    bind_command(
+        task_placement_set,
+        handler="task_placement_set",
+        context=ContextKind.PROJECT_WRITE,
+        modes=OutputMode.FINITE,
+        output_kinds=OutputKind.TASK_QUEUE_CONTROL,
     )
     listing = task_sub.add_parser(
         "list",
@@ -1890,6 +1989,16 @@ def _add_admin_parser(commands: argparse._SubParsersAction) -> None:
                 "--enable-task-env-writers",
                 action="store_true",
                 help="Enable task_env_v1 per-Task environment support after bound machines are upgraded.",
+            )
+            action.add_argument(
+                "--enable-ranked-queue",
+                action="store_true",
+                help="Activate ranked-queue-v1 scheduling on the selected Project after verifying all active peers.",
+            )
+            action.add_argument(
+                "--allow-offer-after",
+                action="store_true",
+                help="Allow activating ranked-queue-v1 even when live Tasks carry legacy offer_after > 0.",
             )
         _add_output_format(action)
         bind_command(

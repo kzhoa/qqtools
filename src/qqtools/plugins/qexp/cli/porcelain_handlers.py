@@ -277,6 +277,22 @@ def _watch_queue_loop(
         return CommandOutcome(130)
 
 
+def _project_uses_ranked_grouped_default(control_root: Path) -> bool:
+    """Return True only when the target Project control root already enables or is activating ranked-queue-v1."""
+    from ..runtime.project_format import RANKED_QUEUE_ACTIVATING_FENCE, RANKED_QUEUE_CAPABILITY
+
+    schema_file = shared_paths(control_root)["schema"] / "version.json"
+    if not schema_file.exists():
+        return False
+    try:
+        doc = read_json(schema_file)
+        schema = doc.get("schema") if isinstance(doc, dict) else None
+        caps = schema.get("required_capabilities") if isinstance(schema, dict) else None
+    except (OSError, TypeError, ValueError):
+        return False
+    return isinstance(caps, list) and (RANKED_QUEUE_CAPABILITY in caps or RANKED_QUEUE_ACTIVATING_FENCE in caps)
+
+
 def _registered_project_machines(shared_root: Path) -> list[str]:
     try:
         identity = read_json(shared_root / "project" / "identity.json")["project"]
@@ -484,6 +500,24 @@ def prepare_porcelain_run_request(
         runtime_root = MachineRuntime(None).root
 
     raw_workers = getattr(args, "workers", None)
+    raw_placement_workers = getattr(args, "placement_workers", None)
+    position_intent = "front" if bool(getattr(args, "front", False)) else None
+    deduped_placement_workers: list[str] | None = None
+    if raw_placement_workers is not None:
+        from ..runtime.records import validate_identifier
+
+        seen_w: set[str] = set()
+        deduped_placement_workers = []
+        for raw_w in raw_placement_workers:
+            if not isinstance(raw_w, str) or not raw_w.strip():
+                raise SubmissionInputError("--worker cannot be empty.")
+            try:
+                validated_w = validate_identifier(raw_w.strip(), "worker")
+            except ValueError as exc:
+                raise SubmissionInputError(str(exc)) from exc
+            if validated_w not in seen_w:
+                seen_w.add(validated_w)
+                deduped_placement_workers.append(validated_w)
     raw_env_assignments = list(getattr(args, "env_assignments", None) or ())
     try:
         cli_env_pairs = [parse_cli_env_assignment(raw) for raw in raw_env_assignments]
@@ -505,6 +539,8 @@ def prepare_porcelain_run_request(
         effective_name = args.name if args.name is not None else derive_task_name(command)
         group_name = args.group
         group_source = "cli" if group_name is not None else "none"
+        if group_name is None and raw_workers is not None and deduped_placement_workers is not None:
+            raise SubmissionInputError("--workers and --worker cannot both be passed for ungrouped tasks.")
         if raw_workers is not None:
             workers, workers_declared = _resolve_run_workers(
                 raw_workers,
@@ -534,6 +570,25 @@ def prepare_porcelain_run_request(
             )
         except ValueError as exc:
             raise SubmissionInputError(str(exc)) from exc
+        if deduped_placement_workers is not None:
+            item["placement_mode"] = "machines"
+            item["placement_machines"] = sorted(deduped_placement_workers)
+        # Resolve implicit grouped placement only for ranked-queue-v1 Projects (P0-1 / P0-2):
+        # legacy cursor_v1 Projects must never set or persist default_grouped_placement so
+        # older strict decoders remain L1-compatible and unfinished legacy submissions crossing
+        # activation preserve their original private placement. The runtime submission fence
+        # re-verifies Project model under schema_writer_lock before hashing or persisting.
+        default_grouped_placement = (
+            "group"
+            if (
+                group_name is not None
+                and args.home_machine is None
+                and args.sharing is None
+                and deduped_placement_workers is None
+                and _project_uses_ranked_grouped_default(selection.control_root)
+            )
+            else None
+        )
         specs = (item,)
         command_sources = dict(field_sources)
         if requested_gpus is None:
@@ -572,6 +627,7 @@ def prepare_porcelain_run_request(
         group_source = result.group_source
         workers = result.workers
         workers_declared = result.workers_declared
+        default_grouped_placement = None
         if raw_workers is not None:
             if workers_declared:
                 raise SubmissionInputError("--workers cannot be combined with manifest group.workers.")
@@ -580,6 +636,8 @@ def prepare_porcelain_run_request(
                 shared_root=selection.control_root,
                 group_name=group_name,
             )
+        if deduped_placement_workers is not None:
+            raise SubmissionInputError("--worker cannot be combined with -f/--file manifest submission.")
         specs = result.specs
         field_sources = result.field_sources
         args.manifest_file = (
@@ -605,6 +663,8 @@ def prepare_porcelain_run_request(
         group_existed=(
             (selection.control_root / "groups" / f"{group_name}.json").exists() if group_name is not None else None
         ),
+        position_intent=position_intent,
+        default_grouped_placement=default_grouped_placement,
     )
     args._submission_project = selection.control_root
     args._submission_mode = mode

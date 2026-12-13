@@ -84,7 +84,7 @@ class PendingClaimOffer:
     identity: ValidationIdentity
     binding: ProjectBinding
     candidate: Mapping[str, Any]
-    cursor: Mapping[str, Any]
+    cursor: Mapping[str, Any] | None
     evidence: Mapping[str, Any]
     offer: Mapping[str, Any]
     service_key: ServiceKey
@@ -97,6 +97,8 @@ class SchedulerDispatchDriver:
         self._services = services
         self.observations: dict[ServiceKey, Mapping[str, Any]] = {}
         self.empty_observations: dict[ServiceKey, Mapping[str, Any]] = {}
+        self.repair_needed_observations: dict[ServiceKey, Mapping[str, Any]] = {}
+        self._ranked_continuations: dict[tuple[Any, str, str], dict[str, Any]] = {}
         self.observation_offsets: dict[tuple[str, str], int] = {}
         self.due_offer_policy = DueOfferPolicy(services.max_retained_intents)
         self.ready_index_build_policy = ReadyIndexBuildPolicy(services.max_retained_intents)
@@ -142,6 +144,15 @@ class SchedulerDispatchDriver:
             ),
         )
 
+    def mark_ready_index_compaction_needed(self, identity: ValidationIdentity) -> None:
+        self.ready_index_build_policy.mark_compaction_needed(
+            identity,
+            lambda retained: (
+                (retained, self.ready_index_build_policy.kind, self.ready_index_build_policy.service, "advance")
+                in self._services.service_ledger.backoffs
+            ),
+        )
+
     @staticmethod
     def observation_service_key(identity: ValidationIdentity, lane: str, admission_role: str) -> ServiceKey:
         return (identity, "scheduler_observe", lane, admission_role)
@@ -180,6 +191,8 @@ class SchedulerDispatchDriver:
         *,
         lane: str,
         admission_role: str,
+        free_capacity: int | None = None,
+        group_gpu_usage: Mapping[str, Mapping[str, int]] | None = None,
     ) -> dict[str, Mapping[str, Any]]:
         """Consume matching observations once and start bounded current requests."""
         if lane not in {"gpu", "cpu"}:
@@ -221,6 +234,11 @@ class SchedulerDispatchDriver:
         self.empty_observations = {
             key: evidence
             for key, evidence in self.empty_observations.items()
+            if key[1:] in valid_scheduler_services and (key[1:] != selected_service or key[0] in current_identities)
+        }
+        self.repair_needed_observations = {
+            key: evidence
+            for key, evidence in self.repair_needed_observations.items()
             if key[1:] in valid_scheduler_services and (key[1:] != selected_service or key[0] in current_identities)
         }
 
@@ -284,9 +302,12 @@ class SchedulerDispatchDriver:
                 continue
             self._services.clear_service_failure(service_key)
             evidence = dict(result.evidence)
-            ready_index_inactive = evidence.get("reason") == "ready_index_inactive"
+            ready_index_inactive = evidence.get("reason") in {"ready_index_inactive", "ready_v3_dirty"}
+            witness = evidence.get("witness")
+            compaction_needed = bool(isinstance(witness, Mapping) and witness.get("compaction_needed") is True)
             if ready_index_inactive:
                 self.mark_ready_index_needed(identity)
+                self.ready_index_build_policy.clear_compaction_need(identity)
                 self.observations = {
                     retained_key: retained
                     for retained_key, retained in self.observations.items()
@@ -297,11 +318,21 @@ class SchedulerDispatchDriver:
                     for retained_key, retained in self.empty_observations.items()
                     if retained_key[0] != identity
                 }
+                self._ranked_continuations = {
+                    cont_key: cont_val
+                    for cont_key, cont_val in self._ranked_continuations.items()
+                    if cont_key[0] != identity
+                }
             else:
                 self.ready_index_build_policy.clear_need(identity)
+                self.repair_needed_observations.pop(service_key, None)
+                if compaction_needed:
+                    self.mark_ready_index_compaction_needed(identity)
             if evidence["outcome"] == "candidate":
                 self.scheduler_quiescence.candidate_discovered(identity, binding, working_set)
                 self.empty_observations.pop(service_key, None)
+                self.repair_needed_observations.pop(service_key, None)
+                self._ranked_continuations.pop((identity, lane, admission_role), None)
                 if service_key not in self.observations and retained_candidate_count() >= max_retained:
                     evicted_key = worst_retained_candidate()
                     self.observations.pop(evicted_key)
@@ -312,18 +343,31 @@ class SchedulerDispatchDriver:
                 observations[binding.project_id] = copy_json_data(evidence)
             else:
                 self.observations.pop(service_key, None)
-                if (
-                    not ready_index_inactive
-                    and service_key not in self.empty_observations
-                    and len(self.empty_observations) >= max_retained
-                ):
-                    evicted_key = next(iter(self.empty_observations))
-                    self.empty_observations.pop(evicted_key)
-                    evicted_binding = current_bindings.get(evicted_key[0])
-                    if evicted_binding is not None:
-                        observations.pop(evicted_binding.project_id, None)
-                if not ready_index_inactive:
+                if ready_index_inactive:
+                    if (
+                        service_key not in self.repair_needed_observations
+                        and len(self.repair_needed_observations) >= max_retained
+                    ):
+                        evicted_key = next(iter(self.repair_needed_observations))
+                        self.repair_needed_observations.pop(evicted_key)
+                        evicted_binding = current_bindings.get(evicted_key[0])
+                        if evicted_binding is not None:
+                            observations.pop(evicted_binding.project_id, None)
+                    self.repair_needed_observations[service_key] = copy_json_data(evidence)
+                else:
+                    if service_key not in self.empty_observations and len(self.empty_observations) >= max_retained:
+                        evicted_key = next(iter(self.empty_observations))
+                        self.empty_observations.pop(evicted_key)
+                        evicted_binding = current_bindings.get(evicted_key[0])
+                        if evicted_binding is not None:
+                            observations.pop(evicted_binding.project_id, None)
                     self.empty_observations[service_key] = copy_json_data(evidence)
+                if (
+                    observations.get(binding.project_id, {}).get("outcome") != "none"
+                    and sum(1 for item in observations.values() if item.get("outcome") == "none") >= max_retained
+                ):
+                    oldest_empty_pid = next(pid for pid, item in observations.items() if item.get("outcome") == "none")
+                    observations.pop(oldest_empty_pid, None)
                 observations[binding.project_id] = copy_json_data(evidence)
 
         can_start = self._services.can_start(executor_status)
@@ -334,6 +378,12 @@ class SchedulerDispatchDriver:
             offset %= len(ordered_bindings)
             ordered_bindings = ordered_bindings[offset:] + ordered_bindings[:offset]
             self.observation_offsets[offset_key] = (offset + 1) % len(ordered_bindings)
+        resolved_group_usage: Mapping[str, Mapping[str, int]] = group_gpu_usage or {}
+        if group_gpu_usage is None and lane == "gpu" and can_start and ordered_bindings:
+            try:
+                _, resolved_group_usage = self.primary_capacity_snapshot()
+            except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+                resolved_group_usage = {}
         retained_candidates = retained_candidate_count()
         rotated_full_window = False
         for identity, binding in ordered_bindings:
@@ -357,6 +407,7 @@ class SchedulerDispatchDriver:
                 retained_candidates -= 1
                 rotated_full_window = True
             cursor_namespace = f"scheduler-{binding.project_id}-{admission_role}-{lane}"
+            project_group_usage = resolved_group_usage.get(binding.project_id) if lane == "gpu" else None
             self._services.offer_new_request(
                 identity,
                 "scheduler_observe",
@@ -369,6 +420,8 @@ class SchedulerDispatchDriver:
                     admission_role,
                     cursor_namespace,
                     service_key,
+                    free_capacity,
+                    project_group_usage,
                 ),
                 lane,
                 admission_role,
@@ -387,9 +440,40 @@ class SchedulerDispatchDriver:
         admission_role: str,
         cursor_namespace: str,
         service_key: ServiceKey,
+        free_capacity: int | None = None,
+        group_gpu_usage: Mapping[str, int] | None = None,
     ) -> None:
         if self.scheduler_is_quiescent(binding, registry_revision):
             return
+        ranked_continuations = getattr(self, "_ranked_continuations", None)
+        cont_key = (
+            (identity, lane, admission_role)
+            if (
+                identity := self._services.binding_identity(
+                    binding, registry_revision, self._services.observed_executor_epoch
+                )
+            )
+            is not None
+            else None
+        )
+        ranked_cont = (
+            ranked_continuations.get(cont_key)
+            if cont_key is not None and isinstance(ranked_continuations, dict)
+            else None
+        )
+        if isinstance(ranked_cont, dict):
+            from ....runtime.ready_v3 import compute_group_usage_digest
+
+            prev_free = ranked_cont.get("free_capacity")
+            prev_udig = ranked_cont.get("group_usage_digest")
+            cur_udig = compute_group_usage_digest(group_gpu_usage)
+            if (
+                (ranked_cont.get("binding_generation") not in {None, binding.registration_generation})
+                or (prev_free is not None and free_capacity is not None and free_capacity > int(prev_free))
+                or (prev_udig is not None and prev_udig != cur_udig)
+            ):
+                ranked_continuations.pop(cont_key, None)
+                ranked_cont = None
         try:
             request = self._services.executor.prepare_scheduler_observe(
                 binding,
@@ -397,6 +481,9 @@ class SchedulerDispatchDriver:
                 lane=lane,
                 admission_role=admission_role,
                 cursor_namespace=cursor_namespace,
+                free_capacity=free_capacity,
+                group_gpu_usage=group_gpu_usage,
+                ranked_continuation=ranked_cont,
             )
         except (OSError, RuntimeError, ValueError):
             self._services.record_service_failure(service_key)
@@ -461,16 +548,53 @@ class SchedulerDispatchDriver:
             for key, evidence in self.empty_observations.items()
             if key[0] in current_identities and key[1:] in valid_scheduler_services
         }
+        self.repair_needed_observations = {
+            key: evidence
+            for key, evidence in self.repair_needed_observations.items()
+            if key[0] in current_identities and key[1:] in valid_scheduler_services
+        }
 
+        repair_reasons = {"ready_index_inactive", "ready_v3_dirty"}
+        consumed_repair_keys: list[tuple[ValidationIdentity, ServiceKey]] = []
         for project_id, evidence in observations.items():
             current = bindings_by_project.get(project_id)
             if current is None:
                 raise ValueError("cursor observation does not belong to a current validated binding.")
             identity, _binding = current
             observation_key = self.observation_service_key(identity, lane, admission_role)
-            provenance = self.empty_observations.get(observation_key)
-            if provenance is None or dict(provenance) != dict(evidence):
-                raise ValueError("cursor observation was not produced for this binding and scheduler service.")
+            if evidence.get("reason") in repair_reasons:
+                provenance = self.repair_needed_observations.get(observation_key)
+                if provenance is None:
+                    provenance = self.empty_observations.get(observation_key)
+                if provenance is None or dict(provenance) != dict(evidence):
+                    raise ValueError("cursor observation was not produced for this binding and scheduler service.")
+                consumed_repair_keys.append((identity, observation_key))
+            else:
+                provenance = self.empty_observations.get(observation_key)
+                if provenance is None or dict(provenance) != dict(evidence):
+                    raise ValueError("cursor observation was not produced for this binding and scheduler service.")
+
+        for identity, observation_key in consumed_repair_keys:
+            self.repair_needed_observations.pop(observation_key, None)
+            self.empty_observations.pop(observation_key, None)
+            self._ranked_continuations.pop((identity, lane, admission_role), None)
+
+        # Partition ranked_queue_v1 vs cursor_v1 empty observations per-project so
+        # mixed-Project machines work seamlessly and ranked empty observations clear
+        # self.empty_observations without entering legacy ready/cursors/ commits.
+        self._ranked_continuations = {
+            key: value for key, value in self._ranked_continuations.items() if key[0] in current_identities
+        }
+        for identity, binding in current_bindings.items():
+            observation_key = self.observation_service_key(identity, lane, admission_role)
+            ev = self.empty_observations.get(observation_key)
+            if isinstance(ev, Mapping) and ev.get("scheduling_model") == "ranked_queue_v1":
+                cont_key = (identity, lane, admission_role)
+                if ev.get("reason") == "slice_exhausted" and isinstance(ev.get("continuation"), Mapping):
+                    self._ranked_continuations[cont_key] = dict(ev["continuation"])
+                else:
+                    self._ranked_continuations.pop(cont_key, None)
+                self.empty_observations.pop(observation_key, None)
 
         pending_observations = {
             binding.project_id: evidence
@@ -925,6 +1049,46 @@ class SchedulerDispatchDriver:
 
     @staticmethod
     def _proof_from_witness(lane: str, witness: Mapping[str, Any]) -> PrimaryEmptinessProof | None:
+        raw_usage = witness.get("limit_blocked_group_usage") or {}
+        if not isinstance(raw_usage, Mapping):
+            return None
+        usage_items = tuple(sorted((str(k), int(v)) for k, v in raw_usage.items()))
+        if witness.get("scheduling_model") == "ranked_queue_v1":
+            idx_rev = witness.get("index_revision")
+            reb_gen = witness.get("rebuild_generation")
+            own_rev = witness.get("owners_revision")
+            own_dig = witness.get("owners_digest")
+            grp_dig = witness.get("groups_digest")
+            if (
+                type(idx_rev) is not int
+                or idx_rev < 0
+                or type(reb_gen) is not int
+                or reb_gen < 0
+                or type(own_rev) is not int
+                or own_rev < 0
+                or not isinstance(own_dig, str)
+                or not isinstance(grp_dig, str)
+            ):
+                return None
+            return PrimaryEmptinessProof(
+                lane=lane,
+                activation_epoch=witness.get("activation_epoch"),
+                activation_sequence=witness.get("activation_sequence"),
+                shared_revision=0,
+                home_revision=0,
+                min_aggregation_needed=witness.get("min_aggregation_needed"),
+                min_exceeded_visible_needed=witness.get("min_exceeded_visible_needed"),
+                limit_blocked_group_usage=usage_items,
+                earliest_offer_deadline_utc=witness.get("earliest_offer_deadline_utc"),
+                scheduling_model="ranked_queue_v1",
+                ranked_witness=(
+                    ("index_revision", idx_rev),
+                    ("rebuild_generation", reb_gen),
+                    ("owners_revision", own_rev),
+                    ("owners_digest", own_dig),
+                    ("groups_digest", grp_dig),
+                ),
+            )
         revisions = witness.get("primary_lane_revisions")
         if not isinstance(revisions, Mapping):
             return None
@@ -932,10 +1096,6 @@ class SchedulerDispatchDriver:
         home_rev = revisions.get("home")
         if type(shared_rev) is not int or shared_rev < 0 or type(home_rev) is not int or home_rev < 0:
             return None
-        raw_usage = witness.get("limit_blocked_group_usage") or {}
-        if not isinstance(raw_usage, Mapping):
-            return None
-        usage_items = tuple(sorted((str(k), int(v)) for k, v in raw_usage.items()))
         return PrimaryEmptinessProof(
             lane=lane,
             activation_epoch=witness.get("activation_epoch"),
@@ -1152,18 +1312,38 @@ class SchedulerDispatchDriver:
                 self.borrow_grants[lane] = grant
                 return grant
             if not verify_in_flight and self._services.service_retry_is_due(verify_key):
-                targets = [
-                    {
-                        "project_id": binding.project_id,
-                        "shared_root": str(binding.shared_root),
-                        "machine_name": binding.machine_name,
-                        "activation_epoch": valid_proofs[identity].activation_epoch,
-                        "activation_sequence": valid_proofs[identity].activation_sequence,
-                        "shared_revision": valid_proofs[identity].shared_revision,
-                        "home_revision": valid_proofs[identity].home_revision,
-                    }
-                    for identity, binding in sorted(current.items(), key=lambda item: item[1].project_id)
-                ]
+                targets = []
+                for identity, binding in sorted(current.items(), key=lambda item: item[1].project_id):
+                    proof = valid_proofs[identity]
+                    if proof.scheduling_model == "ranked_queue_v1" and proof.ranked_witness is not None:
+                        rw = dict(proof.ranked_witness)
+                        targets.append(
+                            {
+                                "scheduling_model": "ranked_queue_v1",
+                                "project_id": binding.project_id,
+                                "shared_root": str(binding.shared_root),
+                                "machine_name": binding.machine_name,
+                                "index_revision": rw["index_revision"],
+                                "rebuild_generation": rw["rebuild_generation"],
+                                "owners_revision": rw["owners_revision"],
+                                "owners_digest": rw["owners_digest"],
+                                "groups_digest": rw["groups_digest"],
+                                "activation_epoch": proof.activation_epoch,
+                                "activation_sequence": proof.activation_sequence,
+                            }
+                        )
+                    else:
+                        targets.append(
+                            {
+                                "project_id": binding.project_id,
+                                "shared_root": str(binding.shared_root),
+                                "machine_name": binding.machine_name,
+                                "activation_epoch": proof.activation_epoch,
+                                "activation_sequence": proof.activation_sequence,
+                                "shared_revision": proof.shared_revision,
+                                "home_revision": proof.home_revision,
+                            }
+                        )
                 self._services.offer_new_request(
                     anchor_identity,
                     "scheduler_verify_primary_emptiness",
@@ -1376,35 +1556,64 @@ class SchedulerDispatchDriver:
         for project_id, evidence in observations.items():
             if not isinstance(project_id, str) or not project_id or not isinstance(evidence, Mapping):
                 raise ValueError("observations must map project IDs to evidence objects.")
-            if set(evidence) != {"outcome", "reason", "source_revisions", "candidate", "cursor"}:
-                raise ValueError("scheduler observation evidence has missing or unknown fields.")
-            if not isinstance(evidence["reason"], str) or evidence["reason"] not in {
-                "candidate_ready",
-                "no_candidate",
-                "ready_index_inactive",
-                "candidate_unresolved",
-                "dependency_not_ready",
-                "placement_rejected",
-                "admission_role_mismatch",
-                "borrow_admission_unavailable",
-                "slice_exhausted",
-            }:
-                raise ValueError("scheduler observation reason is invalid.")
-            if not isinstance(evidence["source_revisions"], Mapping):
-                raise ValueError("scheduler observation source_revisions must be a mapping.")
-            cursor = evidence["cursor"]
-            if not isinstance(cursor, Mapping) or cursor.get("namespace") != (
-                f"scheduler-{project_id}-{admission_role}-{lane}"
-            ):
-                raise ValueError("scheduler observation cursor does not match its project, role, and lane.")
-            if set(cursor) != {"namespace", "routes"} or not isinstance(cursor["routes"], Mapping):
-                raise ValueError("scheduler observation cursor is malformed.")
-            if set(cursor["routes"]) != {"home", "shared"}:
-                raise ValueError("scheduler observation cursor routes are malformed.")
-            for scope, route in cursor["routes"].items():
-                if not isinstance(route, Mapping) or set(route) != {"observed", "next"}:
-                    raise ValueError("scheduler observation cursor route is malformed.")
-                validate_ready_cursor_transition(route["observed"], route["next"], f"cursor.routes.{scope}")
+            is_ranked_obs = evidence.get("scheduling_model") == "ranked_queue_v1"
+            if is_ranked_obs:
+                ranked_obs_keys = {
+                    "scheduling_model",
+                    "outcome",
+                    "reason",
+                    "source_revisions",
+                    "candidate",
+                    "cursor",
+                    "continuation",
+                    "witness",
+                }
+                if set(evidence) != ranked_obs_keys:
+                    raise ValueError("ranked scheduler observation evidence has missing or unknown fields.")
+                if not isinstance(evidence["reason"], str) or evidence["reason"] not in {
+                    "candidate_ready",
+                    "no_candidate",
+                    "ready_v3_dirty",
+                    "ready_index_inactive",
+                    "no_free_capacity",
+                    "candidate_unresolved",
+                    "slice_exhausted",
+                }:
+                    raise ValueError("scheduler observation reason is invalid.")
+                if not isinstance(evidence["source_revisions"], Mapping):
+                    raise ValueError("scheduler observation source_revisions must be a mapping.")
+                if evidence["cursor"] is not None:
+                    raise ValueError("ranked scheduler observation cursor must be null.")
+            else:
+                if set(evidence) != {"outcome", "reason", "source_revisions", "candidate", "cursor"}:
+                    raise ValueError("scheduler observation evidence has missing or unknown fields.")
+                if not isinstance(evidence["reason"], str) or evidence["reason"] not in {
+                    "candidate_ready",
+                    "no_candidate",
+                    "ready_index_inactive",
+                    "candidate_unresolved",
+                    "dependency_not_ready",
+                    "placement_rejected",
+                    "admission_role_mismatch",
+                    "borrow_admission_unavailable",
+                    "slice_exhausted",
+                }:
+                    raise ValueError("scheduler observation reason is invalid.")
+                if not isinstance(evidence["source_revisions"], Mapping):
+                    raise ValueError("scheduler observation source_revisions must be a mapping.")
+                cursor = evidence["cursor"]
+                if not isinstance(cursor, Mapping) or cursor.get("namespace") != (
+                    f"scheduler-{project_id}-{admission_role}-{lane}"
+                ):
+                    raise ValueError("scheduler observation cursor does not match its project, role, and lane.")
+                if set(cursor) != {"namespace", "routes"} or not isinstance(cursor["routes"], Mapping):
+                    raise ValueError("scheduler observation cursor is malformed.")
+                if set(cursor["routes"]) != {"home", "shared"}:
+                    raise ValueError("scheduler observation cursor routes are malformed.")
+                for scope, route in cursor["routes"].items():
+                    if not isinstance(route, Mapping) or set(route) != {"observed", "next"}:
+                        raise ValueError("scheduler observation cursor route is malformed.")
+                    validate_ready_cursor_transition(route["observed"], route["next"], f"cursor.routes.{scope}")
             if not isinstance(evidence["outcome"], str) or evidence["outcome"] not in {"candidate", "none"}:
                 raise ValueError("scheduler observation outcome is invalid.")
             candidate = evidence["candidate"]
@@ -1414,35 +1623,41 @@ class SchedulerDispatchDriver:
                     raise ValueError("observations exceed the per-pass candidate limit.")
                 if not isinstance(candidate, Mapping):
                     raise ValueError("candidate observation must contain a candidate object.")
-                candidate_fields = {
-                    "task_id",
-                    "task_revision",
-                    "ready_identity",
-                    "ready_generation",
-                    "ready_scope",
-                    "ready_revision",
-                    "catalog_revision",
-                    "catalog_page",
-                    "partition",
-                    "marker_name",
-                    "home_machine",
-                    "attempt_number",
-                    "attempt_id",
-                    "fencing_token",
-                    "lane",
-                    "requested_gpus",
-                    "requested_cpus",
-                    "admission_role",
-                    "group_name",
-                    "group_revision",
-                    "group_dispatch_epoch",
-                    "group_worker_set_epoch",
-                    "worker_state_epoch",
-                    "worker_scheduling_role",
-                    "gpu_limit_gpus",
-                }
-                if set(candidate) != candidate_fields:
-                    raise ValueError("scheduler candidate has missing or unknown fields.")
+                if is_ranked_obs:
+                    if candidate.get("scheduling_model") != "ranked_queue_v1":
+                        raise ValueError(
+                            "ranked observation candidate must declare scheduling_model='ranked_queue_v1'."
+                        )
+                else:
+                    candidate_fields = {
+                        "task_id",
+                        "task_revision",
+                        "ready_identity",
+                        "ready_generation",
+                        "ready_scope",
+                        "ready_revision",
+                        "catalog_revision",
+                        "catalog_page",
+                        "partition",
+                        "marker_name",
+                        "home_machine",
+                        "attempt_number",
+                        "attempt_id",
+                        "fencing_token",
+                        "lane",
+                        "requested_gpus",
+                        "requested_cpus",
+                        "admission_role",
+                        "group_name",
+                        "group_revision",
+                        "group_dispatch_epoch",
+                        "group_worker_set_epoch",
+                        "worker_state_epoch",
+                        "worker_scheduling_role",
+                        "gpu_limit_gpus",
+                    }
+                    if set(candidate) != candidate_fields:
+                        raise ValueError("scheduler candidate has missing or unknown fields.")
                 if candidate.get("lane") != lane or candidate.get("admission_role") != admission_role:
                     raise ValueError("candidate lane and admission role must match the claim request.")
                 if type(candidate.get("requested_gpus")) is not int or type(candidate.get("requested_cpus")) is not int:
@@ -1459,20 +1674,21 @@ class SchedulerDispatchDriver:
                     raise ValueError("candidate attempt_number must be positive.")
                 if type(candidate.get("fencing_token")) is not int or candidate["fencing_token"] < 1:
                     raise ValueError("candidate fencing_token must be positive.")
-                ready_scope = candidate.get("ready_scope")
-                if not isinstance(ready_scope, str) or ready_scope not in {"home", "shared"}:
-                    raise ValueError("candidate ready_scope is invalid.")
-                route = cursor["routes"].get(ready_scope)
-                if not isinstance(route, Mapping):
-                    raise ValueError("candidate ready_scope is invalid.")
-                next_position = route["next"]
-                if (
-                    next_position["catalog_page"] != candidate.get("catalog_page")
-                    or next_position["partition"] != candidate.get("partition")
-                    or next_position["after_name"] != candidate.get("marker_name")
-                    or next_position["revision"] <= route["observed"]["revision"]
-                ):
-                    raise ValueError("candidate does not match the observed cursor advance.")
+                if not is_ranked_obs:
+                    ready_scope = candidate.get("ready_scope")
+                    if not isinstance(ready_scope, str) or ready_scope not in {"home", "shared"}:
+                        raise ValueError("candidate ready_scope is invalid.")
+                    route = cursor["routes"].get(ready_scope)
+                    if not isinstance(route, Mapping):
+                        raise ValueError("candidate ready_scope is invalid.")
+                    next_position = route["next"]
+                    if (
+                        next_position["catalog_page"] != candidate.get("catalog_page")
+                        or next_position["partition"] != candidate.get("partition")
+                        or next_position["after_name"] != candidate.get("marker_name")
+                        or next_position["revision"] <= route["observed"]["revision"]
+                    ):
+                        raise ValueError("candidate does not match the observed cursor advance.")
                 if evidence["reason"] != "candidate_ready":
                     raise ValueError("candidate observation must use candidate_ready reason.")
             elif candidate is not None:
@@ -1535,11 +1751,16 @@ class SchedulerDispatchDriver:
             binding = current_bindings.get(identity)
             expected_namespace = f"scheduler-{request.project_id}-{admission_role}-{lane}"
             candidate = parameters["candidate"]
-            if (
-                parameters["cursor"]["namespace"] != expected_namespace
-                or candidate["lane"] != lane
-                or candidate["admission_role"] != admission_role
-            ):
+            is_ranked_candidate = candidate.get("scheduling_model") == "ranked_queue_v1"
+            cursor_matches = (
+                parameters["cursor"] is None
+                if is_ranked_candidate
+                else (
+                    isinstance(parameters["cursor"], Mapping)
+                    and parameters["cursor"].get("namespace") == expected_namespace
+                )
+            )
+            if not cursor_matches or candidate["lane"] != lane or candidate["admission_role"] != admission_role:
                 continue
             processed_projects.add(request.project_id)
             service_key = self.claim_service_key(identity, lane, admission_role)
@@ -1708,7 +1929,7 @@ class SchedulerDispatchDriver:
         identity: ValidationIdentity,
         binding: ProjectBinding,
         candidate: Mapping[str, Any],
-        cursor: Mapping[str, Any],
+        cursor: Mapping[str, Any] | None,
         evidence: Mapping[str, Any],
         lane: str,
         admission_role: str,
@@ -1800,11 +2021,11 @@ class SchedulerDispatchDriver:
                 "gpu_ids": selected_gpu_ids,
                 "cpu_slots": cpu_slots,
                 "group_name": candidate["group_name"],
-                "group_dispatch_epoch": candidate["group_dispatch_epoch"],
-                "group_worker_set_epoch": candidate["group_worker_set_epoch"],
-                "worker_state_epoch": candidate["worker_state_epoch"],
-                "worker_scheduling_role": candidate["worker_scheduling_role"],
-                "gpu_limit_gpus": candidate["gpu_limit_gpus"],
+                "group_dispatch_epoch": candidate.get("group_dispatch_epoch"),
+                "group_worker_set_epoch": candidate.get("group_worker_set_epoch"),
+                "worker_state_epoch": candidate.get("worker_state_epoch"),
+                "worker_scheduling_role": candidate.get("worker_scheduling_role"),
+                "gpu_limit_gpus": candidate.get("gpu_limit_gpus"),
                 "admitted_as_borrow": reservation_record.get("admission", {}).get("admitted_as_borrow", False),
             }
             if defer_request:
@@ -2031,9 +2252,9 @@ class SchedulerDispatchDriver:
                 machine_name=binding.machine_name,
                 group_name=candidate["group_name"],
                 admitted_as_borrow=candidate["admission_role"] == "borrow",
-                worker_scheduling_role=candidate["worker_scheduling_role"],
-                group_worker_set_epoch=candidate["group_worker_set_epoch"],
-                worker_state_epoch=candidate["worker_state_epoch"],
+                worker_scheduling_role=candidate.get("worker_scheduling_role"),
+                group_worker_set_epoch=candidate.get("group_worker_set_epoch"),
+                worker_state_epoch=candidate.get("worker_state_epoch"),
                 **owner,
             )
         if candidate["group_name"] is not None:
@@ -2814,6 +3035,41 @@ class SchedulerDispatchDriver:
     ) -> None:
         if not isinstance(project_id, str) or not project_id or not isinstance(evidence, Mapping):
             raise ValueError("empty scheduler observations must map nonempty project IDs to evidence objects.")
+        if evidence.get("scheduling_model") == "ranked_queue_v1":
+            ranked_keys = {
+                "scheduling_model",
+                "outcome",
+                "reason",
+                "source_revisions",
+                "candidate",
+                "cursor",
+                "continuation",
+                "witness",
+            }
+            if set(evidence) != ranked_keys:
+                raise ValueError("ranked empty scheduler observation has missing or unknown fields.")
+            if evidence["outcome"] != "none" or evidence["candidate"] is not None:
+                raise ValueError("cursor commits require an empty scheduler observation.")
+            if evidence["reason"] not in {
+                "no_candidate",
+                "ready_v3_dirty",
+                "ready_index_inactive",
+                "no_free_capacity",
+                "candidate_unresolved",
+                "slice_exhausted",
+            }:
+                raise ValueError("ranked empty scheduler observation reason is invalid.")
+            source_revisions = evidence["source_revisions"]
+            if (
+                not isinstance(source_revisions, Mapping)
+                or set(source_revisions) != {"ready_v3_index"}
+                or type(source_revisions["ready_v3_index"]) is not int
+                or source_revisions["ready_v3_index"] < 0
+            ):
+                raise ValueError("ranked empty scheduler observation ready_v3_index revision is invalid.")
+            if evidence["cursor"] is not None:
+                raise ValueError("ranked empty scheduler observation cursor must be null.")
+            return
         if set(evidence) != {"outcome", "reason", "source_revisions", "candidate", "cursor"}:
             raise ValueError("empty scheduler observation has missing or unknown fields.")
         if evidence["outcome"] != "none" or evidence["candidate"] is not None:

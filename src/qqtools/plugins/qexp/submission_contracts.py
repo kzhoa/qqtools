@@ -95,6 +95,8 @@ class SubmissionRequest:
     quiet: bool = False
     field_sources: tuple[Mapping[str, str], ...] = ()
     group_existed: bool | None = None
+    position_intent: str | None = None
+    default_grouped_placement: str | None = None
 
     def __post_init__(self) -> None:
         if self.mode not in {"command", "file"}:
@@ -114,6 +116,10 @@ class SubmissionRequest:
             raise ValueError("--quiet cannot be combined with --dry-run.")
         if self.group_source not in {"cli", "manifest", "inherited", "none", None}:
             raise ValueError(f"invalid submission group source {self.group_source!r}.")
+        if self.position_intent not in {None, "front", "back"}:
+            raise ValueError(f"invalid submission position intent {self.position_intent!r}.")
+        if self.default_grouped_placement not in {None, "group"}:
+            raise ValueError(f"invalid default_grouped_placement {self.default_grouped_placement!r}.")
         if len(self.field_sources) == 0:
             object.__setattr__(self, "field_sources", tuple({} for _ in self.specs))
         else:

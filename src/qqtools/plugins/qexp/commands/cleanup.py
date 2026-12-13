@@ -88,7 +88,11 @@ def _clean_blockers(cfg: RootConfig, task: TaskRecord, *, reservation_runtime_ro
 
 
 def _cleanup_required_machines(cfg: RootConfig, task: TaskRecord) -> list[str]:
-    machines = {cfg.machine_name, task.placement_policy["home_machine"]}
+    machines = {cfg.machine_name}
+    if task.is_ranked_queue and task.placement is not None:
+        machines.update(task.placement.get("machines") or [])
+    elif task.placement_policy is not None:
+        machines.add(task.placement_policy["home_machine"])
     attempts_dir = shared_paths(cfg.shared_root)["attempts"] / task.task_id
     for path in iter_json(attempts_dir):
         machines.add(AttemptRecord.from_dict(read_json(path)).machine_name)

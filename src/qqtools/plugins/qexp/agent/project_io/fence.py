@@ -310,11 +310,32 @@ def validate_binding(
         if request.operation_kind == "scheduler_verify_primary_emptiness"
         else request.parameters["machine_name"]
     )
-    cfg = load_root_config(shared_root, machine_name)
+    is_activating_upgrade = False
+    if request.operation_kind == "upgrade_service":
+        from ...config_types import RootConfig as _RootConfig
+        from ...runtime.project_format import is_ranked_queue_activating
+
+        probe_cfg = _RootConfig(
+            project_root=shared_root.parent,
+            shared_root=shared_root,
+            machine_name=machine_name,
+            runtime_root=runtime_root,
+        )
+        is_activating_upgrade = is_ranked_queue_activating(probe_cfg)
+    cfg = load_root_config(
+        shared_root,
+        machine_name,
+        require_initialized=False,
+        allow_activating_fence=is_activating_upgrade,
+    )
     if request.operation_kind == "activation_consumer_retire" and cfg.shared_root != shared_root:
         raise ValueError("Project shared root was redirected before activation consumer retirement.")
     # Claim replay reads existing evidence before enforcing log admission for a new claim.
-    validate_root_contract(cfg, check_attempt_logs=request.operation_kind != "scheduler_claim")
+    validate_root_contract(
+        cfg,
+        check_attempt_logs=request.operation_kind != "scheduler_claim",
+        allow_activating_fence=is_activating_upgrade,
+    )
     project_identity = read_json_limited(
         shared_paths(shared_root)["project"] / "identity.json",
         max_bytes=PROJECT_IO_MAX_RECORD_BYTES,

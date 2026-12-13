@@ -24,6 +24,8 @@ class PrimaryEmptinessProof:
     min_exceeded_visible_needed: int | None
     limit_blocked_group_usage: tuple[tuple[str, int], ...]
     earliest_offer_deadline_utc: str | None
+    scheduling_model: str = "cursor_v1"
+    ranked_witness: tuple[tuple[str, object], ...] | None = None
 
     def is_locally_valid(
         self,

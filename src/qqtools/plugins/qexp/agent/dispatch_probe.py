@@ -70,6 +70,7 @@ class PrimaryProbeRoute:
     recheck: DependencyRecheck | None = None
     min_exceeded_visible_needed: int | None = None
     limit_blocked_group_usage: tuple[tuple[str, int], ...] = ()
+    min_aggregation_needed: int | None = None
 
     def __post_init__(self) -> None:
         if self.revision is not None and (not isinstance(self.revision, int) or self.revision < 0):
@@ -147,6 +148,7 @@ class PrimaryProbeSession:
                 ),
                 route.min_exceeded_visible_needed,
                 route.limit_blocked_group_usage,
+                route.min_aggregation_needed,
             )
             return key
         return None
@@ -166,10 +168,12 @@ class PrimaryProbeSession:
             recheck = None
             min_exceeded = None
             limit_usage: tuple[tuple[str, int], ...] = ()
+            min_agg = None
         else:
             recheck = current.recheck
             min_exceeded = current.min_exceeded_visible_needed
             limit_usage = current.limit_blocked_group_usage
+            min_agg = current.min_aggregation_needed
         self._routes[key] = PrimaryProbeRoute(
             decision.state.cursor,
             decision.state.revision,
@@ -177,6 +181,7 @@ class PrimaryProbeSession:
             recheck,
             min_exceeded,
             limit_usage,
+            min_agg,
         )
         state = self._lane_for_key(key)
         if decision.should_scan:
@@ -200,6 +205,7 @@ class PrimaryProbeSession:
                 ),
                 current.min_exceeded_visible_needed,
                 current.limit_blocked_group_usage,
+                current.min_aggregation_needed,
             )
             return
         self._routes[key] = PrimaryProbeRoute(
@@ -209,6 +215,7 @@ class PrimaryProbeSession:
             current.recheck,
             current.min_exceeded_visible_needed,
             current.limit_blocked_group_usage,
+            current.min_aggregation_needed,
         )
         self._lane_for_key(key).pending.add(key)
 
@@ -218,12 +225,16 @@ class PrimaryProbeSession:
         *,
         exceeded_visible: int | None = None,
         limit_blocked_group: tuple[str, int] | None = None,
+        aggregation_needed: int | None = None,
     ) -> None:
         """Accumulate witness minima for skipped primary candidates on one route."""
         current = self.route(key)
         min_exceeded = current.min_exceeded_visible_needed
         if exceeded_visible is not None and (min_exceeded is None or exceeded_visible < min_exceeded):
             min_exceeded = exceeded_visible
+        min_agg = current.min_aggregation_needed
+        if aggregation_needed is not None and (min_agg is None or aggregation_needed < min_agg):
+            min_agg = aggregation_needed
         usage = dict(current.limit_blocked_group_usage)
         if limit_blocked_group is not None:
             group_name, used_gpus = limit_blocked_group
@@ -237,11 +248,13 @@ class PrimaryProbeSession:
             current.recheck,
             min_exceeded,
             tuple(sorted(usage.items())),
+            min_agg,
         )
 
     def aggregated_witness(self, keys: Iterable[RouteKey]) -> dict[str, object]:
         """Aggregate persisted route-level emptiness witnesses across participating routes."""
         min_exceeded: int | None = None
+        min_agg: int | None = None
         limit_usage: dict[str, int] = {}
         for key in keys:
             route = self.route(key)
@@ -249,12 +262,14 @@ class PrimaryProbeSession:
                 min_exceeded is None or route.min_exceeded_visible_needed < min_exceeded
             ):
                 min_exceeded = route.min_exceeded_visible_needed
+            if route.min_aggregation_needed is not None and (min_agg is None or route.min_aggregation_needed < min_agg):
+                min_agg = route.min_aggregation_needed
             for group_name, used_gpus in route.limit_blocked_group_usage:
                 prev = limit_usage.get(group_name)
                 if prev is None or used_gpus < prev:
                     limit_usage[group_name] = used_gpus
         return {
-            "min_aggregation_needed": None,
+            "min_aggregation_needed": min_agg,
             "min_exceeded_visible_needed": min_exceeded,
             "limit_blocked_group_usage": limit_usage,
         }
@@ -269,6 +284,7 @@ class PrimaryProbeSession:
             None,
             current.min_exceeded_visible_needed,
             current.limit_blocked_group_usage,
+            current.min_aggregation_needed,
         )
         self._lane_for_key(key).pending.add(key)
 
@@ -292,6 +308,7 @@ class PrimaryProbeSession:
             recheck,
             current.min_exceeded_visible_needed,
             current.limit_blocked_group_usage,
+            current.min_aggregation_needed,
         )
 
     def finish_route(self, key: RouteKey, observed_revision: int) -> PrimaryProbeRouteDecision:
@@ -304,6 +321,7 @@ class PrimaryProbeSession:
         recheck = None if decision.has_index_changed else current.recheck
         min_exceeded = None if decision.has_index_changed else current.min_exceeded_visible_needed
         limit_usage = () if decision.has_index_changed else current.limit_blocked_group_usage
+        min_agg = None if decision.has_index_changed else current.min_aggregation_needed
         self._routes[key] = PrimaryProbeRoute(
             decision.state.cursor,
             decision.state.revision,
@@ -311,6 +329,7 @@ class PrimaryProbeSession:
             recheck,
             min_exceeded,
             limit_usage,
+            min_agg,
         )
         state = self._lane_for_key(key)
         if decision.state.is_complete:
@@ -337,6 +356,7 @@ class PrimaryProbeSession:
             recheck,
             current.min_exceeded_visible_needed,
             current.limit_blocked_group_usage,
+            current.min_aggregation_needed,
         )
         self._lane_for_key(key).pending.discard(key)
 

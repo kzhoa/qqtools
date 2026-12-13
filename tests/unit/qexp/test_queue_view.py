@@ -486,7 +486,20 @@ def test_stale_machine_budget_exhaustion_unsupported_model_and_group_blockers(tm
         assert partial_view["completeness"] == "partial"
         assert partial_view["observation_budget"]["exhausted_reason"] == expected_reason
 
-    # 4. Unknown scheduling_model returns completeness == "unsupported" and summary == None
+    # 4. Unknown scheduling_model (including ranked-queue-v1 capability in schema/version.json)
+    # returns completeness == "unsupported" and summary == None rather than fabricating cursor_v1 counts.
+    schema_file = cfg.shared_root / "schema" / "version.json"
+    orig_schema = json.loads(schema_file.read_text(encoding="utf-8"))
+    ranked_schema = json.loads(json.dumps(orig_schema))
+    ranked_schema["schema"]["required_capabilities"] = ["task-events-v1", "ranked-queue-v1"]
+    atomic_replace(schema_file, ranked_schema)
+    ranked_unsup = build_queue_view(cfg, now=now_dt)
+    assert ranked_unsup["completeness"] == "unsupported"
+    assert ranked_unsup["summary"] is None
+    assert ranked_unsup["scheduling_model"] == "ranked_queue_v1"
+    assert ranked_unsup["active_features"] == ["ranked-queue-v1"]
+    atomic_replace(schema_file, orig_schema)
+
     sched_path = cfg.shared_root / "project" / "scheduling.json"
     atomic_replace(sched_path, {"scheduling": {"model": "future_model_v99"}})
     unsup = build_queue_view(cfg, now=now_dt)

@@ -1323,7 +1323,12 @@ def _status_value(status: Any, key: str, default: Any = None) -> Any:
 
 def _task_machine(task: Any) -> str:
     claim = task.claim_control.get("active_claim") or {}
-    return claim.get("machine_name") or task.placement_policy.get("home_machine")
+    if claim.get("machine_name"):
+        return claim["machine_name"]
+    if getattr(task, "is_ranked_queue", False) and task.placement is not None:
+        machines = task.placement.get("machines") or []
+        return machines[0] if machines else ""
+    return (task.placement_policy or {}).get("home_machine", "")
 
 
 def _ensure_progress(control: dict[str, Any]) -> dict[str, int]:
@@ -1432,6 +1437,17 @@ def _apply_group_cancel_locked(
         return "already_terminal", None
     claim = task.claim_control.get("active_claim") or {}
     if task.state["projection"] == "queued" and not claim:
+        from .project_format import is_ranked_queue_project
+        from .ready_v3 import (
+            apply_task_ready_v3_update,
+            bucket_address_for_task,
+            task_is_ready_v3_indexable,
+            write_dirty_marker,
+        )
+
+        ranked_project = is_ranked_queue_project(cfg)
+        pre_cancel = TaskRecord.from_dict(task.to_dict()) if ranked_project else None
+        cancel_dirty_op: str | None = None
         with record_task_change(
             cfg,
             task,
@@ -1439,11 +1455,29 @@ def _apply_group_cancel_locked(
             details={"operation_id": control["operation_id"], "expected_effect": "queued_cancelled"},
         ):
             _set_group_cancel_request(cfg, task, control)
+            if ranked_project and pre_cancel is not None and task_is_ready_v3_indexable(pre_cancel):
+                cancel_dirty_op = write_dirty_marker(
+                    cfg,
+                    task_ids=[task.task_id],
+                    old_bucket_keys=[bucket_address_for_task(pre_cancel).bucket_key],
+                    new_bucket_keys=[],
+                    expected_ready_gen={task.task_id: task.ready_generation},
+                )
             task.state.update({"projection": "cancelled", "reason": "group_cancelled"})
             task.meta["revision"] += 1
             task.meta["updated_at"] = utc_now()
             save_task(cfg, task)
-            retire_current_ready_generation(cfg, task)
+            if ranked_project:
+                if pre_cancel is not None and (cancel_dirty_op is not None or task.state["projection"] == "cancelled"):
+                    apply_task_ready_v3_update(
+                        cfg,
+                        previous_task=pre_cancel,
+                        current_task=task,
+                        op_id=cancel_dirty_op,
+                        delete_marker=True,
+                    )
+            else:
+                retire_current_ready_generation(cfg, task)
         return "queued_cancelled", None
     if claim.get("launch_state") == "claimed":
         _set_group_cancel_request(cfg, task, control)

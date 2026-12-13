@@ -1,4 +1,4 @@
-next_id = 37
+next_id = 38
 
 [[items]]
 id = "QQTOOLS-COMPAT-0029"
@@ -92,3 +92,30 @@ marker = "QQTOOLS-COMPAT-0036"
 owner = "torch"
 verification = ["tests/unit/torch/nn/test_nn_compat_imports.py"]
 extensions = []
+
+[[items]]
+id = "QQTOOLS-COMPAT-0037"
+component = "qexp.ranked-queue-v1"
+kind = "persisted_schema"
+status = "compatibility_active"
+summary = "Dual-protocol L1 opt-in activation of ranked-queue-v1 scheduling (Fork B+ placement, monotonic queue_rank, sidecar ready_v3 First-Fit index, and Invariant 2 primary_demand) while preserving legacy cursor_v1 Projects until Phase 4 legacy shim purge."
+introduced_in = "1.4.6"
+legacy_removed_in = "1.6.0"
+transition_purged_in = "1.7.0"
+marker = "QQTOOLS-COMPAT-0037"
+owner = "qexp"
+verification = [
+    "tests/unit/qexp/test_ranked_queue_core.py",
+    "tests/integration/qexp/test_ranked_queue_activation.py",
+]
+extensions = []
+normal_level = "L1"
+recovery_level = "L1"
+source_versions = ["1.4.5"]
+target_version = "1.4.6"
+mixed_version_range = ["1.4.5-1.4.6 across machines sharing a legacy cursor_v1 Project prior to per-Project ranked-queue-v1 opt-in"]
+normal_commands = ["python -m pip install --upgrade qqtools", "qexp agent restart", "qexp admin upgrade advance --project PATH --enable-ranked-queue"]
+machine_status_command = "qexp status --json"
+recovery_command = "qexp admin upgrade advance"
+workload_continuity = true
+interruption_budget_seconds = 30.0

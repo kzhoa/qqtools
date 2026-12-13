@@ -221,6 +221,7 @@ _RUN_VALUE_OPTIONS = _COMMON_VALUE_OPTIONS | frozenset(
         "--name",
         "--group",
         "--workers",
+        "--worker",
         "--gpus",
         "--cpus",
         "--cwd",
@@ -236,6 +237,7 @@ _RUN_BOOL_FLAGS = _INTERACTION_FLAGS | frozenset(
     {
         "--json",
         "--cpu",
+        "--front",
         "--no-activate",
         "--dry-run",
         "-q",
@@ -256,6 +258,7 @@ _CLONE_VALUE_OPTIONS = _COMMON_VALUE_OPTIONS | frozenset(
         "--unset-env",
         "--group",
         "--workers",
+        "--worker",
         "--gpus",
         "--cpus",
         "--cwd",

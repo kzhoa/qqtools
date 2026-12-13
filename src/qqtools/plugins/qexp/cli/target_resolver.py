@@ -37,6 +37,10 @@ def _task_age(created_at: object) -> str:
 
 
 def _bounded_fallback_prefix(cfg: RootConfig, prefix: str, *, limit: int = 21) -> tuple[list[str], bool]:
+    from ..runtime.project_format import validate_project_format
+
+    if (cfg.shared_root / "schema" / "version.json").exists():
+        validate_project_format(cfg)
     tasks_dir = shared_paths(cfg.shared_root)["tasks"]
     if not tasks_dir.is_dir():
         return [], True
@@ -62,6 +66,10 @@ def _bounded_fallback_prefix(cfg: RootConfig, prefix: str, *, limit: int = 21) -
 def _bounded_fallback_scan_with_status(
     cfg: RootConfig, *, limit: int = _FALLBACK_SCAN_LIMIT
 ) -> tuple[list[TaskRecord], bool, bool]:
+    from ..runtime.project_format import validate_project_format
+
+    if (cfg.shared_root / "schema" / "version.json").exists():
+        validate_project_format(cfg)
     tasks_dir = shared_paths(cfg.shared_root)["tasks"]
     if not tasks_dir.is_dir():
         return [], True, False

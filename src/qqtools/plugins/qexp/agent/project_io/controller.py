@@ -407,10 +407,22 @@ class ProjectIOController:
 
     @_admission_operation
     def advance_scheduler_observations(
-        self, bindings: Sequence[ProjectBinding], registry_revision: int, *, lane: str, admission_role: str
+        self,
+        bindings: Sequence[ProjectBinding],
+        registry_revision: int,
+        *,
+        lane: str,
+        admission_role: str,
+        free_capacity: int | None = None,
+        group_gpu_usage: Mapping[str, Mapping[str, int]] | None = None,
     ) -> dict[str, Mapping[str, Any]]:
         return self._scheduler_driver.advance_scheduler_observations(
-            bindings, registry_revision, lane=lane, admission_role=admission_role
+            bindings,
+            registry_revision,
+            lane=lane,
+            admission_role=admission_role,
+            free_capacity=free_capacity,
+            group_gpu_usage=group_gpu_usage,
         )
 
     @_admission_operation

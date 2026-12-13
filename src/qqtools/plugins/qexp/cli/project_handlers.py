@@ -320,6 +320,134 @@ def dispatch_project(
             except (OSError, ValueError, RuntimeError) as exc:
                 raise CliOperationalError(str(exc), code="prelaunch_recovery_unavailable") from exc
             return CommandOutcome(0, CliOutput(OutputKind.TASK_RECOVER_PRELAUNCH, result))
+        elif handler in {"task_move", "task_pause", "task_resume", "task_placement_set"}:
+            from ..runtime.paths import shared_paths
+            from ..runtime.task_queue_controls import (
+                inspect_task_submission_visibility,
+                move_tasks,
+                pause_tasks,
+                resume_tasks,
+                set_task_placement,
+            )
+            from ..runtime.tasks import load_task
+            from .target_resolver import resolve_target
+
+            resolved_ids: list[str] = []
+            expected_states: dict[str, tuple[int, int, int] | None] = {}
+            for raw_target in args.targets:
+                if raw_target == "@queued":
+                    queued_ranked: list[tuple[int, str]] = []
+                    tasks_dir = shared_paths(cfg.shared_root)["tasks"]
+                    if tasks_dir.exists():
+                        for entry in sorted(tasks_dir.iterdir()):
+                            if not entry.is_file() or not entry.name.endswith(".json"):
+                                continue
+                            tid = entry.name[:-5]
+                            try:
+                                rec = load_task(cfg, tid)
+                            except (OSError, ValueError, RuntimeError) as exc:
+                                raise ObservationError(
+                                    "task_unavailable",
+                                    f"Failed to observe Task {tid!r} while resolving @queued: {exc}",
+                                    6,
+                                ) from exc
+                            committed, _sub_state = inspect_task_submission_visibility(
+                                cfg, rec, require_operation_id=True
+                            )
+                            if (
+                                rec.state.get("projection") == "queued"
+                                and rec.claim_control.get("active_claim") is None
+                                and rec.control.get("cancellation_requested_at") is None
+                                and committed
+                            ):
+                                rank_val = int(rec.queue_rank) if rec.queue_rank is not None else 0
+                                queued_ranked.append((rank_val, tid))
+                                expected_states[tid] = (
+                                    int(rec.meta["revision"]),
+                                    int(rec.attempt_control["next_attempt_number"]),
+                                    int(rec.claim_control["fencing_epoch"]),
+                                )
+                    queued_ranked.sort(key=lambda item: (item[0], item[1]))
+                    resolved_ids.extend(tid for _rank, tid in queued_ranked)
+                elif raw_target.startswith("@") and raw_target != "@last":
+                    raise CliUsageError(
+                        f"Unsupported phase handle {raw_target!r} for {handler}; only @queued and @last are allowed."
+                    )
+                else:
+                    resolved_id = resolve_target(
+                        cfg,
+                        execution_context.machine_runtime.root,
+                        raw_target,
+                        mode="write",
+                    )
+                    resolved_ids.append(resolved_id)
+                    try:
+                        rec = load_task(cfg, resolved_id)
+                    except FileNotFoundError:
+                        expected_states[resolved_id] = None
+                    except (OSError, ValueError) as exc:
+                        raise ObservationError(
+                            "task_unavailable",
+                            f"Failed to observe Task {resolved_id!r}: {exc}",
+                            6,
+                        ) from exc
+                    else:
+                        inspect_task_submission_visibility(cfg, rec, require_operation_id=True)
+                        expected_states[resolved_id] = (
+                            int(rec.meta["revision"]),
+                            int(rec.attempt_control["next_attempt_number"]),
+                            int(rec.claim_control["fencing_epoch"]),
+                        )
+            try:
+                if handler == "task_move":
+                    result = move_tasks(
+                        cfg,
+                        resolved_ids,
+                        position="front" if args.front else "back",
+                        dry_run=bool(args.dry_run),
+                        expected_states=expected_states,
+                        require_submission_id=True,
+                    )
+                elif handler == "task_pause":
+                    result = pause_tasks(
+                        cfg,
+                        resolved_ids,
+                        dry_run=bool(args.dry_run),
+                        expected_states=expected_states,
+                        require_submission_id=True,
+                    )
+                elif handler == "task_resume":
+                    result = resume_tasks(
+                        cfg,
+                        resolved_ids,
+                        dry_run=bool(args.dry_run),
+                        expected_states=expected_states,
+                        require_submission_id=True,
+                    )
+                else:
+                    result = set_task_placement(
+                        cfg,
+                        resolved_ids,
+                        mode="group" if args.group_pool else "machines",
+                        machines=args.placement_workers,
+                        dry_run=bool(args.dry_run),
+                        expected_states=expected_states,
+                        require_submission_id=True,
+                    )
+            except ObservationError:
+                raise
+            except (ValueError, RuntimeError) as exc:
+                raise CliOperationalError(str(exc), code=handler) from exc
+            exit_code = (
+                1
+                if (
+                    result["counts"]["failed"] > 0
+                    or result["counts"]["skipped"] > 0
+                    or result["counts"]["accepted"] == 0
+                )
+                else 0
+            )
+            return CommandOutcome(exit_code, CliOutput(OutputKind.TASK_QUEUE_CONTROL, result))
         elif handler == "task_availability_set":
             has_fallback = args.fallback_machines is not None or args.fallback_group
             has_offer = args.offer_after is not None or args.offer_now

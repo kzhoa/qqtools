@@ -1162,17 +1162,32 @@ def dispatch_local(
         project = getattr(args, "project", None)
         enable_idle = bool(getattr(args, "enable_idle_job_activation_writers", False))
         enable_env = bool(getattr(args, "enable_task_env_writers", False))
-        if enable_idle or enable_env:
+        enable_ranked = bool(getattr(args, "enable_ranked_queue", False))
+        allow_offer_after = bool(getattr(args, "allow_offer_after", False))
+        if enable_idle or enable_env or enable_ranked:
             if project is None:
-                flag = "--enable-idle-job-activation-writers" if enable_idle else "--enable-task-env-writers"
+                flag = (
+                    "--enable-idle-job-activation-writers"
+                    if enable_idle
+                    else ("--enable-task-env-writers" if enable_env else "--enable-ranked-queue")
+                )
                 raise CliUsageError(f"{flag} requires an explicit --project.")
             binding = _upgrade_project_binding(runtime, project)
             try:
-                selected = binding.root_config()
+                selected = binding.upgrade_recovery_root_config() if enable_ranked else binding.root_config()
                 if enable_idle:
                     enable_idle_job_activation_writers(selected, expected_project_id=binding.project_id)
                 if enable_env:
                     enable_task_env_writers(selected, expected_project_id=binding.project_id)
+                ranked_result = None
+                if enable_ranked:
+                    from ..runtime.upgrade.ranked_queue_activation import activate_ranked_queue
+
+                    ranked_result = activate_ranked_queue(
+                        selected,
+                        allow_offer_after=allow_offer_after,
+                        expected_project_id=binding.project_id,
+                    )
             except (OSError, RuntimeError, ValueError) as exc:
                 raise CliOperationalError(str(exc)) from exc
             result = UpgradeCoordinator(selected).status()
@@ -1183,19 +1198,64 @@ def dispatch_local(
             if enable_env:
                 reasons.append("Per-Task environment writer capability (task_env_v1) enabled.")
                 result["task_env_writers"] = True
+            if enable_ranked:
+                reasons.append("Ranked queue scheduling (ranked-queue-v1) activated.")
+                result["ranked_queue"] = ranked_result
             result.update(
                 outcome="completed",
                 reason=" ".join(reasons),
             )
             result = _upgrade_payload(result, action, project_root=selected.shared_root)
             return CommandOutcome(0, CliOutput(OutputKind.UPGRADE_PROJECT, result))
+        if action == "advance" and project is not None:
+            binding = _upgrade_project_binding(runtime, project)
+            selected = binding.upgrade_recovery_root_config()
+            from ..runtime.project_format import is_ranked_queue_activating
+            from ..runtime.upgrade.ranked_queue_activation import activate_ranked_queue
+
+            if is_ranked_queue_activating(selected):
+                try:
+                    recovered = activate_ranked_queue(
+                        selected,
+                        resume_only=True,
+                        expected_project_id=binding.project_id,
+                    )
+                except (OSError, RuntimeError, ValueError) as exc:
+                    raise CliOperationalError(str(exc)) from exc
+                result = UpgradeCoordinator(selected).status()
+                result["ranked_queue"] = recovered
+                result.update(
+                    outcome="completed",
+                    reason="Recovered interrupted ranked-queue-v1 activation.",
+                )
+                result = _upgrade_payload(result, action, project_root=selected.shared_root)
+                return CommandOutcome(0, CliOutput(OutputKind.UPGRADE_PROJECT, result))
         if action in {"status", "advance"}:
             if project is None:
+                recovery_errors: list[dict[str, str]] = []
+                if action == "advance":
+                    from ..runtime.project_format import is_ranked_queue_activating
+                    from ..runtime.upgrade.ranked_queue_activation import activate_ranked_queue
+
+                    _, reg_bindings = runtime.load_registry_snapshot()
+                    for reg_binding in reg_bindings:
+                        try:
+                            b_cfg = reg_binding.upgrade_recovery_root_config()
+                            if is_ranked_queue_activating(b_cfg):
+                                activate_ranked_queue(
+                                    b_cfg,
+                                    resume_only=True,
+                                    expected_project_id=reg_binding.project_id,
+                                )
+                        except (OSError, RuntimeError, ValueError) as exc:
+                            recovery_errors.append({"shared_root": str(reg_binding.shared_root), "error": str(exc)})
                 result = (
                     inspect_registered_upgrades(runtime)
                     if action == "status"
                     else advance_registered_upgrades(runtime, force_discovery=True)
                 )
+                if recovery_errors:
+                    result["ranked_queue_recovery_errors"] = recovery_errors
                 if action == "status":
                     for project in result.get("projects", []):
                         if project.get("shared_root") and isinstance(project.get("upgrade"), dict):

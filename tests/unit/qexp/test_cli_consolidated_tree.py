@@ -117,6 +117,10 @@ def test_every_command_leaf_retains_its_frozen_dispatch_contract() -> None:
         ("notify", "enable"): ("porcelain_notify_enable", "section", "config"),
         ("notify", "disable"): ("porcelain_notify_disable", "section", "config"),
         ("task", "availability", "set"): ("task_availability_set", "project-write", "availability"),
+        ("task", "move"): ("task_move", "project-write", "task-queue-control"),
+        ("task", "pause"): ("task_pause", "project-write", "task-queue-control"),
+        ("task", "resume"): ("task_resume", "project-write", "task-queue-control"),
+        ("task", "placement", "set"): ("task_placement_set", "project-write", "task-queue-control"),
         ("task", "list"): ("task_list", "project-read", "task-list"),
         ("task", "dependencies", "show"): ("task_dependencies_show", "project-read", "dependencies"),
         ("task", "dependencies", "replace"): ("task_dependencies_replace", "project-write", "dependencies"),
@@ -199,7 +203,7 @@ def test_normalized_leaf_help_matches_the_characterization_baseline() -> None:
     # argparse produces distinct stable normalized forms on Python 3.12 and the
     # standard Python 3.13 toolchain even though the parser definitions match.
     assert hashlib.sha256(text.encode()).hexdigest() in {
-        "27e5f4d32eae76b21bef2e7142e9c13ae68bd6db9b1b1eab023d4c7925ffdd25",
+        "d31365e6f2eb7806c156227dd9c4c7467fab168b0bcda306cefcd8a714330c6f",
     }
 
 

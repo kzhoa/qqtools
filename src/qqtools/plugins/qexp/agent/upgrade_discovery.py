@@ -527,13 +527,34 @@ def _discover_registered_upgrades_locked(runtime: MachineRuntime, *, force: bool
     projects: list[dict[str, Any]] = []
     for binding in bindings:
         try:
-            coordinator = UpgradeCoordinator(binding.root_config(require_initialized=False))
-            status = coordinator.status()
-            if status.get("state") in {"idle", "completed"} or (
-                status.get("state") == "waiting"
-                and all(item.get("state") == "completed" for item in status.get("migrations", ()))
-            ):
-                status = coordinator.discover()
+            try:
+                b_cfg = binding.root_config(require_initialized=False)
+            except UnsupportedFormatError:
+                from ..runtime.project_format import is_ranked_queue_activating
+
+                rec_cfg = binding.upgrade_recovery_root_config()
+                if not is_ranked_queue_activating(rec_cfg):
+                    raise
+                status = {
+                    "project_id": binding.project_id,
+                    "shared_root": str(binding.shared_root),
+                    "root_state": "activating",
+                    "state": "pending",
+                    "blockers": [],
+                    "pending": True,
+                    "can_run": True,
+                    "admission_blocked": True,
+                    "next_probe_at": None,
+                    "migrations": [],
+                }
+            else:
+                coordinator = UpgradeCoordinator(b_cfg)
+                status = coordinator.status()
+                if status.get("state") in {"idle", "completed"} or (
+                    status.get("state") == "waiting"
+                    and all(item.get("state") == "completed" for item in status.get("migrations", ()))
+                ):
+                    status = coordinator.discover()
         except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
             unsupported = isinstance(exc, UnsupportedFormatError)
             status = {
@@ -620,7 +641,21 @@ def _advance_registered_upgrades_locked(
             break
         # A project can only start a slice when its declared bounds fit the remaining machine
         # budget.  This preserves a hard per-pass cap independent of registered-root count.
-        status = UpgradeCoordinator(binding.root_config()).status()
+        try:
+            from ..runtime.project_format import is_ranked_queue_activating
+            from ..runtime.upgrade.ranked_queue_activation import activate_ranked_queue
+
+            try:
+                b_cfg = binding.root_config()
+            except UnsupportedFormatError:
+                b_cfg = binding.upgrade_recovery_root_config()
+                if is_ranked_queue_activating(b_cfg):
+                    activate_ranked_queue(b_cfg, resume_only=True, expected_project_id=binding.project_id)
+                b_cfg = binding.root_config()
+            status = UpgradeCoordinator(b_cfg).status()
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
+            status = {"migrations": [], "error": str(exc)}
+            b_cfg = None
         active = next((item for item in status.get("migrations", ()) if item.get("state") != "completed"), {})
         if (
             records_used + int(active.get("max_records_per_slice", 1)) > budget.max_records
@@ -629,7 +664,9 @@ def _advance_registered_upgrades_locked(
         ):
             continue
         try:
-            result = UpgradeCoordinator(binding.root_config()).advance()
+            if b_cfg is None:
+                b_cfg = binding.root_config()
+            result = UpgradeCoordinator(b_cfg).advance()
         except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
             result = {
                 "project_id": binding.project_id,

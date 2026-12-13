@@ -862,7 +862,8 @@ def _dispatch_isolated_machine_cycle(
             diagnostic_increment(f"scheduler.isolated.{lane}.capacity_unavailable")
             if ordered_bindings:
                 primary_unknown = True
-        lane_has_capacity = bool(free_gpu_ids) if lane == "gpu" else free_cpu_slots > 0
+        lane_free = len(free_gpu_ids) if lane == "gpu" else free_cpu_slots
+        lane_has_capacity = lane_free > 0
         try:
             observations = dict(
                 controller.advance_scheduler_observations(
@@ -876,6 +877,7 @@ def _dispatch_isolated_machine_cycle(
                     registry_revision,
                     lane=lane,
                     admission_role="primary",
+                    free_capacity=lane_free,
                 )
             )
             if any(
@@ -938,6 +940,7 @@ def _dispatch_isolated_machine_cycle(
                     registry_revision,
                     lane=lane,
                     admission_role="borrow",
+                    free_capacity=lane_free,
                 )
             )
             borrow_candidates = {

@@ -159,6 +159,57 @@ class ProjectBinding:
         # diagnostics defer validation to their coordinator's status classifier.
         return replace(cfg, runtime_root=Path(runtime_root))
 
+    def upgrade_recovery_root_config(self) -> RootConfig:
+        """Load RootConfig for upgrade/activation recovery without rejecting the activating fence.
+
+        Validates Project identity (`project_id`) and machine `runtime_root` while allowing
+        `ranked-queue-activating-v1` so operators and agents can resume interrupted activation.
+        """
+        from ..config_types import RootConfig
+        from ..layout import load_machine_record, load_root_config
+        from ..runtime.project_activation import read_project_id
+        from ..runtime.project_format import (
+            is_ranked_queue_activating,
+            read_project_schema,
+            validate_project_schema_for_activation,
+        )
+
+        probe_cfg = RootConfig(
+            project_root=self.shared_root.parent,
+            shared_root=self.shared_root,
+            machine_name=self.machine_name,
+            runtime_root=Path(self.runtime_root) if self.runtime_root else self.shared_root,
+        )
+        if not is_ranked_queue_activating(probe_cfg):
+            return self.root_config()
+        validate_project_schema_for_activation(read_project_schema(probe_cfg))
+        actual_pid = read_project_id(self.shared_root)
+        if actual_pid != self.project_id:
+            raise RuntimeError(
+                f"Project identity mismatch for {self.shared_root}: expected {self.project_id!r}, got {actual_pid!r}."
+            )
+        cfg = load_root_config(
+            self.shared_root,
+            self.machine_name,
+            require_initialized=False,
+            allow_activating_fence=True,
+        )
+        record = load_machine_record(cfg) or {}
+        machine = record.get("machine")
+        runtime_root = machine.get("runtime_root") if isinstance(machine, dict) else self.runtime_root
+        if not isinstance(runtime_root, str) or not runtime_root:
+            raise RuntimeError(
+                f"machine {self.machine_name!r} has no valid standalone runtime_root in {self.shared_root}."
+            )
+        if self.runtime_root:
+            expected_rt = Path(self.runtime_root).expanduser().resolve()
+            actual_rt = Path(runtime_root).expanduser().resolve()
+            if actual_rt != expected_rt:
+                raise RuntimeError(
+                    f"machine {self.machine_name!r} runtime_root {runtime_root!r} does not match binding {self.runtime_root!r}."
+                )
+        return replace(cfg, runtime_root=Path(runtime_root))
+
 
 def decode_registry(value: dict[str, Any]) -> tuple[int, tuple[ProjectBinding, ...]]:
     """Decode an immutable local roster without resolving any Project path."""

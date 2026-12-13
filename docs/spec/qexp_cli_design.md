@@ -460,12 +460,13 @@ One selector grammar governs every command that takes a Task target:
 | Full ID | `lf-stab-01-mix-c-s233` | yes | yes | yes |
 | Proven-unique prefix (unique within a complete scan) | `0bebed43` | yes | yes | yes |
 | Last submission | `@last` | yes | yes | yes |
-| Phase handle | `@queued`, `@running`, `@blocked`, `@failed` | where meaningful | `cancel` (`@queued`, `@running`, `@blocked`), `retry` (`@failed` only) | where meaningful |
+| Phase handle | `@queued`, `@running`, `@blocked`, `@failed` | where meaningful | `cancel` (`@queued`, `@running`, `@blocked`), `retry` (`@failed` only), `task move` / `task pause` / `task resume` / `task placement set` (`@queued` only) | where meaningful |
 | Name or glob | `"MIX-C*"` | yes (with TTY picker) | no | no |
 
 Rules:
 - Phase handles (`@queued`, `@running`, `@blocked`, `@failed`) are the canonical bulk phase selectors.
-  Use `cancel @queued` / `cancel @blocked` / `cancel @running`, `wait @blocked`, and `retry @failed` (`@blocked` is rejected on ordinary `retry`).
+  Use `cancel @queued` / `cancel @blocked` / `cancel @running`, `wait @blocked`, `retry @failed` (`@blocked` is rejected on ordinary `retry`), and `task move` / `task pause` / `task resume` / `task placement set` on `@queued` (unclaimed queued Tasks, including single-Task paused Tasks; Task names are rejected).
+- On `ranked-queue-v1` Projects, `qexp run` supports `--front` (single-Task and `-f manifest.yaml`) and repeatable `--worker` for Task placement eligibility while `--workers` retains its Group Worker Set meaning.
 - Proven-unique prefixes keep highest precedence across both read-only and mutating commands so
   `qexp show <prefix>` and `qexp cancel <prefix>` never resolve to different Tasks. In read-only
   mode only, if a prefix scan is ambiguous or incomplete, resolution tries an exact unique Task

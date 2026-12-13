@@ -27,6 +27,8 @@ class PrimaryCandidateObservation:
     free_gpu_count: int
     group_gpu_limit: int | None = None
     group_gpu_usage: int = 0
+    scheduling_model: str = "cursor_v1"
+    is_active_gather_target: bool = False
 
     def __post_init__(self) -> None:
         if self.requested_gpus < 1:
@@ -68,6 +70,10 @@ def evaluate_primary_candidate(
         return PrimaryCandidateDecision("skip", "exceeds_machine_capacity")
     if observation.requested_gpus <= observation.free_gpu_count:
         return PrimaryCandidateDecision("runnable_now")
+    if observation.scheduling_model == "ranked_queue_v1":
+        if observation.is_active_gather_target:
+            return PrimaryCandidateDecision("waiting_for_aggregation", "active_gather_target")
+        return PrimaryCandidateDecision("skip", "needs_aggregation")
     return PrimaryCandidateDecision("waiting_for_aggregation")
 
 

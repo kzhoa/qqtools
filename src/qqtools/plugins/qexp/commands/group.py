@@ -270,8 +270,12 @@ def change_worker(
     path = group_path(cfg.shared_root, validate_group_name(group_name) or group_name)
     _finalize_pending_submission_before_group_mutation(cfg, group_name, path)
     with group_record_writer_lock(cfg, group_name):
+        from ..runtime.project_format import is_ranked_queue_project
+
+        ranked_project = is_ranked_queue_project(cfg)
         path = group_path(cfg.shared_root, group_name)
-        assert_group_ready_members_writable(cfg)
+        if not ranked_project:
+            assert_group_ready_members_writable(cfg)
         data = read_json(path)
         normalize_group_record(data)
         pending = data["group"].get("pending_submission_commit")
@@ -282,7 +286,7 @@ def change_worker(
             raise RuntimeError(f"Group {group_name!r} received a concurrent submission commit; retry the mutation.")
         workers = data["group"]["worker_set"]
         previous_workers = {worker_name: dict(worker) for worker_name, worker in workers.items()}
-        projection_routes = primary_projection_routes_for_group(cfg, group_name)
+        projection_routes = [] if ranked_project else primary_projection_routes_for_group(cfg, group_name)
         worker_changed = True
         if has_gpu_limit:
             gpu_limit_gpus = validate_gpu_limit(gpu_limit_gpus, "gpu_limit_gpus")
@@ -367,14 +371,21 @@ def change_worker(
         data["meta"]["revision"] += 1
         data["meta"]["updated_at"] = utc_now()
         # Keep borrow admission closed until the candidate projection is published.
-        with (
-            primary_route_update_transaction(
-                cfg, sorted(set(projection_routes + [("shared", machine), ("home", machine)]))
-            ),
-            record_group_activity(cfg, data, worker=machine),
-        ):
-            atomic_replace(path, data)
-            sync_primary_ready_group(cfg, group_name, previous_workers=previous_workers)
+        if ranked_project:
+            with (
+                project_activation_transaction(cfg, "group_worker_change"),
+                record_group_activity(cfg, data, worker=machine),
+            ):
+                atomic_replace(path, data)
+        else:
+            with (
+                primary_route_update_transaction(
+                    cfg, sorted(set(projection_routes + [("shared", machine), ("home", machine)]))
+                ),
+                record_group_activity(cfg, data, worker=machine),
+            ):
+                atomic_replace(path, data)
+                sync_primary_ready_group(cfg, group_name, previous_workers=previous_workers)
         return data
 
 

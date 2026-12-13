@@ -185,14 +185,18 @@ def _current_protocol(cfg: RootConfig) -> str:
 
 def has_empty_upgrade_state(cfg: RootConfig) -> bool:
     """Observe empty online state on an already validated binding without writing."""
+    from ..project_format import is_ranked_queue_activating, is_ranked_queue_project
     from ..ready.state import assert_ready_writer_compatible
 
+    if is_ranked_queue_activating(cfg):
+        return False
     if DEFAULT_MIGRATIONS.values():
         return False
     paths = shared_paths(cfg.shared_root)
     lock = paths["locks"] / "upgrade.lock"
     try:
-        assert_ready_writer_compatible(cfg, require_schema_gate=False, allow_absent=True)
+        if not is_ranked_queue_project(cfg):
+            assert_ready_writer_compatible(cfg, require_schema_gate=False, allow_absent=True)
         with shared(lock, blocking=False, create=False) as acquired:
             for key in ("upgrade_journal", "upgrade_pause_intent"):
                 try:
@@ -517,11 +521,13 @@ class UpgradeCoordinator:
     def _validate_root(self) -> None:
         if self.registry is DEFAULT_MIGRATIONS:
             from ..project_contract import validate_root_contract
+            from ..project_format import is_ranked_queue_project
             from ..ready.state import assert_ready_writer_compatible
 
             try:
                 validate_root_contract(self.cfg)
-                assert_ready_writer_compatible(self.cfg, require_schema_gate=False, allow_absent=True)
+                if not is_ranked_queue_project(self.cfg):
+                    assert_ready_writer_compatible(self.cfg, require_schema_gate=False, allow_absent=True)
             except RuntimeError as exc:
                 raise DeterministicUpgradeError(str(exc)) from exc
 
