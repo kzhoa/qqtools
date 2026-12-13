@@ -182,6 +182,70 @@ def test_feature_preflight_reports_twenty_integration_durations_and_excludes_slo
     assert not any(node in command for command in commands for node in run_preflight.RELEASE_SLOW_INTEGRATION_NODES)
 
 
+def test_feature_preflight_include_live_progress_slow_appends_only_qpipeline_live_progress_node(monkeypatch):
+    commands = run_preflight._commands("feature", None, None, None, include_live_progress_slow=True)
+    assert commands[-1] == (
+        run_preflight.PYTHON,
+        "-m",
+        "pytest",
+        run_preflight.QPIPELINE_LIVE_PROGRESS_SLOW_NODE,
+        "-q",
+    )
+    other_slow_nodes = set(run_preflight.RELEASE_SLOW_INTEGRATION_NODES) - {
+        run_preflight.QPIPELINE_LIVE_PROGRESS_SLOW_NODE
+    }
+    assert not any(node in command for command in commands for node in other_slow_nodes)
+
+    executed: list[tuple[str, ...]] = []
+    monkeypatch.setattr(run_preflight, "check_prerequisites", lambda: None)
+    monkeypatch.setattr(
+        run_preflight.subprocess,
+        "run",
+        lambda command, **_kwargs: executed.append(command) or SimpleNamespace(returncode=0),
+    )
+    assert run_preflight.main(["--profile", "feature", "--include-live-progress-slow"]) == 0
+    assert executed[-1] == (
+        run_preflight.PYTHON,
+        "-m",
+        "pytest",
+        run_preflight.QPIPELINE_LIVE_PROGRESS_SLOW_NODE,
+        "-q",
+    )
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        [
+            "--profile",
+            "release-source",
+            "--release-base",
+            "base",
+            "--release-head",
+            "head",
+            "--release-actor",
+            "kzhoa",
+            "--include-live-progress-slow",
+        ],
+        [
+            "--profile",
+            "release",
+            "--include-live-progress-slow",
+        ],
+    ],
+)
+def test_include_live_progress_slow_is_rejected_outside_feature_profile(monkeypatch, argv):
+    monkeypatch.setattr(run_preflight, "check_prerequisites", lambda: None)
+    monkeypatch.setattr(
+        run_preflight.subprocess,
+        "run",
+        lambda *_args, **_kwargs: pytest.fail("invalid --include-live-progress-slow combination must not run commands"),
+    )
+    with pytest.raises(SystemExit) as exc_info:
+        run_preflight.main(argv)
+    assert exc_info.value.code == 2
+
+
 def test_release_source_profile_requires_complete_release_identity(monkeypatch):
     monkeypatch.setattr(run_preflight, "check_prerequisites", lambda: None)
 

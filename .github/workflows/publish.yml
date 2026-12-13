@@ -111,6 +111,108 @@ jobs:
       - name: Build package
         run: python -m build --sdist --wheel
 
+      - name: Smoke test built wheel in isolated venv
+        shell: bash
+        run: |
+          set -euo pipefail
+          repo_root="$(pwd -P)"
+          expected_version="$(python - <<'PY'
+          import pathlib
+          import re
+          import sys
+
+          version_file = pathlib.Path("src/qqtools/version.py")
+          version_text = version_file.read_text(encoding="utf-8")
+          match = re.search(r'__version__\s*=\s*"([^"]+)"', version_text)
+          if match is None:
+              sys.stderr.write("Could not parse package version from src/qqtools/version.py.\n")
+              sys.exit(1)
+          print(match.group(1))
+          PY
+          )"
+
+          shopt -s nullglob
+          wheels=(dist/qqtools-*.whl)
+          all_wheels=(dist/*.whl)
+          shopt -u nullglob
+          if (( ${#wheels[@]} != 1 )) || (( ${#all_wheels[@]} != 1 )) || [[ ! -f "${wheels[0]}" ]] || [[ "${wheels[0]}" != "${all_wheels[0]}" ]]; then
+            echo "Expected dist/ to contain exactly one wheel matching dist/qqtools-*.whl, found: ${all_wheels[*]:-<none>}" >&2
+            exit 1
+          fi
+          wheel_path="$(realpath "${wheels[0]}")"
+          dist_snapshot="$(cd "$repo_root" && find dist -maxdepth 1 -type f -print0 | sort -z | xargs -0 sha256sum)"
+
+          smoke_root="$(mktemp -d "${RUNNER_TEMP:-/tmp}/qqtools-wheel-smoke.XXXXXX")"
+          trap 'rm -rf "$smoke_root"' EXIT
+          python -m venv "$smoke_root/venv"
+          mkdir -p "$smoke_root/work"
+
+          cd "$smoke_root/work"
+          unset PYTHONPATH
+
+          "$smoke_root/venv/bin/python" -m pip install --index-url https://download.pytorch.org/whl/cpu torch
+          "$smoke_root/venv/bin/python" -m pip install "$wheel_path"
+          REPO_ROOT="$repo_root" VENV_ROOT="$smoke_root/venv" EXPECTED_VERSION="$expected_version" \
+            "$smoke_root/venv/bin/python" - <<'PY'
+          import os
+          import pathlib
+          import sys
+
+          import qqtools
+          import qqtools.o3
+          import qqtools.plugins.qexp
+
+          if "PYTHONPATH" in os.environ:
+              sys.stderr.write(f"PYTHONPATH must be unset, got {os.environ['PYTHONPATH']!r}\n")
+              sys.exit(1)
+
+          repo_root = pathlib.Path(os.environ["REPO_ROOT"]).resolve()
+          venv_root = pathlib.Path(os.environ["VENV_ROOT"]).resolve()
+          expected_version = os.environ["EXPECTED_VERSION"]
+          cwd = pathlib.Path.cwd().resolve()
+
+          if cwd.is_relative_to(repo_root):
+              sys.stderr.write(f"Working directory must be outside repo_root: cwd={cwd}, repo_root={repo_root}\n")
+              sys.exit(1)
+
+          installed = pathlib.Path(qqtools.__file__).resolve()
+          if not (
+              installed.is_relative_to(venv_root)
+              and not installed.is_relative_to(repo_root)
+              and "site-packages" in installed.parts
+          ):
+              sys.stderr.write(
+                  f"qqtools.__file__ did not resolve inside isolated venv site-packages: {installed} "
+                  f"(venv={venv_root}, repo={repo_root})\n"
+              )
+              sys.exit(1)
+
+          for submodule in (qqtools.o3, qqtools.plugins.qexp):
+              submodule_path = pathlib.Path(submodule.__file__).resolve()
+              if not (
+                  submodule_path.is_relative_to(venv_root)
+                  and not submodule_path.is_relative_to(repo_root)
+                  and "site-packages" in submodule_path.parts
+              ):
+                  sys.stderr.write(
+                      f"{submodule.__name__}.__file__ did not resolve inside isolated venv site-packages: "
+                      f"{submodule_path}\n"
+                  )
+                  sys.exit(1)
+
+          if qqtools.__version__ != expected_version:
+              sys.stderr.write(
+                  f"Installed wheel version mismatch: got {qqtools.__version__!r}, expected {expected_version!r}\n"
+              )
+              sys.exit(1)
+          PY
+          "$smoke_root/venv/bin/qexp" --help >/dev/null
+
+          if [[ "$(cd "$repo_root" && find dist -maxdepth 1 -type f -print0 | sort -z | xargs -0 sha256sum)" != "$dist_snapshot" ]]; then
+            echo "dist/ artifacts changed during wheel smoke test." >&2
+            exit 1
+          fi
+
       - name: Release
         uses: softprops/action-gh-release@v3
         if: github.ref_type == 'tag'

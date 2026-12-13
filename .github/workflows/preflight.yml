@@ -21,6 +21,21 @@ on:
         required: false
         type: string
         default: auto
+      classify_base_ref:
+        description: Ancestor baseline ref for path-aware feature promotion classification (e.g. origin/dev)
+        required: false
+        type: string
+        default: ""
+    outputs:
+      base_dev_sha:
+        description: Verified ancestor dev commit SHA used during feature promotion classification
+        value: ${{ jobs.classify_profile.outputs.base_dev_sha }}
+      candidate_tree:
+        description: Verified candidate tree SHA (after .dev/** stripping when enabled)
+        value: ${{ jobs.classify_profile.outputs.candidate_tree }}
+      run_qexp_shards:
+        description: Whether path classification or profile requires the six qexp shards
+        value: ${{ jobs.classify_profile.outputs.run_qexp_shards }}
 
 permissions:
   contents: read
@@ -34,16 +49,23 @@ jobs:
     outputs:
       profile: ${{ steps.classify.outputs.profile }}
       base_ref: ${{ steps.classify.outputs.base_ref }}
+      base_dev_sha: ${{ steps.classify.outputs.base_dev_sha }}
+      candidate_tree: ${{ steps.classify.outputs.candidate_tree }}
+      run_qexp_shards: ${{ steps.classify.outputs.run_qexp_shards }}
+      run_live_progress_slow: ${{ steps.classify.outputs.run_live_progress_slow }}
     steps:
       - name: Check out repository history
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
-      - name: Classify release metadata
+      - name: Classify release metadata and candidate paths
         id: classify
         env:
+          PYTHONDONTWRITEBYTECODE: "1"
           REQUESTED_PROFILE: ${{ inputs.profile || 'auto' }}
+          CLASSIFY_BASE_REF: ${{ inputs.classify_base_ref || '' }}
+          STRIP_DEV_STATE: ${{ inputs.strip_dev_state && 'true' || 'false' }}
           EVENT_NAME: ${{ github.event_name }}
           EVENT_BEFORE: ${{ github.event.before || '' }}
           HEAD_REF: ${{ github.sha }}
@@ -51,25 +73,95 @@ jobs:
           set -euo pipefail
           case "$REQUESTED_PROFILE" in
             auto|feature|release) ;;
-            *) echo "profile must be auto, feature, or release"; exit 1 ;;
+            *) echo "profile must be auto, feature, or release" >&2; exit 1 ;;
           esac
-          if [[ "$REQUESTED_PROFILE" == "release" ]]; then
+          if [[ -n "$CLASSIFY_BASE_REF" && "$REQUESTED_PROFILE" != "feature" ]]; then
+            echo "classify_base_ref is only supported with profile=feature" >&2
+            exit 1
+          fi
+
+          compute_tree() {
+            python3 - <<'PY'
+          import os
+          from pathlib import Path
+          from scripts.ci.path_classifier import compute_candidate_tree
+
+          print(
+              compute_candidate_tree(
+                  Path("."),
+                  os.environ["HEAD_REF"],
+                  strip_dev_state=os.environ["STRIP_DEV_STATE"] == "true",
+              )
+          )
+          PY
+          }
+
+          if [[ "$REQUESTED_PROFILE" == "feature" && -n "$CLASSIFY_BASE_REF" ]]; then
+            if [[ "$CLASSIFY_BASE_REF" == origin/* ]]; then
+              target_branch="${CLASSIFY_BASE_REF#origin/}"
+              if [[ -z "$target_branch" || "$target_branch" == -* ]]; then
+                echo "Invalid classify_base_ref: $CLASSIFY_BASE_REF" >&2
+                exit 1
+              fi
+              git fetch origin "$target_branch"
+            fi
+            strip_args=()
+            if [[ "$STRIP_DEV_STATE" == "true" ]]; then
+              strip_args+=(--strip-dev-state)
+            fi
+            python3 -m scripts.ci.path_classifier classify \
+              --base-ref "$CLASSIFY_BASE_REF" \
+              --head-ref "$HEAD_REF" \
+              "${strip_args[@]}" \
+              --github-output "$GITHUB_OUTPUT"
             base_ref="$(git rev-parse HEAD^)"
-            echo "profile=release" >> "$GITHUB_OUTPUT"
-            echo "base_ref=$base_ref" >> "$GITHUB_OUTPUT"
-          elif [[ "$REQUESTED_PROFILE" == "feature" ]]; then
+            {
+              echo "profile=feature"
+              echo "base_ref=$base_ref"
+            } >> "$GITHUB_OUTPUT"
+          elif [[ "$REQUESTED_PROFILE" == "release" ]]; then
             base_ref="$(git rev-parse HEAD^)"
-            echo "profile=feature" >> "$GITHUB_OUTPUT"
-            echo "base_ref=$base_ref" >> "$GITHUB_OUTPUT"
-          elif [[ "$EVENT_NAME" == "push" && "$GITHUB_REF" == "refs/heads/dev" ]]; then
+            candidate_tree="$(compute_tree)"
+            {
+              echo "profile=release"
+              echo "base_ref=$base_ref"
+              echo "base_dev_sha="
+              echo "candidate_tree=$candidate_tree"
+              echo "run_qexp_shards=true"
+              echo "run_live_progress_slow=false"
+            } >> "$GITHUB_OUTPUT"
+          elif [[ "$REQUESTED_PROFILE" == "auto" && "$EVENT_NAME" == "push" && "$GITHUB_REF" == "refs/heads/dev" ]]; then
+            classify_out="$(mktemp)"
             python3 scripts/checks/check_release_commit.py classify \
               --base-ref "$EVENT_BEFORE" \
               --head-ref "$HEAD_REF" \
-              --github-output "$GITHUB_OUTPUT"
+              --github-output "$classify_out"
+            cat "$classify_out" >> "$GITHUB_OUTPUT"
+            detected_profile="$(sed -n 's/^profile=//p' "$classify_out" | tail -n 1)"
+            rm -f "$classify_out"
+            case "$detected_profile" in
+              release) run_qexp_shards="true" ;;
+              feature) run_qexp_shards="false" ;;
+              *) echo "Unexpected classified profile: $detected_profile" >&2; exit 1 ;;
+            esac
+            candidate_tree="$(compute_tree)"
+            {
+              echo "base_dev_sha="
+              echo "candidate_tree=$candidate_tree"
+              echo "run_qexp_shards=$run_qexp_shards"
+              echo "run_live_progress_slow=false"
+            } >> "$GITHUB_OUTPUT"
           else
             base_ref="$(git rev-parse HEAD^)"
-            echo "profile=feature" >> "$GITHUB_OUTPUT"
-            echo "base_ref=$base_ref" >> "$GITHUB_OUTPUT"
+            candidate_tree="$(compute_tree)"
+            {
+              echo "profile=feature"
+              echo "base_ref=$base_ref"
+              echo "base_dev_sha="
+              echo "candidate_tree=$candidate_tree"
+              echo "run_qexp_shards=false"
+              echo "run_live_progress_slow=false"
+            } >> "$GITHUB_OUTPUT"
           fi
 
   promotion-provenance:
@@ -127,6 +219,7 @@ jobs:
 
   select-evidence:
     needs: classify_profile
+    if: inputs.reuse_existing
     runs-on: ubuntu-latest
     timeout-minutes: 25
     outputs:
@@ -144,9 +237,13 @@ jobs:
   preflight:
     needs: [classify_profile, promotion-provenance, select-evidence]
     if: >-
-      needs.select-evidence.outputs.reused != 'true' &&
+      always() &&
+      needs.classify_profile.result == 'success' &&
+      needs.promotion-provenance.result == 'success' &&
+      ((inputs.reuse_existing && needs.select-evidence.result == 'success' && needs.select-evidence.outputs.reused != 'true') ||
+       (!inputs.reuse_existing && needs.select-evidence.result == 'skipped')) &&
       (needs.classify_profile.outputs.profile == 'release' ||
-      needs.promotion-provenance.outputs.attested != 'true')
+       needs.promotion-provenance.outputs.attested != 'true')
     name: ${{ needs.classify_profile.outputs.profile == 'release' && 'Release source checks (Python 3.13)' || 'CPU-only preflight (Python 3.13)' }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -160,6 +257,12 @@ jobs:
       - name: Strip feature-local state from promotion candidate
         if: inputs.strip_dev_state
         run: rm -rf .dev
+
+      - name: Verify stripped candidate tree matches classification
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+          EXPECTED_CANDIDATE_TREE: ${{ needs.classify_profile.outputs.candidate_tree }}
+        run: python3 -m scripts.ci.path_classifier verify-tree --expected-tree "$EXPECTED_CANDIDATE_TREE"
 
       - name: Set up Python 3.13 with pip cache
         uses: actions/setup-python@v7
@@ -183,6 +286,7 @@ jobs:
       - name: Run shared preflight gates in CI tox shell
         env:
           PROFILE: ${{ needs.classify_profile.outputs.profile }}
+          RUN_LIVE_PROGRESS_SLOW: ${{ needs.classify_profile.outputs.run_live_progress_slow }}
           RELEASE_BASE: ${{ needs.classify_profile.outputs.base_ref }}
           RELEASE_HEAD: ${{ github.sha }}
           RELEASE_ACTOR: ${{ github.actor }}
@@ -194,13 +298,36 @@ jobs:
               --release-base "$RELEASE_BASE" \
               --release-head "$RELEASE_HEAD" \
               --release-actor "$RELEASE_ACTOR"
+          elif [[ "$PROFILE" == "feature" ]]; then
+            case "$RUN_LIVE_PROGRESS_SLOW" in
+              true)
+                python -m tox run -e preflight-ci -- --profile feature --include-live-progress-slow
+                ;;
+              false)
+                python -m tox run -e preflight-ci -- --profile feature
+                ;;
+              *)
+                echo "Invalid RUN_LIVE_PROGRESS_SLOW for feature profile: '$RUN_LIVE_PROGRESS_SLOW' (expected 'true' or 'false')" >&2
+                exit 1
+                ;;
+            esac
           else
-            python -m tox run -e preflight-ci -- --profile feature
+            echo "Unsupported profile: $PROFILE" >&2
+            exit 1
           fi
 
   qexp-shards:
-    needs: [classify_profile, select-evidence]
-    if: needs.classify_profile.outputs.profile == 'release' && needs.select-evidence.outputs.reused != 'true'
+    needs: [classify_profile, promotion-provenance, select-evidence]
+    if: >-
+      always() &&
+      needs.classify_profile.result == 'success' &&
+      needs.promotion-provenance.result == 'success' &&
+      ((inputs.reuse_existing && needs.select-evidence.result == 'success' && needs.select-evidence.outputs.reused != 'true') ||
+       (!inputs.reuse_existing && needs.select-evidence.result == 'skipped')) &&
+      (needs.classify_profile.outputs.profile == 'release' ||
+       (needs.classify_profile.outputs.profile == 'feature' &&
+        needs.classify_profile.outputs.run_qexp_shards == 'true' &&
+        needs.promotion-provenance.outputs.attested != 'true'))
     name: qexp ${{ matrix.phase }} shard ${{ matrix.index }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -216,6 +343,14 @@ jobs:
           - {phase: lifecycle, index: 1}
     steps:
       - uses: actions/checkout@v7
+      - name: Strip feature-local state from promotion candidate
+        if: inputs.strip_dev_state
+        run: rm -rf .dev
+      - name: Verify stripped candidate tree matches classification
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+          EXPECTED_CANDIDATE_TREE: ${{ needs.classify_profile.outputs.candidate_tree }}
+        run: python3 -m scripts.ci.path_classifier verify-tree --expected-tree "$EXPECTED_CANDIDATE_TREE"
       - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
@@ -234,10 +369,10 @@ jobs:
           SHARD_PHASE: ${{ matrix.phase }}
           SHARD_INDEX: ${{ matrix.index }}
           SOURCE_SHA: ${{ github.sha }}
+          EXPECTED_CANDIDATE_TREE: ${{ needs.classify_profile.outputs.candidate_tree }}
           VALIDATION_PROFILE: ${{ needs.classify_profile.outputs.profile }}
         run: |
           set -euo pipefail
-          candidate_tree="$(git rev-parse HEAD^{tree})"
           python -m tox run -e qexp-shard -- \
             --phase "$SHARD_PHASE" \
             --index "$SHARD_INDEX" \
@@ -245,7 +380,7 @@ jobs:
             --repository "$GITHUB_REPOSITORY" \
             --run-id "$GITHUB_RUN_ID" \
             --run-attempt "$GITHUB_RUN_ATTEMPT" \
-            --candidate-tree "$candidate_tree" \
+            --candidate-tree "$EXPECTED_CANDIDATE_TREE" \
             --validation-profile "$VALIDATION_PROFILE"
       - name: Preserve shard evidence and failure diagnostics
         if: always()
@@ -256,12 +391,19 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  release-preflight:
+  qexp-aggregate:
+    name: Aggregate qexp shard evidence
+    needs: [classify_profile, promotion-provenance, select-evidence, qexp-shards]
     if: >-
-      always() && needs.classify_profile.outputs.profile == 'release' &&
-      needs.select-evidence.outputs.reused != 'true'
-    needs: [classify_profile, select-evidence, preflight, qexp-shards]
-    name: Release preflight (Python 3.13)
+      always() &&
+      needs.classify_profile.result == 'success' &&
+      needs.promotion-provenance.result == 'success' &&
+      ((inputs.reuse_existing && needs.select-evidence.result == 'success' && needs.select-evidence.outputs.reused != 'true') ||
+       (!inputs.reuse_existing && needs.select-evidence.result == 'skipped')) &&
+      (needs.classify_profile.outputs.profile == 'release' ||
+       (needs.classify_profile.outputs.profile == 'feature' &&
+        needs.classify_profile.outputs.run_qexp_shards == 'true' &&
+        needs.promotion-provenance.outputs.attested != 'true'))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -286,27 +428,23 @@ jobs:
           SOURCE_SHA: ${{ github.sha }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           GITHUB_RUN_ID: ${{ github.run_id }}
+          EXPECTED_CANDIDATE_TREE: ${{ needs.classify_profile.outputs.candidate_tree }}
           VALIDATION_PROFILE: ${{ needs.classify_profile.outputs.profile }}
         run: |
           set -euo pipefail
-          candidate_tree="$(git rev-parse HEAD^{tree})"
           python -m scripts.ci.qexp_shards aggregate --sha "$SOURCE_SHA" \
             --repository "$GITHUB_REPOSITORY" \
             --run-id "$GITHUB_RUN_ID" \
-            --candidate-tree "$candidate_tree" \
+            --candidate-tree "$EXPECTED_CANDIDATE_TREE" \
             --validation-profile "$VALIDATION_PROFILE" \
             --require-authoritative \
             --report-dir qexp-shard-reports
-      - name: Require source and every shard to succeed
+      - name: Require every shard to succeed
         if: always()
         env:
-          SOURCE_RESULT: ${{ needs.preflight.result }}
           SHARD_RESULT: ${{ needs.qexp-shards.result }}
-          EVIDENCE_RESULT: ${{ needs.select-evidence.result }}
         run: |
-          [[ "$SOURCE_RESULT" == "success" ]] &&
-          [[ "$SHARD_RESULT" == "success" ]] &&
-          [[ "$EVIDENCE_RESULT" == "success" ]]
+          [[ "$SHARD_RESULT" == "success" ]]
       - name: Preserve aggregate evidence
         if: always()
         uses: actions/upload-artifact@v7
@@ -316,31 +454,189 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  feature-preflight:
+    name: Feature preflight (Python 3.13)
+    needs: [classify_profile, promotion-provenance, select-evidence, preflight, qexp-aggregate]
+    if: >-
+      always() &&
+      needs.classify_profile.result == 'success' &&
+      needs.promotion-provenance.result == 'success' &&
+      ((inputs.reuse_existing && needs.select-evidence.result == 'success' && needs.select-evidence.outputs.reused != 'true') ||
+       (!inputs.reuse_existing && needs.select-evidence.result == 'skipped')) &&
+      needs.classify_profile.outputs.profile == 'feature' &&
+      needs.promotion-provenance.outputs.attested != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require feature source checks and expected qexp shard state
+        env:
+          PROFILE: ${{ needs.classify_profile.outputs.profile }}
+          RUN_QEXP_SHARDS: ${{ needs.classify_profile.outputs.run_qexp_shards }}
+          ATTESTED: ${{ needs.promotion-provenance.outputs.attested }}
+          REUSE_EXISTING: ${{ inputs.reuse_existing && 'true' || 'false' }}
+          EVIDENCE_RESULT: ${{ needs.select-evidence.result }}
+          SOURCE_RESULT: ${{ needs.preflight.result }}
+          AGGREGATE_RESULT: ${{ needs.qexp-aggregate.result }}
+        run: |
+          set -euo pipefail
+          [[ "$PROFILE" == "feature" ]] || exit 1
+          [[ "$ATTESTED" != "true" ]] || exit 1
+          if [[ "$REUSE_EXISTING" == "true" ]]; then
+            [[ "$EVIDENCE_RESULT" == "success" ]] || exit 1
+          elif [[ "$REUSE_EXISTING" == "false" ]]; then
+            [[ "$EVIDENCE_RESULT" == "skipped" ]] || exit 1
+          else
+            exit 1
+          fi
+          [[ "$SOURCE_RESULT" == "success" ]] || exit 1
+          case "$RUN_QEXP_SHARDS" in
+            true)
+              [[ "$AGGREGATE_RESULT" == "success" ]] || exit 1
+              ;;
+            false)
+              [[ "$AGGREGATE_RESULT" == "skipped" ]] || exit 1
+              ;;
+            *)
+              exit 1
+              ;;
+          esac
+
+  release-preflight:
+    name: Release preflight (Python 3.13)
+    needs: [classify_profile, select-evidence, preflight, qexp-aggregate]
+    if: >-
+      always() &&
+      needs.classify_profile.result == 'success' &&
+      ((inputs.reuse_existing && needs.select-evidence.result == 'success' && needs.select-evidence.outputs.reused != 'true') ||
+       (!inputs.reuse_existing && needs.select-evidence.result == 'skipped')) &&
+      needs.classify_profile.outputs.profile == 'release'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require release source checks and complete qexp shard aggregation
+        env:
+          PROFILE: ${{ needs.classify_profile.outputs.profile }}
+          RUN_QEXP_SHARDS: ${{ needs.classify_profile.outputs.run_qexp_shards }}
+          REUSE_EXISTING: ${{ inputs.reuse_existing && 'true' || 'false' }}
+          EVIDENCE_RESULT: ${{ needs.select-evidence.result }}
+          SOURCE_RESULT: ${{ needs.preflight.result }}
+          AGGREGATE_RESULT: ${{ needs.qexp-aggregate.result }}
+        run: |
+          set -euo pipefail
+          [[ "$PROFILE" == "release" ]] || exit 1
+          [[ "$RUN_QEXP_SHARDS" == "true" ]] || exit 1
+          if [[ "$REUSE_EXISTING" == "true" ]]; then
+            [[ "$EVIDENCE_RESULT" == "success" ]] || exit 1
+          elif [[ "$REUSE_EXISTING" == "false" ]]; then
+            [[ "$EVIDENCE_RESULT" == "skipped" ]] || exit 1
+          else
+            exit 1
+          fi
+          [[ "$SOURCE_RESULT" == "success" ]] || exit 1
+          [[ "$AGGREGATE_RESULT" == "success" ]] || exit 1
+
   gate-result:
     if: always()
-    needs: [classify_profile, promotion-provenance, select-evidence, preflight, release-preflight]
+    needs:
+      - classify_profile
+      - promotion-provenance
+      - select-evidence
+      - preflight
+      - qexp-aggregate
+      - feature-preflight
+      - release-preflight
     runs-on: ubuntu-latest
     steps:
-      - name: Require successful evidence or fresh gates
+      - name: Enforce explicit preflight skipped-job state table
         env:
-          EVIDENCE_RESULT: ${{ needs.select-evidence.result }}
           CLASSIFICATION_RESULT: ${{ needs.classify_profile.result }}
           PROVENANCE_RESULT: ${{ needs.promotion-provenance.result }}
-          REUSED: ${{ needs.select-evidence.outputs.reused }}
+          EVIDENCE_RESULT: ${{ needs.select-evidence.result }}
+          SOURCE_RESULT: ${{ needs.preflight.result }}
+          AGGREGATE_RESULT: ${{ needs.qexp-aggregate.result }}
+          FEATURE_RESULT: ${{ needs.feature-preflight.result }}
+          RELEASE_RESULT: ${{ needs.release-preflight.result }}
           PROFILE: ${{ needs.classify_profile.outputs.profile }}
+          RUN_QEXP_SHARDS: ${{ needs.classify_profile.outputs.run_qexp_shards }}
           ATTESTED: ${{ needs.promotion-provenance.outputs.attested }}
-          FRESH_RESULTS: ${{ needs.classify_profile.outputs.profile == 'release' && needs.release-preflight.result || needs.preflight.result }}
+          REUSE_EXISTING: ${{ inputs.reuse_existing && 'true' || 'false' }}
+          REUSED: ${{ needs.select-evidence.outputs.reused }}
+          IS_DEV_PUSH: ${{ github.event_name == 'push' && github.ref == 'refs/heads/dev' && 'true' || 'false' }}
         run: |
           set -euo pipefail
           [[ "$CLASSIFICATION_RESULT" == "success" ]] || exit 1
-          [[ "$EVIDENCE_RESULT" == "success" ]] || exit 1
           [[ "$PROVENANCE_RESULT" == "success" ]] || exit 1
-          if [[ "$REUSED" != "true" ]]; then
-            if [[ "$PROFILE" == "feature" && "$ATTESTED" == "true" ]]; then
-              exit 0
-            fi
-            [[ -n "$FRESH_RESULTS" ]] || exit 1
-            for result in $FRESH_RESULTS; do
-              [[ "$result" == "success" ]] || exit 1
-            done
+          case "$PROFILE" in
+            feature|release) ;;
+            *) exit 1 ;;
+          esac
+          case "$RUN_QEXP_SHARDS" in
+            true|false) ;;
+            *) exit 1 ;;
+          esac
+          case "$ATTESTED" in
+            true|false) ;;
+            *) exit 1 ;;
+          esac
+          case "$REUSE_EXISTING" in
+            true|false) ;;
+            *) exit 1 ;;
+          esac
+          case "$IS_DEV_PUSH" in
+            true|false) ;;
+            *) exit 1 ;;
+          esac
+
+          if [[ "$REUSE_EXISTING" == "true" ]]; then
+            [[ "$EVIDENCE_RESULT" == "success" ]] || exit 1
+            case "$REUSED" in
+              true|false) ;;
+              *) exit 1 ;;
+            esac
+            effective_reused="$REUSED"
+          else
+            [[ "$EVIDENCE_RESULT" == "skipped" ]] || exit 1
+            case "$REUSED" in
+              ""|false) ;;
+              *) exit 1 ;;
+            esac
+            effective_reused="false"
           fi
+
+          # Explicit 6-scenario skipped-job state table:
+          #   1. Lightweight feature promote / standalone feature dispatch
+          #   2. Qexp feature promote
+          #   3. Unattested dev feature push
+          #   4. Attested dev feature push
+          #   5. Fresh release (dev release push or fresh release workflow_call)
+          #   6. Reused release (exact-SHA dev release evidence reused)
+          state="$IS_DEV_PUSH|$PROFILE|$RUN_QEXP_SHARDS|$ATTESTED|$REUSE_EXISTING|$effective_reused|$SOURCE_RESULT|$AGGREGATE_RESULT|$FEATURE_RESULT|$RELEASE_RESULT"
+          case "$state" in
+            # 1. Lightweight feature promote (or standalone feature dispatch)
+            "false|feature|false|false|false|false|success|skipped|success|skipped")
+              ;;
+            # 2. Qexp feature promote
+            "false|feature|true|false|false|false|success|success|success|skipped")
+              ;;
+            # 3. Unattested dev feature push
+            "true|feature|false|false|false|false|success|skipped|success|skipped")
+              ;;
+            # 4. Attested dev feature push
+            "true|feature|false|true|false|false|skipped|skipped|skipped|skipped")
+              ;;
+            # 5. Fresh release (even if feature attestation is unexpectedly present)
+            "true|release|true|false|false|false|success|success|skipped|success" | \
+            "true|release|true|true|false|false|success|success|skipped|success" | \
+            "false|release|true|false|false|false|success|success|skipped|success" | \
+            "false|release|true|true|false|false|success|success|skipped|success" | \
+            "false|release|true|false|true|false|success|success|skipped|success" | \
+            "false|release|true|true|true|false|success|success|skipped|success")
+              ;;
+            # 6. Reused release
+            "false|release|true|false|true|true|skipped|skipped|skipped|skipped")
+              ;;
+            *)
+              echo "Invalid preflight job state: $state" >&2
+              exit 1
+              ;;
+          esac

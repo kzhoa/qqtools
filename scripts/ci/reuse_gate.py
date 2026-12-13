@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 GATES = {
-    "feature-preflight": ("CPU-only preflight (Python 3.13)",),
+    "feature-preflight": ("Feature preflight (Python 3.13)",),
     "release-preflight": ("Release preflight (Python 3.13)",),
 }
 PROMOTION_PROVENANCE_JOB = "Trusted promotion provenance"

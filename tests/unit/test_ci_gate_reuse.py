@@ -289,6 +289,55 @@ def test_successful_feature_job_selects_fresh_release_preflight(monkeypatch, inc
     assert reuse_gate.find_evidence("release-preflight") is None
 
 
+def test_gates_match_preflight_workflow_terminal_job_names():
+    from pathlib import Path
+
+    import yaml
+
+    root = Path(__file__).resolve().parents[2]
+    jobs = yaml.safe_load((root / ".github/workflows/preflight.yml").read_text(encoding="utf-8"))["jobs"]
+    assert reuse_gate.GATES["feature-preflight"] == ("Feature preflight (Python 3.13)",)
+    assert reuse_gate.GATES["release-preflight"] == ("Release preflight (Python 3.13)",)
+    assert jobs["feature-preflight"]["name"] == reuse_gate.GATES["feature-preflight"][0]
+    assert jobs["release-preflight"]["name"] == reuse_gate.GATES["release-preflight"][0]
+
+
+def test_six_shard_feature_preflight_never_masquerades_as_release_evidence(monkeypatch):
+    """Acceptance Matrix #14: A 6-shard feature run with green qexp-aggregate never emits release evidence."""
+    run = run_fixture()
+    jobs = [
+        {"name": "CPU-only preflight (Python 3.13)", "status": "completed", "conclusion": "success"},
+        {"name": "qexp ordinary shard 0", "status": "completed", "conclusion": "success"},
+        {"name": "qexp ordinary shard 1", "status": "completed", "conclusion": "success"},
+        {"name": "qexp ordinary shard 2", "status": "completed", "conclusion": "success"},
+        {"name": "qexp ordinary shard 3", "status": "completed", "conclusion": "success"},
+        {"name": "qexp lifecycle shard 0", "status": "completed", "conclusion": "success"},
+        {"name": "qexp lifecycle shard 1", "status": "completed", "conclusion": "success"},
+        {"name": "Aggregate qexp shard evidence", "status": "completed", "conclusion": "success"},
+        {"name": "Feature preflight (Python 3.13)", "status": "completed", "conclusion": "success"},
+        {"name": "Release preflight (Python 3.13)", "status": "completed", "conclusion": "skipped"},
+    ]
+    setup_api(monkeypatch, [run], [run, {"jobs": jobs}])
+    assert reuse_gate.find_evidence("release-preflight") is None
+
+    setup_api(monkeypatch, [run], [run, {"jobs": jobs}])
+    assert (
+        reuse_gate.find_evidence("feature-preflight") == "https://github.com/kzhoa/qqtools/actions/runs/10/attempts/1"
+    )
+
+
+def test_cpu_only_source_job_alone_does_not_satisfy_feature_preflight_when_terminal_job_failed(monkeypatch):
+    run = run_fixture()
+    jobs = [
+        {"name": "CPU-only preflight (Python 3.13)", "status": "completed", "conclusion": "success"},
+        {"name": "Aggregate qexp shard evidence", "status": "completed", "conclusion": "failure"},
+        {"name": "Feature preflight (Python 3.13)", "status": "completed", "conclusion": "failure"},
+    ]
+    setup_api(monkeypatch, [run], [run, {"jobs": jobs}])
+    with pytest.raises(RuntimeError, match="unsuccessful"):
+        reuse_gate.find_evidence("feature-preflight")
+
+
 @pytest.mark.parametrize("conclusion", ["failure", "skipped", "cancelled"])
 def test_unexplained_unsuccessful_release_job_fails_closed(monkeypatch, conclusion):
     run = run_fixture()

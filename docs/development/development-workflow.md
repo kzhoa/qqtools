@@ -53,7 +53,15 @@ that prefix merely to save work or request a review.
 Promotion is a governed repository operation. The feature must contain the
 current `dev` head. The promotion candidate excludes `.dev/**`; governance and
 the complete shared preflight must pass against that candidate before `dev`
-changes. The configured promotion workflow is authoritative for that complete
+changes. During promotion preflight, path classification against `origin/dev`
+records the verified `base_dev_sha` and stripped `candidate_tree`, verifies that
+every executed validation job operates on that exact stripped tree, and runs the
+six minimal-environment `qexp` shards in parallel with source checks (plus the
+`qpipeline`→`qexp` live-progress slow node when `qpipeline` paths change)
+whenever `qexp`-affecting or shared CI/packaging paths change. Before attesting
+or pushing, `promote-feature` verifies that remote `origin/dev` still matches
+`base_dev_sha` and that the prepared squash tree matches `candidate_tree`.
+The configured promotion workflow is authoritative for that complete
 candidate gate and must not advance `dev` when it fails. Before requesting
 promotion, run governance, `ruff check src tests scripts`,
 `ruff format --check src tests scripts`, and relevant focused tests locally.
@@ -114,14 +122,21 @@ notifications in GitHub notification settings for completion/failure updates.
 ## Reusing gate evidence
 
 Reuse accepts only `kzhoa`-requested and `kzhoa`-rerun executions on `dev`, created
-within the last 24 hours, for the identical commit SHA. Feature and release source
-evidence are distinct jobs in `preflight.yml`; a release accepts only a completed
-workflow run (`conclusion == "success"`) whose latest-attempt
-`Release preflight (Python 3.13)` aggregate job succeeded. Its source checks,
-all six authoritative latest-attempt qexp shards, exact-SHA provenance and
-100% nodeid full-coverage reconciliation, 1200-second process-group hard timeout,
-and per-case lifecycle budgets must all pass (`Release source checks` alone is not
-reusable evidence); exceeding the 600-second cross-shard wall-time budget emits a
+within the last 24 hours, for the identical commit SHA. `select-evidence`
+allocates a runner only when `reuse_existing` is enabled. Feature and release
+terminal gate evidence are strictly separated jobs in `preflight.yml`
+(`Feature preflight (Python 3.13)` vs `Release preflight (Python 3.13)`): feature
+runs — even six-shard `qexp` feature promotions — complete
+`Feature preflight (Python 3.13)` and skip `Release preflight (Python 3.13)`, so
+feature shard runs never emit reusable release evidence. A release accepts only a
+completed workflow run (`conclusion == "success"`) whose latest-attempt
+`Release preflight (Python 3.13)` terminal job succeeded after
+`Release source checks (Python 3.13)` and `Aggregate qexp shard evidence`. Its
+source checks, all six authoritative latest-attempt qexp shards, exact-SHA and
+stripped-tree provenance, 100% nodeid full-coverage reconciliation, 1200-second
+process-group hard timeout, and per-case lifecycle budgets must all pass
+(`Release source checks` or `Aggregate qexp shard evidence` alone is not reusable
+evidence); exceeding the 600-second cross-shard wall-time budget emits a
 visible Actions summary warning rather than failing the gate.
 See [test governance](test-governance.md) for shard and report semantics. An attested feature promotion whose duplicate job
 was skipped is not release evidence. Evidence jobs must finish successfully. The run attempt is fixed while
@@ -145,7 +160,13 @@ workflow, tests, or dependency declaration edits change the SHA and invalidate
 reuse. Manually dispatch Preflight for a fresh source run; for fresh artifact
 verification use PR CI or the release dispatch, which always executes artifact
 tests. Feature and squash commits remain separate candidates and are not equated
-by tree or commit message. Version-tag publishing keeps its own exact-wheel gate.
+by tree or commit message. Version-tag publishing enforces its own isolated
+exact-wheel smoke gate in `publish.yml`: after building `dist/*`, it asserts a
+single `dist/qqtools-*.whl` artifact, installs that exact wheel in a clean
+virtualenv outside the repository working tree with `PYTHONPATH` unset, verifies
+`site-packages` import resolution, `__version__`, core imports (`qqtools`,
+`qqtools.o3`, `qqtools.plugins.qexp`), and `qexp --help`, and then publishes the
+untouched `dist/*` distributions without rebuilding.
 
 ## Standard administrator version release
 
@@ -237,7 +258,9 @@ does not permit other direct changes to `dev`.
    that commit is not an ancestor of `dev`. Never move a published tag.
 7. **Verify publication.** The tag starts `publish.yml`, which checks that the
    tagged commit is reachable from `main` and that the tag, package version, and
-   changelog agree. It builds the distributions, creates the GitHub Release, and publishes to PyPI. Confirm the
+   changelog agree. It builds the distributions, smoke-tests the exact built wheel
+   in an isolated clean virtualenv outside the repository working tree, creates the
+   GitHub Release, and publishes the untouched `dist/*` artifacts to PyPI. Confirm the
    workflow, release assets, release notes, and both PyPI distributions before
    declaring the release complete. If publication fails, inspect which outputs
    already exist and follow the

@@ -74,6 +74,7 @@ jobs:
     with:
       profile: feature
       strip_dev_state: true
+      classify_base_ref: origin/dev
 
   promote-feature:
     if: >-
@@ -130,10 +131,26 @@ jobs:
           PROMOTION_ATTEMPT: ${{ github.run_attempt }}
           REPOSITORY: ${{ github.repository }}
           PROVENANCE_PATH: ${{ runner.temp }}/qqtools-promotion-provenance.json
+          VALIDATED_BASE_DEV_SHA: ${{ needs.preflight-feature-promotion.outputs.base_dev_sha }}
+          VALIDATED_CANDIDATE_TREE: ${{ needs.preflight-feature-promotion.outputs.candidate_tree }}
         run: |
           set -euo pipefail
+          if [[ -z "${VALIDATED_BASE_DEV_SHA:-}" || ! "$VALIDATED_BASE_DEV_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Missing or invalid validated base_dev_sha from preflight-feature-promotion." >&2
+            exit 1
+          fi
+          if [[ -z "${VALIDATED_CANDIDATE_TREE:-}" || ! "$VALIDATED_CANDIDATE_TREE" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Missing or invalid validated candidate_tree from preflight-feature-promotion." >&2
+            exit 1
+          fi
+
           git fetch origin dev
           dev_sha="$(git rev-parse origin/dev)"
+
+          if [[ "$dev_sha" != "$VALIDATED_BASE_DEV_SHA" ]]; then
+            echo "Remote origin/dev ($dev_sha) differs from validated base_dev_sha ($VALIDATED_BASE_DEV_SHA); rebase or rerun promotion." >&2
+            exit 1
+          fi
 
           if ! git merge-base --is-ancestor "$dev_sha" HEAD; then
             echo "Feature branch is behind dev. Rebase/rebuild it on the current dev before promotion."
@@ -150,6 +167,10 @@ jobs:
           rm -rf .dev
           git add -A
           tree_sha="$(git write-tree)"
+          if [[ "$tree_sha" != "$VALIDATED_CANDIDATE_TREE" ]]; then
+            echo "Prepared squash tree ($tree_sha) differs from validated candidate_tree ($VALIDATED_CANDIDATE_TREE)." >&2
+            exit 1
+          fi
           dev_tree="$(git rev-parse "$dev_sha^{tree}")"
           if [[ "$tree_sha" == "$dev_tree" ]]; then
             echo "Promotion contains no changes after stripping .dev/**."

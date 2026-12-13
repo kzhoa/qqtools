@@ -32,10 +32,13 @@ THREAD_BOUNDED_ENV = {
     "OPENBLAS_NUM_THREADS": "1",
     "NUMEXPR_NUM_THREADS": "1",
 }
+QPIPELINE_LIVE_PROGRESS_SLOW_NODE = (
+    "tests/integration/functional/test_qpipeline/test_qexp_live_progress.py::"
+    "test_unchanged_qpipeline_command_reaches_task_show_progress"
+)
 RELEASE_SLOW_INTEGRATION_NODES = (
     "tests/integration/torch/test_qdataset_process_boundaries.py::test_dataloader_and_file_lock_process_boundaries",
-    "tests/integration/functional/test_qpipeline/test_qexp_live_progress.py::"
-    "test_unchanged_qpipeline_command_reaches_task_show_progress",
+    QPIPELINE_LIVE_PROGRESS_SLOW_NODE,
     "tests/integration/test_lmdb_reader_lifecycle.py::test_child_reopens_parent_readers_without_invalidating_parent",
     "tests/integration/test_lmdb_reader_lifecycle.py::test_gc_finalizer_cannot_deadlock_or_invalidate_inflight_lease",
     "tests/integration/test_local_responsibility_storage.py::test_incomplete_writer_marker_survives_transaction_and_replay_crashes",
@@ -147,6 +150,11 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--release-base")
     parser.add_argument("--release-head")
     parser.add_argument("--release-actor")
+    parser.add_argument(
+        "--include-live-progress-slow",
+        action="store_true",
+        help="Also execute the qpipeline->qexp live-progress slow integration node under --profile feature",
+    )
     return parser
 
 
@@ -155,15 +163,21 @@ def _commands(
     release_base: str | None,
     release_head: str | None,
     release_actor: str | None,
+    include_live_progress_slow: bool = False,
 ) -> tuple[tuple[str, ...], ...]:
     if profile == "feature":
         if any(value is not None for value in (release_base, release_head, release_actor)):
             _parser().error("--release-base, --release-head, and --release-actor require --profile release-source")
-        return (*_common_commands(), *_feature_tail_commands())
+        commands = (*_common_commands(), *_feature_tail_commands())
+        if include_live_progress_slow:
+            return (*commands, (PYTHON, "-m", "pytest", QPIPELINE_LIVE_PROGRESS_SLOW_NODE, "-q"))
+        return commands
     if profile == "release":
         _parser().error(LEGACY_RELEASE_PROFILE_ERROR)
     if profile != "release-source":
         _parser().error(f"invalid choice: {profile!r} (choose from 'feature', 'release-source')")
+    if include_live_progress_slow:
+        _parser().error("--include-live-progress-slow is only supported with --profile feature")
     if not all((release_base, release_head, release_actor)):
         _parser().error("--profile release-source requires --release-base, --release-head, and --release-actor")
     slow_workers = resolve_worker_count(cap=6)
@@ -194,7 +208,13 @@ def _commands(
 
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
-    commands = _commands(args.profile, args.release_base, args.release_head, args.release_actor)
+    commands = _commands(
+        args.profile,
+        args.release_base,
+        args.release_head,
+        args.release_actor,
+        args.include_live_progress_slow,
+    )
     error = check_prerequisites()
     if error:
         print(error, file=sys.stderr)

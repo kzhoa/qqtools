@@ -102,11 +102,13 @@ def test_dev_preflight_selects_distinct_feature_and_release_profiles() -> None:
 
 
 def test_preflight_wires_cross_attempt_shard_provenance_and_exact_fetch() -> None:
-    jobs = yaml.safe_load(_workflow("preflight.yml"))["jobs"]
+    preflight_doc = yaml.safe_load(_workflow("preflight.yml"))
+    jobs = preflight_doc["jobs"]
 
     shard_steps = jobs["qexp-shards"]["steps"]
     run_shard = next(step for step in shard_steps if step.get("name") == "Run complete phase shard")
     assert run_shard["env"]["VALIDATION_PROFILE"] == "${{ needs.classify_profile.outputs.profile }}"
+    assert run_shard["env"]["EXPECTED_CANDIDATE_TREE"] == "${{ needs.classify_profile.outputs.candidate_tree }}"
     for flag in (
         '--phase "$SHARD_PHASE"',
         '--index "$SHARD_INDEX"',
@@ -114,15 +116,15 @@ def test_preflight_wires_cross_attempt_shard_provenance_and_exact_fetch() -> Non
         '--repository "$GITHUB_REPOSITORY"',
         '--run-id "$GITHUB_RUN_ID"',
         '--run-attempt "$GITHUB_RUN_ATTEMPT"',
-        '--candidate-tree "$candidate_tree"',
+        '--candidate-tree "$EXPECTED_CANDIDATE_TREE"',
         '--validation-profile "$VALIDATION_PROFILE"',
     ):
         assert flag in run_shard["run"]
 
-    release_steps = jobs["release-preflight"]["steps"]
-    assert not any(str(step.get("uses", "")).startswith("actions/download-artifact@") for step in release_steps)
+    aggregate_steps = jobs["qexp-aggregate"]["steps"]
+    assert not any(str(step.get("uses", "")).startswith("actions/download-artifact@") for step in aggregate_steps)
     fetch_step = next(
-        step for step in release_steps if step.get("name") == "Fetch authoritative shard evidence across attempts"
+        step for step in aggregate_steps if step.get("name") == "Fetch authoritative shard evidence across attempts"
     )
     assert fetch_step["env"]["GH_TOKEN"] == "${{ github.token }}"
     for flag in (
@@ -135,18 +137,107 @@ def test_preflight_wires_cross_attempt_shard_provenance_and_exact_fetch() -> Non
         assert flag in fetch_step["run"]
 
     aggregate_step = next(
-        step for step in release_steps if step.get("name") == "Verify exact full coverage and shard provenance"
+        step for step in aggregate_steps if step.get("name") == "Verify exact full coverage and shard provenance"
     )
     for flag in (
         'scripts.ci.qexp_shards aggregate --sha "$SOURCE_SHA"',
         '--repository "$GITHUB_REPOSITORY"',
         '--run-id "$GITHUB_RUN_ID"',
-        '--candidate-tree "$candidate_tree"',
+        '--candidate-tree "$EXPECTED_CANDIDATE_TREE"',
         '--validation-profile "$VALIDATION_PROFILE"',
         "--require-authoritative",
         "--report-dir qexp-shard-reports",
     ):
         assert flag in aggregate_step["run"]
+
+
+def test_feature_promotion_wires_closed_loop_classification_outputs_and_tree_verification() -> None:
+    preflight_doc = yaml.safe_load(_workflow("preflight.yml"))
+    governance_doc = yaml.safe_load(_workflow("repository-governance.yml"))
+
+    workflow_call = preflight_doc[True]["workflow_call"]
+    assert workflow_call["inputs"]["classify_base_ref"]["default"] == ""
+    assert workflow_call["outputs"]["base_dev_sha"]["value"] == "${{ jobs.classify_profile.outputs.base_dev_sha }}"
+    assert workflow_call["outputs"]["candidate_tree"]["value"] == "${{ jobs.classify_profile.outputs.candidate_tree }}"
+    assert (
+        workflow_call["outputs"]["run_qexp_shards"]["value"] == "${{ jobs.classify_profile.outputs.run_qexp_shards }}"
+    )
+
+    preflight_jobs = preflight_doc["jobs"]
+    for job_name in ("preflight", "qexp-shards"):
+        steps = preflight_jobs[job_name]["steps"]
+        strip_index = next(
+            idx
+            for idx, step in enumerate(steps)
+            if step.get("if") == "inputs.strip_dev_state" and step.get("run") == "rm -rf .dev"
+        )
+        verify_index = next(
+            idx
+            for idx, step in enumerate(steps)
+            if 'scripts.ci.path_classifier verify-tree --expected-tree "$EXPECTED_CANDIDATE_TREE"'
+            in step.get("run", "")
+        )
+        assert strip_index < verify_index
+
+    run_preflight_step = next(
+        step
+        for step in preflight_jobs["preflight"]["steps"]
+        if step.get("name") == "Run shared preflight gates in CI tox shell"
+    )
+    assert (
+        run_preflight_step["env"]["RUN_LIVE_PROGRESS_SLOW"]
+        == "${{ needs.classify_profile.outputs.run_live_progress_slow }}"
+    )
+    assert "--include-live-progress-slow" in run_preflight_step["run"]
+
+    gov_jobs = governance_doc["jobs"]
+    assert gov_jobs["preflight-feature-promotion"]["with"] == {
+        "profile": "feature",
+        "strip_dev_state": True,
+        "classify_base_ref": "origin/dev",
+    }
+    prepare_step = next(
+        step for step in gov_jobs["promote-feature"]["steps"] if step.get("name") == "Prepare promotion"
+    )
+    assert (
+        prepare_step["env"]["VALIDATED_BASE_DEV_SHA"] == "${{ needs.preflight-feature-promotion.outputs.base_dev_sha }}"
+    )
+    assert (
+        prepare_step["env"]["VALIDATED_CANDIDATE_TREE"]
+        == "${{ needs.preflight-feature-promotion.outputs.candidate_tree }}"
+    )
+    assert '[[ "$dev_sha" != "$VALIDATED_BASE_DEV_SHA" ]]' in prepare_step["run"]
+    assert '[[ "$tree_sha" != "$VALIDATED_CANDIDATE_TREE" ]]' in prepare_step["run"]
+
+
+def test_select_evidence_skips_when_reuse_disabled_without_cascade_skipping_downstream_jobs() -> None:
+    jobs = yaml.safe_load(_workflow("preflight.yml"))["jobs"]
+    assert jobs["select-evidence"]["if"] == "inputs.reuse_existing"
+
+    downstream_of_evidence = [
+        name
+        for name, job in jobs.items()
+        if "select-evidence" in ([job["needs"]] if isinstance(job.get("needs"), str) else job.get("needs", []))
+    ]
+    assert set(downstream_of_evidence) == {
+        "preflight",
+        "qexp-shards",
+        "qexp-aggregate",
+        "feature-preflight",
+        "release-preflight",
+        "gate-result",
+    }
+    for name in downstream_of_evidence:
+        condition = jobs[name].get("if", "")
+        assert "always()" in condition, f"{name} depends on conditional select-evidence and must use always()"
+        if name != "gate-result":
+            assert "!inputs.reuse_existing && needs.select-evidence.result == 'skipped'" in condition
+
+
+def test_pull_request_target_keeps_protected_path_checks_inline_without_checkout() -> None:
+    inspect_job = yaml.safe_load(_workflow("repository-governance.yml"))["jobs"]["inspect-pull-request"]
+    assert inspect_job["if"] == "github.event_name == 'pull_request_target'"
+    assert not any(str(step.get("uses", "")).startswith("actions/checkout@") for step in inspect_job["steps"])
 
 
 def test_publish_rejects_tags_that_are_not_reachable_from_main() -> None:

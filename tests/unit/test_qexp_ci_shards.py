@@ -829,28 +829,94 @@ def test_run_shard_fails_closed_before_creating_shard_directory_when_rich_is_imp
 
 def test_reusable_release_evidence_requires_source_shards_and_aggregation() -> None:
     jobs = yaml.safe_load((ROOT / ".github/workflows/preflight.yml").read_text(encoding="utf-8"))["jobs"]
-    gate = jobs["release-preflight"]
-    assert gate["name"] == "Release preflight (Python 3.13)"
-    assert set(gate["needs"]) >= {"preflight", "qexp-shards", "select-evidence"}
-    assert "always()" in gate["if"]
-    assert "release-preflight" in jobs["gate-result"]["needs"]
-    commands = "\n".join(step.get("run", "") for step in gate["steps"])
-    normalized_commands = " ".join(commands.replace("\\\n", " ").split())
-    assert "qexp_shards fetch-shards" in normalized_commands
-    assert 'qexp_shards aggregate --sha "$SOURCE_SHA"' in normalized_commands
-    assert "--require-authoritative" in normalized_commands
-    for result in ("SOURCE_RESULT", "SHARD_RESULT", "EVIDENCE_RESULT"):
-        assert f'[[ "${result}" == "success" ]]' in commands
+
+    aggregate_job = jobs["qexp-aggregate"]
+    assert aggregate_job["name"] == "Aggregate qexp shard evidence"
+    assert set(aggregate_job["needs"]) >= {"classify_profile", "promotion-provenance", "select-evidence", "qexp-shards"}
+    assert "always()" in aggregate_job["if"]
+    aggregate_commands = "\n".join(step.get("run", "") for step in aggregate_job["steps"])
+    normalized_aggregate = " ".join(aggregate_commands.replace("\\\n", " ").split())
+    assert "qexp_shards fetch-shards" in normalized_aggregate
+    assert 'qexp_shards aggregate --sha "$SOURCE_SHA"' in normalized_aggregate
+    assert '--candidate-tree "$EXPECTED_CANDIDATE_TREE"' in normalized_aggregate
+    assert '--validation-profile "$VALIDATION_PROFILE"' in normalized_aggregate
+    assert "--require-authoritative" in normalized_aggregate
+    assert '[[ "$SHARD_RESULT" == "success" ]]' in aggregate_commands
+    verify_step = next(
+        step for step in aggregate_job["steps"] if step.get("name") == "Verify exact full coverage and shard provenance"
+    )
+    assert verify_step["env"]["GITHUB_REPOSITORY"] == "${{ github.repository }}"
+    assert verify_step["env"]["GITHUB_RUN_ID"] == "${{ github.run_id }}"
+    assert verify_step["env"]["EXPECTED_CANDIDATE_TREE"] == "${{ needs.classify_profile.outputs.candidate_tree }}"
+
+    feature_gate = jobs["feature-preflight"]
+    assert feature_gate["name"] == "Feature preflight (Python 3.13)"
+    assert set(feature_gate["needs"]) >= {
+        "classify_profile",
+        "promotion-provenance",
+        "select-evidence",
+        "preflight",
+        "qexp-aggregate",
+    }
+    assert "always()" in feature_gate["if"]
+    assert "needs.classify_profile.outputs.profile == 'feature'" in feature_gate["if"]
+
+    release_gate = jobs["release-preflight"]
+    assert release_gate["name"] == "Release preflight (Python 3.13)"
+    assert set(release_gate["needs"]) >= {"classify_profile", "select-evidence", "preflight", "qexp-aggregate"}
+    assert "always()" in release_gate["if"]
+    assert "needs.classify_profile.outputs.profile == 'release'" in release_gate["if"]
+    assert "feature" not in release_gate["if"]
+    release_commands = "\n".join(step.get("run", "") for step in release_gate["steps"])
+    for result in ("SOURCE_RESULT", "AGGREGATE_RESULT"):
+        assert f'[[ "${result}" == "success" ]]' in release_commands
+
+    assert {"feature-preflight", "release-preflight", "qexp-aggregate"} <= set(jobs["gate-result"]["needs"])
+
     shards = jobs["qexp-shards"]
     assert shards["strategy"]["fail-fast"] is False
     assert {(item["phase"], item["index"]) for item in shards["strategy"]["matrix"]["include"]} == {
         (phase, index) for phase, count in qexp_shards.PHASE_COUNTS.items() for index in range(count)
     }
-    verify_step = next(
-        step for step in gate["steps"] if step.get("name") == "Verify exact full coverage and shard provenance"
+    shard_steps = shards["steps"]
+    assert any(step.get("if") == "inputs.strip_dev_state" and step.get("run") == "rm -rf .dev" for step in shard_steps)
+    assert any(
+        'scripts.ci.path_classifier verify-tree --expected-tree "$EXPECTED_CANDIDATE_TREE"' in step.get("run", "")
+        for step in shard_steps
     )
-    assert verify_step["env"]["GITHUB_REPOSITORY"] == "${{ github.repository }}"
-    assert verify_step["env"]["GITHUB_RUN_ID"] == "${{ github.run_id }}"
+
+
+def test_feature_profile_shard_aggregation_binds_stripped_candidate_tree_and_rejects_release_profile_mismatch(
+    tmp_path: Path,
+) -> None:
+    stripped_tree = "a" * 40
+    feature_reports = _populate_shard_tree(
+        tmp_path / "feature-reports",
+        sha="feat_sha_123",
+        candidate_tree=stripped_tree,
+        validation_profile="feature",
+    )
+    summary = qexp_shards.aggregate(
+        feature_reports,
+        "feat_sha_123",
+        repository="kzhoa/qqtools",
+        run_id="9001",
+        candidate_tree=stripped_tree,
+        validation_profile="feature",
+    )
+    assert summary["status"] == "passed"
+    assert summary["candidate_tree"] == stripped_tree
+    assert summary["validation_profile"] == "feature"
+
+    with pytest.raises(ValueError, match="validation_profile"):
+        qexp_shards.aggregate(
+            feature_reports,
+            "feat_sha_123",
+            repository="kzhoa/qqtools",
+            run_id="9001",
+            candidate_tree=stripped_tree,
+            validation_profile="release",
+        )
 
 
 @pytest.mark.parametrize(
