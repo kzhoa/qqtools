@@ -7,6 +7,9 @@
 - qexp (compatibility level L0 / L1):
   - Add `ranked-queue-v1` opt-in core scheduling contract and bounded First-Fit `ready_v3` sidecar index (`QQTOOLS-COMPAT-0037`, L1 machine-rolling compatible): Fork B+ Task placement (`group` / `machines` / `private`), `qexp run` / `clone` `--worker` and `--front` controls, `qexp task move` (`--front`/`--back`), `qexp task pause`, `qexp task resume`, and `qexp task placement set` (`--group-pool`/`--worker`), monotonic `queue_rank` authority, single-bucket/subset-capped `ready_v3` traversal with resumable compaction and crash-consistent rebuilds, `primary_demand` quiescence and cross-lane reservation guards, and online Project activation (`--enable-ranked-queue`) while preserving legacy `cursor_v1` Projects.
   - Add strictly read-only `qexp queue` visualization (L0) for inspecting queued Tasks, placement eligibility, machine capacity/budget summaries, and blockers (reporting `completeness: "unsupported"` on `ranked-queue-v1` / `ranked-queue-activating-v1` Projects).
+- `qqtools.o3` (compatibility level L0):
+  - Add per-path `path_scales` support and CUDA zero-copy per-output-bucket fused GEMM for `mode="uvw"`, `c_in2 == 1` (`learned` and shared `external` weights) in `CGTP` with strict ordered-sequence/finiteness validation, `device="meta"` compatibility, and `extra_repr` reporting.
+  - Add CUDA `matmul` fast path for `S2Grid` (`to_grid`/`from_grid`), analytic low-degree (`l=0, 1`) `wigner_D` with second-order autograd preservation, and order-invariant `autocast` dtype handling in `Irreps.D`.
 - `qqtools.torch.qscatter` (compatibility level L0):
   - Add dispatch-free atomic scatter operations (`scatter_add`, `scatter_sum`, `scatter_mean`, `scatter_max`, `scatter_min`, `scatter_prod`), `SoftmaxLayout`, and `padded_softmax`.
 
