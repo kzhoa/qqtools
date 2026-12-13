@@ -188,7 +188,7 @@ def test_stale_paused_interval_expires_when_idle_returns_after_grace(tmp_path):
         assert supervisor.shutdown()
 
 
-@pytest.mark.parametrize("trigger", ["busy", "launch_handoff_pending", "gpu_reserved"])
+@pytest.mark.parametrize("trigger", ["busy", "launch_handoff_pending", "executor_unready", "gpu_reserved"])
 def test_real_demand_and_policy_events_reset_immediately(tmp_path, trigger):
     runtime = _runtime(tmp_path, idle_delay_seconds=60.0)
     clock = [0.0]
@@ -203,13 +203,11 @@ def test_real_demand_and_policy_events_reset_immediately(tmp_path, trigger):
             status = supervisor.tick(demand="busy", gpu_policy=POLICY)
             assert status["reason"] == "busy"
             expected_check = "busy"
-        elif trigger == "launch_handoff_pending":
-            supervisor.set_demand_observation(
-                "unknown", build_demand_observation("launch_handoff_pending"), agent_instance_id="agent-1"
-            )
+        elif trigger in {"launch_handoff_pending", "executor_unready"}:
+            supervisor.set_demand_observation("unknown", build_demand_observation(trigger), agent_instance_id="agent-1")
             status = supervisor.tick(demand="unknown", gpu_policy=POLICY)
             assert status["reason"] == "unknown_demand"
-            expected_check = "launch_handoff_pending"
+            expected_check = trigger
         else:
             reserve(runtime.root, "training", [0])
             status = supervisor.tick(demand="idle", gpu_policy=POLICY)
@@ -250,5 +248,35 @@ def test_unknown_demand_cannot_start_interval_or_launch(tmp_path):
             assert status["state"] == "waiting"
             assert status["reason"] == "unknown_demand"
             assert read_idle_job_ownership(runtime.root) is None
+    finally:
+        assert supervisor.shutdown()
+
+
+def test_idle_guard_rejection_resets_idle_interval_immediately(tmp_path, monkeypatch):
+    from qqtools.plugins.qexp.agent.idle_guard_digest import IdleGuardRejection
+
+    runtime = _runtime(tmp_path, idle_delay_seconds=60.0)
+    clock = [0.0]
+    wall = [1_700_000_000.0]
+    supervisor = IdleJobSupervisor(runtime, monotonic=lambda: clock[0], wall_clock=lambda: wall[0])
+    try:
+        assert supervisor.tick(demand="idle", gpu_policy=POLICY)["reason"] == "idle_delay"
+        assert supervisor._idle_since == 0.0
+
+        clock[0] = 60.0
+        wall[0] += 60.0
+
+        def reject_finish(*_args, **_kwargs):
+            raise IdleGuardRejection("lock_busy", project_id="proj-1")
+
+        monkeypatch.setattr(supervisor, "_finish_idle_observation_locked", reject_finish)
+        status = supervisor.tick(demand="idle", gpu_policy=POLICY)
+        assert status["state"] == "waiting"
+        assert status["reason"] == "unknown_demand"
+        assert supervisor._idle_since is None
+        detail = idle_job_status(runtime)["interval_detail"]
+        assert detail["idle_elapsed_seconds"] == 0
+        assert detail["last_reset"]["check"] == "demand_census_unknown"
+        assert detail["last_reset"]["elapsed_seconds"] == pytest.approx(60.0)
     finally:
         assert supervisor.shutdown()

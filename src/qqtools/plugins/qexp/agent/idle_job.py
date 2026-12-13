@@ -85,7 +85,7 @@ DEFAULT_SHUTDOWN_EXTRA_SECONDS = 5.0
 SUPERVISOR_POLL_SECONDS = 0.05
 PREPARATION_TIMEOUT_SECONDS = 30.0
 TRANSIENT_UNKNOWN_DEMAND_GRACE_SECONDS = 15.0
-_IMMEDIATE_RESET_DEMAND_CHECKS = frozenset({"launch_handoff_pending"})
+_IMMEDIATE_RESET_DEMAND_CHECKS = frozenset({"launch_handoff_pending", "executor_unready"})
 
 _INSTANCE_ID_PATTERN = re.compile(r"[0-9a-f]{32}\Z")
 _STOP_REASONS = frozenset(
@@ -1511,7 +1511,6 @@ class IdleJobSupervisor:
                 config,
                 "unknown_demand",
                 expected_owner=owner,
-                allow_transient_pause=(owner is None),
             )
         except _IdleDecisionRejected as exc:
             return self._reject_idle_decision(boot_id, config, str(exc), owner)
