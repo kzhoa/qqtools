@@ -6,7 +6,7 @@ from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
-from ....runtime.authority_scan import EvidenceScan
+from ....runtime.authority_scan import EvidenceScan, validate_evidence_path
 from ....runtime.paths import local_paths, machine_project_paths
 from ....runtime.records import utc_now
 from ....runtime.resources.cpu_lane import retag_cpu_if_matches
@@ -16,6 +16,7 @@ from ....runtime.store import atomic_replace, read_json_limited
 from ....runtime.termination import attempt_control_lock
 from ....runtime.work_budget import diagnostic_increment
 from ...context import MachineRuntime, ProjectBinding
+from ...process_reservation_recovery import registration_reservation
 from .process_watch import (
     authority_evidence_matches_intent,
     binding_signature,
@@ -208,6 +209,24 @@ class OrphanRecovery:
                         retag = retag_cpu_if_matches if identity.cpu_slots is not None else retag_if_matches
                         if not retag(self._runtime.root, identity, attempt_id, recovered_token):
                             return False
+                    reg_path = paths["registrations"] / f"{attempt_id}.json"
+                    if reg_path.exists() and validate_evidence_path(reg_path, paths["root"]):
+                        reg_doc = read_json_limited(reg_path, max_bytes=65_536, record_type="registration")
+                        reg_rec = reg_doc.get("process_registration")
+                        if (
+                            isinstance(reg_rec, dict)
+                            and type(reg_rec.get("protocol_version")) is int
+                            and reg_rec["protocol_version"] == 1
+                            and reg_rec.get("task_id") == parameters["task_id"]
+                            and reg_rec.get("attempt_id") == attempt_id
+                            and reg_rec.get("machine_name") == binding.machine_name
+                            and type(reg_rec.get("fencing_token")) is int
+                            and reg_rec["fencing_token"] == parameters["fencing_token"]
+                            and registration_reservation(reg_rec, paths["root"]) == parameters["reservation_id"]
+                        ):
+                            updated_reg = dict(reg_rec)
+                            updated_reg["fencing_token"] = recovered_token
+                            atomic_replace(reg_path, {"process_registration": updated_reg})
                     process = dict(current["process"])
                     process.update(
                         fencing_token=recovered_token,

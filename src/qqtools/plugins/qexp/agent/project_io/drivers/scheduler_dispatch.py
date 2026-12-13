@@ -2669,11 +2669,18 @@ class SchedulerDispatchDriver:
             identity = self._services.request_identity(request)
             binding = current_bindings.get(identity)
             reservation = reservation_by_id.get(reservation_id)
-            if (
-                binding is None
-                or reservation is None
-                or not self._launch_request_matches_reservation(request, reservation)
-            ):
+            if binding is None:
+                continue
+            if reservation is None or not self._launch_request_matches_reservation(request, reservation):
+                reservation_absent = (
+                    reservation is not None or active_reservation_ids is None or reservation_id not in active_id_set
+                )
+                if reservation_absent:
+                    try:
+                        if self._services.executor.resolve_stale_request(request.request_id, request):
+                            self._services.started_requests.discard(request.request_id)
+                    except (OSError, RuntimeError, ValueError):
+                        pass
                 continue
             service_key = self.launch_service_key(identity)
             try:
