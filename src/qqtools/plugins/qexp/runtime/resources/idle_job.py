@@ -7,6 +7,7 @@ import os
 import re
 import stat
 import uuid
+from collections.abc import Callable
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -69,7 +70,14 @@ def _require_directory(path: Path, label: str) -> bool:
     return True
 
 
-def _read_record_at(dir_fd: int, name: str, idle_root: Path, label: str) -> dict[str, Any] | None:
+def _read_record_at(
+    dir_fd: int,
+    name: str,
+    idle_root: Path,
+    label: str,
+    *,
+    read_json_at_fn: Callable[..., dict[str, Any]] | None = None,
+) -> dict[str, Any] | None:
     path = idle_root / name
     try:
         metadata = os.lstat(name, dir_fd=dir_fd)
@@ -79,8 +87,9 @@ def _read_record_at(dir_fd: int, name: str, idle_root: Path, label: str) -> dict
         raise OSError(f"{label} is unavailable: {path}") from exc
     if not stat.S_ISREG(metadata.st_mode):
         raise ValueError(f"{label} must be a regular file: {path}")
+    reader = read_regular_json_limited_at if read_json_at_fn is None else read_json_at_fn
     try:
-        return read_regular_json_limited_at(
+        return reader(
             dir_fd,
             name,
             max_bytes=IDLE_JOB_RECORD_MAX_BYTES,
@@ -229,9 +238,20 @@ def idle_job_instance_path(root: Path | Any, instance_id: str) -> Path:
     return _idle_job_root(root) / "instances" / validated
 
 
-def read_idle_job_ownership_at(dir_fd: int, idle_root: Path) -> dict[str, Any] | None:
+def read_idle_job_ownership_at(
+    dir_fd: int,
+    idle_root: Path,
+    *,
+    read_json_at_fn: Callable[..., dict[str, Any]] | None = None,
+) -> dict[str, Any] | None:
     """Read and validate ownership from an already-opened idle-job directory descriptor."""
-    value = _read_record_at(dir_fd, "ownership.json", idle_root, "idle_job_ownership")
+    value = _read_record_at(
+        dir_fd,
+        "ownership.json",
+        idle_root,
+        "idle_job_ownership",
+        read_json_at_fn=read_json_at_fn,
+    )
     if value is None:
         return None
     return _validate_ownership(value)

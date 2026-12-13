@@ -28,6 +28,7 @@ from ..commands.batch_mutations import (
     execute_guarded_retry,
 )
 from ..commands.last_pointer import TargetUnavailableError, read_last_task_id
+from ..commands.queue_view import QueueFilterError, build_queue_view
 from ..commands.summary import build_ps_summary, build_task_why
 from ..config_types import RootConfig
 from ..gpu_policy import parse_gpu_id_list, reset_gpu_policy, set_gpu_policy, show_gpu_policy
@@ -157,6 +158,123 @@ def _watch_ps_loop(
 
 def _watch_sleep(interval: float) -> None:
     time.sleep(interval)
+
+
+def _active_project_reservation_ids(payload: dict[str, Any]) -> set[str]:
+    result: set[str] = set()
+    for machine in payload.get("machines") or ():
+        for slot in machine.get("gpu_slots") or ():
+            if slot.get("state") == "reserved_this_project":
+                res_id = slot.get("reservation_id")
+                if isinstance(res_id, str) and res_id:
+                    result.add(res_id)
+    return result
+
+
+def _watch_queue_loop(
+    args: argparse.Namespace,
+    runtime: MachineRuntime,
+    cfg: RootConfig,
+    project_line: str | None = None,
+    on_project_presented: Callable[[], None] | None = None,
+) -> CommandOutcome:
+    interval = _parse_positive_interval(getattr(args, "interval_seconds", None))
+    details = bool(getattr(args, "details", False))
+    color = should_use_color(stream=sys.stdout)
+    is_tty = sys.stdout.isatty() and os.environ.get("TERM") != "dumb"
+    selection_source = getattr(getattr(args, "_resolved_project_selection", None), "source", "cwd")
+    explicit_project = str(args.project) if getattr(args, "project", None) is not None else None
+    local_root = runtime.root if runtime.root.is_dir() else None
+
+    last_good_payload: dict[str, Any] | None = None
+    prev_reservation_ids: set[str] | None = None
+
+    def _build_presentation(
+        *,
+        highlight_ids: set[str] | None = None,
+        stale_banner: str | None = None,
+    ) -> dict[str, object]:
+        pres: dict[str, object] = {
+            "color": color,
+            "details": details,
+            "project_line": project_line,
+            "terminal_width": shutil.get_terminal_size(fallback=(120, 24)).columns,
+        }
+        if is_tty:
+            pres["watch_interval"] = interval
+        if highlight_ids:
+            pres["highlight_reservation_ids"] = sorted(highlight_ids)
+        if stale_banner:
+            pres["stale_banner"] = stale_banner
+        return pres
+
+    def _next_frame(*, is_first: bool) -> str:
+        nonlocal last_good_payload, prev_reservation_ids
+        try:
+            payload = build_queue_view(
+                cfg,
+                selection_source=selection_source,
+                worker=getattr(args, "worker", None),
+                group=getattr(args, "group", None),
+                local_runtime_root=local_root,
+                explicit_project=explicit_project,
+            )
+            if payload.get("completeness") == "unsupported":
+                err = payload.get("error") or {}
+                raise CliOperationalError(
+                    str(err.get("message") or "Unsupported scheduling model."),
+                    code="unsupported_scheduling_model",
+                )
+        except QueueFilterError as exc:
+            raise CliOperationalError(str(exc), code=exc.code) from exc
+        except CliOperationalError:
+            raise
+        except Exception as exc:
+            if is_first or last_good_payload is None:
+                raise CliOperationalError(str(exc), code="queue_observation_failed") from exc
+            banner = f"Stale view: refresh failed ({_sanitize(exc)}); retaining previous frame"
+            return render(
+                CliOutput(OutputKind.QUEUE, last_good_payload, _build_presentation(stale_banner=banner)),
+                "human",
+            )
+
+        current_ids = _active_project_reservation_ids(payload)
+        highlights = (current_ids - prev_reservation_ids) if (is_tty and prev_reservation_ids is not None) else set()
+        prev_reservation_ids = current_ids
+        last_good_payload = payload
+        return render(
+            CliOutput(OutputKind.QUEUE, payload, _build_presentation(highlight_ids=highlights)),
+            "human",
+        )
+
+    rendered_first = False
+    try:
+        if is_tty:
+            from rich.console import Console
+            from rich.live import Live
+            from rich.text import Text
+
+            console = Console(file=sys.stdout, force_terminal=True)
+            frame = _next_frame(is_first=True)
+            with Live(Text.from_ansi(frame), console=console, auto_refresh=False, transient=False) as live:
+                if on_project_presented is not None:
+                    on_project_presented()
+                rendered_first = True
+                while True:
+                    _watch_sleep(interval)
+                    live.update(Text.from_ansi(_next_frame(is_first=False)), refresh=True)
+        while True:
+            frame = _next_frame(is_first=not rendered_first)
+            if rendered_first:
+                sys.stdout.write("\n---\n")
+            sys.stdout.write(frame + "\n")
+            sys.stdout.flush()
+            if not rendered_first and on_project_presented is not None:
+                on_project_presented()
+            rendered_first = True
+            _watch_sleep(interval)
+    except KeyboardInterrupt:
+        return CommandOutcome(130)
 
 
 def _registered_project_machines(shared_root: Path) -> list[str]:
@@ -686,6 +804,39 @@ def dispatch_porcelain_project(
                 {"project_line": project_line, "details": bool(getattr(args, "details", False))},
             ),
         )
+
+    if handler == "porcelain_queue":
+        if getattr(args, "watch", False):
+            return _watch_queue_loop(args, runtime, cfg, project_line, on_project_presented)
+        selection_source = getattr(getattr(args, "_resolved_project_selection", None), "source", "cwd")
+        explicit_project = str(args.project) if getattr(args, "project", None) is not None else None
+        local_root = runtime.root if runtime.root.is_dir() else None
+        try:
+            payload = build_queue_view(
+                cfg,
+                selection_source=selection_source,
+                worker=getattr(args, "worker", None),
+                group=getattr(args, "group", None),
+                local_runtime_root=local_root,
+                explicit_project=explicit_project,
+            )
+        except QueueFilterError as exc:
+            raise CliOperationalError(str(exc), code=exc.code) from exc
+        if payload.get("completeness") == "unsupported":
+            if getattr(args, "format", "human") == "json":
+                return CommandOutcome(1, CliOutput(OutputKind.QUEUE, payload))
+            err = payload.get("error") or {}
+            raise CliOperationalError(
+                str(err.get("message") or "Unsupported Project scheduling model; upgrade qqtools."),
+                code="unsupported_scheduling_model",
+            )
+        presentation: dict[str, object] = {
+            "project_line": project_line,
+            "details": bool(getattr(args, "details", False)),
+            "terminal_width": shutil.get_terminal_size(fallback=(120, 24)).columns,
+            "color": should_use_color(stream=sys.stdout),
+        }
+        return CommandOutcome(0, CliOutput(OutputKind.QUEUE, payload, presentation))
 
     if handler == "porcelain_history":
         from ..runtime.observation.api import list_history_page

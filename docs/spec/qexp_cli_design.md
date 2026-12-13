@@ -89,6 +89,7 @@ Every story line is evaluated against these targets:
 | S1 | Fresh machine, first Project: init -> create Project -> enroll -> submit -> observe running | Porcelain + setup | Normative (§2.4) |
 | S2 | Second machine joins an existing shared Project | Porcelain + setup | Normative (§2.4.1) |
 | S3 | Daily loop: submit -> inspect -> read logs -> diagnose failure -> retry | Porcelain | Normative (§2.5) |
+| S3b | Inspect per-machine GPU occupancy, waiting order, and why a Task is waiting with `qexp queue` (or live `qexp queue --watch`) | Porcelain | Normative |
 | S4 | Parameter sweep: submit manifest as Group, watch progress, cancel subset, add controls | Porcelain | Planned (behavior in product spec §11.2, §11.5) |
 | S5 | Borrow capacity: home machine busy, share work, other machines pick it up | Porcelain + Plumbing | Planned (behavior in product spec §11.3, §11.4) |
 | S6 | Tune this machine: visible GPUs, CPU slots, idle job, agent mode | Porcelain + Plumbing | Planned |
@@ -359,8 +360,8 @@ Rules:
 
 ### 4.1 Everyday Commands
 
-- **Purpose:** Daily stories (S1, S3, S4, S6, S7, S8, S8b, S8c) and scripting. Flat verbs (19):
-  `ps` (`--watch`), `history`, `run`, `clone`, `show`, `why`, `logs`, `cancel`, `retry`, `wait`,
+- **Purpose:** Daily stories (S1, S3, S4, S6, S7, S8, S8b, S8c) and scripting. Flat verbs (20):
+  `ps` (`--watch`), `queue` (`--watch`), `history`, `run`, `clone`, `show`, `why`, `logs`, `cancel`, `retry`, `wait`,
   `gpus`, `cpus`, `notify`, `use`, `completion`, `up`, `down`, `status`, `doctor`. (`__complete` is a hidden `OutputMode.RAW`, `CommandAudience.DEBUG` leaf backing shell tab completion.)
 - **Capabilities:** Each everyday command carries both human-friendly defaults/targets and the full
   machine-contract options (such as `run --idempotency-key`, `clone --name` / `--unset-env` / `--no-group` / `--idempotency-key`, `retry --quiet` / `--supersede-attempt`,
@@ -621,6 +622,7 @@ that have not yet had a dedicated HCI pass.
 | Command | Tier | Coverage / Notes |
 | --- | --- | --- |
 | `qexp ps` | Porcelain | State-grouped summary (`Running`/`Queued`/`Failed`), project binding-name header alignment, inline queue/failure hints, `history` link, and repair options for a machine-name mismatch (`test_cli_human_polish.py`, `test_binding_porcelain.py`, `test_unified_machine_naming.py`). |
+| `qexp queue` | Everyday | Strictly zero-side-effect L0 spatial queue view showing per-machine GPU occupancy, waiting order, HoL obstructions, guarded shared-track collapse, responsive 120/80/<70-col + ASCII/`NO_COLOR` layouts, `--watch` TTY/non-TTY refresh, and copyable Task IDs / `Next:` hints (`test_queue_view.py`, `test_queue_output_snapshots.py`, `test_queue_cli.py`). |
 | `qexp history` | Porcelain | Newest-first terminal task list with cursor continuation and empty-page hint (`test_cli_human_polish.py`). |
 | `qexp run` / `qexp run --dry-run` | Porcelain | Concise submission confirmation, multi-line dry-run preview, Porcelain activation-failure guidance, warnings and follow-up for an ineligible remote home machine, and grouped `--help` at 80/120 cols (`test_cli_human_polish.py`, `test_unified_machine_naming.py`). |
 | `qexp clone` / `qexp clone --dry-run` | Porcelain | Provenance `Cloned <src> -> <new>` receipt, dry-run `cloned from:` + compact redacted `overrides:` summary, non-blocking paused-group and uncopied-dependency notes, and grouped `--help` (`test_qexp_clone_unit.py`, `test_qexp_clone.py`). |

@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import stat
 import uuid
+from collections.abc import Callable
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
@@ -100,9 +101,15 @@ def group_directory(root: Path, *, storage: Any | None = None) -> Path:
     return root / _GROUP_DIRECTORY
 
 
-def _read_group_record(directory: Path, name: str) -> dict[str, Any]:
+def _read_group_record(
+    directory: Path,
+    name: str,
+    *,
+    read_json_fn: Callable[[Path], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    reader = read_json if read_json_fn is None else read_json_fn
     try:
-        return read_json(directory / f"{name}.json")
+        return reader(directory / f"{name}.json")
     except ValueError as exc:
         raise GroupPublicationUnavailable(f"Group {name!r} has an unreadable record: {exc}") from exc
     except FileNotFoundError as exc:
@@ -111,25 +118,46 @@ def _read_group_record(directory: Path, name: str) -> dict[str, Any]:
         raise
 
 
-def read_group_raw(root: Path, name: str) -> dict[str, Any]:
+def read_group_raw(
+    root: Path,
+    name: str,
+    *,
+    storage: Any | None = None,
+    read_json_fn: Callable[[Path], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     """Read one Group without applying Submission publication filtering."""
-    return _read_group_record(group_directory(root), name)
+    return _read_group_record(group_directory(root, storage=storage), name, read_json_fn=read_json_fn)
 
 
-def _submission_state(root: Path, operation_id: str, *, should_request_repair: bool = True) -> str:
+def _submission_state(
+    root: Path,
+    operation_id: str,
+    *,
+    should_request_repair: bool = True,
+    read_submission_state_fn: Callable[[Any, str], str] | None = None,
+) -> str:
     """Read one bounded Submission proof without requiring a RootConfig object."""
-    from .submission_control import read_submission_state
+    from .submission_control import SubmissionControlUnavailable, read_submission_state
 
     try:
+        if read_submission_state_fn is not None:
+            return read_submission_state_fn(root, operation_id)
         return read_submission_state(root, operation_id, should_request_repair=should_request_repair)
-    except (FileNotFoundError, OSError, ValueError, RuntimeError) as exc:
+    except (FileNotFoundError, OSError, ValueError, SubmissionControlUnavailable) as exc:
         raise GroupPublicationUnavailable(
             f"Group publication proof for operation {operation_id!r} is unavailable."
         ) from exc
 
 
 def group_visibility(
-    root: Path, name: str, value: dict[str, Any] | None = None, *, should_request_repair: bool = True
+    root: Path,
+    name: str,
+    value: dict[str, Any] | None = None,
+    *,
+    should_request_repair: bool = True,
+    storage: Any | None = None,
+    read_json_fn: Callable[[Path], dict[str, Any]] | None = None,
+    read_submission_state_fn: Callable[[Any, str], str] | None = None,
 ) -> dict[str, Any]:
     """Return the one published Group projection shared by all ordinary readers.
 
@@ -137,7 +165,9 @@ def group_visibility(
     reaches ``committed``.  Existing Groups remain visible while filtering
     Worker additions owned by an uncommitted Submission.
     """
-    value = deepcopy(value if value is not None else read_group_raw(root, name))
+    value = deepcopy(
+        value if value is not None else read_group_raw(root, name, storage=storage, read_json_fn=read_json_fn)
+    )
     try:
         normalize_group_record(value)
     except (TypeError, ValueError, KeyError) as exc:
@@ -149,7 +179,12 @@ def group_visibility(
             validate_identifier(creation_operation_id, "creation_operation_id")
         except (TypeError, ValueError) as exc:
             raise GroupPublicationUnavailable(f"Group {name!r} has invalid creation provenance.") from exc
-        state = _submission_state(root, creation_operation_id, should_request_repair=should_request_repair)
+        state = _submission_state(
+            root,
+            creation_operation_id,
+            should_request_repair=should_request_repair,
+            read_submission_state_fn=read_submission_state_fn,
+        )
         if state != "committed":
             raise GroupNotPublished(
                 f"Group {name!r} is not published; Submission operation {creation_operation_id!r} is {state}."
@@ -168,19 +203,41 @@ def group_visibility(
                 f"Group {name!r} has invalid Worker publication provenance for {machine!r}."
             ) from exc
         state = states.setdefault(
-            operation_id, _submission_state(root, operation_id, should_request_repair=should_request_repair)
+            operation_id,
+            _submission_state(
+                root,
+                operation_id,
+                should_request_repair=should_request_repair,
+                read_submission_state_fn=read_submission_state_fn,
+            ),
         )
         if state != "committed":
             del workers[machine]
     return value
 
 
-def read_group(root: Path, name: str) -> dict[str, Any]:
+def read_group(
+    root: Path,
+    name: str,
+    *,
+    should_request_repair: bool = True,
+    storage: Any | None = None,
+    read_json_fn: Callable[[Path], dict[str, Any]] | None = None,
+    read_submission_state_fn: Callable[[Any, str], str] | None = None,
+) -> dict[str, Any]:
     """Read one Group from the pinned directory and apply publication visibility."""
-    value = read_group_raw(root, name)
+    value = read_group_raw(root, name, storage=storage, read_json_fn=read_json_fn)
     if _internal_provisional_read.get():
         return value
-    return group_visibility(root, name, value)
+    return group_visibility(
+        root,
+        name,
+        value,
+        should_request_repair=should_request_repair,
+        storage=storage,
+        read_json_fn=read_json_fn,
+        read_submission_state_fn=read_submission_state_fn,
+    )
 
 
 def iter_published_groups(root: Path) -> list[dict[str, Any]]:

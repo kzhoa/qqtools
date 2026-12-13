@@ -1827,6 +1827,8 @@ spec before implementation changes.
 Everyday observation should remain Task-first and Group-aware:
 
 ```bash
+qexp queue
+qexp queue --watch
 qexp task list
 qexp task list --group stage-c1
 qexp show task_xxx
@@ -1840,6 +1842,15 @@ qexp group show stage-c1 --format=json
 qexp project status
 qexp machine list
 ```
+
+`qexp queue` is an Everyday strictly zero-side-effect (`L0`) read-only spatial queue view over
+registered Project Machines and persisted ready-queue cursors (`cursor_v1`). It renders physical
+GPU slot states (always labeling available slots `unreserved`, never `free`), per-machine
+waiting candidates with head-of-line obstruction reasons, separated dependency-waiting and CPU-only
+sections, and copyable Task IDs / `Next:` hints without acquiring locks, requesting repairs,
+advancing cursors, or creating local runtime directories. If a Project declares an unknown
+scheduling model, `qexp queue` exits `1` with `completeness: "unsupported"` and `summary: null`
+rather than fabricating queue counts.
 
 `qexp status` reports local machine intake, not immediate GPU availability or
 whether a submitted Task will run. It does not visit shared Project directories.

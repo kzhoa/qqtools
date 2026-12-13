@@ -17,7 +17,9 @@ APPENDIX_A_ALLOWLIST = frozenset(
         "qexp admin retire: --machine",
     }
 )
-_EVERYDAY = set("ps history run clone logs show why cancel retry wait gpus cpus notify use up down doctor".split())
+_EVERYDAY = set(
+    "ps queue history run clone logs show why cancel retry wait gpus cpus notify use up down doctor".split()
+)
 _TIER3 = re.compile(
     r"\b(fencing|cas|tombstone|generation|writer_floor|journal|reconciliation|machineruntime|schema-6|control-plane|snapshot|activation|lease|idempotency|plumbing)\b",
     re.I,
@@ -320,6 +322,42 @@ def test_emitted_examples_and_next_hints_parse_cleanly():
                 "local_inventory": {},
                 "shared_registration": {"write_eligibility": "expired"},
                 "convergence": {"status": "expired", "write_eligible": False, "reasons": []},
+            },
+        ),
+        CliOutput(
+            OutputKind.QUEUE,
+            {
+                "schema_version": 1,
+                "scheduling_model": "cursor_v1",
+                "active_features": [],
+                "project": {"path": "/tmp/my proj", "project_id": "p1", "source": "explicit"},
+                "observed_at": "2026-12-13T01:45:00Z",
+                "filters": {"worker": None, "group": None},
+                "completeness": "complete",
+                "observation_budget": {
+                    "file_reads_consumed": 4,
+                    "task_hydrations_consumed": 1,
+                    "bytes_consumed": 512,
+                    "elapsed_ms": 2,
+                    "exhausted_reason": None,
+                    "has_more_machines": False,
+                },
+                "summary": {
+                    "machine_count": 1,
+                    "stale_machine_count": 0,
+                    "visible_gpus": 4,
+                    "reserved_visible_gpus": 2,
+                    "draining_gpus": 0,
+                    "unreserved_gpus": 2,
+                    "unknown_gpus": 0,
+                    "queued_tasks": 1,
+                    "dependency_waiting_tasks": 0,
+                },
+                "machines": [],
+                "shared_pools": [],
+                "dependency_waiting": [],
+                "cpu_waiting": [],
+                "next_actions": ["qexp why wt70v0tg7w1c -p '/tmp/my proj'"],
             },
         ),
     ]

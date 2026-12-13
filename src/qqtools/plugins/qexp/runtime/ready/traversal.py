@@ -8,7 +8,7 @@ import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from ..locks import exclusive
 from ..paths import shared_paths
@@ -94,9 +94,11 @@ def _read_and_validate_catalog(
     page_path: Path,
     route_key: str,
     page_number: int,
+    *,
+    read_json_fn: Callable[[Path], dict[str, Any]] | None = None,
 ) -> tuple[list[str], int | None]:
     """Read one catalog and return its validated partition names and successor."""
-    value = read_json(page_path)
+    value = (read_json if read_json_fn is None else read_json_fn)(page_path)
     if not isinstance(value, dict):
         raise _CatalogValidationError(mismatch_fields=["ready_catalog"])
     if "ready_catalog" not in value:
@@ -196,9 +198,11 @@ def _read_and_validate_partition(
     route_key: str,
     page_number: int,
     partition_name: str,
+    *,
+    read_json_fn: Callable[[Path], dict[str, Any]] | None = None,
 ) -> list[str]:
     """Read one partition and return its validated marker slots."""
-    value = read_json(partition_path)
+    value = (read_json if read_json_fn is None else read_json_fn)(partition_path)
     if not isinstance(value, dict):
         raise _PartitionValidationError(mismatch_fields=["ready_partition"])
     if "ready_partition" not in value:
@@ -302,13 +306,15 @@ def load_ready_cursor(
     cfg: object,
     project_id: str,
     queue_scope: ReadyScope,
+    *,
+    read_json_fn: Callable[[Path], dict[str, Any]] | None = None,
 ) -> ReadyCursor:
     """Load advisory candidate progress, falling back conservatively on damage."""
     path = _cursor_path(cfg.shared_root, project_id, cfg.machine_name, queue_scope)
     if not path.exists():
         return _default_cursor(project_id, cfg.machine_name, queue_scope)
     try:
-        record = read_json(path)["cursor"]
+        record = (read_json if read_json_fn is None else read_json_fn)(path)["cursor"]
         if set(record) != {
             "schema_version",
             "project_id",
@@ -342,7 +348,7 @@ def load_ready_cursor(
             # Normalize revisions accepted by the legacy integer check for the commit fence.
             int(record["revision"]),
         )
-    except (KeyError, TypeError, ValueError):
+    except (KeyError, OSError, TypeError, ValueError):
         return _default_cursor(project_id, cfg.machine_name, queue_scope)
 
 
@@ -423,6 +429,8 @@ def _reference_from_slot(
     catalog_page: int,
     partition: str,
     marker_name: str,
+    *,
+    read_json_fn: Callable[[Path], dict[str, Any]] | None = None,
 ) -> tuple[ReadyMarkerRef | None, ReadyDiagnostic | None]:
     stem = marker_name[:-5] if marker_name.endswith(".json") else marker_name
     task_id, separator, generation_value = stem.rpartition(".")
@@ -434,7 +442,7 @@ def _reference_from_slot(
     if generation <= 0 or marker_name != f"{task_id}.{generation}.json":
         return None, None
     try:
-        reference = routes.reference_for_generation(cfg, task_id, generation)
+        reference = routes.reference_for_generation(cfg, task_id, generation, read_json_fn=read_json_fn)
     except OSError as exc:
         return None, diagnostic(
             "marker_unavailable",
@@ -448,10 +456,11 @@ def _reference_from_slot(
     if reference is None:
         return None, None
     marker_path = routes.marker_path(cfg.shared_root, reference)
+    reader = read_json if read_json_fn is None else read_json_fn
     last_exception: BaseException | None = None
     for attempt in range(_READY_MARKER_READ_ATTEMPTS):
         try:
-            value = read_json(marker_path)
+            value = reader(marker_path)
             marker = value.get("ready_marker")
             if not isinstance(marker, dict):
                 return reference, None
@@ -743,6 +752,7 @@ def peek_ready_marker(
     *,
     read_only: bool = False,
     resumable: bool = False,
+    read_json_fn: Callable[[Path], dict[str, Any]] | None = None,
 ) -> ReadyPeek:
     """Read at most one candidate through a caller-owned, bounded cursor.
 
@@ -787,7 +797,9 @@ def peek_ready_marker(
             return ReadyPeek(None, progress_cursor, exhausted=True)
         budget.consume_operation()
         try:
-            partitions, successor = _read_and_validate_catalog(page_path, route_key, page_number)
+            partitions, successor = _read_and_validate_catalog(
+                page_path, route_key, page_number, read_json_fn=read_json_fn
+            )
         except FileNotFoundError as exc:
             if not read_only:
                 state.mark_ready_index_degraded(
@@ -824,7 +836,9 @@ def peek_ready_marker(
                 return ReadyPeek(None, progress_cursor, exhausted=True)
             budget.consume_operation()
             try:
-                names = _read_and_validate_partition(partition_path, route_key, page_number, partition_name)
+                names = _read_and_validate_partition(
+                    partition_path, route_key, page_number, partition_name, read_json_fn=read_json_fn
+                )
             except FileNotFoundError as exc:
                 if read_only:
                     return ReadyPeek(None, current, unresolved=True)
@@ -853,7 +867,7 @@ def peek_ready_marker(
                     return ReadyPeek(None, progress_cursor, exhausted=True)
                 budget.consume_operation()
                 reference, marker_diagnostic = _reference_from_slot(
-                    cfg, queue_scope, page_number, partition_name, marker_name
+                    cfg, queue_scope, page_number, partition_name, marker_name, read_json_fn=read_json_fn
                 )
                 if reference is None:
                     unresolved_cursor = ReadyCursor(

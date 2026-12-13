@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from ..dependencies import DependencyGate, dependency_gate
-from ..group_namespace import read_group
+from ..group_namespace import GroupNotPublished, GroupPublicationUnavailable, read_group
 from ..locks import exclusive, schema_lock, schema_writer_lock
 from ..paths import group_path, ready_state_path, shared_paths, task_path
 from ..project_activation import project_activation_transaction
@@ -411,12 +411,16 @@ def _is_ready_publication_pending(
     cfg: object,
     reference: ReadyMarkerRef,
     task: TaskRecord,
+    *,
+    read_json_fn: Callable[[Path], dict[str, Any]] | None = None,
 ) -> bool:
     """Return whether a valid future generation is still being published."""
     if reference.generation <= task.ready_generation:
         return False
     try:
-        reservation = routes.reference_for_generation(cfg, reference.task_id, reference.generation)
+        reservation = routes.reference_for_generation(
+            cfg, reference.task_id, reference.generation, read_json_fn=read_json_fn
+        )
     except OSError:
         return True
     if reservation is None:
@@ -435,12 +439,14 @@ def _publication_commit_pending(
     cfg: object,
     reference: ReadyMarkerRef,
     task: TaskRecord,
+    *,
+    read_json_fn: Callable[[Path], dict[str, Any]] | None = None,
 ) -> bool:
     """Return whether a current generation still needs its publication commit."""
     try:
         return (
             reference.generation == task.ready_generation
-            and routes.publication_state(cfg, reference) == routes.READY_PUBLICATION_PENDING
+            and routes.publication_state(cfg, reference, read_json_fn=read_json_fn) == routes.READY_PUBLICATION_PENDING
         )
     except FileNotFoundError:
         return False
@@ -555,6 +561,11 @@ def classify_ready_marker(
     read_only: bool = False,
     locked_task: TaskRecord | None = None,
     scan_dependencies: Callable[[TaskRecord], DependencyGate] | None = None,
+    should_request_repair: bool = True,
+    read_json_fn: Callable[[Path], dict[str, Any]] | None = None,
+    load_task_fn: Callable[[Path, str], TaskRecord | None] | None = None,
+    read_submission_state_fn: Callable[[object, str], str] | None = None,
+    read_group_fn: Callable[[Path, str], dict[str, Any]] | None = None,
 ) -> ReadyClassificationResult:
     """Classify one advisory marker against authoritative Task and Submission truth.
 
@@ -562,12 +573,13 @@ def classify_ready_marker(
     """
     if reference.generation <= 0 or not reference.task_id:
         return _classification_result(cfg, reference, "corrupt", "marker_identity_invalid")
+    read_json_record = read_json if read_json_fn is None else read_json_fn
     marker_path = routes.marker_path(cfg.shared_root, reference)
     marker: dict[str, Any] | ReadyClassificationResult | None = None
     last_read_exception: BaseException | None = None
     for attempt in range(_READY_MARKER_READ_ATTEMPTS):
         try:
-            envelope = read_json(marker_path)
+            envelope = read_json_record(marker_path)
             marker = envelope["ready_marker"]
             if not isinstance(marker, dict):
                 raise TypeError("ready marker envelope is invalid")
@@ -688,16 +700,22 @@ def classify_ready_marker(
         return _classification_result(cfg, reference, "permanently_stale", "task_missing")
     if locked_task is None:
         try:
-            task = TaskRecord.from_dict(read_json(task_file))
+            if load_task_fn is not None:
+                loaded_task = load_task_fn(cfg.shared_root, reference.task_id)
+                if loaded_task is None:
+                    return _classification_result(cfg, reference, "corrupt", "task_invalid")
+                task = loaded_task
+            else:
+                task = TaskRecord.from_dict(read_json_record(task_file))
         except (KeyError, OSError, TypeError, ValueError) as exc:
             return _classification_result(cfg, reference, "corrupt", "task_invalid", exception=exc)
     else:
         if locked_task.task_id != reference.task_id:
             return _classification_result(cfg, reference, "corrupt", "task_invalid")
         task = locked_task
-    if _is_ready_publication_pending(cfg, reference, task):
+    if _is_ready_publication_pending(cfg, reference, task, read_json_fn=read_json_fn):
         return _classification_result(cfg, reference, "temporarily_unavailable", "marker_publication_pending", task)
-    if _publication_commit_pending(cfg, reference, task):
+    if _publication_commit_pending(cfg, reference, task, read_json_fn=read_json_fn):
         if read_only:
             return _classification_result(cfg, reference, "temporarily_unavailable", "marker_publication_pending", task)
         try:
@@ -740,7 +758,10 @@ def classify_ready_marker(
     if not operation_id:
         return _classification_result(cfg, reference, "corrupt", "submission_identity_missing", task)
     try:
-        submission_state = read_submission_state(cfg, operation_id)
+        if read_submission_state_fn is not None:
+            submission_state = read_submission_state_fn(cfg, operation_id)
+        else:
+            submission_state = read_submission_state(cfg, operation_id, should_request_repair=should_request_repair)
     except FileNotFoundError:
         return _classification_result(cfg, reference, "corrupt", "submission_missing", task)
     except SubmissionControlUnavailable as exc:
@@ -762,9 +783,23 @@ def classify_ready_marker(
         return _classification_result(cfg, reference, "corrupt", "submission_state_invalid", task)
     if task.group_name:
         try:
-            group = read_group(cfg.shared_root, task.group_name)["group"]
+            if read_group_fn is not None:
+                group = read_group_fn(cfg.shared_root, task.group_name)["group"]
+            else:
+                group = read_group(cfg.shared_root, task.group_name, should_request_repair=should_request_repair)[
+                    "group"
+                ]
         except FileNotFoundError:
             return _classification_result(cfg, reference, "corrupt", "group_missing", task)
+        except (GroupNotPublished, GroupPublicationUnavailable) as exc:
+            return _classification_result(
+                cfg,
+                reference,
+                "temporarily_unavailable",
+                "group_publication_unavailable",
+                task,
+                exception=exc,
+            )
         except (KeyError, OSError, TypeError, ValueError) as exc:
             return _classification_result(cfg, reference, "corrupt", "group_invalid", task, exception=exc)
         if group.get("dispatch_state") != "active":

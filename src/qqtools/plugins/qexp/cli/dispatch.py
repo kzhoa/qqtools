@@ -440,7 +440,7 @@ def _active_mode(args: argparse.Namespace) -> OutputMode:
     """Resolve the command's stream mode from typed metadata and switches."""
     spec = args.command_spec
     handler = spec.handler
-    if handler in {"porcelain_show", "porcelain_ps"}:
+    if handler in {"porcelain_show", "porcelain_ps", "porcelain_queue"}:
         return OutputMode.CONTINUOUS if bool(getattr(args, "watch", False)) else OutputMode.FINITE
     if handler == "porcelain_logs":
         return OutputMode.CONTINUOUS if bool(getattr(args, "follow", False)) else OutputMode.RAW
@@ -685,7 +685,7 @@ def _resolve_cfg(
     # Status verifies enrollment in its bounded observation pass. An identity assertion
     # still needs the existing verified execution binding.
     execution_context = None
-    if args.command_spec.handler != "status" or assertion is not None:
+    if args.command_spec.handler not in {"status", "porcelain_queue"} or assertion is not None:
         try:
             execution_context = machine_runtime.verified_execution_context(selection.shared_root)
         except unsupported_format:
@@ -717,7 +717,7 @@ def _resolve_cfg(
         runtime_root=runtime,
         require_initialized=True,
     )
-    if args.command_spec.handler != "status":
+    if args.command_spec.handler not in {"status", "porcelain_queue"}:
         try:
             local_name = load_agent_cfg(machine_runtime).name
         except (OSError, RuntimeError, ValueError):
@@ -734,7 +734,7 @@ def _resolve_cfg(
 def _defer_project_presentation(args: argparse.Namespace) -> bool:
     """Return whether successful output must carry Project identity itself."""
     return (
-        args.command_spec.handler in {"status", "porcelain_ps", "porcelain_history"}
+        args.command_spec.handler in {"status", "porcelain_ps", "porcelain_queue", "porcelain_history"}
         and not getattr(args, "all", False)
         and getattr(args, "format", "human") == "human"
     )
@@ -853,7 +853,9 @@ def dispatch_command(args: argparse.Namespace, raw_argv: list[str]) -> int:
             raise CliUsageError("show --watch cannot be combined with --format or --json; it is terminal-only.")
         if explicit_format and handler == "porcelain_ps" and bool(getattr(args, "watch", False)):
             raise CliUsageError("ps --watch cannot be combined with --format or --json; it is terminal-only.")
-        if handler in {"porcelain_show", "porcelain_ps", "porcelain_logs"}:
+        if explicit_format and handler == "porcelain_queue" and bool(getattr(args, "watch", False)):
+            raise CliUsageError("queue --watch cannot be combined with --format or --json; it is terminal-only.")
+        if handler in {"porcelain_show", "porcelain_ps", "porcelain_queue", "porcelain_logs"}:
             try:
                 _lazy("_validate_continuous_options")(args)
             except ValueError as exc:
@@ -925,7 +927,7 @@ def dispatch_command(args: argparse.Namespace, raw_argv: list[str]) -> int:
             raise CliUsageError("admin operation requires explicit --project PATH.")
         if handler == "admin_ready_inspect" and getattr(args, "project", None) is None:
             raise CliUsageError("admin ready requires explicit --project PATH.")
-        if handler.startswith("porcelain_") and _lazy("is_interactive_session")(args):
+        if handler.startswith("porcelain_") and handler != "porcelain_queue" and _lazy("is_interactive_session")(args):
             requires_proj = not (handler == "porcelain_run" and getattr(args, "manifest_file", None) is not None)
             _lazy("maybe_bootstrap_for_porcelain")(
                 explicit_project=getattr(args, "project", None),
@@ -1073,7 +1075,7 @@ def dispatch_command(args: argparse.Namespace, raw_argv: list[str]) -> int:
             else:
                 print(f"qexp: {message}", file=sys.stderr)
             return 130
-        if handler in {"porcelain_show", "porcelain_ps"} and args.watch:
+        if handler in {"porcelain_show", "porcelain_ps", "porcelain_queue"} and args.watch:
             _emit_deferred_fallback(project_presentation, is_deferred=presentation_deferred)
             return 130
         raise

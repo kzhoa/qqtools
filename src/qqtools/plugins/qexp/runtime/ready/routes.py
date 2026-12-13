@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any
@@ -240,10 +241,16 @@ def reserve_ready_generation(
     return reserve_slot(cfg, task_id, generation, queue_scope, home_machine)
 
 
-def reference_for_generation(cfg: object, task_id: str, generation: int) -> ReadyMarkerRef | None:
+def reference_for_generation(
+    cfg: object,
+    task_id: str,
+    generation: int,
+    *,
+    read_json_fn: Callable[[Path], dict[str, Any]] | None = None,
+) -> ReadyMarkerRef | None:
     path = reservation_path(cfg.shared_root, task_id, generation)
     try:
-        record = read_json(path)["ready_reservation"]
+        record = (read_json if read_json_fn is None else read_json_fn)(path)["ready_reservation"]
         reference = ReadyMarkerRef(
             task_id,
             generation,
@@ -270,9 +277,15 @@ def reference_for_generation(cfg: object, task_id: str, generation: int) -> Read
     return reference
 
 
-def publication_state(cfg: object, reference: ReadyMarkerRef) -> str:
+def publication_state(
+    cfg: object,
+    reference: ReadyMarkerRef,
+    *,
+    read_json_fn: Callable[[Path], dict[str, Any]] | None = None,
+) -> str:
     """Return the reservation publication state, treating legacy records as committed."""
-    record = read_json(reservation_path(cfg.shared_root, reference.task_id, reference.generation))["ready_reservation"]
+    reader = read_json if read_json_fn is None else read_json_fn
+    record = reader(reservation_path(cfg.shared_root, reference.task_id, reference.generation))["ready_reservation"]
     token = record.get("publication_token")
     if token is None:
         return READY_PUBLICATION_COMMITTED

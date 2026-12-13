@@ -194,6 +194,17 @@ def _validate_continuous_options(args: argparse.Namespace) -> None:
             raise ValueError("--limit must be an integer from 1 through 16.")
     if handler in {"porcelain_ps", "porcelain_show"} and args.interval is not None and not args.watch:
         raise ValueError("--interval requires --watch.")
+    if handler == "porcelain_queue":
+        raw_interval = getattr(args, "interval_seconds", None)
+        if raw_interval is not None:
+            if not args.watch:
+                raise ValueError("--interval requires --watch.")
+            try:
+                parsed_interval = float(str(raw_interval).strip())
+            except ValueError as exc:
+                raise ValueError("--interval must be a positive finite number of seconds.") from exc
+            if parsed_interval <= 0 or parsed_interval != parsed_interval or parsed_interval == float("inf"):
+                raise ValueError("--interval must be a positive finite number of seconds.")
     if handler == "porcelain_logs":
         if getattr(args, "follow_retries", False) and not args.follow:
             raise ValueError("--follow-retries requires --follow.")

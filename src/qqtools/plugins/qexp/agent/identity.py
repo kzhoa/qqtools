@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
@@ -26,7 +27,12 @@ def default_machine_runtime_root() -> Path:
     return (Path.home() / ".qqtools" / "qexp-machine").resolve()
 
 
-def _effective_runtime_id(seed: str, effective_id: object) -> str:
+def _effective_runtime_id(
+    seed: str,
+    effective_id: object,
+    *,
+    read_bytes_fn: Callable[[Path, int], bytes] | None = None,
+) -> str:
     # Compatibility imports preserve an already-effective ID. New identities
     # retain the random seed and derive the public value on the current host.
     if (
@@ -35,7 +41,8 @@ def _effective_runtime_id(seed: str, effective_id: object) -> str:
         and all(char in "0123456789abcdef" for char in effective_id)
     ):
         return effective_id
-    return sha256(f"{seed}\0{_host_instance_id()}".encode()).hexdigest()
+    host_id = _host_instance_id() if read_bytes_fn is None else _host_instance_id(read_bytes_fn=read_bytes_fn)
+    return sha256(f"{seed}\0{host_id}".encode()).hexdigest()
 
 
 def load_identity_record(path: Path) -> dict[str, Any] | None:

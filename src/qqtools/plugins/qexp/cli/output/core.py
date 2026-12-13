@@ -73,6 +73,7 @@ class OutputKind(str, Enum):
     TASK_WHY = "task-why"
     BATCH_MUTATION = "batch-mutation"
     MULTI_WAIT = "multi-wait"
+    QUEUE = "queue"
 
 
 T = TypeVar("T")
@@ -135,6 +136,7 @@ _OUTPUT_MODULES: tuple[str, ...] = (
     "submission",
     "plumbing",
     "porcelain",
+    "queue",
     "intake",
     "lifecycle",
 )
@@ -200,6 +202,7 @@ _KIND_TO_MODULE: dict[OutputKind, str] = {
     OutputKind.TASK_WHY: "porcelain",
     OutputKind.BATCH_MUTATION: "porcelain",
     OutputKind.MULTI_WAIT: "porcelain",
+    OutputKind.QUEUE: "queue",
 }
 
 _LOADED_CONTRACTS: dict[OutputKind, OutputContract] = {}

@@ -154,7 +154,7 @@ def _detailed_help(parser: argparse.ArgumentParser, spec: CommandSpec) -> str:
         activation = None
     if spec.handler == "porcelain_show":
         output = "--watch refreshes continuously and rejects --format and --json."
-    elif spec.handler == "porcelain_ps":
+    elif spec.handler in {"porcelain_ps", "porcelain_queue"}:
         output = "--watch refreshes continuously and rejects --format and --json."
     elif spec.handler == "porcelain_logs":
         output = "Application logs go to stdout. qexp diagnostics go to stderr."
@@ -219,6 +219,7 @@ def _detailed_help(parser: argparse.ArgumentParser, spec: CommandSpec) -> str:
         "project_machine_retire": "qexp admin retire PATH --machine NAME --plan",
         "use": "qexp use --project PATH",
         "porcelain_ps": "qexp ps",
+        "porcelain_queue": "qexp queue",
         "porcelain_history": "qexp history",
         "porcelain_run": "qexp run --gpus 1 -- python train.py",
         "porcelain_clone": "qexp clone @last --gpus 2 -- python train.py",
@@ -267,7 +268,7 @@ def _detailed_help(parser: argparse.ArgumentParser, spec: CommandSpec) -> str:
             notes.append(prerequisite)
         if activation:
             notes.append(activation)
-        if spec.handler in {"porcelain_show", "porcelain_ps", "porcelain_logs"}:
+        if spec.handler in {"porcelain_show", "porcelain_ps", "porcelain_queue", "porcelain_logs"}:
             notes.append(output)
         return "\n".join([*notes, f"Example: {example}"])
     return "\n".join(

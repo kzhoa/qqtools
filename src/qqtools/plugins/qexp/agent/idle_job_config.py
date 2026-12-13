@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import re
 import shlex
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -300,11 +301,17 @@ def _config_path(runtime: Any) -> Path:
     return _runtime_root(runtime) / "idle-job" / "config.json"
 
 
-def load_idle_job_config_at(dir_fd: int, *, display_root: Path | None = None) -> IdleJobConfig:
+def load_idle_job_config_at(
+    dir_fd: int,
+    *,
+    display_root: Path | None = None,
+    read_json_at_fn: Callable[..., dict[str, Any]] | None = None,
+) -> IdleJobConfig:
     """Read Idle Job config from an already-opened idle-job directory descriptor."""
     display_path = (display_root / "config.json") if display_root is not None else None
+    reader = read_regular_json_limited_at if read_json_at_fn is None else read_json_at_fn
     try:
-        envelope = read_regular_json_limited_at(
+        envelope = reader(
             dir_fd,
             "config.json",
             max_bytes=IDLE_JOB_CONFIG_MAX_BYTES,

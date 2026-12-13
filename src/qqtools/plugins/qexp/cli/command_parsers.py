@@ -344,6 +344,53 @@ def _add_ps_parser(commands: argparse._SubParsersAction) -> None:
     )
 
 
+def _add_queue_parser(commands: argparse._SubParsersAction) -> None:
+    queue_parser = commands.add_parser(
+        "queue",
+        help="Show per-machine GPU occupancy and waiting queue order.",
+        description="Show per-machine GPU occupancy and waiting queue order.",
+    )
+    queue_parser.add_argument(
+        "--worker",
+        metavar="NAME",
+        default=None,
+        help="Filter queue view to one registered worker.",
+    )
+    queue_parser.add_argument(
+        "--group",
+        type=_group_name,
+        default=None,
+        help="Filter waiting Tasks by Group name.",
+    )
+    queue_parser.add_argument(
+        "-w",
+        "--watch",
+        action="store_true",
+        help="Continuously refresh the terminal queue view.",
+    )
+    queue_parser.add_argument(
+        "--interval",
+        dest="interval_seconds",
+        metavar="DURATION",
+        type=_interval_token,
+        default=None,
+        help="Refresh interval in seconds when --watch is set (default: 2).",
+    )
+    queue_parser.add_argument(
+        "--details",
+        action="store_true",
+        help="Include routing, cursor, and raw GPU slot details in human output.",
+    )
+    _add_output_format(queue_parser)
+    bind_command(
+        queue_parser,
+        handler="porcelain_queue",
+        context=ContextKind.PROJECT_READ,
+        modes={OutputMode.FINITE, OutputMode.CONTINUOUS},
+        output_kinds=OutputKind.QUEUE,
+    )
+
+
 def _add_history_parser(commands: argparse._SubParsersAction) -> None:
     history_parser = commands.add_parser("history", help="Show completed Tasks in this Project, newest first.")
     history_parser.add_argument(
@@ -1901,6 +1948,7 @@ _COMMAND_BUILDERS = {
     "status": _add_status_parser,
     "doctor": _add_doctor_parser,
     "ps": _add_ps_parser,
+    "queue": _add_queue_parser,
     "history": _add_history_parser,
     "run": _add_run_parser,
     "clone": _add_clone_parser,

@@ -202,18 +202,32 @@ def state_path(root: Path) -> Path:
     return root / "idle-job" / "state.json"
 
 
-def _read_status_payload_at(dir_fd: int, idle_root: Path) -> tuple[dict[str, Any], int | None]:
+def _read_status_payload_at(
+    dir_fd: int,
+    idle_root: Path,
+    *,
+    read_budget: Any | None = None,
+) -> tuple[dict[str, Any], int | None]:
     path = idle_root / "status.json"
     metadata = os.lstat("status.json", dir_fd=dir_fd)
     if not stat.S_ISREG(metadata.st_mode) or stat.S_ISLNK(metadata.st_mode):
         raise ValueError("Idle Job status must be a regular file")
-    envelope = read_regular_json_limited_at(
-        dir_fd,
-        "status.json",
-        max_bytes=MAX_STATUS_BYTES,
-        record_type="idle_job_status",
-        display_path=path,
-    )
+    if read_budget is not None:
+        envelope = read_budget.read_json_at(
+            dir_fd,
+            "status.json",
+            max_bytes=MAX_STATUS_BYTES,
+            record_type="idle_job_status",
+            display_path=path,
+        )
+    else:
+        envelope = read_regular_json_limited_at(
+            dir_fd,
+            "status.json",
+            max_bytes=MAX_STATUS_BYTES,
+            record_type="idle_job_status",
+            display_path=path,
+        )
     payload = validate_status(envelope.get("idle_job_status"))
     payload["demand_detail"] = validate_demand_detail(envelope.get(DEMAND_DETAIL_MEMBER))
     payload["interval_detail"] = validate_interval_detail(envelope.get(INTERVAL_DETAIL_MEMBER))
@@ -262,6 +276,7 @@ def _idle_job_status_with_meta(
     *,
     runtime_id: str | None = None,
     identity_available: bool = True,
+    read_budget: Any | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Read machine-local Idle Job status anchored to a verified idle-job dir_fd."""
     root = runtime_root(runtime)
@@ -285,14 +300,21 @@ def _idle_job_status_with_meta(
 
     try:
         ownership_exists = _ownership_file_exists_at(dir_fd)
-        try:
-            ownership = read_idle_job_ownership_at(dir_fd, idle_root)
-        except (OSError, RuntimeError, TypeError, ValueError, KeyError, RecursionError):
+        if ownership_exists:
+            try:
+                ownership = (
+                    read_idle_job_ownership_at(dir_fd, idle_root)
+                    if read_budget is None
+                    else read_idle_job_ownership_at(dir_fd, idle_root, read_json_at_fn=read_budget.read_json_at)
+                )
+            except (OSError, RuntimeError, TypeError, ValueError, KeyError, RecursionError):
+                ownership = None
+        else:
             ownership = None
 
         status_mtime_ns: int | None = None
         try:
-            payload, status_mtime_ns = _read_status_payload_at(dir_fd, idle_root)
+            payload, status_mtime_ns = _read_status_payload_at(dir_fd, idle_root, read_budget=read_budget)
         except FileNotFoundError:
             if ownership is not None and owner_is_preparing(ownership):
                 payload = _default_status(runtime_id, state="waiting", reason="preparing")
@@ -315,7 +337,15 @@ def _idle_job_status_with_meta(
                 payload.update(state="blocked", reason="malformed_ownership", supervision_active=True)
                 return payload, meta
             try:
-                config = load_idle_job_config_at(dir_fd, display_root=idle_root)
+                config = (
+                    load_idle_job_config_at(dir_fd, display_root=idle_root)
+                    if read_budget is None
+                    else load_idle_job_config_at(
+                        dir_fd,
+                        display_root=idle_root,
+                        read_json_at_fn=read_budget.read_json_at,
+                    )
+                )
                 meta["config_enabled"] = config.enabled
                 payload["configured_gpu_ids"] = list(config.gpu_ids)
                 if not config.enabled:
@@ -326,15 +356,23 @@ def _idle_job_status_with_meta(
                     "launching",
                     "preparing",
                 }:
-                    state = validate_state(
-                        read_regular_json_limited_at(
+                    if read_budget is not None:
+                        raw_state = read_budget.read_json_at(
                             dir_fd,
                             "state.json",
                             max_bytes=65_536,
                             record_type="idle_job_state",
                             display_path=idle_root / "state.json",
                         )
-                    )
+                    else:
+                        raw_state = read_regular_json_limited_at(
+                            dir_fd,
+                            "state.json",
+                            max_bytes=65_536,
+                            record_type="idle_job_state",
+                            display_path=idle_root / "state.json",
+                        )
+                    state = validate_state(raw_state)
                     retry_at = state["retry_at"]
                     payload.update(
                         state="backoff" if retry_at is not None and retry_at > time.time() else "waiting",
@@ -362,7 +400,15 @@ def _idle_job_status_with_meta(
         try:
             from .idle_job_process import current_boot_id
 
-            boot_id = current_boot_id()
+            boot_id = (
+                current_boot_id()
+                if read_budget is None
+                else current_boot_id(
+                    read_bytes_fn=lambda p, limit: read_budget.read_system_bytes_budgeted(
+                        p, limit, record_type="linux_boot_id"
+                    )
+                )
+            )
         except (OSError, RuntimeError, TypeError, ValueError):
             boot_id = None
         if boot_id is None or ownership["boot_id"] != boot_id:
@@ -372,7 +418,15 @@ def _idle_job_status_with_meta(
             return payload, meta
 
         try:
-            config = load_idle_job_config_at(dir_fd, display_root=idle_root)
+            config = (
+                load_idle_job_config_at(dir_fd, display_root=idle_root)
+                if read_budget is None
+                else load_idle_job_config_at(
+                    dir_fd,
+                    display_root=idle_root,
+                    read_json_at_fn=read_budget.read_json_at,
+                )
+            )
         except (OSError, RuntimeError, TypeError, ValueError, KeyError, RecursionError):
             meta["config_enabled"] = None
             if payload.get("state") != "blocked":
@@ -464,6 +518,7 @@ def observe_idle_job_status(
     display_fn: Callable[..., dict[str, Any] | None] | None = None,
     now: float | None = None,
     include_meta: bool = False,
+    read_budget: Any | None = None,
 ) -> dict[str, Any] | tuple[dict[str, Any], dict[str, Any]]:
     """Read Idle Job status with verified agent-liveness and demand-detail freshness."""
     meta: dict[str, Any] = {"status_mtime_ns": None, "config_enabled": None, "status_fresh": False}
@@ -472,6 +527,7 @@ def observe_idle_job_status(
             runtime,
             runtime_id=runtime_id,
             identity_available=identity_available,
+            read_budget=read_budget,
         )
         idle_job["demand_detail"] = idle_job.get("demand_detail") if reports_unknown_demand(idle_job) else None
         idle_job.setdefault("interval_detail", None)

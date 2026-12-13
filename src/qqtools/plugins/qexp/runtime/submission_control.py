@@ -111,29 +111,40 @@ def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
-def read_control_record(path: Path, max_bytes: int = CONTROL_RECORD_LIMIT) -> dict[str, Any]:
+def read_control_record(
+    path: Path,
+    max_bytes: int = CONTROL_RECORD_LIMIT,
+    *,
+    read_bytes_fn: Callable[[Path, int], bytes] | None = None,
+) -> dict[str, Any]:
     """Read one regular, non-symlink JSON object within a structural byte bound."""
     if type(max_bytes) is not int or max_bytes <= 0:
         raise ValueError("max_bytes must be a positive integer.")
-    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-    descriptor = os.open(path, flags)
-    try:
-        metadata = os.fstat(descriptor)
-        if not stat.S_ISREG(metadata.st_mode):
-            raise ValueError(f"JSON record is not a regular file: {path}")
-        chunks = bytearray()
-        while len(chunks) <= max_bytes:
-            chunk = os.read(descriptor, max_bytes + 1 - len(chunks))
-            if not chunk:
-                break
-            chunks.extend(chunk)
-            if len(chunks) > max_bytes:
-                raise ValueError(f"JSON record exceeds its {max_bytes}-byte limit: {path}.")
-    finally:
-        os.close(descriptor)
+    if read_bytes_fn is not None:
+        raw_bytes = read_bytes_fn(path, max_bytes)
+        if len(raw_bytes) > max_bytes:
+            raise ValueError(f"JSON record exceeds its {max_bytes}-byte limit: {path}.")
+    else:
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        descriptor = os.open(path, flags)
+        try:
+            metadata = os.fstat(descriptor)
+            if not stat.S_ISREG(metadata.st_mode):
+                raise ValueError(f"JSON record is not a regular file: {path}")
+            chunks = bytearray()
+            while len(chunks) <= max_bytes:
+                chunk = os.read(descriptor, max_bytes + 1 - len(chunks))
+                if not chunk:
+                    break
+                chunks.extend(chunk)
+                if len(chunks) > max_bytes:
+                    raise ValueError(f"JSON record exceeds its {max_bytes}-byte limit: {path}.")
+        finally:
+            os.close(descriptor)
+        raw_bytes = bytes(chunks)
     try:
         value = json.loads(
-            bytes(chunks).decode("utf-8"),
+            raw_bytes.decode("utf-8"),
             parse_constant=_reject_constant,
             object_pairs_hook=_unique_fields,
         )
@@ -193,11 +204,15 @@ def _validate_control_state(value: object, cfg: RootConfig) -> dict[str, Any]:
     return value
 
 
-def read_control_state(cfg: RootConfig) -> dict[str, Any] | None:
+def read_control_state(
+    cfg: RootConfig,
+    *,
+    read_bytes_fn: Callable[[Path, int], bytes] | None = None,
+) -> dict[str, Any] | None:
     """Read activation state, treating an absent file as a legacy building root."""
     path = control_paths(cfg)["state"]
     try:
-        value = read_control_record(path)
+        value = read_control_record(path, read_bytes_fn=read_bytes_fn)
     except FileNotFoundError:
         return None
     except (OSError, ValueError) as exc:
@@ -324,9 +339,15 @@ def _submission_state(value: dict[str, Any], *, expected_operation_id: str | Non
     return state
 
 
-def _read_receipt_state(cfg: RootConfig, operation_id: str, expected: os.stat_result) -> str | None:
+def _read_receipt_state(
+    cfg: RootConfig,
+    operation_id: str,
+    expected: os.stat_result,
+    *,
+    read_bytes_fn: Callable[[Path, int], bytes] | None = None,
+) -> str | None:
     try:
-        receipt = read_control_record(record_path(cfg, operation_id))
+        receipt = read_control_record(record_path(cfg, operation_id), read_bytes_fn=read_bytes_fn)
     except (FileNotFoundError, OSError, ValueError):
         return None
     if set(receipt) != _RECEIPT_FIELDS:
@@ -354,22 +375,39 @@ def _read_receipt_state(cfg: RootConfig, operation_id: str, expected: os.stat_re
 
 
 def _read_source_state_bounded(
-    path: Path, expected: os.stat_result, *, expected_operation_id: str | None = None
+    path: Path,
+    expected: os.stat_result,
+    *,
+    expected_operation_id: str | None = None,
+    read_bytes_fn: Callable[[Path, int], bytes] | None = None,
 ) -> str:
-    value = read_control_record(path, max_bytes=SUBMISSION_SOURCE_LIMIT)
+    value = read_control_record(path, max_bytes=SUBMISSION_SOURCE_LIMIT, read_bytes_fn=read_bytes_fn)
     state = _submission_state(value, expected_operation_id=expected_operation_id)
     _require_same_source(path, expected)
     return state
 
 
-def _read_source_state_legacy(path: Path, expected: os.stat_result, *, expected_operation_id: str | None = None) -> str:
-    value = read_json(path)
+def _read_source_state_legacy(
+    path: Path,
+    expected: os.stat_result,
+    *,
+    expected_operation_id: str | None = None,
+    read_json_fn: Callable[[Path], dict[str, Any]] | None = None,
+) -> str:
+    value = (read_json if read_json_fn is None else read_json_fn)(path)
     state = _submission_state(value, expected_operation_id=expected_operation_id)
     _require_same_source(path, expected)
     return state
 
 
-def read_submission_state(cfg: RootConfig, operation_id: str, *, should_request_repair: bool = True) -> str:
+def read_submission_state(
+    cfg: RootConfig,
+    operation_id: str,
+    *,
+    should_request_repair: bool = True,
+    read_json_fn: Callable[[Path], dict[str, Any]] | None = None,
+    read_bytes_fn: Callable[[Path, int], bytes] | None = None,
+) -> str:
     """Read one Submission state, optionally requesting repair for a missing proof."""
     operation_id = _checked_operation_id(operation_id)
     root = _root(cfg)
@@ -380,21 +418,27 @@ def read_submission_state(cfg: RootConfig, operation_id: str, *, should_request_
         expected_operation_id = operation_id
     source_before = _source_lstat(path)
     if source_before.st_size <= SUBMISSION_SOURCE_LIMIT:
-        return _read_source_state_bounded(path, source_before, expected_operation_id=expected_operation_id)
+        return _read_source_state_bounded(
+            path, source_before, expected_operation_id=expected_operation_id, read_bytes_fn=read_bytes_fn
+        )
     if not should_request_repair:
         validate_evidence_path(control_paths(cfg)["state"], root)
         validate_evidence_path(record_path(cfg, operation_id), root)
-    control_state = read_control_state(cfg)
-    receipt_state = _read_receipt_state(cfg, operation_id, source_before)
+    control_state = read_control_state(cfg, read_bytes_fn=read_bytes_fn)
+    receipt_state = _read_receipt_state(cfg, operation_id, source_before, read_bytes_fn=read_bytes_fn)
     if receipt_state is not None:
         return receipt_state
 
     source_before = _source_lstat(path)
     if source_before.st_size <= SUBMISSION_SOURCE_LIMIT:
-        return _read_source_state_bounded(path, source_before, expected_operation_id=expected_operation_id)
+        return _read_source_state_bounded(
+            path, source_before, expected_operation_id=expected_operation_id, read_bytes_fn=read_bytes_fn
+        )
 
     if control_state is None or control_state["state"] == "building":
-        return _read_source_state_legacy(path, source_before, expected_operation_id=expected_operation_id)
+        return _read_source_state_legacy(
+            path, source_before, expected_operation_id=expected_operation_id, read_json_fn=read_json_fn
+        )
 
     if should_request_repair:
         request_repair(cfg, operation_id)

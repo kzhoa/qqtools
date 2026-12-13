@@ -22,6 +22,7 @@ import sys
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -81,15 +82,20 @@ def _require_linux() -> None:
         raise RuntimeError("idle job supervision requires Linux and /proc")
 
 
-def current_boot_id() -> str:
+def current_boot_id(*, read_bytes_fn: Callable[[Path, int], bytes] | None = None) -> str:
     """Return the current Linux boot identity as a canonical UUID string."""
     _require_linux()
     try:
-        with _BOOT_ID_PATH.open("rb") as handle:
-            raw = handle.read(257)
+        if read_bytes_fn is not None:
+            raw = read_bytes_fn(_BOOT_ID_PATH, 256)
+        else:
+            with _BOOT_ID_PATH.open("rb") as handle:
+                raw = handle.read(257)
         if len(raw) > 256:
             raise RuntimeError("Linux boot identity exceeds size limit")
         value = raw.decode("ascii").strip()
+    except ValueError as exc:
+        raise RuntimeError("Linux boot identity exceeds size limit") from exc
     except (OSError, UnicodeError) as exc:
         raise RuntimeError("could not read the Linux boot identity") from exc
     try:
