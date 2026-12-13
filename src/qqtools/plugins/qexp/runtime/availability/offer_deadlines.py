@@ -61,6 +61,17 @@ def earliest_active_offer_deadline(cfg: RootConfig) -> str | None:
     return parsed.isoformat().replace("+00:00", "Z")
 
 
+def task_should_have_deadline_index(task: TaskRecord) -> bool:
+    """Return whether a Task should be indexed under offer-deadlines."""
+    return bool(
+        task.state.get("projection") == "queued"
+        and task.placement_runtime.get("queue_scope") == "home"
+        and task.placement_policy.get("sharing_mode") == "spillover"
+        and task.placement_runtime.get("offer_eligible_at")
+        and task.placement_runtime.get("offer_clock_evidence")
+    )
+
+
 def _active_deadline_path(cfg: RootConfig, task: TaskRecord) -> Path:
     bucket = _deadline_bucket(task.placement_runtime["offer_eligible_at"])
     return (
@@ -69,6 +80,11 @@ def _active_deadline_path(cfg: RootConfig, task: TaskRecord) -> Path:
         / bucket
         / f"{task.task_id}.json"
     )
+
+
+def is_expected_active_deadline_path(cfg: RootConfig, task: TaskRecord, active_path: Path) -> bool:
+    """Return whether ``active_path`` is the current active deadline entry for ``task``."""
+    return task_should_have_deadline_index(task) and active_path == _active_deadline_path(cfg, task)
 
 
 def _sync_directory_fd(descriptor: int, _path: Path) -> None:
@@ -190,14 +206,123 @@ def remove_deadline_index(cfg: RootConfig, task_id: str, *, _publish_activation:
             )
 
 
+def _parse_active_deadline_path(cfg: RootConfig, active_path: Path) -> tuple[Path, str]:
+    active_root = shared_paths(cfg.shared_root)["offer_deadlines_active"]
+    try:
+        relative = active_path.relative_to(active_root)
+    except ValueError as exc:
+        raise ValueError("active deadline path must stay under offer_deadlines_active") from exc
+    if len(relative.parts) != 3 or ".." in relative.parts or not relative.name.endswith(".json"):
+        raise ValueError("active deadline path does not identify a valid active record")
+    task_id = validate_identifier(active_path.stem, "deadline index task_id")
+    if task_id in {".", ".."}:
+        raise ValueError("deadline index task_id must be a safe path component.")
+    return relative, task_id
+
+
+def _flat_locator_targets(cfg: RootConfig, task_id: str, active_path: Path) -> bool:
+    """Return whether the flat deadline locator currently references ``active_path``."""
+    stable = _deadline_index_path(cfg, task_id)
+    try:
+        mode = os.lstat(stable).st_mode
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISLNK(mode):
+        return False
+    relative = Path(os.readlink(stable))
+    if (
+        len(relative.parts) != 4
+        or relative.parts[0] != "active"
+        or ".." in relative.parts
+        or relative.name != stable.name
+    ):
+        return False
+    return (stable.parent / relative) == active_path
+
+
+def _unlink_active_deadline_path(cfg: RootConfig, active_path: Path) -> bool:
+    """Remove one orphaned active deadline record using pinned directories."""
+    active_root = shared_paths(cfg.shared_root)["offer_deadlines_active"]
+    relative, _ = _parse_active_deadline_path(cfg, active_path)
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
+    with ExitStack() as stack:
+
+        def open_directory(name: str | Path, parent: int | None = None) -> int:
+            fd = os.open(name, flags, dir_fd=parent)
+            stack.callback(os.close, fd)
+            return fd
+
+        try:
+            directory = open_directory(cfg.shared_root)
+            for part in active_root.relative_to(cfg.shared_root).parts:
+                directory = open_directory(part, directory)
+            home = open_directory(relative.parts[0], directory)
+            bucket = open_directory(relative.parts[1], home)
+            mode = os.stat(relative.name, dir_fd=bucket, follow_symlinks=False).st_mode
+        except FileNotFoundError:
+            return False
+        if not stat.S_ISREG(mode):
+            raise ValueError("invalid active deadline record")
+        check_mutation_fence(active_path)
+        try:
+            os.unlink(relative.name, dir_fd=bucket)
+        except FileNotFoundError:
+            return False
+        check_mutation_fence(active_path.parent)
+        _sync_directory_fd(bucket, active_path.parent)
+        for path, parent in ((active_path.parent, home), (active_path.parent.parent, directory)):
+            check_mutation_fence(path)
+            try:
+                os.rmdir(path.name, dir_fd=parent)
+            except OSError as exc:
+                if exc.errno not in {errno.ENOENT, errno.ENOTEMPTY, errno.EEXIST}:
+                    raise
+            _sync_directory_fd(parent, path.parent)
+        return True
+
+
+def _remove_orphan_active_deadline_locked(cfg: RootConfig, task_id: str, active_path: Path) -> bool:
+    """Unlink ``active_path`` under ``task_lock`` only if unreferenced by the flat locator."""
+    if not active_path.exists() and not active_path.is_symlink():
+        return False
+    with project_activation_transaction(cfg, "offer_deadline_update"):
+        if _flat_locator_targets(cfg, task_id, active_path):
+            return False
+        return _unlink_active_deadline_path(cfg, active_path)
+
+
+def remove_orphan_active_deadline(cfg: RootConfig, active_path: Path) -> bool:
+    """Serialize under ``task_lock`` and remove ``active_path`` only if obsolete and unreferenced."""
+    _, task_id = _parse_active_deadline_path(cfg, active_path)
+    with task_lock(cfg.shared_root, task_id):
+        try:
+            task = TaskRecord.from_dict(read_json(task_path(cfg.shared_root, task_id)))
+        except FileNotFoundError:
+            return _remove_orphan_active_deadline_locked(cfg, task_id, active_path)
+        if is_expected_active_deadline_path(cfg, task, active_path):
+            return False
+        return _remove_orphan_active_deadline_locked(cfg, task_id, active_path)
+
+
+def reconcile_active_deadline_entry(cfg: RootConfig, active_path: Path) -> TaskRecord | None:
+    """Reconcile one scanned active deadline entry atomically under ``task_lock``."""
+    _, task_id = _parse_active_deadline_path(cfg, active_path)
+    with task_lock(cfg.shared_root, task_id):
+        try:
+            task = TaskRecord.from_dict(read_json(task_path(cfg.shared_root, task_id)))
+        except FileNotFoundError:
+            remove_deadline_index(cfg, task_id)
+            _remove_orphan_active_deadline_locked(cfg, task_id, active_path)
+            return None
+        sync_deadline_index(cfg, task)
+        if not is_expected_active_deadline_path(cfg, task, active_path):
+            _remove_orphan_active_deadline_locked(cfg, task_id, active_path)
+        return task
+
+
 def sync_deadline_index(cfg: RootConfig, task: TaskRecord) -> None:
     path = _deadline_index_path(cfg, task.task_id)
-    if (
-        task.placement_runtime.get("queue_scope") == "home"
-        and task.placement_policy.get("sharing_mode") == "spillover"
-        and task.placement_runtime.get("offer_eligible_at")
-        and task.placement_runtime.get("offer_clock_evidence")
-    ):
+    if task_should_have_deadline_index(task):
         desired = {
             "offer_deadline": {
                 "task_id": task.task_id,

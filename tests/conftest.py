@@ -61,6 +61,7 @@ SYSTEM_TEST_TMP_ROOT = _default_system_test_tmp_root()
 FALLBACK_TEST_TMP_ROOT = PROJECT_ROOT / "tmp"
 PRESERVE_TEST_ARTIFACTS_ENV = "QQTOOLS_PRESERVE_TEST_ARTIFACTS"
 TEST_SOURCE_ROOT_ENV = "QQTOOLS_TEST_SOURCE_ROOT"
+QEXP_TEST_PARENT_PID_ENV = "QEXP_TEST_PARENT_PID"
 
 
 def pytest_addoption(parser):
@@ -497,7 +498,9 @@ def _configure_temp_root_for_session(request):
     )
 
     previous_tempdir = tempfile.tempdir
-    previous_env = {key: os.environ.get(key) for key in ("TMPDIR", "TMP", "TEMP", TEST_SOURCE_ROOT_ENV)}
+    previous_env = {
+        key: os.environ.get(key) for key in ("TMPDIR", "TMP", "TEMP", TEST_SOURCE_ROOT_ENV, QEXP_TEST_PARENT_PID_ENV)
+    }
     original_mkdtemp = tempfile.mkdtemp
     original_temporary_directory = tempfile.TemporaryDirectory
     tmp_root_str = str(TMP_ROOT)
@@ -508,6 +511,7 @@ def _configure_temp_root_for_session(request):
     os.environ["TMP"] = tmp_root_str
     os.environ["TEMP"] = tmp_root_str
     os.environ[TEST_SOURCE_ROOT_ENV] = str(SRC_ROOT)
+    os.environ[QEXP_TEST_PARENT_PID_ENV] = str(os.getpid())
     tempfile.mkdtemp = _workspace_mkdtemp
     tempfile.TemporaryDirectory = _WorkspaceTemporaryDirectory
 

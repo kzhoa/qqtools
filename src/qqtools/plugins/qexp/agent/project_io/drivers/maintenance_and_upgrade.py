@@ -387,6 +387,7 @@ class MaintenanceAndUpgradeDriver:
                                 and not evidence.get("more")
                                 or state == "waiting"
                                 and not evidence.get("idle_blocking")
+                                and not evidence.get("more")
                             )
                         ),
                     )

@@ -310,3 +310,68 @@ def test_guardian_keeps_source_tree_env_when_markers_absent() -> None:
         }
     )
     assert restored == {"PYTHONPATH": "src"}
+
+
+def test_parse_test_parent_pid_ignores_unset_invalid_and_self() -> None:
+    import os
+
+    from qqtools.plugins.qexp.agent.process import TEST_PARENT_PID_ENV, _parse_test_parent_pid
+
+    assert _parse_test_parent_pid({}) is None
+    assert _parse_test_parent_pid({TEST_PARENT_PID_ENV: ""}) is None
+    assert _parse_test_parent_pid({TEST_PARENT_PID_ENV: "not-a-pid"}) is None
+    assert _parse_test_parent_pid({TEST_PARENT_PID_ENV: "0"}) is None
+    assert _parse_test_parent_pid({TEST_PARENT_PID_ENV: "-5"}) is None
+    assert _parse_test_parent_pid({TEST_PARENT_PID_ENV: str(os.getpid())}) is None
+    assert _parse_test_parent_pid({TEST_PARENT_PID_ENV: " 424242 "}) == 424242
+
+
+def test_parent_death_safeguard_is_noop_when_env_unset(monkeypatch) -> None:
+    from qqtools.plugins.qexp.agent import process as agent_process
+
+    monkeypatch.setattr(
+        agent_process,
+        "_set_linux_parent_death_signal",
+        lambda _sig: pytest.fail("prctl must not be called when QEXP_TEST_PARENT_PID is unset"),
+    )
+    monkeypatch.setattr(
+        agent_process,
+        "_start_parent_watch_thread",
+        lambda _pid: pytest.fail("watcher must not start when QEXP_TEST_PARENT_PID is unset"),
+    )
+    assert agent_process._configure_test_parent_death_safeguard({}) is True
+
+
+def test_parent_death_safeguard_detects_parent_death_race_after_prctl(monkeypatch) -> None:
+    from qqtools.plugins.qexp.agent import process as agent_process
+
+    ppids = iter((99999, 1))
+    monkeypatch.setattr(agent_process.os, "getppid", lambda: next(ppids))
+    monkeypatch.setattr(agent_process, "_set_linux_parent_death_signal", lambda _sig: True)
+    monkeypatch.setattr(
+        agent_process,
+        "_start_parent_watch_thread",
+        lambda _pid: pytest.fail("watcher should not start when prctl succeeded for direct parent"),
+    )
+
+    assert agent_process._configure_test_parent_death_safeguard({agent_process.TEST_PARENT_PID_ENV: "99999"}) is False
+
+
+def test_parent_death_safeguard_uses_watch_thread_for_indirect_ancestor(monkeypatch) -> None:
+    from qqtools.plugins.qexp.agent import process as agent_process
+
+    watched: list[int] = []
+    monkeypatch.setattr(agent_process.os, "getppid", lambda: 11111)
+    monkeypatch.setattr(
+        agent_process,
+        "_set_linux_parent_death_signal",
+        lambda _sig: pytest.fail("PR_SET_PDEATHSIG must not bind to an intermediate launcher"),
+    )
+    monkeypatch.setattr(
+        agent_process,
+        "_start_parent_watch_thread",
+        lambda pid: watched.append(pid) or True,
+    )
+
+    assert agent_process._configure_test_parent_death_safeguard({agent_process.TEST_PARENT_PID_ENV: "22222"}) is True
+    assert watched == [22222]

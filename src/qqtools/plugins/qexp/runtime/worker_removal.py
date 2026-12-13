@@ -190,6 +190,14 @@ def reconcile_worker_removal(
         data = read_json(path)
         normalize_group_record(data)
         post_commit_results = _reconcile_locked(cfg, data, operation, step)
+        if step.is_coverage_stalled(operation, retire_blocked=retire_blocked):
+            record_effect(operation)
+            control.update(state="blocked", blocked_reason="membership_coverage_stalled", completed_at=None)
+            if (data.get("worker_control") or {}).get("operation_id") == control.get("operation_id"):
+                data["worker_control"] = _control_snapshot(control)
+                previous = {worker_name: dict(value) for worker_name, value in data["group"]["worker_set"].items()}
+                _publish_group(cfg, data, previous)
+            _persist_operation(cfg, operation)
         step.settle(cfg, operation, retire_blocked=retire_blocked)
         result = control
     if post_commit_results:
@@ -303,6 +311,8 @@ def _reconcile_locked(
     )
     previous = {name: dict(value) for name, value in workers.items()}
     step.runnable = discovery.runnable
+    step.coverage_prefix = discovery.coverage_prefix
+    step.coverage_high_watermark = discovery.coverage_high_watermark
     if discovery.progressed or previous_state != control["state"]:
         record_effect(operation)
     if discovery.ready:

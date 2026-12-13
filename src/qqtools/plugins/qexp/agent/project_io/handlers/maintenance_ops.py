@@ -43,6 +43,27 @@ def _maintenance_descriptor_advance(
             reservation_runtime_root=runtime_root,
             max_scan=1,
         )
+    try:
+        from ...diagnostics import (
+            publish_project_maintenance_blockers,
+            publish_project_maintenance_blockers_unavailable,
+        )
+
+        publish_project_maintenance_blockers(
+            runtime_root,
+            request.project_id,
+            cfg.shared_root,
+            progress=progress,
+        )
+    except Exception as exc:
+        try:
+            publish_project_maintenance_blockers_unavailable(
+                runtime_root,
+                request.project_id,
+                error_type=type(exc).__name__,
+            )
+        except Exception:
+            pass
     maintenance_state = progress.get("maintenance_state")
     if maintenance_state not in {"idle", "waiting", "pending", "running", "completed", "intervention"}:
         raise ValueError("maintenance descriptor returned an invalid state.")

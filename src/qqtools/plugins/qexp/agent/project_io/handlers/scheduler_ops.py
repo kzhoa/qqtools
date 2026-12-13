@@ -26,7 +26,7 @@ from ....runtime.ready.traversal import (
 )
 from ....runtime.resources.reservations import ReservationIdentity
 from ....runtime.store import read_json
-from ....runtime.work_budget import SliceBudget
+from ....runtime.work_budget import SliceBudget, probe_work_budget_policy
 from ...dispatch_probe import PrimaryProbeSession
 from ...primary_probe_transport import decode_probe_session, encode_probe_session
 from ..fence import BindingAuthorityChanged, MutationFence, claim_binding_is_current, read_worker_registry
@@ -582,11 +582,21 @@ def _probe_yield(session, key, stage, dependencies, budget):
     return _scan_yield(scope, stage, cursor, route.revision, completed, dependencies, budget)
 
 
+_DEFAULT_SLICE_BUDGET = SliceBudget
+
+
+def _probe_slice_budget() -> SliceBudget:
+    """Create a bounded probe slice budget, preserving test monkeypatches of SliceBudget."""
+    if SliceBudget is _DEFAULT_SLICE_BUDGET:
+        return SliceBudget(policy=probe_work_budget_policy())
+    return SliceBudget()
+
+
 def _scheduler_quiescence_probe(
     request: ProjectIORequest, runtime_root: Path, *, probe_state: dict[str, Any] | None = None
 ) -> dict[str, Any]:
     """Prove complete ready-route absence independently of dispatch positions."""
-    budget = SliceBudget()
+    budget = _probe_slice_budget()
     cfg = load_root_config(Path(request.canonical_shared_root), request.parameters["machine_name"])
     # The codec's lane label only namespaces local continuation keys here. Both
     # resource lanes and roles are classified from exact Task/Group truth.
@@ -696,7 +706,7 @@ def _scheduler_primary_probe(request: ProjectIORequest, runtime_root: Path) -> d
     from ...primary_demand import probe_primary_demand
 
     parameters = request.parameters
-    budget = SliceBudget()
+    budget = _probe_slice_budget()
     cfg = load_root_config(Path(request.canonical_shared_root), parameters["machine_name"])
     project_id, lane = request.project_id, parameters["lane"]
     session = decode_probe_session(parameters["probe_state"], project_id, parameters["machine_name"], lane)

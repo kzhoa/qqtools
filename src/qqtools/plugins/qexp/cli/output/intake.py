@@ -29,10 +29,17 @@ _ALLOWED_DETAIL_KEYS = frozenset(
         "resolved_gpu_ids",
         "demand_code",
         "demand_live",
+        "demand_reason",
+        "demand_project_ids",
+        "demand_project_count",
+        "last_reset_check",
+        "last_reset_at",
         "training_admission_impact",
     }
 )
 _MAX_DETAIL_TEXT = 128
+_MAX_DETAIL_PROJECT_ID = 256
+_MAX_DETAIL_PROJECTS = 3
 _MAX_DETAIL_GPUS = 256
 _HEALTHY_LABELS = {
     "running": "running",
@@ -112,6 +119,26 @@ def validate_capabilities(report: Mapping[str, Any], label: str) -> None:
             raise ValueError(f"{detail_label}.demand_code must be a bounded non-empty string")
     if "demand_live" in detail and type(detail["demand_live"]) is not bool:
         raise TypeError(f"{detail_label}.demand_live must be a boolean")
+    if "demand_reason" in detail:
+        demand_reason = detail["demand_reason"]
+        if not isinstance(demand_reason, str) or not demand_reason or len(demand_reason) > _MAX_DETAIL_TEXT:
+            raise ValueError(f"{detail_label}.demand_reason must be a bounded non-empty string")
+    if "demand_project_ids" in detail:
+        project_ids = detail["demand_project_ids"]
+        if not isinstance(project_ids, list) or len(project_ids) > _MAX_DETAIL_PROJECTS:
+            raise ValueError(f"{detail_label}.demand_project_ids must be a bounded list of project IDs")
+        for pid in project_ids:
+            if not isinstance(pid, str) or not pid or len(pid) > _MAX_DETAIL_PROJECT_ID:
+                raise ValueError(f"{detail_label}.demand_project_ids contains an invalid project ID: {pid!r}")
+    if "demand_project_count" in detail:
+        project_count = detail["demand_project_count"]
+        if type(project_count) is not int or project_count < 0:
+            raise ValueError(f"{detail_label}.demand_project_count must be a non-negative integer")
+    for reset_key in ("last_reset_check", "last_reset_at"):
+        if reset_key in detail:
+            reset_value = detail[reset_key]
+            if not isinstance(reset_value, str) or not reset_value or len(reset_value) > _MAX_DETAIL_TEXT:
+                raise ValueError(f"{detail_label}.{reset_key} must be a bounded non-empty string")
     if "training_admission_impact" in detail and detail["training_admission_impact"] != "may_block":
         raise ValueError(f"Invalid training_admission_impact: {detail['training_admission_impact']!r}")
 
@@ -127,12 +154,14 @@ def idle_job_unhealthy_lines(
     top_level_next_action: str | None = None,
     suppressed_next_actions: Collection[str] = (),
     include_next_action: bool = True,
+    project_names: Mapping[str, str] | None = None,
 ) -> list[str]:
     """Format Tier-1/2 human lines for degraded, blocked, or unknown Idle Job health."""
     status = str(idle_cap.get("status") or "unknown")
     code = str(idle_cap.get("code") or "unknown")
     detail = idle_cap.get("detail") if isinstance(idle_cap.get("detail"), Mapping) else {}
     reason = _sanitize(idle_cap.get("reason"))
+    names_map = project_names or {}
     lines: list[str] = []
     if status == "blocked":
         lines.append(f"{prefix} Blocked · {reason}")
@@ -143,9 +172,29 @@ def idle_job_unhealthy_lines(
         lines.append(f"{prefix} Degraded · {reason}{suffix}")
         if code == "unknown_demand" and isinstance(detail.get("demand_code"), str):
             msg = _DEMAND_MESSAGES.get(detail["demand_code"], "Waiting to confirm whether training is idle.")
+            if isinstance(detail.get("demand_reason"), str) and detail["demand_reason"]:
+                msg = f"{msg.rstrip('.')} ({_sanitize(detail['demand_reason'].replace('_', ' '))})."
             if detail.get("demand_live") is False:
                 msg = f"Last observed: {msg}"
             lines.append(f"  {msg}")
+            raw_pids = detail.get("demand_project_ids")
+            if isinstance(raw_pids, list) and raw_pids:
+                resolved = [_sanitize(names_map.get(pid, pid)) for pid in raw_pids if isinstance(pid, str) and pid]
+                if resolved:
+                    total_count = detail.get("demand_project_count")
+                    if type(total_count) is int and total_count > len(resolved):
+                        lines.append(
+                            f"  Blocking projects ({len(resolved)} of {total_count} shown): {', '.join(resolved)}"
+                        )
+                    else:
+                        lines.append(f"  Blocking projects: {', '.join(resolved)}")
+        if isinstance(detail.get("last_reset_check"), str) and detail["last_reset_check"]:
+            reset_text = _sanitize(detail["last_reset_check"].replace("_", " "))
+            reset_at = detail.get("last_reset_at")
+            if isinstance(reset_at, str) and reset_at:
+                lines.append(f"  Last idle reset: {reset_text} at {_sanitize(reset_at)}")
+            else:
+                lines.append(f"  Last idle reset: {reset_text}")
     else:
         lines.append(f"{prefix} Unknown · {reason}")
     if detail.get("training_admission_impact") == "may_block":
@@ -230,7 +279,15 @@ def _render(report, presentation):
                 f"Projects {sum(p['intake'] == 'ready' for p in enabled)} ready · {len(enabled)} enabled · {len(projects) - len(enabled)} disabled"
             )
         if report["scope"] == "machine" and idle_status == "healthy":
-            lines.append(f"Idle job Healthy ({idle_job_healthy_label(idle_cap)})")
+            healthy_label = idle_job_healthy_label(idle_cap)
+            if (
+                idle_cap.get("code") == "idle_delay"
+                and isinstance(idle_detail.get("last_reset_check"), str)
+                and idle_detail["last_reset_check"]
+            ):
+                reset_text = _sanitize(idle_detail["last_reset_check"].replace("_", " "))
+                healthy_label = f"{healthy_label} · last reset: {reset_text}"
+            lines.append(f"Idle job Healthy ({healthy_label})")
     if target["requires_action"] and not check and not ready_with_action:
         lines.append("Action required")
     for issue in report["issues"]:
@@ -274,11 +331,15 @@ def _render(report, presentation):
             may_block if check else (report["scope"] == "machine" or may_block or bool(presentation.get("details")))
         )
         if show_unhealthy:
+            project_names = {
+                p["project_id"]: name(p) for p in projects if isinstance(p.get("project_id"), str) and p["project_id"]
+            }
             lines.extend(
                 idle_job_unhealthy_lines(
                     idle_cap,
                     top_level_next_action=report.get("next_action"),
                     include_next_action=not check,
+                    project_names=project_names,
                 )
             )
     if presentation.get("details"):

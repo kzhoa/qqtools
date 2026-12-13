@@ -20,6 +20,12 @@ from ..core.wigner import wigner_3j
 TPMode = Literal["uvu", "uuu", "uvw"]
 Weighting = Literal["learned", "external", "none"]
 
+# Static fusion guards for unweighted mode="uvu", c_in2=1:
+# cap dense buffer / intermediate workspace and avoid dense matmul on sparse layouts.
+_FUSED_MAX_CG_ELEMS = 65536
+_FUSED_MAX_INTERMEDIATE_ELEMS = 1600
+_FUSED_MIN_DENSITY = 0.20
+
 
 @dataclass(frozen=True)
 class _CompiledPath:
@@ -30,7 +36,6 @@ class _CompiledPath:
     d2: int
     d3: int
     w3j_name: str
-    scale: float
 
 
 def _uniform_channels(irreps: Irreps, name: str) -> int:
@@ -220,26 +225,60 @@ class CGTP(nn.Module):
             count_per_out[k] = count_per_out.get(k, 0) + 1
 
         target_dtype = dtype or torch.get_default_dtype()
+        dense_elems = self.mdim_in2 * self.mdim_out * self.mdim_in1
+        inter_elems = self.mdim_out * self.mdim_in1
+        active_elems = sum(
+            self.irreps_in1[i1].ir.dim * self.irreps_in2[i2].ir.dim * self.irreps_out[i_out].ir.dim
+            for i1, i2, i_out in set(raw_paths)
+        )
+        self._use_fused_c2_one = (
+            self.mode == "uvu"
+            and self.c_in2 == 1
+            and not has_weight
+            and self.num_paths > 1
+            and dense_elems <= _FUSED_MAX_CG_ELEMS
+            and inter_elems <= _FUSED_MAX_INTERMEDIATE_ELEMS
+            and active_elems >= _FUSED_MIN_DENSITY * dense_elems
+        )
         compiled: list[_CompiledPath] = []
-        registered: set[str] = set()
+        registered: dict[tuple[int, int, int, float], str] = {}
+        fused_cg: torch.Tensor | None = None
+        if self._use_fused_c2_one:
+            with torch.inference_mode(False):
+                fused_cg = torch.zeros((self.mdim_in2, self.mdim_out, self.mdim_in1), dtype=torch.float64, device="cpu")
 
-        for i1, i2, i_out in raw_paths:
+        for path_idx, (i1, i2, i_out) in enumerate(raw_paths):
             l1 = self.irreps_in1[i1].ir.l
             l2 = self.irreps_in2[i2].ir.l
             l3 = self.irreps_out[i_out].ir.l
             d1, d2, d3 = 2 * l1 + 1, 2 * l2 + 1, 2 * l3 + 1
-            w3j_name = f"_w3j_{l1}_{l2}_{l3}"
-            if w3j_name not in registered:
-                with torch.inference_mode(False):
-                    cg = wigner_3j(l1, l2, l3, dtype=torch.float64, device="cpu")
-                    cg_packed = _pack_cg(cg, self.mode, self.c_in2, d1, d2, d3).to(dtype=target_dtype, device=device)
-                self.register_buffer(w3j_name, cg_packed, persistent=False)
-                registered.add(w3j_name)
 
             alpha = math.sqrt(d3)
             if path_normalization:
                 denom = count_per_out[i_out] * (path_fan_in if has_weight else 1)
                 alpha /= math.sqrt(denom)
+
+            if self._use_fused_c2_one:
+                assert fused_cg is not None
+                with torch.inference_mode(False):
+                    cg = wigner_3j(l1, l2, l3, dtype=torch.float64, device="cpu")
+                    sl1 = self._slices_in1[i1]
+                    sl2 = self._slices_in2[i2]
+                    sl3 = self._slices_out[i_out]
+                    fused_cg[sl2, sl3, sl1] += alpha * cg.permute(1, 2, 0)
+                w3j_name = "_cg_fused"
+            else:
+                buf_key = (l1, l2, l3, alpha)
+                w3j_name = registered.get(buf_key, "")
+                if not w3j_name:
+                    w3j_name = f"_w3j_{l1}_{l2}_{l3}_p{path_idx}"
+                    with torch.inference_mode(False):
+                        cg = wigner_3j(l1, l2, l3, dtype=torch.float64, device="cpu") * alpha
+                        cg_packed = _pack_cg(cg, self.mode, self.c_in2, d1, d2, d3).to(
+                            dtype=target_dtype, device=device
+                        )
+                    self.register_buffer(w3j_name, cg_packed, persistent=False)
+                    registered[buf_key] = w3j_name
 
             compiled.append(
                 _CompiledPath(
@@ -250,9 +289,18 @@ class CGTP(nn.Module):
                     d2=d2,
                     d3=d3,
                     w3j_name=w3j_name,
-                    scale=alpha,
                 )
             )
+
+        if self._use_fused_c2_one:
+            assert fused_cg is not None
+            with torch.inference_mode(False):
+                fused_2d = (
+                    fused_cg.reshape(self.mdim_in2, self.mdim_out * self.mdim_in1)
+                    .contiguous()
+                    .to(dtype=target_dtype, device=device)
+                )
+            self.register_buffer("_cg_fused", fused_2d, persistent=False)
 
         self._paths: tuple[_CompiledPath, ...] = tuple(compiled)
 
@@ -313,6 +361,11 @@ class CGTP(nn.Module):
         x1_b = x1.expand(*lead, self.mdim_in1, self.c_in1)
         x2_b = x2.expand(*lead, self.mdim_in2, self.c_in2)
 
+        if self._use_fused_c2_one:
+            cg_fused = self._cg_fused if self._cg_fused.dtype == x1_b.dtype else self._cg_fused.to(dtype=x1_b.dtype)
+            m = torch.matmul(x2_b[..., 0], cg_fused).unflatten(-1, (self.mdim_out, self.mdim_in1))
+            return torch.matmul(m, x1_b)
+
         in1_blocks = [x1_b[..., sl, :] for sl in self._slices_in1]
         in2_blocks = [x2_b[..., sl, :] for sl in self._slices_in2]
         accum: list[torch.Tensor | None] = [None] * len(self.irreps_out)
@@ -320,7 +373,8 @@ class CGTP(nn.Module):
         for idx, p in enumerate(self._paths):
             a = in1_blocks[p.i1]
             b = in2_blocks[p.i2]
-            cg_pack = getattr(self, p.w3j_name).to(dtype=a.dtype)
+            buf = getattr(self, p.w3j_name)
+            cg_pack = buf if buf.dtype == a.dtype else buf.to(dtype=a.dtype)
             wp = path_weights[idx] if path_weights is not None else None
 
             if self.mode == "uvu":
@@ -345,10 +399,15 @@ class CGTP(nn.Module):
                     val = val * wp.unsqueeze(-2)
 
             prev = accum[p.i_out]
-            accum[p.i_out] = val * p.scale if prev is None else torch.add(prev, val, alpha=p.scale)
+            accum[p.i_out] = val if prev is None else prev + val
 
+        out_dtype = x1.dtype
+        for val in accum:
+            if val is not None:
+                out_dtype = val.dtype
+                break
         out_blocks = [
-            x1.new_zeros((*lead, ir_out.dim, self.c_out)) if val is None else val
+            x1.new_zeros((*lead, ir_out.dim, self.c_out), dtype=out_dtype) if val is None else val
             for val, (_, ir_out) in zip(accum, self.irreps_out)
         ]
         return torch.cat(out_blocks, dim=-2)

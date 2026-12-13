@@ -68,6 +68,8 @@ class RemovalDiscoveryStep:
     ready: bool = False
     progressed: bool = False
     runnable: bool = False
+    coverage_prefix: int | None = None
+    coverage_high_watermark: int | None = None
     terminal_results: list[TerminalCommitResult] = field(default_factory=list)
 
 
@@ -162,6 +164,12 @@ def advance_removal_discovery_locked(
 
         coverage = GroupCoverage(cfg.shared_root, group_name)
         status = coverage.status()
+        if (
+            status.reason in {None, "pending_submission"}
+            and type(status.prefix) is int
+            and status.prefix < current_high_watermark
+        ):
+            status = coverage.advance()
         coverage_reason = _coverage_reason(status, current_high_watermark)
         if coverage_reason is not None and coverage_reason.startswith("membership_coverage_invalid"):
             raise _BlockedStep(coverage_reason)
@@ -990,6 +998,8 @@ def _final_proof(
         or discovery["policy_epoch"] != epoch
         or discovery["terminate_running"] != terminate_running
     )
+    step.coverage_prefix = status.prefix if type(status.prefix) is int else None
+    step.coverage_high_watermark = high_watermark
     step.ready = ready
     return step
 

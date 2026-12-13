@@ -438,7 +438,16 @@ def _render_status(result: Mapping[str, Any], presentation: Mapping[str, object]
                 (
                     "Diagnostic coverage",
                     "complete (no active findings)"
-                    if coverage_state == "complete" and scheduler and scheduler.get("active_count") == 0
+                    if coverage_state == "complete"
+                    and scheduler
+                    and scheduler.get("active_count") == 0
+                    and not (
+                        isinstance(result.get("maintenance_blockers"), Mapping)
+                        and (
+                            result["maintenance_blockers"].get("items")
+                            or result["maintenance_blockers"].get("coverage") in {"partial", "unavailable"}
+                        )
+                    )
                     else coverage_state,
                 ),
                 ("Scheduling evidence", readiness.get("state") if presentation.get("details") else None),
@@ -572,6 +581,52 @@ def _render_status(result: Mapping[str, Any], presentation: Mapping[str, object]
             diagnostic_fields.append(("Samples truncated", "yes"))
     if diagnostic_fields:
         sections.append(_section("Scheduling diagnostics", tuple(diagnostic_fields)))
+    maintenance = result.get("maintenance_blockers")
+    if isinstance(maintenance, Mapping):
+        maint_items = maintenance.get("items")
+        has_items = (
+            isinstance(maint_items, Sequence) and not isinstance(maint_items, (str, bytes)) and bool(maint_items)
+        )
+        maint_rows: list[tuple[str, Any]] = []
+        freshness = maintenance.get("freshness")
+        coverage = maintenance.get("coverage")
+        observed_at = maintenance.get("observed_at")
+        if freshness == "stale":
+            maint_rows.append(
+                (
+                    "Freshness",
+                    f"stale (observed {observed_at})" if isinstance(observed_at, str) and observed_at else "stale",
+                )
+            )
+        if coverage in {"partial", "unavailable"}:
+            maint_rows.append(("Coverage", coverage))
+        if has_items:
+            for index, item in enumerate(maint_items[:8], 1):
+                if not isinstance(item, Mapping):
+                    continue
+                kind = encode_display_text(str(item.get("kind") or "unknown"))
+                target_id = encode_display_text(str(item.get("target_id") or "unknown"))
+                state = encode_display_text(str(item.get("state") or "unknown"))
+                parts = [state]
+                retries = item.get("retry_count")
+                if type(retries) is int and retries > 0:
+                    parts.append(f"retries={retries}")
+                f_type = item.get("failure_type")
+                f_code = item.get("failure_code")
+                if isinstance(f_type, str) and f_type and isinstance(f_code, str) and f_code:
+                    parts.append(f"{encode_display_text(f_type)}: {encode_display_text(f_code)}")
+                elif isinstance(f_code, str) and f_code:
+                    parts.append(encode_display_text(f_code))
+                maint_rows.append((f"Item {index}", f"{kind} target={target_id} ({', '.join(parts)})"))
+            omitted = maintenance.get("omitted_count")
+            if type(omitted) is int and omitted > 0:
+                maint_rows.append(("Omitted", f"{omitted} additional maintenance items"))
+        elif coverage == "unavailable":
+            maint_rows.append(("Detail", "maintenance blocker snapshot inspection is unavailable"))
+        elif coverage == "partial":
+            maint_rows.append(("Detail", "maintenance blocker snapshot coverage is partial"))
+        if maint_rows:
+            sections.append(_section("Maintenance blockers", tuple(maint_rows)))
     warning_rows = tuple(
         ("Warning", warning) for warning in warnings[:_STATUS_WARNING_LIMIT] if isinstance(warning, str)
     )
@@ -673,6 +728,42 @@ def _validate_status(result: Any) -> None:
             text = _required(primary, key, label)
             if not isinstance(text, str) or not text.strip():
                 raise ValueError(f"{label}.{key} must be a non-empty string")
+    if value.get("maintenance_blockers") is not None:
+        label = "status payload.maintenance_blockers"
+        blockers = _mapping(value["maintenance_blockers"], label)
+        for key in ("total", "omitted_count"):
+            count = _required(blockers, key, label)
+            if type(count) is not int or count < 0:
+                raise TypeError(f"{label}.{key} must be a nonnegative integer")
+        if (
+            "observed_at" in blockers
+            and blockers["observed_at"] is not None
+            and not isinstance(blockers["observed_at"], str)
+        ):
+            raise TypeError(f"{label}.observed_at must be a string or null")
+        if "freshness" in blockers and blockers["freshness"] not in {"fresh", "stale"}:
+            raise ValueError(f"{label}.freshness must be 'fresh' or 'stale'")
+        if "coverage" in blockers and blockers["coverage"] not in {"complete", "partial", "unavailable"}:
+            raise ValueError(f"{label}.coverage must be 'complete', 'partial', or 'unavailable'")
+        if "truncated" in blockers and type(blockers["truncated"]) is not bool:
+            raise TypeError(f"{label}.truncated must be a boolean")
+        items = _sequence(blockers.get("items"), f"{label}.items")
+        for index, raw in enumerate(items):
+            item_label = f"{label}.items[{index}]"
+            item = _mapping(raw, item_label)
+            for key in ("project_id", "kind", "target_id", "state"):
+                text = _required(item, key, item_label)
+                if not isinstance(text, str) or not text:
+                    raise TypeError(f"{item_label}.{key} must be a non-empty string")
+            retries = _required(item, "retry_count", item_label)
+            if type(retries) is not int or retries < 0:
+                raise TypeError(f"{item_label}.retry_count must be a nonnegative integer")
+            if (
+                "work_generation" in item
+                and item["work_generation"] is not None
+                and not isinstance(item["work_generation"], str)
+            ):
+                raise TypeError(f"{item_label}.work_generation must be a string or null")
 
 
 def _validate_machine_show(result: Any) -> None:

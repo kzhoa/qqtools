@@ -891,6 +891,44 @@ def dispatch_local(
                     scope=args.scope,
                     **filters,
                 )
+                from ..agent.diagnostics import inspect_idle_job_blocker, read_machine_maintenance_blockers
+                from ..agent.helpers import _active_machine_identity
+
+                if args.producer in {None, "maintenance"} and args.scope in {None, "project"}:
+                    try:
+                        _, bindings = runtime.load_registry()
+                        maintenance_blockers = read_machine_maintenance_blockers(
+                            runtime,
+                            bindings,
+                            project_id=args.project_id,
+                            reason=args.reason,
+                            limit=args.limit,
+                        )
+                    except Exception:
+                        maintenance_blockers = None
+                    if maintenance_blockers is not None:
+                        payload["maintenance_blockers"] = maintenance_blockers
+                if args.producer in {None, "idle_job"} and args.scope in {None, "machine"}:
+                    try:
+                        identity = _active_machine_identity(runtime)
+                        runtime_id = runtime.observe_instance_id()
+                        idle_blocker = inspect_idle_job_blocker(
+                            runtime,
+                            runtime_id=runtime_id,
+                            project_id=args.project_id,
+                            agent_verified=identity is not None,
+                            agent_instance_id=identity[1] if identity is not None else None,
+                        )
+                    except Exception:
+                        idle_blocker = None
+                    if idle_blocker is not None:
+                        if args.reason is None or args.reason in {
+                            idle_blocker.get("reason"),
+                            idle_blocker.get("demand_code"),
+                            idle_blocker.get("demand_reason"),
+                            (idle_blocker.get("last_reset") or {}).get("check"),
+                        }:
+                            payload["idle_job_blocker"] = idle_blocker
             else:
                 payload = store.history_view(cursor=args.cursor, **filters)
         except MachineRuntimeUninitializedError as exc:

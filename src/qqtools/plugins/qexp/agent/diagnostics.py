@@ -14,6 +14,7 @@ import threading
 import time
 import traceback
 import uuid
+from collections.abc import Collection, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -22,10 +23,11 @@ from pathlib import Path
 from typing import Any, BinaryIO, Callable, Iterator
 
 from ....version import __version__
+from ..infrastructure.filesystem import open_directory_nofollow
 from ..infrastructure.host import host_instance_id
 from ..infrastructure.process import read_process_identity
-from ..runtime.paths import machine_runtime_paths
-from ..runtime.store import atomic_replace
+from ..runtime.paths import machine_project_paths, machine_runtime_paths
+from ..runtime.store import atomic_replace, read_regular_json_limited_at
 
 DEFAULT_LOG_MAX_BYTES = 10 * 1024 * 1024
 MIN_LOG_MAX_BYTES = 64 * 1024
@@ -1650,10 +1652,514 @@ class AgentLogService:
         return stopped_cleanly
 
 
+MAINTENANCE_BLOCKERS_FILENAME = "maintenance-blockers.json"
+MAINTENANCE_BLOCKERS_SCHEMA_VERSION = 1
+_MAINTENANCE_SCAN_LIMIT = 32
+_MAINTENANCE_DESCRIPTOR_MAX_BYTES = 64 * 1024
+_MAINTENANCE_SNAPSHOT_MAX_BYTES = 32 * 1024
+_MAINTENANCE_PROJECT_MAX_ITEMS = 16
+_MAINTENANCE_MAX_ITEMS = 8
+_MAINTENANCE_SNAPSHOT_MAX_AGE_SECONDS = 300.0
+_MAX_RECENT_RESET_SECONDS = 300.0
+
+
+def _bounded_text(value: object, *, limit: int = _MAX_TEXT_LENGTH) -> str | None:
+    if not isinstance(value, str) or not value or not value.isprintable():
+        return None
+    return value[:limit]
+
+
+def _is_recent_timestamp(value: object, *, now: float | None = None, max_age_seconds: float) -> bool:
+    if not isinstance(value, str) or not value:
+        return False
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        return False
+    current = time.time() if now is None else now
+    age = current - parsed.timestamp()
+    return 0.0 <= age <= max_age_seconds
+
+
+def _extract_maintenance_item(
+    record: object,
+    *,
+    default_project_id: str,
+    allowed_states: Collection[str] | None = None,
+) -> dict[str, Any] | None:
+    if not isinstance(record, Mapping):
+        return None
+    identity = record.get("identity")
+    if not isinstance(identity, Mapping):
+        return None
+    state = _bounded_text(record.get("state"), limit=32)
+    if state is None:
+        return None
+    if allowed_states is not None and state not in allowed_states:
+        return None
+    retry_raw = record.get("retry_count")
+    retry_count = retry_raw if type(retry_raw) is int and retry_raw >= 0 else 0
+    failure = record.get("failure") if isinstance(record.get("failure"), Mapping) else None
+    proof = record.get("retirement_proof") if isinstance(record.get("retirement_proof"), Mapping) else None
+    if state not in {"intervention", "waiting"} and retry_count == 0 and failure is None:
+        return None
+    rec_project_id = _bounded_text(identity.get("project_id"), limit=256) or default_project_id
+    kind = _bounded_text(identity.get("kind"), limit=64) or "unknown"
+    target_id = _bounded_text(identity.get("target_id"), limit=160) or "unknown"
+    work_generation = _bounded_text(identity.get("work_generation"), limit=160)
+    phase = _bounded_text(record.get("phase"), limit=64)
+    failure_code = _bounded_text(failure.get("code"), limit=96) if failure is not None else None
+    if failure_code is None and state == "intervention" and proof is not None:
+        failure_code = _bounded_text(proof.get("code"), limit=96)
+    failure_type = _bounded_text(failure.get("type"), limit=64) if failure is not None else None
+    if failure_type is None and state == "intervention":
+        failure_type = "Intervention"
+    due_at = _safe_timestamp(record.get("due_at"))
+    updated_at = _safe_timestamp(record.get("updated_at"))
+    item: dict[str, Any] = {
+        "project_id": rec_project_id,
+        "kind": kind,
+        "target_id": target_id,
+        "state": state,
+        "phase": phase,
+        "retry_count": retry_count,
+        "failure_code": failure_code,
+        "failure_type": failure_type,
+        "due_at": due_at,
+        "updated_at": updated_at,
+    }
+    if work_generation is not None:
+        item["work_generation"] = work_generation
+    return item
+
+
+def _scan_maintenance_dir(
+    directory: Path,
+    *,
+    default_project_id: str,
+    allowed_states: Collection[str] | None = None,
+) -> tuple[list[dict[str, Any]], bool, bool, int]:
+    """Scan one maintenance descriptor directory; return (items, truncated, dir_unavailable, skipped_entries)."""
+    items: list[dict[str, Any]] = []
+    truncated = False
+    skipped = 0
+    scanned = 0
+    try:
+        with open_directory_nofollow(directory) as dir_fd:
+            with os.scandir(dir_fd) as it:
+                for entry in it:
+                    name = entry.name
+                    if not isinstance(name, str) or not name.endswith(".json"):
+                        continue
+                    if scanned >= _MAINTENANCE_SCAN_LIMIT:
+                        truncated = True
+                        break
+                    scanned += 1
+                    try:
+                        meta = os.lstat(name, dir_fd=dir_fd)
+                        if not stat.S_ISREG(meta.st_mode) or stat.S_ISLNK(meta.st_mode):
+                            skipped += 1
+                            continue
+                        record = read_regular_json_limited_at(
+                            dir_fd,
+                            name,
+                            max_bytes=_MAINTENANCE_DESCRIPTOR_MAX_BYTES,
+                            record_type="maintenance_descriptor",
+                            display_path=directory / name,
+                        )
+                    except (OSError, RuntimeError, TypeError, ValueError, KeyError, RecursionError):
+                        skipped += 1
+                        continue
+                    extracted = _extract_maintenance_item(
+                        record,
+                        default_project_id=default_project_id,
+                        allowed_states=allowed_states,
+                    )
+                    if extracted is not None:
+                        items.append(extracted)
+    except FileNotFoundError:
+        return [], False, False, 0
+    except OSError:
+        return [], False, True, 0
+    return items, truncated, False, skipped
+
+
+def _maintenance_sort_key(item: Mapping[str, Any]) -> tuple[int, int, str, str, str, str]:
+    state = str(item.get("state") or "")
+    retries = item.get("retry_count")
+    retry_int = retries if type(retries) is int and retries >= 0 else 0
+    return (
+        0 if state == "intervention" else (1 if state == "waiting" else 2),
+        -retry_int,
+        str(item.get("project_id") or ""),
+        str(item.get("kind") or ""),
+        str(item.get("target_id") or ""),
+        str(item.get("work_generation") or ""),
+    )
+
+
+def _maintenance_dedup_key(item: Mapping[str, Any]) -> tuple[str, str, str, str]:
+    return (
+        str(item.get("project_id") or ""),
+        str(item.get("kind") or ""),
+        str(item.get("target_id") or ""),
+        str(item.get("work_generation") or ""),
+    )
+
+
+def publish_project_maintenance_blockers_unavailable(
+    runtime_root: Path,
+    project_id: str,
+    *,
+    error_type: str | None = None,
+) -> dict[str, Any]:
+    """Record an unavailable snapshot locally when maintenance blocker publication fails."""
+    snapshot: dict[str, Any] = {
+        "schema_version": MAINTENANCE_BLOCKERS_SCHEMA_VERSION,
+        "project_id": project_id,
+        "observed_at": _utc_now(),
+        "coverage": "unavailable",
+        "truncated": False,
+        "total": 0,
+        "omitted_count": 0,
+        "items": [],
+    }
+    safe_error = _safe_token(error_type)
+    if safe_error is not None:
+        snapshot["error"] = safe_error
+    project_dir = machine_project_paths(Path(runtime_root), project_id)["root"]
+    project_dir.mkdir(parents=True, exist_ok=True)
+    atomic_replace(project_dir / MAINTENANCE_BLOCKERS_FILENAME, {"maintenance_blockers": snapshot})
+    return snapshot
+
+
+def publish_project_maintenance_blockers(
+    runtime_root: Path,
+    project_id: str,
+    shared_root: Path,
+    *,
+    progress: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Capture bounded maintenance blockers in an isolated worker and publish machine-locally."""
+    maint_root = Path(shared_root) / "operations" / "maintenance-v1"
+    active_items, active_truncated, active_unavailable, active_skipped = _scan_maintenance_dir(
+        maint_root / "active",
+        default_project_id=project_id,
+    )
+    retired_items, retired_truncated, retired_unavailable, retired_skipped = _scan_maintenance_dir(
+        maint_root / "retired",
+        default_project_id=project_id,
+        allowed_states={"intervention"},
+    )
+    by_key: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+    for item in active_items:
+        by_key[_maintenance_dedup_key(item)] = item
+    for item in retired_items:
+        key = _maintenance_dedup_key(item)
+        existing = by_key.get(key)
+        # Never allow an unversioned retired entry to overwrite a live active item;
+        # versioned retired entries share the exact work_generation so terminal wins.
+        if existing is not None and not item.get("work_generation"):
+            continue
+        by_key[key] = item
+    if isinstance(progress, Mapping) and isinstance(progress.get("descriptor"), Mapping):
+        extracted = _extract_maintenance_item(progress["descriptor"], default_project_id=project_id)
+        if extracted is not None:
+            by_key[_maintenance_dedup_key(extracted)] = extracted
+    matched = sorted(by_key.values(), key=_maintenance_sort_key)
+    shown = matched[:_MAINTENANCE_PROJECT_MAX_ITEMS]
+    truncated = active_truncated or retired_truncated or len(matched) > len(shown)
+    if active_unavailable and retired_unavailable and not matched:
+        coverage = "unavailable"
+    elif active_unavailable or retired_unavailable or truncated or active_skipped > 0 or retired_skipped > 0:
+        coverage = "partial"
+    else:
+        coverage = "complete"
+    snapshot = {
+        "schema_version": MAINTENANCE_BLOCKERS_SCHEMA_VERSION,
+        "project_id": project_id,
+        "observed_at": _utc_now(),
+        "coverage": coverage,
+        "truncated": truncated,
+        "total": len(matched),
+        "omitted_count": max(0, len(matched) - len(shown)),
+        "items": shown,
+    }
+    project_dir = machine_project_paths(Path(runtime_root), project_id)["root"]
+    project_dir.mkdir(parents=True, exist_ok=True)
+    atomic_replace(project_dir / MAINTENANCE_BLOCKERS_FILENAME, {"maintenance_blockers": snapshot})
+    return snapshot
+
+
+def read_machine_maintenance_blockers(
+    runtime: Any,
+    bindings: Sequence[Any],
+    *,
+    project_id: str | None = None,
+    reason: str | None = None,
+    limit: int = _MAINTENANCE_MAX_ITEMS,
+    now: float | None = None,
+    max_age_seconds: float = _MAINTENANCE_SNAPSHOT_MAX_AGE_SECONDS,
+) -> dict[str, Any] | None:
+    """Read-only machine-local inspection of published maintenance blocker snapshots."""
+    matched: list[dict[str, Any]] = []
+    seen_projects: set[str] = set()
+    any_truncated = False
+    any_partial = False
+    any_unavailable = False
+    any_readable = False
+    any_stale = False
+    missing_projects = 0
+    latest_observed_at: str | None = None
+    known_extra_omitted = 0
+
+    for binding in bindings:
+        binding_project_id = getattr(binding, "project_id", None)
+        if not isinstance(binding_project_id, str) or not binding_project_id:
+            continue
+        if project_id is not None and binding_project_id != project_id:
+            continue
+        if binding_project_id in seen_projects:
+            continue
+        seen_projects.add(binding_project_id)
+        project_dir = runtime.project_paths(binding_project_id)["root"]
+        try:
+            with open_directory_nofollow(project_dir) as dir_fd:
+                meta = os.lstat(MAINTENANCE_BLOCKERS_FILENAME, dir_fd=dir_fd)
+                if not stat.S_ISREG(meta.st_mode) or stat.S_ISLNK(meta.st_mode):
+                    any_unavailable = True
+                    continue
+                envelope = read_regular_json_limited_at(
+                    dir_fd,
+                    MAINTENANCE_BLOCKERS_FILENAME,
+                    max_bytes=_MAINTENANCE_SNAPSHOT_MAX_BYTES,
+                    record_type="maintenance_blockers",
+                    display_path=project_dir / MAINTENANCE_BLOCKERS_FILENAME,
+                )
+        except FileNotFoundError:
+            missing_projects += 1
+            continue
+        except (OSError, RuntimeError, TypeError, ValueError, KeyError, RecursionError):
+            any_unavailable = True
+            continue
+        if not isinstance(envelope, Mapping):
+            any_unavailable = True
+            continue
+        snapshot = envelope.get("maintenance_blockers")
+        if not isinstance(snapshot, Mapping):
+            any_unavailable = True
+            continue
+        if snapshot.get("schema_version") != MAINTENANCE_BLOCKERS_SCHEMA_VERSION:
+            any_unavailable = True
+            continue
+        if snapshot.get("project_id") != binding_project_id:
+            any_unavailable = True
+            continue
+        raw_items = snapshot.get("items")
+        if not isinstance(raw_items, list):
+            any_unavailable = True
+            continue
+
+        snap_observed_at = _safe_timestamp(snapshot.get("observed_at"))
+        snap_is_recent = snap_observed_at is not None and _is_recent_timestamp(
+            snap_observed_at, now=now, max_age_seconds=max_age_seconds
+        )
+        if snap_observed_at is not None and (latest_observed_at is None or snap_observed_at > latest_observed_at):
+            latest_observed_at = snap_observed_at
+
+        snap_truncated = snapshot.get("truncated") is True
+        raw_coverage = snapshot.get("coverage")
+        if isinstance(raw_coverage, str) and raw_coverage in {"complete", "partial", "unavailable"}:
+            snap_coverage = raw_coverage
+        else:
+            if raw_coverage is not None:
+                any_partial = True
+            snap_coverage = "partial" if snap_truncated else "complete"
+
+        if snap_coverage == "unavailable":
+            any_unavailable = True
+        else:
+            any_readable = True
+            if snap_coverage == "partial":
+                any_partial = True
+        if snap_truncated:
+            any_truncated = True
+        if not snap_is_recent:
+            any_stale = True
+
+        snap_retained_valid = 0
+        for raw_item in raw_items[:_MAINTENANCE_PROJECT_MAX_ITEMS]:
+            if not isinstance(raw_item, Mapping):
+                any_partial = True
+                continue
+            item_project_id = _bounded_text(raw_item.get("project_id"), limit=256)
+            kind = _bounded_text(raw_item.get("kind"), limit=64)
+            target_id = _bounded_text(raw_item.get("target_id"), limit=160)
+            state = _bounded_text(raw_item.get("state"), limit=32)
+            retries = raw_item.get("retry_count")
+            if (
+                item_project_id is None
+                or item_project_id != binding_project_id
+                or kind is None
+                or target_id is None
+                or state is None
+                or type(retries) is not int
+                or retries < 0
+            ):
+                any_partial = True
+                continue
+            snap_retained_valid += 1
+            if project_id is not None and item_project_id != project_id:
+                continue
+            failure_code = _bounded_text(raw_item.get("failure_code"), limit=96)
+            if reason is not None and failure_code != reason:
+                continue
+            item_entry: dict[str, Any] = {
+                "project_id": item_project_id,
+                "kind": kind,
+                "target_id": target_id,
+                "state": state,
+                "phase": _bounded_text(raw_item.get("phase"), limit=64),
+                "retry_count": retries,
+                "failure_code": failure_code,
+                "failure_type": _bounded_text(raw_item.get("failure_type"), limit=64),
+                "due_at": _safe_timestamp(raw_item.get("due_at")),
+                "updated_at": _safe_timestamp(raw_item.get("updated_at")),
+            }
+            work_generation = _bounded_text(raw_item.get("work_generation"), limit=160)
+            if work_generation is not None:
+                item_entry["work_generation"] = work_generation
+            matched.append(item_entry)
+
+        raw_total = snapshot.get("total")
+        raw_omitted = snapshot.get("omitted_count")
+        snap_extra = 0
+        if type(raw_total) is int and raw_total > snap_retained_valid:
+            snap_extra = max(snap_extra, raw_total - snap_retained_valid)
+        if type(raw_omitted) is int and raw_omitted > 0:
+            snap_extra = max(snap_extra, raw_omitted)
+        if snap_extra > 0:
+            any_truncated = True
+            any_partial = True
+            if reason is None:
+                known_extra_omitted += snap_extra
+
+    has_missing_gap = missing_projects > 0 and (any_readable or any_unavailable)
+    if any_unavailable and not any_readable and not matched:
+        coverage = "unavailable"
+    elif any_unavailable or any_partial or any_truncated or has_missing_gap:
+        coverage = "partial"
+    else:
+        coverage = "complete"
+    freshness = "stale" if any_stale else "fresh"
+
+    if not matched and coverage == "complete" and not any_truncated:
+        return None
+    # Healthy idle projects with only clean empty snapshots + uninitialized peers shouldn't alarm
+    # unless a blocker matched, a snapshot was truncated/unavailable/partial, or an empty snapshot was stale.
+    if not matched and not any_unavailable and not any_partial and not any_truncated and not any_stale:
+        return None
+
+    matched.sort(key=_maintenance_sort_key)
+    cap = max(1, min(limit, _MAINTENANCE_MAX_ITEMS))
+    shown = matched[:cap]
+    total = len(matched) + known_extra_omitted
+    omitted_count = max(0, len(matched) - len(shown)) + known_extra_omitted
+    return {
+        "observed_at": latest_observed_at,
+        "freshness": freshness,
+        "coverage": coverage,
+        "truncated": any_truncated or omitted_count > 0,
+        "total": total,
+        "omitted_count": omitted_count,
+        "items": shown,
+    }
+
+
+def inspect_idle_job_blocker(
+    runtime: Any,
+    *,
+    runtime_id: str | None = None,
+    project_id: str | None = None,
+    agent_verified: bool = False,
+    agent_instance_id: str | None = None,
+    now: float | None = None,
+) -> dict[str, Any] | None:
+    """Read-only machine-local inspection of active Idle Job blockers or recent resets."""
+    try:
+        from .idle_job_status import observe_idle_job_status
+
+        observed = observe_idle_job_status(
+            runtime,
+            runtime_id=runtime_id,
+            agent_verified=agent_verified,
+            agent_instance_id=agent_instance_id,
+            now=now,
+        )
+    except Exception:
+        return None
+    if not isinstance(observed, Mapping):
+        return None
+    state = _bounded_text(observed.get("state"), limit=64)
+    reason = _bounded_text(observed.get("reason"), limit=128)
+    if state is None or reason is None or state == "disabled":
+        return None
+    demand_detail = observed.get("demand_detail") if isinstance(observed.get("demand_detail"), Mapping) else None
+    interval_detail = observed.get("interval_detail") if isinstance(observed.get("interval_detail"), Mapping) else None
+    raw_reset = interval_detail.get("last_reset") if isinstance(interval_detail, Mapping) else None
+    last_reset = dict(raw_reset) if isinstance(raw_reset, Mapping) else None
+    blocking_project_ids: list[str] = []
+    project_count: int | None = None
+    demand_code: str | None = None
+    demand_reason: str | None = None
+    demand_live: bool | None = None
+    if demand_detail is not None:
+        demand_code = _bounded_text(demand_detail.get("code"), limit=128)
+        demand_reason = _bounded_text(demand_detail.get("reason"), limit=128)
+        if type(demand_detail.get("live")) is bool:
+            demand_live = demand_detail["live"]
+        raw_count = demand_detail.get("project_count")
+        if type(raw_count) is int and raw_count >= 0:
+            project_count = raw_count
+        raw_projects = demand_detail.get("projects")
+        if isinstance(raw_projects, list):
+            for entry in raw_projects[:3]:
+                if isinstance(entry, Mapping):
+                    pid = _bounded_text(entry.get("project_id"), limit=256)
+                    if pid is not None and pid not in blocking_project_ids:
+                        blocking_project_ids.append(pid)
+    is_active_blocker = state in {"blocked", "backoff"} or (
+        state in {"waiting", "stopping"} and reason == "unknown_demand" and demand_live is True
+    )
+    is_recent_reset = (
+        agent_verified
+        and last_reset is not None
+        and _is_recent_timestamp(last_reset.get("reset_at"), now=now, max_age_seconds=_MAX_RECENT_RESET_SECONDS)
+    )
+    if not is_active_blocker and not is_recent_reset:
+        return None
+    if project_id is not None and project_id not in blocking_project_ids:
+        return None
+    return {
+        "state": state,
+        "reason": reason,
+        "demand_code": demand_code,
+        "demand_reason": demand_reason,
+        "demand_live": demand_live,
+        "blocking_project_ids": blocking_project_ids,
+        "project_count": project_count,
+        "last_reset": last_reset if is_recent_reset else None,
+    }
+
+
 __all__ = [
     "DEFAULT_LOG_MAX_BYTES",
     "MIN_LOG_MAX_BYTES",
     "MAX_LOG_MAX_BYTES",
+    "MAINTENANCE_BLOCKERS_FILENAME",
+    "MAINTENANCE_BLOCKERS_SCHEMA_VERSION",
     "PreparedAgentDiagnostics",
     "prepare_agent_diagnostics",
     "update_diagnostic_evidence",
@@ -1661,6 +2167,10 @@ __all__ = [
     "reconcile_agent_diagnostics",
     "diagnostics_status",
     "summarize_diagnostic_record",
+    "publish_project_maintenance_blockers",
+    "publish_project_maintenance_blockers_unavailable",
+    "read_machine_maintenance_blockers",
+    "inspect_idle_job_blocker",
     "AgentLogService",
     "bounded_exception_evidence",
     "parse_log_size",

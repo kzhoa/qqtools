@@ -229,6 +229,8 @@ def advance_indexed_cancel(
             control,
             step=step,
         )
+        if step.is_coverage_stalled(operation, retire_blocked=retire_blocked):
+            summary = _block_operation(cfg, operation, control, "membership_coverage_stalled")
         step.settle(cfg, operation, retire_blocked=retire_blocked)
 
     if terminal_results:
@@ -345,12 +347,24 @@ def _advance_locked(
     coverage = GroupCoverage(cfg.shared_root, group_name)
     try:
         status = coverage.status()
+        if (
+            not _coverage_allows(status, high_watermark)
+            and _status_value(status, "reason") in {None, "pending_submission"}
+            and type(_status_value(status, "prefix")) is int
+            and _status_value(status, "prefix") < high_watermark
+        ):
+            status = coverage.advance()
     except (OSError, RuntimeError, TypeError, ValueError, KeyError) as exc:
         return _block_operation(
             cfg, operation, control, _reason("membership_coverage_unavailable", exc)
         ), terminal_results
     if not _coverage_allows(status, high_watermark):
         reason = _coverage_reason(status, high_watermark)
+        if reason.startswith("membership_coverage_invalid"):
+            return _block_operation(cfg, operation, control, reason), terminal_results
+        prefix = _status_value(status, "prefix")
+        step.coverage_prefix = prefix if type(prefix) is int else None
+        step.coverage_high_watermark = high_watermark
         if discovery.keys() != stored_discovery_fields or (
             state != "converging" or control.get("completed_at") is not None or control.get("blocked_reason") != reason
         ):

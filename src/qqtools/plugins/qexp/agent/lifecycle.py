@@ -35,6 +35,7 @@ from .diagnostics import (
     bounded_exception_evidence,
     diagnostics_status,
     prepare_agent_diagnostics,
+    read_machine_maintenance_blockers,
     update_diagnostic_evidence,
 )
 from .helpers import (
@@ -350,6 +351,12 @@ def get_machine_agent_status(
     result["diagnostic_recovery"] = read_scheduler_recovery(
         machine_runtime, instance_id=identity[1] if identity is not None else None
     )
+    try:
+        maintenance_blockers = read_machine_maintenance_blockers(machine_runtime, bindings)
+    except Exception:
+        maintenance_blockers = None
+    if maintenance_blockers is not None:
+        result["maintenance_blockers"] = maintenance_blockers
     return result
 
 

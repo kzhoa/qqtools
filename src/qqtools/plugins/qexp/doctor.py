@@ -11,7 +11,7 @@ from typing import Any
 from .config_types import RootConfig
 from .layout import validate_root_contract
 from .runtime.attempt_logs import attempt_may_have_output, shared_log_blocker
-from .runtime.availability import rebuild_deadline_indexes
+from .runtime.availability import rebuild_deadline_indexes, task_should_have_deadline_index
 from .runtime.dependency_projection import inspect_projection
 from .runtime.group_namespace import group_directory
 from .runtime.lease import clock_capability
@@ -277,12 +277,7 @@ def verify_integrity(
                     _issue(issues, "task_membership_sequence_missing", path, "high")
                 elif task.placement_policy["home_machine"] not in group_data["group"].get("worker_set", {}):
                     _issue(issues, "task_home_outside_worker_set", path, "high")
-            has_timed_offer = bool(
-                task.placement_runtime.get("offer_eligible_at")
-                and task.placement_runtime.get("offer_clock_evidence")
-                and task.placement_runtime.get("queue_scope") == "home"
-                and task.placement_policy.get("sharing_mode") == "spillover"
-            )
+            has_timed_offer = task_should_have_deadline_index(task)
             if has_timed_offer and task.task_id not in deadline_task_ids:
                 _issue(issues, "offer_deadline_index_missing", path, "high")
             claim = task.claim_control.get("active_claim") or {}

@@ -84,6 +84,8 @@ MAX_RETAINED_IDLE_JOB_INSTANCES = 5
 DEFAULT_SHUTDOWN_EXTRA_SECONDS = 5.0
 SUPERVISOR_POLL_SECONDS = 0.05
 PREPARATION_TIMEOUT_SECONDS = 30.0
+TRANSIENT_UNKNOWN_DEMAND_GRACE_SECONDS = 15.0
+_IMMEDIATE_RESET_DEMAND_CHECKS = frozenset({"launch_handoff_pending"})
 
 _INSTANCE_ID_PATTERN = re.compile(r"[0-9a-f]{32}\Z")
 _STOP_REASONS = frozenset(
@@ -292,6 +294,8 @@ class IdleJobSupervisor:
         self._deferred_stop: tuple[str, str | None, dict[str, Any] | None | object] | None = None
         # Restart interrupts proof of continuous idleness.
         self._idle_since: float | None = None
+        self._unknown_pause_since: float | None = None
+        self._unknown_pause_check: str | None = None
         self._retry_at: float | None = None
         self._failure_count = 0
         self._last_exit: dict[str, Any] | None = None
@@ -396,7 +400,7 @@ class IdleJobSupervisor:
         if not idle_status.reports_unknown_demand(payload):
             detail = None
         try:
-            interval = self._interval_history.at_publication(self._idle_since)
+            interval = self._interval_history.at_publication(self._effective_idle_since())
         except Exception:
             interval = None
         enriched = base
@@ -541,17 +545,76 @@ class IdleJobSupervisor:
             separators=(",", ":"),
         )
 
+    @staticmethod
+    def _transient_unknown_grace_seconds(config: IdleJobConfig | None) -> float:
+        if config is None or not config.enabled or config.idle_delay_seconds <= 0:
+            return 0.0
+        return min(TRANSIENT_UNKNOWN_DEMAND_GRACE_SECONDS, float(config.idle_delay_seconds))
+
+    def _effective_idle_since(self, now: float | None = None) -> float | None:
+        if self._idle_since is None:
+            return None
+        if self._unknown_pause_since is None:
+            return self._idle_since
+        current = self._now() if now is None else now
+        return self._idle_since + max(0.0, current - self._unknown_pause_since)
+
+    def _can_pause_transient_unknown(self, config: IdleJobConfig | None) -> bool:
+        if self._idle_since is None:
+            return False
+        if self._transient_unknown_grace_seconds(config) <= 0.0:
+            return False
+        return self._pending_demand_check not in _IMMEDIATE_RESET_DEMAND_CHECKS
+
+    def _pause_idle_interval_for_unknown(self, config: IdleJobConfig | None) -> bool:
+        grace = self._transient_unknown_grace_seconds(config)
+        if self._idle_since is None or grace <= 0.0:
+            return False
+        now = self._now()
+        if self._unknown_pause_since is None:
+            self._unknown_pause_since = now
+            self._unknown_pause_check = self._pending_demand_check or "unknown_demand"
+            return True
+        if now - self._unknown_pause_since <= grace:
+            if self._pending_demand_check and self._unknown_pause_check == "unknown_demand":
+                self._unknown_pause_check = self._pending_demand_check
+            return True
+        return False
+
+    def _expire_unknown_pause_if_due(self, config: IdleJobConfig) -> None:
+        if self._unknown_pause_since is None:
+            return
+        grace = self._transient_unknown_grace_seconds(config)
+        if grace <= 0.0 or self._now() - self._unknown_pause_since > grace:
+            self._clear_idle_interval(self._unknown_pause_check or "unknown_demand")
+            self._observation_key = None
+            self._last_handoff_revision = None
+
+    def _resume_idle_interval_if_paused(self) -> None:
+        if self._idle_since is None or self._unknown_pause_since is None:
+            self._unknown_pause_since = None
+            self._unknown_pause_check = None
+            return
+        pause_duration = max(0.0, self._now() - self._unknown_pause_since)
+        self._idle_since += pause_duration
+        self._unknown_pause_since = None
+        self._unknown_pause_check = None
+        self._persist_state()
+
     def _reset_observation_if_changed(self, key: str, now_wall: float) -> bool:
         changed = key != self._observation_key
         if changed:
             interval_start = self._now()
+            reset_now = self._unknown_pause_since if self._unknown_pause_since is not None else interval_start
             self._interval_history.record_reset(
                 self._idle_since,
                 "observation_changed",
                 previous_key=self._observation_key,
                 replacement_key=key,
-                now=interval_start,
+                now=reset_now,
             )
+            self._unknown_pause_since = None
+            self._unknown_pause_check = None
             self._observation_key = key
             self._idle_since = interval_start
             self._retry_at = None
@@ -559,19 +622,27 @@ class IdleJobSupervisor:
             self._persist_state()
         elif self._idle_since is None:
             self._idle_since = self._now()
+            self._unknown_pause_since = None
+            self._unknown_pause_check = None
             self._persist_state()
+        elif self._unknown_pause_since is not None:
+            self._resume_idle_interval_if_paused()
         return changed
 
     def _clear_idle_interval(self, check: str, *, replacement_key: str | None = None) -> None:
-        if check == "unknown_demand" and self._pending_demand_check:
-            check = self._pending_demand_check
+        if check == "unknown_demand":
+            check = self._pending_demand_check or self._unknown_pause_check or check
+        reset_now = self._unknown_pause_since if self._unknown_pause_since is not None else None
         self._interval_history.record_reset(
             self._idle_since,
             check,
             previous_key=self._observation_key,
             replacement_key=replacement_key,
+            now=reset_now,
         )
         self._idle_since = None
+        self._unknown_pause_since = None
+        self._unknown_pause_check = None
         self._last_decision_evidence = None
 
     def _close_prepared_permit(self) -> None:
@@ -1041,6 +1112,7 @@ class IdleJobSupervisor:
         *,
         resume_if_unowned: bool = False,
         expected_owner: dict[str, Any] | None | object = _UNOBSERVED_OWNER,
+        allow_transient_pause: bool = False,
     ) -> dict[str, Any] | None:
         """Stop under the ownership fence, deferring an unverified owner to a later tick."""
         self._close_prepared_permit()
@@ -1060,6 +1132,17 @@ class IdleJobSupervisor:
                 if resume_if_unowned and owner is None:
                     self._deferred_stop = None
                     return None
+                if (
+                    owner is None
+                    and reason == "unknown_demand"
+                    and allow_transient_pause
+                    and self._can_pause_transient_unknown(config)
+                    and self._pause_idle_interval_for_unknown(config)
+                ):
+                    self._deferred_stop = None
+                    self._resolved_gpu_ids = None
+                    assert config is not None
+                    return self._status_after_no_owner(config, state="waiting", reason=reason)
 
                 owner, error = self._stop_locked(reason, owner)
                 if error is not None:
@@ -1194,6 +1277,8 @@ class IdleJobSupervisor:
             if key != self._observation_key:
                 self._clear_idle_interval("observation_changed", replacement_key=key)
                 self._observation_key = key
+            elif self._unknown_pause_since is not None:
+                self._resume_idle_interval_if_paused()
             return self._publish(state="waiting", reason="partition_scan_pending")
 
         self._reset_observation_if_changed(key, now_wall)
@@ -1254,10 +1339,16 @@ class IdleJobSupervisor:
             stop_reason = None
         if stop_reason is not None:
             status = self._settle_stop(
-                boot_id, config, stop_reason, resume_if_unowned=resume_if_unowned, expected_owner=expected_stop_owner
+                boot_id,
+                config,
+                stop_reason,
+                resume_if_unowned=resume_if_unowned,
+                expected_owner=expected_stop_owner,
+                allow_transient_pause=(stop_reason == "unknown_demand" and not resume_if_unowned),
             )
             if status is not None:
                 return status
+        self._expire_unknown_pause_if_due(config)
 
         if guarded:
             # A selector outside the observed inventory already requires local
@@ -1415,7 +1506,13 @@ class IdleJobSupervisor:
             detail = build_demand_observation("demand_census_unknown", project_ids=(exc.project_id,))
             detail["reason"] = exc.reason
             self.set_demand_observation("unknown", detail, agent_instance_id=self._pending_agent_instance_id)
-            return self._settle_stop(boot_id, config, "unknown_demand", expected_owner=owner)
+            return self._settle_stop(
+                boot_id,
+                config,
+                "unknown_demand",
+                expected_owner=owner,
+                allow_transient_pause=(owner is None),
+            )
         except _IdleDecisionRejected as exc:
             return self._reject_idle_decision(boot_id, config, str(exc), owner)
         except (OSError, RuntimeError, TypeError, ValueError, KeyError):

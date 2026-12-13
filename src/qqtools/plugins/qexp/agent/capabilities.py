@@ -113,6 +113,29 @@ def _build_idle_job_detail(
             detail["demand_code"] = demand_code
         if type(demand_detail.get("live")) is bool:
             detail["demand_live"] = demand_detail["live"]
+        if (demand_reason := _bounded_str(demand_detail.get("reason"))) is not None:
+            detail["demand_reason"] = demand_reason
+        raw_projects = demand_detail.get("projects")
+        if isinstance(raw_projects, list):
+            project_ids: list[str] = []
+            for entry in raw_projects[:3]:
+                if isinstance(entry, Mapping):
+                    pid = _bounded_str(entry.get("project_id"), limit=256)
+                    if pid is not None and pid not in project_ids:
+                        project_ids.append(pid)
+            if project_ids:
+                detail["demand_project_ids"] = project_ids
+                raw_count = demand_detail.get("project_count")
+                if type(raw_count) is int and raw_count >= len(project_ids):
+                    detail["demand_project_count"] = raw_count
+    interval_detail = observed.get("interval_detail")
+    if isinstance(interval_detail, Mapping):
+        last_reset = interval_detail.get("last_reset")
+        if isinstance(last_reset, Mapping):
+            if (reset_check := _bounded_str(last_reset.get("check"))) is not None:
+                detail["last_reset_check"] = reset_check
+                if (reset_at := _bounded_str(last_reset.get("reset_at"))) is not None:
+                    detail["last_reset_at"] = reset_at
     if may_block:
         detail["training_admission_impact"] = "may_block"
     return detail

@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from typing import Callable, Iterable, Iterator, TypeVar
 
 DEFAULT_SLICE_DEADLINE_MS = 50
+DEFAULT_PROBE_SLICE_DEADLINE_MS = 500
 DEFAULT_RECORD_HARD_LIMIT = 64
 DEFAULT_OPERATION_HARD_LIMIT = 256
 DEFAULT_INITIAL_BATCH_SIZE = 4
@@ -44,6 +45,11 @@ class WorkBudgetPolicy:
             raise ValueError("minimum_batch_size must not exceed initial_batch_size.")
         if self.initial_batch_size > self.record_hard_limit:
             raise ValueError("initial_batch_size must not exceed record_hard_limit.")
+
+
+def probe_work_budget_policy() -> WorkBudgetPolicy:
+    """Return a bounded slice policy tolerant of slow shared-storage probe reads."""
+    return WorkBudgetPolicy(soft_deadline_ms=DEFAULT_PROBE_SLICE_DEADLINE_MS)
 
 
 @dataclass(slots=True)

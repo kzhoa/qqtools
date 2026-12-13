@@ -161,7 +161,11 @@ def test_outbox_full_audit_delegates_with_the_service_invocation_ledger(monkeypa
     monkeypatch.setattr(
         maintenance_service,
         "select_due_work",
-        lambda _cfg, *, max_scan: {"descriptor": descriptor, "more": False, "next_due_at": None},
+        lambda _cfg, *, max_scan, include_idle_blocking=False: {
+            "descriptor": descriptor,
+            "more": False,
+            "next_due_at": None,
+        },
     )
 
     def advance(_cfg, **kwargs):
@@ -391,7 +395,7 @@ def test_outbox_admits_one_step_before_slow_selection(monkeypatch, delay_stage, 
         if stage == delay_stage:
             now[0] += 51_000_000
 
-    def select(_cfg, *, max_scan):
+    def select(_cfg, *, max_scan, include_idle_blocking=False):
         delay("selection")
         return {"descriptor": descriptor}
 

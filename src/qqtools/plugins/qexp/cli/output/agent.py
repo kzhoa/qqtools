@@ -215,11 +215,12 @@ def _render_idle_job_status(
         rendered = f"Idle Job: {status.get('state', '—')} ({_reason_text(status.get('reason') or 'unknown')})"
     project_names = project_names or {}
     interval = status.get("interval_detail")
-    if details and isinstance(interval, Mapping):
-        rendered += f"\n  Idle elapsed when last observed: {interval['idle_elapsed_seconds']:.1f} seconds"
+    if isinstance(interval, Mapping):
+        if details:
+            rendered += f"\n  Idle elapsed when last observed: {interval['idle_elapsed_seconds']:.1f} seconds"
         if (reset := interval.get("last_reset")) is not None:
             rendered += f"\n  Last idle reset: {reset['check']} after {reset['elapsed_seconds']:.1f} seconds at {reset['reset_at']}"
-        if (stop := interval.get("last_stop")) is not None:
+        if details and (stop := interval.get("last_stop")) is not None:
             rendered += (
                 f"\n  Last stop request: {stop['check']} at {stop['stopped_at']} (instance {stop['instance_id']})"
             )
@@ -276,6 +277,8 @@ def _render_idle_job_status(
         if names and not repairs_in_message:
             message += " " + ", ".join(names[:3])
         lines = []
+    if not projects and (reason := detail.get("reason")):
+        lines.append(f"Reason: {reason.replace('_', ' ')}")
     for project in projects:
         project_id = project["project_id"]
         if path := project.get("evidence_path"):
@@ -491,6 +494,98 @@ def _render_agent_restart(result: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _maintenance_metadata_tags(value: Mapping[str, Any]) -> list[str]:
+    tags: list[str] = []
+    freshness = value.get("freshness")
+    coverage = value.get("coverage")
+    truncated = value.get("truncated") is True
+    if freshness == "stale":
+        tags.append("stale")
+    if coverage == "unavailable":
+        tags.append("unavailable")
+    elif coverage == "partial":
+        tags.append("partial")
+    elif truncated:
+        tags.append("truncated")
+    observed_at = value.get("observed_at")
+    if (
+        isinstance(observed_at, str)
+        and observed_at
+        and (freshness == "stale" or coverage in {"partial", "unavailable"})
+    ):
+        tags.append(f"observed {encode_display_text(observed_at)}")
+    return tags
+
+
+def _render_maintenance_blockers(
+    value: object,
+    names: Mapping[str, str],
+    *,
+    details: bool,
+    terminal_width: int = 80,
+) -> list[str]:
+    if not isinstance(value, Mapping):
+        return []
+    raw_items = value.get("items")
+    items = list(raw_items) if isinstance(raw_items, Sequence) and not isinstance(raw_items, (str, bytes)) else []
+    coverage = value.get("coverage")
+    tags = _maintenance_metadata_tags(value)
+    if not items:
+        if coverage == "unavailable":
+            header = f"Maintenance blockers ({', '.join(tags)})" if tags else "Maintenance blockers (unavailable)"
+            return [header, "  Maintenance blocker snapshot inspection is unavailable."]
+        if coverage == "partial":
+            header = f"Maintenance blockers ({', '.join(tags)})" if tags else "Maintenance blockers (partial)"
+            return [header, "  Maintenance blocker snapshot coverage is partial; matching blockers may be omitted."]
+        return []
+    limit = 8 if details else 4
+    header = f"Maintenance blockers ({', '.join(tags)})" if tags else "Maintenance blockers"
+    lines = [header]
+    shown = 0
+    for item in items[:limit]:
+        if not isinstance(item, Mapping):
+            continue
+        project_id = str(item.get("project_id") or "unknown")
+        project_label = names.get(project_id, encode_display_text(project_id))
+        kind = encode_display_text(str(item.get("kind") or "unknown"))
+        target_id = encode_display_text(str(item.get("target_id") or "unknown"))
+        state = encode_display_text(str(item.get("state") or "unknown"))
+        retries = item.get("retry_count")
+        parts = [state]
+        if type(retries) is int and retries > 0:
+            parts.append(f"retries={retries}")
+        failure_type = item.get("failure_type")
+        failure_code = item.get("failure_code")
+        if isinstance(failure_type, str) and failure_type and isinstance(failure_code, str) and failure_code:
+            parts.append(f"{encode_display_text(failure_type)}: {encode_display_text(failure_code)}")
+        elif isinstance(failure_code, str) and failure_code:
+            parts.append(encode_display_text(failure_code))
+        elif isinstance(failure_type, str) and failure_type:
+            parts.append(encode_display_text(failure_type))
+        entry = f"  {project_label}: {kind} target={target_id} ({', '.join(parts)})"
+        lines.extend(
+            textwrap.wrap(
+                entry,
+                width=terminal_width,
+                subsequent_indent="    ",
+                break_long_words=False,
+                break_on_hyphens=False,
+            )
+        )
+        shown += 1
+    if shown == 0:
+        return []
+    total = value.get("total")
+    omitted_raw = value.get("omitted_count")
+    remaining = max(
+        (total - shown) if type(total) is int and total > shown else 0,
+        omitted_raw if type(omitted_raw) is int and omitted_raw > 0 else 0,
+    )
+    if remaining > 0:
+        lines.append(f"  … {remaining} additional maintenance items omitted")
+    return lines
+
+
 def _name_mismatch_lines(result: Mapping[str, Any]) -> list[str]:
     """Show every Project frozen under another machine name, with its repair commands."""
     lines: list[str] = []
@@ -669,6 +764,16 @@ def _render_agent_status(result: Mapping[str, Any], _presentation: Mapping[str, 
         if type(active_count) is int and active_count > 0:
             lines.append(f"Active scheduler findings: {active_count}")
             warnings_step = diagnostics_step
+
+    maintenance_lines = _render_maintenance_blockers(
+        result.get("maintenance_blockers"),
+        names,
+        details=details,
+        terminal_width=int(_presentation.get("terminal_width", 80)),
+    )
+    if maintenance_lines:
+        lines.extend(maintenance_lines)
+        warnings_step = warnings_step or diagnostics_step
 
     diagnostics = result.get("diagnostics")
     if isinstance(diagnostics, Mapping):
@@ -850,7 +955,78 @@ def _render_scheduler_diagnostics(result: Mapping[str, Any], _presentation: Mapp
         rows,
         empty_message="No scheduler diagnostics.",
     )
-    return f"{rendered}\n\n{table}" if rendered else table
+    sections = [f"{rendered}\n\n{table}" if rendered else table]
+    maintenance = result.get("maintenance_blockers")
+    if isinstance(maintenance, Mapping):
+        maint_items = [item for item in maintenance.get("items", ()) if isinstance(item, Mapping)]
+        freshness = maintenance.get("freshness")
+        coverage = maintenance.get("coverage")
+        tags = _maintenance_metadata_tags(maintenance)
+        if maint_items:
+            maint_rows = []
+            for item in maint_items:
+                f_type = item.get("failure_type")
+                f_code = item.get("failure_code")
+                if isinstance(f_type, str) and f_type and isinstance(f_code, str) and f_code:
+                    failure_text = f"{f_type}: {f_code}"
+                else:
+                    failure_text = f_code or f_type or "—"
+                maint_rows.append(
+                    (
+                        item.get("project_id"),
+                        item.get("kind"),
+                        item.get("target_id"),
+                        item.get("state"),
+                        item.get("retry_count"),
+                        failure_text,
+                        item.get("updated_at") or item.get("due_at"),
+                    )
+                )
+            maint_table = _table(
+                ("Project", "Kind", "Target", "State", "Retries", "Failure", "Updated"),
+                maint_rows,
+                empty_message="No active maintenance blockers.",
+            )
+            prefix = "Stale maintenance blockers" if freshness == "stale" else "Active maintenance blockers"
+            total_text = str(maintenance.get("total", len(maint_rows)))
+            if tags:
+                header = f"{prefix} ({total_text}, {', '.join(tags)})"
+            else:
+                header = f"{prefix} ({total_text})"
+            block = f"{header}\n{maint_table}"
+            omitted = maintenance.get("omitted_count")
+            if type(omitted) is int and omitted > 0:
+                block += f"\n… {omitted} additional maintenance items omitted"
+            sections.append(block)
+        elif coverage == "unavailable":
+            header = f"Maintenance blockers ({', '.join(tags)})" if tags else "Maintenance blockers (unavailable)"
+            sections.append(f"{header}\nMaintenance blocker snapshot inspection is unavailable.")
+        elif coverage == "partial":
+            header = f"Maintenance blockers ({', '.join(tags)})" if tags else "Maintenance blockers (partial)"
+            sections.append(
+                f"{header}\nMaintenance blocker snapshot coverage is partial; matching blockers may be omitted."
+            )
+    idle_blocker = result.get("idle_job_blocker")
+    if isinstance(idle_blocker, Mapping):
+        reset = idle_blocker.get("last_reset")
+        reset_text = None
+        if isinstance(reset, Mapping):
+            reset_text = f"{reset.get('check')} after {reset.get('elapsed_seconds', 0):.1f}s at {reset.get('reset_at')}"
+        pids = idle_blocker.get("blocking_project_ids")
+        pids_text = ", ".join(str(p) for p in pids) if isinstance(pids, list) and pids else None
+        idle_details = _details(
+            (
+                ("State", idle_blocker.get("state")),
+                ("Reason", idle_blocker.get("reason")),
+                ("Demand check", idle_blocker.get("demand_code")),
+                ("Demand reason", idle_blocker.get("demand_reason")),
+                ("Blocking projects", pids_text),
+                ("Last idle reset", reset_text),
+            )
+        )
+        if idle_details:
+            sections.append(f"Idle Job blocker\n{idle_details}")
+    return "\n\n".join(sections)
 
 
 def _render_agent_config(result: Mapping[str, Any], _presentation: Mapping[str, object]) -> str:
@@ -1242,6 +1418,8 @@ def _validate_agent_status(result: Any) -> None:
             _required(scheduler, key, "agent-status payload.scheduler_diagnostics")
     if "project_io_isolation" in value:
         _validate_project_io_isolation(value["project_io_isolation"])
+    if "maintenance_blockers" in value and value["maintenance_blockers"] is not None:
+        _validate_maintenance_blockers(value["maintenance_blockers"], "agent-status payload.maintenance_blockers")
 
 
 def _validate_control_plane_health(value: Any) -> None:
@@ -1574,6 +1752,59 @@ def _validate_scheduler_diagnostics(result: Any) -> None:
         raise ValueError("scheduler-diagnostics payload.coverage is invalid")
     if action == "diagnostics_history":
         _required_bool(value, "end_of_capture", "scheduler-diagnostics payload")
+    if "maintenance_blockers" in value and value["maintenance_blockers"] is not None:
+        _validate_maintenance_blockers(
+            value["maintenance_blockers"], "scheduler-diagnostics payload.maintenance_blockers"
+        )
+    if "idle_job_blocker" in value and value["idle_job_blocker"] is not None:
+        _validate_idle_job_blocker(value["idle_job_blocker"], "scheduler-diagnostics payload.idle_job_blocker")
+
+
+def _validate_maintenance_blockers(value: Any, label: str) -> None:
+    items = _project_health_items(value, label)
+    if "observed_at" in value and value["observed_at"] is not None and not isinstance(value["observed_at"], str):
+        raise TypeError(f"{label}.observed_at must be a string or null")
+    if "freshness" in value and value["freshness"] not in {"fresh", "stale"}:
+        raise ValueError(f"{label}.freshness must be 'fresh' or 'stale'")
+    if "coverage" in value and value["coverage"] not in {"complete", "partial", "unavailable"}:
+        raise ValueError(f"{label}.coverage must be 'complete', 'partial', or 'unavailable'")
+    if "truncated" in value and type(value["truncated"]) is not bool:
+        raise TypeError(f"{label}.truncated must be a boolean")
+    for index, raw in enumerate(items):
+        item_label = f"{label}.items[{index}]"
+        item = _mapping(raw, item_label)
+        for key in ("project_id", "kind", "target_id", "state"):
+            field = _required(item, key, item_label)
+            if not isinstance(field, str) or not field:
+                raise TypeError(f"{item_label}.{key} must be a non-empty string")
+        retries = _required(item, "retry_count", item_label)
+        if type(retries) is not int or retries < 0:
+            raise TypeError(f"{item_label}.retry_count must be a nonnegative integer")
+        for key in ("phase", "failure_code", "failure_type", "due_at", "updated_at", "work_generation"):
+            if key in item and item[key] is not None and not isinstance(item[key], str):
+                raise TypeError(f"{item_label}.{key} must be a string or null")
+
+
+def _validate_idle_job_blocker(value: Any, label: str) -> None:
+    blocker = _mapping(value, label)
+    for key in ("state", "reason"):
+        field = _required(blocker, key, label)
+        if not isinstance(field, str) or not field:
+            raise TypeError(f"{label}.{key} must be a non-empty string")
+    for key in ("demand_code", "demand_reason"):
+        if key in blocker and blocker[key] is not None and not isinstance(blocker[key], str):
+            raise TypeError(f"{label}.{key} must be a string or null")
+    if "demand_live" in blocker and blocker["demand_live"] is not None and type(blocker["demand_live"]) is not bool:
+        raise TypeError(f"{label}.demand_live must be a boolean or null")
+    if "blocking_project_ids" in blocker:
+        pids = blocker["blocking_project_ids"]
+        if not isinstance(pids, list) or any(not isinstance(pid, str) or not pid for pid in pids):
+            raise TypeError(f"{label}.blocking_project_ids must be a list of non-empty strings")
+    if "project_count" in blocker and blocker["project_count"] is not None:
+        if type(blocker["project_count"]) is not int or blocker["project_count"] < 0:
+            raise TypeError(f"{label}.project_count must be a nonnegative integer or null")
+    if "last_reset" in blocker and blocker["last_reset"] is not None:
+        _mapping(blocker["last_reset"], f"{label}.last_reset")
 
 
 def _validate_cpu_lane(result: Any) -> None:

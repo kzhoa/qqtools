@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 import uuid
+from collections.abc import Mapping
 from pathlib import Path
 
 from ..infrastructure.process import record_agent_original_env
@@ -19,6 +20,102 @@ from .config import load_agent_config
 from .context import MachineRuntime
 from .diagnostics import parse_log_size, prepare_agent_diagnostics, update_diagnostic_evidence
 from .lifecycle import MachineAgentStartError, run_machine_agent_loop
+
+TEST_PARENT_PID_ENV = "QEXP_TEST_PARENT_PID"
+_PR_SET_PDEATHSIG = 1
+_PARENT_POLL_INTERVAL_SECONDS = 0.2
+
+
+def _parse_test_parent_pid(environ: Mapping[str, str] | None = None) -> int | None:
+    raw = (os.environ if environ is None else environ).get(TEST_PARENT_PID_ENV)
+    if not raw:
+        return None
+    try:
+        pid = int(raw.strip())
+    except ValueError:
+        return None
+    if pid <= 0 or pid == os.getpid():
+        return None
+    return pid
+
+
+def _is_process_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _set_linux_parent_death_signal(signum: int) -> bool:
+    if not sys.platform.startswith("linux"):
+        return False
+    import ctypes
+
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        prctl = libc.prctl
+        return prctl(_PR_SET_PDEATHSIG, int(signum), 0, 0, 0) == 0
+    except (AttributeError, OSError):
+        return False
+
+
+def _start_parent_watch_thread(watched_pid: int) -> bool:
+    import select
+    import threading
+
+    pidfd: int | None = None
+    pidfd_open = getattr(os, "pidfd_open", None)
+    if callable(pidfd_open):
+        try:
+            pidfd = pidfd_open(watched_pid, 0)
+        except ProcessLookupError:
+            return False
+        except OSError:
+            pidfd = None
+
+    if pidfd is None and not _is_process_alive(watched_pid):
+        return False
+
+    def _watch_parent() -> None:
+        if pidfd is not None:
+            try:
+                poller = select.poll()
+                poller.register(pidfd, select.POLLIN)
+                poller.poll()
+            except OSError:
+                pass
+            finally:
+                try:
+                    os.close(pidfd)
+                except OSError:
+                    pass
+        else:
+            while _is_process_alive(watched_pid):
+                time.sleep(_PARENT_POLL_INTERVAL_SECONDS)
+        try:
+            os.kill(os.getpid(), signal.SIGTERM)
+        except OSError:
+            pass
+
+    thread = threading.Thread(target=_watch_parent, name="qexp-test-parent-watch", daemon=True)
+    thread.start()
+    return True
+
+
+def _configure_test_parent_death_safeguard(environ: Mapping[str, str] | None = None) -> bool:
+    """Arm test-mode parent-death termination; return False if parent already died."""
+    watched_pid = _parse_test_parent_pid(environ)
+    if watched_pid is None:
+        return True
+    if os.getppid() == watched_pid:
+        if _set_linux_parent_death_signal(signal.SIGTERM):
+            return os.getppid() == watched_pid
+    return _start_parent_watch_thread(watched_pid)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -273,6 +370,8 @@ def spawn_machine_agent_process(
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if not _configure_test_parent_death_safeguard():
+        return 128 + int(signal.SIGTERM)
     available_gpus = None
     if args.available_gpus is not None:
         try:

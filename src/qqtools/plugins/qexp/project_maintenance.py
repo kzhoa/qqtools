@@ -10,12 +10,7 @@ from typing import Literal
 from .commands.task import offer
 from .config_types import RootConfig
 from .events import flush_local_events
-from .runtime.availability import (
-    elapsed_offer_is_proven,
-    iter_due_deadline_paths,
-    remove_deadline_index,
-    sync_deadline_index,
-)
+from .runtime.availability import elapsed_offer_is_proven, iter_due_deadline_paths, reconcile_active_deadline_entry
 from .runtime.paths import attempt_path, shared_paths
 from .runtime.placement import offer_due
 from .runtime.records import AttemptRecord
@@ -273,15 +268,10 @@ def advance_due_offer(
     if path is None:
         return DueOfferProgress("noop", "no_due_deadline", None)
     task_id = path.stem
-    try:
-        task = load_task(cfg, task_id)
-    except FileNotFoundError:
-        with fenced_mutations(cfg.shared_root, before_shared_mutation):
-            remove_deadline_index(cfg, task_id)
-        return DueOfferProgress("noop", "task_missing", task_id)
-
     with fenced_mutations(cfg.shared_root, before_shared_mutation):
-        sync_deadline_index(cfg, task)
+        task = reconcile_active_deadline_entry(cfg, path)
+    if task is None:
+        return DueOfferProgress("noop", "task_missing", task_id)
     if task.state["projection"] != "queued":
         return DueOfferProgress("noop", "task_not_queued", task_id)
     if task.claim_control.get("active_claim"):

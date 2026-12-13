@@ -51,7 +51,7 @@ _RECORD_FIELDS = frozenset(
 )
 
 # Process-local cache fenced on (queue_epoch, selection_revision) for idle/delayed polls.
-_SELECT_CACHE: dict[Path, tuple[str, int, str | None]] = {}
+_SELECT_CACHE: dict[Path, tuple[str, int, str | None, bool]] = {}
 
 
 def maintenance_root(cfg: object) -> Path:
@@ -238,6 +238,33 @@ def _default_queue_state() -> dict[str, Any]:
     }
 
 
+def _parse_utc(value: object) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        return None
+    return parsed
+
+
+def _slot_entry(
+    identity: dict[str, str],
+    filename: str,
+    *,
+    state: str | None = None,
+    due_at: str | None = None,
+) -> dict[str, Any]:
+    entry: dict[str, Any] = {"identity": identity, "filename": filename}
+    if state in _ACTIVE_STATES:
+        entry["state"] = state
+    if isinstance(due_at, str):
+        entry["due_at"] = due_at
+    return entry
+
+
 def _validate_active_slots(active_slots: object) -> dict[str, dict[str, Any]]:
     if type(active_slots) is not dict:
         raise ValueError("maintenance queue active_slots is invalid.")
@@ -253,7 +280,13 @@ def _validate_active_slots(active_slots: object) -> dict[str, dict[str, Any]]:
             raise ValueError("maintenance queue active_slots identity is invalid.")
         if not isinstance(filename, str) or Path(filename).name != filename:
             raise ValueError("maintenance queue active_slots filename is invalid.")
-        normalized[pos_key] = {"identity": identity, "filename": filename}
+        slot_state = entry.get("state")
+        if slot_state is not None and slot_state not in _ACTIVE_STATES:
+            raise ValueError("maintenance queue active_slots state is invalid.")
+        slot_due_at = entry.get("due_at")
+        if slot_due_at is not None and not isinstance(slot_due_at, str):
+            raise ValueError("maintenance queue active_slots due_at is invalid.")
+        normalized[pos_key] = _slot_entry(identity, filename, state=slot_state, due_at=slot_due_at)
     return normalized
 
 
@@ -317,7 +350,12 @@ def _reconstruct_queue_state_locked(
             check_mutation_fence(_index_root(cfg))
             _index_root(cfg).mkdir(parents=True, exist_ok=True)
             atomic_replace(index_path, {"identity": identity, "location": "active", "filename": filename})
-            state["active_slots"][str(position)] = {"identity": identity, "filename": filename}
+            state["active_slots"][str(position)] = _slot_entry(
+                identity,
+                filename,
+                state=record["state"],
+                due_at=record["due_at"],
+            )
             state["next_position"] = max(state["next_position"], position + 1)
 
     active_dir = _active_root(cfg)
@@ -352,7 +390,12 @@ def _reconstruct_queue_state_locked(
                 atomic_replace(index_path, {"identity": identity, "location": "active", "filename": entry.name})
             _write_slot(cfg, record, entry.name)
             position = record["queue_position"]
-            state["active_slots"][str(position)] = {"identity": identity, "filename": entry.name}
+            state["active_slots"][str(position)] = _slot_entry(
+                identity,
+                entry.name,
+                state=record["state"],
+                due_at=record["due_at"],
+            )
             state["next_position"] = max(state["next_position"], position + 1)
 
     _retire_legacy_sqlite_locked(cfg)
@@ -523,7 +566,12 @@ def _commit_queue_slot(
     existing = state["active_slots"].get(pos_key)
     if existing is not None and (existing["identity"] != record["identity"] or existing["filename"] != filename):
         raise ValueError("maintenance queue position is already owned by another descriptor.")
-    state["active_slots"][pos_key] = {"identity": record["identity"], "filename": filename}
+    state["active_slots"][pos_key] = _slot_entry(
+        record["identity"],
+        filename,
+        state=record["state"],
+        due_at=record["due_at"],
+    )
     state["next_position"] = max(state["next_position"], position + 1)
     state["revision"] += 1
     state["selection_revision"] += 1
@@ -823,9 +871,27 @@ def _change_work(
         q_state["cycle_min_due"] = None
         _write_queue_state_locked(cfg, q_state)
         return record
-    _write_record(old_path, record)
     if index.get("location") != "active":
         raise ValueError("terminal maintenance descriptor cannot be reopened.")
+    pos_key = str(record["queue_position"])
+    existing_slot = q_state["active_slots"].get(pos_key)
+    if existing_slot is not None and (
+        existing_slot.get("state") != record["state"] or existing_slot.get("due_at") != record["due_at"]
+    ):
+        # Durably invalidate scheduling metadata before mutating the descriptor so a crash
+        # between the two writes leaves absent (fail-closed) rather than stale metadata.
+        q_state["active_slots"][pos_key] = _slot_entry(identity, index["filename"])
+        q_state["selection_revision"] += 1
+        q_state["cycle_remaining"] = 0
+        q_state["cycle_min_due"] = None
+        _write_queue_state_locked(cfg, q_state)
+    _write_record(old_path, record)
+    q_state["active_slots"][pos_key] = _slot_entry(
+        identity,
+        index["filename"],
+        state=record["state"],
+        due_at=record["due_at"],
+    )
     q_state["selection_revision"] += 1
     q_state["cycle_remaining"] = 0
     q_state["cycle_min_due"] = None
@@ -1022,7 +1088,61 @@ def next_descriptor_retry(record: dict[str, Any], reason: str | None) -> tuple[s
     return due_at, retry_count, failure
 
 
-def select_due_work(cfg: object, *, max_scan: int = 64) -> dict[str, Any]:
+def _slot_is_idle_blocking(entry: dict[str, Any]) -> bool:
+    """Return whether one active slot blocks idle admission (fail-closed if state metadata is absent)."""
+    if entry["identity"]["kind"] == "group_cancel":
+        return False
+    slot_state = entry.get("state")
+    if slot_state is None:
+        return True
+    return slot_state != "prepared"
+
+
+def _has_idle_blocking_active_work_locked(state: dict[str, Any]) -> bool:
+    """Compute project-wide idle-blocking status from queue metadata under lock (zero descriptor reads)."""
+    return any(_slot_is_idle_blocking(entry) for entry in state["active_slots"].values())
+
+
+def _project_wait_summary_locked(
+    state: dict[str, Any],
+    *,
+    now: datetime,
+    fallback_due_at: str | None = None,
+    fallback_idle_blocking: bool = False,
+) -> dict[str, Any]:
+    """Summarize earliest due time, runnable work, and idle-blocking status from queue metadata."""
+    idle_blocking = fallback_idle_blocking or _has_idle_blocking_active_work_locked(state)
+    earliest_due_at = fallback_due_at
+    earliest_due_dt = _parse_utc(fallback_due_at)
+    has_runnable = False
+    for entry in state["active_slots"].values():
+        due_at = entry.get("due_at")
+        due_dt = _parse_utc(due_at)
+        if due_dt is None:
+            # Conservative fallback for slots written by an older version without due_at metadata.
+            has_runnable = True
+            if earliest_due_dt is None or now < earliest_due_dt:
+                earliest_due_dt = now
+                earliest_due_at = now.isoformat()
+            continue
+        if due_dt <= now:
+            has_runnable = True
+        if earliest_due_dt is None or due_dt < earliest_due_dt:
+            earliest_due_dt = due_dt
+            earliest_due_at = due_at
+    return {
+        "next_due_at": earliest_due_at,
+        "idle_blocking": idle_blocking,
+        "has_runnable": has_runnable,
+    }
+
+
+def select_due_work(
+    cfg: object,
+    *,
+    max_scan: int = 64,
+    include_idle_blocking: bool = False,
+) -> dict[str, Any]:
     """Select one due descriptor in persisted queue order with bounded discovery."""
     if type(max_scan) is not int or max_scan <= 0:
         raise ValueError("max_scan must be a positive integer.")
@@ -1034,13 +1154,19 @@ def select_due_work(cfg: object, *, max_scan: int = 64) -> dict[str, Any]:
         if cached is not None and cached[0] == state["queue_epoch"] and cached[1] == state["selection_revision"]:
             cached_next_due = cached[2]
             if cached_next_due is None:
-                return {"descriptor": None, "next_due_at": None, "more": False}
+                result: dict[str, Any] = {"descriptor": None, "next_due_at": None, "more": False}
+                if include_idle_blocking:
+                    result["idle_blocking"] = False
+                return result
             try:
                 due_dt = datetime.fromisoformat(cached_next_due.replace("Z", "+00:00"))
             except ValueError:
                 due_dt = None
             if due_dt is not None and due_dt.tzinfo is not None and due_dt > now:
-                return {"descriptor": None, "next_due_at": cached_next_due, "more": False}
+                result = {"descriptor": None, "next_due_at": cached_next_due, "more": False}
+                if include_idle_blocking:
+                    result["idle_blocking"] = cached[3]
+                return result
 
         active_slots = state["active_slots"]
         active_count = len(active_slots)
@@ -1050,8 +1176,11 @@ def select_due_work(cfg: object, *, max_scan: int = 64) -> dict[str, Any]:
                 state["cycle_remaining"] = 0
                 state["cycle_min_due"] = None
                 _write_queue_state_locked(cfg, state)
-            _SELECT_CACHE[cache_key] = (state["queue_epoch"], state["selection_revision"], None)
-            return {"descriptor": None, "next_due_at": None, "more": False}
+            _SELECT_CACHE[cache_key] = (state["queue_epoch"], state["selection_revision"], None, False)
+            result = {"descriptor": None, "next_due_at": None, "more": False}
+            if include_idle_blocking:
+                result["idle_blocking"] = False
+            return result
 
         cursor_position = state["cursor_position"]
         cycle_min_due = state["cycle_min_due"]
@@ -1069,6 +1198,7 @@ def select_due_work(cfg: object, *, max_scan: int = 64) -> dict[str, Any]:
 
         scanned_count = 0
         scanned_min_due = cycle_min_due
+        scanned_min_due_dt = _parse_utc(cycle_min_due)
         last_position = cursor_position
         for position in ordered:
             entry = active_slots.get(str(position))
@@ -1088,15 +1218,21 @@ def select_due_work(cfg: object, *, max_scan: int = 64) -> dict[str, Any]:
                     queue_state=state,
                 )
                 continue
+            if entry.get("state") != record["state"] or entry.get("due_at") != record["due_at"]:
+                active_slots[str(position)] = _slot_entry(
+                    entry["identity"],
+                    entry["filename"],
+                    state=record["state"],
+                    due_at=record["due_at"],
+                )
+                state["selection_revision"] += 1
             due_at = record["due_at"]
-            try:
-                due = datetime.fromisoformat(due_at.replace("Z", "+00:00"))
-            except (AttributeError, TypeError, ValueError):
-                continue
-            if due.tzinfo is None or due.utcoffset() is None:
+            due = _parse_utc(due_at)
+            if due is None:
                 continue
             if due > now:
-                if scanned_min_due is None or due_at < scanned_min_due:
+                if scanned_min_due_dt is None or due < scanned_min_due_dt:
+                    scanned_min_due_dt = due
                     scanned_min_due = due_at
                 continue
             state["cursor_position"] = position
@@ -1111,9 +1247,48 @@ def select_due_work(cfg: object, *, max_scan: int = 64) -> dict[str, Any]:
         state["cycle_remaining"] = remaining_after
         state["cycle_min_due"] = None if completed_cycle else scanned_min_due
         _write_queue_state_locked(cfg, state)
+        has_idle_blocking = (
+            completed_cycle and scanned_min_due is not None and _has_idle_blocking_active_work_locked(state)
+        )
         if completed_cycle:
-            _SELECT_CACHE[cache_key] = (state["queue_epoch"], state["selection_revision"], scanned_min_due)
-        return {"descriptor": None, "next_due_at": scanned_min_due, "more": not completed_cycle}
+            _SELECT_CACHE[cache_key] = (
+                state["queue_epoch"],
+                state["selection_revision"],
+                scanned_min_due,
+                has_idle_blocking,
+            )
+        result = {"descriptor": None, "next_due_at": scanned_min_due, "more": not completed_cycle}
+        if include_idle_blocking:
+            result["idle_blocking"] = has_idle_blocking
+        return result
+
+
+def has_idle_blocking_waiting_work(cfg: object) -> bool:
+    """Return whether any active outbox descriptor requires idle-blocking waits under the outbox lock."""
+    cache_key = Path(cfg.shared_root)
+    with exclusive(_lock_path(cfg)):
+        state = _load_queue_state_locked(cfg)
+        cached = _SELECT_CACHE.get(cache_key)
+        if cached is not None and cached[0] == state["queue_epoch"] and cached[1] == state["selection_revision"]:
+            return cached[3]
+        return _has_idle_blocking_active_work_locked(state)
+
+
+def project_wait_summary(
+    cfg: object,
+    *,
+    fallback_due_at: str | None = None,
+    fallback_idle_blocking: bool = False,
+) -> dict[str, Any]:
+    """Return earliest due time, runnable-work hint, and idle-blocking status across active slots."""
+    with exclusive(_lock_path(cfg)):
+        state = _load_queue_state_locked(cfg)
+        return _project_wait_summary_locked(
+            state,
+            now=datetime.now(timezone.utc),
+            fallback_due_at=fallback_due_at,
+            fallback_idle_blocking=fallback_idle_blocking,
+        )
 
 
 def retire_work(
@@ -1173,8 +1348,10 @@ def maintenance_status(cfg: object, *, max_scan: int = 64) -> dict[str, Any]:
 __all__ = [
     "DESCRIPTOR_SCHEMA_VERSION",
     "activate_work",
+    "has_idle_blocking_waiting_work",
     "maintenance_status",
     "prepare_work",
+    "project_wait_summary",
     "read_work",
     "retire_work",
     "select_due_work",

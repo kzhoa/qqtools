@@ -1,11 +1,15 @@
 import pytest
 
 from qqtools.plugins.qexp.runtime.work_budget import (
+    DEFAULT_OPERATION_HARD_LIMIT,
+    DEFAULT_PROBE_SLICE_DEADLINE_MS,
+    DEFAULT_RECORD_HARD_LIMIT,
     AdaptiveBatchSizer,
     InvocationLedger,
     SliceBudget,
     WorkBudgetPolicy,
     bounded_records,
+    probe_work_budget_policy,
 )
 
 
@@ -226,3 +230,18 @@ def test_split_admission_rejects_invalid_transfer_without_changing_budget(operat
     other = InvocationLedger(semantic_item_limit=1)
     with pytest.raises(ValueError, match="another ledger"):
         other.split_reservation(reservation, operations=1)
+
+
+def test_probe_work_budget_policy_tolerates_slow_shared_storage_within_hard_limits() -> None:
+    policy = probe_work_budget_policy()
+    assert policy.soft_deadline_ms == DEFAULT_PROBE_SLICE_DEADLINE_MS
+    assert policy.soft_deadline_ms >= 500
+    assert policy.record_hard_limit == DEFAULT_RECORD_HARD_LIMIT
+    assert policy.operation_hard_limit == DEFAULT_OPERATION_HARD_LIMIT
+
+    clock = _Clock()
+    budget = SliceBudget(policy=policy, clock_ns=clock)
+    clock.advance(333_000_000)
+    assert budget.can_start_operation() is True
+    clock.advance(167_000_000)
+    assert budget.can_start_operation() is False

@@ -14,7 +14,9 @@ from ..runtime.group_working_set import GroupWorkingSetUnavailable, is_index_ini
 from ..runtime.group_working_set_expiry import expire_due_groups
 from ..runtime.maintenance_outbox import (
     activate_work,
+    has_idle_blocking_waiting_work,
     next_descriptor_retry,
+    project_wait_summary,
     read_work,
     retire_work,
     select_due_work,
@@ -27,6 +29,42 @@ from ..runtime.records import AttemptRecord, TaskRecord, utc_now
 from ..runtime.store import read_json_limited
 from ..runtime.submission_control import inspect_submission_control
 from . import maintenance_full_audit, maintenance_steps
+
+_NON_IDLE_BLOCKING_WAIT_KINDS = frozenset({"group_cancel"})
+
+
+def _descriptor_wait_is_idle_blocking(descriptor: dict[str, Any]) -> bool:
+    if descriptor.get("state") == "prepared":
+        return False
+    identity = descriptor.get("identity")
+    kind = identity.get("kind") if isinstance(identity, dict) else None
+    return kind not in _NON_IDLE_BLOCKING_WAIT_KINDS
+
+
+def _project_wait_state(
+    cfg: RootConfig | None,
+    descriptor: dict[str, Any],
+    *,
+    due_at: str | None,
+) -> dict[str, Any]:
+    """Resolve project-wide earliest retry deadline, runnable hint, and idle-blocking status."""
+    fallback_idle_blocking = _descriptor_wait_is_idle_blocking(descriptor)
+    if cfg is None or not hasattr(cfg, "shared_root"):
+        return {
+            "next_due_at": due_at,
+            "idle_blocking": fallback_idle_blocking,
+            "more": False,
+        }
+    summary = project_wait_summary(
+        cfg,
+        fallback_due_at=due_at,
+        fallback_idle_blocking=fallback_idle_blocking,
+    )
+    return {
+        "next_due_at": summary["next_due_at"],
+        "idle_blocking": summary["idle_blocking"],
+        "more": summary["has_runnable"],
+    }
 
 
 def _work_operation_path(cfg: RootConfig, descriptor: dict[str, Any]) -> Path | None:
@@ -474,17 +512,25 @@ def _advance_outbox(
     # Admit one bounded descriptor step before queue I/O can exhaust the soft
     # deadline. Selection and its checkpoint belong to the same admitted step.
     reservation = ledger.reserve_operations(maximum_operations=maintenance_full_audit.FULL_AUDIT_OPERATION_RESERVATION)
-    selection = select_due_work(cfg, max_scan=max_scan)
+    selection = select_due_work(cfg, max_scan=max_scan, include_idle_blocking=True)
     descriptor = selection["descriptor"]
     if descriptor is None:
         if reservation is not None:
             reservation.release()
         state = "pending" if selection.get("more") else "waiting" if selection.get("next_due_at") else "idle"
+        idle_blocking = (
+            state == "waiting" and bool(selection.get("idle_blocking"))
+            if "idle_blocking" in selection
+            else (
+                state == "waiting"
+                and (has_idle_blocking_waiting_work(cfg) if cfg is not None and hasattr(cfg, "shared_root") else True)
+            )
+        )
         return {
             "maintenance_state": state,
             "next_due_at": selection.get("next_due_at"),
             "more": selection.get("more", False),
-            "idle_blocking": state == "waiting",
+            "idle_blocking": idle_blocking,
             "budget": ledger.report(),
         }
 
@@ -510,10 +556,12 @@ def _advance_outbox(
             )
             if reservation is not None:
                 reservation.release()
+            wait_state = _project_wait_state(cfg, descriptor, due_at=due_at)
             return {
                 "maintenance_state": "waiting",
-                "next_due_at": due_at,
-                "idle_blocking": False,
+                "next_due_at": wait_state["next_due_at"],
+                "more": wait_state["more"],
+                "idle_blocking": wait_state["idle_blocking"],
                 "budget": ledger.report(),
             }
 
@@ -566,7 +614,14 @@ def _advance_outbox(
             expected_revision=descriptor["progress_revision"],
             failure=failure,
         )
-        return {"maintenance_state": "waiting", "next_due_at": due_at, "budget": ledger.report()}
+        wait_state = _project_wait_state(cfg, descriptor, due_at=due_at)
+        return {
+            "maintenance_state": "waiting",
+            "next_due_at": wait_state["next_due_at"],
+            "more": wait_state["more"],
+            "idle_blocking": wait_state["idle_blocking"],
+            "budget": ledger.report(),
+        }
     ledger.consume_semantic_item()
     try:
         if kind in {"cleanup", "availability", "group_cancel", "submission"}:
@@ -605,10 +660,21 @@ def _advance_outbox(
         state == "registered"
         or (kind == "group_cancel" and latest["progress_revision"] != descriptor["progress_revision"])
     ):
+        if latest["state"] == "waiting":
+            wait_state = _project_wait_state(cfg, latest, due_at=latest["due_at"])
+            return {
+                "maintenance_state": "waiting",
+                "descriptor": latest,
+                "next_due_at": wait_state["next_due_at"],
+                "more": wait_state["more"],
+                "idle_blocking": wait_state["idle_blocking"],
+                "budget": ledger.report(),
+            }
         return {
             "maintenance_state": latest["state"],
             "descriptor": latest,
             "next_due_at": latest["due_at"],
+            "idle_blocking": False,
             "budget": ledger.report(),
         }
     if state == "completed":
@@ -661,11 +727,24 @@ def _advance_outbox(
             expected_revision=descriptor["progress_revision"] if kind == "group_cancel" else None,
             meaningful_progress=bool(outcome.get("meaningful_progress")),
         )
+    if state == "waiting":
+        wait_state = _project_wait_state(cfg, descriptor, due_at=due_at)
+        return {
+            "maintenance_state": "waiting",
+            "descriptor_identity": identity,
+            "phase": outcome.get("phase") or descriptor["phase"],
+            "cursor": outcome.get("cursor", descriptor["cursor"]),
+            "next_due_at": wait_state["next_due_at"],
+            "more": wait_state["more"],
+            "idle_blocking": wait_state["idle_blocking"],
+            "budget": ledger.report(),
+        }
     return {
         "maintenance_state": state or "running",
         "descriptor_identity": identity,
         "phase": outcome.get("phase") or descriptor["phase"],
         "cursor": outcome.get("cursor", descriptor["cursor"]),
-        "next_due_at": due_at if state == "waiting" else None,
+        "next_due_at": None,
+        "idle_blocking": False,
         "budget": ledger.report(),
     }
