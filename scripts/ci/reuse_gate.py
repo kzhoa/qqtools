@@ -57,6 +57,14 @@ def is_attested_promotion_without_preflight(jobs: list[dict], required: tuple[st
     )
 
 
+def is_feature_only_preflight_run(jobs: list[dict], required: tuple[str, ...]) -> bool:
+    """Return whether a successful feature-profile run intentionally omitted release jobs."""
+    selected = [job for job in jobs if job["name"] in required]
+    return gate_state(jobs, GATES["feature-preflight"]) == "passed" and all(
+        job["status"] == "completed" and job["conclusion"] == "skipped" for job in selected
+    )
+
+
 def get_json(path: str) -> dict:
     request = urllib.request.Request(
         f"https://api.github.com/repos/{os.environ['GITHUB_REPOSITORY']}/{path}",
@@ -88,8 +96,15 @@ def find_evidence(gate: str) -> str | None:
             raise RuntimeError(f"Evidence workflow did not succeed: {run['html_url']}")
         if state == "passed":
             return f"{run['html_url']}/attempts/{attempt}"
-        if gate == "feature-preflight" and is_attested_promotion_without_preflight(jobs, GATES[gate]):
-            print("Dev push used promotion provenance only; running a fresh feature preflight.", flush=True)
+        if is_attested_promotion_without_preflight(jobs, GATES[gate]):
+            print(f"Dev push used promotion provenance only; running a fresh {gate}.", flush=True)
+            return None
+        if (
+            gate == "release-preflight"
+            and current["status"] == "completed"
+            and is_feature_only_preflight_run(jobs, GATES[gate])
+        ):
+            print("Dev push ran feature-profile preflight only; running a fresh release-preflight.", flush=True)
             return None
         if state == "failed" or current["status"] == "completed":
             raise RuntimeError(f"Gate evidence is unsuccessful: {run['html_url']}")

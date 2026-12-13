@@ -111,7 +111,7 @@ def test_no_candidate_requires_fresh_gate(monkeypatch):
     assert reuse_gate.find_evidence("feature-preflight") is None
 
 
-def test_attested_dev_push_selects_fresh_release_preflight(monkeypatch):
+def test_attested_dev_push_selects_fresh_feature_preflight(monkeypatch):
     run = run_fixture()
     jobs = [
         {"name": reuse_gate.PROMOTION_PROVENANCE_JOB, "status": "completed", "conclusion": "success"},
@@ -121,24 +121,46 @@ def test_attested_dev_push_selects_fresh_release_preflight(monkeypatch):
     assert reuse_gate.find_evidence("feature-preflight") is None
 
 
-def test_attested_feature_promotion_does_not_satisfy_release_preflight(monkeypatch):
+def test_attested_feature_promotion_selects_fresh_release_preflight(monkeypatch):
     run = run_fixture()
     jobs = [
         {"name": reuse_gate.PROMOTION_PROVENANCE_JOB, "status": "completed", "conclusion": "success"},
         {"name": reuse_gate.GATES["release-preflight"][0], "status": "completed", "conclusion": "skipped"},
     ]
     setup_api(monkeypatch, [run], [run, {"jobs": jobs}])
-    with pytest.raises(RuntimeError, match="unsuccessful"):
-        reuse_gate.find_evidence("release-preflight")
+    assert reuse_gate.find_evidence("release-preflight") is None
 
 
-def test_successful_feature_job_does_not_satisfy_release_preflight(monkeypatch):
+@pytest.mark.parametrize("include_skipped_release", [False, True])
+def test_successful_feature_job_selects_fresh_release_preflight(monkeypatch, include_skipped_release):
     run = run_fixture()
     jobs = [
         {
             "name": reuse_gate.GATES["feature-preflight"][0],
             "status": "completed",
             "conclusion": "success",
+        }
+    ]
+    if include_skipped_release:
+        jobs.append(
+            {
+                "name": reuse_gate.GATES["release-preflight"][0],
+                "status": "completed",
+                "conclusion": "skipped",
+            }
+        )
+    setup_api(monkeypatch, [run], [run, {"jobs": jobs}])
+    assert reuse_gate.find_evidence("release-preflight") is None
+
+
+@pytest.mark.parametrize("conclusion", ["failure", "skipped", "cancelled"])
+def test_unexplained_unsuccessful_release_job_fails_closed(monkeypatch, conclusion):
+    run = run_fixture()
+    jobs = [
+        {
+            "name": reuse_gate.GATES["release-preflight"][0],
+            "status": "completed",
+            "conclusion": conclusion,
         }
     ]
     setup_api(monkeypatch, [run], [run, {"jobs": jobs}])
