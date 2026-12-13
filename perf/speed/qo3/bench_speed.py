@@ -7,16 +7,16 @@ Run manually on target hardware:
 Reference Speed Snapshot (NVIDIA H800, strict FP32 TF32=off):
 | Benchmark                                | Eager (ms) | torch.compile (ms) | Speedup |
 | :--------------------------------------- | ---------: | -----------------: | ------: |
-| wigner_D_yxy l=0..6 fwd (E=20k)          |       5.68 |               2.12 |   2.69x |
-| wigner_D_yxy l=0..6 fwd+bwd (E=20k)      |      16.10 |               8.52 |   1.89x |
-| solid_harmonics lmax=4 fwd (E=50k)       |       1.00 |               0.10 |   9.88x |
-| solid_harmonics lmax=4 fwd+bwd (E=50k)   |       7.39 |               0.77 |   9.58x |
-| CGTP uvu C=128,C2=1 lmax=2 fwd (E=20k)   |       2.75 |               3.33 |   0.82x |
-| CGTP uvu C=128,C2=1 lmax=2 fwd+bwd (20k) |      10.95 |               8.15 |   1.34x |
-| CGTP uvu C1=64,C2=64 lmax=2 fwd (E=4k)   |       0.99 |               0.86 |   1.16x |
-| nn.Linear C=128 lmax=3 fwd (N=10k)       |       0.62 |               0.72 |   0.87x |
-| nn.S2Grid lmax=4,mmax=2 roundtrip (N=5k) |       0.44 |               0.42 |   1.05x |
-| qF.edge_wigner_D lmax=4,mmax=2 (E=20k)   |      15.92 |               7.15 |   2.23x |
+| wigner_D_yxy l=0..6 fwd (E=20k)          |       2.62 |               1.34 |   1.96x |
+| wigner_D_yxy l=0..6 fwd+bwd (E=20k)      |      13.38 |               9.24 |   1.45x |
+| solid_harmonics lmax=4 fwd (E=50k)       |       0.98 |               0.08 |  11.64x |
+| solid_harmonics lmax=4 fwd+bwd (E=50k)   |       6.96 |               0.61 |  11.48x |
+| CGTP uvu C=128,C2=1 lmax=2 fwd (E=20k)   |       2.01 |               1.48 |   1.36x |
+| CGTP uvu C=128,C2=1 lmax=2 fwd+bwd (20k) |       8.95 |               3.91 |   2.29x |
+| CGTP uvu C1=64,C2=64 lmax=2 fwd (E=4k)   |       1.01 |               0.49 |   2.06x |
+| nn.Linear C=128 lmax=3 fwd (N=10k)       |       0.33 |               0.30 |   1.08x |
+| nn.S2Grid lmax=4,mmax=2 roundtrip (N=5k) |       0.12 |               0.12 |   1.00x |
+| qF.edge_wigner_D lmax=4,mmax=2 (E=20k)   |       3.20 |               1.68 |   1.91x |
 """
 
 from __future__ import annotations

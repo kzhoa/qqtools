@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, Iterable, Iterator
+from typing import Any, Callable, Iterable, Iterator
 
 from .locks import sorted_group_task_locks
 from .operation_store import operation_exists
@@ -177,16 +177,38 @@ def _load_gate_task(cfg: object, task_id: str) -> TaskRecord | None:
         return None
 
 
+def load_migration_gate_task(cfg: object, task_id: str) -> TaskRecord | None:
+    """Load a cursor-compatible prerequisite Task during offline schema-6 migration."""
+    from .records import validate_task_record_for_project
+    from .tasks import load_task
+
+    try:
+        task = load_task(cfg, task_id, validate_context=False)
+        if task.task_id != task_id:
+            return None
+        validate_task_record_for_project(task, ranked_queue=False)
+        return task
+    except (FileNotFoundError, KeyError, TypeError, ValueError):
+        return None
+
+
 class DependencyObservation:
     """Reuse prerequisite Task reads within a single observation query."""
 
-    def __init__(self, cfg: object) -> None:
+    def __init__(
+        self,
+        cfg: object,
+        *,
+        prerequisite_loader: Callable[[object, str], TaskRecord | None] | None = None,
+    ) -> None:
         self._cfg = cfg
+        self._prerequisite_loader = prerequisite_loader
         self._tasks: dict[str, TaskRecord | None] = {}
 
     def _load_task(self, task_id: str) -> TaskRecord | None:
         if task_id not in self._tasks:
-            self._tasks[task_id] = _load_gate_task(self._cfg, task_id)
+            loader = _load_gate_task if self._prerequisite_loader is None else self._prerequisite_loader
+            self._tasks[task_id] = loader(self._cfg, task_id)
         return self._tasks[task_id]
 
     def gate(self, task: TaskRecord) -> DependencyGate:
@@ -338,6 +360,7 @@ __all__ = [
     "dependency_gate",
     "dependency_locks",
     "is_committed_submission_task",
+    "load_migration_gate_task",
     "normalize_dependency_ids",
     "resolve_affected_dependency_locks",
     "resolve_dependency_lock_set",

@@ -52,7 +52,7 @@ version-release metadata directly to `dev` under the standard administrator
 release procedure. Each such commit is limited to
 `src/qqtools/version.py` and `CHANGELOG.md`; it does not authorize direct code,
 configuration, test, or workflow changes. The exact pushed SHA must pass complete
-Dev Preflight before release promotion begins.
+Preflight (`release preflight`) before release promotion begins.
 
 The owner may explicitly choose an [administrator manual release](.github/publish.md)
 instead of the normal promotion route below. This exception permits a directly
@@ -74,7 +74,7 @@ with `.dev/**` removed must pass governance and complete preflight in the
 configured promotion workflow before `dev` advances.
 Create one squash commit with current `dev` as parent, attest that exact commit
 through the trusted promotion workflow, and delete the feature only after a
-successful push. Dev Preflight verifies promotion provenance without repeating
+successful push. Preflight verifies promotion provenance without repeating
 the successful feature gate. Before release, the exact `dev` commit must obtain
 complete preflight evidence under the development workflow rules.
 Reserve `promote:` commit subjects for ready-to-integrate promotion requests.
@@ -90,9 +90,21 @@ dispatch commands and owner-credential promotion of workflow changes.
 ## Validation
 
 Use `./scripts/dev test [pytest arguments]` for selected tests (Unit by default),
-`./scripts/dev preflight` for the complete gate, and `./scripts/dev env` for the
-optional IDE environment. Standard tooling uses Python 3.13; full preflight
-requires Linux. Missing prerequisites must fail, not skip coverage.
+`./scripts/dev preflight` for `feature preflight`, and `./scripts/dev env`
+for the optional IDE environment. Standard tooling uses Python 3.13; preflight
+gates require Linux. Missing prerequisites must fail, not skip coverage.
+
+Use exactly two preflight profile names (`scripts/ci/run_preflight.py`):
+
+- **`feature preflight`** (`--profile feature`, the default of `./scripts/dev preflight`):
+  runs static/governance checks, Unit, `tests/unit/torch`, non-`qexp` integration
+  tests, and the representative `qexp` subset in the `.[full]` environment.
+- **`release preflight`** (`--profile release`): additionally requires
+  `RELEASE_SLOW_INTEGRATION_NODES` and the complete `qexp` integration and lifecycle
+  gate (`tox -e qexp-integration` / `scripts/qexp_integration_gate.py`) in the
+  minimal `qexp` dependency environment (without optional `rich`). When asked to
+  run `release preflight` locally, execute all three parts; `feature preflight`
+  alone does not satisfy `release preflight`.
 
 During development, run checks appropriate to the changed behavior and report
 actual results. Add or update effective regression coverage for executable

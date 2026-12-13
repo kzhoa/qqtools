@@ -710,11 +710,125 @@ def test_missing_root_converged_disable_check_and_optional_drain_remove(
         initialize_project(p)
     register_projects(runtime, [p1, p2, retired])
     process = start_machine_agent(runtime, available_gpus=[0], loop_interval=0.1)
+    latest_status: dict[str, object] = {}
+
+    def _run_status(*args: str) -> tuple[int, dict[str, object] | None]:
+        rc = main(["--machine-runtime-root", str(runtime.root), *args])
+        captured = capsys.readouterr()
+        payload: dict[str, object] | None = None
+        try:
+            decoded = json.loads(captured.out)
+            if isinstance(decoded, dict):
+                payload = decoded
+        except json.JSONDecodeError:
+            payload = None
+        latest_status.clear()
+        latest_status.update(
+            {
+                "args": list(args),
+                "rc": rc,
+                "stdout": captured.out[-2000:],
+                "stderr": captured.err[-2000:],
+                "payload": payload,
+            }
+        )
+        return rc, payload
+
+    def _timeout_diagnostics() -> dict[str, object]:
+        payload = latest_status.get("payload")
+        if not isinstance(payload, dict):
+            payload = {}
+        details = payload.get("details") if isinstance(payload.get("details"), dict) else {}
+        control_plane = details.get("control_plane") if isinstance(details.get("control_plane"), dict) else {}
+        agent_status: dict[str, object] = {}
+        try:
+            raw_status = read_json(runtime.paths["agent"] / "status.json").get("machine_agent", {})
+            if isinstance(raw_status, dict):
+                agent_status = {
+                    "state": raw_status.get("state"),
+                    "ready": raw_status.get("ready"),
+                    "inventory_revision": raw_status.get("inventory_revision"),
+                    "reconciled_project_ids": raw_status.get("reconciled_project_ids"),
+                }
+        except (OSError, ValueError, TypeError):
+            agent_status = {"error": "unavailable"}
+        store_summary: dict[str, object] | None = None
+        fault_identities: list[dict[str, object]] | None = None
+        try:
+            store_summary, raw_identities = SchedulerDiagnosticStore(runtime).summary_and_intake_faults()
+            if raw_identities is not None:
+                fault_identities = list(raw_identities[:16])
+        except (OSError, ValueError, TypeError, RuntimeError) as exc:
+            store_summary = {"error": f"{type(exc).__name__}: {exc}"}
+        health_diag: dict[str, object] = {}
+        try:
+            raw_health = read_json(runtime.root / HEALTH_FILENAME).get("control_plane_health", {})
+            if isinstance(raw_health, dict):
+                health_diag = {
+                    "diagnostic_coverage_degraded": raw_health.get("diagnostic_coverage_degraded"),
+                    "diagnostic_coverage_losses": raw_health.get("diagnostic_coverage_losses"),
+                    "project_snapshot_publications": raw_health.get("project_snapshot_publications"),
+                    "heartbeat_cycle_sequence": (raw_health.get("heartbeat") or {}).get("cycle_sequence")
+                    if isinstance(raw_health.get("heartbeat"), dict)
+                    else None,
+                }
+        except (OSError, ValueError, TypeError):
+            health_diag = {"error": "unavailable"}
+        check = payload.get("check") if isinstance(payload.get("check"), dict) else {}
+        return {
+            "agent_returncode": process.poll(),
+            "status_rc": latest_status.get("rc"),
+            "status_stdout": latest_status.get("stdout") if not payload else None,
+            "status_stderr": latest_status.get("stderr"),
+            "intake": payload.get("intake"),
+            "requires_action": payload.get("requires_action"),
+            "issues": payload.get("issues"),
+            "check_reason": check.get("reason"),
+            "projects": [
+                {
+                    "project_id": item.get("project_id"),
+                    "path": item.get("path"),
+                    "enabled": item.get("enabled"),
+                    "intake": item.get("intake"),
+                    "reason": item.get("reason"),
+                    "observation_error": item.get("observation_error"),
+                    "requires_action": item.get("requires_action"),
+                }
+                for item in (payload.get("projects") or ())
+                if isinstance(item, dict)
+            ],
+            "inventory_revision": details.get("inventory_revision"),
+            "registry_revision": details.get("registry_revision"),
+            "agent_status": agent_status,
+            "scheduler_summary": details.get("scheduler"),
+            "scheduler_store_summary": store_summary,
+            "fault_identities": fault_identities,
+            "recovery": details.get("recovery"),
+            "health_diag": health_diag,
+            "control_plane_lanes": {
+                lane: {
+                    "state": info.get("state"),
+                    "thread_alive": info.get("thread_alive"),
+                    "consecutive_failures": info.get("consecutive_failures"),
+                    "last_failure": info.get("last_failure"),
+                }
+                for lane, info in control_plane.items()
+                if lane in {"heartbeat", "authority"} and isinstance(info, dict)
+            },
+        }
+
     try:
+
+        def all_ready() -> bool:
+            rc, payload = _run_status("status", "--json")
+            return rc == 0 and isinstance(payload, dict) and payload.get("intake") == "ready"
+
         wait_until(
             "all 3 projects ready",
-            lambda: json.loads(_run(runtime, capsys, "status", "--json"))["intake"] == "ready",
+            all_ready,
             timeout=30,
+            poll_interval=0.1,
+            on_timeout=_timeout_diagnostics,
         )
         # Simulate missing mount / retired directory
         parked = tmp_path / "parked-old"
@@ -733,19 +847,29 @@ def test_missing_root_converged_disable_check_and_optional_drain_remove(
 
         # 2 healthy enabled Projects + 1 safely disabled missing Project PASSES status --check!
         def converged_pass() -> bool:
-            rc = main(["--machine-runtime-root", str(runtime.root), "status", "--check", "--json"])
-            out = capsys.readouterr().out
-            return rc == 0 and json.loads(out)["check"]["passed"] is True
+            rc, payload = _run_status("status", "--check", "--json")
+            check = payload.get("check") if isinstance(payload, dict) else None
+            return rc == 0 and isinstance(check, dict) and check.get("passed") is True
 
-        wait_until("2 healthy + 1 disabled missing passes check", converged_pass, timeout=20)
+        wait_until(
+            "2 healthy + 1 disabled missing passes check",
+            converged_pass,
+            timeout=20,
+            poll_interval=0.1,
+            on_timeout=_timeout_diagnostics,
+        )
         passed = json.loads(_run(runtime, capsys, "status", "--check", "--json", code=0))
         assert passed["check"]["passed"] is True and passed["intake"] == "ready"
 
         # Optional removal guidance on already-disabled missing Project:
         # 1) When already drained -> offers ONLY project remove (skips redundant drain)
         doc_disabled = json.loads(_run(runtime, capsys, "doctor", "-p", str(retired), "--json", code=1))
-        assert doc_disabled["enabled"] is False
-        assert [a["code"] for a in doc_disabled["optional_actions"]] == ["optional_remove"]
+        assert doc_disabled["enabled"] is False, doc_disabled
+        assert [a["code"] for a in doc_disabled["optional_actions"]] == ["optional_remove"], (
+            doc_disabled.get("findings"),
+            doc_disabled.get("drain"),
+            doc_disabled.get("optional_actions"),
+        )
         remove_cmd = doc_disabled["optional_actions"][0]["command"]
         assert shlex.split(remove_cmd)[-3:] == ["project", "remove", str(retired)]
 
@@ -764,7 +888,11 @@ def test_missing_root_converged_disable_check_and_optional_drain_remove(
         )
         try:
             doc_draining = json.loads(_run(runtime, capsys, "doctor", "-p", str(retired), "--json", code=1))
-            assert [a["code"] for a in doc_draining["optional_actions"]] == ["optional_drain"]
+            assert [a["code"] for a in doc_draining["optional_actions"]] == ["optional_drain"], (
+                doc_draining.get("findings"),
+                doc_draining.get("drain"),
+                doc_draining.get("optional_actions"),
+            )
             drain_cmd = doc_draining["optional_actions"][0]["command"]
             assert shlex.split(drain_cmd)[-4:] == ["project", "drain", str(retired), "--wait"]
         finally:
@@ -774,8 +902,8 @@ def test_missing_root_converged_disable_check_and_optional_drain_remove(
         runtime.paths["registration_transaction"].write_text("{}")
         try:
             doc_blocked = json.loads(_run(runtime, capsys, "doctor", "-p", str(retired), "--json", code=1))
-            assert doc_blocked["optional_actions"] == []
-            assert any(f["code"] == "pending_transaction" for f in doc_blocked["findings"])
+            assert doc_blocked["optional_actions"] == [], doc_blocked
+            assert any(f["code"] == "pending_transaction" for f in doc_blocked["findings"]), doc_blocked
         finally:
             runtime.paths["registration_transaction"].unlink()
 

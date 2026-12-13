@@ -8,6 +8,8 @@ fused output accumulation, and a single structured ``(num_paths, ...)`` internal
 from __future__ import annotations
 
 import math
+import numbers
+from collections.abc import Sequence as AbcSequence
 from dataclasses import dataclass
 from typing import Literal, Sequence
 
@@ -26,6 +28,12 @@ _FUSED_MAX_CG_ELEMS = 65536
 _FUSED_MAX_INTERMEDIATE_ELEMS = 1600
 _FUSED_MIN_DENSITY = 0.20
 
+# Static fusion guards for learned mode="uvw", c_in2=1 (CUDA zero-copy per-output-bucket GEMM):
+# cap total dense CG buffer and per-bucket intermediate workspace (d_out * g_count * d1_span).
+_UVW_FUSED_MAX_CG_ELEMS = 262144
+_UVW_FUSED_MAX_BUCKET_INTER_ELEMS = 4096
+_UVW_FP64_SCALAR_MIN_DENSITY = 0.15
+
 
 @dataclass(frozen=True)
 class _CompiledPath:
@@ -36,6 +44,19 @@ class _CompiledPath:
     d2: int
     d3: int
     w3j_name: str
+
+
+@dataclass(frozen=True)
+class _UvwBucket:
+    g_count: int
+    d_out: int
+    sl1: slice
+    sl2: slice
+    d1_span: int
+    d2_span: int
+    cg_name: str
+    widx_name: str
+    w_slice: slice | None
 
 
 def _uniform_channels(irreps: Irreps, name: str) -> int:
@@ -148,7 +169,15 @@ class CGTP(nn.Module):
         Defaults to all parity- and triangle-allowed paths from ``qo3.coupling_paths``.
     path_normalization : bool, default=True
         If ``True``, divides each path by ``sqrt(num_paths_to_i_out * fan_in)`` in addition to
-        the geometric ``sqrt(2 * l_out + 1)`` factor so unit-variance inputs yield unit-variance outputs.
+        the geometric ``sqrt(2 * l_out + 1)`` factor so unit-variance inputs yield unit-variance
+        outputs when ``path_scales`` is ``None`` (or unit-magnitude).
+    path_scales : Sequence[float] or None, default=None
+        Optional per-path real multiplier (supports signed and zero scalars, e.g., Wigner-6j
+        recoupling factors) applied in FP64 to each path's Clebsch-Gordan contraction tensor,
+        orthogonal to ``path_normalization`` (zero-scaled paths still count toward
+        ``num_paths_to_i_out`` and weight initialization is not rescaled). Must be an ordered
+        sequence of finite real numbers matching ``len(self.paths)``. Treated as a construction-time
+        configuration (derived CG buffers are non-persistent and not stored in ``state_dict``).
     """
 
     def __init__(
@@ -161,6 +190,7 @@ class CGTP(nn.Module):
         weighting: Weighting = "learned",
         paths: Sequence[tuple[int, int, int]] | None = None,
         path_normalization: bool = True,
+        path_scales: Sequence[float] | None = None,
         device: torch.device | str | None = None,
         dtype: torch.dtype | None = None,
     ):
@@ -218,6 +248,26 @@ class CGTP(nn.Module):
         self.paths: tuple[tuple[int, int, int], ...] = raw_paths
         self.num_paths = len(raw_paths)
 
+        if path_scales is None:
+            self.path_scales: tuple[float, ...] | None = None
+        else:
+            if not isinstance(path_scales, AbcSequence) or isinstance(path_scales, (str, bytes, bytearray)):
+                raise TypeError(
+                    f"path_scales must be an ordered sequence of finite real numbers, got {type(path_scales).__name__}"
+                )
+            raw_scales = tuple(path_scales)
+            if len(raw_scales) != self.num_paths:
+                raise ValueError(f"Expected {self.num_paths} path_scales matching paths, got {len(raw_scales)}")
+            parsed_scales: list[float] = []
+            for idx, s in enumerate(raw_scales):
+                if isinstance(s, bool) or not isinstance(s, numbers.Real):
+                    raise TypeError(f"path_scales[{idx}] must be a real number, got {type(s).__name__} {s!r}")
+                val = float(s)
+                if not math.isfinite(val):
+                    raise ValueError(f"path_scales[{idx}] must be finite, got {s!r}")
+                parsed_scales.append(val)
+            self.path_scales = tuple(parsed_scales)
+
         has_weight = weighting != "none"
         path_fan_in = {"uvw": self.c_in1 * self.c_in2, "uvu": self.c_in2, "uuu": 1}[self.mode]
         count_per_out: dict[int, int] = {}
@@ -225,6 +275,7 @@ class CGTP(nn.Module):
             count_per_out[k] = count_per_out.get(k, 0) + 1
 
         target_dtype = dtype or torch.get_default_dtype()
+        target_device = torch.empty((), device=device).device
         dense_elems = self.mdim_in2 * self.mdim_out * self.mdim_in1
         inter_elems = self.mdim_out * self.mdim_in1
         active_elems = sum(
@@ -241,6 +292,7 @@ class CGTP(nn.Module):
             and active_elems >= _FUSED_MIN_DENSITY * dense_elems
         )
         compiled: list[_CompiledPath] = []
+        path_alphas: list[float] = []
         registered: dict[tuple[int, int, int, float], str] = {}
         fused_cg: torch.Tensor | None = None
         if self._use_fused_c2_one:
@@ -257,6 +309,13 @@ class CGTP(nn.Module):
             if path_normalization:
                 denom = count_per_out[i_out] * (path_fan_in if has_weight else 1)
                 alpha /= math.sqrt(denom)
+            if self.path_scales is not None:
+                alpha *= self.path_scales[path_idx]
+            if not math.isfinite(alpha):
+                raise ValueError(
+                    f"Scaled CG normalization factor for path {path_idx} overflowed FP64 (alpha={alpha!r})"
+                )
+            path_alphas.append(alpha)
 
             if self._use_fused_c2_one:
                 assert fused_cg is not None
@@ -274,9 +333,12 @@ class CGTP(nn.Module):
                     w3j_name = f"_w3j_{l1}_{l2}_{l3}_p{path_idx}"
                     with torch.inference_mode(False):
                         cg = wigner_3j(l1, l2, l3, dtype=torch.float64, device="cpu") * alpha
-                        cg_packed = _pack_cg(cg, self.mode, self.c_in2, d1, d2, d3).to(
-                            dtype=target_dtype, device=device
-                        )
+                        cg_packed_cpu = _pack_cg(cg, self.mode, self.c_in2, d1, d2, d3).to(dtype=target_dtype)
+                        if not torch.isfinite(cg_packed_cpu).all():
+                            raise ValueError(
+                                f"Scaled CG buffer for path {path_idx} is not finite in target dtype {target_dtype}"
+                            )
+                        cg_packed = cg_packed_cpu.to(device=target_device)
                     self.register_buffer(w3j_name, cg_packed, persistent=False)
                     registered[buf_key] = w3j_name
 
@@ -295,14 +357,114 @@ class CGTP(nn.Module):
         if self._use_fused_c2_one:
             assert fused_cg is not None
             with torch.inference_mode(False):
-                fused_2d = (
-                    fused_cg.reshape(self.mdim_in2, self.mdim_out * self.mdim_in1)
-                    .contiguous()
-                    .to(dtype=target_dtype, device=device)
+                fused_2d_cpu = (
+                    fused_cg.reshape(self.mdim_in2, self.mdim_out * self.mdim_in1).contiguous().to(dtype=target_dtype)
                 )
+                if not torch.isfinite(fused_2d_cpu).all():
+                    raise ValueError(f"Fused CG buffer is not finite in target dtype {target_dtype}")
+                fused_2d = fused_2d_cpu.to(device=target_device)
             self.register_buffer("_cg_fused", fused_2d, persistent=False)
 
         self._paths: tuple[_CompiledPath, ...] = tuple(compiled)
+
+        # Static per-output-bucket zero-copy GEMM plan for shared-weight mode="uvw", c_in2=1 on CUDA.
+        self._use_fused_uvw_c2_one = False
+        self._uvw_allow_fp64 = True
+        self._uvw_buckets: tuple[_UvwBucket, ...] = ()
+        if self.mode == "uvw" and self.c_in2 == 1 and self.weighting in ("learned", "external") and self.num_paths > 1:
+            by_out: list[list[int]] = [[] for _ in range(len(self.irreps_out))]
+            for p_idx, (_, _, i_out) in enumerate(raw_paths):
+                by_out[i_out].append(p_idx)
+            max_g = max((len(ps) for ps in by_out), default=0)
+            if max_g > 1:
+                bucket_specs = []
+                uvw_cg_elems = 0
+                uvw_max_bucket_inter = 0
+                uvw_active_elems = 0
+                for i_out, p_indices in enumerate(by_out):
+                    d_out = self.irreps_out[i_out].ir.dim
+                    g_count = len(p_indices)
+                    if g_count == 0:
+                        bucket_specs.append((i_out, p_indices, d_out, 0, 0, 0, 0))
+                        continue
+                    s1 = min(self._slices_in1[raw_paths[p][0]].start for p in p_indices)
+                    e1 = max(self._slices_in1[raw_paths[p][0]].stop for p in p_indices)
+                    s2 = min(self._slices_in2[raw_paths[p][1]].start for p in p_indices)
+                    e2 = max(self._slices_in2[raw_paths[p][1]].stop for p in p_indices)
+                    d1_span, d2_span = e1 - s1, e2 - s2
+                    inter_b = d_out * g_count * d1_span
+                    uvw_cg_elems += d2_span * inter_b
+                    uvw_max_bucket_inter = max(uvw_max_bucket_inter, inter_b)
+                    for p in p_indices:
+                        i1, i2, _ = raw_paths[p]
+                        uvw_active_elems += self.irreps_in1[i1].ir.dim * self.irreps_in2[i2].ir.dim * d_out
+                    bucket_specs.append((i_out, p_indices, d_out, s1, e1, s2, e2))
+
+                uvw_density = uvw_active_elems / max(1, uvw_cg_elems)
+                if (
+                    uvw_cg_elems <= _UVW_FUSED_MAX_CG_ELEMS
+                    and uvw_max_bucket_inter <= _UVW_FUSED_MAX_BUCKET_INTER_ELEMS
+                ):
+                    self._use_fused_uvw_c2_one = True
+                    self._uvw_allow_fp64 = not (self.mdim_out == 1 and uvw_density < _UVW_FP64_SCALAR_MIN_DENSITY)
+                    built_buckets: list[_UvwBucket] = []
+                    for i_out, p_indices, d_out, s1, e1, s2, e2 in bucket_specs:
+                        g_count = len(p_indices)
+                        if g_count == 0:
+                            built_buckets.append(_UvwBucket(0, d_out, slice(0, 0), slice(0, 0), 0, 0, "", "", None))
+                            continue
+                        d1_span, d2_span = e1 - s1, e2 - s2
+                        with torch.inference_mode(False):
+                            c_tensor = torch.zeros(
+                                (d2_span, d_out, g_count, d1_span), dtype=torch.float64, device="cpu"
+                            )
+                            for g_idx, p_idx in enumerate(p_indices):
+                                i1, i2, _ = raw_paths[p_idx]
+                                l1 = self.irreps_in1[i1].ir.l
+                                l2 = self.irreps_in2[i2].ir.l
+                                l3 = self.irreps_out[i_out].ir.l
+                                cg = wigner_3j(l1, l2, l3, dtype=torch.float64, device="cpu") * path_alphas[p_idx]
+                                sl1 = self._slices_in1[i1]
+                                sl2 = self._slices_in2[i2]
+                                c_tensor[
+                                    sl2.start - s2 : sl2.stop - s2,
+                                    :,
+                                    g_idx,
+                                    sl1.start - s1 : sl1.stop - s1,
+                                ] += cg.permute(1, 2, 0)
+                            c_mat_cpu = (
+                                c_tensor.reshape(d2_span, d_out * g_count * d1_span).contiguous().to(dtype=target_dtype)
+                            )
+                            if not torch.isfinite(c_mat_cpu).all():
+                                raise ValueError(
+                                    f"Fused UVW CG buffer for output block {i_out} is not finite in target dtype {target_dtype}"
+                                )
+                            c_mat = c_mat_cpu.to(device=target_device)
+                            widx_tensor = (
+                                None
+                                if p_indices == list(range(p_indices[0], p_indices[0] + g_count))
+                                else torch.tensor(p_indices, dtype=torch.long, device=target_device)
+                            )
+                        cg_name = f"_uvw_c_mat_{i_out}"
+                        self.register_buffer(cg_name, c_mat, persistent=False)
+                        widx_name = f"_uvw_widx_{i_out}"
+                        w_slice = slice(p_indices[0], p_indices[0] + g_count) if widx_tensor is None else None
+                        if widx_tensor is not None:
+                            self.register_buffer(widx_name, widx_tensor, persistent=False)
+                        built_buckets.append(
+                            _UvwBucket(
+                                g_count=g_count,
+                                d_out=d_out,
+                                sl1=slice(s1, e1),
+                                sl2=slice(s2, e2),
+                                d1_span=d1_span,
+                                d2_span=d2_span,
+                                cg_name=cg_name,
+                                widx_name=widx_name,
+                                w_slice=w_slice,
+                            )
+                        )
+                    self._uvw_buckets = tuple(built_buckets)
 
         if has_weight:
             self.path_shape: tuple[int, ...] = {
@@ -318,7 +480,7 @@ class CGTP(nn.Module):
             self.weight_numel = 0
 
         if weighting == "learned":
-            self.weight = nn.Parameter(torch.empty(self.weight_shape, device=device, dtype=target_dtype))
+            self.weight = nn.Parameter(torch.empty(self.weight_shape, device=target_device, dtype=target_dtype))
             self.reset_parameters()
         else:
             self.register_parameter("weight", None)
@@ -338,6 +500,45 @@ class CGTP(nn.Module):
             raise ValueError(f"Cannot pass external weight when weighting={self.weighting!r}")
         return self.weight
 
+    def _forward_fused_uvw_c2_one(
+        self,
+        x1_b: torch.Tensor,
+        x2_b: torch.Tensor,
+        w_struct: torch.Tensor,
+        lead: tuple[int, ...],
+    ) -> torch.Tensor:
+        x1_f = x1_b.reshape(-1, self.mdim_in1, self.c_in1)
+        x2_f = x2_b.reshape(-1, self.mdim_in2)
+        z = x1_f.shape[0]
+        w_all = w_struct.squeeze(-2)
+
+        out_parts: list[torch.Tensor | None] = []
+        out_dtype = x1_f.dtype
+        for b in self._uvw_buckets:
+            if b.g_count == 0:
+                out_parts.append(None)
+                continue
+            x1_sub = x1_f if b.d1_span == self.mdim_in1 else x1_f[:, b.sl1, :]
+            x2_sub = x2_f if b.d2_span == self.mdim_in2 else x2_f[:, b.sl2]
+            buf = getattr(self, b.cg_name)
+            c_mat = buf if buf.dtype == x2_sub.dtype else buf.to(dtype=x2_sub.dtype)
+            m_b = torch.matmul(x2_sub, c_mat).reshape(z, b.d_out * b.g_count, b.d1_span)
+            xx_b = torch.bmm(m_b, x1_sub)
+            w_b = w_all[b.w_slice] if b.w_slice is not None else w_all.index_select(0, getattr(self, b.widx_name))
+            y_b = torch.matmul(
+                xx_b.reshape(z * b.d_out, b.g_count * self.c_in1),
+                w_b.reshape(b.g_count * self.c_in1, self.c_out),
+            ).reshape(z, b.d_out, self.c_out)
+            out_dtype = y_b.dtype
+            out_parts.append(y_b)
+
+        filled = [
+            x1_f.new_zeros((z, b.d_out, self.c_out), dtype=out_dtype) if part is None else part
+            for part, b in zip(out_parts, self._uvw_buckets)
+        ]
+        out = torch.cat(filled, dim=1) if len(filled) > 1 else filled[0]
+        return out.reshape(*lead, self.mdim_out, self.c_out)
+
     def forward(
         self,
         x1: torch.Tensor,
@@ -354,10 +555,6 @@ class CGTP(nn.Module):
         if w_struct is not None:
             w_rank = len(self.weight_shape)
             lead = torch.broadcast_shapes(lead, w_struct.shape[:-w_rank])
-            path_weights = w_struct.unbind(dim=-w_rank)
-        else:
-            path_weights = None
-
         x1_b = x1.expand(*lead, self.mdim_in1, self.c_in1)
         x2_b = x2.expand(*lead, self.mdim_in2, self.c_in2)
 
@@ -365,6 +562,24 @@ class CGTP(nn.Module):
             cg_fused = self._cg_fused if self._cg_fused.dtype == x1_b.dtype else self._cg_fused.to(dtype=x1_b.dtype)
             m = torch.matmul(x2_b[..., 0], cg_fused).unflatten(-1, (self.mdim_out, self.mdim_in1))
             return torch.matmul(m, x1_b)
+
+        # qq:
+        # Zero-copy per-output-bucket 2D GEMM fast path for shared-weight mode="uvw", c_in2=1 on CUDA:
+        # lays out each output block's CG rows as (m_out, g) with tight [s1:e1]/[s2:e2] spans so bmm
+        # output reshapes zero-copy into a single (Z*d_out, g*C_in) @ (g*C_in, C_out) GEMM (~1.1x-12.0x
+        # faster on H800 FP32, ~1.0x-3.7x on FP64, Peak VRAM ~0.52x-1.53x vs pathwise loop; CPU stays
+        # on the pathwise loop to avoid L2-cache BmmBackward regressions).
+        # See `perf/speed/qo3/ab_cgtp_uvw.py` for benchmark details.
+        if (
+            self._use_fused_uvw_c2_one
+            and x1_b.is_cuda
+            and w_struct is not None
+            and w_struct.ndim == len(self.weight_shape)
+            and (self._uvw_allow_fp64 or x1_b.dtype != torch.float64)
+        ):
+            return self._forward_fused_uvw_c2_one(x1_b, x2_b, w_struct, lead)
+
+        path_weights = w_struct.unbind(dim=-len(self.weight_shape)) if w_struct is not None else None
 
         in1_blocks = [x1_b[..., sl, :] for sl in self._slices_in1]
         in2_blocks = [x2_b[..., sl, :] for sl in self._slices_in2]
@@ -413,10 +628,11 @@ class CGTP(nn.Module):
         return torch.cat(out_blocks, dim=-2)
 
     def extra_repr(self) -> str:
+        scales_part = f", path_scales={self.path_scales!r}" if self.path_scales is not None else ""
         return (
             f"{self.irreps_in1} x {self.irreps_in2} -> {self.irreps_out}, "
             f"mode={self.mode!r}, weighting={self.weighting!r}, "
-            f"paths={self.num_paths}, weight_shape={self.weight_shape}"
+            f"paths={self.num_paths}, weight_shape={self.weight_shape}{scales_part}"
         )
 
 

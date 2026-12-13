@@ -49,8 +49,9 @@ def _format_unsupported_message(detected: object, message: str | None = None) ->
             ]
             if unsupported:
                 return (
-                    f"Unsupported qexp Project required_capabilities {unsupported!r}; "
-                    f"this binary supports {sorted(SUPPORTED_REQUIRED_CAPABILITIES)!r}. "
+                    f"Unsupported qexp Project required_capabilities {unsupported!r}. "
+                    f"This binary expected schema {PROJECT_FORMAT_VERSION} "
+                    f"with supported capabilities {sorted(SUPPORTED_REQUIRED_CAPABILITIES)!r}. "
                     "Upgrade qqtools on this machine before accessing this Project."
                 )
     return (

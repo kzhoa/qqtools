@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+from qqtools.plugins.qexp import init_shared_root
 from qqtools.plugins.qexp.cli import target_resolver
 from qqtools.plugins.qexp.cli.errors import CliUsageError
 from qqtools.plugins.qexp.commands import last_pointer, plumbing
@@ -98,15 +99,8 @@ def test_plumbing_fallbacks_use_bounded_inventory_and_report_corruption(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    cfg = _cfg(tmp_path)
+    cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
     tasks_dir = shared_paths(cfg.shared_root)["tasks"]
-    tasks_dir.mkdir(parents=True, exist_ok=True)
-    schema_dir = shared_paths(cfg.shared_root)["schema"]
-    schema_dir.mkdir(parents=True, exist_ok=True)
-    (schema_dir / "version.json").write_text(
-        json.dumps({"schema": {"required_capabilities": []}}),
-        encoding="utf-8",
-    )
     _write_task(cfg, "valid-task", name="chosen")
     (tasks_dir / "corrupt-task.json").write_text("{not-json", encoding="utf-8")
 

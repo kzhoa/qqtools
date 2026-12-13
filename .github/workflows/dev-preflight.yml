@@ -1,4 +1,4 @@
-name: Dev Preflight
+name: Preflight
 
 on:
   push:

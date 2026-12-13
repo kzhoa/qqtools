@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import importlib
+import importlib.abc
+import json
 import re
+import sys
 
+import pytest
 from rich.cells import cell_len
 
 from qqtools.plugins.qexp.cli.output import CliOutput, OutputKind, render
-from qqtools.plugins.qexp.cli.output.queue import _can_use_approach_a
+from qqtools.plugins.qexp.cli.output.queue import _can_use_approach_a, _cell_width, _suffix_elide_cells, _truncate_cells
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
@@ -654,3 +659,92 @@ def test_pitch_alignment_120col_more_queued_humanized_reasons_and_group_gpu_limi
     assert "first_observed_candidate" not in rendered
     assert "waiting for CPUs" in rendered
     assert "hol_waiting_cpus" not in rendered
+
+
+def test_queue_cell_width_truncation_and_elision_preserve_unicode_clusters() -> None:
+    samples = [
+        "ascii-task",
+        "中文训练模型",
+        "cafe\u0301",
+        "a\u0300\u0301b",
+        "中e\u0301文",
+        "🚀",
+    ]
+    for sample in samples:
+        assert _cell_width(sample) == cell_len(sample)
+
+    # Prefix truncation keeps combining sequences intact and respects CJK cell widths.
+    assert _truncate_cells("e\u0301abcdef", 2, ascii_mode=False) == "e\u0301…"
+    assert cell_len(_truncate_cells("e\u0301abcdef", 2, ascii_mode=False)) <= 2
+    assert _truncate_cells("中文训练模型", 5, ascii_mode=False) == "中文…"
+    assert cell_len(_truncate_cells("中文训练模型", 5, ascii_mode=False)) == 5
+    assert _truncate_cells("中文训练模型", 4, ascii_mode=False) == "中…"
+    assert cell_len(_truncate_cells("中文训练模型", 4, ascii_mode=False)) <= 4
+    assert _truncate_cells("中文训练模型", 6, ascii_mode=True) == "中..."
+    assert cell_len(_truncate_cells("中文训练模型", 6, ascii_mode=True)) <= 6
+
+    # Suffix elision never orphans combining marks onto the leading ellipsis.
+    assert _suffix_elide_cells("abce\u0301f", 2, ascii_mode=False) == "…f"
+    assert _suffix_elide_cells("abcde\u0301", 2, ascii_mode=False) == "…e\u0301"
+    assert cell_len(_suffix_elide_cells("abcde\u0301", 2, ascii_mode=False)) == 2
+    assert _suffix_elide_cells("中文训练模型", 5, ascii_mode=False) == "…模型"
+    assert cell_len(_suffix_elide_cells("中文训练模型", 5, ascii_mode=False)) == 5
+    assert _suffix_elide_cells("中文训练模型", 4, ascii_mode=False) == "…型"
+    assert cell_len(_suffix_elide_cells("中文训练模型", 4, ascii_mode=False)) <= 4
+    assert _suffix_elide_cells("中文训练模型", 6, ascii_mode=True) == "..模型"
+    assert cell_len(_suffix_elide_cells("中文训练模型", 6, ascii_mode=True)) == 6
+
+    # End-to-end rendering with combining sequences and long CJK labels aligns cleanly.
+    payload = _sample_payload()
+    payload["machines"][0]["gpu_slots"][0]["task_name"] = "项目cafe\u0301训练长名称"
+    payload["machines"][0]["gpu_slots"][1]["task_name"] = "项目cafe\u0301训练长名称"
+    payload["machines"][0]["waiting_candidates"][0]["name"] = "cafe\u0301-大模型编译超长任务名称测试"
+    rendered = render(
+        CliOutput(OutputKind.QUEUE, payload, {"terminal_width": 120, "color": False, "ascii": False}),
+        "human",
+    )
+    assert "wt70v0tg7w1c" in rendered
+    assert "cafe\u0301-大模型编译" in rendered
+    assert "…\u0301" not in rendered
+
+
+def test_queue_renderer_works_without_rich_installed(monkeypatch: pytest.MonkeyPatch) -> None:
+    payload = _sample_payload()
+    payload["machines"][0]["gpu_slots"][0]["task_name"] = "模型e\u0301"
+    payload["machines"][0]["gpu_slots"][1]["task_name"] = "模型e\u0301"
+    payload["machines"][0]["waiting_candidates"][0]["name"] = "cafe\u0301-中文训练"
+
+    class _BlockRichFinder(importlib.abc.MetaPathFinder):
+        def find_spec(self, fullname: str, path: object = None, target: object = None) -> None:
+            if fullname == "rich" or fullname.startswith("rich."):
+                raise ModuleNotFoundError("No module named 'rich'", name="rich")
+            return None
+
+    for mod_name in [name for name in sys.modules if name == "rich" or name.startswith("rich.")]:
+        monkeypatch.delitem(sys.modules, mod_name, raising=False)
+    monkeypatch.setattr(sys, "meta_path", [_BlockRichFinder(), *sys.meta_path])
+
+    queue_mod = importlib.reload(importlib.import_module("qqtools.plugins.qexp.cli.output.queue"))
+    json_out = render(CliOutput(OutputKind.QUEUE, payload, {}), "json")
+    assert json.loads(json_out)["schema_version"] == 1
+
+    human_unicode = queue_mod.render_queue(
+        payload,
+        {"terminal_width": 120, "color": False, "ascii": False, "watch_interval": 0.5},
+    )
+    assert "QUEUE" in human_unicode
+    assert "cafe\u0301-中文训练" in human_unicode
+    assert "Watching every 0.5s" in human_unicode
+
+    human_ascii = queue_mod.render_queue(
+        payload,
+        {
+            "terminal_width": 80,
+            "color": False,
+            "ascii": True,
+            "stale_banner": "Stale view: refresh failed",
+        },
+    )
+    assert "Stale view: refresh failed" in human_ascii
+    assert "wt70v0tg7w1c" in human_ascii
+    assert "rich" not in sys.modules

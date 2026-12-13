@@ -320,7 +320,7 @@ version. It intentionally does not reconstruct or validate already-cleaned histo
 
 The release operator must inspect `plan`, resolve every due action, and commit the version and
 changelog metadata under the standard administrator release procedure. The exact pushed `dev` SHA
-must then pass the release-profile Dev Preflight, which runs `check` for the committed source version.
+must then pass the release-profile Preflight, which runs `check` for the committed source version.
 Release validation must succeed without private pitches, ADRs, local notes, or other ignored planning
 files.
 

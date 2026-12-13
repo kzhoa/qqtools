@@ -7,12 +7,13 @@ import sys
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from rich.cells import cell_len
-
 from .core import OutputContract, OutputKind
 from .primitives import (
     _EM_DASH,
+    _cluster_width,
+    _display_width,
     _format_duration,
+    _graphemes,
     _mapping,
     _required_int,
     _required_mapping,
@@ -25,7 +26,7 @@ _DIM_MAGENTA = "\x1b[2;35m"
 
 
 def _cell_width(text: str) -> int:
-    return cell_len(text)
+    return _display_width(text)
 
 
 def _pad_cells(text: str, width: int) -> str:
@@ -46,11 +47,11 @@ def _truncate_cells(text: str, limit: int, *, ascii_mode: bool = False) -> str:
     target = limit - ell_w
     out: list[str] = []
     used = 0
-    for ch in text:
-        w = _cell_width(ch)
+    for cluster in _graphemes(text):
+        w = _cluster_width(cluster)
         if used + w > target:
             break
-        out.append(ch)
+        out.append(cluster)
         used += w
     return "".join(out) + ellipsis
 
@@ -68,11 +69,11 @@ def _suffix_elide_cells(text: str, limit: int, *, ascii_mode: bool = False) -> s
     target = limit - ell_w
     kept: list[str] = []
     used = 0
-    for ch in reversed(text):
-        w = _cell_width(ch)
+    for cluster in reversed(_graphemes(text)):
+        w = _cluster_width(cluster)
         if used + w > target:
             break
-        kept.append(ch)
+        kept.append(cluster)
         used += w
     kept.reverse()
     return ellipsis + "".join(kept)

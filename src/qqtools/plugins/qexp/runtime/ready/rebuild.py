@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import os
 import uuid
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from ..dependencies import DependencyGate
 from ..directory_capture import read_directory_entry
 from ..locks import exclusive, schema_lock, schema_writer_lock
 from ..paths import ready_state_path, shared_paths, task_path
@@ -470,7 +472,12 @@ def _active_incompatible_writers(cfg: object) -> list[str]:
     return sorted(incompatible)
 
 
-def _audit_task_ready_projection(cfg: object, task_id: str) -> ReadyDiagnostic | None:
+def _audit_task_ready_projection(
+    cfg: object,
+    task_id: str,
+    *,
+    scan_dependencies: Callable[[TaskRecord], DependencyGate] | None = None,
+) -> ReadyDiagnostic | None:
     try:
         task = TaskRecord.from_dict(read_json(task_path(cfg.shared_root, task_id)))
     except FileNotFoundError:
@@ -501,7 +508,7 @@ def _audit_task_ready_projection(cfg: object, task_id: str) -> ReadyDiagnostic |
                 task_projection=task.state.get("projection", "unobserved"),
                 active_claim=bool(task.claim_control.get("active_claim")),
             )
-        result = classify_ready_marker(cfg, reference)
+        result = classify_ready_marker(cfg, reference, scan_dependencies=scan_dependencies)
         if result.classification not in {"claimable", "temporarily_unavailable"}:
             if result.diagnostic is not None:
                 return result.diagnostic
@@ -518,9 +525,14 @@ def _audit_task_ready_projection(cfg: object, task_id: str) -> ReadyDiagnostic |
     return None
 
 
-def ready_task_projection_issue(cfg: object, task_id: str) -> str | None:
+def ready_task_projection_issue(
+    cfg: object,
+    task_id: str,
+    *,
+    scan_dependencies: Callable[[TaskRecord], DependencyGate] | None = None,
+) -> str | None:
     """Return the ready projection defect for one authoritative Task, if any."""
-    issue = _audit_task_ready_projection(cfg, task_id)
+    issue = _audit_task_ready_projection(cfg, task_id, scan_dependencies=scan_dependencies)
     if issue is None:
         return None
     issue_code = issue.as_dict().get("issue_code") or issue.reason_code

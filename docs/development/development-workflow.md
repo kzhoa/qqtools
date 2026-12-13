@@ -92,7 +92,7 @@ Dispatch the existing governance workflow from current `dev`:
 gh workflow run repository-governance.yml --ref dev -f operation=promote-dev-to-main
 ```
 
-The exact `dev` commit must pass the release source profile. The release gate reuses a recent complete release-profile Dev Preflight push
+The exact `dev` commit must pass the release source profile. The release gate reuses a recent complete release-profile Preflight push
 run for that SHA, waiting for it to finish if necessary. Feature-profile and
 provenance-only runs are not release evidence, so missing release evidence causes
 the complete release source profile to execute.
@@ -138,7 +138,7 @@ it cannot satisfy the later exact-`dev` release gate.
 This is commit-result reuse within a bounded time window, not a dependency lock:
 external package indexes and runner images may change during that window. Code,
 workflow, tests, or dependency declaration edits change the SHA and invalidate
-reuse. Manually dispatch Dev Preflight for a fresh source run; for fresh artifact
+reuse. Manually dispatch Preflight for a fresh source run; for fresh artifact
 verification use PR CI or the release dispatch, which always executes artifact
 tests. Feature and squash commits remain separate candidates and are not equated
 by tree or commit message. Version-tag publishing keeps its own exact-wheel gate.
@@ -193,7 +193,7 @@ does not permit other direct changes to `dev`.
 
    Do not include code, configuration, tests, workflows, `.dev/**`, or any other
    file. Such changes require the normal feature-promotion path.
-4. **Wait for complete Dev Preflight.** Record the pushed release commit SHA and
+4. **Wait for complete Preflight (`release preflight`).** Record the pushed release commit SHA and
    wait for its `dev-preflight.yml` push run. Because a direct release commit has
    no feature-promotion provenance, the workflow selects the release profile for
    that exact SHA. It validates the version, changelog, compatibility registry,

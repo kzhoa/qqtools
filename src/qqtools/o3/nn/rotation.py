@@ -6,7 +6,7 @@ import torch
 
 from ..core.layout import order_major_index
 from ..core.rotations import align_to_y
-from ..core.wigner import wigner_D
+from ..core.wigner import _wigner_D_blocks
 
 
 def edge_wigner_D(
@@ -59,9 +59,12 @@ def edge_wigner_D(
 
     full_dim = (lmax + 1) ** 2
     W = edge_vec.new_zeros((*edge_vec.shape[:-1], full_dim, full_dim))
+    # qq: Shared dual-chart Euler + analytic l=0,1 shortcuts (~1.6x-2.7x faster vs per-degree loop).
+    # See `perf/speed/qo3/ab_edge_wigner_d.py` for benchmark details.
+    blocks = _wigner_D_blocks(range(lmax + 1), R)
     for l in range(lmax + 1):
         sl = slice(l * l, (l + 1) ** 2)
-        W[..., sl, sl] = wigner_D(l, R)
+        W[..., sl, sl] = blocks[l]
 
     idx = list(order_major_index(lmax, mmax_val))
     to_local = W[..., idx, :].contiguous()

@@ -19,10 +19,12 @@ from qqtools.plugins.qexp.runtime.project_format import (
     PROJECT_FORMAT_VERSION,
     RANKED_QUEUE_ACTIVATING_FENCE,
     RANKED_QUEUE_CAPABILITY,
+    SUPPORTED_REQUIRED_CAPABILITIES,
     UnsupportedFormatError,
     is_ranked_queue_project,
     schema_version_path,
     validate_project_format,
+    validate_project_schema,
     validate_project_schema_for_activation,
 )
 from qqtools.plugins.qexp.runtime.rank_authority import (
@@ -808,3 +810,26 @@ def test_concurrent_width_insertions_and_readonly_task_views(tmp_path: Path) -> 
     obs_ready = TaskSchedulingObserver(cfg).inspect(load_task(cfg, "conc_w1"), is_committed=True)
     assert obs_ready is not None
     assert obs_ready["reason"] == "task_paused"
+
+
+def test_unsupported_required_capability_diagnostic_preserves_schema_and_upgrade_context() -> None:
+    schema = {
+        "name": "qexp-runtime",
+        "version": PROJECT_FORMAT_VERSION,
+        "minimum_reader_version": PROJECT_FORMAT_VERSION,
+        "created_at": utc_now(),
+        "required_capabilities": ["future-capability-v2"],
+    }
+
+    with pytest.raises(UnsupportedFormatError) as exc_info:
+        validate_project_schema(schema)
+
+    exc = exc_info.value
+    message = str(exc)
+    assert exc.detected == schema
+    assert f"expected schema {PROJECT_FORMAT_VERSION}" in message
+    assert "future-capability-v2" in message
+    assert repr(sorted(SUPPORTED_REQUIRED_CAPABILITIES)) in message
+    assert "Upgrade qqtools on this machine before accessing this Project." in message
+    assert "1.3.35" not in message
+    assert "offline migration" not in message

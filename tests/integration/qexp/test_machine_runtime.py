@@ -46,8 +46,9 @@ from qqtools.plugins.qexp.executor import LaunchHandle, LaunchHandoff
 from qqtools.plugins.qexp.project_maintenance import maintain_project
 from qqtools.plugins.qexp.runtime import project_activation_consumers as activation_consumers_module
 from qqtools.plugins.qexp.runtime.local_exit_reconciliation import LocalExitReconciler
-from qqtools.plugins.qexp.runtime.paths import machine_project_paths, machine_runtime_paths
+from qqtools.plugins.qexp.runtime.paths import machine_project_paths, machine_runtime_paths, task_path
 from qqtools.plugins.qexp.runtime.project_activation_consumers import read_consumer_progress
+from qqtools.plugins.qexp.runtime.project_format import UnsupportedFormatError
 from qqtools.plugins.qexp.runtime.resources.reservations import (
     active_reservations,
     attach,
@@ -1064,6 +1065,8 @@ def test_machine_dispatch_does_not_claim_after_project_precondition_failure(
 ) -> None:
     cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "legacy-runtime")
     task = submit(cfg, ["echo", "queued"], working_dir=tmp_path)
+    task_file = task_path(cfg.shared_root, task.task_id)
+    before_task_bytes = task_file.read_bytes()
     runtime = MachineRuntime(tmp_path / "machine-runtime")
     binding = runtime.add_binding(cfg.shared_root, cfg.machine_name)
     executor = _RecordingExecutor()
@@ -1095,7 +1098,13 @@ def test_machine_dispatch_does_not_claim_after_project_precondition_failure(
             )
             assert any(item["project_id"] == binding.project_id and item["launched"] == [] for item in results)
 
-    assert load_task(cfg, task.task_id).state["projection"] == "queued"
+    if failure_stage == "maintenance":
+        with pytest.raises(UnsupportedFormatError, match="expected schema 7"):
+            load_task(cfg, task.task_id)
+        assert task_file.read_bytes() == before_task_bytes
+        assert load_task(cfg, task.task_id, validate_context=False).state["projection"] == "queued"
+    else:
+        assert load_task(cfg, task.task_id).state["projection"] == "queued"
     assert executor.launched == []
     assert active_reservations(runtime.root) == []
 

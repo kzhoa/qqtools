@@ -133,16 +133,16 @@ the exact candidate with `.dev/**` removed and must not change `dev` unless it
 succeeds. It attests the resulting squash commit through GitHub OIDC/Sigstore;
 the `dev` push verifies that provenance instead of repeating the identical source
 gate. Promotion validates the release preflight against the exact `dev` commit before the fast-forward. A
-provenance-only Dev Preflight push run is not reusable preflight evidence, so the
+provenance-only Preflight push run is not reusable preflight evidence, so the
 release runs the complete source gate.
 Post-push checks are not substitutes for these pre-promotion gates. The sole
 exception is the standard administrator release's owner-only commit limited to
 `src/qqtools/version.py` and `CHANGELOG.md`: compatibility planning runs before
 the version bump, then the direct `dev` push must obtain complete release-profile
-Dev Preflight evidence for its exact SHA before `dev`-to-`main` promotion can
+Preflight evidence for its exact SHA before `dev`-to-`main` promotion can
 begin.
 
-For a versioned release, Dev Preflight recognizes the owner-only metadata commit
+For a versioned release, Preflight recognizes the owner-only metadata commit
 and runs the release source profile against its exact SHA. That profile checks
 version and changelog consistency, compatibility and export contracts, static and
 governance rules, Unit, general Integration, the marked slow qpipeline/qexp

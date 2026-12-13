@@ -256,11 +256,13 @@ def _rebuild(cfg, source, mapping):
             raise RuntimeError("Ready publication failed")
         synchronize_task_edges(cfg, None, {"task": {"task_id": task.task_id, "depends_on_task_ids": []}})
         sync_deadline_index(cfg, task)
+    from .runtime.dependencies import DependencyObservation, load_migration_gate_task
     from .runtime.ready.rebuild import ready_task_projection_issue
 
+    dependency_observation = DependencyObservation(cfg, prerequisite_loader=load_migration_gate_task)
     for path, document in _documents(paths["tasks"]):
         synchronize_task_edges(cfg, None, document)
-        if issue := ready_task_projection_issue(cfg, path.stem):
+        if issue := ready_task_projection_issue(cfg, path.stem, scan_dependencies=dependency_observation.gate):
             raise ValueError(f"Ready index verification failed for {path.stem}: {issue}")
 
 

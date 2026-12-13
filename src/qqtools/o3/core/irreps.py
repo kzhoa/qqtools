@@ -3,18 +3,20 @@
 from __future__ import annotations
 
 import collections
+import functools
 from typing import Iterable, Iterator, Literal
 
 import torch
 
-from .wigner import wigner_D, wigner_D_yxy
+from .wigner import _wigner_D_blocks, wigner_D, wigner_D_yxy
 
 
 def _direct_sum(*matrices: torch.Tensor) -> torch.Tensor:
     front = matrices[0].shape[:-2]
     m = sum(x.size(-2) for x in matrices)
     n = sum(x.size(-1) for x in matrices)
-    out = matrices[0].new_zeros((*front, m, n))
+    out_dtype = functools.reduce(torch.promote_types, (x.dtype for x in matrices))
+    out = matrices[0].new_zeros((*front, m, n), dtype=out_dtype)
     i = j = 0
     for mat in matrices:
         mi, ni = mat.shape[-2:]
@@ -392,6 +394,10 @@ class Irreps(tuple):
         det = torch.det(R)
         inv = (det < 0).to(dtype=torch.long)
         R_proper = R * torch.where(det < 0, -1.0, 1.0).to(R.dtype)[..., None, None]
+        active_degrees = {ir.l for mul, ir in self if mul > 0}
+        if not active_degrees:
+            return torch.empty((*R.shape[:-2], 0, 0), dtype=R.dtype, device=R.device)
+        d_by_l = _wigner_D_blocks(active_degrees, R_proper)
         d_by_ir: dict[Irrep, torch.Tensor] = {}
         blocks: list[torch.Tensor] = []
         for mul, ir in self:
@@ -399,14 +405,12 @@ class Irreps(tuple):
                 continue
             d_ir = d_by_ir.get(ir)
             if d_ir is None:
-                d_ir = wigner_D(ir.l, R_proper)
+                d_ir = d_by_l[ir.l].to(dtype=R.dtype)
                 if ir.p == -1:
                     sign = ((-1) ** inv).to(dtype=d_ir.dtype, device=d_ir.device)
                     d_ir = d_ir * sign[..., None, None]
                 d_by_ir[ir] = d_ir
             blocks.extend([d_ir] * mul)
-        if not blocks:
-            return torch.empty((*R.shape[:-2], 0, 0), dtype=R.dtype, device=R.device)
         return _direct_sum(*blocks)
 
 

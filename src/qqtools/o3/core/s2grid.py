@@ -98,11 +98,31 @@ def transform_matrices(
 
 def to_grid(coeffs: torch.Tensor, synthesis: torch.Tensor) -> torch.Tensor:
     """Transform spherical-harmonic coefficients ``(..., M, C)`` to S^2 grid ``(..., n_beta, n_alpha, C)``."""
+    # qq:
+    # Flattening (n_beta, n_alpha) into a single GEMM beats `torch.einsum` across all tested CUDA
+    # shapes (~1.26x-2.03x on H800 FP32 Eager/compile and ~1.05x-1.23x on FP64), while CPU Eager
+    # fwd+bwd regresses under batched matmul so CPU stays on `einsum`.
+    # See `perf/speed/qo3/ab_s2grid.py` for benchmark details.
+    if coeffs.is_cuda:
+        n_beta, n_alpha, m = synthesis.shape
+        if coeffs.ndim < 2 or coeffs.shape[-2] != m:
+            raise ValueError(f"Expected coefficients with trailing shape (..., {m}, C), got {tuple(coeffs.shape)}")
+        return torch.matmul(synthesis.reshape(n_beta * n_alpha, m), coeffs).unflatten(-2, (n_beta, n_alpha))
     return torch.einsum("bai,...ic->...bac", synthesis, coeffs)
 
 
 def from_grid(values: torch.Tensor, analysis: torch.Tensor) -> torch.Tensor:
     """Transform S^2 grid values ``(..., n_beta, n_alpha, C)`` to coefficients ``(..., M, C)``."""
+    # qq: CUDA matmul fast path (~1.26x-2.03x faster on H800); CPU keeps `einsum`.
+    # See `perf/speed/qo3/ab_s2grid.py` for benchmark details.
+    if values.is_cuda:
+        n_beta, n_alpha, m = analysis.shape
+        if values.ndim < 3 or values.shape[-3:-1] != (n_beta, n_alpha):
+            raise ValueError(
+                f"Expected grid values with trailing shape (..., {n_beta}, {n_alpha}, C), got {tuple(values.shape)}"
+            )
+        flat_vals = values.reshape(*values.shape[:-3], n_beta * n_alpha, values.shape[-1])
+        return torch.matmul(analysis.reshape(n_beta * n_alpha, m).transpose(0, 1), flat_vals)
     return torch.einsum("bai,...bac->...ic", analysis, values)
 
 

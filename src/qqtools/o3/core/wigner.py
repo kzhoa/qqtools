@@ -172,29 +172,73 @@ def wigner_D_yxy(l: int, alpha: torch.Tensor, beta: torch.Tensor, gamma: torch.T
     return Xa @ J.transpose(-1, -2) @ Xb @ J @ Xc
 
 
-def wigner_D(l: int, R: torch.Tensor) -> torch.Tensor:
-    """Pole-safe differentiable Wigner D matrix ``D^l(R)`` from a 3x3 SO(3) rotation matrix ``R``.
-
-    Uses a dual Y-X-Y Euler chart so first- and second-order gradients remain finite everywhere
-    on SO(3), including the ``beta in {0, pi}`` Euler poles.
-    """
-    if not isinstance(l, int) or isinstance(l, bool) or l < 0:
-        raise ValueError(f"Expected nonnegative integer degree l, got {l!r}")
-    if R.shape[-2:] != (3, 3):
-        raise ValueError(f"Expected 3x3 rotation matrix with trailing shape (3, 3), got {tuple(R.shape)}")
-
+def _dual_chart_euler(R: torch.Tensor):
+    """Compute pole-safe dual Y-X-Y Euler charts once for reuse across degrees ``l >= 2``."""
     near_pole = R[..., 1, 1].abs() > 0.5
     rx_pos90 = R.new_tensor([[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]])
     safe_equator = rx_pos90.expand_as(R)
 
     R_eq = torch.where(near_pole[..., None, None], safe_equator, R)
-    D_eq = wigner_D_yxy(l, *matrix_to_yxy(R_eq))
+    a_eq, b_eq, g_eq = matrix_to_yxy(R_eq)
 
-    R_shifted = R @ rx_pos90
-    R_pol = torch.where(near_pole[..., None, None], R_shifted, safe_equator)
-    D_pol = wigner_D_yxy(l, *matrix_to_yxy(R_pol)) @ _wigner_Rx_neg90(l, R.device, R.dtype)
+    R_pol = torch.where(near_pole[..., None, None], R @ rx_pos90, safe_equator)
+    a_pol, b_pol, g_pol = matrix_to_yxy(R_pol)
+    return near_pole, a_eq, b_eq, g_eq, a_pol, b_pol, g_pol
 
+
+def _wigner_D_from_charts(l: int, R: torch.Tensor, charts) -> torch.Tensor:
+    if l == 0:
+        if R.requires_grad and torch.is_grad_enabled():
+            z = R[..., :1, :1]
+            return (z * z) * 0.0 + 1.0
+        return R.new_ones((*R.shape[:-2], 1, 1))
+    if l == 1:
+        if R.requires_grad and torch.is_grad_enabled():
+            return R + (R * R) * 0.0
+        return R
+    near_pole, a_eq, b_eq, g_eq, a_pol, b_pol, g_pol = charts
+    D_eq = wigner_D_yxy(l, a_eq, b_eq, g_eq)
+    D_pol = wigner_D_yxy(l, a_pol, b_pol, g_pol) @ _wigner_Rx_neg90(l, R.device, R.dtype)
     return torch.where(near_pole[..., None, None], D_pol, D_eq)
+
+
+def _wigner_D_blocks(degrees, R: torch.Tensor) -> dict[int, torch.Tensor]:
+    """Evaluate Wigner D blocks for multiple degrees sharing one dual-chart Euler decomposition."""
+    # qq:
+    # Sharing one dual-chart Euler decomposition across all active degrees l >= 2 plus analytic
+    # l in {0, 1} shortcuts outperforms per-degree dual-chart evaluation across CPU and CUDA
+    # (~1.6x-2.7x Eager / ~1.8x-2.6x torch.compile on H800 FP32; ~1.7x-2.7x on CPU).
+    # See `perf/speed/qo3/ab_edge_wigner_d.py` for benchmark details.
+    unique_degrees = sorted(set(degrees))
+    if not unique_degrees:
+        return {}
+    if R.shape[-2:] != (3, 3):
+        raise ValueError(f"Expected 3x3 rotation matrix with trailing shape (3, 3), got {tuple(R.shape)}")
+    charts = _dual_chart_euler(R) if any(l >= 2 for l in unique_degrees) else None
+    return {l: _wigner_D_from_charts(l, R, charts) for l in unique_degrees}
+
+
+def wigner_D(l: int, R: torch.Tensor) -> torch.Tensor:
+    """Pole-safe differentiable Wigner D matrix ``D^l(R)`` from a 3x3 SO(3) rotation matrix ``R``.
+
+    Uses analytic shortcuts for ``l in {0, 1}`` and a dual Y-X-Y Euler chart for ``l >= 2``
+    so first- and second-order gradients remain finite everywhere on SO(3), including the
+    ``beta in {0, pi}`` Euler poles.
+    """
+    if not isinstance(l, int) or isinstance(l, bool) or l < 0:
+        raise ValueError(f"Expected nonnegative integer degree l, got {l!r}")
+    if R.shape[-2:] != (3, 3):
+        raise ValueError(f"Expected 3x3 rotation matrix with trailing shape (3, 3), got {tuple(R.shape)}")
+    if l == 0:
+        if R.requires_grad and torch.is_grad_enabled():
+            z = R[..., :1, :1]
+            return (z * z) * 0.0 + 1.0
+        return R.new_ones((*R.shape[:-2], 1, 1))
+    if l == 1:
+        if R.requires_grad and torch.is_grad_enabled():
+            return R + (R * R) * 0.0
+        return R.clone()
+    return _wigner_D_from_charts(l, R, _dual_chart_euler(R))
 
 
 @functools.lru_cache(maxsize=1024)

@@ -1224,3 +1224,89 @@ def test_supersession_proof_and_drain_before_fence(tmp_path, monkeypatch, damage
             assert str(root) in str(failure.value)
         assert (root / "schema/version.json").read_bytes() == schema
         assert not (root / "upgrades/task-id-v140").exists()
+
+
+def test_migration_rebuild_audits_dependencies_before_schema_publication_while_ordinary_reads_reject_schema_6(
+    tmp_path, monkeypatch
+):
+    from qqtools.plugins.qexp.runtime.dependencies import dependency_gate
+    from qqtools.plugins.qexp.runtime.project_format import UnsupportedFormatError
+    from qqtools.plugins.qexp.runtime.ready import rebuild as ready_rebuild
+
+    cfg, first, second = _legacy(tmp_path, monkeypatch)
+    schema_file = cfg.shared_root / "schema/version.json"
+    assert read_json(schema_file)["schema"]["version"] == 6
+    with pytest.raises(UnsupportedFormatError, match="expected schema 7"):
+        load_task(cfg, first.task_id)
+    with pytest.raises(UnsupportedFormatError, match="expected schema 7"):
+        dependency_gate(cfg, second)
+
+    original_issue = ready_rebuild.ready_task_projection_issue
+    audited_tasks = []
+
+    def spy_issue(target_cfg, task_id, *, scan_dependencies=None):
+        assert read_json(schema_file)["schema"]["version"] == 6
+        assert scan_dependencies is not None
+        with pytest.raises(UnsupportedFormatError, match="expected schema 7"):
+            load_task(target_cfg, task_id)
+        if task_id == second.task_id:
+            with pytest.raises(UnsupportedFormatError, match="expected schema 7"):
+                original_issue(target_cfg, task_id)
+        issue = original_issue(target_cfg, task_id, scan_dependencies=scan_dependencies)
+        assert issue is None
+        audited_tasks.append(task_id)
+        return issue
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ready_rebuild, "ready_task_projection_issue", spy_issue)
+        assert _apply(cfg)["state"] == "completed"
+
+    new_first_id = read_json(cfg.shared_root / "upgrades/task-id-v140/rename_map.json")[first.task_id]
+    assert second.task_id in audited_tasks
+    assert new_first_id in audited_tasks
+    assert read_json(schema_file)["schema"]["version"] == 7
+    migrated_second = load_task(cfg, second.task_id)
+    assert migrated_second.depends_on_task_ids == [new_first_id]
+    assert dependency_gate(cfg, migrated_second).state == "waiting"
+
+
+def test_migration_prerequisite_loader_preserves_cursor_identity_and_shape_validation(tmp_path, monkeypatch):
+    from qqtools.plugins.qexp.runtime.dependencies import DependencyObservation, load_migration_gate_task
+    from qqtools.plugins.qexp.runtime.project_format import UnsupportedFormatError
+    from qqtools.plugins.qexp.runtime.ready.rebuild import ready_task_projection_issue
+    from qqtools.plugins.qexp.runtime.records import TaskRecord
+
+    cfg, first, second = _legacy(tmp_path, monkeypatch)
+    with pytest.raises(UnsupportedFormatError, match="expected schema 7"):
+        load_task(cfg, first.task_id)
+
+    loaded = load_migration_gate_task(cfg, first.task_id)
+    assert loaded is not None
+    assert loaded.task_id == first.task_id
+    assert DependencyObservation(cfg, prerequisite_loader=load_migration_gate_task).gate(second).state == "waiting"
+
+    first_path = task_path(cfg.shared_root, first.task_id)
+    mismatched_doc = read_json(first_path)
+    mismatched_doc["task"]["task_id"] = "other0000001"
+    atomic_replace(first_path, mismatched_doc)
+    assert load_migration_gate_task(cfg, first.task_id) is None
+    mismatched_observation = DependencyObservation(cfg, prerequisite_loader=load_migration_gate_task)
+    assert mismatched_observation.gate(second).state == "invalid"
+
+    ranked = TaskRecord.new_ranked(
+        task_id=first.task_id,
+        machine="host",
+        spec=first.spec,
+        queue_rank=1,
+        operation_id=first.submission_operation_id,
+    )
+    ranked.state["projection"] = "succeeded"
+    atomic_replace(first_path, ranked.to_dict())
+    assert load_migration_gate_task(cfg, first.task_id) is None
+    ranked_observation = DependencyObservation(cfg, prerequisite_loader=load_migration_gate_task)
+    assert ranked_observation.gate(second).state == "invalid"
+    assert ready_task_projection_issue(cfg, second.task_id, scan_dependencies=ranked_observation.gate) is not None
+
+    with pytest.raises(ValueError, match="Ready index verification failed"):
+        _apply(cfg)
+    assert read_json(cfg.shared_root / "schema/version.json")["schema"]["version"] == 6

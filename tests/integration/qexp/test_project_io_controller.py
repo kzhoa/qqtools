@@ -1054,40 +1054,157 @@ def test_isolated_idle_census_does_not_require_simultaneous_lane_receipts(tmp_pa
 
 
 def test_pending_launch_survives_one_unavailable_validation_snapshot(tmp_path, monkeypatch):
+    from qqtools.plugins.qexp.agent.launch_handoff import _LaunchHandoffBatch
+
     runtime = MachineRuntime(tmp_path / "machine")
     initialize_machine(runtime, "gpu-1")
     cfg, binding, _, _ = _registered(tmp_path, "project", runtime)
     marker = tmp_path / "launched"
-    task = submit(cfg, ["touch", str(marker)], working_dir=tmp_path)
+    launch_log = tmp_path / "launch-count.log"
+    task = submit(
+        cfg,
+        ["sh", "-c", 'printf "launched\\n" >> "$1" && touch "$2"', "sh", str(launch_log), str(marker)],
+        working_dir=tmp_path,
+    )
     executor = ProjectIOExecutor(runtime)
     executor.begin_epoch()
     controller = ProjectIOController(runtime, executor)
     runtime.project_io_executor = executor
     runtime.project_io_controller = controller
     validate = controller.advance_binding_validation
-    missed_validation = False
+    original_advance_authorizations = controller.advance_scheduler_launch_authorizations
+    original_launch_authorized = _LaunchHandoffBatch.launch_authorized
+    original_consume = executor.consume
+
+    induced_gaps = 0
+    gap_active = False
+    gap_cycle_checked = False
+    matched_auth: dict[str, str] = {}
+    launch_calls: list[tuple[str, str, str, str]] = []
+    authorized_completions: list[tuple[str, str, str]] = []
+    consumed_auth_during_gap = False
+
+    def consume_guarded(request_id, current_request):
+        nonlocal consumed_auth_during_gap
+        if (
+            gap_active
+            and current_request.operation_kind == "scheduler_launch_authorize"
+            and request_id == matched_auth.get("request_id")
+        ):
+            consumed_auth_during_gap = True
+            return None
+        return original_consume(request_id, current_request)
 
     def validate_with_one_gap(bindings, revision):
-        nonlocal missed_validation
+        nonlocal induced_gaps, gap_active
         validated = validate(bindings, revision)
-        if not missed_validation and any(
-            request.operation_kind == "scheduler_launch_authorize" for request in executor.unresolved_requests()
-        ):
-            assert binding.project_id in validated
-            missed_validation = True
-            return {}
-        return validated
+        if induced_gaps or binding.project_id not in validated:
+            return validated
+        active_for_task = [
+            record
+            for record in reservation_snapshot(runtime.root).active
+            if isinstance(record, dict)
+            and record.get("project_id") == binding.project_id
+            and record.get("task_id") == task.task_id
+        ]
+        if len(active_for_task) != 1:
+            return validated
+        active_record = active_for_task[0]
+        reservation_id = active_record.get("reservation_id")
+        attempt_id = active_record.get("attempt_id")
+        if not isinstance(reservation_id, str) or not isinstance(attempt_id, str):
+            return validated
+        matching_requests = [
+            request
+            for request in executor.unresolved_requests()
+            if request.operation_kind == "scheduler_launch_authorize"
+            and request.project_id == binding.project_id
+            and request.registration_generation == binding.registration_generation
+            and request.provisional_offer_id == reservation_id
+            and request.parameters.get("claim_identity", {}).get("task_id") == task.task_id
+            and request.parameters.get("claim_identity", {}).get("attempt_id") == attempt_id
+        ]
+        if not matching_requests:
+            return validated
+        assert len(matching_requests) == 1
+        request = matching_requests[0]
+        matched_auth.update(
+            {
+                "request_id": request.request_id,
+                "reservation_id": reservation_id,
+                "attempt_id": attempt_id,
+            }
+        )
+        induced_gaps += 1
+        gap_active = True
+        return {}
 
+    def track_authorizations(bindings, revision, *, reservations, active_reservation_ids=None):
+        completions = original_advance_authorizations(
+            bindings,
+            revision,
+            reservations=reservations,
+            active_reservation_ids=active_reservation_ids,
+        )
+        if gap_active:
+            assert completions == {}
+            assert reservations == []
+            assert matched_auth["reservation_id"] in (active_reservation_ids or ())
+        for reservation_id, evidence in completions.items():
+            if isinstance(evidence, dict) and evidence.get("outcome") == "authorized":
+                claim = evidence["claim_identity"]
+                authorized_completions.append((reservation_id, claim["attempt_id"], evidence["launch_id"]))
+        return completions
+
+    def track_launch_authorized(self, launch_cfg, evidence, project_id):
+        claim = evidence["claim_identity"]
+        launch_calls.append((project_id, evidence["launch_id"], claim["attempt_id"], claim["reservation_id"]))
+        return original_launch_authorized(self, launch_cfg, evidence, project_id)
+
+    monkeypatch.setattr(executor, "consume", consume_guarded)
     monkeypatch.setattr(controller, "advance_binding_validation", validate_with_one_gap)
+    monkeypatch.setattr(controller, "advance_scheduler_launch_authorizations", track_authorizations)
+    monkeypatch.setattr(_LaunchHandoffBatch, "launch_authorized", track_launch_authorized)
     try:
-        deadline = time.monotonic() + 20
+        deadline = time.monotonic() + 30.0
         while time.monotonic() < deadline:
-            dispatch_machine_cycle_locked(runtime, available_gpus=[0], supervise=True, publish_snapshots=False)
+            cycle_results = dispatch_machine_cycle_locked(
+                runtime, available_gpus=[0], supervise=True, publish_snapshots=False
+            )
+            if gap_active:
+                gap_active = False
+                gap_cycle_checked = True
+                assert not consumed_auth_during_gap
+                project_result = next(item for item in cycle_results if item["project_id"] == binding.project_id)
+                assert project_result["status"] == "binding_validation_pending"
+                assert project_result["launched"] == []
+                assert not marker.exists()
+                assert not launch_calls
+                assert any(
+                    record.get("reservation_id") == matched_auth["reservation_id"]
+                    and record.get("attempt_id") == matched_auth["attempt_id"]
+                    and record.get("task_id") == task.task_id
+                    for record in reservation_snapshot(runtime.root).active
+                )
+                assert any(
+                    request.request_id == matched_auth["request_id"]
+                    and request.operation_kind == "scheduler_launch_authorize"
+                    and request.project_id == binding.project_id
+                    and request.registration_generation == binding.registration_generation
+                    for request in executor.unresolved_requests()
+                )
             if load_task(cfg, task.task_id).state["projection"] == "succeeded":
                 break
             time.sleep(0.02)
-        assert missed_validation
+        assert induced_gaps == 1
+        assert gap_cycle_checked
+        assert len(authorized_completions) == 1
+        assert authorized_completions[0][:2] == (matched_auth["reservation_id"], matched_auth["attempt_id"])
+        assert len(launch_calls) == 1
+        assert launch_calls[0][0] == binding.project_id
+        assert launch_calls[0][2:] == (matched_auth["attempt_id"], matched_auth["reservation_id"])
         assert marker.exists()
+        assert launch_log.read_text(encoding="utf-8").splitlines() == ["launched"]
         assert load_task(cfg, task.task_id).state["projection"] == "succeeded"
     finally:
         coordinator = getattr(runtime, "attempt_supervision_coordinator", None)

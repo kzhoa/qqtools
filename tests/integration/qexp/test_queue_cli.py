@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 from unittest import mock
 
@@ -204,3 +207,63 @@ def test_queue_cli_unbound_project_with_same_worker_name_does_not_attach_local_c
     assert payload["machines"][0]["is_local"] is False
     assert payload["machines"][0]["cpu_lane"]["observable"] is False
     assert payload["machines"][0]["idle_job"]["observable"] is False
+
+
+def test_queue_cli_renders_unicode_and_json_without_rich(tmp_path: Path, capsys) -> None:
+    proj = tmp_path / "unicode-proj"
+    rt = tmp_path / "rt"
+    cfg = _init_project_with_machine(proj, rt, "g1")
+    task = submit_specs(
+        cfg,
+        [
+            {
+                "name": "cafe\u0301-中文训练长任务名称",
+                "command": ["python", "train.py"],
+                "requested_gpus": 4,
+                "home_machine": "g1",
+            }
+        ],
+    )[0]
+
+    assert main(["queue", "-p", str(proj)]) == 0
+    human_out = capsys.readouterr().out
+    assert task.task_id in human_out
+    assert "cafe\u0301-中文训练" in human_out
+    assert "…\u0301" not in human_out
+
+    assert main(["queue", "-p", str(proj), "--json"]) == 0
+    json_payload = json.loads(capsys.readouterr().out)
+    assert json_payload["summary"]["queued_tasks"] == 1
+    assert json_payload["machines"][0]["waiting_candidates"][0]["name"] == "cafe\u0301-中文训练长任务名称"
+
+    script = """
+import importlib.abc
+import sys
+
+class _BlockRichFinder(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == "rich" or fullname.startswith("rich."):
+            raise ModuleNotFoundError("No module named 'rich'", name="rich")
+        return None
+
+sys.meta_path.insert(0, _BlockRichFinder())
+
+from qqtools.plugins.qexp.cli.entrypoint import main
+
+proj = sys.argv[1]
+assert main(["queue", "-p", proj]) == 0
+assert main(["queue", "-p", proj, "--json"]) == 0
+assert "rich" not in sys.modules
+"""
+    src_root = str(Path(__file__).resolve().parents[3] / "src")
+    env = dict(os.environ)
+    existing_pp = env.get("PYTHONPATH")
+    env["PYTHONPATH"] = f"{src_root}{os.pathsep}{existing_pp}" if existing_pp else src_root
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(proj)],
+        check=True,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert task.task_id in result.stdout
