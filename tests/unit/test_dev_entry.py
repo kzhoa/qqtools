@@ -105,7 +105,7 @@ def test_platform_prerequisites(monkeypatch, platform, expected):
         assert expected in result
 
 
-def test_release_profile_uses_exact_release_validator_and_full_qexp_gate(monkeypatch):
+def test_release_source_profile_runs_exact_release_validator_and_slow_integration_nodes(monkeypatch):
     commands = []
     monkeypatch.setattr(run_preflight, "check_prerequisites", lambda: None)
     monkeypatch.setattr(
@@ -118,7 +118,7 @@ def test_release_profile_uses_exact_release_validator_and_full_qexp_gate(monkeyp
         run_preflight.main(
             [
                 "--profile",
-                "release",
+                "release-source",
                 "--release-base",
                 "base",
                 "--release-head",
@@ -136,13 +136,42 @@ def test_release_profile_uses_exact_release_validator_and_full_qexp_gate(monkeyp
     slow_integration = next(
         index for index, command in enumerate(rendered) if "test_qexp_live_progress.py::" in command
     )
-    full_qexp = next(index for index, command in enumerate(rendered) if "qexp_integration_gate.py" in command)
-    assert validator < common < slow_integration < full_qexp
+    assert validator < common < slow_integration
     assert all(node in commands[slow_integration] for node in run_preflight.RELEASE_SLOW_INTEGRATION_NODES)
     assert "--durations=20" in commands[slow_integration]
-    assert "--budget-seconds 600" in rendered[full_qexp]
-    assert not any(argument.startswith("--deselect=") for argument in commands[full_qexp])
+    assert not any("qexp_integration_gate.py" in command for command in rendered)
     assert not any("--lifecycle-gate=representative" in command for command in rendered)
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--profile", "release"],
+        [
+            "--profile",
+            "release",
+            "--release-base",
+            "base",
+            "--release-head",
+            "head",
+            "--release-actor",
+            "kzhoa",
+        ],
+    ],
+)
+def test_legacy_in_process_release_profile_fails_closed_and_redirects_to_dev_preflight(monkeypatch, capsys, argv):
+    monkeypatch.setattr(run_preflight, "check_prerequisites", lambda: None)
+    monkeypatch.setattr(
+        run_preflight.subprocess,
+        "run",
+        lambda *_args, **_kwargs: pytest.fail("in-process --profile release must never execute commands"),
+    )
+
+    with pytest.raises(SystemExit) as exc_info:
+        run_preflight.main(argv)
+
+    assert exc_info.value.code == 2
+    assert "./scripts/dev preflight --profile release" in capsys.readouterr().err
 
 
 def test_feature_preflight_reports_twenty_integration_durations_and_excludes_slow_nodes():
@@ -153,11 +182,11 @@ def test_feature_preflight_reports_twenty_integration_durations_and_excludes_slo
     assert not any(node in command for command in commands for node in run_preflight.RELEASE_SLOW_INTEGRATION_NODES)
 
 
-def test_release_profile_requires_release_identity(monkeypatch):
+def test_release_source_profile_requires_complete_release_identity(monkeypatch):
     monkeypatch.setattr(run_preflight, "check_prerequisites", lambda: None)
 
     with pytest.raises(SystemExit) as exc_info:
-        run_preflight.main(["--profile", "release"])
+        run_preflight.main(["--profile", "release-source"])
 
     assert exc_info.value.code == 2
 
@@ -186,11 +215,12 @@ def test_existing_ide_environment_is_reused_and_explicitly_targeted(entry, monke
     assert calls == [["uv", "pip", "install", "--python", str(python), "-e", ".[full]", "pytest-xdist"]]
 
 
-def test_preflight_reuses_unit_environment(entry, monkeypatch):
+@pytest.mark.parametrize("argv", [["preflight"], ["preflight", "--profile", "feature"]])
+def test_preflight_reuses_unit_environment(entry, monkeypatch, argv):
     monkeypatch.setattr(entry, "check_prerequisites", lambda: None)
     commands = []
     monkeypatch.setattr(entry, "run", lambda command: commands.append(command) or 0)
-    assert entry.main(["preflight"]) == 0
+    assert entry.main(argv) == 0
     assert commands == [
         [
             sys.executable,
@@ -207,7 +237,271 @@ def test_preflight_reuses_unit_environment(entry, monkeypatch):
     ]
 
 
-def test_feature_qexp_checks_share_one_process_and_release_does_not_repeat_them():
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["preflight", "--release-actor", "kzhoa"],
+        ["preflight", "--release-base", "HEAD^"],
+        ["preflight", "--release-head", "HEAD"],
+        ["preflight", "--profile", "feature", "--release-actor", "kzhoa"],
+        ["preflight", "--profile", "feature", "--release-base", ""],
+        ["preflight", "--profile", "feature", "-q"],
+        ["preflight", "--"],
+    ],
+)
+def test_feature_preflight_rejects_release_identity_flags_and_passthrough_args(entry, monkeypatch, argv):
+    monkeypatch.setattr(entry, "run", lambda _: pytest.fail("tox must not start"))
+    with pytest.raises(SystemExit) as exc_info:
+        entry.main(argv)
+    assert exc_info.value.code == 2
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["preflight", "--profile", "release", "-k", "li01"],
+        ["preflight", "--profile", "release", "tests/unit/test_dev_entry.py"],
+        ["preflight", "--profile", "release", "--", "-q"],
+        ["preflight", "--profile", "release", "--"],
+        ["preflight", "--profile", "release", "--durations=5"],
+        ["preflight", "--profile", "release", "--release-actor", "kzhoa", "-q"],
+    ],
+)
+def test_release_preflight_rejects_pytest_selection_and_passthrough_arguments(entry, monkeypatch, argv):
+    monkeypatch.setattr(entry, "run", lambda _: pytest.fail("tox must not start"))
+    with pytest.raises(SystemExit) as exc_info:
+        entry.main(argv)
+    assert exc_info.value.code == 2
+
+
+@pytest.mark.parametrize("env_actor,cli_args", [(None, []), ("   ", []), ("kzhoa", ["--release-actor", "   "])])
+def test_release_preflight_fails_closed_when_actor_is_missing_or_empty(entry, monkeypatch, capsys, env_actor, cli_args):
+    monkeypatch.setattr(entry, "check_prerequisites", lambda: None)
+    monkeypatch.setattr(entry, "run", lambda _: pytest.fail("tox must not start"))
+    if env_actor is None:
+        monkeypatch.delenv("GITHUB_ACTOR", raising=False)
+    else:
+        monkeypatch.setenv("GITHUB_ACTOR", env_actor)
+
+    assert entry.main(["preflight", "--profile", "release", *cli_args]) == 1
+    assert "--release-actor kzhoa" in capsys.readouterr().err
+
+
+def test_release_preflight_uses_github_actor_when_set_and_prefers_explicit_override(entry, monkeypatch):
+    refs = {"HEAD": "head_sha_111", "head_sha_111^": "parent_sha_000"}
+    monkeypatch.setattr(entry, "_resolve_git_commit", lambda ref, **_kw: refs[ref])
+
+    monkeypatch.setenv("GITHUB_ACTOR", "  ci-actor  ")
+    assert entry.resolve_release_identity(None, None, None) == ("parent_sha_000", "head_sha_111", "ci-actor")
+    assert entry.resolve_release_identity(None, None, "kzhoa") == ("parent_sha_000", "head_sha_111", "kzhoa")
+
+
+def test_release_preflight_defaults_base_to_resolved_release_head_parent(entry, monkeypatch):
+    refs = {
+        "release-candidate": "candidate_head_sha",
+        "candidate_head_sha^": "candidate_parent_sha",
+    }
+
+    def resolve_commit(ref, **_kwargs):
+        if ref not in refs:
+            raise AssertionError(f"unexpected ref lookup: {ref}")
+        return refs[ref]
+
+    monkeypatch.setattr(entry, "_resolve_git_commit", resolve_commit)
+    assert entry.resolve_release_identity(None, "release-candidate", "kzhoa") == (
+        "candidate_parent_sha",
+        "candidate_head_sha",
+        "kzhoa",
+    )
+
+
+def test_release_preflight_fails_closed_for_parentless_root_commit_default_base(entry, monkeypatch, capsys):
+    monkeypatch.setattr(entry, "check_prerequisites", lambda: None)
+    monkeypatch.setattr(entry, "run", lambda _: pytest.fail("tox must not start"))
+
+    def fake_git_run(command, **_kwargs):
+        ref = command[-1]
+        if ref in {"root-commit", "root_sha_111^{commit}"}:
+            return SimpleNamespace(returncode=0, stdout="root_sha_111\n", stderr="")
+        return SimpleNamespace(returncode=128, stdout="", stderr=f"fatal: Needed a single revision ({ref})")
+
+    monkeypatch.setattr(entry.subprocess, "run", fake_git_run)
+
+    assert (
+        entry.main(["preflight", "--profile", "release", "--release-head", "root-commit", "--release-actor", "kzhoa"])
+        == 1
+    )
+    stderr = capsys.readouterr().err
+    assert "release preflight error:" in stderr
+    assert "default --release-base (<release-head>^)" in stderr
+
+
+@pytest.mark.parametrize(
+    "cli_args",
+    [
+        ["--release-base", "nonexistent-base-ref"],
+        ["--release-base", "0000000000000000000000000000000000000000"],
+        ["--release-base", "   "],
+        ["--release-head", "nonexistent-head-ref"],
+        ["--release-head", "0000000"],
+    ],
+)
+def test_release_preflight_fails_closed_on_unresolvable_or_zero_git_refs(entry, monkeypatch, capsys, cli_args):
+    monkeypatch.setattr(entry, "check_prerequisites", lambda: None)
+    monkeypatch.setattr(entry, "run", lambda _: pytest.fail("tox must not start"))
+
+    def fake_git_run(command, **_kwargs):
+        ref = command[-1]
+        if ref in {"HEAD", "HEAD^{commit}", "head_sha^{commit}"}:
+            return SimpleNamespace(returncode=0, stdout="head_sha\n", stderr="")
+        return SimpleNamespace(returncode=128, stdout="", stderr=f"fatal: Needed a single revision ({ref})")
+
+    monkeypatch.setattr(entry.subprocess, "run", fake_git_run)
+
+    assert entry.main(["preflight", "--profile", "release", "--release-actor", "kzhoa", *cli_args]) == 1
+    assert "release preflight error:" in capsys.readouterr().err
+
+
+def test_release_preflight_runs_two_isolated_tox_stages_and_preserves_explicit_base(entry, monkeypatch):
+    monkeypatch.setattr(entry, "check_prerequisites", lambda: None)
+    refs = {
+        "HEAD": "resolved_head_sha",
+        "resolved_head_sha^": "default_parent_sha",
+        "series_base_ref": "explicit_series_base_sha",
+    }
+    monkeypatch.setattr(entry, "_resolve_git_commit", lambda ref, **_kw: refs[ref])
+
+    calls = []
+    monkeypatch.setattr(entry, "run", lambda command: calls.append(command) or 0)
+
+    assert entry.main(["preflight", "--profile", "release", "--release-actor", "kzhoa"]) == 0
+    workdir = str(entry.tox_work_dir())
+    assert calls == [
+        [
+            sys.executable,
+            "-m",
+            "tox",
+            "run",
+            "--workdir",
+            workdir,
+            "-e",
+            "unit",
+            "--override",
+            "testenv:unit.commands=python scripts/ci/run_preflight.py {posargs}",
+            "--",
+            "--profile",
+            "release-source",
+            "--release-base",
+            "default_parent_sha",
+            "--release-head",
+            "resolved_head_sha",
+            "--release-actor",
+            "kzhoa",
+        ],
+        [
+            sys.executable,
+            "-m",
+            "tox",
+            "run",
+            "--workdir",
+            workdir,
+            "-e",
+            "qexp-integration",
+        ],
+    ]
+
+    calls.clear()
+    assert (
+        entry.main(
+            [
+                "preflight",
+                "--profile",
+                "release",
+                "--release-base",
+                "series_base_ref",
+                "--release-actor",
+                "kzhoa",
+            ]
+        )
+        == 0
+    )
+    assert "--release-base" in calls[0]
+    assert calls[0][calls[0].index("--release-base") + 1] == "explicit_series_base_sha"
+    assert len(calls) == 2
+
+
+def test_release_preflight_stops_after_stage_one_failure_without_running_qexp_stage(entry, monkeypatch):
+    monkeypatch.setattr(entry, "check_prerequisites", lambda: None)
+    monkeypatch.setattr(
+        entry,
+        "resolve_release_identity",
+        lambda *_args, **_kwargs: ("base_sha", "head_sha", "kzhoa"),
+    )
+    calls = []
+    monkeypatch.setattr(entry, "run", lambda command: calls.append(command) or 3)
+
+    assert entry.main(["preflight", "--profile", "release", "--release-actor", "kzhoa"]) == 3
+    assert len(calls) == 1
+    assert "-e" in calls[0] and calls[0][calls[0].index("-e") + 1] == "unit"
+
+
+def test_release_preflight_propagates_stage_two_failure(entry, monkeypatch):
+    monkeypatch.setattr(entry, "check_prerequisites", lambda: None)
+    monkeypatch.setattr(
+        entry,
+        "resolve_release_identity",
+        lambda *_args, **_kwargs: ("base_sha", "head_sha", "kzhoa"),
+    )
+    results = iter((0, 5))
+    calls = []
+    monkeypatch.setattr(entry, "run", lambda command: calls.append(command) or next(results))
+
+    assert entry.main(["preflight", "--profile", "release", "--release-actor", "kzhoa"]) == 5
+    assert len(calls) == 2
+    assert calls[1][calls[1].index("-e") + 1] == "qexp-integration"
+
+
+@pytest.mark.parametrize(
+    "stages,return_value",
+    [
+        ((("release-source", ["tox", "-e", "unit"]),), 0),
+        ((("qexp-integration", ["tox", "-e", "qexp-integration"]),), 0),
+        (
+            (
+                ("qexp-integration", ["tox", "-e", "qexp-integration"]),
+                ("release-source", ["tox", "-e", "unit"]),
+            ),
+            0,
+        ),
+        (
+            (
+                ("release-source", []),
+                ("qexp-integration", ["tox", "-e", "qexp-integration"]),
+            ),
+            0,
+        ),
+        (
+            (
+                ("release-source", ["tox", "-e", "unit"]),
+                ("qexp-integration", ["tox", "-e", "qexp-integration"]),
+            ),
+            None,
+        ),
+        (
+            (
+                ("release-source", ["tox", "-e", "unit"]),
+                ("qexp-integration", ["tox", "-e", "qexp-integration"]),
+            ),
+            False,
+        ),
+    ],
+)
+def test_release_preflight_rejects_missing_skipped_or_unexecuted_stages(entry, monkeypatch, stages, return_value):
+    monkeypatch.setattr(entry, "run", lambda _command: return_value)
+    assert entry._run_release_preflight(stages) == 1
+
+
+def test_feature_qexp_checks_share_one_process_and_release_source_does_not_repeat_them():
     paths = {
         "tests/integration/qexp/test_resource_isolation.py",
         "tests/integration/qexp/test_store_crash_boundaries.py",
@@ -217,6 +511,6 @@ def test_feature_qexp_checks_share_one_process_and_release_does_not_repeat_them(
     selected = [command for command in feature if paths.intersection(command)]
     assert len(selected) == 1
     assert paths.issubset(selected[0])
-    release = run_preflight._commands("release", "base", "head", "kzhoa")
-    assert not any(paths.intersection(command) for command in release)
-    assert sum("scripts/qexp_integration_gate.py" in command for command in release) == 1
+    release_source = run_preflight._commands("release-source", "base", "head", "kzhoa")
+    assert not any(paths.intersection(command) for command in release_source)
+    assert not any("scripts/qexp_integration_gate.py" in command for command in release_source)

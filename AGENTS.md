@@ -90,21 +90,26 @@ dispatch commands and owner-credential promotion of workflow changes.
 ## Validation
 
 Use `./scripts/dev test [pytest arguments]` for selected tests (Unit by default),
-`./scripts/dev preflight` for `feature preflight`, and `./scripts/dev env`
-for the optional IDE environment. Standard tooling uses Python 3.13; preflight
-gates require Linux. Missing prerequisites must fail, not skip coverage.
+`./scripts/dev preflight` for `feature preflight`,
+`./scripts/dev preflight --profile release --release-actor kzhoa` for local
+`release preflight`, and `./scripts/dev env` for the optional IDE environment.
+Standard tooling uses Python 3.13; preflight gates require Linux. Missing
+prerequisites must fail, not skip coverage.
 
-Use exactly two preflight profile names (`scripts/ci/run_preflight.py`):
+Use exactly two public preflight profile names (`./scripts/dev preflight`):
 
 - **`feature preflight`** (`--profile feature`, the default of `./scripts/dev preflight`):
   runs static/governance checks, Unit, `tests/unit/torch`, non-`qexp` integration
   tests, and the representative `qexp` subset in the `.[full]` environment.
-- **`release preflight`** (`--profile release`): additionally requires
-  `RELEASE_SLOW_INTEGRATION_NODES` and the complete `qexp` integration and lifecycle
-  gate (`tox -e qexp-integration` / `scripts/qexp_integration_gate.py`) in the
+- **`release preflight`** (`./scripts/dev preflight --profile release --release-actor kzhoa`,
+  with optional `--release-base` and `--release-head` overrides): sequentially
+  orchestrates `unit` (`scripts/ci/run_preflight.py --profile release-source`,
+  including `check_release_commit.py validate`, static/governance checks, Unit,
+  `tests/unit/torch`, non-`qexp` integration, and `RELEASE_SLOW_INTEGRATION_NODES`)
+  and `qexp-integration` (`scripts/qexp_integration_gate.py`) in the isolated
   minimal `qexp` dependency environment (without optional `rich`). When asked to
-  run `release preflight` locally, execute all three parts; `feature preflight`
-  alone does not satisfy `release preflight`.
+  run `release preflight` locally, use `./scripts/dev preflight --profile release --release-actor kzhoa`;
+  `feature preflight` alone does not satisfy `release preflight`.
 
 During development, run checks appropriate to the changed behavior and report
 actual results. Add or update effective regression coverage for executable

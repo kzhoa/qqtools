@@ -118,13 +118,31 @@ def check_prerequisites() -> str | None:
     return None
 
 
+LEGACY_RELEASE_PROFILE_ERROR = (
+    "in-process --profile release is closed because qexp integration requires the isolated minimal "
+    "no-rich environment; run `./scripts/dev preflight --profile release` instead"
+)
+
+
+def _validate_profile(value: str) -> str:
+    if value == "release":
+        raise argparse.ArgumentTypeError(LEGACY_RELEASE_PROFILE_ERROR)
+    if value not in ("feature", "release-source"):
+        raise argparse.ArgumentTypeError(f"invalid choice: {value!r} (choose from 'feature', 'release-source')")
+    return value
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--profile",
-        choices=("feature", "release", "release-source"),
+        type=_validate_profile,
+        metavar="{feature,release-source}",
         default="feature",
-        help="release-source is partial CI validation and requires the separate qexp shard aggregate",
+        help=(
+            "release-source is partial validation and requires the separate qexp gate; "
+            "for full local release preflight run ./scripts/dev preflight --profile release"
+        ),
     )
     parser.add_argument("--release-base")
     parser.add_argument("--release-head")
@@ -139,11 +157,17 @@ def _commands(
     release_actor: str | None,
 ) -> tuple[tuple[str, ...], ...]:
     if profile == "feature":
+        if any(value is not None for value in (release_base, release_head, release_actor)):
+            _parser().error("--release-base, --release-head, and --release-actor require --profile release-source")
         return (*_common_commands(), *_feature_tail_commands())
+    if profile == "release":
+        _parser().error(LEGACY_RELEASE_PROFILE_ERROR)
+    if profile != "release-source":
+        _parser().error(f"invalid choice: {profile!r} (choose from 'feature', 'release-source')")
     if not all((release_base, release_head, release_actor)):
-        _parser().error("--profile release requires --release-base, --release-head, and --release-actor")
+        _parser().error("--profile release-source requires --release-base, --release-head, and --release-actor")
     slow_workers = resolve_worker_count(cap=6)
-    source_commands = (
+    return (
         (
             PYTHON,
             "scripts/checks/check_release_commit.py",
@@ -164,17 +188,6 @@ def _commands(
             *xdist_args(slow_workers, dist="load"),
             "-q",
             "--durations=20",
-        ),
-    )
-    if profile == "release-source":
-        return source_commands
-    return (
-        *source_commands,
-        (
-            PYTHON,
-            "scripts/qexp_integration_gate.py",
-            "--budget-seconds",
-            "600",
         ),
     )
 

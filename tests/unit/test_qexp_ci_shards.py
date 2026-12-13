@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from scripts import qexp_integration_gate
 from scripts.ci import qexp_shards, run_preflight
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -123,11 +124,41 @@ def test_aggregate_rejects_invalid_evidence(reports, damage):
         qexp_shards.aggregate(reports, "source")
 
 
-def test_release_source_is_explicitly_partial_and_complete_local_gate_remains():
+def test_release_source_runs_source_and_slow_gates_while_in_process_release_is_closed(capsys):
     partial = run_preflight._commands("release-source", "base", "head", "kzhoa")
-    complete = run_preflight._commands("release", "base", "head", "kzhoa")
-    assert complete[:-1] == partial
-    assert "scripts/qexp_integration_gate.py" in complete[-1]
+    rendered = [" ".join(command) for command in partial]
+    assert any("check_release_commit.py validate" in command for command in rendered)
+    assert any("test_qexp_live_progress.py::" in command for command in rendered)
+    assert not any("scripts/qexp_integration_gate.py" in command for command in rendered)
+
+    with pytest.raises(SystemExit) as exc_info:
+        run_preflight._commands("release", "base", "head", "kzhoa")
+
+    assert exc_info.value.code == 2
+    assert "./scripts/dev preflight --profile release" in capsys.readouterr().err
+
+
+def test_run_shard_fails_closed_before_creating_shard_directory_when_rich_is_importable(tmp_path, monkeypatch, capsys):
+    report_dir = tmp_path / "reports"
+    monkeypatch.setattr(
+        qexp_integration_gate.importlib.util,
+        "find_spec",
+        lambda name: object() if name == "rich" else None,
+    )
+    monkeypatch.setattr(
+        qexp_shards,
+        "_run_phase",
+        lambda *_args: pytest.fail("shard pytest must not start when rich is importable"),
+    )
+
+    with pytest.raises(SystemExit) as exc_info:
+        qexp_shards.main(
+            ["run", "--phase", "ordinary", "--index", "0", "--sha", "source", "--report-dir", str(report_dir)]
+        )
+
+    assert exc_info.value.code == 1
+    assert "rich" in capsys.readouterr().err
+    assert not (report_dir / "ordinary-0").exists()
 
 
 def test_reusable_release_evidence_requires_source_shards_and_aggregation():

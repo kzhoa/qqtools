@@ -163,7 +163,7 @@ def test_xdist_args_omits_flags_in_serial_mode() -> None:
 
 def test_run_preflight_commands_adapt_dynamically_and_keep_torch_serial(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("QQTOOLS_TEST_WORKERS", "1")
-    serial_commands = run_preflight._commands("release", "base", "head", "kzhoa")
+    serial_commands = run_preflight._commands("release-source", "base", "head", "kzhoa")
     unit_non_torch = next(cmd for cmd in serial_commands if "tests/unit" in cmd)
     unit_torch = next(cmd for cmd in serial_commands if "tests/unit/torch" in cmd)
     integration = next(cmd for cmd in serial_commands if "tests/integration" in cmd)
@@ -173,7 +173,7 @@ def test_run_preflight_commands_adapt_dynamically_and_keep_torch_serial(monkeypa
         assert "--dist" not in cmd
 
     monkeypatch.setenv("QQTOOLS_TEST_WORKERS", "4")
-    parallel_commands = run_preflight._commands("release", "base", "head", "kzhoa")
+    parallel_commands = run_preflight._commands("release-source", "base", "head", "kzhoa")
     unit_non_torch = next(cmd for cmd in parallel_commands if "tests/unit" in cmd)
     unit_torch = next(cmd for cmd in parallel_commands if "tests/unit/torch" in cmd)
     integration = next(cmd for cmd in parallel_commands if "tests/integration" in cmd)

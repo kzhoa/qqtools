@@ -18,6 +18,12 @@ sys.path.insert(0, str(ROOT))
 
 from scripts.ci.run_preflight import check_prerequisites  # noqa: E402
 
+REQUIRED_RELEASE_STAGES = ("release-source", "qexp-integration")
+
+
+class ReleasePreflightError(RuntimeError):
+    """Raised when local release preflight identity or stage invariants fail."""
+
 
 def run(command: list[str]) -> int:
     return subprocess.run(command, cwd=ROOT, check=False).returncode
@@ -55,36 +61,235 @@ def prepare_env() -> int:
     return run(["uv", "pip", "install", "--python", str(python), "-e", ".[full]", "pytest-xdist"])
 
 
+def _resolve_git_commit(ref: str, *, label: str, repo_root: Path) -> str:
+    value = ref.strip()
+    if not value or set(value) == {"0"}:
+        raise ReleasePreflightError(f"{label} is empty or zero; a valid commit ref is required.")
+    resolved_proc = subprocess.run(
+        ["git", "rev-parse", "--verify", "--end-of-options", value],
+        cwd=repo_root,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if resolved_proc.returncode != 0:
+        details = resolved_proc.stderr.strip() or resolved_proc.stdout.strip() or "unknown git error"
+        raise ReleasePreflightError(f"{label} {value!r} could not be resolved: {details}")
+    resolved = resolved_proc.stdout.strip()
+    commit_proc = subprocess.run(
+        ["git", "rev-parse", "--verify", "--end-of-options", f"{resolved}^{{commit}}"],
+        cwd=repo_root,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if commit_proc.returncode != 0:
+        details = commit_proc.stderr.strip() or commit_proc.stdout.strip() or "unknown git error"
+        raise ReleasePreflightError(f"{label} {value!r} did not resolve to a commit: {details}")
+    commit = commit_proc.stdout.strip()
+    if not commit or set(commit) == {"0"}:
+        raise ReleasePreflightError(f"{label} {value!r} did not resolve to a non-zero commit SHA.")
+    return commit
+
+
+def resolve_release_identity(
+    release_base: str | None,
+    release_head: str | None,
+    release_actor: str | None,
+    *,
+    repo_root: Path | None = None,
+) -> tuple[str, str, str]:
+    root = ROOT if repo_root is None else repo_root
+    if release_actor is None:
+        actor = os.environ.get("GITHUB_ACTOR", "").strip()
+        if not actor:
+            raise ReleasePreflightError(
+                "--profile release requires --release-actor when GITHUB_ACTOR is unset; "
+                "locally, pass --release-actor kzhoa."
+            )
+    else:
+        actor = release_actor.strip()
+        if not actor:
+            raise ReleasePreflightError("--release-actor must not be empty; locally, pass --release-actor kzhoa.")
+
+    raw_head = "HEAD" if release_head is None else release_head
+    head_commit = _resolve_git_commit(raw_head, label="--release-head", repo_root=root)
+
+    if release_base is None:
+        base_commit = _resolve_git_commit(
+            f"{head_commit}^",
+            label="default --release-base (<release-head>^)",
+            repo_root=root,
+        )
+    else:
+        base_commit = _resolve_git_commit(release_base, label="--release-base", repo_root=root)
+
+    if not all((base_commit, head_commit, actor)):
+        raise ReleasePreflightError("resolved release identity must be non-empty.")
+    return base_commit, head_commit, actor
+
+
+def _preflight_parser(prog: str) -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog=f"{prog} preflight",
+        description="Run feature or release preflight in isolated tox environments.",
+    )
+    parser.add_argument("--profile", choices=("feature", "release"), default="feature")
+    parser.add_argument("--release-base")
+    parser.add_argument("--release-head")
+    parser.add_argument("--release-actor")
+    return parser
+
+
+def _parse_preflight_args(raw_args: list[str], *, prog: str) -> argparse.Namespace:
+    parser = _preflight_parser(prog)
+    if "--" in raw_args:
+        parser.error("preflight does not accept passthrough or pytest selection arguments")
+    parsed = parser.parse_args(raw_args)
+    if parsed.profile == "feature" and any(
+        value is not None for value in (parsed.release_base, parsed.release_head, parsed.release_actor)
+    ):
+        parser.error("--release-base, --release-head, and --release-actor require --profile release")
+    return parsed
+
+
+def _release_stage_commands(
+    workdir: Path,
+    release_base: str,
+    release_head: str,
+    release_actor: str,
+) -> tuple[tuple[str, list[str]], ...]:
+    return (
+        (
+            "release-source",
+            [
+                sys.executable,
+                "-m",
+                "tox",
+                "run",
+                "--workdir",
+                str(workdir),
+                "-e",
+                "unit",
+                "--override",
+                "testenv:unit.commands=python scripts/ci/run_preflight.py {posargs}",
+                "--",
+                "--profile",
+                "release-source",
+                "--release-base",
+                release_base,
+                "--release-head",
+                release_head,
+                "--release-actor",
+                release_actor,
+            ],
+        ),
+        (
+            "qexp-integration",
+            [
+                sys.executable,
+                "-m",
+                "tox",
+                "run",
+                "--workdir",
+                str(workdir),
+                "-e",
+                "qexp-integration",
+            ],
+        ),
+    )
+
+
+def _run_release_preflight(stages: tuple[tuple[str, list[str]], ...]) -> int:
+    stage_names = tuple(name for name, _ in stages)
+    if stage_names != REQUIRED_RELEASE_STAGES:
+        print(
+            f"Release preflight requires stages {REQUIRED_RELEASE_STAGES}, got {stage_names}.",
+            file=sys.stderr,
+        )
+        return 1
+    executed: list[str] = []
+    for name, command in stages:
+        if not command:
+            print(f"Release preflight stage {name!r} has an empty command.", file=sys.stderr)
+            return 1
+        returncode = run(command)
+        if not isinstance(returncode, int) or isinstance(returncode, bool):
+            print(f"Release preflight stage {name!r} did not return an integer exit code.", file=sys.stderr)
+            return 1
+        executed.append(name)
+        if returncode != 0:
+            return returncode
+    if tuple(executed) != REQUIRED_RELEASE_STAGES:
+        print(
+            f"Release preflight did not execute all required stages: expected {REQUIRED_RELEASE_STAGES}, "
+            f"executed {tuple(executed)}.",
+            file=sys.stderr,
+        )
+        return 1
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("env", "test", "preflight"))
-    parser.add_argument("args", nargs=argparse.REMAINDER, help="pytest arguments (test only)")
-    options = parser.parse_args(argv)
-    if options.command != "test" and options.args:
-        parser.error(f"{options.command} does not accept extra arguments")
+    parser.add_argument("args", nargs=argparse.REMAINDER, help="command arguments")
+    options = parser.parse_args(raw_argv)
     if options.command == "env":
+        if options.args or "--" in raw_argv:
+            parser.error("env does not accept extra arguments")
         return prepare_env()
-    if options.command == "preflight":
-        error = check_prerequisites()
-        if error:
-            print(error, file=sys.stderr)
-            return 1
-    command = [
-        sys.executable,
-        "-m",
-        "tox",
-        "run",
-        "--workdir",
-        str(tox_work_dir()),
-        "-e",
-        "unit",
-    ]
-    if options.command == "preflight":
-        command.extend(["--override", "testenv:unit.commands=python scripts/ci/run_preflight.py"])
     if options.command == "test":
         args = options.args[1:] if options.args[:1] == ["--"] else options.args
-        command.extend(["--", *args])
-    return run(command)
+        return run(
+            [
+                sys.executable,
+                "-m",
+                "tox",
+                "run",
+                "--workdir",
+                str(tox_work_dir()),
+                "-e",
+                "unit",
+                "--",
+                *args,
+            ]
+        )
+    if "--" in raw_argv:
+        _preflight_parser(parser.prog).error("preflight does not accept passthrough or pytest selection arguments")
+    preflight_args = _parse_preflight_args(options.args, prog=parser.prog)
+    error = check_prerequisites()
+    if error:
+        print(error, file=sys.stderr)
+        return 1
+    workdir = tox_work_dir()
+    if preflight_args.profile == "feature":
+        return run(
+            [
+                sys.executable,
+                "-m",
+                "tox",
+                "run",
+                "--workdir",
+                str(workdir),
+                "-e",
+                "unit",
+                "--override",
+                "testenv:unit.commands=python scripts/ci/run_preflight.py",
+            ]
+        )
+    try:
+        release_base, release_head, release_actor = resolve_release_identity(
+            preflight_args.release_base,
+            preflight_args.release_head,
+            preflight_args.release_actor,
+        )
+    except ReleasePreflightError as exc:
+        print(f"release preflight error: {exc}", file=sys.stderr)
+        return 1
+    stages = _release_stage_commands(workdir, release_base, release_head, release_actor)
+    return _run_release_preflight(stages)
 
 
 if __name__ == "__main__":

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import math
 import os
@@ -26,8 +27,20 @@ REPORT_ENV = "QEXP_GATE_REPORT_DIR"
 FAILURE_LOG_TAIL_BYTES = 40_000
 
 
+def ensure_minimal_qexp_environment() -> None:
+    """Fail closed if optional rich is importable in a minimal qexp environment."""
+    if importlib.util.find_spec("rich") is not None:
+        print(
+            "qexp minimal integration environment forbids optional dependency 'rich'; "
+            "run inside the isolated qexp-integration or qexp-shard tox environment.",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+
+
 def _parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check-minimal-env", action="store_true")
     parser.add_argument("--budget-seconds", type=float, default=DEFAULT_BUDGET_SECONDS)
     parser.add_argument("--hard-timeout-seconds", type=float, default=DEFAULT_HARD_TIMEOUT_SECONDS)
     parser.add_argument("--report-dir", type=Path, default=None)
@@ -218,11 +231,18 @@ def _run_phase(
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = _parse_args(sys.argv[1:] if argv is None else argv)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    args = _parse_args(raw_argv)
+    if args.check_minimal_env:
+        if raw_argv != ["--check-minimal-env"]:
+            raise SystemExit("--check-minimal-env must be invoked alone without other arguments")
+        ensure_minimal_qexp_environment()
+        return 0
     if not math.isfinite(args.budget_seconds) or args.budget_seconds <= 0:
         raise SystemExit("--budget-seconds must be finite and positive")
     if not math.isfinite(args.hard_timeout_seconds) or args.hard_timeout_seconds <= args.budget_seconds:
         raise SystemExit("--hard-timeout-seconds must be greater than --budget-seconds")
+    ensure_minimal_qexp_environment()
     report_dir = _report_dir(args.report_dir)
     started = time.monotonic()
     hard_deadline = started + args.hard_timeout_seconds

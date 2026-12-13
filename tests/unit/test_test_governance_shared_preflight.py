@@ -53,3 +53,31 @@ def test_lane_governance_rejects_shared_manifest_without_lifecycle_gate(tmp_path
     )
 
     assert check_test_lanes(tmp_path) == ["preflight must run the representative qexp lifecycle gate"]
+
+
+def test_lane_governance_accepts_minimal_env_precheck_in_qexp_integration_lane(tmp_path: Path) -> None:
+    _write_repository(
+        tmp_path,
+        """COMMANDS = (
+    ("python", "-m", "pytest", "tests/unit", "-q"),
+    ("python", "-m", "pytest", "tests/integration", "-q"),
+    ("python", "-m", "pytest", "--lifecycle-gate=representative", "tests/integration/qexp/test_agent_lifecycle_independence.py", "-q"),
+)
+""",
+    )
+    _write(
+        tmp_path / "tox.ini",
+        """[testenv:preflight]
+commands = python scripts/ci/run_preflight.py
+
+[testenv:qexp-lifecycle-parallel]
+commands = pytest --lifecycle-gate=full tests/integration/qexp/test_agent_lifecycle_independence.py -n 4 --dist load
+
+[testenv:qexp-integration]
+commands =
+    python scripts/qexp_integration_gate.py --check-minimal-env
+    python scripts/qexp_integration_gate.py --budget-seconds 600 {posargs}
+""",
+    )
+
+    assert check_test_lanes(tmp_path) == []

@@ -55,6 +55,7 @@ def test_gate_runs_both_phases_and_writes_distinct_reports(tmp_path: Path, monke
         _write_phase_evidence(report_dir, name)
         return _phase(name)
 
+    monkeypatch.setattr(qexp_integration_gate, "ensure_minimal_qexp_environment", lambda: None)
     monkeypatch.setattr(qexp_integration_gate, "_run_phase", run_phase)
 
     assert qexp_integration_gate.main(["--report-dir", str(tmp_path), "--durations=10"]) == 0
@@ -73,6 +74,7 @@ def test_gate_runs_both_phases_and_writes_distinct_reports(tmp_path: Path, monke
 
 def test_gate_preserves_failed_phase_even_when_later_phase_passes(tmp_path: Path, monkeypatch) -> None:
     results = iter((_phase("ordinary", "failed"), _phase("lifecycle")))
+    monkeypatch.setattr(qexp_integration_gate, "ensure_minimal_qexp_environment", lambda: None)
     monkeypatch.setattr(qexp_integration_gate, "_run_phase", lambda *_args: next(results))
 
     assert qexp_integration_gate.main(["--report-dir", str(tmp_path)]) == 1
@@ -94,6 +96,7 @@ def test_gate_prints_bounded_failed_phase_log_tails(tmp_path: Path, monkeypatch,
             (tmp_path / "ordinary-stderr.log").write_text("traceback\n", encoding="utf-8")
         return next(results)
 
+    monkeypatch.setattr(qexp_integration_gate, "ensure_minimal_qexp_environment", lambda: None)
     monkeypatch.setattr(qexp_integration_gate, "_run_phase", run_phase)
 
     assert qexp_integration_gate.main(["--report-dir", str(tmp_path)]) == 1
@@ -114,6 +117,7 @@ def test_gate_completes_both_phases_before_rejecting_soft_budget(tmp_path: Path,
         _write_phase_evidence(tmp_path, name)
         return _phase(name)
 
+    monkeypatch.setattr(qexp_integration_gate, "ensure_minimal_qexp_environment", lambda: None)
     monkeypatch.setattr(qexp_integration_gate, "_run_phase", run_phase)
 
     assert qexp_integration_gate.main(["--budget-seconds", "1", "--report-dir", str(tmp_path)]) == 1
@@ -126,6 +130,7 @@ def test_gate_completes_both_phases_before_rejecting_soft_budget(tmp_path: Path,
 
 def test_gate_stops_after_hard_timeout(tmp_path: Path, monkeypatch) -> None:
     results = iter((_phase("ordinary", "hard_timeout"), _phase("lifecycle")))
+    monkeypatch.setattr(qexp_integration_gate, "ensure_minimal_qexp_environment", lambda: None)
     monkeypatch.setattr(qexp_integration_gate, "_run_phase", lambda *_args: next(results))
 
     assert qexp_integration_gate.main(["--report-dir", str(tmp_path)]) == 1
@@ -146,6 +151,67 @@ def test_gate_stops_after_hard_timeout(tmp_path: Path, monkeypatch) -> None:
 def test_gate_rejects_invalid_time_limits(arguments: list[str], message: str) -> None:
     with pytest.raises(SystemExit, match=message):
         qexp_integration_gate.main(arguments)
+
+
+def test_ensure_minimal_qexp_environment_succeeds_when_rich_is_absent(monkeypatch) -> None:
+    monkeypatch.setattr(qexp_integration_gate.importlib.util, "find_spec", lambda name: None)
+
+    assert qexp_integration_gate.ensure_minimal_qexp_environment() is None
+
+
+def test_ensure_minimal_qexp_environment_fails_closed_when_rich_is_importable(monkeypatch, capsys) -> None:
+    monkeypatch.setattr(
+        qexp_integration_gate.importlib.util,
+        "find_spec",
+        lambda name: object() if name == "rich" else None,
+    )
+
+    with pytest.raises(SystemExit) as exc_info:
+        qexp_integration_gate.ensure_minimal_qexp_environment()
+
+    assert exc_info.value.code == 1
+    assert "rich" in capsys.readouterr().err
+
+
+def test_gate_main_fails_closed_before_creating_reports_when_rich_is_importable(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    report_dir = tmp_path / "reports"
+    monkeypatch.setattr(
+        qexp_integration_gate.importlib.util,
+        "find_spec",
+        lambda name: object() if name == "rich" else None,
+    )
+    monkeypatch.setattr(
+        qexp_integration_gate,
+        "_run_phase",
+        lambda *_args: pytest.fail("phases must not start when rich is importable"),
+    )
+
+    with pytest.raises(SystemExit) as exc_info:
+        qexp_integration_gate.main(["--report-dir", str(report_dir)])
+
+    assert exc_info.value.code == 1
+    assert "rich" in capsys.readouterr().err
+    assert not report_dir.exists()
+
+
+def test_gate_check_minimal_env_validates_without_running_phases_and_rejects_extra_args(monkeypatch) -> None:
+    monkeypatch.setattr(qexp_integration_gate.importlib.util, "find_spec", lambda name: None)
+    monkeypatch.setattr(
+        qexp_integration_gate,
+        "_run_phase",
+        lambda *_args: pytest.fail("phases must not run during --check-minimal-env"),
+    )
+
+    assert qexp_integration_gate.main(["--check-minimal-env"]) == 0
+
+    for invalid_argv in (
+        ["--check-minimal-env", "-k", "li01"],
+        ["--budget-seconds", "600", "--check-minimal-env"],
+    ):
+        with pytest.raises(SystemExit, match="must be invoked alone without other arguments"):
+            qexp_integration_gate.main(invalid_argv)
 
 
 def test_run_phase_rejects_success_without_complete_evidence(tmp_path: Path) -> None:

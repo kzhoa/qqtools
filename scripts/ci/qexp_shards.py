@@ -12,7 +12,13 @@ import time
 from collections import Counter
 from pathlib import Path
 
-from scripts.qexp_integration_gate import _phase_evidence_errors, _print_failure_log_tails, _run_phase, _write_json
+from scripts.qexp_integration_gate import (
+    _phase_evidence_errors,
+    _print_failure_log_tails,
+    _run_phase,
+    _write_json,
+    ensure_minimal_qexp_environment,
+)
 
 PHASE_COUNTS = {"ordinary": 4, "lifecycle": 2}
 LIFECYCLE_PATH = "tests/integration/qexp/test_agent_lifecycle_independence.py"
@@ -31,6 +37,7 @@ def _source_sha() -> str:
 
 
 def run_shard(phase: str, index: int, root: Path, sha: str) -> int:
+    ensure_minimal_qexp_environment()
     count = PHASE_COUNTS[phase]
     if not 0 <= index < count:
         raise ValueError(f"{phase} shard index must be in [0, {count})")

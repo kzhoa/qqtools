@@ -37,16 +37,14 @@ for protected files and credentials.
    With `RELEASE_PARENT_SHA` replaced by the release commit's parent, run:
 
    ```bash
-   python scripts/checks/check_release_commit.py validate \
-     --base-ref RELEASE_PARENT_SHA --head-ref HEAD --actor kzhoa
-   ./scripts/dev preflight
-   python -m tox run -e qexp-integration
+   ./scripts/dev preflight --profile release --release-base RELEASE_PARENT_SHA --release-head HEAD --release-actor kzhoa
    ```
 
-   Use the configured development environment for tox. Record the candidate SHA
-   and successful results. Any subsequent candidate changes invalidate affected
-   evidence. The manual route runs ordinary preflight and complete qexp separately;
-   the standard administrator route combines them in the CI release profile.
+   Record the candidate SHA and successful results. Any subsequent candidate
+   changes invalidate affected evidence. This unified `release preflight`
+   command sequentially runs release-commit validation, source and slow
+   integration checks in `unit`, and the complete `qexp-integration` gate in
+   its isolated minimal environment, matching the CI release profile.
 4. **Publish the validated history with owner credentials.** Re-fetch and check
    that the remote refs have not changed since preparation; if they have, rebuild
    the affected candidate and repeat its gates. Update `main` by fast-forward to
