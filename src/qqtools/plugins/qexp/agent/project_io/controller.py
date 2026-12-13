@@ -720,6 +720,9 @@ class ProjectIOController:
     def prune_machine_snapshot_observations(self, registered: Sequence[ProjectBinding]) -> None:
         self._heartbeat_driver.prune_machine_snapshot_observations(registered)
 
+    def prune_machine_snapshot_progress(self, bindings: Sequence[ProjectBinding]) -> None:
+        self._heartbeat_driver.prune_machine_snapshot_progress(bindings)
+
     def record_scheduler_coverage(self, checkpoint: ProducerCoverageCheckpoint, *, instance_id: str) -> None:
         self._heartbeat_driver.record_scheduler_coverage(checkpoint, instance_id=instance_id)
 

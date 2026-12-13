@@ -100,6 +100,7 @@ class _BindingState:
     lane_revision: int = 0
     next_observation_at: float = 0.0
     observation_due: bool = True
+    snapshot_instance_id: str | None = None
 
 
 class BindingWorkingSet:
@@ -126,6 +127,7 @@ class BindingWorkingSet:
         self._activation_offsets: dict[str, int] = {}
         self._cold_probes = 0
         self._activations = 0
+        self._snapshot_instance_id: str | None = None
 
     def reconcile(self, bindings: Sequence[ProjectBinding], *, revision: int | None = None) -> None:
         """Replace stale generations and make newly observed bindings resident."""
@@ -186,6 +188,8 @@ class BindingWorkingSet:
                     state.next_readiness_check_at = 0.0
                     state.readiness_probe_state = None
                 state.binding = current[identity]
+                if not previous_enabled and state.binding.enabled:
+                    state.snapshot_instance_id = None
                 if state.state == "dormant":
                     self._add_dormant_locked(identity)
                     if not previous_enabled and state.binding.enabled:
@@ -194,6 +198,10 @@ class BindingWorkingSet:
                         self._wake_locked(identity, state, reason="registry_revision_changed", unknown=False)
                 else:
                     self._add_resident_locked(identity)
+                    if not previous_enabled and state.binding.enabled:
+                        self._wake_locked(identity, state, reason="binding_enabled", unknown=state.unknown)
+                    elif revision_advanced and state.binding.enabled:
+                        self._wake_locked(identity, state, reason="registry_revision_changed", unknown=state.unknown)
             self._wake_generations = {
                 identity: generation for identity, generation in self._wake_generations.items() if identity in retained
             }
@@ -245,6 +253,61 @@ class BindingWorkingSet:
         """Return sorted project IDs for enabled bindings currently dormant."""
         with self._lock:
             return sorted({project_id for _, project_id, _ in self._dormant_enabled})
+
+    def begin_snapshot_instance(self, instance_id: str) -> None:
+        """Require a persisted snapshot receipt for this agent instance before dormancy."""
+        if not isinstance(instance_id, str) or not instance_id:
+            raise ValueError("instance_id must be a nonempty string.")
+        with self._lock:
+            if self._snapshot_instance_id == instance_id:
+                return
+            self._snapshot_instance_id = instance_id
+            for identity, state in self._states.items():
+                if state.binding.enabled and state.state == "dormant" and state.snapshot_instance_id != instance_id:
+                    self._wake_locked(identity, state, reason="snapshot_observation_missing", unknown=False)
+
+    def record_snapshot_published(
+        self,
+        *,
+        runtime_id: str,
+        project_id: str,
+        registration_generation: str | None,
+        instance_id: str,
+    ) -> None:
+        """Record a durably committed local snapshot receipt for the exact current binding."""
+        if not isinstance(instance_id, str) or not instance_id:
+            return
+        with self._lock:
+            if self._snapshot_instance_id is not None and instance_id != self._snapshot_instance_id:
+                return
+            state = self._states.get((runtime_id, project_id, registration_generation))
+            if state is None or not state.binding.enabled:
+                return
+            state.snapshot_instance_id = instance_id
+            if state.state == "resident" and self._all_lanes_acknowledged(state) and state.consumer_registered:
+                state.observation_due = True
+
+    def snapshot_required_bindings(self) -> list[ProjectBinding]:
+        """Return enabled resident bindings plus any enabled dormant binding missing a current snapshot receipt."""
+        with self._lock:
+            bindings = [
+                state.binding
+                for identity in self._resident_members
+                if (state := self._states.get(identity)) is not None
+                and state.state == "resident"
+                and state.binding.enabled
+            ]
+            if self._snapshot_instance_id is None:
+                return bindings
+            seen = {self._identity(binding) for binding in bindings}
+            for identity, state in self._states.items():
+                if (
+                    identity not in seen
+                    and state.binding.enabled
+                    and state.snapshot_instance_id != self._snapshot_instance_id
+                ):
+                    bindings.append(state.binding)
+            return bindings
 
     @property
     def process_fence(self) -> str:
@@ -506,7 +569,11 @@ class BindingWorkingSet:
                 state.updated_at = utc_now()
                 all_acknowledged = self._all_lanes_acknowledged(state)
                 if all_acknowledged and checkpoint is None and state.consumer_registered:
-                    self._enter_dormant_locked(identity, state)
+                    if self._snapshot_satisfied_locked(state):
+                        self._enter_dormant_locked(identity, state)
+                    else:
+                        state.reason = "snapshot_observation_pending"
+                        self._persist_locked(identity, state)
                 else:
                     self._persist_locked(identity, state)
 
@@ -624,15 +691,22 @@ class BindingWorkingSet:
                 if is_exact:
                     state.acknowledgement_intent = None
                     state.replay_proposal = None
-                if (
+                ready_for_dormancy = (
                     is_exact
                     and intent.require_current
                     and state.checkpoint == intent.checkpoint == (intent.epoch, intent.sequence)
                     and self._wake_generations.get(identity, 0) == intent.wake_generation
                     and state.lane_revision == intent.lane_revision
                     and self._all_lanes_acknowledged(state)
-                ):
+                )
+                if ready_for_dormancy and self._snapshot_satisfied_locked(state):
                     self._enter_dormant_locked(identity, state)
+                elif ready_for_dormancy:
+                    state.observation_due = False
+                    state.next_observation_at = _monotonic() + _OBSERVATION_INTERVAL_SECONDS
+                    state.reason = "snapshot_observation_pending"
+                    state.updated_at = utc_now()
+                    self._persist_locked(identity, state)
                 else:
                     state.observation_due = True
                     state.reason = "activation_replay_pending"
@@ -1046,6 +1120,11 @@ class BindingWorkingSet:
             and type(value.get("sequence")) is int
             and value["sequence"] >= 1
         )
+
+    def _snapshot_satisfied_locked(self, state: _BindingState) -> bool:
+        if self._snapshot_instance_id is None or not state.binding.enabled:
+            return True
+        return state.snapshot_instance_id == self._snapshot_instance_id
 
     @staticmethod
     def _all_lanes_acknowledged(state: _BindingState) -> bool:

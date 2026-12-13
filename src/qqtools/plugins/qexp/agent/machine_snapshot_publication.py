@@ -375,6 +375,18 @@ class MachineSnapshotPublication:
             if binding.runtime_instance_id is not None and binding.registration_generation is not None
         )
 
+    def prune_machine_snapshot_progress(self, bindings: Sequence[ProjectBinding]) -> None:
+        """Drop progress entries for bindings excluded from the current snapshot intent."""
+        self.health.prune_progress_owners(
+            {
+                (binding.runtime_instance_id, binding.project_id, binding.registration_generation)
+                for binding in bindings
+                if binding.enabled
+                and binding.runtime_instance_id is not None
+                and binding.registration_generation is not None
+            }
+        )
+
     def record_scheduler_coverage(self, checkpoint: ProducerCoverageCheckpoint, *, instance_id: str) -> None:
         """Persist a bounded, rotating slice of covered Project snapshot receipts."""
         bindings = sorted(checkpoint.observed_at_by_binding)
@@ -438,3 +450,11 @@ class MachineSnapshotPublication:
             return
         if committed is not None:
             self.health.record_snapshot_evidence(identity, snapshot_at, accepted_at)
+            record_published = getattr(self.runtime.working_set, "record_snapshot_published", None)
+            if callable(record_published):
+                record_published(
+                    runtime_id=identity.runtime_id,
+                    project_id=identity.project_id,
+                    registration_generation=identity.registration_generation,
+                    instance_id=instance_id,
+                )

@@ -666,10 +666,16 @@ class _MachineControlPlane:
             self._publish_authority_diagnostics()
 
     def _publish_project_heartbeats(self) -> str:
+        begin_snapshot = getattr(self._runtime.working_set, "begin_snapshot_instance", None)
+        if callable(begin_snapshot):
+            begin_snapshot(self._instance_id)
         try:
             bindings = self._supervised_bindings()
         except (OSError, RuntimeError, ValueError):
             return "registry_unavailable"
+        snapshot_required = getattr(self._runtime.working_set, "snapshot_required_bindings", None)
+        if callable(snapshot_required):
+            bindings = list(snapshot_required())
         registry_revision = self._registry_revision
         if registry_revision is None:
             return "registry_unavailable"

@@ -1440,3 +1440,103 @@ def test_f2_single_read_expired_receipt_and_doctor_roster_reuse(runtime, tmp_pat
         )
         doc = json.loads(_run(runtime, capsys, "doctor", "-p", str(proj), "--json", code=0))
     assert doc["kind"] == "project_doctor" and doc["status"] == "healthy"
+
+
+def test_dormant_transition_waits_for_initial_snapshot_receipt_across_delayed_publication(
+    runtime, tmp_path, monkeypatch, capsys
+):
+    from qqtools.plugins.qexp.agent import dispatch_loop, machine_snapshot_publication
+    from qqtools.plugins.qexp.agent.control_plane import _MachineControlPlane
+    from qqtools.plugins.qexp.agent.project_io.controller import ProjectIOController
+    from qqtools.plugins.qexp.agent.project_io.executor import ProjectIOExecutor
+    from qqtools.plugins.qexp.agent.working_set import SERVICE_LANES
+
+    p_alpha, p_beta, p_old = tmp_path / "alpha", tmp_path / "beta", tmp_path / "old experiment"
+    for proj in (p_alpha, p_beta, p_old):
+        initialize_project(proj)
+    register_projects(runtime, [p_alpha, p_beta, p_old])
+    _seed_running_agent(runtime, projects=[p_alpha, p_beta, p_old], instance_id="inst-delayed")
+    for proj_path in (p_alpha, p_beta, p_old):
+        binding = next(b for b in runtime.load_registry()[1] if b.shared_root == proj_path / ".qexp")
+        (runtime.project_paths(binding.project_id)["root"] / "snapshot-observation.json").unlink()
+
+    alpha_binding = next(b for b in runtime.load_registry()[1] if b.shared_root == p_alpha / ".qexp")
+    executor = ProjectIOExecutor(runtime)
+    executor.begin_epoch()
+    runtime.project_io_executor = executor
+    controller = ProjectIOController(runtime, executor)
+    runtime.project_io_controller = controller
+    plane = _MachineControlPlane(
+        runtime,
+        instance_id="inst-delayed",
+        loop_interval=1.0,
+        started_at="2026-12-13T00:00:00Z",
+        available_gpus=[0],
+    )
+
+    real_record = machine_snapshot_publication.MachineSnapshotPublication._record_snapshot_observation
+    hold_alpha = True
+
+    def gated_record(self, identity, instance_id, snapshot_at, heartbeat_interval):
+        if hold_alpha and identity.project_id == alpha_binding.project_id:
+            return
+        return real_record(self, identity, instance_id, snapshot_at, heartbeat_interval)
+
+    monkeypatch.setattr(
+        machine_snapshot_publication.MachineSnapshotPublication,
+        "_record_snapshot_observation",
+        gated_record,
+    )
+    try:
+        revision, bindings = runtime.load_registry_snapshot()
+        runtime.working_set.reconcile(bindings, revision=revision)
+        plane._publish_project_heartbeats()
+
+        # Drive until validation, activation registration, and initial beta/old snapshots settle.
+        deadline = time.monotonic() + 20.0
+        beta_old_ids = {b.project_id for b in bindings if b.project_id != alpha_binding.project_id}
+        acked = set()
+        while time.monotonic() < deadline:
+            dispatch_loop.dispatch_machine_cycle_locked(
+                runtime, available_gpus=[0], instance_id="inst-delayed", heartbeat_interval_seconds=1.0
+            )
+            for b in bindings:
+                state = runtime.working_set._states[runtime.working_set._identity(b)]
+                if state.activation_observed and b.project_id not in acked:
+                    for lane in SERVICE_LANES:
+                        turn = runtime.working_set.begin_turn(b, lane)
+                        runtime.working_set.acknowledge(turn, quiescent=True)
+                    acked.add(b.project_id)
+            if beta_old_ids.issubset(set(runtime.working_set.dormant_enabled_project_ids())):
+                break
+            plane._publish_project_heartbeats()
+            time.sleep(0.02)
+
+        assert beta_old_ids == set(runtime.working_set.dormant_enabled_project_ids())
+        assert [b.project_id for b in runtime.working_set.resident_bindings()] == [alpha_binding.project_id]
+
+        # Refresh heartbeats while alpha still lacks its receipt: alpha stays in intent.
+        plane._publish_project_heartbeats()
+        intent = runtime.machine_snapshot_intent()
+        assert intent is not None
+        assert [b.project_id for b in intent.bindings] == [alpha_binding.project_id]
+
+        # Release alpha receipt persistence and advance until all 3 projects are ready & dormant.
+        hold_alpha = False
+        controller._heartbeat_driver.snapshots.health._last_publication.clear()
+        deadline = time.monotonic() + 20.0
+        while time.monotonic() < deadline:
+            plane._publish_project_heartbeats()
+            dispatch_loop.dispatch_machine_cycle_locked(
+                runtime, available_gpus=[0], instance_id="inst-delayed", heartbeat_interval_seconds=1.0
+            )
+            if len(runtime.working_set.dormant_enabled_project_ids()) == 3:
+                break
+            time.sleep(0.02)
+
+        assert len(runtime.working_set.dormant_enabled_project_ids()) == 3
+        report = json.loads(_run(runtime, capsys, "status", "--json", code=0))
+        assert report["intake"] == "ready"
+        assert all(p["intake"] == "ready" and p["observation_error"] is None for p in report["projects"])
+    finally:
+        executor.shutdown()

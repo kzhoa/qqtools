@@ -270,6 +270,9 @@ def _advance_machine_snapshot_publications(
                 and intent.bindings
                 and not any(controller.is_binding_validated(binding, revision) for binding in intent.bindings)
             ):
+                prune_progress = getattr(controller, "prune_machine_snapshot_progress", None)
+                if callable(prune_progress):
+                    prune_progress(intent.bindings)
                 return
         else:
             intent = runtime.machine_snapshot_intent(validated_project_ids=tuple(validated_project_ids))

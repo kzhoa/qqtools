@@ -116,6 +116,19 @@ class SnapshotPublicationHealth:
             identity: state for identity, state in self._last_publication.items() if identity in current_identities
         }
 
+    def prune_progress_owners(self, active_owners: Collection[tuple[str, str, str]]) -> None:
+        """Prune publication progress for bindings no longer scheduled to publish."""
+        self._progress = {
+            key: entry
+            for key, entry in self._progress.items()
+            if key[1] == self._instance_id and key[0].request_owner in active_owners
+        }
+        self._last_publication = {
+            identity: state
+            for identity, state in self._last_publication.items()
+            if identity.request_owner in active_owners
+        }
+
     def prune_observations(self, registered_owners: Iterable[tuple[str, str, str]]) -> None:
         """Retire freshness evidence only when the generation leaves the full registry."""
         if self._observations:

@@ -652,3 +652,264 @@ def test_working_set_reconcile_wakes_enabled_dormant_binding_on_registry_revisio
     working_set.reconcile([enabled_binding, disabled_binding], revision=2)
     assert [b.project_id for b in working_set.resident_bindings()] == ["project-a"]
     assert working_set.dormant_enabled_project_ids() == []
+
+
+def test_enabled_binding_stays_resident_until_snapshot_receipt_persists_and_survives_heartbeat_refresh(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    from qqtools.plugins.qexp.agent import machine_snapshot_publication
+    from qqtools.plugins.qexp.agent.control_plane import _MachineControlPlane
+    from qqtools.plugins.qexp.agent.setup import initialize_machine
+    from qqtools.plugins.qexp.agent.working_set import SERVICE_LANES, ActivationObservationIntent
+
+    runtime = MachineRuntime(tmp_path / "machine")
+    initialize_machine(runtime, "gpu-1")
+    bindings = [
+        ProjectBinding(
+            f"project-{name}",
+            tmp_path / f"proj-{name}" / ".qexp",
+            "gpu-1",
+            registration_generation=f"gen-{name}",
+            runtime_instance_id=runtime.instance_id,
+            runtime_root=str(runtime.root),
+        )
+        for name in ("alpha", "beta", "old")
+    ]
+    monkeypatch.setattr(runtime, "load_registry_snapshot", lambda: (1, tuple(bindings)))
+    working_set = runtime.working_set
+    working_set.reconcile(bindings, revision=1)
+    plane = _MachineControlPlane(
+        runtime,
+        instance_id="agent-1",
+        loop_interval=1.0,
+        started_at="2026-12-13T00:00:00Z",
+        available_gpus=[0],
+    )
+    assert plane._publish_project_heartbeats() == "queued"
+    initial_intent = runtime.machine_snapshot_intent()
+    assert initial_intent is not None
+    assert {b.project_id for b in initial_intent.bindings} == {"project-alpha", "project-beta", "project-old"}
+
+    # Register all consumers, observe empty checkpoints, and acknowledge every lane.
+    working_set.apply_activation_registrations(
+        bindings,
+        {b.project_id: {"outcome": "registered", "acknowledgement": None} for b in bindings},
+    )
+    obs_intents = [ActivationObservationIntent(b, None, 0, None) for b in bindings]
+    working_set.apply_activation_observations(
+        obs_intents,
+        {b.project_id: {"outcome": "observed", "checkpoint": None, "replay": None} for b in bindings},
+    )
+    for binding in bindings:
+        for lane in SERVICE_LANES:
+            turn = working_set.begin_turn(binding, lane)
+            assert not working_set.acknowledge(turn, quiescent=True)
+
+    # Only beta and old persist a valid local snapshot receipt; alpha's write fails first.
+    now_monotonic = [100.0]
+    pub = machine_snapshot_publication.MachineSnapshotPublication(
+        runtime,
+        SimpleNamespace(
+            record_snapshot_evidence=lambda *_args, **_kwargs: None,
+        ),
+        lambda: now_monotonic[0],
+    )
+    real_replace = machine_snapshot_publication.atomic_replace
+
+    def fail_alpha_receipt(path: Path, value: object):
+        if path.parent.name == "project-alpha" and path.name == "snapshot-observation.json":
+            raise OSError("receipt write failed")
+        return real_replace(path, value)
+
+    monkeypatch.setattr(machine_snapshot_publication, "atomic_replace", fail_alpha_receipt)
+    for binding in bindings:
+        ident = SimpleNamespace(
+            runtime_id=runtime.instance_id,
+            project_id=binding.project_id,
+            registration_generation=binding.registration_generation,
+        )
+        pub._record_snapshot_observation(ident, "agent-1", "2026-12-13T00:00:01Z", 1.0)
+
+    # Final empty-checkpoint confirmation runs: beta & old enter dormant, alpha stays resident.
+    working_set.apply_activation_observations(
+        obs_intents,
+        {b.project_id: {"outcome": "observed", "checkpoint": None, "replay": None} for b in bindings},
+    )
+    assert working_set.dormant_enabled_project_ids() == ["project-beta", "project-old"]
+    assert [b.project_id for b in working_set.resident_bindings()] == ["project-alpha"]
+
+    # Refreshing heartbeat intent must still retain alpha.
+    plane._publish_project_heartbeats()
+    refreshed_intent = runtime.machine_snapshot_intent()
+    assert refreshed_intent is not None
+    assert [b.project_id for b in refreshed_intent.bindings] == ["project-alpha"]
+
+    # Once alpha's receipt write succeeds, alpha transitions cleanly to dormant.
+    monkeypatch.setattr(machine_snapshot_publication, "atomic_replace", real_replace)
+    alpha_ident = SimpleNamespace(
+        runtime_id=runtime.instance_id,
+        project_id="project-alpha",
+        registration_generation="gen-alpha",
+    )
+    pub._record_snapshot_observation(alpha_ident, "agent-1", "2026-12-13T00:00:02Z", 1.0)
+    due = working_set.select_activation_observations(limit=16)
+    assert [item.binding.project_id for item in due] == ["project-alpha"]
+    working_set.apply_activation_observations(
+        due,
+        {"project-alpha": {"outcome": "observed", "checkpoint": None, "replay": None}},
+    )
+    assert working_set.dormant_enabled_project_ids() == ["project-alpha", "project-beta", "project-old"]
+    assert working_set.resident_bindings() == []
+
+    # A new agent instance invalidates old snapshot receipts and wakes dormant bindings.
+    working_set.begin_snapshot_instance("agent-2")
+    assert {b.project_id for b in working_set.resident_bindings()} == {"project-alpha", "project-beta", "project-old"}
+    assert working_set.dormant_enabled_project_ids() == []
+
+
+def test_snapshot_required_bindings_excludes_disabled_and_dormant_progress_prunes_while_waiting_validation(
+    tmp_path: Path,
+) -> None:
+    from dataclasses import replace
+
+    from qqtools.plugins.qexp.agent.machine_snapshot_publication import MachineSnapshotPublication
+    from qqtools.plugins.qexp.agent.machine_snapshot_publication_health import SnapshotPublicationHealth
+    from qqtools.plugins.qexp.agent.project_io.protocol import ValidationIdentity
+    from qqtools.plugins.qexp.agent.setup import initialize_machine
+
+    runtime = MachineRuntime(tmp_path / "machine")
+    initialize_machine(runtime, "gpu-1")
+    alpha = ProjectBinding(
+        "project-alpha",
+        tmp_path / "alpha" / ".qexp",
+        "gpu-1",
+        registration_generation="gen-alpha",
+        runtime_instance_id=runtime.instance_id,
+        runtime_root=str(runtime.root),
+    )
+    beta = ProjectBinding(
+        "project-beta",
+        tmp_path / "beta" / ".qexp",
+        "gpu-1",
+        registration_generation="gen-beta",
+        runtime_instance_id=runtime.instance_id,
+        runtime_root=str(runtime.root),
+    )
+    disabled_old = replace(
+        ProjectBinding(
+            "project-old",
+            tmp_path / "old" / ".qexp",
+            "gpu-1",
+            registration_generation="gen-old",
+            runtime_instance_id=runtime.instance_id,
+            runtime_root=str(runtime.root),
+        ),
+        enabled=False,
+    )
+
+    working_set = runtime.working_set
+    working_set.begin_snapshot_instance("agent-1")
+    working_set.reconcile([alpha, beta, disabled_old], revision=4)
+    assert [b.project_id for b in working_set.snapshot_required_bindings()] == ["project-alpha", "project-beta"]
+
+    now = [100.0]
+    health = SnapshotPublicationHealth(
+        monotonic=lambda: now[0],
+        utc_clock=lambda: "2026-12-13T00:00:00Z",
+        max_retry_seconds=60.0,
+    )
+    health.reset_instance("agent-1")
+    pub = MachineSnapshotPublication(runtime, health, lambda: now[0])
+    beta_identity = ValidationIdentity(
+        runtime.instance_id,
+        "epoch-1",
+        beta.project_id,
+        str(beta.shared_root),
+        beta.machine_name,
+        beta.registration_generation or "",
+        str(beta.runtime_root),
+        4,
+    )
+    assert health.report_request(beta_identity, "agent-1", 1.0, "req-beta", stage="consumed")
+    assert health.report_request(beta_identity, "agent-1", 1.0, "req-beta", stage="published")
+    assert len(health.view()["items"]) == 1
+
+    # Alpha is in intent.bindings and unvalidated while beta is already dormant and omitted.
+    runtime.publish_machine_snapshot_intent(
+        bindings=(alpha,),
+        registry_revision=4,
+        instance_id="agent-1",
+        pid=123,
+        visible_gpu_ids=[0],
+        reservations=[],
+        heartbeat_interval_seconds=1.0,
+        started_at="2026-12-13T00:00:00Z",
+        gpu_policy={"mode": "auto"},
+    )
+    advance_calls: list[object] = []
+    controller = SimpleNamespace(
+        prune_machine_snapshot_observations=lambda _registered: None,
+        prune_machine_snapshot_progress=pub.prune_machine_snapshot_progress,
+        is_binding_validated=lambda _candidate, _rev: False,
+        advance_machine_snapshot_publications=lambda *args, **kwargs: advance_calls.append((args, kwargs)),
+    )
+    dispatch_loop._advance_machine_snapshot_publications(
+        runtime,
+        controller,
+        (),
+        registry_snapshot=(4, [alpha, beta, disabled_old]),
+    )
+    assert advance_calls == []
+    now[0] = 110.0
+    assert health.view()["items"] == []
+
+
+def test_resident_enabled_binding_invalidates_prior_lane_acks_on_registry_revision_advance(tmp_path: Path) -> None:
+    from qqtools.plugins.qexp.agent.setup import initialize_machine
+    from qqtools.plugins.qexp.agent.working_set import SERVICE_LANES, ActivationObservationIntent
+
+    runtime = MachineRuntime(tmp_path / "machine")
+    initialize_machine(runtime, "gpu-1")
+    alpha = ProjectBinding(
+        "project-alpha",
+        tmp_path / "alpha" / ".qexp",
+        "gpu-1",
+        registration_generation="gen-alpha",
+        runtime_instance_id=runtime.instance_id,
+        runtime_root=str(runtime.root),
+    )
+    old = ProjectBinding(
+        "project-old",
+        tmp_path / "old" / ".qexp",
+        "gpu-1",
+        registration_generation="gen-old",
+        runtime_instance_id=runtime.instance_id,
+        runtime_root=str(runtime.root),
+    )
+
+    working_set = runtime.working_set
+    working_set.reconcile([alpha, old], revision=3)
+    working_set.apply_activation_registrations(
+        [alpha, old],
+        {"project-alpha": {"outcome": "registered", "acknowledgement": None}},
+    )
+    working_set.apply_activation_observations(
+        [ActivationObservationIntent(alpha, None, 0, None)],
+        {"project-alpha": {"outcome": "observed", "checkpoint": None, "replay": None}},
+    )
+    turns = [working_set.begin_turn(alpha, lane) for lane in SERVICE_LANES]
+    for turn in turns:
+        assert not working_set.acknowledge(turn, quiescent=True)
+
+    # Registry revision advances while alpha is still resident; prior turns/acks must be invalidated.
+    working_set.reconcile([alpha], revision=4)
+    assert [b.project_id for b in working_set.resident_bindings()] == ["project-alpha"]
+    working_set.apply_activation_observations(
+        [ActivationObservationIntent(alpha, None, 0, None)],
+        {"project-alpha": {"outcome": "observed", "checkpoint": None, "replay": None}},
+    )
+    assert working_set.dormant_enabled_project_ids() == []
+    assert [b.project_id for b in working_set.resident_bindings()] == ["project-alpha"]
+    # Prior-revision turn can no longer acknowledge after the revision advance.
+    assert not working_set.acknowledge(turns[0], quiescent=True)

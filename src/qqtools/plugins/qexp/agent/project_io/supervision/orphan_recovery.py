@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
@@ -42,6 +43,7 @@ class OrphanRecovery:
         self._scans: dict[tuple[str, ...], EvidenceScan] = {}
         self._scan_complete: set[tuple[str, ...]] = set()
         self._entries: dict[str, Mapping[str, Any]] = {}
+        self._dead_replay_misses: OrderedDict[tuple[tuple[str, ...], tuple[str, ...]], None] = OrderedDict()
         self._binding_offset = 0
 
     def has_pending(self, signature: tuple[str, ...]) -> bool:
@@ -55,6 +57,7 @@ class OrphanRecovery:
         self._scans.clear()
         self._scan_complete.clear()
         self._entries.clear()
+        self._dead_replay_misses.clear()
         self._binding_offset = 0
 
     @staticmethod
@@ -121,6 +124,45 @@ class OrphanRecovery:
             return False
         token = evidence.get("recovered_fencing_token")
         return type(token) is int and token > entry["parameters"]["fencing_token"]
+
+    def _completed_recovery_replay_flag(
+        self,
+        binding: ProjectBinding,
+        registry_revision: int,
+        entry: Mapping[str, Any],
+    ) -> bool | None:
+        """Preserve the replay flag of an already-completed shared recovery so local effects still apply."""
+        try:
+            unresolved = self._controller.executor.unresolved_requests()
+        except _SOURCE_ERRORS:
+            return None
+        stable = self._stable_binding_signature(binding)
+        for request in unresolved:
+            if (
+                request.operation_kind != "authority_orphan_recovery"
+                or request.project_id != binding.project_id
+                or request.registry_revision != registry_revision
+                or request.registration_generation != binding.registration_generation
+                or request.canonical_shared_root != str(binding.shared_root)
+            ):
+                continue
+            params = request.parameters
+            if (
+                params.get("machine_name") != binding.machine_name
+                or tuple(params.get("binding_signature") or ()) != stable
+                or any(params.get(field) != entry["parameters"].get(field) for field in entry["parameters"])
+            ):
+                continue
+            result = self._controller.executor.load_result(request.request_id)
+            if (
+                result is not None
+                and result.request == request
+                and result.status == "completed"
+                and isinstance(result.evidence, Mapping)
+                and result.evidence.get("outcome") in {"recovered", "already_recovered"}
+            ):
+                return bool(params.get("replay_only"))
+        return None
 
     def _apply_local_effects(
         self,
@@ -253,6 +295,11 @@ class OrphanRecovery:
                     )
                     if entry is None or entry["process"].get("authority_state") in {"healthy", "local_safe"}:
                         continue
+                    miss_key = (signature, entry["intent_signature"])
+                    if miss_key in self._dead_replay_misses:
+                        if read_isolated_authority_manifest(self._runtime, binding, entry["path"], signature) is None:
+                            continue
+                        self._dead_replay_misses.pop(miss_key, None)
                     if len(self._entries) >= _MAX_ENTRIES:
                         continue
                 reservation_id = entry["parameters"].get("reservation_id")
@@ -277,6 +324,15 @@ class OrphanRecovery:
             except _SOURCE_ERRORS:
                 continue
             entries[binding.project_id] = entry
+            completed_replay_flag = self._completed_recovery_replay_flag(binding, registry_revision, entry)
+            replay_only = (
+                completed_replay_flag
+                if completed_replay_flag is not None
+                else (
+                    reservation_record[0] == "released"
+                    or read_isolated_authority_manifest(self._runtime, binding, entry["path"], signature) is None
+                )
+            )
             attempts[binding.project_id] = {
                 **entry["parameters"],
                 "binding_signature": self._stable_binding_signature(binding),
@@ -284,8 +340,7 @@ class OrphanRecovery:
                 # A process may exit after shared recovery commits but before
                 # local application. Replay that exact marker, never create
                 # fresh live authority from a dead manifest.
-                "replay_only": reservation_record[0] == "released"
-                or read_isolated_authority_manifest(self._runtime, binding, entry["path"], signature) is None,
+                "replay_only": replay_only,
             }
             request_bindings.append(binding)
         if not attempts:
@@ -306,6 +361,19 @@ class OrphanRecovery:
                 if self._apply_local_effects(binding, entry, evidence):
                     self._entries.pop(binding.project_id, None)
             elif isinstance(evidence, Mapping) and evidence.get("outcome") == "stale":
+                if (
+                    attempts[binding.project_id]["replay_only"]
+                    and evidence.get("reason") == "recovery_target_mismatch"
+                    and read_isolated_authority_manifest(
+                        self._runtime, binding, entry["path"], entry["binding_signature"]
+                    )
+                    is None
+                ):
+                    miss_key = (entry["binding_signature"], entry["intent_signature"])
+                    self._dead_replay_misses[miss_key] = None
+                    self._dead_replay_misses.move_to_end(miss_key)
+                    while len(self._dead_replay_misses) > _MAX_ENTRIES:
+                        self._dead_replay_misses.popitem(last=False)
                 self._entries.pop(binding.project_id, None)
         for signature, scan in tuple(self._scans.items()):
             if signature in self._scan_complete and not self.has_pending(signature):
