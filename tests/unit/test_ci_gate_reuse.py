@@ -16,7 +16,7 @@ def run_fixture(**updates):
         "head_sha": "candidate",
         "head_branch": "dev",
         "event": "push",
-        "path": ".github/workflows/dev-preflight.yml",
+        "path": ".github/workflows/preflight.yml",
         "actor": {"login": "kzhoa"},
         "triggering_actor": {"login": "kzhoa"},
         "created_at": "2026-09-17T23:00:00Z",
@@ -36,6 +36,7 @@ def run_fixture(**updates):
         {"head_branch": "main"},
         {"event": "pull_request"},
         {"path": ".github/workflows/publish.yml"},
+        {"path": ".github/workflows/dev-preflight.yml"},
         {"actor": {"login": "other"}},
         {"triggering_actor": {"login": "other"}},
         {"triggering_actor": {}},
@@ -97,6 +98,141 @@ def test_waits_for_running_gate(monkeypatch):
         [run, {"jobs": []}, run_fixture(), {"jobs": [{"name": name, "status": "completed", "conclusion": "success"}]}],
     )
     assert reuse_gate.find_evidence("feature-preflight").endswith("/10/attempts/1")
+
+
+def test_waits_when_gate_job_passed_until_workflow_run_completes_successfully(monkeypatch):
+    in_progress = run_fixture(status="in_progress", conclusion=None)
+    completed = run_fixture(status="completed", conclusion="success")
+    passed_job = {
+        "name": reuse_gate.GATES["release-preflight"][0],
+        "status": "completed",
+        "conclusion": "success",
+    }
+    slept: list[int] = []
+    setup_api(
+        monkeypatch,
+        [in_progress],
+        [
+            in_progress,
+            {"jobs": [passed_job]},
+            completed,
+            {"jobs": [passed_job]},
+        ],
+    )
+    monkeypatch.setattr(reuse_gate.time, "sleep", lambda seconds: slept.append(seconds))
+    assert (
+        reuse_gate.find_evidence("release-preflight") == "https://github.com/kzhoa/qqtools/actions/runs/10/attempts/1"
+    )
+    assert slept == [20]
+
+
+@pytest.mark.parametrize("workflow_conclusion", ["failure", "cancelled", "timed_out", None])
+def test_fails_closed_when_gate_job_passed_but_workflow_run_did_not_succeed(monkeypatch, workflow_conclusion):
+    failed_run = run_fixture(status="completed", conclusion=workflow_conclusion)
+    passed_job = {
+        "name": reuse_gate.GATES["release-preflight"][0],
+        "status": "completed",
+        "conclusion": "success",
+    }
+    setup_api(monkeypatch, [failed_run], [failed_run, {"jobs": [passed_job]}])
+    with pytest.raises(RuntimeError, match="Evidence workflow did not succeed"):
+        reuse_gate.find_evidence("release-preflight")
+
+
+def test_paginates_jobs_api_across_pages(monkeypatch):
+    run = run_fixture()
+    page1_jobs = [{"name": f"other-job-{idx}", "status": "completed", "conclusion": "success"} for idx in range(100)]
+    page2_jobs = [
+        {
+            "name": reuse_gate.GATES["release-preflight"][0],
+            "status": "completed",
+            "conclusion": "success",
+        }
+    ]
+    requested_paths: list[str] = []
+    for key, value in ENV.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(reuse_gate, "eligible_run", lambda *_args: True)
+
+    def get_json(path: str):
+        requested_paths.append(path)
+        if path.startswith("actions/runs?"):
+            return {"workflow_runs": [run]}
+        if path == "actions/runs/10":
+            return run
+        if path == "actions/runs/10/attempts/1/jobs?per_page=100&page=1":
+            return {"total_count": 101, "jobs": page1_jobs}
+        if path == "actions/runs/10/attempts/1/jobs?per_page=100&page=2":
+            return {"total_count": 101, "jobs": page2_jobs}
+        raise AssertionError(f"unexpected API path: {path}")
+
+    monkeypatch.setattr(reuse_gate, "get_json", get_json)
+    assert (
+        reuse_gate.find_evidence("release-preflight") == "https://github.com/kzhoa/qqtools/actions/runs/10/attempts/1"
+    )
+    assert "actions/runs/10/attempts/1/jobs?per_page=100&page=2" in requested_paths
+
+
+def test_incomplete_jobs_pagination_fails_closed(monkeypatch):
+    run = run_fixture()
+    setup_api(
+        monkeypatch,
+        [run],
+        [
+            run,
+            {
+                "total_count": 150,
+                "jobs": [
+                    {
+                        "name": reuse_gate.GATES["release-preflight"][0],
+                        "status": "completed",
+                        "conclusion": "success",
+                    }
+                ],
+            },
+        ],
+    )
+    with pytest.raises(RuntimeError, match="Incomplete jobs pagination"):
+        reuse_gate.find_evidence("release-preflight")
+
+
+@pytest.mark.parametrize("bad_total_count", [True, False, -1, "10", 1.5, {}])
+def test_get_attempt_jobs_rejects_malformed_total_count(monkeypatch, bad_total_count):
+    monkeypatch.setattr(
+        reuse_gate,
+        "get_json",
+        lambda _path: {"total_count": bad_total_count, "jobs": []},
+    )
+    with pytest.raises(RuntimeError, match="Malformed total_count"):
+        reuse_gate.get_attempt_jobs(10, 1)
+
+
+def test_partially_rerun_attempt_reuses_latest_successful_release_preflight(monkeypatch):
+    rerun_in_progress = run_fixture(run_attempt=2, status="in_progress", conclusion=None)
+    rerun_completed = run_fixture(run_attempt=2, status="completed", conclusion="success")
+    partial_rerun_jobs = [
+        {"name": "qexp ordinary shard 0", "run_attempt": 1, "status": "completed", "conclusion": "success"},
+        {"name": "qexp lifecycle shard 1", "run_attempt": 2, "status": "completed", "conclusion": "success"},
+        {
+            "name": reuse_gate.GATES["release-preflight"][0],
+            "run_attempt": 2,
+            "status": "completed",
+            "conclusion": "success",
+        },
+    ]
+    setup_api(
+        monkeypatch,
+        [rerun_in_progress],
+        [
+            rerun_in_progress,
+            {"jobs": partial_rerun_jobs},
+            rerun_completed,
+            {"jobs": partial_rerun_jobs},
+        ],
+    )
+    assert (
+        reuse_gate.find_evidence("release-preflight") == "https://github.com/kzhoa/qqtools/actions/runs/10/attempts/2"
+    )
 
 
 @pytest.mark.parametrize("run", [run_fixture(run_attempt=2), run_fixture(conclusion="cancelled")])

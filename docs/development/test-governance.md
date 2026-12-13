@@ -147,27 +147,35 @@ and runs the release source profile against its exact SHA. That profile checks
 version and changelog consistency, compatibility and export contracts, static and
 governance rules, Unit, general Integration, the marked slow qpipeline/qexp
 real-training and LMDB process cases, and qexp Integration.
-In GitHub Actions, the partial `release-source` command runs metadata, static,
-Unit, general Integration, and slow process checks. It is not complete release
-evidence. Four independent ordinary qexp shards use two pytest workers each;
-two independent lifecycle shards execute serially. Each shard collects the full
-phase before deterministic partitioning, and lifecycle collection still checks
-the mandatory matrix. `Release preflight (Python 3.13)` succeeds only after source
-checks, all six shards, and exact-SHA aggregation pass. Aggregation requires
-identical full collections, disjoint complete partitions, and exactly one passed
-setup/call/teardown report per selected case; skipped or missing cases fail.
+In GitHub Actions (`preflight.yml`), the partial `release-source` command runs
+metadata, static, Unit, general Integration, and slow process checks. It is not
+complete release evidence. Four independent ordinary qexp shards use two pytest
+workers each; two independent lifecycle shards execute serially. Each shard
+collects the full phase before deterministic partitioning, and lifecycle
+collection still checks the mandatory matrix. `Release preflight (Python 3.13)`
+succeeds only after source checks, all six authoritative latest-attempt shards,
+and exact-SHA provenance and coverage aggregation pass. Aggregation cross-verifies
+shard provenance (`repository`, `run_id`, `run_attempt`, `source_sha`,
+`candidate_tree`, `validation_profile`) against the authoritative Jobs and
+Artifacts API manifest and requires identical full collections, disjoint complete
+partitions, and exactly one passed setup/call/teardown report per selected case;
+skipped, duplicate, or missing cases fail.
 
-The qexp 600-second budget is the UTC wall span from the first shard's pytest
-start to the last shard's completion, including collection and teardown, rather
-than the sum of overlapping shard durations. Per-shard monotonic duration checks
-reject inconsistent clock evidence; the 1200-second subprocess hard timeout
-still terminates a stuck process group. Runner setup is outside that span, but
-staggered test starts consume the budget. All test assertions and the 15-second
-foreground/two-second worker qualification bounds remain unchanged. Reports,
-full collection manifests, JUnit, and stdout/stderr diagnostics are retained for
-seven days even on failure. Rerun the entire workflow to produce a consistent set
-of artifacts for a new run attempt; partial reruns cannot reuse stale shards.
-Local `--profile release` and `qexp-integration` retain the complete sequential
+In CI shard aggregation, the 600-second cross-shard UTC wall span (from the first
+shard's pytest start to the last shard's completion, including collection and
+teardown) is tracked as a visible Actions step-summary warning rather than a hard
+failure, noting when mixed rerun attempts make global wall span non-comparable.
+Per-shard finite and monotonic duration checks still fail closed on invalid clock
+evidence, and the 1200-second subprocess hard timeout still terminates a stuck
+process group. All test assertions and the 15-second foreground/two-second worker
+qualification bounds remain unchanged. Reports, full collection manifests, JUnit,
+and stdout/stderr diagnostics are retained for seven days even on failure. Partial
+failed-shard reruns (`gh run rerun --failed`) resolve each shard's highest
+executed attempt from the Actions Jobs API and download its exact non-expired
+artifact by ID and digest; a shard absent from a partial rerun retains its prior
+successful attempt, whereas any failed, cancelled, timed-out, or skipped latest
+attempt fails closed without falling back to older artifacts. Local
+`--profile release` and `qexp-integration` retain the complete sequential
 two-phase gate and its 600-second total budget.
 
 The qpipeline/qexp real-training case and LMDB child-process/GC cases are marked

@@ -199,7 +199,7 @@ def test_prepare_promotion_builds_attested_subject_for_exact_squash_commit(tmp_p
     ],
 )
 def test_gate_result_requires_evidence_or_all_fresh_jobs(evidence, reused, fresh, success):
-    jobs = yaml.safe_load((ROOT / ".github/workflows/dev-preflight.yml").read_text())["jobs"]
+    jobs = yaml.safe_load((ROOT / ".github/workflows/preflight.yml").read_text())["jobs"]
     result = subprocess.run(
         ["bash", "-c", jobs["gate-result"]["steps"][0]["run"]],
         env={
@@ -220,7 +220,7 @@ def test_gate_result_requires_evidence_or_all_fresh_jobs(evidence, reused, fresh
 
 
 def test_attested_dev_promotion_does_not_require_fresh_preflight() -> None:
-    jobs = yaml.safe_load((ROOT / ".github/workflows/dev-preflight.yml").read_text())["jobs"]
+    jobs = yaml.safe_load((ROOT / ".github/workflows/preflight.yml").read_text())["jobs"]
     result = subprocess.run(
         ["bash", "-c", jobs["gate-result"]["steps"][0]["run"]],
         env={
@@ -241,7 +241,7 @@ def test_attested_dev_promotion_does_not_require_fresh_preflight() -> None:
 
 
 def test_attested_feature_promotion_cannot_skip_release_preflight() -> None:
-    jobs = yaml.safe_load((ROOT / ".github/workflows/dev-preflight.yml").read_text())["jobs"]
+    jobs = yaml.safe_load((ROOT / ".github/workflows/preflight.yml").read_text())["jobs"]
     result = subprocess.run(
         ["bash", "-c", jobs["gate-result"]["steps"][0]["run"]],
         env={

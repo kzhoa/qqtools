@@ -27,7 +27,7 @@ def test_ci_preflight_extra_is_explicit_and_minimal() -> None:
 
 
 def test_dev_preflight_uses_cpu_only_focused_profile() -> None:
-    workflow = (ROOT / ".github/workflows/dev-preflight.yml").read_text(encoding="utf-8")
+    workflow = (ROOT / ".github/workflows/preflight.yml").read_text(encoding="utf-8")
 
     assert "https://download.pytorch.org/whl/cpu" in workflow
     assert 'pip install -e ".[ci-preflight]"' in workflow

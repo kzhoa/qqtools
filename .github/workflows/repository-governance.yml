@@ -70,7 +70,7 @@ jobs:
       contents: read
       actions: read
       attestations: read
-    uses: ./.github/workflows/dev-preflight.yml
+    uses: ./.github/workflows/preflight.yml
     with:
       profile: feature
       strip_dev_state: true
@@ -221,7 +221,7 @@ jobs:
       contents: read
       actions: read
       attestations: read
-    uses: ./.github/workflows/dev-preflight.yml
+    uses: ./.github/workflows/preflight.yml
     with:
       profile: release
       reuse_existing: true

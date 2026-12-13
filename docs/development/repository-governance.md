@@ -10,7 +10,7 @@ The protected surface consists of root `AGENTS.md`, `.github/CODEOWNERS`, every
 file under `.github/workflows/`, and
 `scripts/checks/check_repository_governance.py`. The promotion provenance helper
 `scripts/ci/promotion_provenance.py` is also protected because it executes inside
-the credentialed promotion job and reconstructs the subject trusted by Dev
+the credentialed promotion job and reconstructs the subject trusted by
 Preflight. Owner `kzhoa` retains authority over these files.
 
 An explicit owner request to change a protected file authorizes an agent to
@@ -34,7 +34,7 @@ guide or application code does not implicitly authorize workflow edits.
 
 The allowlist is:
 
-- `.github/workflows/dev-preflight.yml`
+- `.github/workflows/preflight.yml`
 - `.github/workflows/publish.yml`
 - `.github/workflows/repository-governance.yml`
 

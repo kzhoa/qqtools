@@ -234,9 +234,19 @@ jobs:
           SHARD_PHASE: ${{ matrix.phase }}
           SHARD_INDEX: ${{ matrix.index }}
           SOURCE_SHA: ${{ github.sha }}
-        run: >-
-          python -m tox run -e qexp-shard --
-          --phase "$SHARD_PHASE" --index "$SHARD_INDEX" --sha "$SOURCE_SHA"
+          VALIDATION_PROFILE: ${{ needs.classify_profile.outputs.profile }}
+        run: |
+          set -euo pipefail
+          candidate_tree="$(git rev-parse HEAD^{tree})"
+          python -m tox run -e qexp-shard -- \
+            --phase "$SHARD_PHASE" \
+            --index "$SHARD_INDEX" \
+            --sha "$SOURCE_SHA" \
+            --repository "$GITHUB_REPOSITORY" \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --candidate-tree "$candidate_tree" \
+            --validation-profile "$VALIDATION_PROFILE"
       - name: Preserve shard evidence and failure diagnostics
         if: always()
         uses: actions/upload-artifact@v7
@@ -259,15 +269,34 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
-      - uses: actions/download-artifact@v8
-        with:
-          pattern: qexp-${{ github.run_attempt }}-*
-          path: qexp-shard-reports
-          merge-multiple: true
-      - name: Verify exact full coverage and parallel wall time
+      - name: Fetch authoritative shard evidence across attempts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: >-
+          python -m scripts.ci.qexp_shards fetch-shards
+          --repository "$GITHUB_REPOSITORY"
+          --run-id "$GITHUB_RUN_ID"
+          --max-attempt "$GITHUB_RUN_ATTEMPT"
+          --report-dir qexp-shard-reports
+      - name: Verify exact full coverage and shard provenance
         env:
           SOURCE_SHA: ${{ github.sha }}
-        run: python -m scripts.ci.qexp_shards aggregate --sha "$SOURCE_SHA"
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          VALIDATION_PROFILE: ${{ needs.classify_profile.outputs.profile }}
+        run: |
+          set -euo pipefail
+          candidate_tree="$(git rev-parse HEAD^{tree})"
+          python -m scripts.ci.qexp_shards aggregate --sha "$SOURCE_SHA" \
+            --repository "$GITHUB_REPOSITORY" \
+            --run-id "$GITHUB_RUN_ID" \
+            --candidate-tree "$candidate_tree" \
+            --validation-profile "$VALIDATION_PROFILE" \
+            --require-authoritative \
+            --report-dir qexp-shard-reports
       - name: Require source and every shard to succeed
         if: always()
         env:

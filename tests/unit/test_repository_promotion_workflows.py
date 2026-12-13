@@ -13,7 +13,7 @@ def _workflow(name: str) -> str:
 
 def test_feature_promotion_preflights_stripped_candidate_before_advancing_dev() -> None:
     governance = _workflow("repository-governance.yml")
-    preflight = _workflow("dev-preflight.yml")
+    preflight = _workflow("preflight.yml")
 
     assert "workflow_call:" in preflight
     assert "strip_dev_state:" in preflight
@@ -23,14 +23,14 @@ def test_feature_promotion_preflights_stripped_candidate_before_advancing_dev() 
     preflight_job = governance.index("preflight-feature-promotion:")
     advance_step = governance.index("- name: Advance dev with squash commit")
     assert preflight_job < advance_step
-    assert "uses: ./.github/workflows/dev-preflight.yml" in governance[preflight_job:advance_step]
+    assert "uses: ./.github/workflows/preflight.yml" in governance[preflight_job:advance_step]
     assert "strip_dev_state: true" in governance[preflight_job:advance_step]
-    assert "gh workflow run dev-preflight.yml" not in governance
+    assert "gh workflow run preflight.yml" not in governance
 
 
 def test_promoted_commit_is_attested_and_dev_verifies_exact_provenance() -> None:
     governance = _workflow("repository-governance.yml")
-    preflight = _workflow("dev-preflight.yml")
+    preflight = _workflow("preflight.yml")
 
     assert "id-token: write" in governance
     assert "attestations: write" in governance
@@ -80,7 +80,7 @@ def test_release_commit_gate_is_owner_protected() -> None:
 def test_dev_release_runs_release_preflight_and_fast_forwards_exact_validated_sha() -> None:
     governance = _workflow("repository-governance.yml")
     assert "preflight-dev-release:" in governance
-    assert "uses: ./.github/workflows/dev-preflight.yml" in governance
+    assert "uses: ./.github/workflows/preflight.yml" in governance
     assert "profile: release" in governance
     assert 'if [[ "$dev_sha" != "$EXPECTED_DEV_SHA" ]]' in governance
     assert 'git merge-base --is-ancestor "$main_sha" "$dev_sha"' in governance
@@ -89,7 +89,7 @@ def test_dev_release_runs_release_preflight_and_fast_forwards_exact_validated_sh
 
 
 def test_dev_preflight_selects_distinct_feature_and_release_profiles() -> None:
-    preflight = _workflow("dev-preflight.yml")
+    preflight = _workflow("preflight.yml")
 
     assert "check_release_commit.py classify" in preflight
     assert "feature-preflight" in preflight
@@ -99,6 +99,54 @@ def test_dev_preflight_selects_distinct_feature_and_release_profiles() -> None:
     assert "--release-base" in preflight
     assert "--release-head" in preflight
     assert "--release-actor" in preflight
+
+
+def test_preflight_wires_cross_attempt_shard_provenance_and_exact_fetch() -> None:
+    jobs = yaml.safe_load(_workflow("preflight.yml"))["jobs"]
+
+    shard_steps = jobs["qexp-shards"]["steps"]
+    run_shard = next(step for step in shard_steps if step.get("name") == "Run complete phase shard")
+    assert run_shard["env"]["VALIDATION_PROFILE"] == "${{ needs.classify_profile.outputs.profile }}"
+    for flag in (
+        '--phase "$SHARD_PHASE"',
+        '--index "$SHARD_INDEX"',
+        '--sha "$SOURCE_SHA"',
+        '--repository "$GITHUB_REPOSITORY"',
+        '--run-id "$GITHUB_RUN_ID"',
+        '--run-attempt "$GITHUB_RUN_ATTEMPT"',
+        '--candidate-tree "$candidate_tree"',
+        '--validation-profile "$VALIDATION_PROFILE"',
+    ):
+        assert flag in run_shard["run"]
+
+    release_steps = jobs["release-preflight"]["steps"]
+    assert not any(str(step.get("uses", "")).startswith("actions/download-artifact@") for step in release_steps)
+    fetch_step = next(
+        step for step in release_steps if step.get("name") == "Fetch authoritative shard evidence across attempts"
+    )
+    assert fetch_step["env"]["GH_TOKEN"] == "${{ github.token }}"
+    for flag in (
+        "scripts.ci.qexp_shards fetch-shards",
+        '--repository "$GITHUB_REPOSITORY"',
+        '--run-id "$GITHUB_RUN_ID"',
+        '--max-attempt "$GITHUB_RUN_ATTEMPT"',
+        "--report-dir qexp-shard-reports",
+    ):
+        assert flag in fetch_step["run"]
+
+    aggregate_step = next(
+        step for step in release_steps if step.get("name") == "Verify exact full coverage and shard provenance"
+    )
+    for flag in (
+        'scripts.ci.qexp_shards aggregate --sha "$SOURCE_SHA"',
+        '--repository "$GITHUB_REPOSITORY"',
+        '--run-id "$GITHUB_RUN_ID"',
+        '--candidate-tree "$candidate_tree"',
+        '--validation-profile "$VALIDATION_PROFILE"',
+        "--require-authoritative",
+        "--report-dir qexp-shard-reports",
+    ):
+        assert flag in aggregate_step["run"]
 
 
 def test_publish_rejects_tags_that_are_not_reachable_from_main() -> None:

@@ -115,10 +115,14 @@ notifications in GitHub notification settings for completion/failure updates.
 
 Reuse accepts only `kzhoa`-requested and `kzhoa`-rerun executions on `dev`, created
 within the last 24 hours, for the identical commit SHA. Feature and release source
-evidence are distinct jobs in `dev-preflight.yml`; a release accepts only a
-completed `Release preflight (Python 3.13)` aggregate job. Its source checks,
-six qexp shards, full-coverage reconciliation, and parallel 600-second wall-time
-check must all pass; `Release source checks` alone is not reusable evidence.
+evidence are distinct jobs in `preflight.yml`; a release accepts only a completed
+workflow run (`conclusion == "success"`) whose latest-attempt
+`Release preflight (Python 3.13)` aggregate job succeeded. Its source checks,
+all six authoritative latest-attempt qexp shards, exact-SHA provenance and
+100% nodeid full-coverage reconciliation, 1200-second process-group hard timeout,
+and per-case lifecycle budgets must all pass (`Release source checks` alone is not
+reusable evidence); exceeding the 600-second cross-shard wall-time budget emits a
+visible Actions summary warning rather than failing the gate.
 See [test governance](test-governance.md) for shard and report semantics. An attested feature promotion whose duplicate job
 was skipped is not release evidence. Evidence jobs must finish successfully. The run attempt is fixed while
 waiting, and the newest eligible run takes precedence over older successes.
@@ -194,7 +198,7 @@ does not permit other direct changes to `dev`.
    Do not include code, configuration, tests, workflows, `.dev/**`, or any other
    file. Such changes require the normal feature-promotion path.
 4. **Wait for complete Preflight (`release preflight`).** Record the pushed release commit SHA and
-   wait for its `dev-preflight.yml` push run. Because a direct release commit has
+   wait for its `preflight.yml` push run. Because a direct release commit has
    no feature-promotion provenance, the workflow selects the release profile for
    that exact SHA. It validates the version, changelog, compatibility registry,
    export stubs, static and governance checks, Unit, general Integration, and

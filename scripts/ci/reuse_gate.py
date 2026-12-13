@@ -25,7 +25,7 @@ def eligible_run(run: dict, env: dict, now: datetime) -> bool:
         and run["head_sha"] == env["GITHUB_SHA"]
         and run["head_branch"] == "dev"
         and run["event"] == "push"
-        and run["path"] == ".github/workflows/dev-preflight.yml"
+        and run["path"] == ".github/workflows/preflight.yml"
         and run["actor"]["login"] == "kzhoa"
         and run.get("triggering_actor", {}).get("login") == "kzhoa"
         and now - timedelta(hours=24) <= datetime.fromisoformat(run["created_at"].replace("Z", "+00:00")) <= now
@@ -74,6 +74,29 @@ def get_json(path: str) -> dict:
         return json.load(response)
 
 
+def get_attempt_jobs(run_id: int | str, attempt: int, *, per_page: int = 100) -> list[dict]:
+    jobs: list[dict] = []
+    page = 1
+    total_count: int | None = None
+    while True:
+        payload = get_json(f"actions/runs/{run_id}/attempts/{attempt}/jobs?per_page={per_page}&page={page}")
+        batch = payload["jobs"]
+        if not isinstance(batch, list):
+            raise RuntimeError(f"Malformed jobs payload for run {run_id} attempt {attempt}")
+        raw_total = payload.get("total_count")
+        if raw_total is not None:
+            if isinstance(raw_total, bool) or not isinstance(raw_total, int) or raw_total < 0:
+                raise RuntimeError(f"Malformed total_count for run {run_id} attempt {attempt}: {raw_total!r}")
+            total_count = raw_total
+        jobs.extend(batch)
+        if len(batch) < per_page:
+            break
+        page += 1
+    if total_count is not None and len(jobs) < total_count:
+        raise RuntimeError(f"Incomplete jobs pagination for run {run_id} attempt {attempt}")
+    return jobs
+
+
 def find_evidence(gate: str) -> str | None:
     query = urllib.parse.urlencode({"head_sha": os.environ["GITHUB_SHA"], "per_page": 100})
     runs = get_json(f"actions/runs?{query}")["workflow_runs"]
@@ -90,11 +113,11 @@ def find_evidence(gate: str) -> str | None:
         current = get_json(f"actions/runs/{run_id}")
         if current["run_attempt"] != attempt:
             raise RuntimeError("Evidence run was rerun; dispatch again after it finishes.")
-        jobs = get_json(f"actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100")["jobs"]
+        jobs = get_attempt_jobs(run_id, attempt)
         state = gate_state(jobs, GATES[gate])
         if current["status"] == "completed" and current["conclusion"] != "success":
             raise RuntimeError(f"Evidence workflow did not succeed: {run['html_url']}")
-        if state == "passed":
+        if state == "passed" and current["status"] == "completed" and current["conclusion"] == "success":
             return f"{run['html_url']}/attempts/{attempt}"
         if is_attested_promotion_without_preflight(jobs, GATES[gate]):
             print(f"Dev push used promotion provenance only; running a fresh {gate}.", flush=True)
