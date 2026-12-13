@@ -166,7 +166,7 @@ def _collect_observations_for_all(
     )
 
 
-def test_p1_1_mixed_project_dirty_ranked_observation_preserves_legacy_cursor_commits_and_dispatch(
+def test_mixed_project_dirty_ranked_observation_preserves_legacy_cursor_commits_and_dispatch(
     tmp_path: Path,
 ) -> None:
     """P1-1: Dirty ranked observation (ready_v3_dirty) on a mixed-Project machine never breaks legacy cursor_v1."""
@@ -295,7 +295,7 @@ def test_p1_1_mixed_project_dirty_ranked_observation_preserves_legacy_cursor_com
         executor.shutdown()
 
 
-def test_p0_5_driver_accepts_ready_index_inactive_ranked_observation_cleanly(tmp_path: Path) -> None:
+def test_driver_accepts_ready_index_inactive_ranked_observation_cleanly(tmp_path: Path) -> None:
     """P0-5: Ranked ready_v3 in rebuilding/inactive state produces ready_index_inactive accepted by driver."""
     runtime = MachineRuntime(tmp_path / "machine")
     initialize_machine(runtime, "gpu-1")
@@ -378,7 +378,7 @@ def test_p0_5_driver_accepts_ready_index_inactive_ranked_observation_cleanly(tmp
         executor.shutdown()
 
 
-def test_p0_8_missing_or_unreadable_group_fails_closed_in_primary_and_quiescence_probes(tmp_path: Path) -> None:
+def test_missing_or_unreadable_group_fails_closed_in_primary_and_quiescence_probes(tmp_path: Path) -> None:
     """P0-8: Missing, corrupt, or unreadable Group fails closed ('unresolved' / 'pending'), never certifying absence."""
     runtime = MachineRuntime(tmp_path / "machine")
     initialize_machine(runtime, "gpu-1")
@@ -502,7 +502,7 @@ def test_p0_8_missing_or_unreadable_group_fails_closed_in_primary_and_quiescence
         group_file.write_bytes(saved_group_bytes)
 
 
-def test_p1_8_slice_budget_bounds_group_witness_and_cached_dependency_cleanup_checks(tmp_path: Path) -> None:
+def test_slice_budget_bounds_group_witness_and_cached_dependency_cleanup_checks(tmp_path: Path) -> None:
     """P1-8: Group witness construction, emptiness verification, and cached dependency cleanup checks honor SliceBudget."""
     runtime = MachineRuntime(tmp_path / "machine")
     initialize_machine(runtime, "gpu-1")
@@ -731,7 +731,7 @@ def test_p1_8_slice_budget_bounds_group_witness_and_cached_dependency_cleanup_ch
     assert len(cleanup_calls) < 15
 
 
-def test_p1_7_production_dispatch_compacts_stale_entries_without_blocking_observation(tmp_path: Path) -> None:
+def test_production_dispatch_compacts_stale_entries_without_blocking_observation(tmp_path: Path) -> None:
     """P1-7: >16 stale entries trigger compaction_needed -> ProjectIOController compacts without blocking observations."""
     runtime = MachineRuntime(tmp_path / "rt-p17-prod")
     initialize_machine(runtime, "gpu-1", agent_mode="daemon")
@@ -805,7 +805,7 @@ def test_p1_7_production_dispatch_compacts_stale_entries_without_blocking_observ
     assert [e.task_id for e in entries] == ["prod_live"]
 
 
-def test_p0_compaction_signal_preserves_primary_probe_quiescence_and_sibling_lane(tmp_path: Path) -> None:
+def test_compaction_signal_preserves_primary_probe_quiescence_and_sibling_lane(tmp_path: Path) -> None:
     """Empty queue with >16 stale GPU entries must not break primary_probe, quiescence, or sibling compaction state."""
     runtime = MachineRuntime(tmp_path / "rt-p0-comp-signal")
     initialize_machine(runtime, "gpu-1", agent_mode="daemon")

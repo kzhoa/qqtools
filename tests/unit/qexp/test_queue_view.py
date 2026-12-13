@@ -131,7 +131,7 @@ def _submit_one(
     return {"task_id": task.task_id, "submission_operation_id": task.submission_operation_id}
 
 
-def test_p0_zero_mutation_proof_with_damaged_receipt_missing_locks_and_expired_cpu_provisional(tmp_path: Path) -> None:
+def test_zero_mutation_proof_with_damaged_receipt_missing_locks_and_expired_cpu_provisional(tmp_path: Path) -> None:
     """P0: qexp queue creates, modifies, or deletes ZERO files in Project .qexp and MachineRuntime."""
     cfg, runtime, cfgs = _setup_project(tmp_path, ("g1",))
     now_dt = datetime.now(timezone.utc)
@@ -734,7 +734,7 @@ def test_astra_review_regressions_attribution_group_proof_discovery_and_local_bu
         build_queue_view(cfg, now=now_dt)
 
 
-def test_astra_round2_duplicate_control_keys_wrapped_external_blockers_symlink_worker_and_malformed_reservations(
+def test_duplicate_control_keys_wrapped_external_blockers_symlink_worker_and_malformed_reservations(
     tmp_path: Path,
 ) -> None:
     """Regression (#20 Findings 2, 3, 4, 5): duplicate JSON keys, wrapped --group blockers, symlink --worker, malformed reservations."""
@@ -823,7 +823,7 @@ def test_astra_round2_duplicate_control_keys_wrapped_external_blockers_symlink_w
     assert cand_a["reason"] == "unresolved"
 
 
-def test_astra_round3_idle_job_budget_inverse_wrapped_group_malformed_slots_and_worker_oserror(
+def test_idle_job_budget_inverse_wrapped_group_malformed_slots_and_worker_oserror(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Regression (#24 Findings 1-4): Idle Job read-boundary budget, inverse wrapped --group, reserved_unattributed + bogus state, worker OSError."""
@@ -926,7 +926,7 @@ def test_astra_round3_idle_job_budget_inverse_wrapped_group_malformed_slots_and_
         build_queue_view(cfg, worker="g1", now=now_dt)
 
 
-def test_astra_round4_host_identity_budget_idle_job_tight_budget_and_nonstring_state(
+def test_host_identity_budget_idle_job_tight_budget_and_nonstring_state(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Regression (#28 Findings 1-3): host identity budget/fallback, real Idle Job read exhaustion, non-string reservation state."""

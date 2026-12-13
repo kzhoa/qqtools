@@ -202,7 +202,7 @@ def _drain_scan_with_budget(
     raise AssertionError(f"Scan did not finish within {max_slices} slices (last status={res['status']!r})")
 
 
-def test_p0_3_p1_8_many_groups_resumable_witness_and_discovery(tmp_path: Path) -> None:
+def test_many_groups_resumable_witness_and_discovery(tmp_path: Path) -> None:
     """P0-3 Trace A + P1-8: >=256 Group owners do not livelock witness/discovery under 256-op SliceBudget."""
     cfg = _make_project(tmp_path)
     total_groups = 270
@@ -247,7 +247,7 @@ def test_p0_3_p1_8_many_groups_resumable_witness_and_discovery(tmp_path: Path) -
     assert exh_slices >= 3
 
 
-def test_p0_3_trace_b_overlapping_buckets_over_page_read_budget(tmp_path: Path) -> None:
+def test_overlapping_buckets_over_page_read_budget(tmp_path: Path) -> None:
     """P0-3 Trace B: >=65 buckets with overlapping page ranges make strict forward progress under max_page_reads=8."""
     cfg = _make_project(tmp_path)
     num_groups = 75
@@ -303,7 +303,7 @@ def test_p0_3_trace_b_overlapping_buckets_over_page_read_budget(tmp_path: Path) 
     assert eval_nobounds[:6] == [f"low_{i:03d}" for i in range(6)]
 
 
-def test_p0_4_manifest_ahead_recovery_and_escalation(tmp_path: Path) -> None:
+def test_manifest_ahead_recovery_and_escalation(tmp_path: Path) -> None:
     """P0-4: manifest ahead of owners.json recovers under dirty replay AND escalates via rebuild when un-markered."""
     cfg = _make_project(tmp_path)
     _add_group(cfg, "g_a")
@@ -359,7 +359,7 @@ def test_p0_4_manifest_ahead_recovery_and_escalation(tmp_path: Path) -> None:
     assert compute_task_relative_position(cfg, t1) == 1
 
 
-def test_p0_5_p1_8_interrupted_rebuilding_and_bounded_rebuild_evidence(tmp_path: Path) -> None:
+def test_interrupted_rebuilding_and_bounded_rebuild_evidence(tmp_path: Path) -> None:
     """P0-5 + P1-8: Interrupted rebuilding recovers cleanly; bounded rebuild steps emit protocol-valid evidence."""
     cfg = _make_project(tmp_path)
     _add_group(cfg, "g_b")
@@ -400,7 +400,7 @@ def test_p0_5_p1_8_interrupted_rebuilding_and_bounded_rebuild_evidence(tmp_path:
     assert len(read_bucket_page(cfg.shared_root, "group.g_b", "pool.gpu.1", 0, expected_revision=b_rev)) == 5
 
 
-def test_p0_7_compaction_recovery_unrelated_bucket_and_subset_gc_order(tmp_path: Path) -> None:
+def test_compaction_recovery_unrelated_bucket_and_subset_gc_order(tmp_path: Path) -> None:
     """P0-7: compaction recovery uses per-bucket revision, preserves live pages on abort, and defers subset GC."""
     cfg = _make_project(tmp_path)
     _add_group(cfg, "g_comp")
@@ -507,7 +507,7 @@ def test_p0_7_compaction_recovery_unrelated_bucket_and_subset_gc_order(tmp_path:
     _ = t_stale
 
 
-def test_p0_8_missing_subset_and_missing_group_fail_closed(tmp_path: Path) -> None:
+def test_missing_subset_and_missing_group_fail_closed(tmp_path: Path) -> None:
     """P0-8: missing subset definition or missing Group record fails closed instead of silently skipping."""
     cfg = _make_project(tmp_path)
     _add_group(cfg, "g_miss")
@@ -542,7 +542,7 @@ def test_p0_8_missing_subset_and_missing_group_fail_closed(tmp_path: Path) -> No
     assert scan_res2["status"] == "unresolved"
 
 
-def test_p1_2_rebuild_checks_tasks_and_mutation_fence_before_destructive_delete(tmp_path: Path) -> None:
+def test_rebuild_checks_tasks_and_mutation_fence_before_destructive_delete(tmp_path: Path) -> None:
     """P1-2: corrupt Task or mid-rebuild MutationFence aborts BEFORE shutil.rmtree(owners) or marker unlink."""
     cfg = _make_project(tmp_path)
     _add_group(cfg, "g_fence")
@@ -585,7 +585,7 @@ def test_p1_2_rebuild_checks_tasks_and_mutation_fence_before_destructive_delete(
     assert marker_file.exists()
 
 
-def test_p1_3_subset_cap_last_member_replacement_and_unreadable_dirty_marker(tmp_path: Path) -> None:
+def test_subset_cap_last_member_replacement_and_unreadable_dirty_marker(tmp_path: Path) -> None:
     """P1-3: replacing last subset A with B (even cross-width) stays at 64; corrupt dirty marker fails closed."""
     cfg = _make_project(tmp_path)
     # Create 64 extra fake machines and give standalone 64 active subset buckets in manifest + subsets.json
@@ -656,7 +656,7 @@ def test_p1_3_subset_cap_last_member_replacement_and_unreadable_dirty_marker(tmp
         )
 
 
-def test_p1_7_advance_build_compacts_stale_prefixes_under_mutation_fence(tmp_path: Path) -> None:
+def test_advance_build_compacts_stale_prefixes_under_mutation_fence(tmp_path: Path) -> None:
     """P1-7: advance_ranked_ready_index_build requires >COMPACTION_DEAD_THRESHOLD, uses persistent cursor, and fences cleanly."""
     cfg = _make_project(tmp_path)
     _add_group(cfg, "g_p17")
@@ -742,7 +742,7 @@ def test_p1_7_advance_build_compacts_stale_prefixes_under_mutation_fence(tmp_pat
     assert [e.task_id for e in entries_68] == ["rr_live_068"]
 
 
-def test_p0_5_stranded_dirty_state_escalates_and_never_returns_dirty(tmp_path: Path) -> None:
+def test_stranded_dirty_state_escalates_and_never_returns_dirty(tmp_path: Path) -> None:
     """P0-5: stranded state='dirty' (with or without dirty markers) escalates to rebuild and never returns 'dirty'."""
     cfg = _make_project(tmp_path)
     _add_group(cfg, "g_dirty")
@@ -794,7 +794,7 @@ def test_p0_5_stranded_dirty_state_escalates_and_never_returns_dirty(tmp_path: P
     validate_ready_index_build_evidence(ev2)
 
 
-def test_p0_group_worker_mutation_advances_activation_watermark(tmp_path: Path) -> None:
+def test_group_worker_mutation_advances_activation_watermark(tmp_path: Path) -> None:
     """P0 cross-card: ranked Group worker mutations advance activation checkpoint and invalidate quiescence/continuations."""
     from qqtools.plugins.qexp.commands.group import change_worker, create_group
     from qqtools.plugins.qexp.runtime.locks import group_record_writer_lock, schema_writer_lock
@@ -862,7 +862,7 @@ def test_p0_group_worker_mutation_advances_activation_watermark(tmp_path: Path) 
     assert wm3 is not None and wm3[1] > wm2[1]
 
 
-def test_p1_9_dirty_marker_digest_guard_and_round_robin_cursor(tmp_path: Path) -> None:
+def test_dirty_marker_digest_guard_and_round_robin_cursor(tmp_path: Path) -> None:
     """P1-9: mutated marker digest skips safely; retained unrecoverable markers do not starve later markers."""
     cfg = _make_project(tmp_path)
     _add_group(cfg, "g_rr")
@@ -954,7 +954,7 @@ def test_p1_9_dirty_marker_digest_guard_and_round_robin_cursor(tmp_path: Path) -
     assert not m4_path.exists()
 
 
-def test_p2_1_relative_position_witness_page_availability_and_self_match(tmp_path: Path) -> None:
+def test_relative_position_witness_page_availability_and_self_match(tmp_path: Path) -> None:
     """P2-1: compute_task_relative_position validates pre/post witness, page availability, and exact self entry."""
     cfg = _make_project(tmp_path)
     _add_group(cfg, "g_pos")

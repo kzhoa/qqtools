@@ -167,7 +167,7 @@ def _init_project(
     return cfg
 
 
-def test_p0_1_p1_1_upgrade_recovery_loader_and_peer_identity_checks(tmp_path: Path) -> None:
+def test_upgrade_recovery_loader_and_peer_identity_checks(tmp_path: Path) -> None:
     """P0-1 & P1-1: interrupted activation recovers via binding.upgrade_recovery_root_config() + rejects mismatched peers."""
     cfg = _init_project(tmp_path / "p1", ranked=False)
     # Give peer g1 ranked capability so activation starts, then crash right after fence
@@ -230,7 +230,7 @@ def test_p0_1_p1_1_upgrade_recovery_loader_and_peer_identity_checks(tmp_path: Pa
         activate_ranked_queue(cfg2)
 
 
-def test_p0_2_p1_7_frozen_mappingproxy_probes_and_cross_lane_quiescence(tmp_path: Path) -> None:
+def test_frozen_mappingproxy_probes_and_cross_lane_quiescence(tmp_path: Path) -> None:
     """P0-2 & P1-7: frozen MappingProxyType ProjectIORequest works across slices & CPU resume restarts on GPU arrival."""
     cfg = _init_project(tmp_path / "p_frozen", ranked=True)
     spec_gpu = TaskSpec(command=["echo", "g"], working_directory=str(tmp_path), requested_gpus=1)
@@ -330,7 +330,7 @@ def test_p0_2_p1_7_frozen_mappingproxy_probes_and_cross_lane_quiescence(tmp_path
     assert q2["state"] == "active"
 
 
-def test_p0_3_p0_4_immutable_page_generations_and_strict_storage_errors(tmp_path: Path) -> None:
+def test_immutable_page_generations_and_strict_storage_errors(tmp_path: Path) -> None:
     """P0-3 & P0-4: crash before manifest swap preserves old generation; missing/corrupt state returns unresolved."""
     cfg = _init_project(tmp_path / "p_pages", ranked=True)
     spec = TaskSpec(command=["echo", "x"], working_directory=str(tmp_path), requested_gpus=1)
@@ -385,7 +385,7 @@ def test_p0_3_p0_4_immutable_page_generations_and_strict_storage_errors(tmp_path
     _ = op_id
 
 
-def test_p0_5_durable_submission_never_aborted_on_post_commit_sidecar_error(tmp_path: Path) -> None:
+def test_durable_submission_never_aborted_on_post_commit_sidecar_error(tmp_path: Path) -> None:
     """P0-5: exception during ready_v3 update after publish_submission(committed) preserves committed Tasks."""
     cfg = _init_project(tmp_path / "p_sub", ranked=True)
     spec = [{"command": ["echo", "durable"], "working_directory": str(tmp_path), "requested_gpus": 1}]
@@ -401,7 +401,7 @@ def test_p0_5_durable_submission_never_aborted_on_post_commit_sidecar_error(tmp_
     assert load_task(cfg, replay[0].task_id).state["projection"] == "queued"
 
 
-def test_p0_6_standalone_ranked_cpu_reservation(tmp_path: Path) -> None:
+def test_standalone_ranked_cpu_reservation(tmp_path: Path) -> None:
     """P0-6: standalone ranked CPU candidate reserves CPU via real reserve_cpu() without KeyError."""
     from qqtools.plugins.qexp.runtime.resources.cpu_lane import release_cpu, set_cpu_lane_capacity
 
@@ -452,7 +452,7 @@ def test_p0_6_standalone_ranked_cpu_reservation(tmp_path: Path) -> None:
     assert res["reservation"]["task_id"] == "cpu_standalone_1"
 
 
-def test_p0_8_p1_11_p1_12_model_validation_preview_and_grouped_workers(tmp_path: Path) -> None:
+def test_model_validation_preview_and_grouped_workers(tmp_path: Path) -> None:
     """P0-8, P1-11, P1-12: legacy rejects --front/--worker, ranked rejects offer_after>0, grouped allows remote --worker."""
     legacy_cfg = _init_project(tmp_path / "p_leg", ranked=False)
     ranked_cfg = _init_project(tmp_path / "p_rnk", ranked=True)
@@ -492,7 +492,7 @@ def test_p0_8_p1_11_p1_12_model_validation_preview_and_grouped_workers(tmp_path:
     )
 
 
-def test_p1_2_p1_3_p1_5_p1_6_p1_9_p1_10_p1_13_p2_1_hardening(tmp_path: Path) -> None:
+def test_ranked_queue_controls_seekable_pages_and_doctor_hardening(tmp_path: Path) -> None:
     """Covers P1-2, P1-3, P1-5, P1-6, P1-9, P1-10, P1-13 (seekable 10k-scale), and P2-1 (doctor)."""
     cfg = _init_project(tmp_path / "p_hard", ranked=True)
     grp = new_group("gH", "g1")
@@ -622,7 +622,7 @@ def test_p1_2_p1_3_p1_5_p1_6_p1_9_p1_10_p1_13_p2_1_hardening(tmp_path: Path) -> 
     assert page_read_calls == 1
 
 
-def test_p0_7_and_p1_4_prelaunch_queue_origin_and_group_discovery_ready_v3(tmp_path: Path) -> None:
+def test_prelaunch_queue_origin_and_group_discovery_ready_v3(tmp_path: Path) -> None:
     """P0-7: pre-activation queue_origin ('home'/'shared') allowed on ranked Tasks; P1-4: Group settlement uses ready_v3."""
     cfg = _init_project(tmp_path / "p07_p14", ranked=True)
     spec = TaskSpec(command=["echo", "p07"], working_directory=str(tmp_path), requested_gpus=1)

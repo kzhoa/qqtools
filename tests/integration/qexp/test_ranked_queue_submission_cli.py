@@ -180,7 +180,7 @@ def _run_cli(argv: list[str], *, capsys: pytest.CaptureFixture[str]) -> tuple[in
     return code, captured.out, captured.err
 
 
-def _strict_decode_3e22b186_resolved_context(operation: dict) -> dict:
+def _strict_decode_legacy_resolved_context(operation: dict) -> dict:
     """Replicate exact 3e22b186 strict resolved_context key-set and digest verification."""
     submission = operation["submission"]
     context = submission["resolved_context"]
@@ -202,7 +202,7 @@ def _strict_decode_3e22b186_resolved_context(operation: dict) -> dict:
     return context
 
 
-def test_p0_1_legacy_cli_submission_3e22b186_strict_decode_and_resumed_private_placement(
+def test_legacy_cli_submission_strict_decode_and_resumed_private_placement(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
@@ -258,7 +258,7 @@ def test_p0_1_legacy_cli_submission_3e22b186_strict_decode_and_resumed_private_p
     payload = json.loads(out)
     op_id = payload["operation"]["id"]
     persisted_op = read_json(submission_path(cfg.shared_root, op_id))
-    decoded_ctx = _strict_decode_3e22b186_resolved_context(persisted_op)
+    decoded_ctx = _strict_decode_legacy_resolved_context(persisted_op)
     assert "default_grouped_placement" not in decoded_ctx
 
     # Even if a caller explicitly passes default_grouped_placement="group" to submit_specs on cursor_v1,
@@ -271,7 +271,7 @@ def test_p0_1_legacy_cli_submission_3e22b186_strict_decode_and_resumed_private_p
         default_grouped_placement="group",
     )
     direct_op = read_json(submission_path(cfg.shared_root, direct_res.operation_id))
-    assert "default_grouped_placement" not in _strict_decode_3e22b186_resolved_context(direct_op)
+    assert "default_grouped_placement" not in _strict_decode_legacy_resolved_context(direct_op)
 
     # 3. Unfinished 2-task legacy grouped submission interrupted mid-commit (1 staged, 1 unstaged),
     # then resumed after ranked-queue-v1 activation -> BOTH Tasks retain private placement ("machines", ["g1"])!
@@ -303,7 +303,7 @@ def test_p0_1_legacy_cli_submission_3e22b186_strict_decode_and_resumed_private_p
 
     (unfinished_op_id,) = prepared_ops
     unfinished_doc = read_json(submission_path(cfg.shared_root, unfinished_op_id))
-    assert "default_grouped_placement" not in _strict_decode_3e22b186_resolved_context(unfinished_doc)
+    assert "default_grouped_placement" not in _strict_decode_legacy_resolved_context(unfinished_doc)
     t1_id, t2_id = unfinished_doc["submission"]["resolved_context"]["task_ids"]
     assert task_path(cfg.shared_root, t1_id).exists()
     assert not task_path(cfg.shared_root, t2_id).exists()
@@ -342,7 +342,7 @@ def test_p0_1_legacy_cli_submission_3e22b186_strict_decode_and_resumed_private_p
     assert json.loads(out_hist)["task_ids"] == payload["task_ids"]
 
 
-def test_p0_2_ranked_idempotency_distinguishes_group_pool_and_explicit_private(
+def test_ranked_idempotency_distinguishes_group_pool_and_explicit_private(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -478,7 +478,7 @@ def test_p0_2_ranked_idempotency_distinguishes_group_pool_and_explicit_private(
     assert load_task(cfg, tid_priv).placement == {"mode": "machines", "machines": ["g1"]}
 
 
-def test_p0_6_crash_after_schema_swap_with_oversized_activating_journal_recovers_migrated_claim(
+def test_crash_after_schema_swap_with_oversized_activating_journal_recovers_migrated_claim(
     tmp_path: Path,
 ) -> None:
     """P0-6 (S2): crash after ranked-queue-v1 swap before journal completion (with >1 MiB journal) recovers migrated prelaunch claim."""
@@ -623,7 +623,7 @@ def test_p0_6_crash_after_schema_swap_with_oversized_activating_journal_recovers
     assert read_json(journal_file)["ranked_queue_activation"]["state"] == "completed"
 
 
-def test_p0_9_malformed_post_commit_verification_envelope_raises_unknown_and_preserves_tasks(
+def test_malformed_post_commit_verification_envelope_raises_unknown_and_preserves_tasks(
     tmp_path: Path,
 ) -> None:
     """P0-9 (B6): malformed `{\"submission\": null}` or incomplete verification envelope raises SubmissionUnknown without abort cleanup."""
@@ -668,7 +668,7 @@ def test_p0_9_malformed_post_commit_verification_envelope_raises_unknown_and_pre
         assert load_task(cfg, replayed[0].task_id).state["projection"] == "queued"
 
 
-def test_p1_4_implicit_group_pool_submission_from_non_member_machine_succeeds_at_commit(
+def test_implicit_group_pool_submission_from_non_member_machine_succeeds_at_commit(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -714,7 +714,7 @@ def test_p1_4_implicit_group_pool_submission_from_non_member_machine_succeeds_at
         )
 
 
-def test_p1_5_strict_rank_block_validation_and_preparing_rank_authority_repair(
+def test_strict_rank_block_validation_and_preparing_rank_authority_repair(
     tmp_path: Path,
 ) -> None:
     """P1-5 (S8): reject partial/malformed allocated_ranks & missing commit_plan in activation; include preparing in rank repair."""
@@ -782,7 +782,7 @@ def test_p1_5_strict_rank_block_validation_and_preparing_rank_authority_repair(
     assert allocate_back(cfg_rep, 1) == [78]
 
 
-def test_p1_6_queued_handle_fails_closed_on_missing_submission_and_rejects_uncommitted_tasks(
+def test_queued_handle_fails_closed_on_missing_submission_and_rejects_uncommitted_tasks(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -867,7 +867,7 @@ def test_p1_6_queued_handle_fails_closed_on_missing_submission_and_rejects_uncom
     assert "submission" in err_missing_exp.lower()
 
 
-def test_p1_10_activation_heartbeat_rejects_future_timestamp_missing_machine_and_invalid_intervals(
+def test_activation_heartbeat_rejects_future_timestamp_missing_machine_and_invalid_intervals(
     tmp_path: Path,
 ) -> None:
     """P1-10 (S1): activation peer check rejects missing machine_name, future heartbeat_at, bool interval, and unbounded interval."""
@@ -900,7 +900,7 @@ def test_p1_10_activation_heartbeat_rejects_future_timestamp_missing_machine_and
     assert is_ranked_queue_project(cfg) is True
 
 
-def test_p1_3_retry_supersession_and_prelaunch_recovery_respect_subset_cap(tmp_path: Path) -> None:
+def test_retry_supersession_and_prelaunch_recovery_respect_subset_cap(tmp_path: Path) -> None:
     """P1-3: retry/supersession fail cleanly BEFORE Task/Claim/Attempt writes; prelaunch expiry degrades cleanly."""
     from qqtools.plugins.qexp.commands.task import retry as cmd_retry
     from qqtools.plugins.qexp.runtime.ready_v3 import (
