@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+## v1.4.5
+
+- qexp (compatibility level L0 / L1):
+  - Prune non-queued Tasks from the `offer-deadlines` index under `task_lock` with flat-locator revalidation so stale deadline entries do not block quiescence or maintenance.
+  - Bound `group_cancel` membership-coverage waits with bounded escalation to `intervention`, isolate waiting `group_cancel` descriptors from Idle Job blocking, schedule the earliest project-wide retry deadline across mixed descriptors, and persist crash-consistent additive `active_slots` scheduling metadata in `queue.json` (L1 machine-rolling compatible) for zero-read outbox idle classification.
+  - Pause Idle Job countdown across brief transient unknown demand instead of resetting immediately, and raise the quiescence probe slice deadline for slow shared storage.
+  - Surface Idle Job and maintenance blockers in `qexp status`, `qexp agent status`, and `qexp agent diagnostics active` via machine-local `maintenance-blockers.json` snapshots (L1 compatible) carrying freshness, coverage (`complete`/`partial`/`unavailable`), truncation, omission, and `work_generation` metadata.
+  - Ensure test-mode detached agents exit cleanly when their parent process dies.
+- `qqtools.o3` (compatibility level L0):
+  - Optimize `CGTP` in `qqtools.o3.nn.tensor_product` with guarded dense fusion for unweighted `uvu` (`c_in2 == 1`) contractions and pre-scaled Clebsch–Gordan buffers.
+
 ## v1.4.4
 
 - `qqtools.o3` / `qqtools.nn` (compatibility level L0):
