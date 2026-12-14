@@ -178,6 +178,7 @@ def _verify_active_peers_ranked_capable(cfg: object) -> list[str]:
 
 
 def _scan_live_non_terminal_tasks(root: Path) -> list[TaskRecord]:
+    # QQTOOLS-COMPAT-0037: Decode live cursor_v1 Tasks exclusively during L1 ranked-queue-v1 activation.
     tasks_dir = shared_paths(root)["tasks"]
     live: list[TaskRecord] = []
     if not tasks_dir.exists():
@@ -185,7 +186,7 @@ def _scan_live_non_terminal_tasks(root: Path) -> list[TaskRecord]:
     for entry in sorted(tasks_dir.iterdir()):
         if not entry.is_file() or not entry.name.endswith(".json"):
             continue
-        task = TaskRecord.from_dict(read_json(entry))
+        task = TaskRecord.from_dict(read_json(entry), allow_legacy_non_terminal=True)
         if task.state.get("projection") not in TERMINAL_TASK_PHASES:
             live.append(task)
     return live
@@ -388,7 +389,7 @@ def _reconstruct_assigned_ranks(root: Path) -> tuple[dict[str, int], dict[int, s
             if not entry.is_file() or not entry.name.endswith(".json"):
                 continue
             try:
-                task = TaskRecord.from_dict(read_json(entry))
+                task = TaskRecord.from_dict(read_json(entry), allow_legacy_non_terminal=True)
             except (OSError, ValueError) as exc:
                 raise RuntimeError(f"Cannot reconstruct assigned ranks: unreadable Task {entry}: {exc}") from exc
             if task.is_ranked_queue:

@@ -42,10 +42,11 @@ def test_legacy_tmux_policy_file_is_tolerated_on_disk(tmp_path: Path) -> None:
 
 def test_legacy_attempt_tmux_reference_is_tolerated(tmp_path: Path) -> None:
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
-    task = TaskRecord.new(
+    task = TaskRecord.new_ranked(
         task_id="000000000001",
         machine="gpu-1",
         spec=TaskSpec(["echo", "ok"], str(tmp_path), 1, None, "gpu"),
+        queue_rank=1,
     )
     task.attempt_control["current_attempt_number"] = 1
     task.attempt_control["next_attempt_number"] = 2

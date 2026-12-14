@@ -218,15 +218,6 @@ def _validate_continuous_options(args: argparse.Namespace) -> None:
             raise ValueError("--attempt cannot be combined with --follow.")
 
 
-def _split_machine_list(values: list[str] | None) -> list[str] | None:
-    if values is None:
-        return None
-    machines = [machine.strip() for value in values for machine in value.split(",")]
-    if not all(machines):
-        raise CliUsageError("--fallback-machines names must be comma-separated non-empty values.")
-    return machines
-
-
 def dispatch_project(
     args: argparse.Namespace,
     cfg: RootConfig,
@@ -448,52 +439,6 @@ def dispatch_project(
                 else 0
             )
             return CommandOutcome(exit_code, CliOutput(OutputKind.TASK_QUEUE_CONTROL, result))
-        elif handler == "task_availability_set":
-            has_fallback = args.fallback_machines is not None or args.fallback_group
-            has_offer = args.offer_after is not None or args.offer_now
-            if args.sharing is None and not has_offer and not has_fallback:
-                raise CliUsageError(
-                    "task availability set requires at least one setting "
-                    "(--sharing, --offer-after, --offer-now, --fallback-machines, or --fallback-group)."
-                )
-            if args.offer_now and args.offer_after is not None:
-                raise CliUsageError("--offer-now and --offer-after are mutually exclusive.")
-            if args.sharing == "private" and (has_offer or has_fallback):
-                raise CliUsageError(
-                    "--sharing private cannot be combined with offer timing or fallback machine options."
-                )
-            if has_fallback and args.sharing != "spillover" and args.offer_after is None:
-                raise CliUsageError(
-                    "--fallback-machines and --fallback-group require --sharing spillover or --offer-after."
-                )
-            try:
-                after_seconds = (
-                    plumbing_commands.parse_duration_seconds(args.offer_after) if args.offer_after is not None else None
-                )
-            except ValueError as exc:
-                raise CliUsageError(str(exc)) from exc
-            helper_machines = None if args.fallback_group else _split_machine_list(args.fallback_machines)
-            if not args.no_activate:
-                ensure_local_agent_active(cfg, reason="task-availability-set", **get_lifecycle_kwargs())
-            try:
-                if args.sharing == "private":
-                    result = task_commands.keep_local(cfg, args.task_id)
-                elif args.offer_now and args.sharing is None and not has_fallback:
-                    result = task_commands.offer(cfg, args.task_id)
-                else:
-                    result = task_commands.share(
-                        cfg,
-                        args.task_id,
-                        after_seconds=after_seconds,
-                        helper_machines=helper_machines,
-                    )
-            except FileNotFoundError as exc:
-                raise CliOperationalError(str(exc), code="task_not_found") from exc
-            except ValueError as exc:
-                raise CliOperationalError(str(exc), code="availability_rejected") from exc
-            payload = result.to_dict()
-            payload["outcome"] = "no_change" if payload["idempotent"] else "completed"
-            return CommandOutcome(0, CliOutput(OutputKind.AVAILABILITY, payload))
         elif handler == "task_attempts":
             attempt_number = getattr(args, "attempt_number", None)
             if attempt_number is not None:

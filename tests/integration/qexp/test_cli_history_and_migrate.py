@@ -1,8 +1,7 @@
-"""Integration tests for `qexp history` newest-first pagination and `qexp admin migrate`."""
+"""Integration tests for `qexp history` newest-first pagination and output."""
 
 from __future__ import annotations
 
-import hashlib
 import json
 import shlex
 from pathlib import Path
@@ -11,19 +10,27 @@ import pytest
 
 from qqtools.plugins.qexp import init_shared_root, submit
 from qqtools.plugins.qexp.cli import entrypoint
-from qqtools.plugins.qexp.runtime import submission_plan
-from qqtools.plugins.qexp.runtime.paths import shared_paths, task_path
-from qqtools.plugins.qexp.runtime.registration_protocol import reservation_path
+from qqtools.plugins.qexp.runtime.observation.maintenance import ObservationMaintenance, request_rebuild
+from qqtools.plugins.qexp.runtime.observation.projection import read_state
+from qqtools.plugins.qexp.runtime.paths import task_path
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
-from qqtools.plugins.qexp.runtime.submission import submit_specs
-from qqtools.plugins.qexp.task_id_migration import (
-    SUPPORTED_REQUIRED_CAPABILITIES,
-    TASK_ID_MIGRATION_FENCE,
-    _rebuild_observation,
-)
-from tests.fixtures.qexp_fault_worlds import make_schema6_project
 
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
+
+
+def _rebuild_observation(cfg) -> None:
+    if read_state(cfg) is not None:
+        request_rebuild(cfg)
+    worker = ObservationMaintenance(cfg)
+    try:
+        for _ in range(500):
+            worker.advance()
+            state = read_state(cfg)
+            if state is not None and state.get("state") == "active" and not state.get("dirty"):
+                return
+        raise AssertionError(f"observation index did not converge: {read_state(cfg)!r}")
+    finally:
+        worker.close()
 
 
 def test_history_cross_page_mixed_terminal_monotonic_order(tmp_path: Path, capsys) -> None:
@@ -184,247 +191,3 @@ def test_history_populates_attempt_duration_exit_code_and_handles_no_attempt(
     )
     with pytest.raises(obs_api.ObservationError, match="changed"):
         obs_api.list_history_page(cfg, page_size=2)
-
-
-def test_admin_migrate_bypasses_format7_handles_blocker_apply_and_interrupted_resume(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
-) -> None:
-    cfg = make_schema6_project(tmp_path, monkeypatch)
-    runtime_root = tmp_path / "local-machine"
-
-    # 1. Early registration reservation blocker: downstream checks MUST NOT appear as verified.
-    res_path = reservation_path(cfg)
-    res_path.parent.mkdir(parents=True, exist_ok=True)
-    atomic_replace(res_path, {"reservation": {"version": 1, "machine_name": "host"}})
-    rc = entrypoint.main(
-        [
-            "--machine-runtime-root",
-            str(runtime_root),
-            "admin",
-            "migrate",
-            str(cfg.project_root),
-            "--dry-run",
-        ]
-    )
-    assert rc == 1
-    blocked_out = capsys.readouterr().out
-    assert "[blocked]" in blocked_out
-    assert "[not checked]" in blocked_out
-    assert "[manual]" in blocked_out
-    assert "[verified]" not in blocked_out
-    res_path.unlink()
-
-    # 2. Clean dry-run on schema-6 succeeds via real `qexp admin migrate` (bypassing _resolve_cfg).
-    rc = entrypoint.main(
-        [
-            "--machine-runtime-root",
-            str(runtime_root),
-            "admin",
-            "migrate",
-            str(cfg.project_root),
-            "--dry-run",
-        ]
-    )
-    assert rc == 0
-    dry_out = capsys.readouterr().out
-    assert "[verified]" in dry_out
-    assert "[manual]" in dry_out
-    assert "Ready to apply" in dry_out
-
-    # 3. Interrupted fenced project dry-run reports interrupted state without format-7 rejection.
-    schema_path = cfg.shared_root / "schema/version.json"
-    schema_doc = read_json(schema_path)
-    schema_doc["schema"]["required_capabilities"].append(TASK_ID_MIGRATION_FENCE)
-    atomic_replace(schema_path, schema_doc)
-    rc = entrypoint.main(
-        [
-            "--machine-runtime-root",
-            str(runtime_root),
-            "admin",
-            "migrate",
-            str(cfg.project_root),
-            "--dry-run",
-            "--json",
-        ]
-    )
-    assert rc == 0
-    interrupted_payload = json.loads(capsys.readouterr().out)
-    assert interrupted_payload["state"] == "interrupted"
-
-    # 4. Resume/apply completes cutover to schema 7.
-    rc = entrypoint.main(
-        [
-            "--machine-runtime-root",
-            str(runtime_root),
-            "admin",
-            "migrate",
-            str(cfg.project_root),
-            "--exclusive-storage",
-            "--machines-drained",
-        ]
-    )
-    assert rc == 0
-    done_out = capsys.readouterr().out
-    assert "Migrated" in done_out
-    assert "rename_map.json" in done_out
-    assert read_json(schema_path)["schema"]["version"] == 7
-
-
-def _migration_cli(cfg, runtime, capsys, *, apply=False):
-    flags = ["--exclusive-storage", "--machines-drained"] if apply else ["--dry-run"]
-    code = entrypoint.main(
-        ["--machine-runtime-root", str(runtime), "admin", "migrate", str(cfg.project_root), "--json", *flags]
-    )
-    streams = capsys.readouterr()
-    return code, json.loads(streams.out), streams.err
-
-
-def _snapshot(*roots):
-    return {p: p.read_bytes() if p.is_file() else None for root in roots for p in root.rglob("*")}
-
-
-def test_inspection_collects_independent_blockers_without_writes(tmp_path, monkeypatch, capsys):
-    cfg = make_schema6_project(tmp_path, monkeypatch)
-    root = cfg.shared_root
-    runtime = tmp_path / "machine"
-    project_id = read_json(root / "project/identity.json")["project"]["project_id"]
-    for index in range(7):
-        atomic_replace(
-            runtime / f"cpu-reservations/active/r{index}.json",
-            {"reservation": {"reservation_id": f"r{index}", "project_id": project_id, "task_id": "same"}},
-        )
-    journal = root / "schema/group-ready-members-upgrade.json"
-    atomic_replace(journal, {"group_ready_members_upgrade": {"phase": "building", "activation_id": "session-1"}})
-    active = shared_paths(root)["group_control_active"] / "remove.json"
-    atomic_replace(
-        active,
-        {"group_control": {"state": "blocked", "operation_id": "remove", "blocked_reason": "membership_uncertified"}},
-    )
-    atomic_replace(root / "claims/archive/legacy/1.json", {"claim_archive": {"task_id": "other", "claim": {}}})
-    (root / "tasks/bad.json").write_text("{")
-    (root / "attempts/bad").mkdir()
-    (root / "attempts/bad/1.json").write_text(json.dumps({"attempt": {"task_id": "bad", "phase": "running"}}))
-    atomic_replace(root / "progress-v3/legacy/bad.json", {"task_id": "other"})
-    before = _snapshot(root, runtime)
-    for apply in (False, True):
-        code, payload, log = _migration_cli(cfg, runtime, capsys, apply=apply)
-        assert code == 1 and payload["state"] == "blocked" and payload["blocker"]
-        checks = {c["category"]: c for c in payload["checks"]}
-        for key in (
-            "local_drain",
-            "operations",
-            "tasks",
-            "attempts",
-            "claims",
-        ):
-            assert checks[key]["status"] == "blocked", checks[key]
-        assert checks["membership"]["status"] == "not_checked"
-        observation = checks["local_drain"]["details"]["observation"]
-        assert observation["counts"]["cpu_active"] == 7 and len(observation["examples"]["cpu_active"]) == 5
-        for key, path in (
-            ("group_ready_members_upgrade", journal),
-            ("progress", root / "progress-v3/legacy/bad.json"),
-        ):
-            assert checks[key]["status"] == "warning"
-            assert checks[key]["details"]["warnings"]["examples"][0]["path"] == str(path)
-        assert "membership_uncertified" in checks["operations"]["reason"]
-        assert "initial inventory" in log
-        assert _snapshot(root, runtime) == before
-
-
-def test_unexpected_work_directory_blocks_preview_and_apply(tmp_path, monkeypatch, capsys):
-    cfg = make_schema6_project(tmp_path, monkeypatch)
-    directory = cfg.shared_root / "upgrades/task-id-v140"
-    directory.mkdir(parents=True)
-    before = _snapshot(cfg.shared_root)
-    for apply in (True, False):
-        code, payload, _ = _migration_cli(cfg, tmp_path / "local-machine", capsys, apply=apply)
-        assert code == 1 and str(directory) in payload["blocker"]
-        assert _snapshot(cfg.shared_root) == before
-
-
-def test_verified_rebuild_phase_survives_local_blocker(tmp_path, monkeypatch, capsys):
-    from qqtools.plugins.qexp import task_id_migration as migration
-
-    cfg = make_schema6_project(tmp_path, monkeypatch)
-    runtime = tmp_path / "local-machine"
-    with monkeypatch.context() as patch:
-
-        def interrupt(*args):
-            raise InterruptedError("test interruption")
-
-        patch.setattr(migration, "_rebuild", interrupt)
-        assert _migration_cli(cfg, runtime, capsys, apply=True)[0] == 1
-    project_id = read_json(cfg.shared_root / "project/identity.json")["project"]["project_id"]
-    reservation = runtime / "cpu-reservations/provisional/r.json"
-    atomic_replace(reservation, {"reservation": {"reservation_id": "r", "project_id": project_id}})
-    work = cfg.shared_root / "upgrades/task-id-v140"
-    before = _snapshot(work, runtime)
-    for apply in (False, True):
-        code, payload, _ = _migration_cli(cfg, runtime, capsys, apply=apply)
-        assert (code, payload["state"], payload["phase"]) == (1, "blocked", "rebuild")
-        assert "local reservations" in payload["blocker"]
-        assert (
-            "Keep storage exclusive" in payload["next_action"]
-            and "--exclusive-storage --machines-drained" in payload["next_action"]
-        )
-        assert _snapshot(work, runtime) == before
-    reservation.unlink()
-    assert _migration_cli(cfg, runtime, capsys, apply=True)[1]["state"] == "completed"
-
-
-def test_cli_reports_progress_during_slow_inventory(tmp_path, monkeypatch):
-    import subprocess
-    import sys
-
-    cfg = make_schema6_project(tmp_path, monkeypatch)
-    script = """
-import sys, time
-from qqtools.plugins.qexp import task_id_migration
-from qqtools.plugins.qexp.cli.entrypoint import main
-inventory = task_id_migration._inventory
-def slow_inventory(*args, **kwargs):
-    time.sleep(2.5)
-    return inventory(*args, **kwargs)
-task_id_migration._inventory = slow_inventory
-raise SystemExit(main(sys.argv[1:]))
-"""
-    with subprocess.Popen(
-        [
-            sys.executable,
-            "-c",
-            script,
-            "--machine-runtime-root",
-            str(tmp_path / "machine"),
-            "admin",
-            "migrate",
-            str(cfg.project_root),
-            "--dry-run",
-            "--json",
-        ],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    ) as child:
-        assert "migration admission" in child.stderr.readline()
-        assert child.poll() is None
-        stdout, stderr = child.communicate(timeout=30)
-    assert child.returncode == 0 and json.loads(stdout)["state"] == "ready"
-    assert 2 <= stderr.count("initial inventory") <= 5 and "records=" in stderr
-
-
-def test_busy_lock_and_unsafe_root_leave_inventory_unchecked(tmp_path, monkeypatch, capsys):
-    from qqtools.plugins.qexp.runtime.locks import schema_lock
-
-    cfg = make_schema6_project(tmp_path, monkeypatch)
-    with schema_lock(cfg.shared_root):
-        code, data, _ = _migration_cli(cfg, tmp_path / "machine", capsys)
-    assert code == 1 and str(cfg.shared_root / "locks/schema.lock") in data["blocker"]
-    assert all(check["status"] == "not_checked" for check in data["checks"] if check["category"] == "tasks")
-    alias = tmp_path / "alias"
-    alias.symlink_to(cfg.project_root, target_is_directory=True)
-    code = entrypoint.main(["admin", "migrate", str(alias), "--dry-run", "--json"])
-    data = json.loads(capsys.readouterr().out)
-    assert code == 1 and all(
-        check["status"] == "not_checked" for check in data["checks"] if check["category"] == "attempts"
-    )

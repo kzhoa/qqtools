@@ -6,8 +6,6 @@ from pathlib import Path
 
 import pytest
 
-from qqtools.plugins.qexp.agent.dispatch_probe import PrimaryProbeSession
-from qqtools.plugins.qexp.agent.primary_probe_transport import encode_probe_session
 from qqtools.plugins.qexp.agent.project_io.protocol import (
     PROJECT_IO_MAX_RECORD_BYTES,
     PROJECT_IO_PROTOCOL_VERSION,
@@ -238,7 +236,7 @@ def _primary_probe_request(tmp_path: Path) -> ProjectIORequest:
             "visible_capacity": 2,
             "free_capacity": 1,
             "group_gpu_usage": {"exp": 1},
-            "probe_state": encode_probe_session(PrimaryProbeSession(), "project-a", "gpu"),
+            "probe_state": {"scheduling_model": "ranked_queue_v1", "continuation": None},
         },
     )
 
@@ -246,7 +244,7 @@ def _primary_probe_request(tmp_path: Path) -> ProjectIORequest:
 def _quiescence_request(tmp_path: Path, kind: str) -> ProjectIORequest:
     parameters = {
         "machine_name": "gpu-1",
-        "probe_state": encode_probe_session(PrimaryProbeSession(), "project-a", "gpu"),
+        "probe_state": {"scheduling_model": "ranked_queue_v1", "continuation": None},
     }
     if kind == "idle_job_probe":
         parameters.update(gpu_capacity=0, cpu_capacity=2)
@@ -269,36 +267,47 @@ def test_quiescence_probe_has_closed_non_authorizing_parameters(tmp_path, kind):
 def test_quiescence_probe_rejects_primary_rechecks_in_requests_and_results(tmp_path, kind):
     request = _quiescence_request(tmp_path, kind)
     parameters = request.to_dict()["project_io_request"]["parameters"]
-    state = parameters["probe_state"]
-    state["routes"]["home"]["recheck"] = {"cursor": None, "is_active": True, "started_at_route_start": True}
+    legacy_recheck_state = {
+        "routes": {
+            "home": {"is_complete": False, "revision": 0, "cursor": None, "recheck": {"cursor": None}},
+            "shared": {"is_complete": False, "revision": 0, "cursor": None, "recheck": None},
+        },
+        "pending_scopes": [],
+        "next_recheck_scope": None,
+    }
     with pytest.raises(ValueError, match="dependency rechecks"):
-        replace(request, parameters=parameters)
-    with pytest.raises(ValueError, match="dependency rechecks"):
-        ProjectIOResult(request, "completed", None, "2026-09-28T00:00:01Z", {"state": "pending", "probe_state": state})
+        replace(request, parameters={**parameters, "probe_state": legacy_recheck_state})
+    with pytest.raises(ValueError, match="ranked_queue_v1"):
+        ProjectIOResult(
+            request,
+            "completed",
+            None,
+            "2026-09-28T00:00:01Z",
+            {"scheduling_model": "ranked_queue_v1", "state": "pending", "probe_state": legacy_recheck_state},
+        )
 
 
 @pytest.mark.parametrize("kind", ["scheduler_quiescence_probe", "idle_job_probe"])
-def test_quiescence_proof_requires_both_routes_and_no_pending_scopes(tmp_path, kind):
+def test_quiescence_proof_requires_ranked_queue_v1_envelope(tmp_path, kind):
     request = _quiescence_request(tmp_path, kind)
-    state = request.to_dict()["project_io_request"]["parameters"]["probe_state"]
+    state = {"scheduling_model": "ranked_queue_v1", "continuation": {"lane": "gpu", "cursor": None}}
 
-    def result(status):
+    def result(status, *, scheduling_model="ranked_queue_v1", probe_state=state):
         return ProjectIOResult(
-            request, "completed", None, "2026-09-28T00:00:01Z", {"state": status, "probe_state": state}
+            request,
+            "completed",
+            None,
+            "2026-09-28T00:00:01Z",
+            {"scheduling_model": scheduling_model, "state": status, "probe_state": probe_state},
         )
 
     pending = result("pending")
     assert ProjectIOResult.from_dict(pending.to_dict()) == pending
-    state["routes"]["home"].update(is_complete=True, revision=1)
-    state["pending_scopes"] = []
-    with pytest.raises(ValueError, match="both complete routes"):
-        result("quiescent")
-    state["routes"]["shared"].update(is_complete=True, revision=2)
-    state["pending_scopes"] = ["home"]
-    with pytest.raises(ValueError, match="both complete routes"):
-        result("quiescent")
-    state["pending_scopes"] = []
-    complete = result("quiescent")
+    with pytest.raises(ValueError, match="ranked_queue_v1"):
+        result("quiescent", scheduling_model="cursor_v1")
+    with pytest.raises(ValueError, match="ranked_queue_v1"):
+        result("quiescent", probe_state={"routes": {}})
+    complete = result("quiescent", probe_state={"scheduling_model": "ranked_queue_v1", "continuation": None})
     assert ProjectIOResult.from_dict(complete.to_dict()) == complete
 
 
@@ -338,19 +347,48 @@ def test_primary_probe_request_rejects_invalid_inputs(tmp_path, field, value):
         replace(request, parameters=parameters)
 
 
-def test_primary_absence_requires_both_exact_completed_watermarks(tmp_path):
+def test_primary_absence_requires_ranked_emptiness_witness_and_null_route_revisions(tmp_path):
     request = _primary_probe_request(tmp_path)
-    state = encode_probe_session(PrimaryProbeSession(), "project-a", "gpu")
-    evidence = {"demand": "no_primary_demand", "probe_state": state, "route_revisions": {"home": 2, "shared": 3}}
-    with pytest.raises(ValueError, match="completed baseline"):
-        ProjectIOResult(request, "completed", None, "2026-09-28T00:00:01Z", evidence)
-    for scope, revision in evidence["route_revisions"].items():
-        state["routes"][scope].update(is_complete=True, revision=revision)
+    state = {"scheduling_model": "ranked_queue_v1", "continuation": None}
+    witness = {
+        "scheduling_model": "ranked_queue_v1",
+        "index_revision": 2,
+        "rebuild_generation": 1,
+        "owners_revision": 3,
+        "owners_digest": "a" * 64,
+        "groups_digest": "b" * 64,
+        "activation_epoch": "c" * 32,
+        "activation_sequence": 1,
+        "min_aggregation_needed": None,
+        "min_exceeded_visible_needed": None,
+        "limit_blocked_group_usage": {},
+        "earliest_offer_deadline_utc": None,
+    }
+    evidence = {
+        "scheduling_model": "ranked_queue_v1",
+        "demand": "no_primary_demand",
+        "probe_state": state,
+        "route_revisions": None,
+        "emptiness_witness": witness,
+    }
     result = ProjectIOResult(request, "completed", None, "2026-09-28T00:00:01Z", evidence)
     assert ProjectIOResult.from_dict(result.to_dict()) == result
-    evidence["route_revisions"]["home"] = 4
-    with pytest.raises(ValueError, match="completed baseline"):
-        ProjectIOResult(request, "completed", None, "2026-09-28T00:00:01Z", evidence)
+    with pytest.raises(ValueError, match="route_revisions must be null"):
+        ProjectIOResult(
+            request,
+            "completed",
+            None,
+            "2026-09-28T00:00:01Z",
+            {**evidence, "route_revisions": {"home": 2, "shared": 3}},
+        )
+    with pytest.raises(ValueError, match="non-absence primary probe"):
+        ProjectIOResult(
+            request,
+            "completed",
+            None,
+            "2026-09-28T00:00:01Z",
+            {**evidence, "demand": "runnable_now"},
+        )
 
 
 def _running_publication_request(tmp_path: Path) -> ProjectIORequest:
@@ -884,17 +922,14 @@ def test_authority_renewal_protocol_requires_exact_observation_and_no_local_effe
 def test_scheduler_claim_request_freezes_nested_candidate_and_offer(tmp_path: Path) -> None:
     base = _request(tmp_path)
     candidate = {
+        "scheduling_model": "ranked_queue_v1",
+        "kind": "ready_v3_bucket_entry",
         "task_id": "task-a",
         "task_revision": 4,
-        "ready_identity": "task-a.2",
         "ready_generation": 2,
-        "ready_scope": "home",
-        "ready_revision": 3,
-        "catalog_revision": 2,
-        "catalog_page": 0,
-        "partition": "00",
-        "marker_name": "task-a.2.json",
-        "home_machine": "gpu-1",
+        "queue_rank": 1,
+        "bucket_key": "0:pool:01:0:gpu",
+        "bucket_revision": 3,
         "attempt_number": 1,
         "attempt_id": "task-a-attempt-1",
         "fencing_token": 1,
@@ -953,39 +988,6 @@ def test_scheduler_claim_request_freezes_nested_candidate_and_offer(tmp_path: Pa
             "admission_role": "primary",
             "candidate": candidate,
             "offer": offer,
-            "cursor": {
-                "namespace": "scheduler-primary-gpu",
-                "routes": {
-                    "home": {
-                        "observed": {
-                            "catalog_page": None,
-                            "partition": None,
-                            "after_name": None,
-                            "revision": 0,
-                        },
-                        "next": {
-                            "catalog_page": candidate["catalog_page"],
-                            "partition": candidate["partition"],
-                            "after_name": candidate["marker_name"],
-                            "revision": 1,
-                        },
-                    },
-                    "shared": {
-                        "observed": {
-                            "catalog_page": None,
-                            "partition": None,
-                            "after_name": None,
-                            "revision": 0,
-                        },
-                        "next": {
-                            "catalog_page": None,
-                            "partition": None,
-                            "after_name": None,
-                            "revision": 0,
-                        },
-                    },
-                },
-            },
         },
     )
 
@@ -1003,83 +1005,16 @@ def test_scheduler_claim_request_freezes_nested_candidate_and_offer(tmp_path: Pa
     with pytest.raises(ValueError, match="offer identity"):
         ProjectIORequest.from_dict(mismatched)
 
-    incomplete_group = request.to_dict()
-    incomplete_group["project_io_request"]["parameters"]["candidate"]["group_name"] = "group-a"
-    incomplete_group["project_io_request"]["parameters"]["offer"]["group_name"] = "group-a"
-    with pytest.raises(ValueError, match="lacks Group"):
-        ProjectIORequest.from_dict(incomplete_group)
-
     wrong_offer_id = request.to_dict()
     wrong_offer_id["project_io_request"]["provisional_offer_id"] = "a" * 32
     with pytest.raises(ValueError, match="provisional_offer_id"):
         ProjectIORequest.from_dict(wrong_offer_id)
-
-    nonadvancing = request.to_dict()
-    claim_parameters = nonadvancing["project_io_request"]["parameters"]
-    claim_parameters["cursor"]["routes"]["home"]["observed"] = dict(
-        claim_parameters["cursor"]["routes"]["home"]["next"]
-    )
-    with pytest.raises(ValueError, match="cursor does not advance"):
-        ProjectIORequest.from_dict(nonadvancing)
 
     wrong_role = request.to_dict()
     wrong_role["project_io_request"]["parameters"]["candidate"]["admission_role"] = "borrow"
     wrong_role["project_io_request"]["parameters"]["admission_role"] = "borrow"
     with pytest.raises(ValueError, match="ungrouped candidate"):
         ProjectIORequest.from_dict(wrong_role)
-
-
-def _scheduler_cursor_commit_request(tmp_path: Path) -> ProjectIORequest:
-    base = _request(tmp_path)
-    unchanged = {"catalog_page": None, "partition": None, "after_name": None, "revision": 0}
-    advanced = {"catalog_page": 0, "partition": "00", "after_name": "task-a.1.json", "revision": 1}
-    return ProjectIORequest(
-        protocol_version=base.protocol_version,
-        runtime_id=base.runtime_id,
-        executor_epoch=base.executor_epoch,
-        request_id=base.request_id,
-        operation_kind="scheduler_cursor_commit",
-        project_id=base.project_id,
-        canonical_shared_root=base.canonical_shared_root,
-        registration_generation=base.registration_generation,
-        registry_revision=base.registry_revision,
-        source_revisions=base.source_revisions,
-        provisional_offer_id=None,
-        prepared_at=base.prepared_at,
-        parameters={
-            "machine_name": "gpu-1",
-            "cursor": {
-                "namespace": "scheduler-primary-gpu",
-                "routes": {
-                    "home": {"observed": unchanged, "next": advanced},
-                    "shared": {"observed": unchanged, "next": unchanged},
-                },
-            },
-        },
-    )
-
-
-def test_scheduler_cursor_commit_protocol_is_strict_monotonic_and_bounded(tmp_path: Path) -> None:
-    request = _scheduler_cursor_commit_request(tmp_path)
-    assert ProjectIORequest.from_dict(request.to_dict()) == request
-    result = ProjectIOResult(
-        request=request,
-        status="completed",
-        reason_code=None,
-        completed_at="2026-09-28T00:00:01Z",
-        evidence={"routes": {"home": "committed", "shared": "already_applied"}},
-    )
-    assert ProjectIOResult.from_dict(result.to_dict()) == result
-
-    regressed = request.to_dict()
-    regressed["project_io_request"]["parameters"]["cursor"]["routes"]["home"]["next"]["revision"] = 0
-    with pytest.raises(ValueError, match="revision|advance|monotonic"):
-        ProjectIORequest.from_dict(regressed)
-
-    unknown_outcome = result.to_dict()
-    unknown_outcome["project_io_result"]["evidence"]["routes"]["home"] = "mostly_committed"
-    with pytest.raises(ValueError, match="route|outcome|evidence"):
-        ProjectIOResult.from_dict(unknown_outcome)
 
 
 def test_scheduler_launch_authorize_protocol_rejects_identity_and_result_drift(tmp_path: Path) -> None:

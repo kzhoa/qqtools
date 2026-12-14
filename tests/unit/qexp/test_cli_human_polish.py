@@ -205,69 +205,11 @@ def test_project_list_and_use_human_output_hide_internal_columns_by_default() ->
     assert "Selected default project: /shared/proj" in ctx_text
 
 
-def test_admin_migrate_parser_bypasses_project_cfg_and_renders_honest_states() -> None:
+def test_retired_admin_migrate_is_rejected_by_parser() -> None:
     parser = build_parser()
-    parsed = parser.parse_args(["admin", "migrate", "/shared/proj", "--dry-run"])
-    assert parsed.command_spec.handler == "admin_migrate"
-    assert parsed.command_spec.context is ContextKind.NONE
-
-    blocked = render(
-        CliOutput(
-            OutputKind.OFFLINE_MIGRATION,
-            {
-                "project": "/shared/proj",
-                "dry_run": True,
-                "state": "blocked",
-                "blocker": "machine g4 still has an active registration reservation",
-                "renames": None,
-                "phase": None,
-            },
-        ),
-        "human",
-    )
-    assert "[blocked]" in blocked
-    assert "[not checked]" in blocked
-    assert "[manual]" in blocked
-    assert "[verified]" not in blocked
-
-    ready_with_rt = render(
-        CliOutput(
-            OutputKind.OFFLINE_MIGRATION,
-            {
-                "project": "/shared/proj/.qexp",
-                "dry_run": True,
-                "state": "ready",
-                "blocker": None,
-                "renames": 3,
-                "phase": None,
-            },
-            {"machine_runtime_root": "/tmp/custom-rt"},
-        ),
-        "human",
-    )
-    assert (
-        "--machine-runtime-root /tmp/custom-rt admin migrate /shared/proj/.qexp --exclusive-storage --machines-drained"
-        in ready_with_rt
-    )
-
-    completed_dot_qexp = render(
-        CliOutput(
-            OutputKind.OFFLINE_MIGRATION,
-            {
-                "project": "/shared/proj/.qexp",
-                "dry_run": False,
-                "state": "completed",
-                "blocker": None,
-                "renames": 3,
-                "phase": None,
-            },
-            {"machine_runtime_root": "/tmp/custom-rt"},
-        ),
-        "human",
-    )
-    assert ".qexp/.qexp" not in completed_dot_qexp
-    assert "Rename map: /shared/proj/.qexp/upgrades/task-id-v140/rename_map.json" in completed_dot_qexp
-    assert "--machine-runtime-root /tmp/custom-rt project register" in completed_dot_qexp
+    with pytest.raises(SystemExit) as exc:
+        parser.parse_args(["admin", "migrate", "/shared/proj", "--dry-run"])
+    assert exc.value.code == 2
 
 
 def test_history_empty_intermediate_page_preserves_continuation_and_plumbing_parity() -> None:
@@ -336,7 +278,8 @@ def test_run_help_groups_at_terminal_width(width, tty, monkeypatch):
     assert help_result.code == 0
     basic, advanced = help_result.out.split("Basic Options:", 1)[1].split("Advanced Options:", 1)
     assert "--name" in basic and "--gpus" in basic and "--dry-run" in basic
-    assert "--home-machine" in advanced and "--no-live-progress" in advanced and "--idempotency-key" in advanced
+    assert "--worker" in help_result.out and "--home-machine" not in help_result.out
+    assert "--no-live-progress" in advanced and "--idempotency-key" in advanced
     assert "Example: qexp run --gpus 1 -- python train.py" in " ".join(help_result.out.split())
     assert all(len(line) <= width for line in help_result.out.splitlines())
 
@@ -461,7 +404,7 @@ def test_ps_aligns_task_columns_and_styles_section_headings_and_why_state() -> N
             "name": "fail",
             "spec": {"command": ["python", "train.py"]},
             "state": {"projection": "failed", "reason": "nonzero_exit"},
-            "placement_policy": {"home_machine": "g2"},
+            "placement": {"mode": "machines", "machines": ["g2"]},
             "attempt_control": {"current_attempt_number": 1},
             "attempts": [{"attempt": {"attempt_number": 1, "machine_name": "g2", "result": {"exit_code": 1}}}],
         },

@@ -37,24 +37,7 @@
     "preview": null,
     "error": {
       "code": "submission_aborted",
-      "message": "Group 'exp' ready-member publication failed; grouped mutation is disabled.",
-      "diagnostic": {
-        "version": 1,
-        "component": "group_ready_members",
-        "operation": "publish",
-        "stage": "entry_validate",
-        "check_id": "write.member_page.size",
-        "reason_code": "member_page_too_large",
-        "facts": {"record_type": "member_page", "actual_bytes": 65537, "limit_bytes": 65536},
-        "exception_type": "JSONRecordSizeError",
-        "task_id": "task-42",
-        "generation": 1,
-        "group_name": "exp",
-        "input_index": 3,
-        "errno": null,
-        "json_line": null,
-        "json_column": null
-      }
+      "message": "Group 'exp' subset cap exceeded in ready_v3; submission was aborted before mutating Task truth."
     },
     "activation": null
   },
@@ -102,10 +85,7 @@
           "working_directory": "/projects/a",
           "requested_gpus": 1,
           "requested_cpus": null,
-          "home_machine": "gpu-1",
-          "sharing_mode": "private",
-          "fallback_machines": "group",
-          "offer_after_seconds": null,
+          "placement": {"mode": "machines", "machines": ["gpu-1"]},
           "depends_on_task_ids": [],
           "sources": {"requested_gpus": "builtin"}
         }

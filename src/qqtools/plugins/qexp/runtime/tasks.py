@@ -5,9 +5,9 @@ from __future__ import annotations
 from contextlib import nullcontext
 from typing import Callable
 
-from .locks import is_ranked_queue_held, is_schema_writer_lock_held
+from .locks import is_schema_writer_lock_held
 from .paths import task_path
-from .project_format import RANKED_QUEUE_CAPABILITY, is_ranked_queue_project, validate_project_format
+from .project_format import validate_project_format
 from .records import TaskRecord, utc_now, validate_task_record_for_project
 from .store import atomic_replace, fenced_mutations, read_json, sync_directory_fenced
 from .work_budget import diagnostic_increment, diagnostic_span
@@ -16,20 +16,19 @@ from .work_budget import diagnostic_increment, diagnostic_span
 def load_task(cfg: object, task_id: str, *, validate_context: bool = True) -> TaskRecord:
     with diagnostic_span("task_json_read"):
         diagnostic_increment("task_json_read.records")
-        ranked: bool | None = None
+        validate_ranked = False
         if validate_context:
-            held_ranked = is_ranked_queue_held(cfg)
-            if held_ranked is not None:
-                ranked = held_ranked
-            else:
+            if not is_schema_writer_lock_held(cfg):
                 schema_path = cfg.shared_root / "schema" / "version.json"
                 if schema_path.exists():
-                    schema = validate_project_format(cfg)
-                    ranked = RANKED_QUEUE_CAPABILITY in schema.get("required_capabilities", [])
+                    validate_project_format(cfg)
+                    validate_ranked = True
+            else:
+                validate_ranked = True
         value = read_json(task_path(cfg.shared_root, task_id))
         record = TaskRecord.from_dict(value)
-        if ranked is not None:
-            validate_task_record_for_project(record, ranked_queue=ranked)
+        if validate_ranked:
+            validate_task_record_for_project(record, ranked_queue=True)
         return record
 
 
@@ -63,18 +62,10 @@ def save_task(
 ) -> None:
     from .observation import projection as observation_projection
     from .project_activation import project_activation_transaction
-    from .ready import assert_ready_writer_compatible
-    from .ready.index import task_should_have_ready_marker
 
-    held_ranked = is_ranked_queue_held(cfg)
-    if held_ranked is not None:
-        ranked = held_ranked
-    else:
-        schema = validate_project_format(cfg)
-        ranked = RANKED_QUEUE_CAPABILITY in schema.get("required_capabilities", [])
-        if not ranked:
-            assert_ready_writer_compatible(cfg)
-    validate_task_record_for_project(task, ranked_queue=ranked)
+    if not is_schema_writer_lock_held(cfg):
+        validate_project_format(cfg)
+    validate_task_record_for_project(task, ranked_queue=True)
     path = task_path(cfg.shared_root, task.task_id)
 
     def write_truth(previous: TaskRecord | None) -> None:
@@ -82,9 +73,7 @@ def save_task(
         reason = None
         if phase == "succeeded":
             reason = "dependency_satisfied"
-        elif task.ready_generation > 0 and (
-            _ranked_task_should_emit_ready_activation(task) if ranked else task_should_have_ready_marker(task)
-        ):
+        elif task.ready_generation > 0 and _ranked_task_should_emit_ready_activation(task):
             reason = "task_ready"
         activation = (
             project_activation_transaction(cfg, reason, before_write=mutation_fence)
@@ -132,16 +121,9 @@ def delete_task(
 ) -> None:
     """Durably delete Task truth and retire its observation memberships."""
     from .observation.projection import delete_task_truth
-    from .ready import assert_ready_writer_compatible
 
-    held_ranked = is_ranked_queue_held(cfg)
-    if held_ranked is not None:
-        ranked = held_ranked
-    else:
-        schema = validate_project_format(cfg)
-        ranked = RANKED_QUEUE_CAPABILITY in schema.get("required_capabilities", [])
-    if not ranked:
-        assert_ready_writer_compatible(cfg)
+    if not is_schema_writer_lock_held(cfg):
+        validate_project_format(cfg)
     delete_task_truth(
         cfg,
         task_id,

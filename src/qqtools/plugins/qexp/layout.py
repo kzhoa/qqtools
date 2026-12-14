@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import uuid
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +21,7 @@ from .runtime.project_contract import validate_project_layout as validate_projec
 from .runtime.project_contract import validate_root_contract as validate_root_contract
 from .runtime.project_format import (
     PROJECT_FORMAT_VERSION,
+    RANKED_QUEUE_CAPABILITY,
     TASK_EVENTS_CAPABILITY,
     UnsupportedFormatError,
     project_id,
@@ -58,7 +58,23 @@ def ensure_shared_layout(cfg: RootConfig) -> None:
             "lease_policy",
             "writer_capabilities",
             "notifications",
+            "availability",
+            "availability_active",
+            "offer_deadlines",
+            "offer_deadlines_active",
+            "offer_deadline_cursors",
             "offer_deadlines_migration",
+            "ready",
+            "ready_home",
+            "ready_shared",
+            "ready_catalogs",
+            "ready_reservations",
+            "ready_cursors",
+            "ready_builds",
+            "ready_primary",
+            "ready_group_members",
+            "ready_group_member_groups",
+            "ready_locks",
             "upgrade_journal",
             "upgrade_pause_intent",
             "task_dependencies_state",
@@ -76,12 +92,6 @@ def ensure_shared_layout(cfg: RootConfig) -> None:
     (paths["locks"] / "groups").mkdir(exist_ok=True)
     (paths["locks"] / "tasks").mkdir(exist_ok=True)
     (paths["locks"] / "idempotency").mkdir(exist_ok=True)
-    from .runtime.project_format import is_ranked_queue_project
-
-    if not is_ranked_queue_project(cfg):
-        from .runtime.ready import ensure_ready_layout
-
-        ensure_ready_layout(cfg)
 
 
 def ensure_machine_layout(cfg: RootConfig) -> None:
@@ -131,13 +141,19 @@ def initialize_shared_root(cfg: RootConfig) -> None:
                     "version": PROJECT_FORMAT_VERSION,
                     "minimum_reader_version": PROJECT_FORMAT_VERSION,
                     "created_at": intent["created_at"],
-                    "required_capabilities": [TASK_EVENTS_CAPABILITY],
+                    "required_capabilities": [TASK_EVENTS_CAPABILITY, RANKED_QUEUE_CAPABILITY],
                 }
             }
             from .runtime.attempt_logs import initialize_empty_log_inventory
             from .runtime.dependency_projection import initialize_empty_projection
             from .runtime.group_discovery.activation import initialize_empty_group_service
             from .runtime.group_working_set import initialize_index as initialize_group_working_set
+            from .runtime.observation.projection import initialize_empty as initialize_observation_empty
+            from .runtime.rank_authority import initialize_rank_authority
+            from .runtime.ready_v3 import ensure_ready_v3_initialized
+            from .runtime.responsibility_store import DurableIO
+            from .runtime.submission_control import initialize_empty as initialize_submission_control_empty
+            from .runtime.writer_capabilities import write_writer_capabilities
 
             stable_id = project_id(cfg.shared_root)
             if not initialize_empty_log_inventory(cfg.shared_root, stable_id):
@@ -149,21 +165,10 @@ def initialize_shared_root(cfg: RootConfig) -> None:
             initialize_empty_group_service(cfg)
             initialize_group_working_set(cfg.shared_root)
             atomic_replace(_schema_path(cfg), schema)
-            from .runtime.ready.group_members import initialize_group_ready_members
-
-            initialize_group_ready_members(cfg)
-            from .runtime.ready.state import _activate_empty_ready_index
-
-            _activate_empty_ready_index(cfg, uuid.uuid4().hex)
-            from .runtime.observation.projection import initialize_empty as initialize_observation_empty
-
+            initialize_rank_authority(cfg, min_rank=0, max_rank=0, revision=0)
+            ensure_ready_v3_initialized(cfg)
             initialize_observation_empty(cfg)
-            from .runtime.submission_control import initialize_empty as initialize_submission_control_empty
-
             initialize_submission_control_empty(cfg)
-            from .runtime.responsibility_store import DurableIO
-            from .runtime.writer_capabilities import write_writer_capabilities
-
             write_writer_capabilities(cfg.shared_root, task_env_v1=True)
             _initialization_path(cfg).unlink()
             DurableIO().sync_directory(cfg.shared_root, "project_initialized")

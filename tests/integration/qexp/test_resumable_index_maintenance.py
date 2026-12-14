@@ -6,13 +6,10 @@ import pytest
 from qqtools.plugins.qexp import init_shared_root, submit
 from qqtools.plugins.qexp.agent.context import MachineRuntime
 from qqtools.plugins.qexp.cli.entrypoint import main
-from qqtools.plugins.qexp.commands import task as task_commands
-from qqtools.plugins.qexp.commands.group import create_group
 from qqtools.plugins.qexp.config_types import RootConfig
-from qqtools.plugins.qexp.doctor import repair_metadata, verify_integrity
+from qqtools.plugins.qexp.doctor import repair_metadata
 from qqtools.plugins.qexp.runtime import maintenance as maintenance_runtime
 from qqtools.plugins.qexp.runtime import maintenance_full_audit
-from qqtools.plugins.qexp.runtime.locks import task_lock
 from qqtools.plugins.qexp.runtime.maintenance import advance_maintenance_work
 from qqtools.plugins.qexp.runtime.maintenance_outbox import (
     activate_work,
@@ -22,11 +19,10 @@ from qqtools.plugins.qexp.runtime.maintenance_outbox import (
     select_due_work,
     update_work,
 )
+from qqtools.plugins.qexp.runtime.operation_store import iter_active_operation_paths, write_active_operation
 from qqtools.plugins.qexp.runtime.paths import shared_paths
 from qqtools.plugins.qexp.runtime.project_activation import read_project_activation
-from qqtools.plugins.qexp.runtime.ready import rebuild as ready_rebuild
-from qqtools.plugins.qexp.runtime.ready import state as ready_state
-from qqtools.plugins.qexp.runtime.ready.diagnostics import build_diagnostic
+from qqtools.plugins.qexp.runtime.ready_v3 import ReadyIndex, read_ready_v3_state, ready_v3_state_path
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
 
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
@@ -50,6 +46,14 @@ def _maintenance_descriptor(cfg) -> tuple[Path, dict]:
     pointer = read_json(root / "full-audit.current.json")
     path = root / pointer["descriptor_file"]
     return path, read_json(path)
+
+
+def _degrade_ready_v3(cfg) -> None:
+    state_file = ready_v3_state_path(cfg.shared_root)
+    doc = read_json(state_file)
+    doc["ready_v3"]["state"] = "degraded"
+    doc["ready_v3"]["degraded_reason"] = "test_degraded"
+    atomic_replace(state_file, doc)
 
 
 def test_full_repair_resumes_one_shared_budget_item_at_a_time(tmp_path: Path) -> None:
@@ -89,109 +93,85 @@ def test_full_repair_resumes_one_shared_budget_item_at_a_time(tmp_path: Path) ->
     assert successor["scope"]["work_generation"] != generation
 
 
-def test_full_repair_resumes_after_check_completes_group_member_audit(tmp_path: Path) -> None:
+def test_full_audit_ready_v3_rebuild_backs_off_on_transient_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
-    create_group(cfg, "exp")
-    submit(cfg, ["true"], group="exp")
-
-    for _ in range(64):
-        progress = repair_metadata(cfg, reservation_runtime_root=cfg.runtime_root, max_work_items=1)
-        identity = progress["build_identity"] or {}
-        if progress["phase"] == "group_ready_members" and identity.get("audit_id"):
-            break
-    else:
-        pytest.fail("full repair did not start a Group ready-members audit")
-
-    for _ in range(16):
-        checked = verify_integrity(cfg, reservation_runtime_root=cfg.runtime_root)["group_ready_members"][
-            "verification"
-        ]
-        assert checked["audit_id"] == identity["audit_id"]
-        assert checked["projection_id"] == identity["projection_id"]
-        if checked["state"] == "completed":
-            break
-    else:
-        pytest.fail("check did not complete the Group ready-members audit")
-
-    resumed = repair_metadata(cfg, reservation_runtime_root=cfg.runtime_root, max_work_items=1)
-    assert resumed["scope"] == progress["scope"]
-    assert resumed["build_identity"] == identity
-    assert resumed["group_ready_members"]["audit"]["audit_id"] == identity["audit_id"]
-    assert resumed["phase"] == "task_observation"
-
-
-def test_full_audit_deadline_rebuild_backs_off_on_task_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
-    create_group(cfg, "exp")
-    task = submit(cfg, ["echo", "ok"], group="exp")
-    task_commands.share(cfg, task.task_id, after_seconds=30)
-    index_path = shared_paths(cfg.shared_root)["offer_deadlines"] / f"{task.task_id}.json"
+    submit(cfg, ["echo", "ok"])
+    _degrade_ready_v3(cfg)
 
     for _ in range(128):
         progress = repair_metadata(cfg, reservation_runtime_root=cfg.runtime_root, max_work_items=1)
-        if progress["phase"] == "deadline_index" and not progress["cursor"]:
+        if progress["phase"] == "ready_v3" and not progress["cursor"]:
             break
     else:
-        pytest.fail("full audit did not reach deadline-index maintenance")
+        pytest.fail("full audit did not reach ready_v3 maintenance")
 
-    with task_lock(cfg.shared_root, task.task_id):
+    def transient_lock_busy(*_args, **_kwargs):
+        raise BlockingIOError("ready_v3 lock busy")
+
+    with monkeypatch.context() as busy:
+        busy.setattr(ReadyIndex, "rebuild", transient_lock_busy)
         waiting = repair_metadata(cfg, reservation_runtime_root=cfg.runtime_root, max_work_items=1)
 
     assert waiting["outcome"] == "partial"
-    assert waiting["phase"] == "deadline_index"
-    assert waiting["cursor"] == {"side": "tasks", "offset": 0}
-    assert waiting["failure"]["code"] == "deadline_index_task_lock_busy"
+    assert waiting["phase"] == "ready_v3"
+    assert waiting["failure"]["phase"] == "ready_v3"
+    assert waiting["failure"]["type"] == "BlockingIOError"
     assert waiting["retry_count"] == 1
+    assert "ready_v3_unavailable" in waiting["prior_degraded_reasons"]
 
-    index_path.unlink()
     monkeypatch.setattr(maintenance_full_audit, "_retry_due", lambda *_args, **_kwargs: True)
     resumed = repair_metadata(cfg, reservation_runtime_root=cfg.runtime_root, max_work_items=1)
 
     assert resumed["outcome"] == "partial"
-    assert resumed["cursor"]["side"] == "tasks"
-    assert resumed["cursor"]["offset"] > 0
-    assert index_path.exists()
+    assert resumed["phase"] == "task_observation"
+    assert "ready_v3" in resumed["repaired"]
+    assert read_ready_v3_state(cfg)["state"] == "active"
 
 
-def test_deadline_descriptor_retries_task_lock_before_retirement(tmp_path: Path) -> None:
+def test_ready_v3_descriptor_retries_transient_lock_before_retirement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
-    create_group(cfg, "exp")
-    task = submit(cfg, ["echo", "ok"], group="exp")
-    task_commands.share(cfg, task.task_id, after_seconds=30)
-    index_path = shared_paths(cfg.shared_root)["offer_deadlines"] / f"{task.task_id}.json"
+    submit(cfg, ["echo", "ok"])
+    _degrade_ready_v3(cfg)
     descriptor = prepare_work(
         cfg,
-        kind="deadline_index",
-        target_id=task.task_id,
-        work_generation="deadline-lock-test",
-        phase="sync",
+        kind="ready_v3",
+        target_id="project",
+        work_generation="ready-v3-lock-test",
+        phase="rebuild",
     )
     descriptor = activate_work(cfg, descriptor)
 
-    with task_lock(cfg.shared_root, task.task_id):
+    def transient_lock_busy(*_args, **_kwargs):
+        raise BlockingIOError("ready_v3 lock busy")
+
+    with monkeypatch.context() as busy:
+        busy.setattr(ReadyIndex, "rebuild", transient_lock_busy)
         for _ in range(16):
             waiting = advance_maintenance_work(cfg, reservation_runtime_root=cfg.runtime_root)
             if waiting.get("descriptor_identity") == descriptor["identity"]:
                 break
         else:
-            pytest.fail("deadline descriptor was not selected")
+            pytest.fail("ready_v3 descriptor was not selected")
 
     assert waiting["maintenance_state"] == "waiting", waiting
     persisted = read_work(
         cfg,
-        kind="deadline_index",
-        target_id=task.task_id,
+        kind="ready_v3",
+        target_id="project",
         work_generation=descriptor["identity"]["work_generation"],
     )
     assert persisted is not None
     assert persisted["state"] == "waiting"
-    assert persisted["failure"]["code"] == "deadline_index_task_lock_busy"
+    assert persisted["failure"]["code"] == "BlockingIOError"
 
-    index_path.unlink()
     update_work(
         cfg,
-        kind="deadline_index",
-        target_id=task.task_id,
+        kind="ready_v3",
+        target_id="project",
         work_generation=descriptor["identity"]["work_generation"],
         state="waiting",
         due_at="2000-01-01T00:00:00+00:00",
@@ -201,14 +181,14 @@ def test_deadline_descriptor_retries_task_lock_before_retirement(tmp_path: Path)
         if completed.get("descriptor_identity") == descriptor["identity"]:
             break
     else:
-        pytest.fail("deadline descriptor did not resume")
+        pytest.fail("ready_v3 descriptor did not resume")
 
     assert completed["maintenance_state"] == "completed"
-    assert index_path.exists()
+    assert read_ready_v3_state(cfg)["state"] == "active"
     retired = read_work(
         cfg,
-        kind="deadline_index",
-        target_id=task.task_id,
+        kind="ready_v3",
+        target_id="project",
         work_generation=descriptor["identity"]["work_generation"],
     )
     assert retired is not None
@@ -387,15 +367,17 @@ def test_prepared_operation_waits_for_producer_handoff(tmp_path: Path) -> None:
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
     prepared = prepare_work(
         cfg,
-        kind="availability",
+        kind="cleanup",
         target_id="missing-operation",
         work_generation="missing-operation",
+        phase="operation",
+        cursor={"operation_key": "missing-operation"},
     )
 
     result = advance_maintenance_work(cfg, reservation_runtime_root=cfg.runtime_root)
     persisted = read_work(
         cfg,
-        kind="availability",
+        kind="cleanup",
         target_id="missing-operation",
         work_generation="missing-operation",
     )
@@ -411,7 +393,7 @@ def test_outbox_fails_closed_when_committed_descriptor_progress_is_lost(tmp_path
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
     prepared = prepare_work(
         cfg,
-        kind="availability",
+        kind="cleanup",
         target_id="crashed-prepare",
         work_generation="crashed-prepare",
         phase="operation",
@@ -424,7 +406,7 @@ def test_outbox_fails_closed_when_committed_descriptor_progress_is_lost(tmp_path
     selected = select_due_work(cfg)
     persisted = read_work(
         cfg,
-        kind="availability",
+        kind="cleanup",
         target_id="crashed-prepare",
         work_generation="crashed-prepare",
     )
@@ -699,46 +681,52 @@ def test_long_descriptor_identity_publishes_bounded_exact_activation_key(tmp_pat
     assert len(checkpoint["reason"].encode("utf-8")) <= 128
 
 
-def test_ready_repair_recovers_reset_before_descriptor_activation(tmp_path: Path, monkeypatch) -> None:
+def test_ready_v3_repair_advances_prepared_building_descriptor(tmp_path: Path) -> None:
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
-    path = ready_state.ready_state_path(cfg.shared_root)
-    value, record = ready_state.read_state_record(cfg)
-    ready_state.degrade_state_record(
-        record,
-        build_diagnostic("build_invalid", stage="build_state", object_name="build"),
-        cfg=cfg,
+    for _ in range(18):
+        submit(cfg, ["true"])
+    _degrade_ready_v3(cfg)
+
+    started = ReadyIndex(cfg).advance_build(max_tasks=1)
+    build_id = started["build_id"]
+    assert started["state"] == "building"
+    assert isinstance(build_id, str) and build_id
+
+    descriptor = prepare_work(
+        cfg,
+        kind="ready_v3",
+        target_id="project",
+        work_generation=build_id,
+        phase="backfill",
+        cursor={"mode": "build", "build_id": build_id},
     )
-    ready_state.commit_state_under_lock(path, value, record)
+    persisted = read_work(cfg, kind="ready_v3", target_id="project", work_generation=build_id)
+    assert persisted is not None
+    assert persisted["state"] == "prepared"
+    assert persisted["cursor"]["build_id"] == build_id
 
-    def interrupt_reset(_cfg, _build_id):
-        raise OSError("before ready projection reset")
+    for _ in range(32):
+        first_slice = advance_maintenance_work(cfg, reservation_runtime_root=cfg.runtime_root)
+        if first_slice.get("descriptor_identity") == descriptor["identity"]:
+            break
+    else:
+        pytest.fail("ready_v3 prepared descriptor was not selected")
+    mid_state = read_ready_v3_state(cfg)
+    assert first_slice["maintenance_state"] != "intervention"
+    assert mid_state is not None
+    assert mid_state["state"] == "building"
+    assert mid_state["build_id"] == build_id
 
-    with monkeypatch.context() as interrupted:
-        interrupted.setattr(ready_rebuild, "_reset_ready_projection_for_repair", interrupt_reset)
-        with pytest.raises(OSError, match="before ready projection reset"):
-            ready_rebuild.repair_ready_index(cfg, max_tasks=1, bounded_initialization=True)
-
-    interrupted_status = ready_state.read_ready_index_status(cfg)
-    build_id = interrupted_status["build"]["build_id"]
-    assert interrupted_status["state"] == "building"
-    assert interrupted_status["build"]["phase"] == "reset-projection"
-    selected = select_due_work(cfg)["descriptor"]
-    assert selected is not None
-    assert selected["state"] == "prepared"
-    assert selected["cursor"]["build_id"] == build_id
-
-    result = advance_maintenance_work(cfg, reservation_runtime_root=cfg.runtime_root)
-
-    recovered = ready_state.read_ready_index_status(cfg)
-    assert result["maintenance_state"] != "intervention"
-    assert recovered["state"] == "building"
-    assert recovered["build"]["build_id"] == build_id
-    assert recovered["build"]["phase"] != "reset-projection"
-    assert (_ready_build_archive(cfg, build_id)).is_dir()
-
-
-def _ready_build_archive(cfg, build_id: str) -> Path:
-    return cfg.shared_root / "indexes" / "ready" / "builds" / build_id / "replaced-projection"
+    for _ in range(32):
+        second_slice = advance_maintenance_work(cfg, reservation_runtime_root=cfg.runtime_root)
+        if second_slice.get("descriptor_identity") == descriptor["identity"]:
+            break
+    else:
+        pytest.fail("ready_v3 building descriptor did not resume")
+    final_state = read_ready_v3_state(cfg)
+    assert second_slice["maintenance_state"] == "completed"
+    assert final_state is not None
+    assert final_state["state"] == "active"
 
 
 @pytest.mark.parametrize("action", ["cancel", "remove"])
@@ -1051,3 +1039,37 @@ def test_prepare_activation_survives_handoff_deferral_and_preserves_later_schedu
     assert active["state"] == "pending"
     waiting = update_work(cfg, **key, state="waiting", retry_count=5, due_at="2099-01-01T00:00:00Z")
     assert activate_work(cfg, prepared, publish_activation=wake) == waiting
+
+
+def test_active_operation_enumeration_is_hard_bounded(tmp_path: Path) -> None:
+    cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
+    for index in range(65):
+        write_active_operation(
+            cfg,
+            "cleanup",
+            f"operation-{index:03d}",
+            {"cleanup": {"state": "preparing"}},
+        )
+
+    paths = list(iter_active_operation_paths(cfg, "cleanup", limit=64))
+    next_paths = list(iter_active_operation_paths(cfg, "cleanup", limit=64))
+
+    assert len(paths) == 64
+    active_directory = shared_paths(cfg.shared_root)["cleanup_active"]
+    assert all(path.parent == active_directory for path in paths)
+    assert len(next_paths) == 1
+    assert not set(paths).intersection(next_paths)
+
+
+@pytest.mark.parametrize("kind", ["availability", "group_control", "cleanup"])
+def test_active_operation_cursor_finishes_a_cycle_without_scanning_archive(tmp_path: Path, kind: str) -> None:
+    cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
+    key = "availability_operation" if kind == "availability" else kind
+    active = write_active_operation(cfg, kind, "current", {key: {"state": "prepared"}})
+    archive = shared_paths(cfg.shared_root)[kind]
+    atomic_replace(archive / "completed.json", {key: {"state": "completed"}})
+    cursor: dict = {}
+    assert list(iter_active_operation_paths(cfg, kind, limit=1, cursor=cursor)) == [active]
+    assert list(iter_active_operation_paths(cfg, kind, limit=1, cursor=cursor)) == []
+    assert cursor["cycle"] == 1
+    assert list(iter_active_operation_paths(cfg, kind, limit=1, cursor=cursor)) == [active]

@@ -18,8 +18,6 @@ from ....runtime.project_activation_consumers import (
 from ....runtime.records import utc_now
 from ....runtime.registration_authority import RegistrationIdentity
 from ...bindings import ProjectBinding
-from ...dispatch_probe import PrimaryProbeSession
-from ...primary_probe_transport import encode_probe_session
 from ..fence import (
     BindingAuthorityChanged,
     MutationFence,
@@ -151,9 +149,10 @@ def _verify_scheduling_path(request: ProjectIORequest, runtime_root: Path) -> tu
     upgrade = project_upgrade_status(load_root_config(root, request.parameters["machine_name"]))
     if upgrade.get("admission_blocked") or upgrade.get("state") in {"repair_required", "inaccessible"}:
         return False, None
-    probe_state = request.parameters["probe_state"] or encode_probe_session(
-        PrimaryProbeSession(), request.project_id, "gpu"
-    )
+    probe_state = request.parameters["probe_state"] or {
+        "scheduling_model": "ranked_queue_v1",
+        "continuation": None,
+    }
     scan = _scheduler_quiescence_probe(request, runtime_root, probe_state=probe_state)
     if not is_activation_current():
         return False, None

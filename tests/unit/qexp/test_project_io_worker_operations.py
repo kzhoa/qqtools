@@ -66,39 +66,13 @@ def _make_request(tmp_path: Path, operation_kind: str) -> ProjectIORequest:
         "process_group_id": 13,
         "process_group_start_time_ticks": 14,
     }
-    unchanged = {"catalog_page": None, "partition": None, "after_name": None, "revision": 0}
-    advanced = {"catalog_page": 0, "partition": "00", "after_name": "task-a.1.json", "revision": 1}
-    probe_state = {
-        "routes": {
-            "shared": {
-                "cursor": None,
-                "revision": None,
-                "is_complete": False,
-                "recheck": None,
-            },
-            "home": {
-                "cursor": None,
-                "revision": None,
-                "is_complete": False,
-                "recheck": None,
-            },
-        },
-        "pending_scopes": ["shared", "home"],
-        "next_recheck_scope": None,
-    }
+    probe_state = {"scheduling_model": "ranked_queue_v1", "continuation": None}
     claim_identity = {
         "task_id": "task-a",
         "attempt_id": "task-a-attempt-1",
         "attempt_number": 1,
         "fencing_token": 2,
         "reservation_id": "a" * 16,
-    }
-    cursor = {
-        "namespace": "scheduler-primary-gpu",
-        "routes": {
-            "home": {"observed": unchanged, "next": advanced},
-            "shared": {"observed": unchanged, "next": unchanged},
-        },
     }
 
     if operation_kind == "idle_decision_guard":
@@ -251,13 +225,17 @@ def _make_request(tmp_path: Path, operation_kind: str) -> ProjectIORequest:
                 "round_id": "a" * 32,
                 "targets": [
                     {
+                        "scheduling_model": "ranked_queue_v1",
                         "project_id": "project-a",
                         "shared_root": str(shared_root),
                         "machine_name": "gpu-1",
+                        "index_revision": 0,
+                        "rebuild_generation": 0,
+                        "owners_revision": 0,
+                        "owners_digest": "a" * 64,
+                        "groups_digest": "b" * 64,
                         "activation_epoch": "a" * 32,
                         "activation_sequence": 1,
-                        "shared_revision": 0,
-                        "home_revision": 0,
                     }
                 ],
             },
@@ -273,12 +251,7 @@ def _make_request(tmp_path: Path, operation_kind: str) -> ProjectIORequest:
             parameters={"machine_name": "gpu-1", "probe_state": probe_state, "gpu_capacity": 4, "cpu_capacity": 2},
         )
     if operation_kind == "scheduler_claim":
-        common["source_revisions"] = {
-            "ready_index": 1,
-            "task": 1,
-            "ready_catalog": 1,
-            "ready_partition": 1,
-        }
+        common["source_revisions"] = {"task": 1}
         common["provisional_offer_id"] = "a" * 16
         return ProjectIORequest(
             **common,
@@ -287,17 +260,14 @@ def _make_request(tmp_path: Path, operation_kind: str) -> ProjectIORequest:
                 "lane": "gpu",
                 "admission_role": "primary",
                 "candidate": {
+                    "scheduling_model": "ranked_queue_v1",
+                    "kind": "ready_v3_bucket_entry",
                     "task_id": "task-a",
                     "task_revision": 1,
-                    "ready_identity": "task-a.1",
                     "ready_generation": 1,
-                    "ready_scope": "home",
-                    "ready_revision": 1,
-                    "catalog_revision": 1,
-                    "catalog_page": 0,
-                    "partition": "00",
-                    "marker_name": "task-a.1.json",
-                    "home_machine": "gpu-1",
+                    "queue_rank": 1,
+                    "bucket_key": "0:pool:01:0:gpu",
+                    "bucket_revision": 1,
                     "attempt_number": 1,
                     "attempt_id": "task-a-attempt-1",
                     "fencing_token": 1,
@@ -337,11 +307,8 @@ def _make_request(tmp_path: Path, operation_kind: str) -> ProjectIORequest:
                     "gpu_limit_gpus": None,
                     "admitted_as_borrow": False,
                 },
-                "cursor": cursor,
             },
         )
-    if operation_kind == "scheduler_cursor_commit":
-        return ProjectIORequest(**common, parameters={"machine_name": "gpu-1", "cursor": cursor})
     if operation_kind == "scheduler_launch_authorize":
         common["provisional_offer_id"] = "a" * 16
         return ProjectIORequest(
@@ -579,26 +546,18 @@ def _completed_evidence(operation_kind: str, request: ProjectIORequest) -> dict[
         return {"state": "stale"}
     if operation_kind == "scheduler_observe":
         return {
+            "scheduling_model": "ranked_queue_v1",
             "outcome": "none",
             "reason": "no_candidate",
-            "source_revisions": {"ready_index": 1},
+            "source_revisions": {},
             "candidate": None,
-            "cursor": {
-                "namespace": "scheduler-primary-gpu",
-                "routes": {
-                    "home": {
-                        "observed": {"catalog_page": None, "partition": None, "after_name": None, "revision": 0},
-                        "next": {"catalog_page": None, "partition": None, "after_name": None, "revision": 0},
-                    },
-                    "shared": {
-                        "observed": {"catalog_page": None, "partition": None, "after_name": None, "revision": 0},
-                        "next": {"catalog_page": None, "partition": None, "after_name": None, "revision": 0},
-                    },
-                },
-            },
+            "cursor": None,
+            "continuation": None,
+            "witness": None,
         }
     if operation_kind == "scheduler_primary_probe":
         return {
+            "scheduling_model": "ranked_queue_v1",
             "demand": "unresolved",
             "probe_state": request.parameters["probe_state"],
             "route_revisions": None,
@@ -606,7 +565,11 @@ def _completed_evidence(operation_kind: str, request: ProjectIORequest) -> dict[
     if operation_kind == "scheduler_verify_primary_emptiness":
         return {"verified_project_ids": ["project-a"], "stale_project_ids": []}
     if operation_kind in {"scheduler_quiescence_probe", "idle_job_probe"}:
-        return {"state": "pending", "probe_state": request.parameters["probe_state"]}
+        return {
+            "scheduling_model": "ranked_queue_v1",
+            "state": "pending",
+            "probe_state": request.parameters["probe_state"],
+        }
     if operation_kind == "idle_decision_guard":
         return {"closed": True}
     if operation_kind == "scheduler_claim":
@@ -620,8 +583,6 @@ def _completed_evidence(operation_kind: str, request: ProjectIORequest) -> dict[
             "cpu_slots": 0,
             "cursor_routes": None,
         }
-    if operation_kind == "scheduler_cursor_commit":
-        return {"routes": {"home": "committed", "shared": "already_applied"}}
     if operation_kind == "scheduler_launch_authorize":
         return {
             "outcome": "denied",
@@ -909,12 +870,9 @@ def test_operation_specs_partition_and_preserve_non_uniform_contracts() -> None:
         assert spec.reconcile_flag == flag
         assert spec.replay_reconciler is not None
 
-    cursor_spec = OPERATION_SPECS["scheduler_cursor_commit"]
-    assert cursor_spec.outcome_unknown_reason == "project_io_scheduler_cursor_commit_failed"
-
 
 def test_mutation_fence_sets_write_possible_via_fenced_mutations(tmp_path: Path) -> None:
-    request = _make_request(tmp_path, "scheduler_cursor_commit")
+    request = _make_request(tmp_path, "scheduler_launch_authorize")
     runtime_root, paths, _process = _setup_worker_runtime(tmp_path, request)
     shared_root = Path(request.canonical_shared_root)
     binding_ok = True
@@ -1040,7 +998,6 @@ def test_all_42_operations_normal_retryable_and_epoch_fenced(tmp_path: Path, ope
 @pytest.mark.parametrize(
     ("operation_kind", "expected_reason"),
     [
-        ("scheduler_cursor_commit", "project_io_scheduler_cursor_commit_failed"),
         ("scheduler_launch_authorize", "project_io_outcome_unknown"),
     ],
 )

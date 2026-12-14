@@ -165,13 +165,25 @@ def _machine_header_lines(
     return lines
 
 
+def _placement_label(placement: object) -> str:
+    if isinstance(placement, Mapping):
+        mode = placement.get("mode")
+        if mode == "group":
+            return "group"
+        if mode == "machines":
+            machines = placement.get("machines")
+            if isinstance(machines, Sequence) and not isinstance(machines, (str, bytes, bytearray)) and machines:
+                return ",".join(_sanitize(item) for item in machines)
+    return ""
+
+
 def _style_task_note(note: str, *, phase: str, task: Mapping[str, Any], color: bool) -> str:
     if not color or not note:
         return note
     if phase == "failed":
         return style_error(note, color=True)
     if phase == "queued":
-        if task.get("group_dispatch_paused") is True:
+        if task.get("paused") is True or task.get("group_dispatch_paused") is True:
             return style_warning(note, color=True)
         if note == "waiting for capacity":
             return style_dim(note, color=True)
@@ -202,11 +214,13 @@ def _format_task_row(
         note = f"{prefix}: {reason}" if reason and reason != prefix else prefix
     elif phase == "blocked" and task.get("depends_on_task_ids"):
         note = f"waiting on {task['depends_on_task_ids'][0]}"
+    elif phase == "queued" and task.get("paused") is True:
+        note = "paused"
     elif phase == "queued" and task.get("group_dispatch_paused") is True:
         note = "group dispatch paused"
     elif phase == "queued" and not note:
         note = "waiting for capacity"
-    machine_label = _sanitize(task.get("claim_machine") or task.get("home_machine"), empty="")
+    machine_label = _sanitize(task.get("claim_machine") or _placement_label(task.get("placement")), empty="")
     group_label = f"[{_sanitize(task.get('group'))}]" if _present(task.get("group")) else ""
     state_width = max(10, _display_width(phase)) + 2 if show_state else 0
     extra_cols_width = (_display_width(machine_label) + 2 if machine_label else 0) + (
@@ -642,7 +656,11 @@ def _render_task_why(result: Mapping[str, Any], presentation: Mapping[str, objec
     task = raw_task.get("task", raw_task) if isinstance(raw_task.get("task"), Mapping) else raw_task
     spec = task.get("spec", {}) if isinstance(task.get("spec"), Mapping) else {}
     state = task.get("state", {}) if isinstance(task.get("state"), Mapping) else {}
-    placement = task.get("placement_policy", {}) if isinstance(task.get("placement_policy"), Mapping) else {}
+    ranked_placement = task.get("placement")
+    ranked_scheduling = task.get("scheduling") if isinstance(task.get("scheduling"), Mapping) else None
+    placement_text = _placement_label(ranked_placement)
+    queue_rank = ranked_scheduling.get("queue_rank") if ranked_scheduling is not None else None
+    is_paused = bool(ranked_scheduling.get("paused")) if ranked_scheduling is not None else False
     task_id = str(task.get("task_id") or "")
     name = _sanitize(task.get("name"), empty=_EM_DASH)
     phase = _sanitize(state.get("projection"), empty=_EM_DASH)
@@ -671,7 +689,7 @@ def _render_task_why(result: Mapping[str, Any], presentation: Mapping[str, objec
     exit_signal = attempt_result.get("signal")
     exit_reason = _sanitize(attempt_result.get("reason"), empty="") or reason
     exit_reason = {"nonzero_exit": "The command exited with a nonzero status."}.get(exit_reason, exit_reason)
-    machine = latest_attempt.get("machine_name") or placement.get("home_machine")
+    machine = latest_attempt.get("machine_name") or placement_text or None
     cmd = spec.get("command")
     cmd_text = (
         shlex.join(str(x) for x in cmd)
@@ -691,6 +709,10 @@ def _render_task_why(result: Mapping[str, Any], presentation: Mapping[str, objec
     ]
     if exit_reason:
         lines.append(f"Reason:   {exit_reason}")
+    if placement_text:
+        lines.append(f"Placement:{' '}{placement_text}")
+    if is_paused:
+        lines.append("Paused:   yes")
     lines.append(f"Command:  {_sanitize(cmd_text) if details else _truncate_text(_sanitize(cmd_text), 70)[0]}")
     deps = task.get("depends_on_task_ids")
     if isinstance(deps, Sequence) and not isinstance(deps, (str, bytes)) and deps:
@@ -758,6 +780,8 @@ def _render_task_why(result: Mapping[str, Any], presentation: Mapping[str, objec
                 "Revision",
                 raw_task.get("meta", {}).get("revision") if isinstance(raw_task.get("meta"), Mapping) else None,
             ),
+            ("Queue rank", queue_rank),
+            ("Paused", "yes" if is_paused else "no"),
             ("Current Attempt", latest_attempt.get("attempt_id")),
             ("Fencing token", latest_attempt.get("current_fencing_token")),
             (

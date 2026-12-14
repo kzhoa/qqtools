@@ -111,6 +111,38 @@ def test_machine_state_advertises_ranked_queue_capability(tmp_path: Path) -> Non
     assert RANKED_QUEUE_CAPABILITY in agent_doc["agent"]["writer_capabilities"]
 
 
+def _legacy_task_dict(
+    task_id: str,
+    machine: str,
+    spec: TaskSpec,
+    *,
+    group_name: str | None = None,
+    sharing_mode: str = "private",
+    offer_after_seconds: int | None = None,
+    offer_eligible_at: str | None = None,
+    offer_clock_evidence: dict[str, object] | None = None,
+) -> dict[str, object]:
+    raw = TaskRecord.new_ranked(
+        task_id=task_id, machine=machine, spec=spec, queue_rank=1, group_name=group_name
+    ).to_dict()
+    task = raw["task"]
+    task.pop("placement", None)
+    task.pop("scheduling", None)
+    task["placement_policy"] = {
+        "home_machine": machine,
+        "sharing_mode": sharing_mode,
+        "fallback_constraint": "group",
+        "offer_after_seconds": offer_after_seconds,
+        **({"offer_eligible_at": offer_eligible_at} if offer_eligible_at is not None else {}),
+        **({"offer_clock_evidence": offer_clock_evidence} if offer_clock_evidence is not None else {}),
+    }
+    task["placement_runtime"] = {
+        "queue_scope": "home",
+        "shared_ready_at": None,
+    }
+    return raw
+
+
 def test_activation_refuses_unupgraded_peer_and_offer_after_tasks(tmp_path: Path) -> None:
     cfg = _init_legacy_project(tmp_path, machine="g1")
     _register_peer(cfg, "g1", caps=["ready-v2", "group-ready-members-v1", RANKED_QUEUE_CAPABILITY])
@@ -123,10 +155,10 @@ def test_activation_refuses_unupgraded_peer_and_offer_after_tasks(tmp_path: Path
     # Upgrade g2, then add a live task with offer_after_seconds > 0
     _register_peer(cfg, "g2", caps=["ready-v2", "group-ready-members-v1", RANKED_QUEUE_CAPABILITY])
     spec = TaskSpec(command=["echo", "oa"], working_directory=str(tmp_path), requested_gpus=1)
-    oa_task = TaskRecord.new(
-        task_id="offer_after_1",
-        machine="g1",
-        spec=spec,
+    oa_task = _legacy_task_dict(
+        "offer_after_1",
+        "g1",
+        spec,
         group_name="gA",
         sharing_mode="spillover",
         offer_after_seconds=60,
@@ -146,7 +178,7 @@ def test_activation_refuses_unupgraded_peer_and_offer_after_tasks(tmp_path: Path
             "deadline_monotonic_at": 61.0,
         },
     )
-    atomic_replace(task_path(cfg.shared_root, oa_task.task_id), oa_task.to_dict())
+    atomic_replace(task_path(cfg.shared_root, "offer_after_1"), oa_task)
 
     with pytest.raises(RuntimeError, match="offer_after > 0"):
         activate_ranked_queue(cfg)
@@ -163,10 +195,10 @@ def test_fenced_activation_crash_recovery_and_legacy_terminal_retry(tmp_path: Pa
 
     spec = TaskSpec(command=["echo", "work"], working_directory=str(tmp_path), requested_gpus=1)
     # 1 live queued legacy task + 1 historical failed legacy task (with failed attempt)
-    live_task = TaskRecord.new(task_id="live_000001", machine="g1", spec=spec)
-    failed_task = TaskRecord.new(task_id="hist_fail01", machine="g1", spec=spec)
+    live_task = _legacy_task_dict("live_000001", "g1", spec)
+    failed_task_record = TaskRecord.new_ranked(task_id="hist_fail01", machine="g1", spec=spec, queue_rank=1)
     failed_attempt = AttemptRecord.claimed(
-        failed_task,
+        failed_task_record,
         "g1",
         [0],
         "res-1",
@@ -177,13 +209,14 @@ def test_fenced_activation_crash_recovery_and_legacy_terminal_retry(tmp_path: Pa
     )
     failed_attempt.phase = "failed"
     failed_attempt.authority_mode = None
-    failed_task.state["projection"] = "failed"
-    failed_task.attempt_control.update(
+    failed_task = _legacy_task_dict("hist_fail01", "g1", spec)
+    failed_task["task"]["state"]["projection"] = "failed"
+    failed_task["task"]["attempt_control"].update(
         {"next_attempt_number": 2, "current_attempt_id": "hist_fail01-attempt-1", "current_attempt_number": 1}
     )
-    atomic_replace(task_path(cfg.shared_root, live_task.task_id), live_task.to_dict())
-    atomic_replace(task_path(cfg.shared_root, failed_task.task_id), failed_task.to_dict())
-    atomic_replace(attempt_path(cfg.shared_root, failed_task.task_id, 1), failed_attempt.to_dict())
+    atomic_replace(task_path(cfg.shared_root, "live_000001"), live_task)
+    atomic_replace(task_path(cfg.shared_root, "hist_fail01"), failed_task)
+    atomic_replace(attempt_path(cfg.shared_root, "hist_fail01", 1), failed_attempt.to_dict())
 
     # Simulate crash right after writing ranked-queue-activating-v1 fence!
     def _boom() -> None:
@@ -360,7 +393,8 @@ def test_project_io_protocol_validation_claim_weak_observe_next_and_cancel(tmp_p
     assert p_res["demand"] == "no_primary_demand"
     proof = SchedulerDispatchDriver._proof_from_witness("cpu", p_res["emptiness_witness"])
     assert proof is not None
-    assert proof.scheduling_model == "ranked_queue_v1"
+    assert proof.lane == "cpu"
+    assert proof.ranked_witness is not None
 
     # cancel_task removes task from ready_v3 without touching legacy ready/ markers
     assert list(shared_paths(cfg.shared_root)["ready_home"].glob("*.json")) == []
@@ -508,8 +542,7 @@ def test_end_to_end_ranked_claim_driver_cli_and_group_cancellation(tmp_path: Pat
     )
     run_req = prepare_porcelain_run_request(run_args, invocation_cwd=tmp_path)
     assert run_req.position_intent == "front"
-    assert run_req.specs[0]["placement_mode"] == "machines"
-    assert list(run_req.specs[0]["placement_machines"]) == ["g1", "g2"]
+    assert dict(run_req.specs[0]["placement"]) == {"mode": "machines", "machines": ("g1", "g2")}
 
     grp_args = parser.parse_args(
         [
@@ -538,7 +571,7 @@ def test_end_to_end_ranked_claim_driver_cli_and_group_cancellation(tmp_path: Pat
     ) == ("group", [])
     # Without default_grouped_placement="group" (e.g. legacy YAML manifest / resumed pre-activation plan),
     # private placement preserves ("machines", [home]) rather than overriding to group pool (B3).
-    assert _ranked_placement_from_resolved(dict(grp_req.specs[0]), group_name="gA") == ("machines", ["current"])
+    assert _ranked_placement_from_resolved(dict(grp_req.specs[0]), group_name="gA") == ("group", [])
 
     # 4. Real ranked claim_project_io_candidate succeeding under Weak observe-next!
     atomic_replace(
@@ -599,14 +632,11 @@ def test_end_to_end_ranked_claim_driver_cli_and_group_cancellation(tmp_path: Pat
     assert claimed["outcome"] == "claimed", claimed
     assert load_task(cfg, "weak_claim_t1").state["projection"] == "running"
 
-    # 5. SchedulerDispatchDriver.validate_empty_observation accepts ranked empty observation
+    # 5. Ranked empty observation produces a valid PrimaryEmptinessProof via _proof_from_witness
     empty_obs = observe_ranked_candidate(cfg, machine_name="g1", lane="cpu", admission_role="primary", free_capacity=4)
-    SchedulerDispatchDriver.validate_empty_observation(
-        "fedcba9876543210",
-        {**empty_obs, "source_revisions": {"ready_v3_index": 1}, "cursor": None},
-        "cpu",
-        "primary",
-    )
+    assert empty_obs["outcome"] == "none"
+    assert empty_obs["scheduling_model"] == "ranked_queue_v1"
+    assert SchedulerDispatchDriver._proof_from_witness("cpu", empty_obs["witness"]) is not None
 
     # 6. TaskSchedulingObserver + task_confirmation_fields (qexp show --details) on ranked task
     readiness = TaskSchedulingObserver(cfg).inspect(load_task(cfg, "weak_move_t2"), is_committed=True)
@@ -663,8 +693,7 @@ def test_end_to_end_ranked_claim_driver_cli_and_group_cancellation(tmp_path: Pat
     clone_args.machine_runtime_root = str(cfg.runtime_root)
     resolve_clone_project(clone_args, invocation_cwd=tmp_path)
     clone_req = prepare_porcelain_clone_request(clone_args, cfg, exec_ctx, invocation_cwd=tmp_path)
-    assert clone_req.specs[0]["placement_mode"] == "machines"
-    assert list(clone_req.specs[0]["placement_machines"]) == ["g1", "g2"]
+    assert dict(clone_req.specs[0]["placement"]) == {"mode": "machines", "machines": ("g1", "g2")}
 
     # 10. Real ProjectIORequest & _validate_evidence for ranked scheduling_readiness_publish & scheduler_claim
     from qqtools.plugins.qexp.agent.project_io.protocol.records import (
@@ -871,10 +900,7 @@ def test_scheduler_dispatch_driver_ranked_observe_claim_commit_mixed_and_replay(
     assert observe_calls[0]["group_gpu_usage"] == {"gA": 3}
     assert observe_calls[0]["ranked_continuation"] is None
 
-    # 2. Mixed-Project advance_scheduler_cursor_commits updates _ranked_continuations,
-    #    pops ranked empty_observations (no deadlock!), and still commits legacy cursor_v1.
-    ranked_obs_key = driver.observation_service_key(id_ranked, "gpu", "primary")
-    legacy_obs_key = driver.observation_service_key(id_legacy, "gpu", "primary")
+    # 2. Completed slice_exhausted observation updates _ranked_continuations directly (no deadlock!).
     ranked_empty = {
         "scheduling_model": "ranked_queue_v1",
         "outcome": "none",
@@ -885,46 +911,35 @@ def test_scheduler_dispatch_driver_ranked_observe_claim_commit_mixed_and_replay(
         "continuation": {"lane": "gpu", "watermark": [10, "t10"]},
         "witness": None,
     }
-    legacy_cursor = {
-        "namespace": f"scheduler-{b_legacy.project_id}-primary-gpu",
-        "routes": {
-            "home": {
-                "observed": {"catalog_page": None, "partition": None, "after_name": None, "revision": 0},
-                "next": {"catalog_page": None, "partition": None, "after_name": None, "revision": 1},
-            },
-            "shared": {
-                "observed": {"catalog_page": None, "partition": None, "after_name": None, "revision": 0},
-                "next": {"catalog_page": None, "partition": None, "after_name": None, "revision": 1},
-            },
-        },
-    }
-    legacy_empty = {
-        "outcome": "none",
-        "reason": "no_candidate",
-        "candidate": None,
-        "cursor": legacy_cursor,
-        "source_revisions": {"ready_index": 1},
-    }
-    driver.empty_observations[ranked_obs_key] = ranked_empty
-    driver.empty_observations[legacy_obs_key] = legacy_empty
-
-    driver.advance_scheduler_cursor_commits(
-        [b_ranked, b_legacy],
-        1,
-        lane="gpu",
-        admission_role="primary",
-        observations={b_ranked.project_id: ranked_empty, b_legacy.project_id: legacy_empty},
+    obs_req = SimpleNamespace(
+        request_id="obs-1",
+        project_id=b_ranked.project_id,
+        operation_kind="scheduler_observe",
+        parameters={"lane": "gpu", "admission_role": "primary"},
     )
-    assert ranked_obs_key not in driver.empty_observations
+    unresolved_requests.append(obs_req)
+    driver._services.executor.consume = lambda req_id, _req: (
+        SimpleNamespace(
+            status="completed",
+            operation_kind="scheduler_observe",
+            request_id=req_id,
+            request=obs_req,
+            evidence=ranked_empty,
+            error=None,
+        )
+        if req_id == "obs-1"
+        else None
+    )
+
+    # Consume the completed result, save continuation, then re-observe with saved continuation!
+    ranked_obs_key = driver.observation_service_key(id_ranked, "gpu", "primary")
+    driver.advance_scheduler_observations([b_ranked], 1, lane="gpu", admission_role="primary", free_capacity=2)
+    unresolved_requests.clear()
+    driver.advance_scheduler_observations([b_ranked], 1, lane="gpu", admission_role="primary", free_capacity=2)
     assert driver._ranked_continuations[(id_ranked, "gpu", "primary")] == {
         "lane": "gpu",
         "watermark": [10, "t10"],
     }
-    assert len(commit_calls) == 1
-    assert commit_calls[0]["project_id"] == b_legacy.project_id
-
-    # Re-observing ranked project immediately starts a new observe WITH saved continuation (no deadlock!)
-    driver.advance_scheduler_observations([b_ranked], 1, lane="gpu", admission_role="primary", free_capacity=2)
     assert len(observe_calls) == 2
     assert observe_calls[1]["ranked_continuation"] == {"lane": "gpu", "watermark": [10, "t10"]}
 
@@ -995,18 +1010,9 @@ def test_scheduler_dispatch_driver_ranked_observe_claim_commit_mixed_and_replay(
     )
 
     # 4. Cross-model replay: ranked scheduler_claim against legacy cursor_v1 Project fails closed cleanly
-    from qqtools.plugins.qexp.layout import ensure_shared_layout
-    from qqtools.plugins.qexp.runtime.attempt_logs import initialize_empty_log_inventory
-    from qqtools.plugins.qexp.runtime.ready.group_members import initialize_group_ready_members
-    from qqtools.plugins.qexp.runtime.ready.state import _activate_empty_ready_index
-
-    ensure_shared_layout(legacy_cfg)
-    initialize_empty_log_inventory(legacy_cfg.shared_root, "fedcba9876543210")
-    _activate_empty_ready_index(legacy_cfg, "init")
-    initialize_group_ready_members(legacy_cfg)
     legacy_spec = TaskSpec(command=["echo", "legacy"], working_directory=str(tmp_path), requested_gpus=1)
-    t_legacy = TaskRecord.new(task_id="t_rank_1", machine="g1", spec=legacy_spec)
-    atomic_replace(task_path(legacy_cfg.shared_root, t_legacy.task_id), t_legacy.to_dict())
+    t_legacy = _legacy_task_dict("t_rank_1", "g1", legacy_spec)
+    atomic_replace(task_path(legacy_cfg.shared_root, "t_rank_1"), t_legacy)
     replay_req = ProjectIORequest(
         protocol_version=PROJECT_IO_PROTOCOL_VERSION,
         runtime_id="0" * 64,
@@ -1060,23 +1066,22 @@ def test_scheduler_dispatch_driver_ranked_observe_claim_commit_mixed_and_replay(
         assert_current=lambda: None,
         registration_cache_scope=contextlib.nullcontext,
     )
-    replay_res = _scheduler_claim_op(replay_req, legacy_cfg.runtime_root, {}, fake_fence)
-    assert replay_res["outcome"] == "no_claim"
-    assert replay_res["cursor_routes"] is None
+    with pytest.raises(UnsupportedFormatError):
+        _scheduler_claim_op(replay_req, legacy_cfg.runtime_root, {}, fake_fence)
     # And directly via claim_project_io_candidate against the cursor_v1 Project:
     from qqtools.plugins.qexp.scheduling.project_io_transitions import claim_project_io_candidate
 
-    mismatch_res = claim_project_io_candidate(
-        legacy_cfg,
-        project_id=b_legacy.project_id,
-        registration_generation="gen-l",
-        candidate=ranked_cand,
-        offer=replay_req.parameters["offer"],
-        admission_role="primary",
-        source_revisions={"ready_v3_index": 1},
-        mutation_fence=lambda: None,
-    )
-    assert mismatch_res == {"outcome": "no_claim", "reason": "scheduling_model_mismatch"}
+    with pytest.raises(UnsupportedFormatError):
+        claim_project_io_candidate(
+            legacy_cfg,
+            project_id=b_legacy.project_id,
+            registration_generation="gen-l",
+            candidate=ranked_cand,
+            offer=replay_req.parameters["offer"],
+            admission_role="primary",
+            source_revisions={"ready_v3_index": 1},
+            mutation_fence=lambda: None,
+        )
 
     # 5. _validate_task_spec_for_decode rejects invalid placement_mode / placement_machines
     bad_spec = {

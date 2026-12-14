@@ -21,7 +21,6 @@ from qqtools.plugins.qexp.infrastructure.process import process_start_time_ticks
 from qqtools.plugins.qexp.layout import shared_attempt_log_path
 from qqtools.plugins.qexp.runtime import local_exit_reconciliation
 from qqtools.plugins.qexp.runtime.authority_scan import EvidenceScan
-from qqtools.plugins.qexp.runtime.availability import sync_deadline_index
 from qqtools.plugins.qexp.runtime.paths import attempt_path, local_paths
 from qqtools.plugins.qexp.runtime.records import AttemptRecord, utc_now
 from qqtools.plugins.qexp.runtime.resources.reservations import (
@@ -253,13 +252,8 @@ def test_restart_with_signalled_exit_restores_offer_and_claim_admission(tmp_path
         cfg,
         ["echo", "restart-safe"],
         group="spill",
-        sharing_mode="spillover",
-        offer_after_seconds=0,
+        placement={"mode": "group", "machines": []},
     )
-    queued_record = load_task(cfg, queued.task_id)
-    queued_record.placement_runtime["offer_eligible_at"] = "2000-01-01T00:00:00Z"
-    save_task(cfg, queued_record)
-    sync_deadline_index(cfg, queued_record)
 
     restarted_executor = ProjectIOExecutor(runtime)
     restarted_executor.begin_epoch()
@@ -271,23 +265,29 @@ def test_restart_with_signalled_exit_restores_offer_and_claim_admission(tmp_path
     runtime.authority_ready_generations = {}
     try:
 
-        def advance_restart() -> tuple[list[dict[str, object]], str]:
+        def advance_restart() -> tuple[list[dict[str, object]], int]:
             results = dispatch_machine_cycle_locked(
                 runtime,
                 available_gpus=[],
                 supervise=True,
                 publish_snapshots=False,
             )
-            return results, load_task(cfg, queued.task_id).placement_runtime["queue_scope"]
+            return results, len(reservation_snapshot(runtime.root).active)
 
-        results, queue_scope = _until(
+        results, active_count = _until(
             advance_restart,
             lambda value: (
-                value[1] == "shared" and all(item.get("status") != "authority_recovering" for item in value[0])
+                value[1] == 0
+                and restarted.initially_reconciled(binding, revision)
+                and bool(value[0])
+                and all(
+                    item.get("status") not in {"authority_recovering", "binding_validation_pending"}
+                    for item in value[0]
+                )
             ),
             timeout=30.0,
         )
-        assert queue_scope == "shared"
+        assert active_count == 0
         assert all(item.get("status") != "authority_recovering" for item in results)
         assert restarted.initially_reconciled(binding, revision)
         assert read_json(manifest)["process"]["observed_exit_code"] == -15

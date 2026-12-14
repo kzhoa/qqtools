@@ -21,7 +21,7 @@ def test_invalid_placement_does_not_poison_idempotency_key(tmp_path: Path):
     create_group(cfg, "exp", workers=[])
     key = "placement-key"
     for _ in range(2):
-        with pytest.raises(ValueError, match="not an active worker"):
+        with pytest.raises(ValueError, match="has no active workers"):
             submit(cfg, ["echo", "second"], group="exp", idempotency_key=key)
     mapping = idempotency_path(cfg.shared_root, semantic_digest({"project": str(cfg.shared_root), "key": key}))
     assert not mapping.exists()

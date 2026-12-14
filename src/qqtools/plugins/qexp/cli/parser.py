@@ -225,9 +225,6 @@ _RUN_VALUE_OPTIONS = _COMMON_VALUE_OPTIONS | frozenset(
         "--gpus",
         "--cpus",
         "--cwd",
-        "--home-machine",
-        "--sharing",
-        "--offer-after",
         "--idempotency-key",
         "--depends-on",
     }
@@ -262,9 +259,6 @@ _CLONE_VALUE_OPTIONS = _COMMON_VALUE_OPTIONS | frozenset(
         "--gpus",
         "--cpus",
         "--cwd",
-        "--home-machine",
-        "--sharing",
-        "--offer-after",
         "--idempotency-key",
         "--depends-on",
     }
@@ -620,7 +614,7 @@ _TOP_LEVEL_HELP: dict[str, str] = {
     "use": "Save or inspect fallback Project context without initialization.",
     "completion": "Print shell tab-completion script for bash, zsh, or fish.",
     "project": "Create shared Projects, inspect status, configure Project policy, and manage enrollment.",
-    "task": "List Tasks and manage dependencies or spillover availability.",
+    "task": "List Tasks and manage queue order, placement, pause state, or dependencies.",
     "group": "Inspect Groups and control admission, dispatch, and workers.",
     "machine": "Inspect declared Project machines.",
     "agent": "Initialize and manage the local machine agent.",
@@ -647,7 +641,7 @@ def _make_root_parser() -> _RootQexpArgumentParser:
         metavar="NAME",
         help=(
             "Verify the local identity as an identity assertion for ordinary commands "
-            "(use --home-machine for task placement; does not remotely start an agent)."
+            "(use --worker for task placement; does not remotely start an agent)."
         ),
     )
     parser.add_argument("--runtime-root", help="Override the project-local runtime root.")

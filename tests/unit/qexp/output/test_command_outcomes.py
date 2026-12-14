@@ -102,26 +102,21 @@ def test_group_async_operation_renders_reference_pending_and_follow_up() -> None
     assert payload["follow_up_command"] in human
 
 
-def test_availability_renders_queue_state_once_and_no_change_outcome() -> None:
+def test_task_queue_control_renders_placement_set_accepted_and_skipped_outcomes() -> None:
     payload = {
-        "action": "share_now",
-        "outcome": "no_change",
-        "task_id": "task-1",
-        "group": None,
-        "home_machine": "gpu-1",
-        "eligible_helper_machines": ["gpu-2"],
-        "effective_at": None,
-        "resulting_state": "shared",
-        "idempotent": True,
-        "operation_id": "op-1",
-        "message": "already shared",
+        "action": "placement_set",
+        "dry_run": False,
+        "accepted": [{"task_id": "task-1"}],
+        "skipped": [{"task_id": "task-2", "reason": "no_change"}],
+        "failed": [],
+        "counts": {"accepted": 1, "skipped": 1, "failed": 0},
     }
 
-    human = render(CliOutput(OutputKind.AVAILABILITY, payload), "human")
+    human = render(CliOutput(OutputKind.TASK_QUEUE_CONTROL, payload), "human")
 
-    assert human.count("Queue scope: shared") == 1
-    assert "Status: shared" not in human
-    assert "no change" in human.lower()
+    assert "placement_set: accepted=1 skipped=1 failed=0" in human
+    assert "accepted task-1" in human
+    assert "skipped task-2 (no_change)" in human
 
 
 def test_upgrade_registry_distinguishes_inaccessible_only_from_empty() -> None:

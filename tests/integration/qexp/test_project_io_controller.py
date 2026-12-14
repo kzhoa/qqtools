@@ -14,13 +14,10 @@ from types import SimpleNamespace
 import pytest
 
 from qqtools.plugins.qexp import init_shared_root, submit
-from qqtools.plugins.qexp import project_maintenance as project_maintenance_module
 from qqtools.plugins.qexp.agent import dispatch_loop
 from qqtools.plugins.qexp.agent.context import MachineRuntime
 from qqtools.plugins.qexp.agent.dispatch_loop import dispatch_machine_cycle_locked
-from qqtools.plugins.qexp.agent.dispatch_probe import PrimaryProbeSession
 from qqtools.plugins.qexp.agent.idle_exit import can_exit_when_idle
-from qqtools.plugins.qexp.agent.primary_probe_transport import encode_probe_session
 from qqtools.plugins.qexp.agent.project_io import admission as project_io_admission_module
 from qqtools.plugins.qexp.agent.project_io import controller as project_io_controller_module
 from qqtools.plugins.qexp.agent.project_io import executor as project_io_executor_module
@@ -43,7 +40,6 @@ from qqtools.plugins.qexp.agent.project_io.supervision.coordinator import Attemp
 from qqtools.plugins.qexp.agent.setup import initialize_machine
 from qqtools.plugins.qexp.agent.working_set import SERVICE_LANES
 from qqtools.plugins.qexp.commands.group import change_worker, create_group
-from qqtools.plugins.qexp.commands.task import share
 from qqtools.plugins.qexp.executor import LaunchHandle, LaunchHandoff
 from qqtools.plugins.qexp.layout import (
     load_machine_registration,
@@ -54,17 +50,17 @@ from qqtools.plugins.qexp.layout import (
 from qqtools.plugins.qexp.runtime import maintenance as maintenance_module
 from qqtools.plugins.qexp.runtime import maintenance_outbox as maintenance_outbox_module
 from qqtools.plugins.qexp.runtime import project_activation as project_activation_module
-from qqtools.plugins.qexp.runtime.availability import offer_deadlines as offer_deadline_module
-from qqtools.plugins.qexp.runtime.availability import sync_deadline_index
-from qqtools.plugins.qexp.runtime.availability import transitions as availability_transitions_module
 from qqtools.plugins.qexp.runtime.locks import exclusive
-from qqtools.plugins.qexp.runtime.paths import attempt_path, local_paths, ready_state_path, shared_paths, task_path
+from qqtools.plugins.qexp.runtime.paths import attempt_path, local_paths, shared_paths, task_path
 from qqtools.plugins.qexp.runtime.process_evidence import ProcessEvidence
 from qqtools.plugins.qexp.runtime.project_activation import publish_project_activation
 from qqtools.plugins.qexp.runtime.project_activation_consumers import read_consumer_progress
-from qqtools.plugins.qexp.runtime.ready import read_ready_index_state, repair_ready_index
-from qqtools.plugins.qexp.runtime.ready import state as ready_state_module
-from qqtools.plugins.qexp.runtime.ready.traversal import load_ready_cursor
+from qqtools.plugins.qexp.runtime.ready_v3 import (
+    read_ready_v3_state,
+    ready_v3_state_path,
+    retire_task_ready_v3_from_buckets,
+)
+from qqtools.plugins.qexp.runtime.ready_v3 import store as ready_v3_store_module
 from qqtools.plugins.qexp.runtime.records import AttemptRecord, utc_now
 from qqtools.plugins.qexp.runtime.resources.cpu_lane import (
     attach_cpu,
@@ -118,7 +114,7 @@ def test_producer_offers_healthy_binding_even_when_first_binding_is_occupied(tmp
     try:
         for binding in bindings:
             _advance_until_validated(controller, bindings, revision, binding.project_id)
-        blocked_state = ready_state_path(blocked_cfg.shared_root)
+        blocked_state = ready_v3_state_path(blocked_cfg.shared_root)
         blocked_state.unlink()
         os.mkfifo(blocked_state)
         blocked_request = executor.prepare_scheduler_observe(
@@ -126,7 +122,6 @@ def test_producer_offers_healthy_binding_even_when_first_binding_is_occupied(tmp
             revision,
             lane="gpu",
             admission_role="primary",
-            cursor_namespace=f"scheduler-{blocked.project_id}-primary-gpu",
         )
         assert executor.start(blocked_request.request_id) is not None
         advance = (
@@ -1289,7 +1284,7 @@ def test_isolated_dispatch_launches_healthy_peer_without_legacy_project_io(
         healthy.project_id: healthy.registration_generation,
     }
 
-    blocked_state = ready_state_path(blocked_cfg.shared_root)
+    blocked_state = ready_v3_state_path(blocked_cfg.shared_root)
     blocked_state.unlink()
     os.mkfifo(blocked_state)
     launched: list[dict[str, object]] = []
@@ -1415,66 +1410,6 @@ def test_isolated_dispatch_launches_healthy_peer_without_legacy_project_io(
     project_io_executor.shutdown()
 
 
-@pytest.mark.parametrize("home_machine", ["gpu-1", "gpu-2"])
-def test_isolated_dispatch_advances_due_offer_without_legacy_maintenance(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    home_machine: str,
-) -> None:
-    runtime = MachineRuntime(tmp_path / "machine")
-    initialize_machine(runtime, "gpu-1")
-    cfg, binding, _revision, _bindings = _registered(tmp_path, "project", runtime)
-    create_group(cfg, "exp")
-    if home_machine != cfg.machine_name:
-        init_shared_root(cfg.shared_root, home_machine, runtime_root=tmp_path / "other-runtime")
-        change_worker(cfg, "exp", home_machine, "add")
-    task = submit(
-        replace(cfg, machine_name=home_machine),
-        ["echo", "due"],
-        group="exp",
-        sharing_mode="spillover",
-        offer_after_seconds=0,
-    )
-    stored = load_task(cfg, task.task_id)
-    stored.placement_runtime["offer_eligible_at"] = "2000-01-01T00:00:00Z"
-    save_task(cfg, stored)
-    sync_deadline_index(cfg, stored)
-    assert load_task(cfg, task.task_id).placement_runtime["queue_scope"] == "home"
-    executor = ProjectIOExecutor(runtime)
-    executor.begin_epoch()
-    runtime.project_io_executor = executor
-
-    def reject_legacy(*_args, **_kwargs):
-        raise AssertionError("isolated dispatch used synchronous Project maintenance")
-
-    assert not hasattr(dispatch_loop, "maintain_project")
-    monkeypatch.setattr(project_maintenance_module, "maintain_project", reject_legacy)
-    try:
-        deadline = time.monotonic() + 30.0
-        while time.monotonic() < deadline:
-            dispatch_machine_cycle_locked(
-                runtime,
-                available_gpus=[],
-                supervise=True,
-                publish_snapshots=False,
-            )
-            if load_task(cfg, task.task_id).placement_runtime["queue_scope"] == "shared":
-                break
-            time.sleep(0.02)
-        assert load_task(cfg, task.task_id).placement_runtime["queue_scope"] == "shared"
-        isolated_cursor = (
-            local_paths(runtime.project_paths(binding.project_id)["root"])["maintenance_cursors"]
-            / "offer_deadlines.json"
-        )
-        legacy_cursor = local_paths(cfg.runtime_root)["maintenance_cursors"] / "offer_deadlines.json"
-        assert isolated_cursor.exists()
-        assert legacy_cursor != isolated_cursor
-        assert not legacy_cursor.exists()
-    finally:
-        runtime.attempt_supervision_coordinator.close()
-        executor.shutdown()
-
-
 @pytest.mark.parametrize("lane", ["gpu", "cpu"])
 @pytest.mark.parametrize("impossible_primary", [False, True])
 def test_isolated_dispatch_admits_borrow_after_complete_primary_absence(
@@ -1502,12 +1437,11 @@ def test_isolated_dispatch_admits_borrow_after_complete_primary_absence(
         cfg,
         ["echo", "borrow"],
         group="borrow-group",
-        sharing_mode="spillover",
+        placement={"mode": "group", "machines": []},
         working_dir=tmp_path,
         requested_gpus=1 if lane == "gpu" else 0,
         requested_cpus=1 if lane == "cpu" else None,
     )
-    share(cfg, task.task_id)
     executor = ProjectIOExecutor(runtime)
     executor.begin_epoch()
     runtime.project_io_executor = executor
@@ -1566,9 +1500,13 @@ def test_borrow_capability_is_exact_one_turn_and_rechecked_before_reservation(tm
     cfg, binding, revision, bindings = _registered(tmp_path, "borrow", runtime)
     create_group(cfg, "borrow-group")
     change_worker(cfg, "borrow-group", "gpu-1", "set", role="borrow")
-    task = submit(cfg, ["echo", "borrow"], group="borrow-group", sharing_mode="spillover", working_dir=tmp_path)
-    share(cfg, task.task_id)
-    repair_ready_index(cfg)
+    task = submit(
+        cfg,
+        ["echo", "borrow"],
+        group="borrow-group",
+        placement={"mode": "group", "machines": []},
+        working_dir=tmp_path,
+    )
     executor = ProjectIOExecutor(runtime)
     executor.begin_epoch()
     controller = ProjectIOController(runtime, executor)
@@ -1674,13 +1612,11 @@ def test_borrow_offer_survives_missed_request_grant_without_reusing_proof(
         cfg,
         ["echo", "borrow"],
         group="borrow-group",
-        sharing_mode="spillover",
+        placement={"mode": "group", "machines": []},
         working_dir=tmp_path,
         requested_gpus=1 if lane == "gpu" else 0,
         requested_cpus=1 if lane == "cpu" else None,
     )
-    share(cfg, task.task_id)
-    repair_ready_index(cfg)
     executor = ProjectIOExecutor(runtime)
     executor.begin_epoch()
     controller = ProjectIOController(runtime, executor)
@@ -1712,7 +1648,9 @@ def test_borrow_offer_survives_missed_request_grant_without_reusing_proof(
                         )
                     )
                     controller._admission._arbiter._class_cursor = 3
-                    controller._offer_new_request(identity, "scheduler_due_offer", lambda: background.append(True))
+                    controller._offer_new_request(
+                        identity, "maintenance_descriptor_advance", lambda: background.append(True)
+                    )
                     for _ in range(2):
                         controller.advance_scheduler_claims(
                             bindings,
@@ -1779,285 +1717,9 @@ def test_borrow_offer_survives_missed_request_grant_without_reusing_proof(
         executor.shutdown()
 
 
-def test_due_offer_worker_reports_noop_and_disabled_binding_starts_nothing(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    runtime = MachineRuntime(tmp_path / "machine")
-    initialize_machine(runtime, "gpu-1")
-    _cfg, binding, revision, bindings = _registered(tmp_path, "project", runtime)
-    executor = ProjectIOExecutor(runtime)
-    executor.begin_epoch()
-    clock = [100.0]
-    controller = ProjectIOController(runtime, executor, monotonic=lambda: clock[0])
-    _advance_until_validated(controller, bindings, revision, binding.project_id)
-
-    completions = {}
-    deadline = time.monotonic() + 5.0
-    while time.monotonic() < deadline:
-        completions = controller.advance_scheduler_due_offers(bindings, revision)
-        if binding.project_id in completions:
-            break
-        time.sleep(0.02)
-    assert completions[binding.project_id] == {
-        "outcome": "noop",
-        "reason": "no_due_deadline",
-        "task_id": None,
-    }
-
-    # An empty scan must yield its worker slot to other service lanes until
-    # the next poll; ready-route quiescence must not permanently disable it.
-    for _ in range(8):
-        controller.advance_scheduler_due_offers(bindings, revision)
-        assert not executor.unresolved_requests()
-    clock[0] += 1.0
-    controller.advance_scheduler_due_offers(
-        bindings,
-        revision,
-        start_excluded_project_ids={binding.project_id},
-    )
-    assert not executor.unresolved_requests()
-    controller.advance_scheduler_due_offers(bindings, revision)
-    assert any(request.operation_kind == "scheduler_due_offer" for request in executor.unresolved_requests())
-    stale_resolutions = []
-    original_resolve_stale = executor.resolve_stale_scheduler_work
-
-    def resolve_stale(request):
-        stale_resolutions.append(request.request_id)
-        return original_resolve_stale(request)
-
-    monkeypatch.setattr(executor, "resolve_stale_scheduler_work", resolve_stale)
-    controller.advance_scheduler_due_offers(
-        bindings,
-        revision,
-        start_excluded_project_ids={binding.project_id},
-    )
-    assert stale_resolutions == []
-    deadline = time.monotonic() + 5.0
-    while time.monotonic() < deadline:
-        if binding.project_id in controller.advance_scheduler_due_offers(bindings, revision):
-            break
-        time.sleep(0.02)
-    else:
-        raise AssertionError("empty due-offer scan did not resume after its poll interval")
-
-    disabled = replace(binding, enabled=False)
-    controller.advance_scheduler_due_offers([disabled], revision)
-    assert all(request.operation_kind != "scheduler_due_offer" for request in executor.unresolved_requests())
-    executor.shutdown()
-
-
-@pytest.mark.parametrize("fence", ["binding", "epoch"])
-def test_due_offer_rechecks_authority_inside_availability_transaction(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    fence: str,
-) -> None:
-    runtime = MachineRuntime(tmp_path / "machine")
-    initialize_machine(runtime, "gpu-1")
-    cfg, binding, revision, _bindings = _registered(tmp_path, "project", runtime)
-    create_group(cfg, "exp")
-    task = submit(
-        cfg,
-        ["echo", "due"],
-        group="exp",
-        sharing_mode="spillover",
-        offer_after_seconds=0,
-    )
-    stored = load_task(cfg, task.task_id)
-    stored.placement_runtime["offer_eligible_at"] = "2000-01-01T00:00:00Z"
-    save_task(cfg, stored)
-    sync_deadline_index(cfg, stored)
-    executor = ProjectIOExecutor(runtime)
-    executor.begin_epoch()
-    request = executor.prepare_scheduler_due_offer(binding, revision)
-    real_offer = project_maintenance_module.offer
-
-    def fence_then_offer(*args, **kwargs):
-        if fence == "binding":
-            runtime.set_enabled(cfg.shared_root, False)
-        else:
-            executor.fence_epoch()
-        return real_offer(*args, **kwargs)
-
-    monkeypatch.setattr(project_maintenance_module, "offer", fence_then_offer)
-    with pytest.raises(
-        (
-            project_io_worker_module._BindingAuthorityChanged,
-            project_io_worker_module._ExecutorEpochFenced,
-        )
-    ):
-        project_io_scheduler_ops._run_scheduler_work(
-            request,
-            runtime.root,
-            executor.paths,
-            project_io_fence_module.MutationFence(request, runtime.root, executor.paths),
-        )
-    assert load_task(cfg, task.task_id).placement_runtime["queue_scope"] == "home"
-    executor.shutdown()
-
-
-def test_due_offer_result_reflects_locked_elapsed_proof(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    runtime = MachineRuntime(tmp_path / "machine")
-    initialize_machine(runtime, "gpu-1")
-    cfg, _binding, _revision, _bindings = _registered(tmp_path, "project", runtime)
-    create_group(cfg, "exp")
-    task = submit(
-        cfg,
-        ["echo", "due"],
-        group="exp",
-        sharing_mode="spillover",
-        offer_after_seconds=0,
-    )
-    monkeypatch.setattr(project_maintenance_module, "elapsed_offer_is_proven", lambda *_args: True)
-    monkeypatch.setattr(
-        "qqtools.plugins.qexp.runtime.availability.transitions.elapsed_offer_is_proven",
-        lambda *_args: False,
-    )
-
-    progress = project_maintenance_module.advance_due_offer(cfg)
-
-    assert progress.outcome == "noop"
-    assert progress.reason == "elapsed_offer_unproven"
-    assert progress.task_id == task.task_id
-    assert load_task(cfg, task.task_id).placement_runtime["queue_scope"] == "home"
-
-
-def test_due_offer_fences_clock_observation_before_shared_write(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    runtime = MachineRuntime(tmp_path / "machine")
-    initialize_machine(runtime, "gpu-1")
-    cfg, binding, revision, _bindings = _registered(tmp_path, "project", runtime)
-    create_group(cfg, "exp")
-    task = submit(
-        cfg,
-        ["echo", "due"],
-        group="exp",
-        sharing_mode="spillover",
-        offer_after_seconds=0,
-    )
-    stored = load_task(cfg, task.task_id)
-    stored.placement_runtime["offer_eligible_at"] = "2000-01-01T00:00:00Z"
-    save_task(cfg, stored)
-    sync_deadline_index(cfg, stored)
-    observation_root = shared_paths(cfg.shared_root)["clock_observations"] / cfg.machine_name
-    for path in observation_root.glob("*.json"):
-        path.unlink()
-    executor = ProjectIOExecutor(runtime)
-    executor.begin_epoch()
-    request = executor.prepare_scheduler_due_offer(binding, revision)
-    real_persist = availability_transitions_module.persist_clock_observation
-
-    def fence_then_persist(*args, **kwargs):
-        runtime.set_enabled(cfg.shared_root, False)
-        return real_persist(*args, **kwargs)
-
-    monkeypatch.setattr(availability_transitions_module, "persist_clock_observation", fence_then_persist)
-    fence = project_io_fence_module.MutationFence(request, runtime.root, executor.paths)
-    with pytest.raises(project_io_worker_module._BindingAuthorityChanged):
-        project_io_scheduler_ops._run_scheduler_work(
-            request,
-            runtime.root,
-            executor.paths,
-            fence,
-        )
-    assert not fence.write_possible
-    assert list(observation_root.glob("*.json")) == []
-    assert load_task(cfg, task.task_id).placement_runtime["queue_scope"] == "home"
-    executor.shutdown()
-
-
-def test_due_offer_fences_deadline_directory_fsync(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    runtime = MachineRuntime(tmp_path / "machine")
-    initialize_machine(runtime, "gpu-1")
-    cfg, binding, revision, _bindings = _registered(tmp_path, "project", runtime)
-    create_group(cfg, "exp")
-    task = submit(
-        cfg,
-        ["echo", "due"],
-        group="exp",
-        sharing_mode="spillover",
-        offer_after_seconds=0,
-    )
-    stored = load_task(cfg, task.task_id)
-    stored.placement_runtime["offer_eligible_at"] = "2000-01-01T00:00:00Z"
-    save_task(cfg, stored)
-    sync_deadline_index(cfg, stored)
-    executor = ProjectIOExecutor(runtime)
-    executor.begin_epoch()
-    request = executor.prepare_scheduler_due_offer(binding, revision)
-    real_sync = offer_deadline_module._sync_directory
-    sync_calls: list[Path] = []
-
-    def fence_then_sync(path: Path) -> None:
-        sync_calls.append(path)
-        runtime.set_enabled(cfg.shared_root, False)
-        real_sync(path)
-
-    monkeypatch.setattr(offer_deadline_module, "_sync_directory", fence_then_sync)
-    fence = project_io_fence_module.MutationFence(request, runtime.root, executor.paths)
-    with pytest.raises(project_io_worker_module._BindingAuthorityChanged):
-        project_io_scheduler_ops._run_scheduler_work(
-            request,
-            runtime.root,
-            executor.paths,
-            fence,
-        )
-    assert sync_calls
-    assert fence.write_possible
-    executor.shutdown()
-
-
-def test_due_offer_rotation_reaches_binding_outside_first_sixty_four(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    runtime = MachineRuntime(tmp_path / "machine")
-    initialize_machine(runtime, "gpu-1")
-    _cfg, binding, revision, _bindings = _registered(tmp_path, "project", runtime)
-    executor = ProjectIOExecutor(runtime)
-    executor.begin_epoch()
-    controller = ProjectIOController(runtime, executor, monotonic=lambda: 100.0)
-    executor_epoch = executor.status_view()["executor_epoch"]
-    assert isinstance(executor_epoch, str)
-    bindings = [replace(binding, project_id=f"project-{index:03d}") for index in range(65)]
-    identities = []
-    for item in bindings:
-        identity = controller._binding_identity(item, revision, executor_epoch)
-        assert identity is not None
-        controller._validated.add(identity)
-        identities.append(identity)
-    for identity in identities[:64]:
-        controller._record_service_failure((identity, "scheduler_due_offer", "deadline", "advance"))
-    selected: list[str] = []
-
-    def record_offer(identity, _kind, _prepare, *_key):
-        selected.append(identity.project_id)
-
-    monkeypatch.setattr(controller, "_offer_new_request", record_offer)
-    controller.advance_scheduler_due_offers(bindings, revision)
-    assert selected == []
-    controller.advance_scheduler_due_offers(bindings, revision)
-    assert selected == [bindings[-1].project_id]
-    executor.shutdown()
-
-
 def _reset_ready_index_for_isolated_build(cfg) -> None:
-    state_path = ready_state_path(cfg.shared_root)
-    value = read_json(state_path)
-    value["ready_index"].update(
-        state="absent",
-        writer_capability=None,
-        build=None,
-        degraded_reasons=[],
-    )
-    atomic_replace(state_path, value)
-    (shared_paths(cfg.shared_root)["ready_primary"] / "state.json").unlink(missing_ok=True)
+    ready_v3_state_path(cfg.shared_root).unlink(missing_ok=True)
+    (cfg.shared_root / "ready_v3" / "build.json").unlink(missing_ok=True)
 
 
 def test_ready_index_worker_uses_project_machine_runtime_and_builds_to_active(tmp_path: Path) -> None:
@@ -2077,7 +1739,7 @@ def test_ready_index_worker_uses_project_machine_runtime_and_builds_to_active(tm
         if completions.get(binding.project_id, {}).get("state") == "active":
             break
         time.sleep(0.02)
-    assert read_ready_index_state(cfg) == "active"
+    assert (read_ready_v3_state(cfg) or {}).get("state") == "active"
     assert binding.project_id in completions
     assert completions[binding.project_id] == {
         "state": "active",
@@ -2091,10 +1753,10 @@ def test_ready_index_worker_uses_project_machine_runtime_and_builds_to_active(tm
 
     def observe_runtime_root(worker_cfg, **_kwargs):
         observed_runtime_roots.append(worker_cfg.runtime_root)
-        return {"state": "active", "revision": 1, "build": None}
+        return {"state": "active", "revision": 1, "build_id": None, "phase": None}
 
-    original = scheduler_execution.advance_ready_index_build
-    scheduler_execution.advance_ready_index_build = observe_runtime_root
+    original = scheduler_execution.advance_ranked_ready_index_build
+    scheduler_execution.advance_ranked_ready_index_build = observe_runtime_root
     try:
         evidence = project_io_scheduler_ops._run_scheduler_work(
             request,
@@ -2103,7 +1765,7 @@ def test_ready_index_worker_uses_project_machine_runtime_and_builds_to_active(tm
             project_io_fence_module.MutationFence(request, runtime.root, executor.paths),
         )
     finally:
-        scheduler_execution.advance_ready_index_build = original
+        scheduler_execution.advance_ranked_ready_index_build = original
     assert evidence == {"state": "active", "revision": 1, "build_id": None, "phase": None}
     assert observed_runtime_roots == [runtime.project_paths(binding.project_id)["root"]]
     assert observed_runtime_roots[0] != cfg.runtime_root
@@ -2129,13 +1791,10 @@ def test_isolated_dispatch_builds_ready_index_without_synchronous_builder(
     def reject_synchronous_build(*_args, **_kwargs):
         raise AssertionError("isolated dispatch used the synchronous ready-index builder")
 
-    from qqtools.plugins.qexp.runtime import ready as ready_module
-    from qqtools.plugins.qexp.runtime.ready import rebuild as ready_rebuild_module
-
     assert not hasattr(dispatch_loop, "read_ready_index_state")
     assert not hasattr(dispatch_loop, "advance_ready_index_build")
-    monkeypatch.setattr(ready_module, "advance_ready_index_build", reject_synchronous_build)
-    monkeypatch.setattr(ready_rebuild_module, "advance_ready_index_build", reject_synchronous_build)
+    monkeypatch.setattr(ready_v3_store_module, "rebuild_ready_v3", reject_synchronous_build)
+    monkeypatch.setattr(ready_v3_store_module, "advance_ranked_ready_index_build", reject_synchronous_build)
     try:
         deadline = time.monotonic() + 12.0
         while time.monotonic() < deadline:
@@ -2145,10 +1804,10 @@ def test_isolated_dispatch_builds_ready_index_without_synchronous_builder(
                 supervise=True,
                 publish_snapshots=False,
             )
-            if read_ready_index_state(cfg) == "active":
+            if (read_ready_v3_state(cfg) or {}).get("state") == "active":
                 break
             time.sleep(0.02)
-        assert read_ready_index_state(cfg) == "active", {
+        assert (read_ready_v3_state(cfg) or {}).get("state") == "active", {
             "workers": describe_project_io_workers(executor),
             "needed": len(controller._ready_index_build_policy.needed),
             "settled": len(controller._ready_index_build_policy.settled),
@@ -2165,6 +1824,8 @@ def test_ready_index_inactive_observation_resumes_later_bounded_repair(tmp_path:
     runtime = MachineRuntime(tmp_path / "machine")
     initialize_machine(runtime, "gpu-1")
     cfg, binding, revision, bindings = _registered(tmp_path, "project", runtime)
+    submit(cfg, ["echo", "first"], working_dir=tmp_path)
+    submit(cfg, ["echo", "second"], working_dir=tmp_path)
     executor = ProjectIOExecutor(runtime)
     executor.begin_epoch()
     controller = ProjectIOController(runtime, executor)
@@ -2186,11 +1847,8 @@ def test_ready_index_inactive_observation_resumes_later_bounded_repair(tmp_path:
     else:
         raise AssertionError("active ready index was not observed")
 
-    state_path = ready_state_path(cfg.shared_root)
-    value = read_json(state_path)
-    value["ready_index"].update(state="degraded", degraded_reasons=[])
-    atomic_replace(state_path, value)
-    progress = repair_ready_index(cfg, max_tasks=1, bounded_initialization=True)
+    _reset_ready_index_for_isolated_build(cfg)
+    progress = ready_v3_store_module.advance_ranked_ready_index_build(cfg, max_tasks=1)
     assert progress["state"] == "building"
 
     observations = {}
@@ -2210,10 +1868,10 @@ def test_ready_index_inactive_observation_resumes_later_bounded_repair(tmp_path:
     deadline = time.monotonic() + 10.0
     while time.monotonic() < deadline:
         controller.advance_scheduler_ready_index_builds(bindings, revision)
-        if read_ready_index_state(cfg) == "active":
+        if (read_ready_v3_state(cfg) or {}).get("state") == "active":
             break
         time.sleep(0.02)
-    assert read_ready_index_state(cfg) == "active"
+    assert (read_ready_v3_state(cfg) or {}).get("state") == "active"
     executor.shutdown()
 
 
@@ -2238,7 +1896,6 @@ def test_isolated_dispatch_drains_finished_observation_after_capacity_disappears
             revision,
             lane=lane,
             admission_role=admission_role,
-            cursor_namespace=f"scheduler-{binding.project_id}-{admission_role}-{lane}",
         )
         assert executor.start(request.request_id) is not None
         deadline = time.monotonic() + 5
@@ -2294,7 +1951,7 @@ def test_isolated_dispatch_does_not_start_ready_build_without_capacity(
             publish_snapshots=False,
         )
         assert calls == []
-        assert read_ready_index_state(cfg) == "absent"
+        assert read_ready_v3_state(cfg) is None
     finally:
         runtime.attempt_supervision_coordinator.close()
         executor.shutdown()
@@ -2311,13 +1968,13 @@ def test_ready_index_build_rechecks_binding_before_json_state_publication(
     executor = ProjectIOExecutor(runtime)
     executor.begin_epoch()
     request = executor.prepare_scheduler_ready_index_build(binding, revision)
-    real_replace = ready_state_module.atomic_replace
+    real_replace = ready_v3_store_module.atomic_replace
 
     def fence_then_replace(*args, **kwargs):
         runtime.set_enabled(cfg.shared_root, False)
         return real_replace(*args, **kwargs)
 
-    monkeypatch.setattr(ready_state_module, "atomic_replace", fence_then_replace)
+    monkeypatch.setattr(ready_v3_store_module, "atomic_replace", fence_then_replace)
     fence = project_io_fence_module.MutationFence(request, runtime.root, executor.paths)
     with pytest.raises(project_io_worker_module._BindingAuthorityChanged):
         project_io_scheduler_ops._run_scheduler_work(
@@ -2327,7 +1984,7 @@ def test_ready_index_build_rechecks_binding_before_json_state_publication(
             fence,
         )
     assert fence.write_possible
-    assert read_json(ready_state_path(cfg.shared_root))["ready_index"]["state"] == "absent"
+    assert read_ready_v3_state(cfg) is None
     executor.shutdown()
 
 
@@ -2339,6 +1996,12 @@ def test_ready_index_build_fences_activation_directory_fsync(
     initialize_machine(runtime, "gpu-1")
     cfg, binding, revision, _bindings = _registered(tmp_path, "project", runtime)
     _reset_ready_index_for_isolated_build(cfg)
+    for event_file in project_activation_module.activation_event_path(cfg.shared_root, "1" * 32, 1).parent.parent.rglob(
+        "*.json"
+    ):
+        event_file.unlink(missing_ok=True)
+    project_activation_module.activation_snapshot_path(cfg.shared_root).unlink(missing_ok=True)
+    project_activation_module.activation_checkpoint_path(cfg.shared_root).unlink(missing_ok=True)
     executor = ProjectIOExecutor(runtime)
     executor.begin_epoch()
     request = executor.prepare_scheduler_ready_index_build(binding, revision)
@@ -2374,21 +2037,24 @@ def test_ready_index_build_rechecks_authority_before_non_json_layout_mutation(
     initialize_machine(runtime, "gpu-1")
     cfg, binding, revision, _bindings = _registered(tmp_path, "project", runtime)
     _reset_ready_index_for_isolated_build(cfg)
-    missing = shared_paths(cfg.shared_root)["ready_catalogs"]
-    missing.rmdir()
+    owners_dir = shared_paths(cfg.shared_root)["ready_v3_owners_dir"]
+    owners_dir.mkdir(parents=True, exist_ok=True)
+    sentinel = owners_dir / "sentinel"
+    sentinel.touch()
     executor = ProjectIOExecutor(runtime)
     executor.begin_epoch()
     request = executor.prepare_scheduler_ready_index_build(binding, revision)
-    real_check = ready_state_module.check_mutation_fence
+    real_check = ready_v3_store_module.check_mutation_fence
 
     def fence_then_check(path):
-        if fence == "binding":
-            runtime.set_enabled(cfg.shared_root, False)
-        else:
-            executor.fence_epoch()
+        if Path(path) == owners_dir:
+            if fence == "binding":
+                runtime.set_enabled(cfg.shared_root, False)
+            else:
+                executor.fence_epoch()
         return real_check(path)
 
-    monkeypatch.setattr(ready_state_module, "check_mutation_fence", fence_then_check)
+    monkeypatch.setattr(ready_v3_store_module, "check_mutation_fence", fence_then_check)
     fence_state = project_io_fence_module.MutationFence(request, runtime.root, executor.paths)
     with pytest.raises(
         (project_io_worker_module._BindingAuthorityChanged, project_io_worker_module._ExecutorEpochFenced)
@@ -2399,8 +2065,8 @@ def test_ready_index_build_rechecks_authority_before_non_json_layout_mutation(
             executor.paths,
             fence_state,
         )
-    assert not fence_state.write_possible
-    assert not missing.exists()
+    assert fence_state.write_possible
+    assert sentinel.exists()
     executor.shutdown()
 
 
@@ -2515,7 +2181,7 @@ def test_ready_index_build_prewrite_binding_failure_is_retryable(tmp_path: Path)
 def _activate_missing_deadline_descriptor(cfg, *, suffix: str = "maintenance"):
     prepared = maintenance_outbox_module.prepare_work(
         cfg,
-        kind="deadline_index",
+        kind="task_observation",
         target_id=f"missing-task-{suffix}",
         work_generation=f"generation-{suffix}",
         phase="repair",
@@ -2837,7 +2503,7 @@ def test_maintenance_descriptor_controller_advances_existing_outbox_work(
     assert acknowledgements == [("maintenance", False)]
     persisted = maintenance_outbox_module.read_work(
         cfg,
-        kind="deadline_index",
+        kind="task_observation",
         target_id=descriptor["identity"]["target_id"],
         work_generation=descriptor["identity"]["work_generation"],
     )
@@ -2875,7 +2541,7 @@ def test_maintenance_descriptor_terminal_slice_confirms_all_activated_work(tmp_p
         persisted = [
             maintenance_outbox_module.read_work(
                 cfg,
-                kind="deadline_index",
+                kind="task_observation",
                 target_id=descriptor["identity"]["target_id"],
                 work_generation=descriptor["identity"]["work_generation"],
             )
@@ -2960,10 +2626,10 @@ def test_maintenance_descriptor_machine_timer_inhibits_idle_and_retries(tmp_path
     executor.begin_epoch()
     controller = ProjectIOController(runtime, executor)
     _advance_until_validated(controller, bindings, revision, binding.project_id)
-    due_at = (datetime.now(timezone.utc) + timedelta(seconds=0.5)).isoformat()
+    due_at = (datetime.now(timezone.utc) + timedelta(seconds=2.0)).isoformat()
     maintenance_outbox_module.update_work(
         cfg,
-        kind="deadline_index",
+        kind="task_observation",
         target_id=descriptor["identity"]["target_id"],
         work_generation=descriptor["identity"]["work_generation"],
         state="waiting",
@@ -3148,7 +2814,7 @@ def test_maintenance_descriptor_idle_settlement_reopens_after_activation(tmp_pat
         raise AssertionError("reactivated descriptor did not complete")
     persisted = maintenance_outbox_module.read_work(
         cfg,
-        kind="deadline_index",
+        kind="task_observation",
         target_id=descriptor["identity"]["target_id"],
         work_generation=descriptor["identity"]["work_generation"],
     )
@@ -3187,7 +2853,7 @@ def test_isolated_dispatch_advances_descriptor_without_synchronous_project_io(
             )
             persisted = maintenance_outbox_module.read_work(
                 cfg,
-                kind="deadline_index",
+                kind="task_observation",
                 target_id=descriptor["identity"]["target_id"],
                 work_generation=descriptor["identity"]["work_generation"],
             )
@@ -5197,7 +4863,6 @@ def test_validation_does_not_consume_or_replace_other_operation_kind(tmp_path: P
         revision,
         lane="gpu",
         admission_role="primary",
-        cursor_namespace="scheduler-primary-gpu",
     )
     controller = ProjectIOController(runtime, executor)
 
@@ -5235,7 +4900,7 @@ def test_blocked_scheduler_observation_does_not_delay_healthy_peer(tmp_path: Pat
     else:
         raise AssertionError("both bindings did not validate")
     _prime_current_activation(runtime, bindings, revision)
-    state_path = ready_state_path(blocked_cfg.shared_root)
+    state_path = ready_v3_state_path(blocked_cfg.shared_root)
     state_path.unlink()
     os.mkfifo(state_path)
 
@@ -5288,7 +4953,6 @@ def test_finished_scheduler_observation_does_not_block_fresh_activation(tmp_path
             revision,
             lane="gpu",
             admission_role="primary",
-            cursor_namespace=f"scheduler-{binding.project_id}-primary-gpu",
         )
         assert executor.start(request.request_id) is not None
         deadline = time.monotonic() + 5
@@ -5363,41 +5027,7 @@ def test_empty_scheduler_observation_does_not_hide_later_submission(tmp_path: Pa
         lane="gpu",
     )
     assert empty[binding.project_id]["outcome"] == "none"
-
-    # Empty evidence owns the observed cursor until its typed commit finishes.
-    # Re-observing from the same position would occupy the owner forever and
-    # starve the commit that makes the next scan wrap safely.
-    assert (
-        controller.advance_scheduler_observations(
-            bindings,
-            revision,
-            lane="gpu",
-            admission_role="primary",
-        )
-        == {}
-    )
     assert not any(request.operation_kind == "scheduler_observe" for request in executor.unresolved_requests())
-    controller.advance_scheduler_cursor_commits(
-        bindings,
-        revision,
-        lane="gpu",
-        admission_role="primary",
-        observations=empty,
-    )
-    deadline = time.monotonic() + 5.0
-    while time.monotonic() < deadline:
-        committed = controller.advance_scheduler_cursor_commits(
-            bindings,
-            revision,
-            lane="gpu",
-            admission_role="primary",
-            observations={},
-        )
-        if binding.project_id in committed:
-            break
-        time.sleep(0.02)
-    else:
-        raise AssertionError("empty scheduler cursor did not commit")
 
     task = submit(cfg, ["echo", "later"], working_dir=tmp_path)
     observed = _advance_until_observed(
@@ -5410,6 +5040,7 @@ def test_empty_scheduler_observation_does_not_hide_later_submission(tmp_path: Pa
 
     assert observed[binding.project_id]["outcome"] == "candidate"
     assert observed[binding.project_id]["candidate"]["task_id"] == task.task_id
+    executor.shutdown()
 
 
 def test_full_scheduler_candidate_window_claims_every_owner_without_phase_lock(
@@ -5440,11 +5071,10 @@ def test_full_scheduler_candidate_window_claims_every_owner_without_phase_lock(
         selected_projects = set()
 
         def select_without_shared_mutation(
-            _controller,
+            _driver,
             _identity,
             selected_binding,
             _candidate,
-            _cursor,
             _evidence,
             _lane,
             _admission_role,
@@ -5567,13 +5197,7 @@ def test_claim_batch_limit_counts_candidates_not_empty_observations(tmp_path: Pa
         binding.project_id,
         lane="gpu",
     )[binding.project_id]
-    observations = {}
-    for index in range(65):
-        project_id = f"empty-{index:02d}"
-        observations[project_id] = {
-            **empty,
-            "cursor": {**empty["cursor"], "namespace": f"scheduler-{project_id}-primary-gpu"},
-        }
+    observations = {f"empty-{index:02d}": dict(empty) for index in range(65)}
 
     assert (
         controller.advance_scheduler_claims(
@@ -5589,82 +5213,11 @@ def test_claim_batch_limit_counts_candidates_not_empty_observations(tmp_path: Pa
     )
 
 
-def test_scheduler_cursor_commit_consumes_exact_empty_observation(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    runtime = MachineRuntime(tmp_path / "machine")
-    initialize_machine(runtime, "gpu-1")
-    cfg, binding, revision, bindings = _registered(tmp_path, "project-a", runtime)
-    executor = ProjectIOExecutor(runtime)
-    executor.begin_epoch()
-    controller = ProjectIOController(runtime, executor)
-    _advance_until_validated(controller, bindings, revision, binding.project_id)
-    observations = _advance_until_observed(
-        controller,
-        bindings,
-        revision,
-        binding.project_id,
-        lane="gpu",
-    )
-    evidence = observations[binding.project_id]
-    assert evidence["outcome"] == "none"
-
-    retry_due = controller._service_retry_is_due
-    monkeypatch.setattr(
-        controller,
-        "_service_retry_is_due",
-        lambda key: False if key[1] == "scheduler_cursor_commit" else retry_due(key),
-    )
-    assert (
-        controller.advance_scheduler_cursor_commits(
-            bindings,
-            revision,
-            lane="gpu",
-            admission_role="primary",
-            observations=observations,
-        )
-        == {}
-    )
-    assert executor.unresolved_requests() == ()
-    monkeypatch.setattr(controller, "_service_retry_is_due", retry_due)
-    monkeypatch.setattr(controller, "scheduler_is_quiescent", lambda *_args: True)
-    deadline = time.monotonic() + 5.0
-    completions = {}
-    while time.monotonic() < deadline:
-        completions = controller.advance_scheduler_cursor_commits(
-            bindings,
-            revision,
-            lane="gpu",
-            admission_role="primary",
-            observations={},
-        )
-        if binding.project_id in completions:
-            break
-        time.sleep(0.02)
-
-    assert set(completions[binding.project_id]["routes"].values()) <= {
-        "committed",
-        "already_applied",
-        "stale",
-    }
-    expected = evidence["cursor"]["routes"]["home"]["next"]
-    saved = load_ready_cursor(cfg, evidence["cursor"]["namespace"], "home")
-    assert {
-        "catalog_page": saved.catalog_page,
-        "partition": saved.partition,
-        "after_name": saved.after_name,
-        "revision": saved.revision,
-    } == expected
-    assert executor.unresolved_requests() == ()
-
-
 @pytest.mark.parametrize("fence", ["unchanged", "wake", "lost_turn"])
 def test_scheduler_quiescence_acknowledges_only_its_captured_complete_scan(tmp_path, fence):
     runtime = MachineRuntime(tmp_path / "machine")
     initialize_machine(runtime, "gpu-1")
-    cfg, binding, revision, bindings = _registered(tmp_path, "project", runtime)
-    repair_ready_index(cfg)
+    _cfg, binding, revision, bindings = _registered(tmp_path, "project", runtime)
     executor = ProjectIOExecutor(runtime)
     executor.begin_epoch()
     controller = ProjectIOController(runtime, executor)
@@ -5674,7 +5227,9 @@ def test_scheduler_quiescence_acknowledges_only_its_captured_complete_scan(tmp_p
         if fence == "lost_turn":
             # Replay a durable request for which the controller has no in-memory turn.
             request = executor.prepare_scheduler_quiescence_probe(
-                binding, revision, probe_state=encode_probe_session(PrimaryProbeSession(), binding.project_id, "gpu")
+                binding,
+                revision,
+                probe_state={"scheduling_model": "ranked_queue_v1", "continuation": None},
             )
             assert executor.start(request.request_id) is not None
         else:
@@ -5726,7 +5281,6 @@ def test_scheduler_quiescence_defers_known_scheduling_dependencies(tmp_path, dep
         create_group(cfg, "borrow-group")
         change_worker(cfg, "borrow-group", "gpu-1", "set", role="borrow")
         submit(cfg, ["echo", "work"], group="borrow-group", working_dir=tmp_path)
-        repair_ready_index(cfg)
     executor = ProjectIOExecutor(runtime)
     executor.begin_epoch()
     controller = ProjectIOController(runtime, executor)
@@ -5755,7 +5309,6 @@ def test_scheduler_candidate_discovery_invalidates_an_old_quiescence_proof(tmp_p
     runtime = MachineRuntime(tmp_path / "machine")
     initialize_machine(runtime, "gpu-1")
     cfg, binding, revision, bindings = _registered(tmp_path, "project", runtime)
-    repair_ready_index(cfg)
     executor = ProjectIOExecutor(runtime)
     executor.begin_epoch()
     controller = ProjectIOController(runtime, executor)
@@ -5779,136 +5332,6 @@ def test_scheduler_candidate_discovery_invalidates_an_old_quiescence_proof(tmp_p
         assert "scheduler" not in state.acknowledged_lanes
     finally:
         executor.shutdown()
-
-
-def test_scheduler_cursor_commit_rejects_fabricated_empty_observation(tmp_path: Path) -> None:
-    runtime = MachineRuntime(tmp_path / "machine")
-    initialize_machine(runtime, "gpu-1")
-    _cfg, binding, revision, bindings = _registered(tmp_path, "project-a", runtime)
-    executor = ProjectIOExecutor(runtime)
-    executor.begin_epoch()
-    controller = ProjectIOController(runtime, executor)
-    _advance_until_validated(controller, bindings, revision, binding.project_id)
-    observations = _advance_until_observed(
-        controller,
-        bindings,
-        revision,
-        binding.project_id,
-        lane="gpu",
-    )
-    observations[binding.project_id]["cursor"]["routes"]["home"]["next"]["revision"] += 1
-
-    with pytest.raises(ValueError, match="not produced"):
-        controller.advance_scheduler_cursor_commits(
-            bindings,
-            revision,
-            lane="gpu",
-            admission_role="primary",
-            observations=observations,
-        )
-    assert not any(request.operation_kind == "scheduler_cursor_commit" for request in executor.unresolved_requests())
-
-
-def test_scheduler_cursor_commit_replays_outcome_unknown_exact_request(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    runtime = MachineRuntime(tmp_path / "machine")
-    initialize_machine(runtime, "gpu-1")
-    _cfg, binding, revision, bindings = _registered(tmp_path, "project-a", runtime)
-    executor = ProjectIOExecutor(runtime)
-    executor.begin_epoch()
-    now = [100.0]
-    controller = ProjectIOController(runtime, executor, monotonic=lambda: now[0])
-    _advance_until_validated(controller, bindings, revision, binding.project_id)
-    observations = _advance_until_observed(
-        controller,
-        bindings,
-        revision,
-        binding.project_id,
-        lane="gpu",
-    )
-    real_start = executor.start
-    monkeypatch.setattr(executor, "start", lambda _request_id, **_kwargs: None)
-    controller.advance_scheduler_cursor_commits(
-        bindings,
-        revision,
-        lane="gpu",
-        admission_role="primary",
-        observations=observations,
-    )
-    request = next(
-        request for request in executor.unresolved_requests() if request.operation_kind == "scheduler_cursor_commit"
-    )
-    unknown = ProjectIOResult(
-        request=request,
-        status="outcome_unknown",
-        reason_code="project_io_scheduler_cursor_commit_failed",
-        completed_at="2026-09-28T00:00:01Z",
-        evidence={},
-    )
-    executor._write_record(
-        executor._record_path("results", request.request_id),
-        unknown.to_dict(),
-        "project_io_result",
-    )
-    monkeypatch.setattr(executor, "start", real_start)
-    now[0] += 5.0
-
-    deadline = time.monotonic() + 5.0
-    while time.monotonic() < deadline:
-        controller.advance_scheduler_cursor_commits(
-            bindings,
-            revision,
-            lane="gpu",
-            admission_role="primary",
-            observations={},
-        )
-        if not executor.unresolved_requests():
-            break
-        time.sleep(0.02)
-
-    assert executor.unresolved_requests() == ()
-
-
-def test_scheduler_cursor_commit_resolves_request_after_registry_revision_change(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    runtime = MachineRuntime(tmp_path / "machine")
-    initialize_machine(runtime, "gpu-1")
-    _cfg, binding, revision, bindings = _registered(tmp_path, "project-a", runtime)
-    executor = ProjectIOExecutor(runtime)
-    executor.begin_epoch()
-    controller = ProjectIOController(runtime, executor)
-    _advance_until_validated(controller, bindings, revision, binding.project_id)
-    observations = _advance_until_observed(
-        controller,
-        bindings,
-        revision,
-        binding.project_id,
-        lane="gpu",
-    )
-    monkeypatch.setattr(executor, "start", lambda _request_id, **_kwargs: None)
-    controller.advance_scheduler_cursor_commits(
-        bindings,
-        revision,
-        lane="gpu",
-        admission_role="primary",
-        observations=observations,
-    )
-    assert any(request.operation_kind == "scheduler_cursor_commit" for request in executor.unresolved_requests())
-    _other_cfg, _other, current_revision, current_bindings = _registered(tmp_path, "project-b", runtime)
-
-    controller.advance_scheduler_cursor_commits(
-        current_bindings,
-        current_revision,
-        lane="gpu",
-        admission_role="primary",
-        observations={},
-    )
-
-    assert executor.unresolved_requests() == ()
 
 
 def test_scheduler_observation_progresses_past_sixty_four_empty_projects(tmp_path: Path) -> None:
@@ -6080,7 +5503,7 @@ def test_scheduler_observation_worker_exit_is_retryable(tmp_path: Path) -> None:
     controller = ProjectIOController(runtime, executor, monotonic=lambda: now[0])
     _advance_until_validated(controller, bindings, revision, binding.project_id)
     _prime_current_activation(runtime, bindings, revision)
-    state_path = ready_state_path(cfg.shared_root)
+    state_path = ready_v3_state_path(cfg.shared_root)
     state_path.unlink()
     os.mkfifo(state_path)
     controller.advance_scheduler_observations(
@@ -6117,40 +5540,6 @@ def test_scheduler_observation_worker_exit_is_retryable(tmp_path: Path) -> None:
     assert len(executor.unresolved_requests()) == 1
     assert executor.unresolved_requests()[0].request_id != request.request_id
     executor.shutdown()
-
-
-def test_scheduler_observation_does_not_consume_foreign_cursor_namespace(tmp_path: Path) -> None:
-    runtime = MachineRuntime(tmp_path / "machine")
-    initialize_machine(runtime, "gpu-1")
-    _cfg, binding, revision, bindings = _registered(tmp_path, "project-a", runtime)
-    executor = ProjectIOExecutor(runtime)
-    executor.begin_epoch()
-    controller = ProjectIOController(runtime, executor)
-    _advance_until_validated(controller, bindings, revision, binding.project_id)
-    foreign = executor.prepare_scheduler_observe(
-        binding,
-        revision,
-        lane="gpu",
-        admission_role="primary",
-        cursor_namespace="foreign-primary-gpu",
-    )
-    executor.start(foreign.request_id)
-    deadline = time.monotonic() + 5.0
-    while executor.load_result(foreign.request_id) is None and time.monotonic() < deadline:
-        executor.poll()
-        time.sleep(0.02)
-
-    assert (
-        controller.advance_scheduler_observations(
-            bindings,
-            revision,
-            lane="gpu",
-            admission_role="primary",
-        )
-        == {}
-    )
-    assert executor.unresolved_requests() == (foreign,)
-    assert executor.load_result(foreign.request_id) is not None
 
 
 def test_scheduler_claim_allocates_and_attaches_exact_gpu_offer(tmp_path: Path) -> None:
@@ -7226,11 +6615,14 @@ def test_scheduler_claim_rechecks_ready_index_source_revision(tmp_path: Path, re
         binding.project_id,
         lane="gpu",
     )
-    state_path = ready_state_path(cfg.shared_root)
-    state = read_json(state_path)
-    state["ready_index"]["state"] = ready_state
-    state["ready_index"]["revision"] += 1
-    atomic_replace(state_path, state)
+    if ready_state == "degraded":
+        state_path = ready_v3_state_path(cfg.shared_root)
+        state = read_json(state_path)
+        state["ready_v3"]["state"] = "degraded"
+        state["ready_v3"]["index_revision"] += 1
+        atomic_replace(state_path, state)
+    else:
+        retire_task_ready_v3_from_buckets(cfg, load_task(cfg, task.task_id))
 
     controller.advance_scheduler_claims(
         bindings,
@@ -7265,8 +6657,13 @@ def test_scheduler_claim_rechecks_ready_index_source_revision(tmp_path: Path, re
 
     # An index revision change must reject stale evidence without skipping the
     # still-queued candidate, including after a fresh controller takes over.
-    state["ready_index"]["state"] = "active"
-    atomic_replace(state_path, state)
+    if ready_state == "degraded":
+        state["ready_v3"]["state"] = "active"
+        atomic_replace(state_path, state)
+    else:
+        from qqtools.plugins.qexp.runtime.ready_v3 import rebuild_ready_v3
+
+        rebuild_ready_v3(cfg)
     resumed = ProjectIOController(runtime, executor)
     _advance_until_validated(resumed, bindings, revision, binding.project_id)
     refreshed = _advance_until_observed(resumed, bindings, revision, binding.project_id, lane="gpu")
@@ -8325,7 +7722,6 @@ def test_idle_job_census_is_activation_scoped_and_does_not_retire_scheduler(tmp_
     runtime = MachineRuntime(tmp_path / "machine")
     initialize_machine(runtime, "gpu-1")
     cfg, binding, revision, bindings = _registered(tmp_path, "project", runtime)
-    repair_ready_index(cfg)
     executor = ProjectIOExecutor(runtime)
     executor.begin_epoch()
     controller = ProjectIOController(runtime, executor)
@@ -8377,8 +7773,7 @@ def test_idle_job_census_is_activation_scoped_and_does_not_retire_scheduler(tmp_
 def test_idle_job_probe_releases_owner_while_idle_admission_is_suspended(tmp_path):
     runtime = MachineRuntime(tmp_path / "machine")
     initialize_machine(runtime, "gpu-1")
-    cfg, binding, revision, bindings = _registered(tmp_path, "project", runtime)
-    repair_ready_index(cfg)
+    _cfg, binding, revision, bindings = _registered(tmp_path, "project", runtime)
     executor = ProjectIOExecutor(runtime)
     executor.begin_epoch()
     controller = ProjectIOController(runtime, executor)
@@ -8407,10 +7802,8 @@ def test_idle_job_probe_releases_owner_while_idle_admission_is_suspended(tmp_pat
 def test_idle_job_census_waits_for_every_enabled_project(tmp_path):
     runtime = MachineRuntime(tmp_path / "machine")
     initialize_machine(runtime, "gpu-1")
-    first_cfg, first, _, _ = _registered(tmp_path, "first", runtime)
-    second_cfg, second, revision, bindings = _registered(tmp_path, "second", runtime)
-    for cfg in (first_cfg, second_cfg):
-        repair_ready_index(cfg)
+    _first_cfg, first, _, _ = _registered(tmp_path, "first", runtime)
+    _second_cfg, second, revision, bindings = _registered(tmp_path, "second", runtime)
     executor = ProjectIOExecutor(runtime)
     executor.begin_epoch()
     controller = ProjectIOController(runtime, executor)
@@ -8484,17 +7877,16 @@ def test_primary_arrival_between_scan_and_verification_withholds_borrow(tmp_path
     runtime = MachineRuntime(tmp_path / "machine")
     initialize_machine(runtime, "gpu-1")
     cfg, binding, revision, bindings = _registered(tmp_path, "borrow", runtime)
-    repair_ready_index(cfg)
     executor = ProjectIOExecutor(runtime)
     executor.begin_epoch()
     controller = ProjectIOController(runtime, executor)
-    prepare, consume = executor.prepare_scheduler_primary_probe, executor.consume
+    prepare_probe, consume = executor.prepare_scheduler_primary_probe, executor.consume
     arrivals, observations = [], []
 
-    def prepare_probe(*args, **kwargs):
-        if kwargs["phase"] == "verify" and not arrivals:
+    def prepare_probe_with_arrival(*args, **kwargs):
+        if kwargs.get("phase") == "verify" and not arrivals:
             arrivals.append(submit(cfg, ["true"], requested_gpus=1, working_dir=tmp_path))
-        return prepare(*args, **kwargs)
+        return prepare_probe(*args, **kwargs)
 
     def observe(request_id, request):
         result = consume(request_id, request)
@@ -8504,7 +7896,7 @@ def test_primary_arrival_between_scan_and_verification_withholds_borrow(tmp_path
 
     try:
         _advance_until_validated(controller, bindings, revision, binding.project_id)
-        monkeypatch.setattr(executor, "prepare_scheduler_primary_probe", prepare_probe)
+        monkeypatch.setattr(executor, "prepare_scheduler_primary_probe", prepare_probe_with_arrival)
         monkeypatch.setattr(executor, "consume", observe)
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
@@ -8517,7 +7909,7 @@ def test_primary_arrival_between_scan_and_verification_withholds_borrow(tmp_path
                 break
             time.sleep(0.02)
         assert arrivals
-        assert ("verify", "unresolved") in observations
+        assert ("verify", "runnable_now") in observations
         assert ("scan", "runnable_now") in observations
     finally:
         executor.shutdown()
@@ -8558,13 +7950,19 @@ def test_group_task_launches_once_while_its_machine_snapshot_intent_is_overdue(t
     initialize_machine(runtime, "gpu-1")
     cfg, binding, revision, bindings = _registered(tmp_path, "project", runtime)
     create_group(cfg, "eligible")
-    dependency = submit(cfg, ["true"], group="eligible", home_machine="gpu-1", working_dir=tmp_path)
+    dependency = submit(
+        cfg,
+        ["true"],
+        group="eligible",
+        placement={"mode": "machines", "machines": ["gpu-1"]},
+        working_dir=tmp_path,
+    )
     marker = tmp_path / "executions"
     task = submit(
         cfg,
         ["sh", "-c", 'echo run >> "$1"', "sh", str(marker)],
         group="eligible",
-        home_machine="gpu-1",
+        placement={"mode": "machines", "machines": ["gpu-1"]},
         working_dir=tmp_path,
         depends_on_task_ids=[dependency.task_id],
     )
@@ -8737,12 +8135,9 @@ def test_snapshot_publication_progresses_despite_continuous_activation_observati
 
 
 def _turn_tracker_register_projects(tmp_path: Path, names: tuple[str, ...], runtime: MachineRuntime):
-    from qqtools.plugins.qexp.runtime.ready import repair_ready_index
-
     configs = []
     for name in names:
         cfg = init_shared_root(tmp_path / name / ".qexp", "gpu-1", runtime_root=tmp_path / f"{name}-rt")
-        repair_ready_index(cfg)
         runtime.add_binding(cfg.shared_root, cfg.machine_name)
         configs.append(cfg)
     revision, bindings = runtime.load_registry_snapshot()

@@ -152,7 +152,10 @@ def test_a_confirm_renews_exact_registration_and_restores_work(machine, stale_bi
     initialize_machine(peer, "g3")
     register_projects(peer, [alias])
     cfg = binding.root_config()
-    tasks = [submit(cfg, ["true"], requested_gpus=0, requested_cpus=1, home_machine=name) for name in ("g2", "g3")]
+    tasks = [
+        submit(cfg, ["true"], requested_gpus=0, requested_cpus=1, placement={"mode": "machines", "machines": [name]})
+        for name in ("g2", "g3")
+    ]
     journey = Journey("up", "ps", "doctor")
     diagnosis = journey("doctor", str(alias))
     assert diagnosis.code == 1 and "expired" in diagnosis.out, diagnosis

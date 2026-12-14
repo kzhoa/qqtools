@@ -34,12 +34,16 @@ def _task(task_id: str, *, projection: str = "queued") -> TaskRecord:
                     "requested_gpus": 1,
                     "requested_cpus": None,
                 },
-                "placement_policy": {
-                    "home_machine": "gpu-1",
-                    "sharing_mode": "private",
-                    "fallback_machines": [],
+                "placement": {
+                    "mode": "machines",
+                    "machines": ["gpu-1"],
                 },
-                "placement_runtime": {"queue_scope": "home", "offer_clock_evidence": None},
+                "scheduling": {
+                    "queue_rank": 1,
+                    "paused": False,
+                    "paused_at": None,
+                    "gather": None,
+                },
                 "state": {"phase_changed_at": "2026-09-15T00:00:00Z", "projection": projection, "reason": None},
                 "control": {"cleanup_operation_id": None, "cleanup_state": None},
                 "attempt_control": {

@@ -13,6 +13,7 @@ import traceback
 import uuid
 from collections.abc import Sequence
 from contextlib import ExitStack, contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
@@ -57,6 +58,114 @@ if TYPE_CHECKING:
     from ..executor import Executor
     from .bindings import ProjectBinding
     from .control_plane import _MachineControlPlane
+    from .inventory import InventoryReconciliation
+
+
+def _enablement_reconciliation_probe(
+    runtime: MachineRuntime,
+    reconciliation: InventoryReconciliation | None,
+) -> dict[str, object]:
+    """Translate one exact registry/inventory observation into derived evidence."""
+    runtime_id = runtime.instance_id
+    base_identity: dict[str, object] = {
+        "producer": "enablement_reconciliation",
+        "component": "scheduler",
+        "stage": "reconciliation",
+        "check": "enablement",
+        "runtime_id": runtime_id,
+    }
+    if reconciliation is None:
+        identity = {
+            **base_identity,
+            "reason_code": "registry_enablement_unknown",
+            "scope_type": "machine",
+        }
+        return {
+            "identity": identity,
+            "outcome": "blocked",
+            "coverage": "unknown",
+            "source_revision": {},
+            "details": {"progress": "blocked"},
+            "findings": (
+                {
+                    "identity": identity,
+                    "severity": "fault",
+                    "source_revision": {},
+                    "details": {"progress": "blocked"},
+                },
+            ),
+            "covered_bindings": [],
+        }
+
+    source_revision = {
+        "registry_revision": reconciliation.registry_revision,
+        "inventory_revision": reconciliation.inventory_revision,
+    }
+    findings: list[dict[str, object]] = []
+    mirror_incomplete = "inventory_mirror_incomplete" in reconciliation.blockers
+    mirror_reason = "inventory_mirror_incomplete" if mirror_incomplete else "enablement_mirror_diverged"
+    binding_index = BindingIndex(reconciliation.bindings)
+    entries_by_exact_binding = {(entry.project_id, entry.shared_root): entry for entry in reconciliation.entries}
+    for binding in reconciliation.bindings:
+        entry = entries_by_exact_binding.get((binding.project_id, binding.shared_root))
+        _exact_binding, conflict = binding_index.match(entry) if entry is not None else (None, True)
+        if entry is not None and not conflict and entry.enabled == binding.enabled:
+            continue
+        identity = {
+            **base_identity,
+            "reason_code": mirror_reason,
+            "scope_type": "project",
+            "project_id": binding.project_id,
+            "registry_revision": reconciliation.registry_revision,
+        }
+        if binding.registration_generation is not None:
+            identity["registration_generation"] = binding.registration_generation
+        findings.append(
+            {
+                "identity": identity,
+                "severity": "fault",
+                "source_revision": source_revision,
+                "details": {
+                    "progress": ("mirror_write_pending" if mirror_incomplete and entry is not None else "blocked")
+                },
+            }
+        )
+    if not reconciliation.converged and not findings:
+        findings.append(
+            {
+                "identity": {
+                    **base_identity,
+                    "reason_code": mirror_reason,
+                    "scope_type": "machine",
+                    "registry_revision": reconciliation.registry_revision,
+                },
+                "severity": "fault",
+                "source_revision": source_revision,
+                "details": {"progress": "blocked"},
+            }
+        )
+    decision_identity: dict[str, object] = {
+        **base_identity,
+        "reason_code": "enablement_converged" if reconciliation.converged else mirror_reason,
+        "scope_type": "machine",
+        "registry_revision": reconciliation.registry_revision,
+    }
+    return {
+        "identity": decision_identity,
+        "outcome": "converged" if reconciliation.converged else "blocked",
+        "coverage_observed_at": datetime.now(timezone.utc).isoformat(),
+        "coverage": "complete",
+        "source_revision": source_revision,
+        "details": {"progress": "converged" if reconciliation.converged else "blocked"},
+        "findings": findings,
+        "covered_bindings": [
+            {
+                "project_id": binding.project_id,
+                "registration_generation": binding.registration_generation,
+            }
+            for binding in reconciliation.bindings
+        ],
+    }
 
 
 class MachineAgentStartBlockedError(RuntimeError):
@@ -640,7 +749,6 @@ def run_machine_agent_loop(
             )
             is_status_published = True
             from . import dispatch_loop as _dispatch
-            from .dispatch_probe import _enablement_reconciliation_probe
             from .idle_job import IdleJobSupervisor
             from .idle_job_integration import advance_machine_idle_job
             from .project_io.controller import ProjectIOController

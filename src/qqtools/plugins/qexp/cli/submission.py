@@ -25,8 +25,6 @@ from ..runtime.attempt_logs import AttemptLogAdmissionError
 from ..runtime.group_namespace import GroupNotPublished
 from ..runtime.paths import idempotency_path, submission_path
 from ..runtime.project_format import UnsupportedFormatError
-from ..runtime.ready import ReadyMemberPublicationError, validate_failure_diagnostic
-from ..runtime.ready.state import ReadyWriterError
 from ..runtime.records import COMPACT_TASK_ID_PATTERN
 from ..runtime.store import read_json
 from ..runtime.submission import (
@@ -217,12 +215,6 @@ def _known_submission_state(args: argparse.Namespace, exc: BaseException) -> dic
             task_ids = context.get("task_ids")
             if isinstance(task_ids, list) and all(isinstance(item, str) for item in task_ids):
                 result["task_ids"] = task_ids
-        persisted_diagnostic = operation.get("failure_diagnostic")
-        if persisted_diagnostic is not None:
-            try:
-                result["failure_diagnostic"] = validate_failure_diagnostic(persisted_diagnostic).to_dict()
-            except (TypeError, ValueError):
-                pass
     except (OSError, KeyError, TypeError, ValueError):
         pass
     return result
@@ -282,17 +274,7 @@ def _submission_error_payload(args: argparse.Namespace, exc: BaseException) -> t
     disposition = None
     if outcome == "committed":
         disposition = "none" if group_name is None else "created" if known.get("create_group") is True else "reused"
-    diagnostic = None
-    if isinstance(exc, ReadyMemberPublicationError):
-        try:
-            diagnostic = validate_failure_diagnostic(exc.diagnostic).to_dict()
-        except (TypeError, ValueError):
-            diagnostic = None
-    if diagnostic is None:
-        diagnostic = known.get("failure_diagnostic")
     error: dict[str, Any] = {"code": code, "message": str(exc)}
-    if diagnostic is not None:
-        error["diagnostic"] = diagnostic
     payload = submission_result_payload(
         mode=mode,
         outcome=outcome,
@@ -458,7 +440,7 @@ def dispatch_submission(
         except CliUsageError as diagnostic:
             raise SubmissionCommandError(SubmissionInputError(str(diagnostic))) from exc
         raise SubmissionCommandError(SubmissionInputError(str(exc))) from exc
-    except (ReadyWriterError, UnsupportedFormatError) as exc:
+    except UnsupportedFormatError as exc:
         raise SubmissionCommandError(SubmissionInputError(str(exc))) from exc
     except (
         GroupNotPublished,
@@ -468,7 +450,6 @@ def dispatch_submission(
         SubmissionRejected,
         SubmissionTargetInvalid,
         SubmissionUnknown,
-        ReadyMemberPublicationError,
     ) as exc:
         raise SubmissionCommandError(exc) from exc
     # Activation is a post-commit follow-up.  It must never relabel a
@@ -493,9 +474,17 @@ def dispatch_submission(
                 resource_summary = f"{first_task_spec.get('requested_cpus', 1)} CPU"
             else:
                 resource_summary = f"{first_task_spec.get('requested_gpus', 1)} GPU"
-            machine_name = first_task_spec.get("home_machine")
-            if machine_name in (None, "current"):
-                # "current" resolves to the submitting binding's machine name, as in the Task record.
+            raw_placement = first_task_spec.get("placement")
+            if isinstance(raw_placement, dict):
+                if raw_placement.get("mode") == "group":
+                    machine_name = "group"
+                else:
+                    resolved_machines = [
+                        cfg.machine_name if m in (None, "current") else str(m)
+                        for m in (raw_placement.get("machines") or ())
+                    ]
+                    machine_name = ",".join(resolved_machines) if resolved_machines else cfg.machine_name
+            else:
                 machine_name = cfg.machine_name
             presentation.update(
                 {
@@ -551,15 +540,6 @@ def dispatch_submission(
             }
 
     if not request.quiet and request.output_format != "json" and (request.dry_run or payload["outcome"] == "committed"):
-        if any(
-            spec.get("sharing_mode") == "spillover" and spec.get("offer_after_seconds") is None
-            for spec in request.normalized_specs
-        ):
-            print(
-                "qexp: bare spillover shares immediately at submit time "
-                "(use --offer-after DURATION to wait on home first).",
-                file=sys.stderr,
-            )
         cwd_hint = _missing_cwd_script_hint(request)
         if cwd_hint is not None:
             print(cwd_hint, file=sys.stderr)

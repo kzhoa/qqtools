@@ -7,12 +7,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from .commands.task import offer
 from .config_types import RootConfig
 from .events import flush_local_events
-from .runtime.availability import elapsed_offer_is_proven, iter_due_deadline_paths, reconcile_active_deadline_entry
-from .runtime.paths import attempt_path, shared_paths
-from .runtime.placement import offer_due
+from .runtime.paths import attempt_path
 from .runtime.records import AttemptRecord
 from .runtime.resources.reservations import (
     ReservationIdentity,
@@ -20,7 +17,7 @@ from .runtime.resources.reservations import (
     release_if_matches,
     retag_if_matches,
 )
-from .runtime.store import fenced_mutations, iter_json, read_json
+from .runtime.store import read_json
 from .runtime.tasks import load_task
 from .runtime.work_budget import diagnostic_span
 
@@ -33,25 +30,6 @@ class ReservationReconciliation:
     reason: Literal["task_missing", "claim_missing", "lease_expired_before_launch"] | None = None
     attempt_id: str | None = None
     fencing_token: int | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class DueOfferProgress:
-    """Bounded result of processing one durable offer-deadline entry."""
-
-    outcome: Literal["offered", "noop"]
-    reason: Literal[
-        "offered",
-        "no_due_deadline",
-        "task_missing",
-        "task_not_queued",
-        "claim_active",
-        "not_home_machine",
-        "deadline_not_due",
-        "elapsed_offer_unproven",
-        "offer_rejected",
-    ]
-    task_id: str | None
 
 
 def classify_reservation(
@@ -184,10 +162,6 @@ def maintain_project(
                 reservation_runtime_root=reservation_root,
                 project_id=project_id,
             )
-        # Keep due offers ahead of admission, but only consume one durable
-        # deadline partition entry per cycle. Maintenance descriptors own the
-        # remaining recovery work after primary dispatch has had its turn.
-        offer_due_tasks(cfg)
 
 
 def reconcile_project_reservations(
@@ -250,43 +224,3 @@ def reconcile_reservation(
     assert result.reason is not None
     is_released = release_if_matches(reservation_runtime_root, identity, result.reason)
     return "released" if is_released else "changed"
-
-
-def offer_due_tasks(cfg: RootConfig) -> None:
-    """Move elapsed home-only work into its configured shared queue."""
-    with diagnostic_span("offer_due_tasks"):
-        advance_due_offer(cfg)
-
-
-def advance_due_offer(
-    cfg: RootConfig,
-    *,
-    before_shared_mutation: Callable[[], None] | None = None,
-) -> DueOfferProgress:
-    """Process at most one due deadline using the existing offer transaction."""
-    path = next(iter_due_deadline_paths(cfg, limit=1), None)
-    if path is None:
-        return DueOfferProgress("noop", "no_due_deadline", None)
-    task_id = path.stem
-    with fenced_mutations(cfg.shared_root, before_shared_mutation):
-        task = reconcile_active_deadline_entry(cfg, path)
-    if task is None:
-        return DueOfferProgress("noop", "task_missing", task_id)
-    if task.state["projection"] != "queued":
-        return DueOfferProgress("noop", "task_not_queued", task_id)
-    if task.claim_control.get("active_claim"):
-        return DueOfferProgress("noop", "claim_active", task_id)
-    if not offer_due(task):
-        return DueOfferProgress("noop", "deadline_not_due", task_id)
-    with fenced_mutations(cfg.shared_root, before_shared_mutation):
-        elapsed_proven = elapsed_offer_is_proven(cfg, task)
-    if not elapsed_proven:
-        return DueOfferProgress("noop", "elapsed_offer_unproven", task_id)
-    try:
-        with fenced_mutations(cfg.shared_root, before_shared_mutation):
-            result = offer(cfg, task.task_id, reason="elapsed")
-    except (ValueError, FileNotFoundError):
-        return DueOfferProgress("noop", "offer_rejected", task_id)
-    if result.resulting_state != "shared":
-        return DueOfferProgress("noop", "elapsed_offer_unproven", task_id)
-    return DueOfferProgress("offered", "offered", task_id)

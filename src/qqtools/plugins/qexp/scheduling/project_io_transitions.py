@@ -42,13 +42,6 @@ from ..runtime.group_namespace import read_group
 from ..runtime.lease import clock_capability, load_lease_policy, persist_clock_observation
 from ..runtime.operation_store import operation_exists
 from ..runtime.paths import attempt_path, shared_paths, task_path
-from ..runtime.ready import (
-    ReadyMarkerRef,
-    classify_ready_marker,
-    read_ready_index_status,
-    retire_current_ready_generation,
-)
-from ..runtime.ready import routes as ready_routes
 from ..runtime.records import AttemptRecord, TaskRecord, normalize_group_record, utc_now
 from ..runtime.registration_protocol import validate_registration
 from ..runtime.store import atomic_replace, read_json
@@ -250,30 +243,12 @@ def claim_project_io_candidate(
     if admission_role == "borrow" and (candidate.get("group_name") is None or offer.get("group_name") is None):
         return pre_lock_no_claim("admission_role_changed")
 
-    from ..runtime.project_format import is_ranked_queue_project, validate_project_format
+    from ..runtime.project_format import validate_project_format
 
     validate_project_format(cfg)
-    ranked_project = is_ranked_queue_project(cfg)
-    candidate_model = candidate.get("scheduling_model", "cursor_v1")
-    if (ranked_project and candidate_model != "ranked_queue_v1") or (
-        not ranked_project and candidate_model != "cursor_v1"
-    ):
+    if candidate.get("scheduling_model") != "ranked_queue_v1":
         return pre_lock_no_claim("scheduling_model_mismatch")
-
-    if not ranked_project:
-        expected_source_revisions = {
-            "ready_index": source_revisions.get("ready_index"),
-            "task": candidate.get("task_revision"),
-            "ready_catalog": candidate.get("catalog_revision"),
-            "ready_partition": candidate.get("ready_revision"),
-        }
-        if candidate.get("group_revision") is not None:
-            expected_source_revisions["group"] = candidate.get("group_revision")
-        if source_revisions != expected_source_revisions:
-            return pre_lock_no_claim("ready_changed")
-        ready_status = read_ready_index_status(cfg)
-        if ready_status.get("state") != "active" or ready_status.get("revision") != source_revisions["ready_index"]:
-            return pre_lock_no_claim("ready_changed")
+    del source_revisions
     if not offer_matches_claim_candidate(
         candidate,
         offer,
@@ -351,9 +326,7 @@ def claim_project_io_candidate(
                 return no_claim("dependency_not_ready")
 
             from ..runtime.placement import task_gather_blocks_machine
-            from ..runtime.project_format import is_ranked_queue_project
             from ..runtime.ready_v3 import (
-                ReadyV3StorageError,
                 apply_task_ready_v3_update,
                 bucket_address_for_task,
                 has_dirty_markers,
@@ -363,108 +336,53 @@ def claim_project_io_candidate(
                 write_dirty_marker,
             )
 
-            ranked_project = is_ranked_queue_project(cfg)
-            candidate_model = candidate.get("scheduling_model", "cursor_v1")
-            if (ranked_project and candidate_model != "ranked_queue_v1") or (
-                not ranked_project and candidate_model != "cursor_v1"
-            ):
+            if candidate.get("scheduling_model") != "ranked_queue_v1":
                 return no_claim("scheduling_model_mismatch")
 
             pre_claim_bucket_key: str | None = None
-            if ranked_project:
-                if not task.is_ranked_queue:
-                    return no_claim("scheduling_model_mismatch")
-                if task.is_paused:
+            if not task.is_ranked_queue:
+                return no_claim("scheduling_model_mismatch")
+            if task.is_paused:
+                return no_claim("candidate_stale")
+            # Phase 3 Gather non-target skip enforcement (Layer 3 under authoritative locks)
+            if task_gather_blocks_machine(task, cfg.machine_name):
+                return no_claim("gather_non_target")
+            rv3_state = read_ready_v3_state(cfg)
+            if rv3_state is None or rv3_state.get("state") != "active" or has_dirty_markers(cfg):
+                return no_claim("ready_changed")
+            cand_kind = candidate.get("kind")
+            if cand_kind == "ready_v3_bucket_entry":
+                if not task_is_ready_v3_indexable(task):
                     return no_claim("candidate_stale")
-                # Phase 3 Gather non-target skip enforcement (Layer 3 under authoritative locks)
-                if task_gather_blocks_machine(task, cfg.machine_name):
-                    return no_claim("gather_non_target")
-                rv3_state = read_ready_v3_state(cfg)
-                if rv3_state is None or rv3_state.get("state") != "active" or has_dirty_markers(cfg):
+                pre_claim_bucket_key = bucket_address_for_task(task).bucket_key
+                expected_bucket_key = candidate.get("bucket_key")
+                if expected_bucket_key is None or pre_claim_bucket_key != expected_bucket_key:
                     return no_claim("ready_changed")
-                cand_kind = candidate.get("kind")
-                if cand_kind == "ready_v3_bucket_entry":
-                    if not task_is_ready_v3_indexable(task):
-                        return no_claim("candidate_stale")
-                    pre_claim_bucket_key = bucket_address_for_task(task).bucket_key
-                    expected_bucket_key = candidate.get("bucket_key")
-                    if expected_bucket_key is None or pre_claim_bucket_key != expected_bucket_key:
-                        return no_claim("ready_changed")
-                    if task.queue_rank != candidate.get("queue_rank") or task.ready_generation != candidate.get(
-                        "ready_generation"
-                    ):
-                        return no_claim("ready_changed")
-                    if not verify_ranked_bucket_membership(
-                        cfg,
-                        pre_claim_bucket_key,
-                        task_id=task_id,
-                        queue_rank=int(candidate["queue_rank"]),
-                        ready_gen=int(candidate["ready_generation"]),
-                    ):
-                        return no_claim("ready_changed")
-                elif cand_kind == "active_gather_target":
-                    gather = task.gather_state
-                    if (
-                        not isinstance(gather, dict)
-                        or gather.get("target_machine") != cfg.machine_name
-                        or gather.get("gather_id") != candidate.get("gather_id")
-                        or gather.get("generation") != candidate.get("gather_generation")
-                    ):
-                        return no_claim("gather_changed")
-                    if task_is_ready_v3_indexable(task):
-                        pre_claim_bucket_key = bucket_address_for_task(task).bucket_key
-                else:
-                    return no_claim("candidate_invalid")
-            else:
-                reference = ReadyMarkerRef(
+                if task.queue_rank != candidate.get("queue_rank") or task.ready_generation != candidate.get(
+                    "ready_generation"
+                ):
+                    return no_claim("ready_changed")
+                if not verify_ranked_bucket_membership(
+                    cfg,
+                    pre_claim_bucket_key,
                     task_id=task_id,
-                    generation=candidate["ready_generation"],
-                    queue_scope=candidate["ready_scope"],
-                    home_machine=candidate["home_machine"],
-                    partition=candidate["partition"],
-                    catalog_page=candidate["catalog_page"],
-                    marker_name=candidate["marker_name"],
-                )
-                if (
-                    reference.identity != candidate.get("ready_identity")
-                    or reference.marker_name != f"{task_id}.{reference.generation}.json"
-                    or reference.queue_scope != task.placement_runtime.get("queue_scope")
-                    or reference.home_machine != task.placement_policy.get("home_machine")
+                    queue_rank=int(candidate["queue_rank"]),
+                    ready_gen=int(candidate["ready_generation"]),
                 ):
                     return no_claim("ready_changed")
-                classification = classify_ready_marker(cfg, reference, read_only=True, locked_task=task)
-                if classification.classification != "claimable" or classification.task is None:
-                    return no_claim(
-                        "dependency_not_ready" if classification.reason.startswith("dependency_") else "ready_changed"
-                    )
-                if classification.task.meta.get("revision") != candidate.get("task_revision"):
-                    return no_claim("task_changed")
-                route = ready_routes.route_key(reference.queue_scope, cfg.machine_name)
-                catalog = read_json(ready_routes.catalog_path(cfg.shared_root, route, reference.catalog_page))[
-                    "ready_catalog"
-                ]
-                partition = read_json(
-                    ready_routes.partition_record_path(
-                        cfg.shared_root,
-                        reference.queue_scope,
-                        cfg.machine_name,
-                        reference.partition,
-                    )
-                )["ready_partition"]
+            elif cand_kind == "active_gather_target":
+                gather = task.gather_state
                 if (
-                    catalog.get("route") != route
-                    or catalog.get("page") != reference.catalog_page
-                    or reference.partition not in catalog.get("partitions", [])
-                    or partition.get("route") != route
-                    or partition.get("partition") != reference.partition
-                    or partition.get("catalog_page") != reference.catalog_page
-                    or reference.marker_name not in partition.get("slots", [])
+                    not isinstance(gather, dict)
+                    or gather.get("target_machine") != cfg.machine_name
+                    or gather.get("gather_id") != candidate.get("gather_id")
+                    or gather.get("generation") != candidate.get("gather_generation")
                 ):
-                    return no_claim("ready_changed")
-                if catalog.get("revision") != candidate.get("catalog_revision") or partition.get(
-                    "revision"
-                ) != candidate.get("ready_revision"):
-                    return no_claim("ready_changed")
+                    return no_claim("gather_changed")
+                if task_is_ready_v3_indexable(task):
+                    pre_claim_bucket_key = bucket_address_for_task(task).bucket_key
+            else:
+                return no_claim("candidate_invalid")
 
             group: dict[str, Any] | None = None
             worker: dict[str, Any] | None = None
@@ -528,7 +446,7 @@ def claim_project_io_candidate(
                 "attempt_number": attempt_number,
                 "machine_name": cfg.machine_name,
                 "reservation_id": offer["reservation_id"],
-                "queue_origin": "ranked_v3" if ranked_project else task.placement_runtime["queue_scope"],
+                "queue_origin": "ranked_v3",
                 "fencing_token": token,
                 "claimed_at": utc_now(),
                 "authority_mode": authority_mode,
@@ -564,9 +482,9 @@ def claim_project_io_candidate(
                 )
             attempt_persisted = False
             dirty_op_id: str | None = None
-            pre_claim_snapshot = TaskRecord.from_dict(task.to_dict()) if ranked_project else None
+            pre_claim_snapshot = TaskRecord.from_dict(task.to_dict())
             mutation_fence()
-            if ranked_project and pre_claim_bucket_key is not None:
+            if pre_claim_bucket_key is not None:
                 dirty_op_id = write_dirty_marker(
                     cfg,
                     task_ids=[task.task_id],
@@ -600,16 +518,13 @@ def claim_project_io_candidate(
                     _rollback_project_io_claim_locked(cfg, task, token, attempt_file, attempt_persisted)
                     raise
             mutation_fence()
-            if ranked_project:
-                apply_task_ready_v3_update(
-                    cfg,
-                    previous_task=pre_claim_snapshot,
-                    current_task=task,
-                    op_id=dirty_op_id,
-                    delete_marker=True,
-                )
-            else:
-                retire_current_ready_generation(cfg, task)
+            apply_task_ready_v3_update(
+                cfg,
+                previous_task=pre_claim_snapshot,
+                current_task=task,
+                op_id=dirty_op_id,
+                delete_marker=True,
+            )
             return {
                 "outcome": "claimed",
                 "attempt_id": attempt.attempt_id,

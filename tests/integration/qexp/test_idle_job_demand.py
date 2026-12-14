@@ -6,17 +6,14 @@ import pytest
 
 from qqtools.plugins.qexp import init_shared_root, submit
 from qqtools.plugins.qexp.agent.context import MachineRuntime
-from qqtools.plugins.qexp.agent.dispatch_probe import PrimaryProbeSession
-from qqtools.plugins.qexp.agent.primary_probe_transport import encode_probe_session
 from qqtools.plugins.qexp.agent.project_io.executor import ProjectIOExecutor
 from qqtools.plugins.qexp.agent.setup import initialize_machine
-from qqtools.plugins.qexp.runtime.ready import repair_ready_index
 
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
 
 
 def _scan(executor, binding, revision, *, gpu_capacity=1, cpu_capacity=1):
-    state = encode_probe_session(PrimaryProbeSession(), binding.project_id, "gpu")
+    state = {"scheduling_model": "ranked_queue_v1", "continuation": None}
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline:
         request = executor.prepare_idle_job_probe(
@@ -66,7 +63,6 @@ def test_ineligible_task_does_not_hide_eligible_peer_or_block_idle(tmp_path, lan
             requested_cpus=1 if lane == "cpu" else None,
             working_dir=tmp_path,
         )
-    repair_ready_index(cfg)
     before = {str(p.relative_to(cfg.shared_root)): p.read_bytes() for p in cfg.shared_root.rglob("*.json")}
     executor = ProjectIOExecutor(runtime)
     executor.begin_epoch()
@@ -98,7 +94,6 @@ def test_known_ineligible_work_does_not_suppress_idle_job(tmp_path, reason):
         submit(cfg, ["echo", "child"], group="experiment", working_dir=tmp_path, depends_on_task_ids=[parent.task_id])
         if reason == "dependency_blocked":
             cancel(cfg, parent.task_id)
-    repair_ready_index(cfg)
     executor = ProjectIOExecutor(runtime)
     executor.begin_epoch()
     try:

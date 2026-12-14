@@ -14,8 +14,7 @@ from qqtools.plugins.qexp.infrastructure import filesystem
 from qqtools.plugins.qexp.machine_config import init_shared_root
 from qqtools.plugins.qexp.runtime import locks, store
 from qqtools.plugins.qexp.runtime.observation import projection
-from qqtools.plugins.qexp.runtime.paths import ready_state_path, task_path
-from qqtools.plugins.qexp.runtime.ready import state as ready_state
+from qqtools.plugins.qexp.runtime.paths import task_path
 from qqtools.plugins.qexp.runtime.records import TaskRecord, TaskSpec
 from qqtools.plugins.qexp.runtime.tasks import save_task
 
@@ -23,10 +22,11 @@ QEXP_SRC_ROOT = Path(__file__).resolve().parents[3] / "src/qqtools/plugins/qexp"
 
 
 def _make_task(task_id: str = "task-p1-1", *, phase: str = "queued") -> TaskRecord:
-    task = TaskRecord.new(
+    task = TaskRecord.new_ranked(
         task_id=task_id,
         machine="gpu-1",
         spec=TaskSpec(command=["echo", "ok"], working_directory="/tmp", requested_gpus=1),
+        queue_rank=1,
     )
     task.state["projection"] = phase
     return task
@@ -150,18 +150,15 @@ def test_locked_save_task_deduplicates_schema_and_task_reads(
     task = _make_task("task-reads-1", phase="queued")
 
     schema_path = cfg.shared_root / "schema" / "version.json"
-    ready_state_file = ready_state_path(cfg.shared_root)
     t_path = task_path(cfg.shared_root, task.task_id)
 
-    counts = {"schema": 0, "ready_state": 0, "task": 0}
+    counts = {"schema": 0, "task": 0}
     real_read_json = store.read_json
     real_read_json_bytes_limited = store.read_json_bytes_limited
 
     def spy_read_json(path: Path):
         if path == schema_path:
             counts["schema"] += 1
-        elif path == ready_state_file:
-            counts["ready_state"] += 1
         elif path == t_path:
             counts["task"] += 1
         return real_read_json(path)
@@ -173,7 +170,6 @@ def test_locked_save_task_deduplicates_schema_and_task_reads(
 
     monkeypatch.setattr(store, "read_json", spy_read_json)
     monkeypatch.setattr(locks, "read_json", spy_read_json)
-    monkeypatch.setattr(ready_state, "read_json", spy_read_json)
     monkeypatch.setattr(projection, "read_json", spy_read_json)
     monkeypatch.setattr(store, "read_json_bytes_limited", spy_read_json_bytes_limited)
 
@@ -186,17 +182,15 @@ def test_locked_save_task_deduplicates_schema_and_task_reads(
         save_task(cfg, task)
 
     assert counts["schema"] == 2
-    assert counts["ready_state"] == 1
     assert counts["task"] == 1
 
-    counts = {"schema": 0, "ready_state": 0, "task": 0}
+    counts = {"schema": 0, "task": 0}
     task.state["projection"] = "claimed"
     task.meta["revision"] += 1
     with locks.schema_writer_lock(cfg, require_narrow=True):
         save_task(cfg, task)
 
     assert counts["schema"] == 2
-    assert counts["ready_state"] == 1
     assert counts["task"] == 1
 
 
@@ -211,34 +205,15 @@ def test_corrupt_task_truth_fails_closed_before_write_truth(tmp_path: Path) -> N
     assert t_path.read_text(encoding="utf-8") == "{not-json"
 
 
-def test_nested_schema_writer_lock_narrow_and_ready_state_guards(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_nested_schema_writer_lock_reentry_and_canonical_root(tmp_path: Path) -> None:
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
-    member_state_path = cfg.shared_root / "indexes" / "ready" / "group-members" / "state.json"
-    member_state_path.unlink()
 
     with locks.schema_writer_lock(cfg, require_narrow=False):
         held = locks._schema_writer_roots.get()
-        assert held[cfg.shared_root]["narrow_validated"] is False
-        assert held[cfg.shared_root]["exclusive"] is True
-        with pytest.raises(RuntimeError, match="group ready-member"):
-            with locks.schema_writer_lock(cfg, require_narrow=True):
-                pass
-        with locks.schema_writer_lock(cfg, blocking=False, require_narrow=True) as acquired:
-            assert acquired is False
+        assert held[cfg.shared_root]["narrow_validated"] is True
+        assert held[cfg.shared_root]["ranked_queue"] is True
 
     assert locks._schema_writer_roots.get() == {}
-
-    # allow_absent=True or non-current writer_capability must never skip validation
-    with locks.schema_writer_lock(cfg, require_narrow=False):
-        with pytest.raises(ready_state.ReadyWriterError):
-            ready_state.assert_ready_writer_compatible(cfg, writer_capability="legacy-v1")
-        with monkeypatch.context() as patch:
-            patch.setattr(ready_state, "read_state_record", lambda _c: (_ for _ in ()).throw(FileNotFoundError()))
-            with pytest.raises(ready_state.ReadyWriterError):
-                ready_state.assert_ready_writer_compatible(cfg, allow_absent=True)
 
     # Non-RootConfig test doubles still resolve shared_root safely
     target = tmp_path / "real_qexp"
@@ -256,30 +231,3 @@ def test_nested_schema_writer_lock_narrow_and_ready_state_guards(
     with locks.schema_writer_lock(cfg, require_narrow=False):
         with locks.schema_writer_lock(rc, blocking=False, require_narrow=False) as reentered:
             assert reentered is True
-
-
-def test_ready_state_absent_and_writer_capability_transitions_require_exclusive_schema_lock(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from qqtools.plugins.qexp.runtime.ready import rebuild
-
-    cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
-    state_file = ready_state_path(cfg.shared_root)
-    doc = store.read_json(state_file)
-    doc["ready_index"]["state"] = "absent"
-    doc["ready_index"]["writer_capability"] = None
-    store.atomic_replace(state_file, doc)
-
-    schema_locks_taken: list[bool] = []
-    real_schema_lock = rebuild.schema_lock
-
-    def spy_schema_lock(root: Path, *, blocking: bool = True):
-        schema_locks_taken.append(True)
-        return real_schema_lock(root, blocking=blocking)
-
-    monkeypatch.setattr(rebuild, "schema_lock", spy_schema_lock)
-    status = rebuild.begin_ready_index_build(cfg, bounded_initialization=True)
-    assert schema_locks_taken == [True]
-    assert status["state"] == "building"
-    assert status["writer_capability"] == ready_state.CURRENT_READY_WRITER_CAPABILITY

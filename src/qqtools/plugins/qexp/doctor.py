@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import shlex
+import time
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
@@ -10,23 +11,17 @@ from typing import Any
 
 from .config_types import RootConfig
 from .layout import validate_root_contract
+from .runtime import lease as _lease_runtime
 from .runtime.attempt_logs import attempt_may_have_output, shared_log_blocker
-from .runtime.availability import rebuild_deadline_indexes, task_should_have_deadline_index
 from .runtime.dependency_projection import inspect_projection
 from .runtime.group_namespace import group_directory
-from .runtime.lease import clock_capability
-from .runtime.locks import schema_lock, schema_reader_lock
+from .runtime.lease import ClockCapability, ClockObservation, clock_capability, load_lease_policy
+from .runtime.locks import shared
 from .runtime.observation.projection import inspect_observation, observation_path
-from .runtime.paths import attempt_path, local_paths, shared_paths, task_path
+from .runtime.paths import attempt_path, local_paths, lock_path, shared_paths, task_path
 from .runtime.process_evidence import ProcessEvidence, inspect_group_identity
-from .runtime.ready import read_ready_index_state, read_ready_index_status, ready_task_projection_issue
-from .runtime.ready.group_members import (
-    GROUP_MEMBER_PAGE_SIZE,
-    group_ready_members_state,
-    mark_group_ready_members_degraded,
-    read_group_ready_members_state,
-)
-from .runtime.ready.group_members_rebuild import audit_group_ready_members
+from .runtime.rank_authority import rank_authority_path, read_rank_authority
+from .runtime.ready_v3 import ReadyIndex, read_ready_v3_state, ready_v3_state_path
 from .runtime.records import AttemptRecord, TaskRecord, normalize_group_record, utc_now
 from .runtime.store import atomic_replace, iter_json, read_json
 from .runtime.submission_control import (
@@ -37,10 +32,50 @@ from .runtime.submission_control import (
 )
 from .runtime.termination import is_retired_termination_record, list_decisions
 
+_MAX_WORK_ITEMS = 64
+
 _TASK_OBSERVATION_INSTRUCTIONS = (
     "Paginated list unavailable until the global agent completes the background build; "
     "qexp admin repair --project PATH requests a rebuild on a damaged index."
 )
+
+
+def _inspect_clock_capability_readonly(cfg: RootConfig) -> ClockCapability:
+    """Evaluate clock capability strictly in memory unless monkeypatched by tests."""
+    if clock_capability is not _lease_runtime.clock_capability:
+        return clock_capability(cfg)
+    policy = load_lease_policy(cfg)
+    path = local_paths(cfg.runtime_root)["clock_health"]
+    now_mono = time.monotonic()
+    try:
+        cached = read_json(path).get("clock_capability", {})
+        observation = ClockObservation.from_dict(cached["observation"])
+        if (
+            cached.get("status") == "healthy"
+            and observation.boot_id == _lease_runtime._boot_id()
+            and 0 <= now_mono - observation.monotonic_observed_at <= policy.clock_observation_max_age_seconds
+            and observation.bound_at(now_mono) <= policy.max_clock_skew_seconds
+        ):
+            return ClockCapability("healthy", "healthy", observation, tuple(cached.get("providers", [])))
+    except (KeyError, OSError, TypeError, ValueError):
+        pass
+    observations, reasons = _lease_runtime._provider_observations(policy)
+    qualifying = [item for item in observations if item.bound_at(now_mono) <= policy.max_clock_skew_seconds]
+    if not qualifying:
+        status = "unavailable" if not observations else "unhealthy"
+        return ClockCapability(
+            status,
+            ";".join(reasons) or "clock_error_bound_exceeds_policy",
+            None,
+            tuple(item.provider for item in observations),
+        )
+    intervals = [item.interval_at(now_mono) for item in qualifying]
+    lower = max(item[0] for item in intervals)
+    upper = min(item[1] for item in intervals)
+    if lower > upper:
+        return ClockCapability("unhealthy", "provider_conflict", None, tuple(item.provider for item in qualifying))
+    selected = next(item for name in policy.clock_provider_priority for item in qualifying if item.provider == name)
+    return ClockCapability("healthy", "healthy", selected, tuple(item.provider for item in qualifying))
 
 
 def _issue(issues: list[dict[str, Any]], code: str, path: Any, severity: str, message: str | None = None) -> None:
@@ -82,7 +117,7 @@ def verify_integrity(
     *,
     reservation_runtime_root: Path | None = None,
     project_id: str | None = None,
-    max_work_items: int = GROUP_MEMBER_PAGE_SIZE,
+    max_work_items: int = _MAX_WORK_ITEMS,
 ) -> dict[str, Any]:
     """Verify shared truth and the selected project's local execution evidence.
 
@@ -94,8 +129,8 @@ def verify_integrity(
     Returns:
         Integrity summary and discovered issues.
     """
-    if type(max_work_items) is not int or not 1 <= max_work_items <= GROUP_MEMBER_PAGE_SIZE:
-        raise ValueError(f"max_work_items must be between 1 and {GROUP_MEMBER_PAGE_SIZE}.")
+    if type(max_work_items) is not int or not 1 <= max_work_items <= _MAX_WORK_ITEMS:
+        raise ValueError(f"max_work_items must be between 1 and {_MAX_WORK_ITEMS}.")
     if reservation_runtime_root is None:
         from .agent.context import resolve_execution_context
 
@@ -104,124 +139,19 @@ def verify_integrity(
         reservation_runtime_root = context.reservation_root
         project_id = context.project_id
     validate_root_contract(cfg)
-    from .runtime.project_format import is_ranked_queue_project
-
-    ranked_project = is_ranked_queue_project(cfg)
     issues: list[dict[str, Any]] = []
-    if ranked_project:
-        from .runtime.ready_v3 import (
-            ReadyV3StorageError,
-            list_dirty_markers,
-            read_bucket_page,
-            read_owner_manifest,
-            read_owner_subsets,
-            read_ready_v3_owners,
-            read_ready_v3_state,
-            ready_v3_dirty_dir,
-            ready_v3_owner_manifest_path,
-            ready_v3_owners_path,
-            ready_v3_state_path,
-        )
-
-        rv3_state = read_ready_v3_state(cfg)
-        ready_state = rv3_state["state"] if isinstance(rv3_state, dict) else "missing"
-        if ready_state != "active":
-            _issue(
-                issues,
-                "ready_v3_unavailable",
-                ready_v3_state_path(cfg.shared_root),
-                "high",
-                f"ready_v3 state is {ready_state!r}"
-                + (
-                    f" ({rv3_state['degraded_reason']})"
-                    if isinstance(rv3_state, dict) and rv3_state.get("degraded_reason")
-                    else ""
-                ),
-            )
-        else:
-            try:
-                owners_doc = read_ready_v3_owners(cfg, require_present=True)
-            except (ReadyV3StorageError, OSError, ValueError) as exc:
-                _issue(issues, "ready_v3_owners_corrupt", ready_v3_owners_path(cfg.shared_root), "high", str(exc))
-            else:
-                for owner_key, owner_meta in sorted(owners_doc.get("entries", {}).items()):
-                    mpath = ready_v3_owner_manifest_path(cfg.shared_root, owner_key)
-                    try:
-                        manifest = read_owner_manifest(cfg.shared_root, owner_key, require_present=True)
-                    except (ReadyV3StorageError, OSError, ValueError) as exc:
-                        code = "ready_v3_manifest_missing" if not mpath.exists() else "ready_v3_metadata_corrupt"
-                        _issue(issues, code, mpath, "high", str(exc))
-                        continue
-                    exp_rev = owner_meta.get("revision") if isinstance(owner_meta, dict) else None
-                    if int(manifest.get("revision", -1)) != exp_rev:
-                        _issue(
-                            issues,
-                            "ready_v3_metadata_corrupt",
-                            mpath,
-                            "high",
-                            f"manifest revision {manifest.get('revision')!r} != catalog revision {exp_rev!r}",
-                        )
-                    has_subsets = any(
-                        str(bm.get("eligibility_key", "")).startswith("subset.")
-                        for bm in manifest.get("buckets", {}).values()
-                        if isinstance(bm, dict)
-                    )
-                    if has_subsets:
-                        try:
-                            read_owner_subsets(cfg.shared_root, owner_key, require_present=True)
-                        except (ReadyV3StorageError, OSError, ValueError) as exc:
-                            _issue(issues, "ready_v3_metadata_corrupt", mpath.parent / "subsets.json", "high", str(exc))
-                    for bname, bmeta in sorted(manifest.get("buckets", {}).items()):
-                        if not isinstance(bmeta, dict):
-                            continue
-                        p_count = int(bmeta.get("page_count", 0))
-                        b_rev = int(bmeta.get("revision", 0))
-                        bounds = bmeta.get("page_bounds")
-                        for p_idx in range(p_count):
-                            exp_cnt = (
-                                int(bounds[p_idx]["entry_count"])
-                                if isinstance(bounds, list) and p_idx < len(bounds) and isinstance(bounds[p_idx], dict)
-                                else None
-                            )
-                            try:
-                                read_bucket_page(
-                                    cfg.shared_root,
-                                    owner_key,
-                                    bname,
-                                    p_idx,
-                                    expected_revision=b_rev if b_rev > 0 else None,
-                                    expected_entry_count=exp_cnt,
-                                )
-                            except (ReadyV3StorageError, OSError, ValueError) as exc:
-                                _issue(issues, "ready_v3_page_missing", mpath, "high", str(exc))
-        dirty_markers = list_dirty_markers(cfg)
-        if dirty_markers:
-            _issue(
-                issues,
-                "ready_v3_dirty_markers",
-                ready_v3_dirty_dir(cfg.shared_root),
-                "medium",
-                f"{len(dirty_markers)} unrecovered dirty marker(s)",
-            )
-    else:
-        ready_state = read_ready_index_state(cfg)
-        if ready_state == "degraded":
-            ready_status = read_ready_index_status(cfg)
-            _issue(
-                issues,
-                "ready_index_degraded",
-                shared_paths(cfg.shared_root)["ready"] / "state.json",
-                "high",
-                ";".join(ready_status.get("degraded_reasons", [])),
-            )
-    member_state = "active" if ranked_project else group_ready_members_state(cfg)
-    member_verification: dict[str, Any] = {"state": member_state}
-    if member_state == "degraded":
+    rv3_state = read_ready_v3_state(cfg)
+    ready_state = str(rv3_state["state"]) if isinstance(rv3_state, dict) else "missing"
+    for finding in ReadyIndex(cfg).inspect_health():
+        if finding.code == "ready_v3_unavailable" and ready_state == "building":
+            continue
+        severity = "high" if finding.severity == "error" else "medium"
         _issue(
             issues,
-            "group_ready_members_degraded",
-            shared_paths(cfg.shared_root)["ready_group_members"] / "state.json",
-            "high",
+            finding.code,
+            finding.path or ready_v3_state_path(cfg.shared_root),
+            severity,
+            finding.message,
         )
     dependency_projection = inspect_projection(cfg)
     if dependency_projection.get("state") in {"missing", "degraded", "malformed", "building"}:
@@ -234,7 +164,7 @@ def verify_integrity(
         )
     paths = shared_paths(cfg.shared_root)
     submissions = _records_by_stem(paths["submissions"], "submission", issues, "submission_invalid")
-    with schema_reader_lock(cfg.shared_root):
+    with shared(lock_path(cfg.shared_root, "schema"), create=False):
         groups_root = group_directory(cfg.shared_root)
         group_records = _records_by_stem(groups_root, "group", issues, "group_invalid")
     for name, group in group_records.items():
@@ -255,7 +185,7 @@ def verify_integrity(
         if operation_id is None:
             continue
         try:
-            state = read_submission_state(cfg.shared_root, operation_id)
+            state = read_submission_state(cfg.shared_root, operation_id, should_request_repair=False)
         except (FileNotFoundError, OSError, RuntimeError, ValueError) as exc:
             state = "unavailable"
             _issue(
@@ -274,57 +204,6 @@ def verify_integrity(
                 "high",
                 f"operation_id={operation_id};state={state}",
             )
-    if member_state == "active":
-        try:
-            with schema_lock(cfg.shared_root):
-                member_record = audit_group_ready_members(cfg, max_work_items=max_work_items)
-            audit = member_record.get("audit") or {}
-            member_verification = {
-                "state": audit.get("state", "building"),
-                "audit_id": audit.get("audit_id"),
-                "projection_id": member_record.get("projection_id"),
-                "phase": audit.get("phase"),
-                "processed": audit.get("processed", 0),
-            }
-        except (AttributeError, KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
-            # A verify finding is itself an admission-safety event.  Do not
-            # leave an incomplete derived projection eligible for borrow.
-            with schema_lock(cfg.shared_root):
-                mark_group_ready_members_degraded(cfg, f"doctor_verify:{type(exc).__name__}")
-            _issue(
-                issues,
-                "group_ready_members_inconsistent",
-                shared_paths(cfg.shared_root)["ready_group_members"] / "state.json",
-                "high",
-                str(exc),
-            )
-            member_verification = {"state": "degraded", "reason": "audit_failed"}
-    elif member_state == "building":
-        member_verification = {"state": "building", "reason": "projection_rebuild"}
-    deadline_task_ids: set[str] = set()
-    for deadline_path in paths["offer_deadlines"].glob("*.json"):
-        if deadline_path == paths["offer_deadlines_migration"]:
-            continue
-        try:
-            source = deadline_path
-            if deadline_path.is_symlink():
-                source = deadline_path.resolve(strict=True)
-                relative = source.relative_to(paths["offer_deadlines_active"])
-                if len(relative.parts) != 3 or source.name != deadline_path.name:
-                    raise ValueError("deadline locator does not identify its active record")
-            if not source.is_file():
-                continue
-            deadline = read_json(source).get("offer_deadline")
-            if not isinstance(deadline, dict):
-                raise ValueError("missing offer_deadline object")
-        except (OSError, RuntimeError, ValueError) as exc:
-            _issue(issues, "offer_deadline_index_invalid", deadline_path, "high", str(exc))
-            continue
-        task_id = deadline.get("task_id")
-        if isinstance(task_id, str):
-            deadline_task_ids.add(task_id)
-        if task_id != deadline_path.stem or not task_path(cfg.shared_root, str(task_id)).exists():
-            _issue(issues, "offer_deadline_index_stale", deadline_path, "high")
     cleaned: set[str] = set()
     for cleanup_path in _operation_paths(paths, "cleanup"):
         try:
@@ -346,21 +225,11 @@ def verify_integrity(
         elif cleanup.get("state") == "completed" and task_exists:
             _issue(issues, "cleanup_completed_task_present", cleanup_path, "critical")
     checked = 0
-    capability = clock_capability(cfg)
+    capability = _inspect_clock_capability_readonly(cfg)
     for path in iter_json(paths["tasks"]):
         checked += 1
         try:
             task = TaskRecord.from_dict(read_json(path))
-            if ready_state in {"active", "degraded"}:
-                ready_issue = ready_task_projection_issue(cfg, task.task_id)
-                if ready_issue is not None:
-                    _issue(
-                        issues,
-                        "ready_projection_inconsistent",
-                        path,
-                        "high",
-                        ready_issue,
-                    )
             if path.stem != task.task_id:
                 _issue(issues, "task_filename_id_mismatch", path, "high")
             submission = submissions.get(task.submission_operation_id or "")
@@ -374,15 +243,6 @@ def verify_integrity(
                     _issue(issues, "task_group_missing", path, "high")
                 elif task.group_membership_sequence is None:
                     _issue(issues, "task_membership_sequence_missing", path, "high")
-                elif (
-                    not task.is_ranked_queue
-                    and task.placement_policy is not None
-                    and task.placement_policy["home_machine"] not in group_data["group"].get("worker_set", {})
-                ):
-                    _issue(issues, "task_home_outside_worker_set", path, "high")
-            has_timed_offer = False if task.is_ranked_queue else task_should_have_deadline_index(task)
-            if has_timed_offer and task.task_id not in deadline_task_ids:
-                _issue(issues, "offer_deadline_index_missing", path, "high")
             claim = task.claim_control.get("active_claim") or {}
             number = task.attempt_control.get("current_attempt_number")
             if claim:
@@ -479,24 +339,6 @@ def verify_integrity(
         barriers = group_data["group"].get("cancellation_barriers", []) if group_data else []
         if not any(item.get("operation_id") == control.get("operation_id") for item in barriers):
             _issue(issues, "cancellation_operation_barrier_missing", operation_path, "critical")
-    for operation_path in _operation_paths(paths, "availability"):
-        try:
-            operation = read_json(operation_path).get("availability_operation")
-            if not isinstance(operation, dict):
-                raise ValueError("missing availability_operation object")
-        except (OSError, ValueError) as exc:
-            _issue(issues, "availability_operation_invalid", operation_path, "high", str(exc))
-            continue
-        task_id = operation.get("task_id")
-        if operation.get("operation_id") != operation_path.stem or not isinstance(task_id, str):
-            _issue(issues, "availability_operation_invalid", operation_path, "high")
-            continue
-        if operation.get("state") == "prepared" or (
-            operation.get("state") == "blocked" and not operation.get("blocked_reason")
-        ):
-            _issue(issues, "availability_operation_incomplete", operation_path, "high")
-        if not task_path(cfg.shared_root, task_id).exists() and task_id not in cleaned:
-            _issue(issues, "availability_operation_task_missing", operation_path, "high")
     for reservation_path in iter_json(local_paths(reservation_runtime_root)["active"]):
         try:
             reservation = read_json(reservation_path)["reservation"]
@@ -614,10 +456,6 @@ def verify_integrity(
                 _issue(issues, "termination_decision_incomplete", decision_path, "high")
         except (OSError, ValueError):
             _issue(issues, "termination_decision_invalid", decision_path, "high")
-    try:
-        member_status = read_group_ready_members_state(cfg)
-    except (FileNotFoundError, KeyError, OSError, TypeError, ValueError):
-        member_status = {}
     task_observation = inspect_observation(cfg)
     observation_state = task_observation.get("state")
     if observation_state == "degraded" or (
@@ -640,10 +478,8 @@ def verify_integrity(
             "Run 'qexp admin repair --project PATH' to restart background Submission visibility certification.",
         )
     incomplete_reasons: list[str] = []
-    if ready_state in {"absent", "building"}:
-        incomplete_reasons.append("ready_index_" + ready_state)
-    if member_verification["state"] == "building":
-        incomplete_reasons.append("group_ready_members_building")
+    if ready_state == "building":
+        incomplete_reasons.append("ready_v3_building")
     if task_observation.get("state") == "building":
         incomplete_reasons.append("task_observation_building")
     if submission_control.get("state") == "waiting":
@@ -658,6 +494,15 @@ def verify_integrity(
     else:
         outcome = "partial"
     repair_command = "qexp admin repair --project " + shlex.quote(str(cfg.project_root))
+    ready_v3_status = dict(rv3_state) if isinstance(rv3_state, dict) else {"state": "missing"}
+    ra_path = rank_authority_path(cfg.shared_root)
+    if not ra_path.exists():
+        rank_authority_status: dict[str, Any] = {"state": "missing"}
+    else:
+        try:
+            rank_authority_status = {"state": "active", **read_rank_authority(cfg)}
+        except (OSError, ValueError) as exc:
+            rank_authority_status = {"state": "unavailable", "detail": str(exc)}
     return {
         "schema_version": 6,
         "tasks_checked": checked,
@@ -669,14 +514,8 @@ def verify_integrity(
         "outcome": outcome,
         "repair_command": None if is_healthy else repair_command,
         "next_action": None if is_healthy else repair_command,
-        "ready_index": read_ready_index_status(cfg),
-        "group_ready_members": {
-            "state": group_ready_members_state(cfg),
-            "verification": member_verification,
-            "projection_id": member_status.get("projection_id"),
-            "archive_count": member_status.get("archive_count", 0),
-            "archive_cleanup": member_status.get("archive_cleanup"),
-        },
+        "ready_v3": ready_v3_status,
+        "rank_authority": rank_authority_status,
         "task_dependencies": dependency_projection,
         "clock_capability": {
             "status": capability.status,
@@ -694,11 +533,11 @@ def repair_metadata(
     cfg: RootConfig,
     *,
     reservation_runtime_root: Path | None = None,
-    max_work_items: int = GROUP_MEMBER_PAGE_SIZE,
+    max_work_items: int = _MAX_WORK_ITEMS,
     retry_intervention: bool = False,
 ) -> dict[str, Any]:
-    if type(max_work_items) is not int or not 1 <= max_work_items <= GROUP_MEMBER_PAGE_SIZE:
-        raise ValueError(f"max_work_items must be between 1 and {GROUP_MEMBER_PAGE_SIZE}.")
+    if type(max_work_items) is not int or not 1 <= max_work_items <= _MAX_WORK_ITEMS:
+        raise ValueError(f"max_work_items must be between 1 and {_MAX_WORK_ITEMS}.")
     from .agent.context import cleanup_capture_roots
     from .lifecycle import dispatch_task_lifecycle_hooks_noexcept
     from .runtime.maintenance import (
@@ -762,18 +601,6 @@ def repair_metadata(
         message = "Full-project repair is blocked; inspect the intervention evidence before rerunning."
     else:
         message = "Full-project repair completed."
-    member_record = progress["group_ready_members"]
-    audit = member_record.get("audit") if isinstance(member_record.get("audit"), dict) else {}
-    member_record = {
-        **member_record,
-        "verification": {
-            "state": "building" if member_record.get("state") == "building" else audit.get("state", "degraded"),
-            "audit_id": audit.get("audit_id"),
-            "projection_id": member_record.get("projection_id"),
-            "phase": audit.get("phase"),
-            "processed": audit.get("processed", 0),
-        },
-    }
     return {
         "repaired": repaired,
         "blocked": blocked,
@@ -798,8 +625,8 @@ def repair_metadata(
         "failure": progress["failure"],
         "rerun_required": rerun_required,
         "next_action": next_action,
-        "ready_index": progress["ready_index"],
-        "group_ready_members": member_record,
+        "ready_v3": progress["ready_v3"],
+        "rank_authority": progress["rank_authority"],
         "prior_degraded_reasons": progress["prior_degraded_reasons"],
         "task_observation": progress["task_observation"],
         "submission_control": progress["submission_control"],
@@ -893,11 +720,11 @@ def repair_orphans(cfg: RootConfig, *, reservation_runtime_root: Path | None = N
 
 
 def rebuild_indexes(cfg: RootConfig) -> dict[str, Any]:
-    rebuilt = rebuild_deadline_indexes(cfg)
+    rebuilt = ReadyIndex(cfg).rebuild()
     return {
-        "rebuilt": bool(rebuilt),
-        "rebuilt_records": rebuilt,
-        "message": "Derived deadline indexes rebuilt from Task truth.",
+        "rebuilt": rebuilt.get("state") == "active",
+        "ready_v3": rebuilt,
+        "message": "Derived ready_v3 index rebuilt from Task truth.",
     }
 
 

@@ -1,6 +1,6 @@
 # qexp CLI Design Specification
 
-Status: Normative (updated for v1.4.3 single-canonical-command surface)
+Status: Normative (updated for v1.5.0 ranked-queue-v1 single-canonical-command surface)
 Authority: This specification owns *how* the `qexp` command surface is shaped, evaluated, and
 changed—including story-line evaluation, concept tiers, Everyday/Management/Admin surface rules,
 option and target grammar, human-output rules, help contracts, and conformance tests.
@@ -91,7 +91,7 @@ Every story line is evaluated against these targets:
 | S3 | Daily loop: submit -> inspect -> read logs -> diagnose failure -> retry | Porcelain | Normative (§2.5) |
 | S3b | Inspect per-machine GPU occupancy, waiting order, and why a Task is waiting with `qexp queue` (or live `qexp queue --watch`) | Porcelain | Normative |
 | S4 | Parameter sweep: submit manifest as Group, watch progress, cancel subset, add controls | Porcelain | Planned (behavior in product spec §11.2, §11.5) |
-| S5 | Borrow capacity: home machine busy, share work, other machines pick it up | Porcelain + Plumbing | Planned (behavior in product spec §11.3, §11.4) |
+| S5 | Pool capacity across workers: group-pool or multi-worker placement, idle workers pick up queued work | Porcelain + Plumbing | Planned (behavior in product spec §11.3, §11.4) |
 | S6 | Tune this machine: visible GPUs, CPU slots, idle job, agent mode | Porcelain + Plumbing | Planned |
 | S7 | Notifications: configure once, test, override per Project | Porcelain | Planned |
 | S8 | Something is wrong: Task stuck queued, agent stopped/stale, snapshot overdue; diagnose and recover | Porcelain -> Plumbing | Normative (§2.6) |
@@ -344,8 +344,8 @@ These commands use existing registration, reservation and recovery records. The 
 | Tier | Concepts | Allowed in |
 | --- | --- | --- |
 | 1 (daily) | Project, Task, Group, machine, agent, GPU, CPU slot, log, progress | All human output |
-| 2 (operator) | home machine, sharing/spillover, worker, dependency, Attempt, drain, idle job, notification scope | Porcelain when the user opted in, plus Plumbing |
-| 3 (internal) | MachineRuntime, runtime ID, binding, registration generation, revision, fencing token, lease, lane, snapshot, Ready index, Submission Operation, idempotency key | Plumbing/Admin human output, `--details`, JSON, or error diagnostics accompanied by a `Next:` action |
+| 2 (operator) | placement (group pool / machine set), queue rank, paused Task, worker, dependency, Attempt, drain, idle job, notification scope | Porcelain when the user opted in, plus Plumbing |
+| 3 (internal) | MachineRuntime, runtime ID, binding, registration generation, revision, fencing token, lease, lane, snapshot, `ready_v3` index, rank authority, Submission Operation, idempotency key | Plumbing/Admin human output, `--details`, JSON, or error diagnostics accompanied by a `Next:` action |
 
 Rules:
 - Porcelain default human output uses Tier 1, plus Tier 2 when the command directly addresses a
@@ -360,12 +360,12 @@ Rules:
 
 ### 4.1 Everyday Commands
 
-- **Purpose:** Daily stories (S1, S3, S4, S6, S7, S8, S8b, S8c) and scripting. Flat verbs (20):
+- **Purpose:** Daily stories (S1, S3, S3b, S4, S6, S7, S8, S8b, S8c) and scripting. Flat verbs (20):
   `ps` (`--watch`), `queue` (`--watch`), `history`, `run`, `clone`, `show`, `why`, `logs`, `cancel`, `retry`, `wait`,
   `gpus`, `cpus`, `notify`, `use`, `completion`, `up`, `down`, `status`, `doctor`. (`__complete` is a hidden `OutputMode.RAW`, `CommandAudience.DEBUG` leaf backing shell tab completion.)
 - **Capabilities:** Each everyday command carries both human-friendly defaults/targets and the full
-  machine-contract options (such as `run --idempotency-key`, `clone --name` / `--unset-env` / `--no-group` / `--idempotency-key`, `retry --quiet` / `--supersede-attempt`,
-  `wait --json`, `gpus --expected-revision`, and `notify set`/`reset`).
+  machine-contract options (such as `run` / `clone` `--worker` (repeatable), `--front`, `--workers`, and `--idempotency-key`; `clone --name` / `--unset-env` / `--no-group`; `queue --worker` / `--group` / `--watch` / `--details`; `retry --quiet` / `--supersede-attempt`;
+  `wait --json`; `gpus --expected-revision`; and `notify set`/`reset`). Legacy `cursor_v1` placement flags (`--home-machine`, `--sharing`, `--offer-after`, `--fallback-machines`, `--fallback-group`) are retired in `1.5.0`.
 - **Stability:** Command names, option names, JSON payloads, exit codes, and stdout byte streams
   are stable. Human wording follows §6.
 
@@ -374,8 +374,8 @@ Rules:
 - **Purpose:** Resource-scoped setup, inspection, and batch/topology operations (5 resource nouns):
   - `project`: `init`, `register`, `list`, `status`, `config <show|set|reset>`, `enable`, `disable`, `drain`, `remove`
   - `agent`: `init`, `start`, `stop`, `restart`, `status`, `run`, `name`, `config <show|set|idle-job>`, `reservations`, `diagnostics <active|history|repair>`
-  - `task`: `list`, `dependencies <show|replace|add|remove>`, `availability set`
-  - `group`: `create`, `list`, `show`, `set`, `pause`, `resume`, `retry`, `cancel`, `worker <...>`
+  - `task`: `list` (`--view {default,progress,placement,overall}`, `--fields` with Fork B+ `placement`, `queue-rank`, `paused`), `move` (`--front|--back`), `pause`, `resume`, `placement set` (`--group-pool|--worker`), `dependencies <show|replace|add|remove>` (legacy `availability set` and `home`/`queue` list fields are retired in `1.5.0`)
+  - `group`: `create`, `list`, `show`, `set`, `pause`, `resume`, `retry`, `cancel`, `wake`, `worker <list|set|drain|resume|remove>`
   - `machine`: `list`, `show`
 - **Naming rule (retained from product spec §16):** Create work with `run`; operate an existing
   object with `<resource> <action>` (or an Everyday verb).
@@ -384,11 +384,11 @@ Rules:
 
 ### 4.3 Admin Commands
 
-- **Purpose:** Recovery, migration, upgrade, repair, and maintenance (S9, S10). Lives under
-  `admin` with single-word subcommands (plus multi-action `admin upgrade` and `1.5.0`-scheduled `admin migrate`):
+- **Purpose:** Recovery, upgrade, repair, and maintenance (S9, S10). Lives under
+  `admin` with single-word subcommands (plus multi-action `admin upgrade`; `admin migrate` was retired and removed in `1.5.0` under `QQTOOLS-COMPAT-0029`):
   - Read-only nouns: `check`, `binding`, `ready`, `operation`, `log`, `attempts`
   - Write single verbs: `repair`, `clean`, `retire`, `rebind`, `unstick`
-  - Lifecycle/migration groups: `upgrade <...>`, `migrate`
+  - Lifecycle/upgrade group: `upgrade <status|advance|pause|plan|apply|validate|resume>` (including `advance --enable-ranked-queue` and `--allow-offer-after`)
 - Always prints preview, confirmation, and replay information where applicable. Never suggested
   by Everyday output except as the `Next:` action of a diagnosed failure.
 
@@ -440,9 +440,9 @@ other meanings.
 
 ### 5.3 Values
 
-- **Durations:** Unsuffixed option names (`--interval`, `--timeout`, `--offer-after`,
-  `--idle-delay`, `--older-than`) accepting `90`, `90s`, `5m`, `2h`, `1d`; bare numbers mean
-  seconds. Cleanup defaults to `30d`. The 1.4.0 CLI accepts only the unsuffixed names.
+- **Durations:** Unsuffixed option names (`--interval`, `--timeout`, `--idle-delay`,
+  `--stop-timeout`, `--older-than`) accepting `90`, `90s`, `5m`, `2h`, `1d`; bare numbers mean
+  seconds. Cleanup defaults to `30d`. The CLI accepts only the unsuffixed names.
 - **Boolean settings:** `--X` / `--no-X` pairs (`--live-progress/--no-live-progress`,
   `--enabled/--no-enabled`). Existing `--enabled/--disabled` and
   `--enable/--disable` spellings are migrated via compatibility aliases.
@@ -466,7 +466,7 @@ One selector grammar governs every command that takes a Task target:
 Rules:
 - Phase handles (`@queued`, `@running`, `@blocked`, `@failed`) are the canonical bulk phase selectors.
   Use `cancel @queued` / `cancel @blocked` / `cancel @running`, `wait @blocked`, `retry @failed` (`@blocked` is rejected on ordinary `retry`), and `task move` / `task pause` / `task resume` / `task placement set` on `@queued` (unclaimed queued Tasks, including single-Task paused Tasks; Task names are rejected).
-- On `ranked-queue-v1` Projects, `qexp run` supports `--front` (single-Task and `-f manifest.yaml`) and repeatable `--worker` for Task placement eligibility while `--workers` retains its Group Worker Set meaning.
+- `qexp run` (single-Task and `-f manifest.yaml`) and `qexp clone` support `--front` for front-of-queue `queue_rank` allocation and repeatable `--worker MACHINE` for explicit machine-set Task placement eligibility (`placement.mode = "machines"`), while `--workers` retains its Group Worker Set meaning.
 - Proven-unique prefixes keep highest precedence across both read-only and mutating commands so
   `qexp show <prefix>` and `qexp cancel <prefix>` never resolve to different Tasks. In read-only
   mode only, if a prefix scan is ambiguous or incomplete, resolution tries an exact unique Task
@@ -623,9 +623,9 @@ that have not yet had a dedicated HCI pass.
 | Command | Tier | Coverage / Notes |
 | --- | --- | --- |
 | `qexp ps` | Porcelain | State-grouped summary (`Running`/`Queued`/`Failed`), 24-hour recent-failed window reconciling heading vs. settled-footer failure counts, suppression of >24h retry/why hints on idle Projects, project binding-name header alignment, inline queue/failure hints, `history` link, and repair options for a machine-name mismatch (`test_cli_human_polish.py`, `test_binding_porcelain.py`, `test_unified_machine_naming.py`). |
-| `qexp queue` | Everyday | Strictly zero-side-effect L0 spatial queue view showing per-machine GPU occupancy, waiting order, HoL obstructions, guarded shared-track collapse, responsive 120/80/<70-col + ASCII/`NO_COLOR` layouts, `--watch` TTY/non-TTY refresh, and copyable Task IDs / `Next:` hints (`test_queue_view.py`, `test_queue_output_snapshots.py`, `test_queue_cli.py`). |
+| `qexp queue` | Everyday | Strictly zero-side-effect L0 spatial queue view over `ranked_queue_v1` / `ready_v3` showing per-machine GPU occupancy, ranked waiting order (`queue_rank`), paused/dependency/capacity HoL obstructions, guarded shared-track collapse, responsive 120/80/<70-col + ASCII/`NO_COLOR` layouts, `--watch` TTY/non-TTY refresh, and copyable Task IDs / `Next:` hints (`test_ranked_queue_view_and_observation.py`, `test_queue_output_snapshots.py`, `test_queue_cli.py`). |
 | `qexp history` | Porcelain | Newest-first terminal task list with cursor continuation and empty-page hint (`test_cli_human_polish.py`). |
-| `qexp run` / `qexp run --dry-run` | Porcelain | Concise submission confirmation, multi-line dry-run preview, Porcelain activation-failure guidance, warnings and follow-up for an ineligible remote home machine, and grouped `--help` at 80/120 cols (`test_cli_human_polish.py`, `test_unified_machine_naming.py`). |
+| `qexp run` / `qexp run --dry-run` | Porcelain | Concise submission confirmation, multi-line dry-run preview, Fork B+ placement (`--worker`, `--front`, group-pool defaults), Porcelain activation-failure guidance, warnings and follow-up for ineligible target workers, and grouped `--help` at 80/120 cols (`test_cli_human_polish.py`, `test_unified_machine_naming.py`). |
 | `qexp clone` / `qexp clone --dry-run` | Porcelain | Provenance `Cloned <src> -> <new>` receipt, dry-run `cloned from:` + compact redacted `overrides:` summary, non-blocking paused-group and uncopied-dependency notes, and grouped `--help` (`test_qexp_clone_unit.py`, `test_qexp_clone.py`). |
 | `qexp why` | Porcelain | Human-readable failure summary with direct `logs` / `retry` or missing-log fallback hints (`test_cli_story_lines.py`, `test_cli_porcelain_journeys.py`). |
 | `qexp cancel` / `qexp retry` | Porcelain | Plain-language batch mutation outcomes and safe separated `Next:` hints (`test_cli_human_polish.py`). |
@@ -653,7 +653,6 @@ that have not yet had a dedicated HCI pass.
 | `qexp agent start` / `restart` | Management | Concise lifecycle summaries exist; clarify disabled-project startup and readiness-scope phrasing. |
 | `qexp machine show` | Management | Detailed peer observations exist (`test_resource_views.py`). Review of the default detail view and its remediation remains open. |
 | `qexp project config show` | Management | Grouped config display exists; audit error remediation and 80/120-col snapshots. |
-| `qexp admin migrate` | Admin | Accurate phase rendering and advisory warnings (`test_cli_human_polish.py`, `test_compact_task_id_migration.py`); long-running progress and dense blocker summaries can still be clearer. |
 
 ### 3. Not Yet Reviewed
 

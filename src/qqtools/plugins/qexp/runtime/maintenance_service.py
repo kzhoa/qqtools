@@ -73,7 +73,7 @@ def _work_operation_path(cfg: RootConfig, descriptor: dict[str, Any]) -> Path | 
     operation_key = descriptor["cursor"].get("operation_key")
     if kind == "submission":
         return submission_path(cfg.shared_root, identity["target_id"])
-    if kind not in {"cleanup", "availability", "group_cancel"}:
+    if kind not in {"cleanup", "group_cancel"}:
         return None
     if not isinstance(operation_key, str):
         return None
@@ -82,7 +82,7 @@ def _work_operation_path(cfg: RootConfig, descriptor: dict[str, Any]) -> Path | 
 
 
 def _operation_section(kind: str) -> str:
-    return "availability_operation" if kind == "availability" else ("group_control" if kind == "group_cancel" else kind)
+    return "group_control" if kind == "group_cancel" else kind
 
 
 def _advance_operation_work(
@@ -143,22 +143,6 @@ def _advance_operation_work(
             "reason": outcome.get("reason"),
             "meaningful_progress": next_cursor != cursor,
         }
-
-    if kind == "availability":
-        from ..runtime.availability.transitions import AvailabilityTransitionRequest, apply_availability_transition
-
-        outcome = apply_availability_transition(
-            cfg,
-            AvailabilityTransitionRequest(
-                action=section.get("operation_type"),
-                task_id=section.get("task_id"),
-                helper_machines=section.get("helper_machines"),
-                after_seconds=section.get("after_seconds"),
-                reason=section.get("reason") or "manual",
-                operation_id=operation_id,
-            ),
-        )
-        return {"state": "completed", "proof": {"operation_id": operation_id, "source": "availability_transition"}}
 
     if kind == "submission":
         from ..runtime.submission import advance_submission_cleanup_step
@@ -227,33 +211,33 @@ def _advance_projection_work(
     reservation_runtime_root: Path | None,
 ) -> dict[str, Any]:
     kind = descriptor["identity"]["kind"]
-    if kind == "ready_index":
-        try:
-            result = maintenance_steps.advance_ready_index_step(
-                cfg,
-                cursor=descriptor["cursor"],
-                prior_degraded_reasons=[],
-            )
-        except maintenance_steps.ReadyIndexStepError as exc:
-            raise exc.cause
-        return {
-            "state": "intervention" if result.failure is not None else "completed" if result.completed else "running",
-            "cursor": result.cursor,
-            "proof": {"source": "ready_index_fence", "repaired": list(result.repaired)},
-            "reason": None if result.failure is None else result.failure["code"],
-            "meaningful_progress": result.cursor != descriptor["cursor"] or result.completed,
-        }
-    if kind == "group_ready_members":
-        result = maintenance_steps.advance_group_ready_members_step(
+    if kind == "rank_authority":
+        result = maintenance_steps.advance_rank_authority_step(
             cfg,
             cursor=descriptor["cursor"],
         )
         return {
             "state": "intervention" if result.failure is not None else "completed" if result.completed else "running",
             "cursor": result.cursor,
-            "proof": {"source": "group_ready_members_fence", "repaired": list(result.repaired)},
+            "proof": {"source": "rank_authority_fence", "repaired": list(result.repaired)},
             "reason": None if result.failure is None else result.failure["code"],
-            "meaningful_progress": result.cursor != descriptor["cursor"] or result.completed,
+            "meaningful_progress": result.meaningful_progress,
+        }
+    if kind == "ready_v3":
+        try:
+            result = maintenance_steps.advance_ready_v3_step(
+                cfg,
+                cursor=descriptor["cursor"],
+                prior_degraded_reasons=[],
+            )
+        except maintenance_steps.ReadyV3StepError as exc:
+            raise exc.cause
+        return {
+            "state": "intervention" if result.failure is not None else "completed" if result.completed else "running",
+            "cursor": result.cursor,
+            "proof": {"source": "ready_v3_fence", "repaired": list(result.repaired)},
+            "reason": None if result.failure is None else result.failure["code"],
+            "meaningful_progress": result.meaningful_progress,
         }
     if kind == "task_observation":
         result = maintenance_steps.advance_task_observation_step(cfg, cursor=descriptor["cursor"])
@@ -279,14 +263,6 @@ def _advance_projection_work(
             "reason": result.failure["code"] if result.failure else result.detail.get("reason"),
             "meaningful_progress": result.meaningful_progress,
         }
-    if kind == "deadline_index":
-        task_id = descriptor["identity"]["target_id"]
-        from ..runtime.availability.offer_deadlines import reconcile_deadline_index
-
-        acquired, _ = reconcile_deadline_index(cfg, task_id, blocking=False)
-        if not acquired:
-            return {"state": "waiting", "reason": "deadline_index_task_lock_busy"}
-        return {"state": "completed", "proof": {"source": "deadline_index_task", "task_id": task_id}}
     if kind == "orphan_recovery":
         cursor = descriptor["cursor"]
         task_id = cursor.get("task_id")
@@ -389,7 +365,7 @@ def _prepared_truth_committed(cfg: RootConfig, descriptor: dict[str, Any]) -> bo
     """Recognize producer handoff from authoritative truth, never from elapsed time."""
     identity = descriptor["identity"]
     kind = identity["kind"]
-    if kind in {"cleanup", "availability", "group_cancel", "submission"}:
+    if kind in {"cleanup", "group_cancel", "submission"}:
         path = _work_operation_path(cfg, descriptor)
         if path is None:
             return False
@@ -399,23 +375,16 @@ def _prepared_truth_committed(cfg: RootConfig, descriptor: dict[str, Any]) -> bo
             return False
         section = operation.get(_operation_section(kind)) if type(operation) is dict else None
         return type(section) is dict and section.get("operation_id") == identity["target_id"]
-    if kind == "ready_index":
-        from ..runtime.ready import read_ready_index_status
+    if kind == "ready_v3":
+        from .ready_v3 import ReadyIndex, read_ready_v3_state
 
-        status = read_ready_index_status(cfg)
-        build = status.get("build") if isinstance(status.get("build"), dict) else {}
+        status = read_ready_v3_state(cfg)
         expected = descriptor["cursor"].get("build_id")
-        if isinstance(expected, str):
-            return build.get("build_id") == expected
-        return status.get("state") == "degraded" and descriptor["cursor"].get("mode") == "build"
-    if kind == "group_ready_members":
-        from ..runtime.ready.group_members import read_group_ready_members_state
-
-        status = read_group_ready_members_state(cfg)
-        build = status.get("build") if isinstance(status.get("build"), dict) else {}
-        park = status.get("park") if isinstance(status.get("park"), dict) else {}
-        expected = descriptor["cursor"].get("build_id")
-        return isinstance(expected, str) and expected in {build.get("build_id"), park.get("build_id")}
+        if isinstance(expected, str) and isinstance(status, dict):
+            return status.get("build_id") == expected
+        if status is None or status.get("state") != "active":
+            return True
+        return any(item.code.startswith("ready_v3_") for item in ReadyIndex(cfg).inspect_health())
     if kind == "task_observation":
         status = inspect_observation(cfg)
         return status.get("state") in {"building", "degraded"} or bool(status.get("dirty"))
@@ -452,9 +421,7 @@ def _prepared_truth_committed(cfg: RootConfig, descriptor: dict[str, Any]) -> bo
             and task.state.get("reason") == "orphaned_attempt_requires_recovery"
             and not task.claim_control.get("active_claim")
         )
-    # Deadline repair is idempotently derived from current Task truth. The
-    # full-audit adapter has its own durable descriptor as the handoff proof.
-    return kind in {"deadline_index", "full_audit"}
+    return kind in {"rank_authority", "full_audit"}
 
 
 def advance_maintenance_work(
@@ -624,7 +591,7 @@ def _advance_outbox(
         }
     ledger.consume_semantic_item()
     try:
-        if kind in {"cleanup", "availability", "group_cancel", "submission"}:
+        if kind in {"cleanup", "group_cancel", "submission"}:
             outcome = _advance_operation_work(
                 cfg,
                 descriptor,

@@ -122,7 +122,7 @@ def _spec() -> TaskSpec:
 def _write_terminal_task_with_attempt(
     cfg: RootConfig, task_id: str, machine_name: str
 ) -> tuple[TaskRecord, AttemptRecord]:
-    task = TaskRecord.new(task_id=task_id, machine=machine_name, spec=_spec())
+    task = TaskRecord.new_ranked(task_id=task_id, machine=machine_name, spec=_spec(), queue_rank=1)
     attempt = AttemptRecord.claimed(
         task,
         machine_name,
@@ -154,7 +154,7 @@ def _write_terminal_task_with_attempt(
 def _write_running_task_with_attempt(
     cfg: RootConfig, task_id: str, machine_name: str
 ) -> tuple[TaskRecord, AttemptRecord]:
-    task = TaskRecord.new(task_id=task_id, machine=machine_name, spec=_spec())
+    task = TaskRecord.new_ranked(task_id=task_id, machine=machine_name, spec=_spec(), queue_rank=1)
     attempt = AttemptRecord.claimed(
         task,
         machine_name,
@@ -340,7 +340,7 @@ def test_validate_unregistered_machine_waiver_allows_legacy_and_missing_dirs_and
     _write_terminal_task_with_attempt(cfg, "0123456789ab", "g8")
 
     # Historical peer g9 with no machines/g9/ directory at all, plus a fenced-out superseded orphaned Attempt.
-    task = TaskRecord.new(task_id="abcdefghjkm0", machine="g9", spec=_spec())
+    task = TaskRecord.new_ranked(task_id="abcdefghjkm0", machine="g9", spec=_spec(), queue_rank=1)
     orphan = AttemptRecord.claimed(
         task,
         "g9",
@@ -371,7 +371,7 @@ def test_validate_unregistered_machine_waiver_allows_legacy_and_missing_dirs_and
 
 def test_validate_unregistered_machine_waiver_allows_committed_superseded_ownership_attempt(tmp_path: Path) -> None:
     cfg, _ = _make_project(tmp_path, local_machine="g1")
-    task = TaskRecord.new(task_id="superseded01", machine="g8", spec=_spec())
+    task = TaskRecord.new_ranked(task_id="superseded01", machine="g8", spec=_spec(), queue_rank=1)
     old_attempt = AttemptRecord.claimed(
         task,
         "g8",

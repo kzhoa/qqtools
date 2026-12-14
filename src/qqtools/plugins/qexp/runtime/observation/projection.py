@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any, Callable, Iterator
 
 from ..locks import _canonical_shared_root, exclusive, is_schema_writer_lock_held, schema_lock
 from ..paths import shared_paths, task_path
+from ..placement import base_placement
 from ..project_format import TASK_EVENTS_CAPABILITY, project_id, schema_version_path, validate_project_format
 from ..records import TASK_ID_PATTERN, TASK_PHASES
 from ..store import (
@@ -72,26 +73,9 @@ class CandidateRead:
 
 
 def build_task_view(task: TaskRecord) -> dict[str, Any]:
-    """Build the canonical summary view dict for an authoritative TaskRecord."""
+    """Build the canonical Fork B+ summary view dict for an authoritative TaskRecord."""
     claim = task.claim_control.get("active_claim") or {}
-    if task.is_ranked_queue and task.placement is not None and task.scheduling is not None:
-        machines = task.placement.get("machines") or []
-        home_display = "group" if task.placement.get("mode") == "group" else ",".join(machines)
-        return {
-            "task_id": task.task_id,
-            "name": task.name,
-            "group": task.group_name,
-            "phase": task.state["projection"],
-            "reason": task.state.get("reason"),
-            "gpus": task.spec.requested_gpus,
-            "home_machine": home_display,
-            "queue_scope": "ranked_v3",
-            "placement": dict(task.placement),
-            "queue_rank": task.scheduling["queue_rank"],
-            "paused": task.scheduling["paused"],
-            "current_attempt_id": task.attempt_control["current_attempt_id"],
-            "claim_machine": claim.get("machine_name"),
-        }
+    placement = base_placement(task).to_dict()
     return {
         "task_id": task.task_id,
         "name": task.name,
@@ -99,8 +83,9 @@ def build_task_view(task: TaskRecord) -> dict[str, Any]:
         "phase": task.state["projection"],
         "reason": task.state.get("reason"),
         "gpus": task.spec.requested_gpus,
-        "home_machine": task.placement_policy["home_machine"],
-        "queue_scope": task.placement_runtime["queue_scope"],
+        "placement": placement,
+        "queue_rank": task.queue_rank,
+        "paused": task.is_paused,
         "current_attempt_id": task.attempt_control["current_attempt_id"],
         "claim_machine": claim.get("machine_name"),
     }

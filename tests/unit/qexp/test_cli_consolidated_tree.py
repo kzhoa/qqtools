@@ -116,7 +116,6 @@ def test_every_command_leaf_retains_its_frozen_dispatch_contract() -> None:
         ("notify", "test"): ("porcelain_notify_test", "section", "config"),
         ("notify", "enable"): ("porcelain_notify_enable", "section", "config"),
         ("notify", "disable"): ("porcelain_notify_disable", "section", "config"),
-        ("task", "availability", "set"): ("task_availability_set", "project-write", "availability"),
         ("task", "move"): ("task_move", "project-write", "task-queue-control"),
         ("task", "pause"): ("task_pause", "project-write", "task-queue-control"),
         ("task", "resume"): ("task_resume", "project-write", "task-queue-control"),
@@ -179,7 +178,6 @@ def test_every_command_leaf_retains_its_frozen_dispatch_contract() -> None:
         ("admin", "operation"): ("admin_operation_show", "project-read", "operation"),
         ("admin", "log"): ("task_log_read", "project-read", "task-log-read"),
         ("admin", "attempts"): ("task_attempts", "project-read", "task-attempts"),
-        ("admin", "migrate"): ("admin_migrate", "none", "offline-migration"),
         ("admin", "upgrade", "status"): ("admin_upgrade_status", "machine", "upgrade"),
         ("admin", "upgrade", "advance"): ("admin_upgrade_advance", "machine", "upgrade"),
         ("admin", "upgrade", "pause"): ("admin_upgrade_pause", "registered-project", "upgrade"),
@@ -203,7 +201,7 @@ def test_normalized_leaf_help_matches_the_characterization_baseline() -> None:
     # argparse produces distinct stable normalized forms on Python 3.12 and the
     # standard Python 3.13 toolchain even though the parser definitions match.
     assert hashlib.sha256(text.encode()).hexdigest() in {
-        "4ca54769538f6843ff0246f18e304f5da7d786333d5f5802361aa6c8de1d8cb6",
+        "17347857056930b74686581a62bcae144dd7bbc506821cf0352eab8931cfe46a",
     }
 
 

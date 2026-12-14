@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 import time
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
@@ -168,7 +169,7 @@ def _init_project(
     if ranked:
         initialize_rank_authority(cfg, min_rank=0, max_rank=0, revision=1)
         ensure_ready_v3_initialized(cfg)
-    if bind_runtime:
+    if bind_runtime and ranked:
         runtime.add_binding(cfg.shared_root, machine)
     return cfg, runtime
 
@@ -204,10 +205,16 @@ def _strict_decode_legacy_resolved_context(operation: dict) -> dict:
 
 def test_legacy_cli_submission_strict_decode_and_resumed_private_placement(
     tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """P0-1 (L1 / B3): legacy cursor_v1 submissions omit default_grouped_placement and keep private placement across activation."""
+    """P0-1 (L1 / B3): legacy v1.4.6 submissions omit default_grouped_placement and keep private placement across activation."""
+    from qqtools.plugins.qexp.runtime.paths import idempotency_path
+    from qqtools.plugins.qexp.runtime.submission import reconcile_submission, semantic_digest
+    from qqtools.plugins.qexp.runtime.submission_plan import (
+        encode_submission_plan,
+        normalize_submission_request,
+        prepare_submission_plan,
+    )
+
     runtime = MachineRuntime(tmp_path / "rt-legacy-p01")
     initialize_machine(runtime, "g1", agent_mode="daemon")
     cfg_shared = init_shared_root(tmp_path / "legacy_p01" / ".qexp", "g1")
@@ -230,85 +237,70 @@ def test_legacy_cli_submission_strict_decode_and_resumed_private_placement(
     agent_doc = read_json(agent_file)
     agent_doc["agent"]["registration_generation"] = binding.generation
     atomic_replace(agent_file, agent_doc)
-    prefix = ["--machine-runtime-root", str(runtime.root), "--project", str(cfg.project_root)]
 
-    # 1. prepare_porcelain_run_request on legacy Project must NOT set default_grouped_placement
-    parsed = build_parser().parse_args([*prefix, "run", "--group", "gLegacy", "--", "echo", "legacy_ok"])
-    req = prepare_porcelain_run_request(parsed, invocation_cwd=tmp_path)
-    assert req.default_grouped_placement is None
-
-    # 2. Real CLI submission on legacy cursor_v1 Project passes strict 3e22b186 decoder
-    code, out, err = _run_cli(
+    # 1. Construct a persisted v1.4.6 legacy cursor_v1 submission (without default_grouped_placement)
+    #    interrupted mid-commit (1 staged legacy Task, 1 unstaged) before ranked-queue-v1 activation.
+    req = normalize_submission_request(
         [
-            *prefix,
-            "run",
-            "--group",
-            "gLegacy",
-            "--idempotency-key",
-            "k-legacy-3e22",
-            "--no-activate",
-            "--json",
-            "--",
-            "echo",
-            "ok",
+            {"command": ["echo", "t1"], "working_directory": str(tmp_path), "requested_gpus": 1},
+            {"command": ["echo", "t2"], "working_directory": str(tmp_path), "requested_gpus": 1},
         ],
-        capsys=capsys,
-    )
-    assert code == 0, f"out={out!r} err={err!r}"
-    payload = json.loads(out)
-    op_id = payload["operation"]["id"]
-    persisted_op = read_json(submission_path(cfg.shared_root, op_id))
-    decoded_ctx = _strict_decode_legacy_resolved_context(persisted_op)
-    assert "default_grouped_placement" not in decoded_ctx
-
-    # Even if a caller explicitly passes default_grouped_placement="group" to submit_specs on cursor_v1,
-    # the planner under schema_writer_lock strips it and never persists it to resolved_context.
-    direct_res = submit_specs(
-        cfg,
-        [{"command": ["echo", "direct_legacy"], "working_directory": str(tmp_path), "requested_gpus": 1}],
         group_name="gLegacy",
-        idempotency_key="k-direct-legacy",
-        default_grouped_placement="group",
+        kind="bulk",
+        worker_set=["g1"],
+        default_grouped_placement=None,
     )
-    direct_op = read_json(submission_path(cfg.shared_root, direct_res.operation_id))
-    assert "default_grouped_placement" not in _strict_decode_legacy_resolved_context(direct_op)
-
-    # 3. Unfinished 2-task legacy grouped submission interrupted mid-commit (1 staged, 1 unstaged),
-    # then resumed after ranked-queue-v1 activation -> BOTH Tasks retain private placement ("machines", ["g1"])!
-    real_save_task = submission_runtime.save_task
-    saved_count = {"n": 0}
-
-    def _crash_after_first_task(c: object, task: TaskRecord, *a: object, **kw: object) -> object:
-        res = real_save_task(c, task, *a, **kw)
-        saved_count["n"] += 1
-        if saved_count["n"] == 1:
-            raise KeyboardInterrupt("simulated mid-commit crash after first staged Task")
-        return res
-
-    prepared_ops: list[str] = []
-    with monkeypatch.context() as mp:
-        mp.setattr(submission_runtime, "save_task", _crash_after_first_task)
-        with pytest.raises(KeyboardInterrupt):
-            submit_specs(
-                cfg,
-                [
-                    {"command": ["echo", "t1"], "working_directory": str(tmp_path), "requested_gpus": 1},
-                    {"command": ["echo", "t2"], "working_directory": str(tmp_path), "requested_gpus": 1},
-                ],
-                group_name="gLegacy",
-                idempotency_key="k-unfinished-across-act",
-                default_grouped_placement="group",
-                on_prepared=lambda oid, _k: prepared_ops.append(oid),
-            )
-
-    (unfinished_op_id,) = prepared_ops
-    unfinished_doc = read_json(submission_path(cfg.shared_root, unfinished_op_id))
+    plan = prepare_submission_plan(cfg, req, idempotency_key="k-unfinished-across-act")
+    unfinished_doc = encode_submission_plan(plan)
+    unfinished_op_id = plan.operation_id
+    unfinished_doc["submission"]["state"] = "committing"
+    unfinished_doc["submission"]["commit_plan"] = {
+        "group_membership_sequences": [1, 2],
+        "pending_group_revision": None,
+        "allocated_ranks": None,
+    }
     assert "default_grouped_placement" not in _strict_decode_legacy_resolved_context(unfinished_doc)
     t1_id, t2_id = unfinished_doc["submission"]["resolved_context"]["task_ids"]
+
+    # Persist submission, idempotency mapping, and 1 staged legacy Task; downgrade schema to cursor_v1
+    atomic_replace(submission_path(cfg.shared_root, unfinished_op_id), unfinished_doc)
+    atomic_replace(
+        idempotency_path(
+            cfg.shared_root, semantic_digest({"project": str(cfg.shared_root), "key": "k-unfinished-across-act"})
+        ),
+        {"operation_id": unfinished_op_id},
+    )
+    t1_ranked = TaskRecord.new_ranked(
+        task_id=t1_id,
+        machine="g1",
+        spec=TaskSpec(command=["echo", "t1"], working_directory=str(tmp_path), requested_gpus=1),
+        queue_rank=1,
+        group_name="gLegacy",
+        operation_id=unfinished_op_id,
+        placement_mode="machines",
+        placement_machines=["g1"],
+    ).to_dict()
+    t1_ranked["task"].pop("placement", None)
+    t1_ranked["task"].pop("scheduling", None)
+    t1_ranked["task"]["placement_policy"] = {
+        "home_machine": "g1",
+        "sharing_mode": "private",
+        "fallback_constraint": "group",
+        "offer_after_seconds": None,
+    }
+    t1_ranked["task"]["placement_runtime"] = {"queue_scope": "home", "shared_ready_at": None}
+    t1_ranked["task"]["group_membership_sequence"] = 1
+    atomic_replace(task_path(cfg.shared_root, t1_id), t1_ranked)
+
+    schema_file = schema_version_path(cfg)
+    schema_doc = read_json(schema_file)
+    schema_doc["schema"]["required_capabilities"] = []
+    atomic_replace(schema_file, schema_doc)
+    shutil.rmtree(cfg.shared_root / "indexes" / "ready_v3", ignore_errors=True)
     assert task_path(cfg.shared_root, t1_id).exists()
     assert not task_path(cfg.shared_root, t2_id).exists()
 
-    # Activate ranked-queue-v1 and resume the unfinished legacy submission
+    # 2. Activate ranked-queue-v1 and resume the unfinished legacy submission
     act = activate_ranked_queue(cfg)
     assert act["status"] == "activated"
     assert is_ranked_queue_project(cfg) is True
@@ -321,25 +313,21 @@ def test_legacy_cli_submission_strict_decode_and_resumed_private_placement(
     assert t1_after.placement == {"mode": "machines", "machines": ["g1"]}
     assert t2_after.placement == {"mode": "machines", "machines": ["g1"]}
 
-    # Historical legacy CLI command replays cleanly after activation without IdempotencyConflict!
-    code_hist, out_hist, err_hist = _run_cli(
+    # 3. Historical v1.4.6 idempotency replay succeeds without IdempotencyConflict
+    replay_res = submit_specs(
+        cfg,
         [
-            *prefix,
-            "run",
-            "--group",
-            "gLegacy",
-            "--idempotency-key",
-            "k-legacy-3e22",
-            "--no-activate",
-            "--json",
-            "--",
-            "echo",
-            "ok",
+            {"command": ["echo", "t1"], "working_directory": str(tmp_path), "requested_gpus": 1},
+            {"command": ["echo", "t2"], "working_directory": str(tmp_path), "requested_gpus": 1},
         ],
-        capsys=capsys,
+        group_name="gLegacy",
+        idempotency_key="k-unfinished-across-act",
+        kind="bulk",
+        worker_set=["g1"],
+        default_grouped_placement="group",
     )
-    assert code_hist == 0, f"out={out_hist!r} err={err_hist!r}"
-    assert json.loads(out_hist)["task_ids"] == payload["task_ids"]
+    assert replay_res.is_replay is True
+    assert [t.task_id for t in replay_res] == [t1_id, t2_id]
 
 
 def test_ranked_idempotency_distinguishes_group_pool_and_explicit_private(
@@ -377,8 +365,8 @@ def test_ranked_idempotency_distinguishes_group_pool_and_explicit_private(
             "run",
             "--group",
             "gIdem",
-            "--sharing",
-            "private",
+            "--worker",
+            "g1",
             "--idempotency-key",
             "idem-pool-first",
             "--no-activate",
@@ -399,8 +387,8 @@ def test_ranked_idempotency_distinguishes_group_pool_and_explicit_private(
             "run",
             "--group",
             "gIdem",
-            "--sharing",
-            "private",
+            "--worker",
+            "g1",
             "--idempotency-key",
             "idem-pool-first",
             "--dry-run",
@@ -434,15 +422,15 @@ def test_ranked_idempotency_distinguishes_group_pool_and_explicit_private(
     assert c_rep1 == 0
     assert json.loads(out_rep1)["task_ids"] == [tid_pool]
 
-    # Order B: explicit --sharing private first -> implicit group-pool with same key MUST conflict!
+    # Order B: explicit --worker g1 first -> implicit group-pool with same key MUST conflict!
     c2, out2, err2 = _run_cli(
         [
             *prefix,
             "run",
             "--group",
             "gIdem",
-            "--sharing",
-            "private",
+            "--worker",
+            "g1",
             "--idempotency-key",
             "idem-priv-first",
             "--no-activate",
@@ -547,11 +535,25 @@ def test_crash_after_schema_swap_with_oversized_activating_journal_recovers_migr
     expired_at = (datetime.now(timezone.utc) - timedelta(minutes=2)).isoformat().replace("+00:00", "Z")
     claimed_at = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat().replace("+00:00", "Z")
     t_live = load_task(cfg, legacy_task.task_id)
-    assert t_live.claim_control["active_claim"]["queue_origin"] == "home"
-    t_live.claim_control["active_claim"].update(lease_expires_at=expired_at, claimed_at=claimed_at)
-    atomic_replace(task_path(cfg.shared_root, t_live.task_id), t_live.to_dict())
+    t_live.claim_control["active_claim"].update(queue_origin="home", lease_expires_at=expired_at, claimed_at=claimed_at)
+    t_live_doc = t_live.to_dict()
+    t_live_doc["task"].pop("placement", None)
+    t_live_doc["task"].pop("scheduling", None)
+    t_live_doc["task"]["placement_policy"] = {
+        "home_machine": "g1",
+        "sharing_mode": "private",
+        "fallback_constraint": "group",
+        "offer_after_seconds": None,
+    }
+    t_live_doc["task"]["placement_runtime"] = {"queue_scope": "home", "shared_ready_at": None}
+    atomic_replace(task_path(cfg.shared_root, t_live.task_id), t_live_doc)
     attempt.lease.update(expires_at=expired_at, claimed_at=claimed_at, renewed_at=claimed_at)
     atomic_replace(attempt_path(cfg.shared_root, t_live.task_id, attempt.attempt_number), attempt.to_dict())
+    schema_file = schema_version_path(cfg)
+    schema_doc = read_json(schema_file)
+    schema_doc["schema"]["required_capabilities"] = []
+    atomic_replace(schema_file, schema_doc)
+    shutil.rmtree(cfg.shared_root / "indexes" / "ready_v3", ignore_errors=True)
 
     # Inject crash RIGHT AFTER final ranked-queue-v1 schema swap and BEFORE completed journal write,
     # AND bloat ranked-queue-activation.json > 1.2 MiB while still in state="activating"!

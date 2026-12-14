@@ -154,9 +154,8 @@ def exercise(
             text=True,
         )
         activation_id = original.stdout.strip()
-    member_activation_id = None
     if release == "1.3.17":
-        old = subprocess.run(
+        subprocess.run(
             [source_python, "-I", "-c", _START_MEMBER_ACTIVATION, root],
             cwd=root,
             check=True,
@@ -164,7 +163,6 @@ def exercise(
             text=True,
             timeout=60,
         )
-        member_activation_id = old.stdout.strip()
     environment = {
         **os.environ,
         "TMPDIR": str(root),
@@ -263,25 +261,9 @@ sys.exit(main(sys.argv[1:]))
         run(*migrate, "attest", *activation, "--machine", "gpu1", "--confirm-clients-stopped")
         completed = run(*migrate, "resume", *activation)
         assert completed["phase"] == "completed" and completed == run(*migrate, "resume", *activation)
-    members = ["--group-ready-members"]
-    assert not run(*migrate, "check", *members)["blockers"]
-    member_session = run(*migrate, "start", *members)
-    if member_activation_id:
-        assert member_session["activation_id"] == member_activation_id
-    member_id = ["--activation-id", member_session["activation_id"]]
-    assert (
-        "missing attestations"
-        in run(*migrate, "resume", *members, *member_id, should_succeed=False)["error"]["message"]
-    )
-    run(*migrate, "attest", *members, *member_id, "--machine", "gpu1", "--confirm-clients-stopped")
-    for _ in range(128):
-        built = run(*migrate, "resume", *members, *member_id)
-        if built["phase"] == "completed":
-            break
-    assert built["phase"] == "completed" and built["projection"]["state"] == "active", built
     for _ in range(128):
         verified = run("admin", "check")
-        if verified["complete"] and verified["healthy"] and verified["ready_index"]["state"] == "active":
+        if verified["complete"] and verified["healthy"] and verified["ready_v3"]["state"] == "active":
             if release in {"1.2.30", "1.3.7"}:
                 result = subprocess.run(
                     [
@@ -351,7 +333,7 @@ sys.exit(main(sys.argv[1:]))
             result = {
                 "source": release,
                 "activation": completed["phase"],
-                "ready_index": "active",
+                "ready_v3": "active",
                 "submission": "committed",
                 "attempt_logs": "ready",
             }
@@ -474,7 +456,7 @@ atomic_replace(path, value)
                 repair_deadline = time.monotonic() + 180
                 while not post_status["complete"] and time.monotonic() < repair_deadline:
                     if set(post_status["incomplete_reasons"]) - {
-                        "group_ready_members_building",
+                        "ready_v3_building",
                         "task_observation_building",
                     }:
                         break
@@ -492,7 +474,7 @@ atomic_replace(path, value)
                             "meaningful_progress_at",
                         )
                     }
-                    sample["groups"] = post_status["group_ready_members"]["verification"]
+                    sample["ready_v3"] = post_status["ready_v3"]
                     sample["observation"] = post_status["task_observation"]
                     if not repair_history or sample != repair_history[-1]:
                         repair_history.append(sample)
@@ -502,13 +484,11 @@ atomic_replace(path, value)
                         time.sleep(max(0, min(wait, repair_deadline - time.monotonic())))
                     post_status = post_run("admin", "check")
                 assert (
-                    post_status["complete"]
-                    and post_status["healthy"]
-                    and post_status["ready_index"]["state"] == "active"
+                    post_status["complete"] and post_status["healthy"] and post_status["ready_v3"]["state"] == "active"
                 ), {"source": release, "check": post_status, "repair_progress": list(repair_history)}
                 result["post_bridge"] = {
                     "submission": submitted["outcome"],
-                    "ready_index": post_status["ready_index"]["state"],
+                    "ready_v3": post_status["ready_v3"]["state"],
                 }
                 if release in {"1.2.30", "1.3.7"}:
                     post_logs = subprocess.run(

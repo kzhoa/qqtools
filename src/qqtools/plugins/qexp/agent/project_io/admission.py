@@ -30,29 +30,18 @@ _BACKGROUND_FAMILY_ORDER = {
     # Give its finite build slices the next ordinary turn after activation,
     # before periodic services that can already resume from durable state.
     "scheduler_ready_index_build": 5,
-    # A helper can have no ready-route demand until this bounded scan offers
-    # another machine's elapsed Task. Run it before service-lane closure can
-    # make that apparently empty binding dormant.
-    "scheduler_due_offer": 6,
-    "group_service_probe": 7,
-    "group_service_advance": 8,
-    "recovery_group_authority": 9,
-    "submission_control_service": 10,
-    "observation_service": 11,
-    "maintenance_descriptor_advance": 12,
-    "activation_consumer_ack": 13,
+    "group_service_probe": 6,
+    "group_service_advance": 7,
+    "recovery_group_authority": 8,
+    "submission_control_service": 9,
+    "observation_service": 10,
+    "maintenance_descriptor_advance": 11,
+    "activation_consumer_ack": 12,
 }
 _PRIMARY_FAMILY_ORDER = {
-    # Finish an already-produced empty scan before starting another proof.
-    # Until this compare-and-commit runs, discovery is pinned to the same
-    # durable cursor and no later scan can make useful progress.
-    ("scheduler_cursor_commit", "cpu_primary"): 0,
-    ("scheduler_cursor_commit", "gpu_primary"): 0,
-    ("scheduler_cursor_commit", "cpu_borrow"): 0,
-    ("scheduler_cursor_commit", "gpu_borrow"): 0,
     # The closed proof is itself a complete non-authorizing demand census. Run
     # it before position-based discovery so an empty Project does not pay for
-    # four role/lane scans and cursor commits merely to prove the same absence.
+    # four role/lane scans merely to prove the same absence.
     # An active result backs off for one second, allowing ordinary discovery to
     # authorize work on the following pass.
     ("scheduler_quiescence_probe", "default"): 1,
@@ -210,10 +199,7 @@ class ProjectIOAdmission:
         for owner, service_class, (kind, _family) in self._seen_families:
             if owner in self._blocked or kind in {"idle_job_probe", "idle_decision_guard"}:
                 continue
-            if service_class in {"authority", "primary"} or kind in {
-                "scheduler_due_offer",
-                "scheduler_ready_index_build",
-            }:
+            if service_class in {"authority", "primary"} or kind == "scheduler_ready_index_build":
                 training_owners.add(owner)
                 if len(training_owners) > spare:
                     return False
@@ -547,20 +533,7 @@ class ProjectIOAdmission:
             )
 
             self._has_deferred_work = self._omitted_candidates or bool(self._collected)
-            scheduler_due_offer_granted = False
             for _ in range(self._free_slots):
-                owners_with_priority_work = {
-                    intent.owner
-                    for intent, _action in self._collected.values()
-                    if intent.service_class == "authority"
-                    or (
-                        intent.service_class == "primary"
-                        and (
-                            intent.operation_kind == "scheduler_quiescence_probe"
-                            or self._can_prefer_critical_chain(intent)
-                        )
-                    )
-                }
                 dispatch_owners = {
                     intent.owner for intent, _ in self._collected.values() if intent.service_class == "primary"
                 }
@@ -573,10 +546,6 @@ class ProjectIOAdmission:
                         and intent.operation_kind == "authority_terminal_observe"
                         and intent.service_class == "background"
                         and intent.owner not in self._yielded_rechecks
-                    )
-                    and (
-                        intent.operation_kind != "scheduler_due_offer"
-                        or (not scheduler_due_offer_granted and intent.owner not in owners_with_priority_work)
                     )
                 )
                 due_authority = tuple(
@@ -643,15 +612,6 @@ class ProjectIOAdmission:
                     and background[0].operation_kind == "authority_terminal_observe"
                 ):
                     self._yielded_rechecks.add(intent.owner)
-                if (
-                    background is not None
-                    and background[0].operation_kind == "scheduler_due_offer"
-                    and (intent.owner in owners_with_priority_work or scheduler_due_offer_granted)
-                ):
-                    # The scan yielded this binding's slot. Rotate past it on the next
-                    # collection so recurring authority work cannot hide every other
-                    # background family behind the same ineligible scan indefinitely.
-                    self._work_cursors[background_key] = ("scheduler_due_offer", background[0].work_family)
                 if prefer_snapshot:
                     self._snapshot_yield_pending = True
                 elif not prefer_due_authority and not prefer_critical:
@@ -689,8 +649,6 @@ class ProjectIOAdmission:
                 else:
                     self._urgent_families.pop(key, None)
                     self._work_cursors[key] = family
-                if intent.operation_kind == "scheduler_due_offer":
-                    scheduler_due_offer_granted = True
                 self._record_critical_chain_grant(
                     intent,
                     used_preference=prefer_critical and self._can_prefer_critical_chain(intent),

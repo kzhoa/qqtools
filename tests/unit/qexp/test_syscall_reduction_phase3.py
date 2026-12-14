@@ -112,7 +112,7 @@ def test_project_activation_compaction_skips_triple_scan(
 ) -> None:
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
     monkeypatch.setattr(project_activation, "_COMPACTION_BATCH", 10)
-    for idx in range(4):
+    for idx in range(3):
         with project_activation.project_activation_transaction(cfg, f"step_{idx}"):
             pass
     monkeypatch.setattr(project_activation, "_COMPACTION_BATCH", 4)
@@ -250,10 +250,11 @@ def test_event_log_append_fast_path_rotation_partial_write_and_missing_epoch(
         if child.is_dir():
             child.rmdir()
     retired_streams.rmdir()
-    task = TaskRecord.new(
+    task = TaskRecord.new_ranked(
         task_id="t-retired",
         machine="gpu-1",
         spec=TaskSpec(command=["echo", "x"], working_directory="/tmp", requested_gpus=1),
+        queue_rank=1,
     )
     save_task(cfg, task)
     assert not retired_streams.exists()
@@ -466,10 +467,11 @@ def test_end_to_end_syscall_counting_harness(
         return real_read_json(path)
 
     # Warm up task & observation stream & cache.
-    task = TaskRecord.new(
+    task = TaskRecord.new_ranked(
         task_id="task-harness-1",
         machine="gpu-1",
         spec=TaskSpec(command=["echo", "ok"], working_directory="/tmp", requested_gpus=1),
+        queue_rank=1,
     )
     with locks.schema_writer_lock(cfg, require_narrow=True):
         save_task(cfg, task)

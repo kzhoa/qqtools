@@ -1,30 +1,6 @@
 next_id = 38
 
 [[items]]
-id = "QQTOOLS-COMPAT-0029"
-component = "qexp.compact-task-id"
-kind = "persisted_schema"
-status = "legacy_removed"
-summary = "Single-Project offline cutover to Project format 7, including Task IDs, dashboard indexes and version-1 registrations with recovery_prepared. The cutover verifies the released Group bootstrap and pins the canonical directory and working-set index. Task, Attempt and Group record metadata remains at schema 6."
-introduced_in = "1.3.35"
-legacy_removed_in = "1.4.0"
-transition_purged_in = "1.5.0"
-marker = "QQTOOLS-COMPAT-0029"
-owner = "qexp"
-verification = ["tests/integration/qexp/test_compact_task_id_migration.py", "tests/integration/qexp/test_cli_history_and_migrate.py"]
-extensions = []
-normal_level = "L3"
-recovery_level = "L3"
-# The 1.3.36 maintenance build produces the same prepared 1.3.35 source format.
-source_versions = ["1.3.35"]
-target_version = "1.4.0"
-mixed_version_range = ["separate Projects only"]
-normal_commands = ["python -m qqtools.plugins.qexp.task_id_migration --project PATH --exclusive-storage --machines-drained"]
-machine_status_command = "python -m qqtools.plugins.qexp.task_id_migration --project PATH --dry-run"
-recovery_command = "python -m qqtools.plugins.qexp.task_id_migration --project PATH --exclusive-storage --machines-drained"
-workload_continuity = false
-
-[[items]]
 id = "QQTOOLS-COMPAT-0033"
 component = "torch.qdataset"
 kind = "public_api"
@@ -97,25 +73,29 @@ extensions = []
 id = "QQTOOLS-COMPAT-0037"
 component = "qexp.ranked-queue-v1"
 kind = "persisted_schema"
-status = "compatibility_active"
-summary = "Dual-protocol L1 opt-in activation of ranked-queue-v1 scheduling (Fork B+ placement, monotonic queue_rank, sidecar ready_v3 First-Fit index, and Invariant 2 primary_demand) while preserving legacy cursor_v1 Projects until Phase 4 legacy shim purge."
+status = "legacy_removed"
+summary = "Phase 3 L1 legacy_removed cutover to ranked-queue-v1 scheduling: retains ranked_queue_activation.py, peer-gated automatic legacy activation hooks in upgrade_discovery.py and upgrade_ops.py, prelaunch_recovery.py migrated-claim provenance reader, and the bounded single-host v1.4.6-controller/v1.5.0-worker wire-envelope shim until final purge in 1.6.0."
 introduced_in = "1.4.6"
-legacy_removed_in = "1.6.0"
-transition_purged_in = "1.7.0"
+legacy_removed_in = "1.5.0"
+transition_purged_in = "1.6.0"
 marker = "QQTOOLS-COMPAT-0037"
 owner = "qexp"
 verification = [
     "tests/unit/qexp/test_ranked_queue_core.py",
+    "tests/unit/qexp/test_ranked_queue_doctor_and_auto_activation.py",
+    "tests/unit/qexp/test_ranked_queue_l1_wire_shim.py",
+    "tests/unit/qexp/test_ranked_queue_runtime_purge.py",
     "tests/integration/qexp/test_ranked_queue_activation.py",
 ]
 extensions = []
 normal_level = "L1"
 recovery_level = "L1"
-source_versions = ["1.4.5"]
-target_version = "1.4.6"
-mixed_version_range = ["1.4.5-1.4.6 across machines sharing a legacy cursor_v1 Project prior to per-Project ranked-queue-v1 opt-in"]
-normal_commands = ["python -m pip install --upgrade qqtools", "qexp agent restart", "qexp admin upgrade advance --project PATH --enable-ranked-queue"]
+source_versions = ["1.4.6"]
+target_version = "1.5.0"
+mixed_version_range = ["1.4.6-1.5.0 across machines during L1 rolling upgrade (peer-gated automatic ranked-queue-v1 activation and single-host v1.4.6-controller/v1.5.0-worker wire-envelope shim)"]
+normal_commands = ["python -m pip install --upgrade qqtools", "qexp agent restart"]
 machine_status_command = "qexp status --json"
-recovery_command = "qexp admin upgrade advance"
+recovery_command = "qexp admin upgrade advance --project PATH --enable-ranked-queue"
 workload_continuity = true
 interruption_budget_seconds = 30.0
+

@@ -92,8 +92,6 @@ def _sync_task(target: TaskRecord, source: TaskRecord) -> None:
         "depends_on_task_ids",
         "ready_generation",
         "spec",
-        "placement_policy",
-        "placement_runtime",
         "placement",
         "scheduling",
         "state",

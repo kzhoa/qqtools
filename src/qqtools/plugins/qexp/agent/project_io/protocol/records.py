@@ -23,9 +23,7 @@ from ...group_service_transport import (
     validate_group_service_probe_evidence,
     validate_group_service_probe_parameters,
 )
-from ...primary_probe_transport import validate_probe_state
 from ...progress_transport import progress_context, progress_evidence, progress_projection
-from ...ready_cursor_validation import validate_ready_cursor_transition
 from ...recovery_transport import (
     legacy_capture_evidence,
     legacy_capture_parameters,
@@ -76,10 +74,9 @@ PROJECT_IO_OPERATIONS = frozenset(
         *quiescence.OPERATIONS,
         "idle_decision_guard",
         "scheduler_claim",
-        "scheduler_cursor_commit",
         "scheduler_launch_authorize",
         "scheduler_reservation_reconcile",
-        "scheduler_due_offer",
+        "scheduler_due_offer",  # QQTOOLS-COMPAT-0037: L1 v1.4.6-controller worker no-op
         "scheduler_ready_index_build",
         "maintenance_descriptor_advance",
         "maintenance_flush_event",
@@ -128,35 +125,6 @@ _REQUEST_FIELDS = frozenset(
 
 JSONScalar = str | int | float | bool | None
 
-_CANDIDATE_FIELDS = frozenset(
-    {
-        "task_id",
-        "task_revision",
-        "ready_identity",
-        "ready_generation",
-        "ready_scope",
-        "ready_revision",
-        "catalog_revision",
-        "catalog_page",
-        "partition",
-        "marker_name",
-        "home_machine",
-        "attempt_number",
-        "attempt_id",
-        "fencing_token",
-        "lane",
-        "requested_gpus",
-        "requested_cpus",
-        "admission_role",
-        "group_name",
-        "group_revision",
-        "group_dispatch_epoch",
-        "group_worker_set_epoch",
-        "worker_state_epoch",
-        "worker_scheduling_role",
-        "gpu_limit_gpus",
-    }
-)
 _OFFER_FIELDS = frozenset(
     {
         "offer_id",
@@ -188,17 +156,14 @@ _OBSERVATION_REASONS = frozenset(
         "candidate_ready",
         "no_candidate",
         "ready_index_inactive",
+        "ready_v3_dirty",
+        "no_free_capacity",
         "candidate_unresolved",
-        "dependency_not_ready",
-        "placement_rejected",
-        "admission_role_mismatch",
-        "borrow_admission_unavailable",
         "slice_exhausted",
     }
 )
 _CLAIM_REASONS = frozenset(
     {
-        "claimed",
         "attempt_logs_unverified",
         "candidate_stale",
         "task_changed",
@@ -208,6 +173,10 @@ _CLAIM_REASONS = frozenset(
         "admission_role_changed",
         "borrow_admission_unavailable",
         "offer_mismatch",
+        "scheduling_model_mismatch",
+        "gather_non_target",
+        "gather_changed",
+        "candidate_invalid",
     }
 )
 _LAUNCH_AUTHORIZATION_DENIAL_REASONS = frozenset(
@@ -600,115 +569,9 @@ def _validate_ranked_candidate(candidate: dict[str, Any]) -> dict[str, Any]:
 
 def _validate_candidate(value: object) -> dict[str, Any]:
     candidate = dict(_require_mapping(value, "scheduler candidate"))
-    if candidate.get("scheduling_model") == "ranked_queue_v1":
-        return _validate_ranked_candidate(candidate)
-    _require_exact_keys(candidate, _CANDIDATE_FIELDS, "scheduler candidate")
-    candidate["task_id"] = _require_identifier(candidate["task_id"], "candidate.task_id")
-    candidate["attempt_id"] = _require_identifier(candidate["attempt_id"], "candidate.attempt_id")
-    candidate["ready_identity"] = _require_text(candidate["ready_identity"], "candidate.ready_identity", maximum=256)
-    candidate["ready_scope"] = _require_text(candidate["ready_scope"], "candidate.ready_scope", maximum=16)
-    if candidate["ready_scope"] not in {"home", "shared"}:
-        raise ValueError("candidate.ready_scope is invalid.")
-    if candidate["lane"] not in {"gpu", "cpu"}:
-        raise ValueError("candidate.lane is invalid.")
-    if candidate["admission_role"] not in {"primary", "borrow"}:
-        raise ValueError("candidate.admission_role is invalid.")
-    for field in (
-        "task_revision",
-        "ready_generation",
-        "ready_revision",
-        "catalog_revision",
-        "attempt_number",
-        "fencing_token",
-    ):
-        candidate[field] = _require_nonnegative_int(
-            candidate[field],
-            f"candidate.{field}",
-            positive=field in {"ready_generation", "attempt_number", "fencing_token"},
-        )
-    candidate["catalog_page"] = _require_nonnegative_int(candidate["catalog_page"], "candidate.catalog_page")
-    candidate["partition"] = _require_identifier(candidate["partition"], "candidate.partition")
-    candidate["marker_name"] = _require_text(candidate["marker_name"], "candidate.marker_name", maximum=256)
-    candidate["home_machine"] = _require_identifier(candidate["home_machine"], "candidate.home_machine")
-    for field in ("requested_gpus", "requested_cpus"):
-        candidate[field] = _require_nonnegative_int(candidate[field], f"candidate.{field}")
-        if candidate[field] > 4096:
-            raise ValueError(f"candidate.{field} is too large.")
-    if (candidate["lane"] == "gpu") != (candidate["requested_cpus"] == 0):
-        raise ValueError("candidate resource counts do not match its lane.")
-    if (candidate["lane"] == "cpu") != (candidate["requested_gpus"] == 0):
-        raise ValueError("candidate resource counts do not match its lane.")
-    if candidate["group_name"] is not None:
-        candidate["group_name"] = _require_identifier(candidate["group_name"], "candidate.group_name")
-    for field in ("group_revision", "group_dispatch_epoch", "group_worker_set_epoch", "worker_state_epoch"):
-        item = candidate[field]
-        if item is not None:
-            candidate[field] = _require_nonnegative_int(item, f"candidate.{field}")
-    role = candidate["worker_scheduling_role"]
-    if role is not None and role not in {"primary", "borrow"}:
-        raise ValueError("candidate.worker_scheduling_role is invalid.")
-    limit = candidate["gpu_limit_gpus"]
-    if limit is not None:
-        candidate["gpu_limit_gpus"] = _require_nonnegative_int(limit, "candidate.gpu_limit_gpus", positive=True)
-    if candidate["attempt_id"] != f"{candidate['task_id']}-attempt-{candidate['attempt_number']}":
-        raise ValueError("candidate attempt identity is inconsistent.")
-    if candidate["ready_identity"] != f"{candidate['task_id']}.{candidate['ready_generation']}":
-        raise ValueError("candidate ready identity is inconsistent.")
-    if candidate["marker_name"] != f"{candidate['ready_identity']}.json":
-        raise ValueError("candidate ready marker name is inconsistent.")
-    if candidate["group_name"] is None and any(
-        candidate[field] is not None
-        for field in (
-            "group_revision",
-            "group_dispatch_epoch",
-            "group_worker_set_epoch",
-            "worker_state_epoch",
-            "worker_scheduling_role",
-            "gpu_limit_gpus",
-        )
-    ):
-        raise ValueError("ungrouped candidate contains Group admission evidence.")
-    if candidate["group_name"] is not None and any(
-        candidate[field] is None
-        for field in (
-            "group_revision",
-            "group_dispatch_epoch",
-            "group_worker_set_epoch",
-            "worker_state_epoch",
-            "worker_scheduling_role",
-        )
-    ):
-        raise ValueError("grouped candidate lacks Group admission evidence.")
-    if candidate["group_name"] is None and candidate["admission_role"] != "primary":
-        raise ValueError("ungrouped candidate must use primary admission.")
-    if candidate["group_name"] is not None and candidate["worker_scheduling_role"] != candidate["admission_role"]:
-        raise ValueError("candidate admission role differs from its Worker role.")
-    return candidate
-
-
-def _validate_observation_cursor(value: object, request: ProjectIORequest | None = None) -> dict[str, Any]:
-    cursor = dict(_require_mapping(value, "scheduler_observe cursor"))
-    _require_exact_keys(cursor, frozenset({"namespace", "routes"}), "scheduler_observe cursor")
-    namespace = _require_identifier(cursor["namespace"], "cursor.namespace")
-    if request is not None:
-        expected_namespace = (
-            request.parameters["cursor_namespace"]
-            if request.operation_kind == "scheduler_observe"
-            else request.parameters["cursor"]["namespace"]
-        )
-        if namespace != expected_namespace:
-            raise ValueError("scheduler cursor namespace differs from its request.")
-    routes_value = _require_mapping(cursor["routes"], "scheduler_observe cursor routes")
-    _require_exact_keys(routes_value, frozenset({"home", "shared"}), "scheduler_observe cursor routes")
-    routes: dict[str, Any] = {}
-    for scope in ("home", "shared"):
-        positions = dict(_require_mapping(routes_value[scope], f"cursor.routes.{scope}"))
-        _require_exact_keys(positions, frozenset({"observed", "next"}), f"cursor.routes.{scope}")
-        observed, next_position = validate_ready_cursor_transition(
-            positions["observed"], positions["next"], f"cursor.routes.{scope}"
-        )
-        routes[scope] = {"observed": observed, "next": next_position}
-    return {"namespace": namespace, "routes": routes}
+    if candidate.get("scheduling_model") != "ranked_queue_v1":
+        raise ValueError("scheduler candidate must declare scheduling_model='ranked_queue_v1'.")
+    return _validate_ranked_candidate(candidate)
 
 
 def _validate_offer(value: object) -> dict[str, Any]:
@@ -734,12 +597,13 @@ def _validate_offer(value: object) -> dict[str, Any]:
     offer["fencing_token"] = _require_nonnegative_int(offer["fencing_token"], "offer.fencing_token", positive=True)
     gpu_ids = offer["gpu_ids"]
     if (
-        not isinstance(gpu_ids, list)
+        not isinstance(gpu_ids, list | tuple)
         or len(gpu_ids) > 4096
         or any(type(gpu_id) is not int or gpu_id < 0 for gpu_id in gpu_ids)
         or len(set(gpu_ids)) != len(gpu_ids)
     ):
         raise ValueError("offer.gpu_ids is invalid.")
+    offer["gpu_ids"] = list(gpu_ids)
     offer["cpu_slots"] = _require_nonnegative_int(offer["cpu_slots"], "offer.cpu_slots")
     if offer["offer_id"] != offer["reservation_id"]:
         raise ValueError("offer_id must equal reservation_id in protocol version 1.")
@@ -904,9 +768,12 @@ def _request_parameters(operation_kind: str, value: object) -> dict[str, Any]:
                     frozenset({"scheduling_model", "continuation"}),
                     "ranked scheduling_readiness_publish probe_state",
                 )
-                parameters["probe_state"] = dict(raw_ps)
+                parameters["probe_state"] = _json_copy(raw_ps)
+            elif quiescence.is_initial_empty_legacy_probe_state(raw_ps):
+                # QQTOOLS-COMPAT-0037: Accept initial empty legacy probe_state from v1.4.6 controller.
+                parameters["probe_state"] = _json_copy(raw_ps)
             else:
-                parameters["probe_state"] = validate_probe_state(raw_ps)
+                raise ValueError("scheduling_readiness_publish probe_state must use ranked_queue_v1.")
         if parameters["retired_at"] is not None:
             parameters["retired_at"] = _require_timestamp(parameters["retired_at"], "retired_at")
         if parameters["recovery_reason"] not in {
@@ -1032,7 +899,7 @@ def _request_parameters(operation_kind: str, value: object) -> dict[str, Any]:
         )
         signature = parameters["binding_signature"]
         if (
-            not isinstance(signature, list)
+            not isinstance(signature, list | tuple)
             or not 1 <= len(signature) <= 16
             or any(not isinstance(item, str) or not item or len(item) > 4096 or "\x00" in item for item in signature)
         ):
@@ -1239,69 +1106,43 @@ def _request_parameters(operation_kind: str, value: object) -> dict[str, Any]:
         if not isinstance(parameters["round_id"], str) or re.fullmatch(r"[0-9a-f]{32}", parameters["round_id"]) is None:
             raise ValueError("primary emptiness verification round_id is invalid.")
         targets = parameters["targets"]
-        if type(targets) is not list or not targets or len(targets) > 256:
+        if not isinstance(targets, list | tuple) or not targets or len(targets) > 256:
             raise ValueError("primary emptiness verification targets must be a bounded non-empty list.")
         validated_targets: list[dict[str, Any]] = []
         for item in targets:
             entry = dict(_require_mapping(item, "primary emptiness verification target"))
-            if entry.get("scheduling_model") == "ranked_queue_v1":
-                _require_exact_keys(
-                    entry,
-                    frozenset(
-                        {
-                            "scheduling_model",
-                            "project_id",
-                            "shared_root",
-                            "machine_name",
-                            "index_revision",
-                            "rebuild_generation",
-                            "owners_revision",
-                            "owners_digest",
-                            "groups_digest",
-                            "activation_epoch",
-                            "activation_sequence",
-                        }
-                    ),
-                    "ranked primary emptiness verification target",
+            if entry.get("scheduling_model") != "ranked_queue_v1":
+                raise ValueError(
+                    "primary emptiness verification target must declare scheduling_model='ranked_queue_v1'."
                 )
-                entry["project_id"] = _require_identifier(entry["project_id"], "project_id")
-                if not isinstance(entry["shared_root"], str) or not entry["shared_root"]:
-                    raise ValueError("primary emptiness verification shared_root is invalid.")
-                entry["machine_name"] = _require_identifier(entry["machine_name"], "machine_name")
-                for int_field in ("index_revision", "rebuild_generation", "owners_revision"):
-                    _require_nonnegative_int(entry[int_field], int_field)
-                for digest_field in ("owners_digest", "groups_digest"):
-                    if not isinstance(entry[digest_field], str):
-                        raise ValueError(f"primary emptiness verification {digest_field} is invalid.")
-                if entry["activation_epoch"] is not None:
-                    entry["activation_epoch"] = _validate_activation_epoch(
-                        entry["activation_epoch"], "primary emptiness verification activation_epoch"
-                    )
-                if entry["activation_sequence"] is not None:
-                    _require_nonnegative_int(entry["activation_sequence"], "activation_sequence")
-                if (entry["activation_epoch"] is None) != (entry["activation_sequence"] is None):
-                    raise ValueError("primary emptiness verification activation epoch and sequence must pair.")
-                validated_targets.append(entry)
-                continue
             _require_exact_keys(
                 entry,
                 frozenset(
                     {
+                        "scheduling_model",
                         "project_id",
                         "shared_root",
                         "machine_name",
+                        "index_revision",
+                        "rebuild_generation",
+                        "owners_revision",
+                        "owners_digest",
+                        "groups_digest",
                         "activation_epoch",
                         "activation_sequence",
-                        "shared_revision",
-                        "home_revision",
                     }
                 ),
-                "primary emptiness verification target",
+                "ranked primary emptiness verification target",
             )
             entry["project_id"] = _require_identifier(entry["project_id"], "project_id")
             if not isinstance(entry["shared_root"], str) or not entry["shared_root"]:
                 raise ValueError("primary emptiness verification shared_root is invalid.")
             entry["machine_name"] = _require_identifier(entry["machine_name"], "machine_name")
+            for int_field in ("index_revision", "rebuild_generation", "owners_revision"):
+                _require_nonnegative_int(entry[int_field], int_field)
+            for digest_field in ("owners_digest", "groups_digest"):
+                if not isinstance(entry[digest_field], str):
+                    raise ValueError(f"primary emptiness verification {digest_field} is invalid.")
             if entry["activation_epoch"] is not None:
                 entry["activation_epoch"] = _validate_activation_epoch(
                     entry["activation_epoch"], "primary emptiness verification activation_epoch"
@@ -1310,8 +1151,6 @@ def _request_parameters(operation_kind: str, value: object) -> dict[str, Any]:
                 _require_nonnegative_int(entry["activation_sequence"], "activation_sequence")
             if (entry["activation_epoch"] is None) != (entry["activation_sequence"] is None):
                 raise ValueError("primary emptiness verification activation epoch and sequence must pair.")
-            _require_nonnegative_int(entry["shared_revision"], "shared_revision")
-            _require_nonnegative_int(entry["home_revision"], "home_revision")
             validated_targets.append(entry)
         parameters["targets"] = validated_targets
     elif operation_kind == "scheduler_primary_probe":
@@ -1358,12 +1197,16 @@ def _request_parameters(operation_kind: str, value: object) -> dict[str, Any]:
         parameters["group_gpu_usage"] = usage
         raw_ps = parameters["probe_state"]
         if isinstance(raw_ps, Mapping) and raw_ps.get("scheduling_model") == "ranked_queue_v1":
-            parameters["probe_state"] = dict(raw_ps)
+            parameters["probe_state"] = _json_copy(raw_ps)
+        elif quiescence.is_initial_empty_legacy_probe_state(raw_ps):
+            # QQTOOLS-COMPAT-0037: Accept initial empty legacy probe_state on slice 1 from v1.4.6 controller.
+            parameters["probe_state"] = _json_copy(raw_ps)
         elif raw_ps is not None:
-            parameters["probe_state"] = validate_probe_state(raw_ps)
+            raise ValueError("scheduler_primary_probe probe_state must use ranked_queue_v1.")
     elif operation_kind == "scheduler_observe":
-        required_obs = frozenset({"machine_name", "lane", "admission_role", "cursor_namespace"})
-        optional_obs = frozenset({"free_capacity", "group_gpu_usage", "ranked_continuation"})
+        required_obs = frozenset({"machine_name", "lane", "admission_role"})
+        # QQTOOLS-COMPAT-0037: Optional cursor_namespace accepted from v1.4.6 controller.
+        optional_obs = frozenset({"free_capacity", "group_gpu_usage", "ranked_continuation", "cursor_namespace"})
         if not required_obs.issubset(parameters) or not set(parameters).issubset(required_obs | optional_obs):
             raise ValueError("scheduler_observe parameters have missing or unknown fields.")
         parameters["machine_name"] = _require_identifier(parameters["machine_name"], "machine_name")
@@ -1371,19 +1214,16 @@ def _request_parameters(operation_kind: str, value: object) -> dict[str, Any]:
             raise ValueError("scheduler_observe lane is invalid.")
         if parameters["admission_role"] not in {"primary", "borrow"}:
             raise ValueError("scheduler_observe admission_role is invalid.")
-        parameters["cursor_namespace"] = _require_identifier(parameters["cursor_namespace"], "cursor_namespace")
+        if "cursor_namespace" in parameters and parameters["cursor_namespace"] is not None:
+            parameters["cursor_namespace"] = _require_identifier(parameters["cursor_namespace"], "cursor_namespace")
         if "free_capacity" in parameters and parameters["free_capacity"] is not None:
             parameters["free_capacity"] = _require_nonnegative_int(parameters["free_capacity"], "free_capacity")
-    elif operation_kind == "scheduler_cursor_commit":
-        _require_exact_keys(parameters, frozenset({"machine_name", "cursor"}), "scheduler_cursor_commit parameters")
-        parameters["machine_name"] = _require_identifier(parameters["machine_name"], "machine_name")
-        parameters["cursor"] = _validate_observation_cursor(parameters["cursor"])
     elif operation_kind == "scheduler_claim":
-        _require_exact_keys(
-            parameters,
-            frozenset({"machine_name", "lane", "admission_role", "candidate", "offer", "cursor"}),
-            "scheduler_claim parameters",
-        )
+        required_claim = frozenset({"machine_name", "lane", "admission_role", "candidate", "offer"})
+        # QQTOOLS-COMPAT-0037: Optional "cursor": None accepted from v1.4.6 controller.
+        optional_claim = frozenset({"cursor"})
+        if not required_claim.issubset(parameters) or not set(parameters).issubset(required_claim | optional_claim):
+            raise ValueError("scheduler_claim parameters have missing or unknown fields.")
         parameters["machine_name"] = _require_identifier(parameters["machine_name"], "machine_name")
         if parameters["lane"] not in {"gpu", "cpu"}:
             raise ValueError("scheduler_claim lane is invalid.")
@@ -1392,12 +1232,8 @@ def _request_parameters(operation_kind: str, value: object) -> dict[str, Any]:
         parameters["candidate"] = _validate_candidate(parameters["candidate"])
         parameters["offer"] = _validate_offer(parameters["offer"])
         candidate = parameters["candidate"]
-        is_ranked_candidate = candidate.get("scheduling_model") == "ranked_queue_v1"
-        if is_ranked_candidate:
-            if parameters["cursor"] is not None:
-                raise ValueError("ranked scheduler_claim must not supply a legacy cursor.")
-        else:
-            parameters["cursor"] = _validate_observation_cursor(parameters["cursor"])
+        if parameters.get("cursor") is not None:
+            raise ValueError("ranked scheduler_claim must not supply a legacy cursor.")
         offer = parameters["offer"]
         if candidate["lane"] != parameters["lane"] or candidate["admission_role"] != parameters["admission_role"]:
             raise ValueError("scheduler_claim role or lane differs from its observation.")
@@ -1417,19 +1253,6 @@ def _request_parameters(operation_kind: str, value: object) -> dict[str, Any]:
             or offer["gpu_limit_gpus"] != candidate.get("gpu_limit_gpus")
         ):
             raise ValueError("scheduler_claim offer identity differs from its observation.")
-        if not is_ranked_candidate:
-            if candidate["ready_scope"] == "home" and candidate["home_machine"] != parameters["machine_name"]:
-                raise ValueError("home-scope candidate does not match the claim machine.")
-            next_position = parameters["cursor"]["routes"][candidate["ready_scope"]]["next"]
-            observed_position = parameters["cursor"]["routes"][candidate["ready_scope"]]["observed"]
-            if next_position["revision"] <= observed_position["revision"]:
-                raise ValueError("scheduler_claim candidate cursor does not advance.")
-            if (
-                next_position["catalog_page"] != candidate["catalog_page"]
-                or next_position["partition"] != candidate["partition"]
-                or next_position["after_name"] != candidate["marker_name"]
-            ):
-                raise ValueError("scheduler_claim cursor does not name the observed candidate.")
     elif operation_kind == "scheduler_launch_authorize":
         _require_exact_keys(
             parameters,
@@ -1745,9 +1568,6 @@ class ProjectIORequest:
         )
         for key, value in normalized.items():
             object.__setattr__(self, key, value)
-        if self.operation_kind in {"scheduler_claim", "scheduler_cursor_commit"}:
-            if self.parameters["cursor"] is not None:
-                _validate_observation_cursor(self.parameters["cursor"], self)
         if self.operation_kind == "machine_snapshot_publish":
             parameters = self.parameters
             if any(
@@ -1783,7 +1603,7 @@ class ProjectIORequest:
     def from_dict(cls, value: object) -> ProjectIORequest:
         envelope = _require_envelope(value, "project_io_request", "project_io_request")
         _require_exact_keys(envelope, _REQUEST_FIELDS, "project_io_request")
-        _require_record_size({"project_io_request": dict(envelope)}, "project_io_request")
+        _require_record_size({"project_io_request": _json_copy(envelope)}, "project_io_request")
         return cls(**dict(envelope))
 
 
@@ -1829,7 +1649,7 @@ class ProjectIOProcess:
             frozenset({*_REQUEST_FIELDS, "pid", "start_time_ticks", "started_at", "state"}),
             "project_io_process",
         )
-        _require_record_size({"project_io_process": dict(envelope)}, "project_io_process")
+        _require_record_size({"project_io_process": _json_copy(envelope)}, "project_io_process")
         request = ProjectIORequest(**{key: envelope[key] for key in _REQUEST_FIELDS})
         return cls(
             request=request,
@@ -1871,10 +1691,9 @@ class ProjectIOResult:
             "project_io_idle_job_probe_failed",
             "project_io_idle_decision_guard_unavailable",
             "project_io_scheduler_claim_failed_before_commit",
-            "project_io_scheduler_cursor_commit_failed",
             "project_io_scheduler_launch_authorize_failed",
             "project_io_scheduler_reservation_reconcile_failed",
-            "project_io_scheduler_due_offer_failed",
+            "project_io_scheduler_due_offer_failed",  # QQTOOLS-COMPAT-0037
             "project_io_scheduler_ready_index_build_failed",
             "project_io_maintenance_descriptor_advance_failed",
             "project_io_maintenance_flush_event_failed",
@@ -1942,7 +1761,7 @@ class ProjectIOResult:
             _require_exact_keys(fields, frozenset(ScanYield.__dataclass_fields__), "scan_yield")
             sample = ScanYield(**fields)
         _require_exact_keys(envelope, result_keys, "project_io_result")
-        _require_record_size({"project_io_result": dict(envelope)}, "project_io_result")
+        _require_record_size({"project_io_result": _json_copy(envelope)}, "project_io_result")
         request = ProjectIORequest(**{key: envelope[key] for key in _REQUEST_FIELDS})
         return cls(
             request=request,
@@ -2054,7 +1873,7 @@ def _validate_evidence(request: ProjectIORequest, status: str, value: Mapping[st
                 raise ValueError("schema_version evidence must be a positive integer.")
             capabilities = evidence["required_capabilities"]
             if (
-                not isinstance(capabilities, list)
+                not isinstance(capabilities, list | tuple)
                 or len(capabilities) > 32
                 or any(not isinstance(item, str) or not item or len(item) > 128 for item in capabilities)
                 or len(set(capabilities)) != len(capabilities)
@@ -2102,125 +1921,83 @@ def _validate_evidence(request: ProjectIORequest, status: str, value: Mapping[st
         elif request.operation_kind in quiescence.OPERATIONS:
             quiescence.validate_evidence(evidence)
         elif request.operation_kind == "scheduler_primary_probe":
-            if evidence.get("scheduling_model") == "ranked_queue_v1":
-                allowed_ranked = frozenset(
-                    {"scheduling_model", "demand", "probe_state", "route_revisions", "emptiness_witness"}
+            if evidence.get("scheduling_model") != "ranked_queue_v1":
+                raise ValueError("scheduler_primary_probe evidence must declare scheduling_model='ranked_queue_v1'.")
+            allowed_ranked = frozenset(
+                {"scheduling_model", "demand", "probe_state", "route_revisions", "emptiness_witness"}
+            )
+            required_ranked = frozenset({"scheduling_model", "demand", "probe_state", "route_revisions"})
+            actual_keys = frozenset(evidence)
+            if not required_ranked.issubset(actual_keys) or not actual_keys.issubset(allowed_ranked):
+                raise ValueError("ranked scheduler_primary_probe evidence keys are invalid.")
+            if evidence["demand"] not in {
+                "runnable_now",
+                "waiting_for_aggregation",
+                "no_primary_demand",
+                "unresolved",
+            }:
+                raise ValueError("primary probe demand is invalid.")
+            # QQTOOLS-COMPAT-0037: L1 v1.4.6 wire-envelope shim emits route_revisions=None.
+            if evidence["route_revisions"] is not None:
+                raise ValueError("ranked primary probe route_revisions must be null.")
+            if evidence["probe_state"] is not None:
+                ps = _require_mapping(evidence["probe_state"], "primary probe_state")
+                if ps.get("scheduling_model") != "ranked_queue_v1":
+                    raise ValueError(
+                        "ranked primary probe probe_state must declare scheduling_model='ranked_queue_v1'."
+                    )
+                evidence["probe_state"] = _json_copy(ps)
+            if "emptiness_witness" in evidence:
+                if evidence["demand"] != "no_primary_demand":
+                    raise ValueError("non-absence primary probe cannot supply an emptiness_witness.")
+                witness = dict(_require_mapping(evidence["emptiness_witness"], "ranked emptiness_witness"))
+                _require_exact_keys(
+                    witness,
+                    frozenset(
+                        {
+                            "scheduling_model",
+                            "index_revision",
+                            "rebuild_generation",
+                            "owners_revision",
+                            "owners_digest",
+                            "groups_digest",
+                            "activation_epoch",
+                            "activation_sequence",
+                            "min_aggregation_needed",
+                            "min_exceeded_visible_needed",
+                            "limit_blocked_group_usage",
+                            "earliest_offer_deadline_utc",
+                        }
+                    ),
+                    "ranked emptiness_witness",
                 )
-                required_ranked = frozenset({"scheduling_model", "demand", "probe_state", "route_revisions"})
-                actual_keys = frozenset(evidence)
-                if not required_ranked.issubset(actual_keys) or not actual_keys.issubset(allowed_ranked):
-                    raise ValueError("ranked scheduler_primary_probe evidence keys are invalid.")
-                if evidence["demand"] not in {
-                    "runnable_now",
-                    "waiting_for_aggregation",
-                    "no_primary_demand",
-                    "unresolved",
-                }:
-                    raise ValueError("primary probe demand is invalid.")
-                if evidence["route_revisions"] is not None:
-                    raise ValueError("ranked primary probe route_revisions must be null.")
-                if "emptiness_witness" in evidence:
-                    if evidence["demand"] != "no_primary_demand":
-                        raise ValueError("non-absence primary probe cannot supply an emptiness_witness.")
-                    witness = dict(_require_mapping(evidence["emptiness_witness"], "ranked emptiness_witness"))
-                    _require_exact_keys(
-                        witness,
-                        frozenset(
-                            {
-                                "scheduling_model",
-                                "index_revision",
-                                "rebuild_generation",
-                                "owners_revision",
-                                "owners_digest",
-                                "groups_digest",
-                                "activation_epoch",
-                                "activation_sequence",
-                                "min_aggregation_needed",
-                                "min_exceeded_visible_needed",
-                                "limit_blocked_group_usage",
-                                "earliest_offer_deadline_utc",
-                            }
-                        ),
-                        "ranked emptiness_witness",
+                if witness["scheduling_model"] != "ranked_queue_v1":
+                    raise ValueError("ranked emptiness_witness scheduling_model is invalid.")
+                for int_field in ("index_revision", "rebuild_generation", "owners_revision"):
+                    _require_nonnegative_int(witness[int_field], f"emptiness_witness {int_field}")
+                for digest_field in ("owners_digest", "groups_digest"):
+                    if not isinstance(witness[digest_field], str):
+                        raise ValueError(f"emptiness_witness {digest_field} is invalid.")
+                if witness["activation_epoch"] is not None:
+                    witness["activation_epoch"] = _validate_activation_epoch(
+                        witness["activation_epoch"], "emptiness_witness activation_epoch"
                     )
-                    if witness["scheduling_model"] != "ranked_queue_v1":
-                        raise ValueError("ranked emptiness_witness scheduling_model is invalid.")
-                    for int_field in ("index_revision", "rebuild_generation", "owners_revision"):
-                        _require_nonnegative_int(witness[int_field], f"emptiness_witness {int_field}")
-                    for cap_field in ("min_aggregation_needed", "min_exceeded_visible_needed"):
-                        if witness[cap_field] is not None:
-                            _require_nonnegative_int(witness[cap_field], f"emptiness_witness {cap_field}")
-                    evidence["emptiness_witness"] = witness
-            else:
-                allowed_keys = frozenset({"demand", "probe_state", "route_revisions", "emptiness_witness"})
-                required_keys = frozenset({"demand", "probe_state", "route_revisions"})
-                actual_keys = frozenset(evidence)
-                if not required_keys.issubset(actual_keys) or not actual_keys.issubset(allowed_keys):
-                    raise ValueError("scheduler_primary_probe evidence keys are invalid.")
-                if evidence["demand"] not in {
-                    "runnable_now",
-                    "waiting_for_aggregation",
-                    "no_primary_demand",
-                    "unresolved",
-                }:
-                    raise ValueError("primary probe demand is invalid.")
-                state = validate_probe_state(evidence["probe_state"])
-                revisions = evidence["route_revisions"]
-                if evidence["demand"] == "no_primary_demand":
-                    revisions = dict(_require_mapping(revisions, "primary probe route_revisions"))
-                    _require_exact_keys(revisions, frozenset({"home", "shared"}), "primary probe route_revisions")
-                    for scope, revision in revisions.items():
-                        _require_nonnegative_int(revision, "primary probe route revision")
-                        if not state["routes"][scope]["is_complete"] or state["routes"][scope]["revision"] != revision:
-                            raise ValueError("primary absence proof differs from its completed baseline.")
-                elif revisions is not None:
-                    raise ValueError("non-absence primary probe result cannot supply an absence proof.")
-                if "emptiness_witness" in evidence:
-                    if evidence["demand"] != "no_primary_demand":
-                        raise ValueError("non-absence primary probe cannot supply an emptiness_witness.")
-                    witness = dict(_require_mapping(evidence["emptiness_witness"], "emptiness_witness"))
-                    _require_exact_keys(
-                        witness,
-                        frozenset(
-                            {
-                                "activation_epoch",
-                                "activation_sequence",
-                                "primary_lane_revisions",
-                                "min_aggregation_needed",
-                                "min_exceeded_visible_needed",
-                                "limit_blocked_group_usage",
-                                "earliest_offer_deadline_utc",
-                            }
-                        ),
-                        "emptiness_witness",
-                    )
-                    if witness["activation_epoch"] is not None:
-                        witness["activation_epoch"] = _validate_activation_epoch(
-                            witness["activation_epoch"], "emptiness_witness activation_epoch"
-                        )
-                    if witness["activation_sequence"] is not None:
-                        _require_nonnegative_int(
-                            witness["activation_sequence"], "emptiness_witness activation_sequence"
-                        )
-                    if (witness["activation_epoch"] is None) != (witness["activation_sequence"] is None):
-                        raise ValueError("emptiness_witness activation epoch and sequence must pair.")
-                    w_revs = dict(_require_mapping(witness["primary_lane_revisions"], "emptiness_witness revisions"))
-                    if w_revs != revisions:
-                        raise ValueError("emptiness_witness primary_lane_revisions must match route_revisions.")
-                    for cap_field in ("min_aggregation_needed", "min_exceeded_visible_needed"):
-                        if witness[cap_field] is not None:
-                            _require_nonnegative_int(witness[cap_field], f"emptiness_witness {cap_field}")
-                    w_usage = dict(_require_mapping(witness["limit_blocked_group_usage"], "limit_blocked_group_usage"))
-                    for g_name, g_used in w_usage.items():
-                        _require_identifier(g_name, "limit_blocked_group_usage group_name")
-                        _require_nonnegative_int(g_used, "limit_blocked_group_usage value")
-                    if witness["earliest_offer_deadline_utc"] is not None and not isinstance(
-                        witness["earliest_offer_deadline_utc"], str
-                    ):
-                        raise ValueError("emptiness_witness earliest_offer_deadline_utc must be a string or null.")
-                    evidence["emptiness_witness"] = witness
-                evidence["probe_state"] = state
-                evidence["route_revisions"] = revisions
+                if witness["activation_sequence"] is not None:
+                    _require_nonnegative_int(witness["activation_sequence"], "emptiness_witness activation_sequence")
+                if (witness["activation_epoch"] is None) != (witness["activation_sequence"] is None):
+                    raise ValueError("emptiness_witness activation epoch and sequence must pair.")
+                for cap_field in ("min_aggregation_needed", "min_exceeded_visible_needed"):
+                    if witness[cap_field] is not None:
+                        _require_nonnegative_int(witness[cap_field], f"emptiness_witness {cap_field}")
+                w_usage = dict(_require_mapping(witness["limit_blocked_group_usage"], "limit_blocked_group_usage"))
+                for g_name, g_used in w_usage.items():
+                    _require_identifier(g_name, "limit_blocked_group_usage group_name")
+                    _require_nonnegative_int(g_used, "limit_blocked_group_usage value")
+                witness["limit_blocked_group_usage"] = w_usage
+                # QQTOOLS-COMPAT-0037: L1 v1.4.6 wire-envelope shim emits earliest_offer_deadline_utc=None.
+                if witness["earliest_offer_deadline_utc"] is not None:
+                    raise ValueError("ranked emptiness_witness earliest_offer_deadline_utc must be null.")
+                evidence["emptiness_witness"] = witness
         elif request.operation_kind == "scheduler_verify_primary_emptiness":
             _require_exact_keys(
                 evidence,
@@ -2230,7 +2007,7 @@ def _validate_evidence(request: ProjectIORequest, status: str, value: Mapping[st
             seen_ids: set[str] = set()
             for field_name in ("verified_project_ids", "stale_project_ids"):
                 values = evidence[field_name]
-                if type(values) is not list:
+                if not isinstance(values, list | tuple):
                     raise ValueError(f"scheduler_verify_primary_emptiness {field_name} must be a list.")
                 validated_ids: list[str] = []
                 for item in values:
@@ -2241,81 +2018,52 @@ def _validate_evidence(request: ProjectIORequest, status: str, value: Mapping[st
                     validated_ids.append(validated)
                 evidence[field_name] = validated_ids
         elif request.operation_kind == "scheduler_observe":
-            if evidence.get("scheduling_model") == "ranked_queue_v1":
-                _require_exact_keys(
-                    evidence,
-                    frozenset(
-                        {
-                            "scheduling_model",
-                            "outcome",
-                            "reason",
-                            "source_revisions",
-                            "candidate",
-                            "cursor",
-                            "continuation",
-                            "witness",
-                        }
-                    ),
-                    "ranked scheduler_observe evidence",
+            if evidence.get("scheduling_model") != "ranked_queue_v1":
+                raise ValueError("scheduler_observe evidence must declare scheduling_model='ranked_queue_v1'.")
+            _require_exact_keys(
+                evidence,
+                frozenset(
+                    {
+                        "scheduling_model",
+                        "outcome",
+                        "reason",
+                        "source_revisions",
+                        "candidate",
+                        "cursor",
+                        "continuation",
+                        "witness",
+                    }
+                ),
+                "ranked scheduler_observe evidence",
+            )
+            if evidence["outcome"] not in {"candidate", "none"}:
+                raise ValueError("scheduler_observe outcome is invalid.")
+            if evidence["reason"] not in _OBSERVATION_REASONS:
+                raise ValueError("scheduler_observe reason is invalid.")
+            if evidence["cursor"] is not None:
+                raise ValueError("ranked scheduler_observe cursor must be null.")
+            revisions = dict(_require_mapping(evidence["source_revisions"], "scheduler_observe source_revisions"))
+            if not set(revisions).issubset({"ready_v3_index"}):
+                raise ValueError("scheduler_observe source_revisions has unknown fields.")
+            if "ready_v3_index" in revisions:
+                revisions["ready_v3_index"] = _require_nonnegative_int(
+                    revisions["ready_v3_index"], "source_revisions.ready_v3_index"
                 )
-                if evidence["outcome"] not in {"candidate", "none"}:
-                    raise ValueError("scheduler_observe outcome is invalid.")
-                candidate = evidence["candidate"]
-                if evidence["outcome"] == "candidate":
-                    candidate = _validate_candidate(candidate)
-                    if candidate["lane"] != request.parameters["lane"]:
-                        raise ValueError("observed candidate lane differs from the request.")
-                    if candidate["admission_role"] != request.parameters["admission_role"]:
-                        raise ValueError("observed candidate role differs from the request.")
-                    if evidence["reason"] != "candidate_ready":
-                        raise ValueError("candidate observation must use candidate_ready reason.")
-                    evidence["candidate"] = candidate
-                elif candidate is not None:
-                    raise ValueError("no-candidate observation must not contain a candidate.")
-                elif evidence["reason"] == "candidate_ready":
-                    raise ValueError("empty observation cannot use candidate_ready reason.")
-            else:
-                _require_exact_keys(
-                    evidence,
-                    frozenset({"outcome", "reason", "source_revisions", "candidate", "cursor"}),
-                    "scheduler_observe evidence",
-                )
-                if evidence["outcome"] not in {"candidate", "none"}:
-                    raise ValueError("scheduler_observe outcome is invalid.")
-                if evidence["reason"] not in _OBSERVATION_REASONS:
-                    raise ValueError("scheduler_observe reason is invalid.")
-                revisions = _validate_source_revisions(evidence["source_revisions"])
-                cursor = _validate_observation_cursor(evidence["cursor"], request)
-                candidate = evidence["candidate"]
-                if evidence["outcome"] == "candidate":
-                    candidate = _validate_candidate(candidate)
-                    if candidate["lane"] != request.parameters["lane"]:
-                        raise ValueError("observed candidate lane differs from the request.")
-                    if candidate["admission_role"] != request.parameters["admission_role"]:
-                        raise ValueError("observed candidate role differs from the request.")
-                    if candidate["task_id"] == "":
-                        raise ValueError("observed candidate task identity is invalid.")
-                    if (
-                        candidate["ready_scope"] == "home"
-                        and candidate["home_machine"] != request.parameters["machine_name"]
-                    ):
-                        raise ValueError("home-scope candidate does not match the request machine.")
-                    next_position = cursor["routes"][candidate["ready_scope"]]["next"]
-                    if (
-                        next_position["catalog_page"] != candidate["catalog_page"]
-                        or next_position["partition"] != candidate["partition"]
-                        or next_position["after_name"] != candidate["marker_name"]
-                    ):
-                        raise ValueError("observed candidate reference differs from its next cursor position.")
-                    if evidence["reason"] != "candidate_ready":
-                        raise ValueError("candidate observation must use candidate_ready reason.")
-                elif candidate is not None:
-                    raise ValueError("no-candidate observation must not contain a candidate.")
-                elif evidence["reason"] == "candidate_ready":
-                    raise ValueError("empty observation cannot use candidate_ready reason.")
-                evidence["source_revisions"] = revisions
+            evidence["source_revisions"] = revisions
+            candidate = evidence["candidate"]
+            if evidence["outcome"] == "candidate":
+                candidate = _validate_candidate(candidate)
+                if candidate["lane"] != request.parameters["lane"]:
+                    raise ValueError("observed candidate lane differs from the request.")
+                if candidate["admission_role"] != request.parameters["admission_role"]:
+                    raise ValueError("observed candidate role differs from the request.")
+                if evidence["reason"] != "candidate_ready":
+                    raise ValueError("candidate observation must use candidate_ready reason.")
                 evidence["candidate"] = candidate
-                evidence["cursor"] = cursor
+            elif candidate is not None:
+                raise ValueError("no-candidate observation must not contain a candidate.")
+            elif evidence["reason"] == "candidate_ready":
+                raise ValueError("empty observation cannot use candidate_ready reason.")
         elif request.operation_kind == "scheduler_claim":
             outcome = evidence.get("outcome")
             if outcome == "claimed":
@@ -2345,7 +2093,7 @@ def _validate_evidence(request: ProjectIORequest, status: str, value: Mapping[st
                     raise ValueError("scheduler_claim evidence does not match its request.")
                 gpu_ids = evidence["gpu_ids"]
                 if (
-                    not isinstance(gpu_ids, list)
+                    not isinstance(gpu_ids, list | tuple)
                     or any(type(gpu_id) is not int or gpu_id < 0 for gpu_id in gpu_ids)
                     or len(set(gpu_ids)) != len(gpu_ids)
                     or tuple(gpu_ids) != tuple(offer["gpu_ids"])
@@ -2359,37 +2107,12 @@ def _validate_evidence(request: ProjectIORequest, status: str, value: Mapping[st
                     frozenset({"outcome", "reason", "cursor_routes"}),
                     "scheduler_claim evidence",
                 )
-                ranked_no_claim_reasons = {
-                    "scheduling_model_mismatch",
-                    "gather_non_target",
-                    "gather_changed",
-                    "candidate_invalid",
-                }
-                if evidence["reason"] not in ((_CLAIM_REASONS - {"claimed"}) | ranked_no_claim_reasons):
+                if evidence["reason"] not in _CLAIM_REASONS:
                     raise ValueError("scheduler_claim reason is invalid.")
-                if evidence["cursor_routes"] is None:
-                    evidence["cursor_routes"] = None
-                else:
-                    cursor_routes = _require_mapping(evidence["cursor_routes"], "scheduler_claim cursor_routes")
-                    _require_exact_keys(
-                        cursor_routes,
-                        frozenset({"home", "shared"}),
-                        "scheduler_claim cursor_routes",
-                    )
-                    outcomes = {"committed", "already_applied", "stale"}
-                    if any(cursor_routes[scope] not in outcomes for scope in ("home", "shared")):
-                        raise ValueError("scheduler_claim cursor route outcome is invalid.")
-                    evidence["cursor_routes"] = {scope: cursor_routes[scope] for scope in ("home", "shared")}
+                if evidence["cursor_routes"] is not None:
+                    raise ValueError("ranked scheduler_claim cursor_routes must be null.")
             else:
                 raise ValueError("scheduler_claim outcome is invalid.")
-        elif request.operation_kind == "scheduler_cursor_commit":
-            _require_exact_keys(evidence, frozenset({"routes"}), "scheduler_cursor_commit evidence")
-            routes = _require_mapping(evidence["routes"], "scheduler_cursor_commit routes")
-            _require_exact_keys(routes, frozenset({"home", "shared"}), "scheduler_cursor_commit routes")
-            outcomes = {"committed", "already_applied", "stale"}
-            if any(routes[scope] not in outcomes for scope in ("home", "shared")):
-                raise ValueError("scheduler_cursor_commit route outcome is invalid.")
-            evidence["routes"] = {scope: routes[scope] for scope in ("home", "shared")}
         elif request.operation_kind == "scheduler_launch_authorize":
             outcome = evidence.get("outcome")
             expected_identity = dict(request.parameters["claim_identity"])
@@ -2633,7 +2356,7 @@ def _validate_evidence(request: ProjectIORequest, status: str, value: Mapping[st
                 raise ValueError("Invalid census_blocking flag.")
             if "migration" in evidence:
                 summary = evidence["migration"]
-                if not isinstance(summary, dict) or set(summary) - {"machines"} != {
+                if not isinstance(summary, Mapping) or set(summary) - {"machines"} != {
                     "name",
                     "phase",
                     "state",
@@ -2643,7 +2366,7 @@ def _validate_evidence(request: ProjectIORequest, status: str, value: Mapping[st
                 for key in ("name", "phase", "state", "blocker"):
                     _require_identifier(summary[key], key)
                 names = summary.get("machines", [])
-                if not isinstance(names, list) or len(names) > 3:
+                if not isinstance(names, list | tuple) or len(names) > 3:
                     raise ValueError("Invalid blocking machine sample.")
                 for machine in names:
                     _require_identifier(machine, "machine")
@@ -2758,15 +2481,14 @@ def _validate_evidence(request: ProjectIORequest, status: str, value: Mapping[st
             )
             if evidence["probe_state"] is not None:
                 raw_ps = evidence["probe_state"]
-                if isinstance(raw_ps, Mapping) and raw_ps.get("scheduling_model") == "ranked_queue_v1":
-                    _require_exact_keys(
-                        raw_ps,
-                        frozenset({"scheduling_model", "continuation"}),
-                        "ranked scheduling_readiness_publish probe_state",
-                    )
-                    evidence["probe_state"] = dict(raw_ps)
-                else:
-                    evidence["probe_state"] = validate_probe_state(raw_ps)
+                if not isinstance(raw_ps, Mapping) or raw_ps.get("scheduling_model") != "ranked_queue_v1":
+                    raise ValueError("scheduling_readiness_publish probe_state must use ranked_queue_v1.")
+                _require_exact_keys(
+                    raw_ps,
+                    frozenset({"scheduling_model", "continuation"}),
+                    "ranked scheduling_readiness_publish probe_state",
+                )
+                evidence["probe_state"] = _json_copy(raw_ps)
             if evidence["retired_at"] is not None:
                 evidence["retired_at"] = _require_timestamp(evidence["retired_at"], "retired_at")
         elif request.operation_kind == "authority_service":
@@ -2860,8 +2582,9 @@ def _validate_evidence(request: ProjectIORequest, status: str, value: Mapping[st
                 phase != "running" or revisions["task"] is None or revisions["attempt_digest"] is None
             ):
                 raise ValueError("current authority_service evidence requires running versioned truth.")
-            if type(evidence["local_effects"]) is not list or evidence["local_effects"]:
+            if not isinstance(evidence["local_effects"], list | tuple) or evidence["local_effects"]:
                 raise ValueError("read-only authority_service cannot return local effects.")
+            evidence["local_effects"] = []
             evidence["source_revisions"] = revisions
         elif request.operation_kind == "authority_renewal":
             _require_exact_keys(
@@ -2940,8 +2663,9 @@ def _validate_evidence(request: ProjectIORequest, status: str, value: Mapping[st
                 raise ValueError("authority_renewal non-renewed outcome cannot have a cadence.")
             if evidence["authority_granted"] is not False:
                 raise ValueError("authority_renewal evidence cannot grant reusable authority.")
-            if type(evidence["local_effects"]) is not list or evidence["local_effects"]:
+            if not isinstance(evidence["local_effects"], list | tuple) or evidence["local_effects"]:
                 raise ValueError("authority_renewal worker cannot return local effects.")
+            evidence["local_effects"] = []
             evidence["committed_revisions"] = committed
         elif request.operation_kind == "authority_orphan_recovery":
             _require_exact_keys(
@@ -3014,15 +2738,17 @@ def _validate_evidence(request: ProjectIORequest, status: str, value: Mapping[st
                 _require_timestamp(evidence["lease_expires_at"], "authority_orphan_recovery.lease_expires_at")
             signature = evidence["binding_signature"]
             if (
-                not isinstance(signature, list)
+                not isinstance(signature, list | tuple)
                 or not 1 <= len(signature) <= 16
                 or any(not isinstance(item, str) or not item or len(item) > 4096 for item in signature)
             ):
                 raise ValueError("authority_orphan_recovery evidence binding_signature is invalid.")
             if evidence["authority_granted"] is not False:
                 raise ValueError("orphan recovery cannot grant reusable authority.")
-            if type(evidence["local_effects"]) is not list or evidence["local_effects"]:
+            if not isinstance(evidence["local_effects"], list | tuple) or evidence["local_effects"]:
                 raise ValueError("orphan recovery cannot return local effects.")
+            evidence["binding_signature"] = list(signature)
+            evidence["local_effects"] = []
             evidence["source_revisions"] = source
             evidence["committed_revisions"] = committed
         elif request.operation_kind == "authority_termination_commit":
@@ -3086,8 +2812,9 @@ def _validate_evidence(request: ProjectIORequest, status: str, value: Mapping[st
                 raise ValueError("authority_termination_commit shared_commitment is invalid.")
             if evidence["authority_granted"] is not False:
                 raise ValueError("termination commit cannot grant reusable authority.")
-            if type(evidence["local_effects"]) is not list or evidence["local_effects"]:
+            if not isinstance(evidence["local_effects"], list | tuple) or evidence["local_effects"]:
                 raise ValueError("termination commit cannot return local effects.")
+            evidence["local_effects"] = []
             evidence["committed_revisions"] = committed
         elif request.operation_kind == "authority_terminal_observe":
             _require_exact_keys(
@@ -3194,8 +2921,9 @@ def _validate_evidence(request: ProjectIORequest, status: str, value: Mapping[st
                 raise ValueError("settled_terminal evidence requires settled Task and Attempt machine identity.")
             if evidence["authority_granted"] is not False:
                 raise ValueError("read-only terminal observation cannot grant authority.")
-            if type(evidence["local_effects"]) is not list or evidence["local_effects"]:
+            if not isinstance(evidence["local_effects"], list | tuple) or evidence["local_effects"]:
                 raise ValueError("read-only terminal observation cannot return local effects.")
+            evidence["local_effects"] = []
             evidence["source_revisions"] = revisions
         elif request.operation_kind == "authority_terminal_publish":
             _require_exact_keys(
@@ -3299,8 +3027,9 @@ def _validate_evidence(request: ProjectIORequest, status: str, value: Mapping[st
                     raise ValueError("lifecycle event differs from the committed terminal transition.")
             if evidence["authority_granted"] is not False:
                 raise ValueError("terminal publication cannot grant reusable authority.")
-            if type(evidence["local_effects"]) is not list or evidence["local_effects"]:
+            if not isinstance(evidence["local_effects"], list | tuple) or evidence["local_effects"]:
                 raise ValueError("terminal publication cannot return local effects.")
+            evidence["local_effects"] = []
             evidence["committed_revisions"] = committed
             evidence["lifecycle_event"] = event
         elif request.operation_kind == "authority_running_publish":
@@ -3367,8 +3096,9 @@ def _validate_evidence(request: ProjectIORequest, status: str, value: Mapping[st
                 raise ValueError("authority_running_publish transitioned_to_running must be a boolean.")
             if evidence["authority_granted"] is not False:
                 raise ValueError("running publication cannot grant reusable authority.")
-            if type(evidence["local_effects"]) is not list or evidence["local_effects"]:
+            if not isinstance(evidence["local_effects"], list | tuple) or evidence["local_effects"]:
                 raise ValueError("running publication cannot return local effects.")
+            evidence["local_effects"] = []
         else:
             raise ValueError("completed result operation is unsupported.")
     elif status == "retryable_error":
@@ -3381,24 +3111,6 @@ def _validate_evidence(request: ProjectIORequest, status: str, value: Mapping[st
     elif evidence:
         raise ValueError(f"{status} results must not carry evidence.")
     return evidence
-
-
-def _validate_source_revisions(value: object) -> dict[str, JSONScalar]:
-    revisions = _require_mapping(value, "operation source_revisions")
-    if len(revisions) > 16:
-        raise ValueError("operation source_revisions contains too many entries.")
-    normalized: dict[str, JSONScalar] = {}
-    for key, revision in revisions.items():
-        name = _require_identifier(key, "operation source_revisions key", maximum=64)
-        if revision is None or type(revision) in {int, bool}:
-            normalized[name] = revision
-        elif type(revision) is float and math.isfinite(revision):
-            normalized[name] = revision
-        elif isinstance(revision, str) and len(revision) <= 128 and "\x00" not in revision:
-            normalized[name] = revision
-        else:
-            raise ValueError("operation source_revisions values must be bounded JSON scalars.")
-    return normalized
 
 
 def _validate_activation_consumer_rejection(evidence: Mapping[str, Any]) -> None:

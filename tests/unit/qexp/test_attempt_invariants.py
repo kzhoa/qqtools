@@ -24,10 +24,11 @@ from qqtools.plugins.qexp.runtime.records import AttemptRecord, TaskRecord, Task
 
 
 def _sample_task() -> TaskRecord:
-    return TaskRecord.new(
+    return TaskRecord.new_ranked(
         task_id="task00000001",
         machine="gpu-1",
         spec=TaskSpec(command=["echo", "ok"], working_directory="/tmp", requested_gpus=1),
+        queue_rank=1,
     )
 
 

@@ -14,7 +14,9 @@ from qqtools.plugins.qexp.task_live_progress import build_live_progress_selectio
 
 
 def task(task_id="task-1", operation_id="operation-1"):
-    return TaskRecord.new(task_id=task_id, machine="g1", spec=TaskSpec(["true"], "/tmp", 1), operation_id=operation_id)
+    return TaskRecord.new_ranked(
+        task_id=task_id, machine="g1", spec=TaskSpec(["true"], "/tmp", 1), queue_rank=1, operation_id=operation_id
+    )
 
 
 def operation(tasks, enabled=None):

@@ -25,7 +25,6 @@ from .runtime.group_discovery.changes import record_task_change
 from .runtime.lease import LeasePolicy, clock_capability, decode_lease_policy
 from .runtime.locks import exclusive, machine_lock, schema_writer_lock
 from .runtime.paths import attempt_path, local_paths, machine_registration_path, shared_paths, task_path
-from .runtime.ready import commit_ready_publication, prepare_ready_transition, retire_previous_ready_generation
 from .runtime.records import AttemptRecord, TaskRecord, utc_now, validate_identifier
 from .runtime.registration_authority import registration_state
 from .runtime.resources.reservations import ReservationIdentity, release_if_matches
@@ -384,7 +383,6 @@ def _commit_expiry(
             },
         ),
     ):
-        from .runtime.project_format import is_ranked_queue_project
         from .runtime.ready_v3 import (
             apply_task_ready_v3_update,
             bucket_address_for_task,
@@ -393,44 +391,60 @@ def _commit_expiry(
             write_dirty_marker,
         )
 
-        if is_ranked_queue_project(cfg):
-            target_addr = bucket_address_for_task(task) if task.is_ranked_queue and not task.is_paused else None
-            dirty_op: str | None = None
-            over_cap_fallback = False
-            if target_addr is not None:
+        target_addr = bucket_address_for_task(task) if task.is_ranked_queue and not task.is_paused else None
+        dirty_op: str | None = None
+        over_cap_fallback = False
+        if target_addr is not None:
+            try:
+                dirty_op = validate_and_stage_dirty_mutation(
+                    cfg,
+                    task_ids=[task.task_id],
+                    old_bucket_keys=[],
+                    new_buckets=[target_addr],
+                    expected_ready_gen={task.task_id: task.ready_generation + 1},
+                )
+            except RuntimeError:
+                # Involuntary expired-claim requeue MUST still release the expired claim
+                # even if the subset cap was reached concurrently; stage and reconcile into degraded state.
+                over_cap_fallback = True
+                dirty_op = write_dirty_marker(
+                    cfg,
+                    task_ids=[task.task_id],
+                    old_bucket_keys=[],
+                    new_bucket_keys=[target_addr.bucket_key],
+                    expected_ready_gen={task.task_id: task.ready_generation + 1},
+                )
+        if attempt.phase == "claimed":
+            attempt.phase = "cancelled"
+            attempt.result["reason"] = _EXPIRY
+            attempt.timestamps["finished_at"] = utc_now()
+            atomic_replace(attempt_file, attempt.to_dict())
+        task.state.update(projection="queued", reason=_EXPIRY)
+        task.claim_control["active_claim"] = None
+        task.attempt_control["current_attempt_id"] = None
+        task.ready_generation += 1
+        task.meta["revision"] += 1
+        task.meta["updated_at"] = utc_now()
+        task_writer(cfg, task)
+        if target_addr is not None:
+            if over_cap_fallback:
+                reconcile_task_ready_v3(
+                    cfg,
+                    task,
+                    old_bucket_keys=[],
+                    op_id=dirty_op,
+                    delete_marker=True,
+                )
+            else:
                 try:
-                    dirty_op = validate_and_stage_dirty_mutation(
+                    apply_task_ready_v3_update(
                         cfg,
-                        task_ids=[task.task_id],
-                        old_bucket_keys=[],
-                        new_buckets=[target_addr],
-                        expected_ready_gen={task.task_id: task.ready_generation + 1},
+                        previous_task=None,
+                        current_task=task,
+                        op_id=dirty_op,
+                        delete_marker=True,
                     )
                 except RuntimeError:
-                    # Involuntary expired-claim requeue MUST still release the expired claim
-                    # even if the subset cap was reached concurrently; stage and reconcile into degraded state.
-                    over_cap_fallback = True
-                    dirty_op = write_dirty_marker(
-                        cfg,
-                        task_ids=[task.task_id],
-                        old_bucket_keys=[],
-                        new_bucket_keys=[target_addr.bucket_key],
-                        expected_ready_gen={task.task_id: task.ready_generation + 1},
-                    )
-            if attempt.phase == "claimed":
-                attempt.phase = "cancelled"
-                attempt.result["reason"] = _EXPIRY
-                attempt.timestamps["finished_at"] = utc_now()
-                atomic_replace(attempt_file, attempt.to_dict())
-            task.state.update(projection="queued", reason=_EXPIRY)
-            task.claim_control["active_claim"] = None
-            task.attempt_control["current_attempt_id"] = None
-            task.ready_generation += 1
-            task.meta["revision"] += 1
-            task.meta["updated_at"] = utc_now()
-            task_writer(cfg, task)
-            if target_addr is not None:
-                if over_cap_fallback:
                     reconcile_task_ready_v3(
                         cfg,
                         task,
@@ -438,38 +452,6 @@ def _commit_expiry(
                         op_id=dirty_op,
                         delete_marker=True,
                     )
-                else:
-                    try:
-                        apply_task_ready_v3_update(
-                            cfg,
-                            previous_task=None,
-                            current_task=task,
-                            op_id=dirty_op,
-                            delete_marker=True,
-                        )
-                    except RuntimeError:
-                        reconcile_task_ready_v3(
-                            cfg,
-                            task,
-                            old_bucket_keys=[],
-                            op_id=dirty_op,
-                            delete_marker=True,
-                        )
-            return True
-        if attempt.phase == "claimed":
-            attempt.phase = "cancelled"
-            attempt.result["reason"] = _EXPIRY
-            attempt.timestamps["finished_at"] = utc_now()
-            atomic_replace(attempt_file, attempt.to_dict())
-        task.state.update(projection="queued", reason=_EXPIRY)
-        old_generation, _ = prepare_ready_transition(cfg, task, "prelaunch_expiry")
-        task.claim_control["active_claim"] = None
-        task.attempt_control["current_attempt_id"] = None
-        task.meta["revision"] += 1
-        task.meta["updated_at"] = utc_now()
-        task_writer(cfg, task)
-        commit_ready_publication(cfg, task)
-        retire_previous_ready_generation(cfg, old_generation, task)
         return True
 
 
@@ -500,6 +482,7 @@ def _release_expired(
     result.update(reason="cleanup_pending", machine_outcome="cleanup_pending")
 
 
+# QQTOOLS-COMPAT-0037: Pre-activation migrated-claim provenance reader for L1 rolling upgrades.
 def _is_verified_migrated_claim(cfg: RootConfig, task_id: str, claim: Mapping[str, Any], read: _RecordReader) -> bool:
     """Return True iff *claim* matches verified pre-activation claim provenance (P0-6 / S2).
 
@@ -671,32 +654,22 @@ def _evaluate(
             )
         ):
             # Finish a crash between the Task truth write and ready publication.
-            from .runtime.project_format import is_ranked_queue_project
+            from .runtime.group_discovery.changes import _reconcile_settled_ready_publication
 
-            if not is_ranked_queue_project(cfg):
-                with fenced_mutations(cfg.shared_root, before_mutation):
-                    commit_ready_publication(cfg, task)
-            else:
-                from .runtime.group_discovery.changes import _reconcile_settled_ready_publication
-
-                with fenced_mutations(cfg.shared_root, before_mutation):
-                    _reconcile_settled_ready_publication(cfg, task)
+            with fenced_mutations(cfg.shared_root, before_mutation):
+                _reconcile_settled_ready_publication(cfg, task)
         result["actionable"] = not apply
         return apply
     if state != "active":
         result["reason"] = "reservation_identity_changed" if state != "absent" else "reservation_missing"
         return False
-    # Prelaunch claims created before ranked-queue-v1 activation retain verified
+    # QQTOOLS-COMPAT-0037: Prelaunch claims created before ranked-queue-v1 activation retain verified
     # pre-activation queue_origin ("home" / "shared") ONLY when proven by activation journal provenance (S2).
-    if task.is_ranked_queue:
-        origin = claim.get("queue_origin")
-        origin_matches = origin == "ranked_v3" or (
-            origin in {"home", "shared"} and _is_verified_migrated_claim(cfg, task.task_id, claim, read)
-        )
-    else:
-        expected_origin = task.placement_runtime.get("queue_scope")
-        allowed_origins = {"home", "shared"}
-        origin_matches = expected_origin == claim.get("queue_origin") and claim.get("queue_origin") in allowed_origins
+    origin = claim.get("queue_origin")
+    origin_matches = task.is_ranked_queue and (
+        origin == "ranked_v3"
+        or (origin in {"home", "shared"} and _is_verified_migrated_claim(cfg, task.task_id, claim, read))
+    )
     if (
         claim.get("launch_state") != "claimed"
         or (attempt.phase != "claimed" and not (is_cancelled and archive is not None))

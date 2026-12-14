@@ -34,7 +34,7 @@ def test_init_writes_current_schema_layout(tmp_path: Path):
     assert "hostname" not in load_machine_record(cfg)["machine"]
 
 
-@pytest.mark.parametrize(("version", "message"), [("4.1", "Unsupported qexp schema"), (5, r"1\.3\.35")])
+@pytest.mark.parametrize(("version", "message"), [("4.1", "Unsupported qexp schema"), (5, "expected schema 7")])
 def test_init_rejects_unsupported_schema_before_writing(tmp_path: Path, version, message):
     root = tmp_path / ".qexp"
     schema = root / "schema" / "version.json"
@@ -48,32 +48,13 @@ def test_init_rejects_unsupported_schema_before_writing(tmp_path: Path, version,
     assert not (root / "locks").exists()
 
 
-@pytest.mark.parametrize("version", [5, 6, 8])
-def test_project_open_rejects_wrong_version_without_writes(tmp_path, version):
-    cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
-    path = cfg.shared_root / "schema/version.json"
-    schema = read_json(path)
-    schema["schema"]["version"] = version
-    atomic_replace(path, schema)
-
-    def snapshot():
-        return {p: p.read_bytes() for p in cfg.shared_root.rglob("*") if p.is_file()}
-
-    before = snapshot()
-    with pytest.raises(RuntimeError, match="expected schema 7"):
-        validate_root_contract(cfg)
-    assert snapshot() == before
-
-
 @pytest.mark.parametrize("after_schema", [False, True])
 def test_interrupted_project_init_resumes_only_its_own_empty_root(tmp_path, monkeypatch, after_schema):
     from qqtools.plugins.qexp import layout
-    from qqtools.plugins.qexp.runtime.ready import group_members
+    from qqtools.plugins.qexp.runtime import ready_v3
 
     root = tmp_path / ".qexp"
-    owner, name = (
-        (group_members, "initialize_group_ready_members") if after_schema else (layout, "ensure_shared_layout")
-    )
+    owner, name = (ready_v3, "ensure_ready_v3_initialized") if after_schema else (layout, "ensure_shared_layout")
     original = getattr(owner, name)
 
     def interrupt(*args, **kwargs):

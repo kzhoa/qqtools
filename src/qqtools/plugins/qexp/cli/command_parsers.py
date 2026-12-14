@@ -471,12 +471,12 @@ def _add_run_parser(commands: argparse._SubParsersAction) -> None:
         action="append",
         default=None,
         metavar="MACHINE",
-        help="Restrict Task placement eligibility to MACHINE (repeatable; ranked-queue-v1).",
+        help="Restrict Task placement eligibility to MACHINE (repeatable).",
     )
     run_basic.add_argument(
         "--front",
         action="store_true",
-        help="Place submitted Task(s) at the front of the Project logical queue (ranked-queue-v1).",
+        help="Place submitted Task(s) at the front of the Project logical queue.",
     )
     run_basic.add_argument("--gpus", type=int, default=None, help="Number of GPUs requested per Task.")
     run_basic.add_argument("--cpus", type=int, default=None, help="Number of CPU slots requested.")
@@ -492,20 +492,6 @@ def _add_run_parser(commands: argparse._SubParsersAction) -> None:
     run_basic.add_argument("--dry-run", action="store_true", help="Validate and preview submission without writing.")
     run_basic.add_argument("-q", "--quiet", action="store_true", help="Print only committed Task ID(s) to stdout.")
     run_advanced = run_parser.add_argument_group("Advanced Options")
-    run_advanced.add_argument("--home-machine", default=None, help="Target home machine name for scheduling.")
-    run_advanced.add_argument(
-        "--sharing",
-        choices=("private", "spillover"),
-        default=None,
-        help="Placement sharing mode (private or spillover).",
-    )
-    run_advanced.add_argument(
-        "--offer-after",
-        dest="offer_after_seconds",
-        type=_duration_seconds,
-        default=None,
-        help="Delay before offering spillover work.",
-    )
     run_advanced.add_argument("--idempotency-key", metavar="KEY", help="Client key to deduplicate retried submissions.")
     run_advanced.add_argument("--no-activate", action="store_true", help="Submit without activating the local agent.")
     run_advanced.add_argument(
@@ -594,6 +580,19 @@ def _add_clone_parser(commands: argparse._SubParsersAction) -> None:
         "--no-group", action="store_true", help="Detach the cloned Task from the source Task's Group."
     )
     clone_basic.add_argument("--workers", default=None, help="Group Worker Set (<m1,m2> or @all).")
+    clone_basic.add_argument(
+        "--worker",
+        dest="placement_workers",
+        action="append",
+        default=None,
+        metavar="MACHINE",
+        help="Restrict cloned Task placement eligibility to MACHINE (repeatable).",
+    )
+    clone_basic.add_argument(
+        "--front",
+        action="store_true",
+        help="Place the cloned Task at the front of the Project logical queue.",
+    )
     clone_basic.add_argument("--gpus", type=int, default=None, help="Number of GPUs requested for the cloned Task.")
     clone_basic.add_argument("--cpus", type=int, default=None, help="Number of CPU slots requested.")
     clone_basic.add_argument("--cpu", action="store_true", help="Run on the CPU lane with 1 CPU slot and 0 GPUs.")
@@ -609,20 +608,6 @@ def _add_clone_parser(commands: argparse._SubParsersAction) -> None:
     clone_basic.add_argument("-q", "--quiet", action="store_true", help="Print only committed Task ID to stdout.")
 
     clone_advanced = clone_parser.add_argument_group("Advanced Options")
-    clone_advanced.add_argument("--home-machine", default=None, help="Target home machine name for scheduling.")
-    clone_advanced.add_argument(
-        "--sharing",
-        choices=("private", "spillover"),
-        default=None,
-        help="Placement sharing mode (private or spillover).",
-    )
-    clone_advanced.add_argument(
-        "--offer-after",
-        dest="offer_after_seconds",
-        type=_duration_seconds,
-        default=None,
-        help="Delay before offering spillover work.",
-    )
     clone_advanced.add_argument(
         "--idempotency-key", metavar="KEY", help="Client key to deduplicate retried submissions."
     )
@@ -1070,57 +1055,10 @@ def _add__complete_parser(commands: argparse._SubParsersAction) -> None:
 
 
 def _add_task_parser(commands: argparse._SubParsersAction) -> None:
-    task = commands.add_parser("task", help="List Tasks and manage dependencies or spillover availability.")
+    task = commands.add_parser(
+        "task", help="List Tasks and manage queue order, placement, pause state, or dependencies."
+    )
     task_sub = task.add_subparsers(dest="task_action", required=True)
-    availability = task_sub.add_parser("availability", help="Atomically update Task spillover availability settings.")
-    availability_sub = availability.add_subparsers(dest="availability_action", required=True)
-    availability_set = availability_sub.add_parser(
-        "set",
-        help="Atomically mutate sharing mode, offer delay, and fallback machines.",
-    )
-    availability_set.add_argument("task_id", help="Task identifier to update.")
-    availability_set.add_argument(
-        "--sharing",
-        choices=("private", "spillover"),
-        default=None,
-        help="Target sharing mode (private or spillover).",
-    )
-    availability_offer = availability_set.add_mutually_exclusive_group()
-    availability_offer.add_argument(
-        "--offer-after",
-        default=None,
-        help="Delay before offering spillover work (e.g. 10m, 30s, 2h, 1d).",
-    )
-    availability_offer.add_argument(
-        "--offer-now",
-        action="store_true",
-        help="Offer eligible spillover work immediately.",
-    )
-    availability_fallback = availability_set.add_mutually_exclusive_group()
-    availability_fallback.add_argument(
-        "--fallback-machines",
-        action="append",
-        default=None,
-        help="Allowed helper machine name(s), comma-separated or repeated.",
-    )
-    availability_fallback.add_argument(
-        "--fallback-group",
-        action="store_true",
-        help="Allow any active worker in the Task's Group as a fallback machine.",
-    )
-    availability_set.add_argument(
-        "--no-activate",
-        action="store_true",
-        help="Commit availability changes without activating the local agent.",
-    )
-    _add_output_format(availability_set)
-    bind_command(
-        availability_set,
-        handler="task_availability_set",
-        context=ContextKind.PROJECT_WRITE,
-        modes=OutputMode.FINITE,
-        output_kinds=OutputKind.AVAILABILITY,
-    )
     task_move = task_sub.add_parser(
         "move",
         help="Move unclaimed queued Tasks to the front or back of the logical queue.",
@@ -1219,7 +1157,7 @@ def _add_task_parser(commands: argparse._SubParsersAction) -> None:
             "  qexp task list --group GROUP --view overall\n\n"
             "Views (human output only):\n"
             "  progress  daily progress, activity, report age, and location\n"
-            "  placement requested resources and current allocation\n"
+            "  placement requested resources, placement target, queue rank, pause state, and allocation\n"
             "  overall   declared overall counters without activity fallback\n"
             "  default   existing dynamic Task table\n\n"
             "Fields are ordered by the comma-separated --fields value; task is automatically inserted first.\n\n"
@@ -1232,8 +1170,9 @@ def _add_task_parser(commands: argparse._SubParsersAction) -> None:
             "Fields — placement:\n"
             "  requested-gpus   requested GPU count\n"
             "  group            Group name\n"
-            "  home             home machine\n"
-            "  queue            queue scope\n"
+            "  placement        Task placement target (group or machines)\n"
+            "  queue-rank       monotonic queue rank\n"
+            "  paused           whether queued dispatch is paused\n"
             "  claimed-machine  active claim machine\n"
             "  location         selected current Attempt allocation\n"
             "Fields — progress:\n"
@@ -1954,34 +1893,6 @@ def _add_admin_parser(commands: argparse._SubParsersAction) -> None:
         context=ContextKind.PROJECT_READ,
         modes=OutputMode.FINITE,
         output_kinds={OutputKind.TASK_ATTEMPTS, OutputKind.TASK_ATTEMPT_SHOW},
-    )
-    admin_migrate = admin_sub.add_parser(
-        "migrate",
-        help="Run or dry-run the 1.3.35-to-1.4.0 offline Project migration.",
-        description=(
-            "Inspect or apply the single-Project offline 1.3.35-to-1.4.0 format cutover. "
-            "Accepts schema-6 and interrupted migration-fenced Projects directly without format-7 admission."
-        ),
-    )
-    admin_migrate.add_argument("path", metavar="PATH", help="Target Project directory or its .qexp control directory.")
-    admin_migrate.add_argument("--dry-run", action="store_true", help="Inspect readiness and blockers without writing.")
-    admin_migrate.add_argument(
-        "--exclusive-storage",
-        action="store_true",
-        help="Attest that storage permits only this migrator to write the Project until completion.",
-    )
-    admin_migrate.add_argument(
-        "--machines-drained",
-        action="store_true",
-        help="Attest that every bound machine is disabled/unregistered and drained for this Project.",
-    )
-    _add_output_format(admin_migrate)
-    bind_command(
-        admin_migrate,
-        handler="admin_migrate",
-        context=ContextKind.NONE,
-        modes=OutputMode.FINITE,
-        output_kinds=OutputKind.OFFLINE_MIGRATION,
     )
     admin_upgrade = admin_sub.add_parser("upgrade", help="Inspect or advance machine-global Project upgrades.")
     admin_upgrade_sub = admin_upgrade.add_subparsers(dest="admin_upgrade_action", required=True)

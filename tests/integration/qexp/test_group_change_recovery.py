@@ -11,13 +11,26 @@ from qqtools.plugins.qexp.runtime.authority_lock import authority_locks
 from qqtools.plugins.qexp.runtime.group_discovery.changes import record_task_change, settle_task_change
 from qqtools.plugins.qexp.runtime.group_discovery.rechecks import GroupRechecks
 from qqtools.plugins.qexp.runtime.locks import task_lock
-from qqtools.plugins.qexp.runtime.ready.routes import reference_for_generation
+from qqtools.plugins.qexp.runtime.ready_v3 import bucket_address_for_task, verify_ranked_bucket_membership
 from qqtools.plugins.qexp.runtime.tasks import load_task
 from qqtools.plugins.qexp.scheduling.offline_authority import fail_attempt
 from tests.helpers.qexp.scheduling import authorize_launch, claim_task
 from tests.helpers.qexp_discovery import isolated_group
 
 pytestmark = pytest.mark.integration
+
+
+def _has_ranked_ready_entry(cfg, task, ready_gen: int | None = None) -> bool:
+    gen = task.ready_generation if ready_gen is None else ready_gen
+    if task.queue_rank is None:
+        return False
+    return verify_ranked_bucket_membership(
+        cfg,
+        bucket_address_for_task(task).bucket_key,
+        task_id=task.task_id,
+        queue_rank=int(task.queue_rank),
+        ready_gen=int(gen),
+    )
 
 
 def failed_task(tmp_path):
@@ -76,11 +89,12 @@ def test_fenced_terminal_replay_does_not_append_group_rechecks(tmp_path):
 
 
 def interrupted_retry(cfg, task_id, cut):
-    target = "prepare_ready_transition" if cut == "before_task" else "save_task"
+    target = "allocate_back" if cut == "before_task" else "save_task"
     original = getattr(task_commands, target)
 
     def crash(*args, **kwargs):
-        original(*args, **kwargs)
+        if cut == "after_task":
+            original(*args, **kwargs)
         os._exit(73)
 
     setattr(task_commands, target, crash)
@@ -115,12 +129,12 @@ def test_retry_owner_settles_after_real_process_death(tmp_path, cut):
     if cut == "before_task":
         assert resolved["state"] == "aborted"
         assert current.to_dict() == before.to_dict()
-        assert reference_for_generation(cfg, before.task_id, before.ready_generation + 1) is None
+        assert not _has_ranked_ready_entry(cfg, before, before.ready_generation + 1)
     else:
         assert resolved["state"] == "committed"
         assert current.state["projection"] == "queued"
         assert current.ready_generation == before.ready_generation + 1
-        assert reference_for_generation(cfg, before.task_id, current.ready_generation) is not None
+        assert _has_ranked_ready_entry(cfg, current, current.ready_generation)
     # An abandoned ticket is never reused by a later independently authorized attempt.
     if cut == "before_task":
         task_commands.retry(cfg, before.task_id)
@@ -216,11 +230,11 @@ def test_retry_uncertain_task_commit_retains_ready_generation_for_settlement(tmp
             task_commands.retry(cfg, before.task_id)
     current = load_task(cfg, before.task_id)
     assert current.state["projection"] == "queued"
-    assert reference_for_generation(cfg, before.task_id, current.ready_generation) is not None
     event = journal.read(journal.snapshot(), 1)
     with authority_locks(cfg, current):
         settled, _ = settle_task_change(cfg, event)
     assert settled
+    assert _has_ranked_ready_entry(cfg, current, current.ready_generation)
     assert journal.read(journal.snapshot(), 1)["state"] == "committed"
 
 
@@ -373,8 +387,9 @@ def test_retired_retry_settles_when_its_marker_was_already_consumed(tmp_path, mo
     assert attempt is not None
     assert authorize_launch(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token)
     assert fail_attempt(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token, "failure")
+    retried_snapshot = load_task(cfg, task.task_id)
     clean(cfg, task_id=task.task_id)
-    assert reference_for_generation(cfg, task.task_id, event["evidence"]["details"]["reserved_generation"]) is None
+    assert not _has_ranked_ready_entry(cfg, retried_snapshot, event["evidence"]["details"]["reserved_generation"])
     with task_lock(cfg.shared_root, task.task_id):
         assert settle_task_change(cfg, event) == (True, [])
     assert journal.read(journal.snapshot(), 1)["state"] == "committed"
@@ -387,11 +402,11 @@ def test_retry_abort_accepts_marker_already_removed_by_failed_call(tmp_path, mon
         raise OSError("before ready publication")
 
     with monkeypatch.context() as patch:
-        patch.setattr(task_commands, "prepare_ready_transition", interrupt)
+        patch.setattr(task_commands, "allocate_back", interrupt)
         with pytest.raises(OSError, match="before ready publication"):
             task_commands.retry(cfg, task.task_id)
     event = journal.read(journal.snapshot(), 1)
-    assert reference_for_generation(cfg, task.task_id, event["evidence"]["details"]["reserved_generation"]) is None
+    assert not _has_ranked_ready_entry(cfg, task, event["evidence"]["details"]["reserved_generation"])
     with authority_locks(cfg, task):
         assert settle_task_change(cfg, event) == (True, [])
     assert journal.read(journal.snapshot(), 1)["state"] == "aborted"

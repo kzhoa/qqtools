@@ -89,11 +89,6 @@ def _detailed_help(parser: argparse.ArgumentParser, spec: CommandSpec) -> str:
             "Use the original MachineRuntime administrator account on the affected host with access to the local "
             "binding and shared registration. Rebind requires explicit authorization."
         )
-    elif spec.handler == "admin_migrate":
-        scope = "One explicitly specified offline Project (schema 6 or interrupted cutover)."
-        prerequisite = (
-            "Complete the 1.3.35 bridge, drain all bound machines, and enforce exclusive storage write access."
-        )
     elif spec.handler == "admin_check":
         scope = "Selected MachineRuntime identity with --identity, or one explicit Project for metadata checks."
         prerequisite = (
@@ -140,8 +135,6 @@ def _detailed_help(parser: argparse.ArgumentParser, spec: CommandSpec) -> str:
         activation = (
             "Precheck is offline. After enable confirmation, follow the returned agent commands for this runtime."
         )
-    elif spec.handler == "task_availability_set":
-        activation = "Activates the local agent after commit unless --no-activate is passed."
     elif spec.handler == "porcelain_retry":
         activation = "May activate the local machine agent when retries are accepted."
     elif spec.handler == "porcelain_up":
@@ -240,14 +233,12 @@ def _detailed_help(parser: argparse.ArgumentParser, spec: CommandSpec) -> str:
         "porcelain_notify_disable": "qexp notify disable",
         "task_attempts": "qexp admin attempts TASK_ID",
         "task_log_read": "qexp admin log TASK_ID",
-        "task_availability_set": "qexp task availability set TASK_ID --sharing spillover",
         "agent_config_set": "qexp agent config set --agent-mode daemon",
         "group_worker_set": "qexp group worker set GROUP_NAME WORKER_MACHINE --role primary",
         "config_show": "qexp project config show",
         "config_set": "qexp project config set progress --interval 30 --project PATH",
         "config_reset": "qexp project config reset progress",
         "admin_check": "qexp admin check --identity",
-        "admin_migrate": "qexp admin migrate PATH --dry-run",
         "admin_operation_show": "qexp admin operation REFERENCE",
         "admin_ready_inspect": "qexp admin ready",
     }

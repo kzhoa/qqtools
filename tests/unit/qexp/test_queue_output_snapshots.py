@@ -80,15 +80,16 @@ def _sample_payload(*, shared_divergent: bool = False, wide_host: bool = False) 
             "lane": "gpu",
             "requested_gpus": 8 if wide_host else 4,
             "requested_cpus": 0,
-            "queue_scope": "home",
+            "queue_rank": 1,
+            "paused": False,
+            "placement": {"mode": "machines", "machines": ["g1"]},
             "admission_role": "primary",
             "shared": False,
-            "wrapped": False,
             "eligible_machines": ["g1"],
             "selection_scope": "project",
             "fit": "needs_more_gpus",
             "admission": "unverified",
-            "reason": "hol_waiting_gpus",
+            "reason": "waiting_gpus",
             "blocked_by_task_id": None,
         },
         {
@@ -98,16 +99,17 @@ def _sample_payload(*, shared_divergent: bool = False, wide_host: bool = False) 
             "lane": "gpu",
             "requested_gpus": 2,
             "requested_cpus": 0,
-            "queue_scope": "home",
+            "queue_rank": 2,
+            "paused": False,
+            "placement": {"mode": "machines", "machines": ["g1"]},
             "admission_role": "primary",
             "shared": False,
-            "wrapped": False,
             "eligible_machines": ["g1"],
             "selection_scope": "project",
             "fit": "fits",
             "admission": "unverified",
-            "reason": "blocked_behind_hol",
-            "blocked_by_task_id": "wt70v0tg7w1c",
+            "reason": "first_observed_candidate",
+            "blocked_by_task_id": None,
         },
         {
             "task_id": "sp45ab67cd89",
@@ -116,15 +118,16 @@ def _sample_payload(*, shared_divergent: bool = False, wide_host: bool = False) 
             "lane": "gpu",
             "requested_gpus": 2,
             "requested_cpus": 0,
-            "queue_scope": "shared",
+            "queue_rank": 3,
+            "paused": False,
+            "placement": {"mode": "group", "machines": []},
             "admission_role": "primary",
             "shared": True,
-            "wrapped": False,
             "eligible_machines": ["g1", "g2"],
             "selection_scope": "project",
             "fit": "fits",
             "admission": "unverified",
-            "reason": "first_observed_candidate",
+            "reason": "queued",
             "blocked_by_task_id": None,
         },
         {
@@ -134,15 +137,16 @@ def _sample_payload(*, shared_divergent: bool = False, wide_host: bool = False) 
             "lane": "gpu",
             "requested_gpus": 2,
             "requested_cpus": 0,
-            "queue_scope": "shared",
+            "queue_rank": 4,
+            "paused": False,
+            "placement": {"mode": "group", "machines": []},
             "admission_role": "primary",
             "shared": True,
-            "wrapped": False,
             "eligible_machines": ["g1", "g2"],
             "selection_scope": "project",
             "fit": "fits",
             "admission": "unverified",
-            "reason": "first_observed_candidate",
+            "reason": "queued",
             "blocked_by_task_id": None,
         },
     ]
@@ -155,15 +159,16 @@ def _sample_payload(*, shared_divergent: bool = False, wide_host: bool = False) 
             "lane": "gpu",
             "requested_gpus": 2,
             "requested_cpus": 0,
-            "queue_scope": "shared",
+            "queue_rank": 4 if shared_divergent else 3,
+            "paused": False,
+            "placement": {"mode": "group", "machines": []},
             "admission_role": "primary",
             "shared": True,
-            "wrapped": False,
             "eligible_machines": ["g1", "g2"],
             "selection_scope": "project",
             "fit": "fits",
             "admission": "unverified",
-            "reason": "first_observed_candidate",
+            "reason": "queued",
             "blocked_by_task_id": None,
         },
         {
@@ -173,23 +178,24 @@ def _sample_payload(*, shared_divergent: bool = False, wide_host: bool = False) 
             "lane": "gpu",
             "requested_gpus": 2,
             "requested_cpus": 0,
-            "queue_scope": "shared",
+            "queue_rank": 3 if shared_divergent else 4,
+            "paused": False,
+            "placement": {"mode": "group", "machines": []},
             "admission_role": "primary",
             "shared": True,
-            "wrapped": False,
             "eligible_machines": ["g1", "g2"],
             "selection_scope": "project",
             "fit": "fits",
             "admission": "unverified",
-            "reason": "first_observed_candidate",
+            "reason": "queued",
             "blocked_by_task_id": None,
         },
     ]
 
     return {
         "schema_version": 1,
-        "scheduling_model": "cursor_v1",
-        "active_features": [],
+        "scheduling_model": "ranked_queue_v1",
+        "active_features": ["ranked-queue-v1"],
         "project": {"path": "/shared/research", "project_id": "proj1234567890ab", "source": "cwd"},
         "observed_at": "2026-12-13T01:45:00Z",
         "filters": {"worker": None, "group": None},
@@ -231,16 +237,14 @@ def _sample_payload(*, shared_divergent: bool = False, wide_host: bool = False) 
                 "external_vram": None,
                 "cpu_lane": {"observable": True, "capacity_slots": 8, "reserved_slots": 2},
                 "idle_job": {"observable": True, "state": "running", "training_admission_impact": "may_block"},
-                "cursors": {
-                    "primary_gpu_home": {"catalog_page": 0, "partition": "0001", "after_name": None, "fallback": False}
-                },
+                "matched_buckets": [{"bucket_key": "group.overnight/pool.gpu.2", "revision": 1, "entry_count": 2}],
                 "observed_candidates": {
                     "gpu": {
-                        "task_id": "wt70v0tg7w1c",
+                        "task_id": "ab12cd34ef56",
                         "selection_scope": "project",
-                        "fit": "needs_more_gpus",
+                        "fit": "fits",
                         "admission": "unverified",
-                        "reason": "hol_waiting_gpus",
+                        "reason": "first_observed_candidate",
                     },
                     "cpu": None,
                 },
@@ -429,8 +433,8 @@ def test_120col_8gpu_host_uses_two_line_sub_layout() -> None:
     g1_line = next(line for line in lines if line.startswith("g1"))
     assert "4/8 reserved" in g1_line
     assert "wt70v0tg7w1c" not in g1_line  # waiting tasks go on sub-lines for >4 GPU hosts
-    assert any("wt70v0tg7w1c" in line and "◀═" in line for line in lines)
-    assert any("ab12cd34ef56" in line and "behind wt70v0tg7w1c" in line for line in lines)
+    assert any("wt70v0tg7w1c" in line and "◀═" in line and "needs 8 GPUs · 4 unreserved" in line for line in lines)
+    assert any("ab12cd34ef56" in line and "#2 · g1 · ready · first observed candidate" in line for line in lines)
 
 
 def test_80col_and_60col_never_truncate_copyable_task_ids() -> None:
@@ -542,22 +546,21 @@ def test_details_json_byte_identical_while_human_details_adds_evidence() -> None
         CliOutput(OutputKind.QUEUE, payload, {"terminal_width": 120, "color": False, "details": True}),
         "human",
     )
-    assert "cursors:" in human_details
+    assert "ready_v3: group.overnight/pool.gpu.2(r1,2)" in human_details
     assert "Observation budget:" in human_details
 
 
-def test_blocked_behind_hol_displays_blocker_scope_and_redirected_stdout_uses_ascii(monkeypatch) -> None:
-    """Regression (#9/#10 Finding 4/6): shared task behind home HoL prints 'on home route'; non-TTY defaults to ASCII."""
+def test_paused_candidate_displays_rank_placement_and_redirected_stdout_uses_ascii(monkeypatch) -> None:
+    """Paused candidate displays rank, placement tag, and 'task paused'; non-TTY defaults to ASCII."""
     payload = _sample_payload(shared_divergent=True)
-    payload["machines"][0]["waiting_candidates"][2]["reason"] = "blocked_behind_hol"
-    payload["machines"][0]["waiting_candidates"][2]["blocked_by_task_id"] = "wt70v0tg7w1c"
-    payload["machines"][0]["waiting_candidates"][2]["blocked_by_scope"] = "home"
+    payload["machines"][0]["waiting_candidates"][2]["paused"] = True
+    payload["machines"][0]["waiting_candidates"][2]["reason"] = "task_paused"
 
     rendered_unicode = render(
         CliOutput(OutputKind.QUEUE, payload, {"terminal_width": 120, "color": False, "ascii": False}),
         "human",
     )
-    assert "behind wt70v0tg7w1c on home route" in rendered_unicode
+    assert "#3 · group · task paused" in rendered_unicode
 
     # Without explicit `ascii` override and with non-TTY stdout, renderer degrades to plain ASCII.
     monkeypatch.setattr("sys.stdout.isatty", lambda: False)

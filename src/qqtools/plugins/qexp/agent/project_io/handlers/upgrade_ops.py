@@ -90,34 +90,84 @@ def _upgrade_service(
     fence: MutationFence,
 ) -> dict[str, Any]:
     """Use the shared upgrade journal as the sole recovery authority."""
+    from ....layout import pending_initialization
     from ....migration_inspection import RECORD_ERRORS
     from ....project_drain import DRAIN_DIAGNOSTIC, cleanup_pass
-    from ....runtime.project_format import UnsupportedFormatError, is_ranked_queue_activating
+    from ....runtime.project_format import (
+        UnsupportedFormatError,
+        read_project_schema,
+        schema_version_path,
+        validate_project_schema_for_activation,
+    )
     from ....runtime.upgrade.framework import (
         DeterministicUpgradeError,
         UpgradeCoordinator,
         pending_upgrade_requires_completion,
         upgrade_blocks_idle_census,
     )
-    from ....runtime.upgrade.ranked_queue_activation import activate_ranked_queue
+    from ....runtime.upgrade.ranked_queue_activation import _verify_active_peers_ranked_capable, activate_ranked_queue
 
     shared_root = Path(request.canonical_shared_root)
     machine_name = request.parameters["machine_name"]
     try:
         cfg = load_root_config(shared_root, machine_name)
     except UnsupportedFormatError:
-        recovery_cfg = load_root_config(
+        recovery_cfg = RootConfig.from_canonical_paths(
             shared_root,
+            shared_root.parent,
             machine_name,
-            require_initialized=False,
-            allow_activating_fence=True,
+            machine_project_paths(runtime_root, request.project_id)["root"],
         )
-        if not is_ranked_queue_activating(recovery_cfg):
+        if not schema_version_path(recovery_cfg).exists() or pending_initialization(recovery_cfg) is not None:
             raise
+        activation_state = validate_project_schema_for_activation(read_project_schema(recovery_cfg))
+        if activation_state not in {"legacy", "activating"}:
+            raise
+        if activation_state == "legacy":
+            # QQTOOLS-COMPAT-0037: Peer-capability-gated automatic activation of legacy cursor_v1 Projects.
+            missing_peers = _verify_active_peers_ranked_capable(recovery_cfg)
+            if missing_peers:
+                return {
+                    "state": "waiting",
+                    "pending": True,
+                    "can_run": False,
+                    "admission_blocked": True,
+                    "idle_blocking": True,
+                    "next_probe_at": None,
+                    "migration": {
+                        "name": "ranked_queue_activation",
+                        "phase": "activation",
+                        "state": "waiting",
+                        "blocker": "peers_missing_ranked_queue_v1",
+                        "machines": list(missing_peers[:3]),
+                    },
+                }
         fence.authorize_io = authorized_migration_json_io
         fence.binding_checker = lambda: claim_binding_is_current(request, runtime_root, recovery_cfg)
         with fence.scope(recovery_cfg.shared_root):
-            activate_ranked_queue(recovery_cfg, resume_only=True, expected_project_id=request.project_id)
+            try:
+                activate_ranked_queue(
+                    recovery_cfg,
+                    resume_only=(activation_state == "activating"),
+                    expected_project_id=request.project_id,
+                )
+            except (RuntimeError, ValueError) as exc:
+                if activation_state == "legacy" and "registered peers lack" in str(exc):
+                    return {
+                        "state": "waiting",
+                        "pending": True,
+                        "can_run": False,
+                        "admission_blocked": True,
+                        "idle_blocking": True,
+                        "next_probe_at": None,
+                        "migration": {
+                            "name": "ranked_queue_activation",
+                            "phase": "activation",
+                            "state": "waiting",
+                            "blocker": "peers_missing_ranked_queue_v1",
+                        },
+                    }
+                raise
         cfg = load_root_config(shared_root, machine_name)
     # Authority reads are worker fencing, not migration-owned record I/O.
     fence.authorize_io = authorized_migration_json_io

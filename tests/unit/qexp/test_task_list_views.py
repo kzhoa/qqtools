@@ -16,8 +16,9 @@ def row(**updates):
         "reason": None,
         "gpus": 2,
         "group": "training",
-        "home_machine": "g1",
-        "queue_scope": "home",
+        "placement": {"mode": "machines", "machines": ["g1"]},
+        "queue_rank": 1,
+        "paused": False,
         "claim_machine": "g1",
         "location": {
             "status": "available",
@@ -72,7 +73,15 @@ def test_presets_and_task_normalization():
         "report-age",
         "location",
     )
-    assert resolve_task_fields("placement", None) == ("task", "state", "requested-gpus", "home", "queue", "location")
+    assert resolve_task_fields("placement", None) == (
+        "task",
+        "state",
+        "requested-gpus",
+        "placement",
+        "queue-rank",
+        "paused",
+        "location",
+    )
     assert resolve_task_fields("overall", None) == ("task", "state", "overall-progress", "location")
     assert resolve_task_fields(None, " state , task, activity ") == ("task", "state", "activity")
 

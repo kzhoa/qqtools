@@ -60,7 +60,7 @@ def test_caller_needs_owned_prepared_registration_and_current_binding(project):
     prepare(runtime, binding)
     runtime.set_enabled(binding.project_id, False)
     assert fence(runtime, binding).blockers == ("binding_changed",)
-    assert read_json(schema_path(cfg))["schema"]["required_capabilities"] == ["task-events-v1"]
+    assert read_json(schema_path(cfg))["schema"]["required_capabilities"] == ["task-events-v1", "ranked-queue-v1"]
 
 
 def test_schema_contention_defers_without_deadlocking_registered_claims(project):

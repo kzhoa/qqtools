@@ -17,8 +17,6 @@ from threading import Event, Thread
 
 CASES = (
     "worker_cached_legacy",
-    "worker_cached_group_floor",
-    "worker_raced_group_floor",
     "worker_raced_namespace",
     "worker_unknown_operation",
     "baseline_dispatch",
@@ -29,9 +27,6 @@ CASES = (
     "raced_claim",
     "raced_runner",
     "late_exit",
-    "cached_save_task_ready_gate",
-    "raced_save_task_ready_gate",
-    "absent_save_task_ready_gate",
     "live_namespace_upgrade",
     "paused_namespace_upgrade",
     "live_runner_exit",
@@ -487,13 +482,11 @@ def probe_missing_task_cleanup(cfg, module: Path) -> dict:
     from qqtools.plugins.qexp import submit
     from qqtools.plugins.qexp.commands import cleanup
     from qqtools.plugins.qexp.runtime.locks import schema_lock
-    from qqtools.plugins.qexp.runtime.paths import attempt_path, ready_state_path, task_path
-    from qqtools.plugins.qexp.runtime.ready import advance_ready_index_build
+    from qqtools.plugins.qexp.runtime.paths import attempt_path, task_path
     from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
     from qqtools.plugins.qexp.scheduler import claim_task, fail_attempt
 
     task = submit(cfg, ["true"])
-    advance_ready_index_build(cfg)
     attempt = claim_task(cfg, task.task_id, [0])
     assert attempt is not None
     assert fail_attempt(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token, "fixture")
@@ -518,11 +511,6 @@ def probe_missing_task_cleanup(cfg, module: Path) -> dict:
     assert not task_path(cfg.shared_root, task.task_id).exists()
     assert remaining.read_bytes() == before
     with schema_lock(cfg.shared_root):
-        path = ready_state_path(cfg.shared_root)
-        value = read_json(path)
-        assert value["ready_index"]["state"] in {"building", "active"}
-        value["ready_index"]["writer_capability"] = "qualification-ready-writer-v2"
-        atomic_replace(path, value)
         path = cfg.shared_root / "schema" / "version.json"
         value = read_json(path)
         value["schema"]["required_capabilities"].append(CAPABILITY)
@@ -693,11 +681,8 @@ def probe_worker_boundary(case, cfg, module):
     from qqtools.plugins.qexp.runtime.locks import schema_lock
     from qqtools.plugins.qexp.runtime.operation_store import active_operation_path
     from qqtools.plugins.qexp.runtime.paths import group_path
-    from qqtools.plugins.qexp.runtime.ready import advance_ready_index_build, read_ready_index_state
     from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
 
-    while read_ready_index_state(cfg) != "active":
-        advance_ready_index_build(cfg)
     create_group(cfg, "experiment")
     task = submit(cfg, ["true"], group="experiment")
     control = change_worker(cfg, "experiment", cfg.machine_name, "remove")["worker_control"]
@@ -710,21 +695,9 @@ def probe_worker_boundary(case, cfg, module):
         value = read_json(path)
         value["schema"]["required_capabilities"].append(CAPABILITY)
         atomic_replace(path, value)
-        if case == "worker_cached_group_floor":
-            path = cfg.shared_root / "indexes/ready/group-members/state.json"
-            value = read_json(path)
-            value["group_ready_members"]["schema_version"] = 2
-            atomic_replace(path, value)
-        elif case == "worker_unknown_operation":
+        if case == "worker_unknown_operation":
             cached["group_control"]["operation_type"] = "worker_remove_v2"
             atomic_replace(operation_path, cached)
-
-    def publish_group_floor():
-        with schema_lock(cfg.shared_root):
-            floor_path = cfg.shared_root / "indexes/ready/group-members/state.json"
-            value = read_json(floor_path)
-            value["group_ready_members"]["schema_version"] = 2
-            atomic_replace(floor_path, value)
 
     def isolate_namespace():
         source = Path(__file__).resolve().parents[2] / "src"
@@ -764,10 +737,6 @@ with schema_lock(cfg.shared_root):
             across_schema_transition(
                 lambda: _reconcile_worker_remove_operation(cfg, operation_path, cached, None), isolate_namespace
             )
-        elif case == "worker_raced_group_floor":
-            across_schema_transition(
-                lambda: _reconcile_worker_remove_operation(cfg, operation_path, cached, None), publish_group_floor
-            )
         elif case == "worker_unknown_operation":
             reconcile_group_cancel_operations(cfg)
         else:
@@ -779,8 +748,8 @@ with schema_lock(cfg.shared_root):
     if case == "worker_raced_namespace":
         path = cfg.shared_root / "groups-v2/experiment.json"
     changed = path.read_bytes() != before
-    assert changed == (case in {"worker_cached_legacy", "worker_raced_group_floor"}), (case, changed, error)
-    assert (error is not None) == (case == "worker_cached_group_floor"), (case, error)
+    assert changed == (case == "worker_cached_legacy"), (case, changed, error)
+    assert error is None, (case, error)
     return {"case": case, "source": str(module), "error": error, "task_changed": False, "group_changed": changed}
 
 
@@ -788,7 +757,7 @@ def probe(case: str, root: Path, source: Path) -> dict:
     from qqtools.plugins.qexp import init_shared_root, layout, submit
     from qqtools.plugins.qexp.runner import _publish_exit_observation, observation_path, run_attempt
     from qqtools.plugins.qexp.runtime.locks import schema_lock, schema_writer_lock
-    from qqtools.plugins.qexp.runtime.paths import ready_state_path, shared_paths, task_path
+    from qqtools.plugins.qexp.runtime.paths import shared_paths, task_path
     from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
     from qqtools.plugins.qexp.runtime.tasks import load_task, save_task
 
@@ -813,11 +782,6 @@ def probe(case: str, root: Path, source: Path) -> dict:
     is_live = case in {"live_runner_exit", "live_delayed_registration", "live_erased_evidence"}
     command = [sys.executable, "-c", WORKLOAD, str(root)] if is_live else ["true"]
     task = submit(cfg, command)
-    if (case.endswith("ready_gate") and not case.startswith("absent_")) or is_live:
-        from qqtools.plugins.qexp.runtime.ready import advance_ready_index_build, read_ready_index_state
-
-        advance_ready_index_build(cfg)
-        assert read_ready_index_state(cfg) in {"building", "active"}
     cached = load_task(cfg, task.task_id)
     launched = []
 
@@ -841,13 +805,6 @@ def probe(case: str, root: Path, source: Path) -> dict:
 
     def publish_capability():
         with schema_lock(cfg.shared_root):
-            if case.endswith("ready_gate") or is_live:
-                path = ready_state_path(cfg.shared_root)
-                value = read_json(path)
-                value["ready_index"]["writer_capability"] = "qualification-ready-writer-v2"
-                atomic_replace(path, value)
-                if not is_live:
-                    return
             path = shared_paths(cfg.shared_root)["schema"] / "version.json"
             value = read_json(path)
             value["schema"]["required_capabilities"].append(CAPABILITY)
@@ -882,12 +839,7 @@ def probe(case: str, root: Path, source: Path) -> dict:
                 attempt.authorization["launch_id"],
                 popen_factory=forbidden_spawn,
             )
-        elif case in {
-            "cached_save_task",
-            "cached_save_task_ready_gate",
-            "raced_save_task_ready_gate",
-            "absent_save_task_ready_gate",
-        }:
+        elif case == "cached_save_task":
             with schema_writer_lock(cfg, require_narrow=True):
                 cached.meta["revision"] += 1
                 save_task(cfg, cached)
@@ -904,7 +856,7 @@ def probe(case: str, root: Path, source: Path) -> dict:
         else:
             operation()
     except RuntimeError as exc:
-        if "unsupported capabilities" not in str(exc) and "ready index requires writer capability" not in str(exc):
+        if "unsupported capabilities" not in str(exc):
             raise
         error = str(exc)
     except FileNotFoundError as exc:
@@ -921,17 +873,13 @@ def probe(case: str, root: Path, source: Path) -> dict:
         "cached_runner",
         "raced_claim",
         "raced_runner",
-        "cached_save_task_ready_gate",
-        "raced_save_task_ready_gate",
         "live_runner_exit",
         "live_delayed_registration",
         "live_erased_evidence",
     }
     if case != "cached_dispatch":
         assert (error is not None) == should_reject, (case, error)
-    assert has_changed_truth == (
-        case in {"baseline_dispatch", "cached_save_task", "absent_save_task_ready_gate", "live_erased_evidence"}
-    ), (
+    assert has_changed_truth == (case in {"baseline_dispatch", "cached_save_task", "live_erased_evidence"}), (
         case,
         has_changed_truth,
     )

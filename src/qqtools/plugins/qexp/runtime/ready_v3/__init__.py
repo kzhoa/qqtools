@@ -1,5 +1,6 @@
 """Bounded sidecar First-Fit index (ready_v3) for ranked-queue-v1 Projects."""
 
+from .facade import HealthFinding, ReadyIndex
 from .layout import (
     COMPACTION_DEAD_THRESHOLD,
     MAX_PAGE_BYTES,
@@ -68,6 +69,8 @@ __all__ = [
     "BucketAddress",
     "BucketEntry",
     "BucketMutation",
+    "HealthFinding",
+    "ReadyIndex",
     "ReadyV3StorageError",
     "MatchedBucket",
     "RankedContinuation",

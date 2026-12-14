@@ -5,10 +5,9 @@ from pathlib import Path
 import pytest
 
 from qqtools.plugins.qexp import batch_submit, init_shared_root, submit
-from qqtools.plugins.qexp.commands import task as task_commands
 from qqtools.plugins.qexp.commands.cleanup import clean, reconcile_cleanup_operations
 from qqtools.plugins.qexp.commands.group import create_group, group_control, reconcile_group_cancel_operations
-from qqtools.plugins.qexp.commands.task import offer, retry
+from qqtools.plugins.qexp.commands.task import edit_dependencies, retry
 from qqtools.plugins.qexp.config_types import RootConfig
 from qqtools.plugins.qexp.doctor import repair_metadata, repair_orphans, verify_integrity
 from qqtools.plugins.qexp.infrastructure.clock import ClockCapability
@@ -19,6 +18,7 @@ from qqtools.plugins.qexp.runtime.locks import group_lock, task_lock
 from qqtools.plugins.qexp.runtime.operation_store import locate_operation_path
 from qqtools.plugins.qexp.runtime.paths import attempt_path, group_path, shared_paths, task_path
 from qqtools.plugins.qexp.runtime.process_evidence import ProcessEvidence
+from qqtools.plugins.qexp.runtime.ready_v3 import bucket_address_for_task, verify_ranked_bucket_membership
 from qqtools.plugins.qexp.runtime.records import SCHEMA_VERSION, new_id, utc_now
 from qqtools.plugins.qexp.runtime.resources.reservations import attach, reserve, reserved_gpu_ids
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
@@ -103,19 +103,6 @@ def test_verify_integrity_accepts_valid_holder_bound_claim(tmp_path: Path, monke
     assert not {"task_invalid", "claim_lease_invalid", "active_claim_lease_expired"} & codes
 
 
-def test_verify_integrity_ignores_deadline_layout_marker(tmp_path: Path) -> None:
-    cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
-    marker = shared_paths(cfg.shared_root)["offer_deadlines_migration"]
-    atomic_replace(marker, {"offer_deadline_layout": {"version": 1}})
-
-    result = verify_integrity(cfg)
-    while not result["complete"]:
-        result = verify_integrity(cfg)
-
-    assert read_json(marker) == {"offer_deadline_layout": {"version": 1}}
-    assert result["healthy"] is True
-
-
 def test_clean_exact_terminal_task_supports_dry_run_and_audit(tmp_path: Path):
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
     task = _failed_task(cfg)
@@ -141,23 +128,6 @@ def test_clean_exact_terminal_task_supports_dry_run_and_audit(tmp_path: Path):
     while not verification["complete"]:
         verification = verify_integrity(cfg)
     assert verification["healthy"] is True
-
-
-def test_clean_removes_timed_offer_deadline_index(tmp_path: Path):
-    cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
-    create_group(cfg, "exp")
-    task = submit(cfg, ["echo", "ok"], group="exp")
-    task_commands.share(cfg, task.task_id, after_seconds=3600)
-    index_path = shared_paths(cfg.shared_root)["offer_deadlines"] / f"{task.task_id}.json"
-    assert index_path.exists()
-    attempt = claim_task(cfg, task.task_id, [0])
-    assert attempt is not None
-    assert fail_attempt(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token, "test_failure")
-
-    clean(cfg, task_id=task.task_id)
-
-    assert not task_path(cfg.shared_root, task.task_id).exists()
-    assert not index_path.exists()
 
 
 @pytest.mark.parametrize("attempt_id", ["absolute", ".", ".."])
@@ -190,7 +160,7 @@ def test_cleanup_rejects_untrusted_progress_attempt_path_on_resume(tmp_path: Pat
     assert victim.read_text(encoding="utf-8") == "keep"
 
 
-def test_submission_finalizer_failure_preserves_task_and_deadline_index(tmp_path: Path, monkeypatch):
+def test_submission_finalizer_failure_preserves_task_and_ready_v3_index(tmp_path: Path, monkeypatch):
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
     create_group(cfg, "exp")
     task_id = "000000000001"
@@ -213,10 +183,24 @@ def test_submission_finalizer_failure_preserves_task_and_deadline_index(tmp_path
     monkeypatch.setattr(submission_runtime, "atomic_replace", fail_after_task_and_index_are_staged)
 
     with pytest.raises(SubmissionFinalizationError, match="injected final group commit failure"):
-        submit(cfg, ["echo", "ok"], task_id=task_id, group="exp", sharing_mode="spillover", offer_after_seconds=3600)
+        submit(
+            cfg,
+            ["echo", "ok"],
+            task_id=task_id,
+            group="exp",
+            placement={"mode": "group", "machines": []},
+        )
 
     assert task_path(cfg.shared_root, task_id).exists()
-    assert (shared_paths(cfg.shared_root)["offer_deadlines"] / f"{task_id}.json").exists()
+    stored_task = load_task(cfg, task_id)
+    assert stored_task.queue_rank is not None
+    assert verify_ranked_bucket_membership(
+        cfg,
+        bucket_address_for_task(stored_task).bucket_key,
+        task_id=task_id,
+        queue_rank=stored_task.queue_rank,
+        ready_gen=stored_task.ready_generation,
+    )
     group = read_json(group_path(cfg.shared_root, "exp"))
     assert group["group"]["pending_submission_commit"]
 
@@ -391,25 +375,29 @@ def test_cleanup_waiting_ack_blocks_retry_and_late_attempt_deletion(tmp_path: Pa
     assert not (shared_root / "attempts" / task.task_id).exists()
 
 
-def test_cleanup_waiting_ack_blocks_cancel_offer_and_claim_even_if_task_is_queued(tmp_path: Path):
+def test_cleanup_waiting_ack_blocks_cancel_mutation_and_claim_even_if_task_is_queued(tmp_path: Path):
     shared_root = tmp_path / ".qexp"
     cfg1 = init_shared_root(shared_root, "gpu-1", runtime_root=tmp_path / "rt-1")
     cfg2 = init_shared_root(shared_root, "gpu-2", runtime_root=tmp_path / "rt-2")
     create_group(cfg1, "exp")
-    task = submit(cfg1, ["echo", "ok"], group="exp", sharing_mode="spillover")
+    task = submit(
+        cfg1,
+        ["echo", "ok"],
+        group="exp",
+        placement={"mode": "group", "machines": []},
+    )
     attempt = claim_task(cfg1, task.task_id, [0])
     assert attempt is not None
     assert fail_attempt(cfg1, task.task_id, attempt.attempt_id, attempt.current_fencing_token, "test_failure")
     clean(cfg2, task_id=task.task_id)
     task_data = read_json(task_path(shared_root, task.task_id))
     task_data["task"]["state"].update({"projection": "queued", "reason": None})
-    task_data["task"]["placement_runtime"]["queue_scope"] = "home"
     atomic_replace(task_path(shared_root, task.task_id), task_data)
 
     with pytest.raises(ValueError, match="being cleaned"):
         cancel_task(cfg1, task.task_id)
     with pytest.raises(ValueError, match="being cleaned"):
-        offer(cfg1, task.task_id)
+        edit_dependencies(cfg1, task.task_id, [])
     assert claim_task(cfg1, task.task_id, [0]) is None
 
 

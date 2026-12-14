@@ -21,6 +21,7 @@ from .runtime.group_namespace import GroupNotPublished, iter_published_groups, r
 from .runtime.locks import schema_reader_lock
 from .runtime.observation.api import read_dashboard_summary as read_dashboard_summary
 from .runtime.paths import attempt_path, shared_log_path, shared_paths, submission_path
+from .runtime.placement import TaskPlacement
 from .runtime.progress_types import ProgressObservation
 from .runtime.records import AttemptRecord, TaskRecord, normalize_group_record, validate_group_name
 from .runtime.resources.reservations import reservation_snapshot
@@ -784,13 +785,53 @@ def _machine_view(cfg: RootConfig, machine_path_value: Any) -> dict[str, Any]:
     return record
 
 
+def _task_view_matches_machine(
+    cfg: RootConfig,
+    task_view: Mapping[str, Any],
+    group_workers_cache: dict[str, frozenset[str] | None],
+) -> bool:
+    target = cfg.machine_name
+    if task_view.get("claim_machine") == target:
+        return True
+    raw_placement = task_view.get("placement")
+    if not isinstance(raw_placement, Mapping):
+        return False
+    try:
+        placement = TaskPlacement.from_dict(raw_placement)
+    except ValueError:
+        return False
+    if placement.mode == "machines":
+        return placement.allows_machine(target)
+    group_name = task_view.get("group")
+    if isinstance(group_name, str) and group_name:
+        if group_name not in group_workers_cache:
+            try:
+                group_doc = normalize_group_record(read_group(cfg.shared_root, group_name))
+                worker_set = group_doc["group"].get("worker_set", {})
+                group_workers_cache[group_name] = frozenset(
+                    name
+                    for name, worker in worker_set.items()
+                    if isinstance(worker, Mapping) and worker.get("state") == "active"
+                )
+            except (FileNotFoundError, GroupNotPublished, OSError, KeyError, TypeError, ValueError):
+                group_workers_cache[group_name] = None
+        active_workers = group_workers_cache[group_name]
+        if active_workers is not None:
+            return target in active_workers
+    return placement.allows_machine(target)
+
+
 def top_view(cfg: RootConfig, *, all_machines: bool = False) -> dict[str, Any]:
     tasks = list_tasks(cfg, limit=10**9)
     counts: dict[str, int] = {}
     for task in tasks:
         counts[task["phase"]] = counts.get(task["phase"], 0) + 1
+    group_workers_cache: dict[str, frozenset[str] | None] = {}
+    filtered_tasks = (
+        tasks if all_machines else [t for t in tasks if _task_view_matches_machine(cfg, t, group_workers_cache)]
+    )
     return {
         "counts": counts,
-        "tasks": tasks if all_machines else [t for t in tasks if t["home_machine"] == cfg.machine_name],
+        "tasks": filtered_tasks,
         "machines": list_machines(cfg),
     }

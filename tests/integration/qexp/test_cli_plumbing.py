@@ -1,4 +1,4 @@
-"""Contracts for qexp diagnostic commands and availability changes."""
+"""Contracts for qexp diagnostic and plumbing commands."""
 
 from __future__ import annotations
 
@@ -6,8 +6,6 @@ import contextlib
 import io
 import json
 import shlex
-import time
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -21,14 +19,12 @@ from qqtools.plugins.qexp.agent.setup import initialize_machine, register_projec
 from qqtools.plugins.qexp.cli.entrypoint import main
 from qqtools.plugins.qexp.cli.parser import build_parser
 from qqtools.plugins.qexp.commands import plumbing as plumbing_commands
-from qqtools.plugins.qexp.commands.group import create_group
 from qqtools.plugins.qexp.gpu_policy import GpuDiscovery, set_gpu_policy
-from qqtools.plugins.qexp.infrastructure.clock import ClockObservation
 from qqtools.plugins.qexp.layout import load_root_config, project_id, shared_attempt_log_path
 from qqtools.plugins.qexp.runtime.observation.projection import inspect_observation, observation_path
 from qqtools.plugins.qexp.runtime.observation.tree import IndexTree
-from qqtools.plugins.qexp.runtime.paths import attempt_path, local_paths, machine_registration_path, shared_paths
-from qqtools.plugins.qexp.runtime.ready.protocol import projection_state_path
+from qqtools.plugins.qexp.runtime.paths import attempt_path, local_paths, machine_registration_path
+from qqtools.plugins.qexp.runtime.ready_v3 import write_dirty_marker
 from qqtools.plugins.qexp.runtime.records import AttemptRecord
 from qqtools.plugins.qexp.runtime.resources.cpu_lane import attach_cpu, reserve_cpu, set_cpu_lane_capacity
 from qqtools.plugins.qexp.runtime.resources.reservations import attach, reserve
@@ -208,6 +204,8 @@ def test_index_tree_prefix_candidates_and_retired_commands(
         ["task", "log-read", "task-1"],
         ["task", "attempts", "task-1"],
         ["task", "attempt", "show", "task-1", "1"],
+        ["task", "availability", "set", "task-1"],
+        ["admin", "migrate", "project-1"],
         ["agent", "config", "gpus"],
         ["agent", "config", "cpu"],
     ):
@@ -481,52 +479,56 @@ def test_ready_inspect_requires_a_project_and_reports_index_health(
     assert missing_exit_code == 2
     assert "--project PATH" in missing_payload["error"]["message"]
 
-    cursors_dir = shared_paths(cfg.shared_root)["ready_cursors"]
-    cursors_dir.mkdir(parents=True, exist_ok=True)
-    for idx in range(3):
-        atomic_replace(
-            cursors_dir / f"cursor_{idx}.json",
-            {
-                "cursor": {
-                    "machine_name": "g1",
-                    "queue_scope": "home",
-                    "catalog_page": idx,
-                    "partition": f"p{idx}",
-                    "after_name": None,
-                    "revision": idx + 1,
-                }
-            },
-        )
+    task_1g = _submit_task(project_root, capsys, name="one-gpu")["task_ids"][0]
+    code_2g, _, err_2g = _run_json(
+        ["run", "--project", str(project_root), "--no-activate", "--gpus", "2", "--", "echo", "two-gpu"],
+        capsys,
+    )
+    assert code_2g == 0, err_2g
 
     ok_exit_code, payload, _ = _run_json(
         ["admin", "ready", "--project", str(project_root), "--limit", "1"],
         capsys,
     )
     assert ok_exit_code == 0
-    assert payload["total_cursor_files"] == 3
-    assert payload["cursors_truncated"] is True
-    assert len(payload["route_cursors"]) == 1
+    assert payload["scheduling_model"] == "ranked_queue_v1"
+    assert payload["ready_index"]["format"] == "ready_v3"
+    assert payload["ready_index"]["state"] == "active"
+    assert payload["rank_authority"]["state"] == "active"
+    assert payload["total_buckets"] == 2
+    assert payload["buckets_truncated"] is True
+    assert len(payload["buckets"]) == 1
+    assert payload["primary_ready_index"]["state"] == "retired"
+    assert payload["route_cursors"] == []
+    assert payload["cursors_truncated"] is False
+    assert payload["total_cursor_files"] == 0
 
-    # Corrupt observation projection state to verify degraded `healthy: False`.
-    proj_path = projection_state_path(cfg)
-    raw_proj = read_json(proj_path) if proj_path.exists() else {}
+    # Stage a ready_v3 dirty marker and degraded observation state to verify `healthy: False`.
     obs_info = inspect_observation(cfg)
     assert isinstance(obs_info, dict)
+    write_dirty_marker(
+        cfg,
+        task_ids=[task_1g],
+        old_bucket_keys=["machine.g1/pin.g1.gpu.1"],
+        new_bucket_keys=[],
+        expected_ready_gen={task_1g: 1},
+    )
     atomic_replace(
         observation_path(cfg) / "state.json",
         {"observation_index": {"state": "degraded", "dirty": True, "build_id": "b1", "generation": 1}},
     )
-    atomic_replace(proj_path, {**raw_proj, "primary_ready_index": {"state": "degraded", "completed_build_id": None}})
 
     degraded_exit_code, degraded_index, _ = _run_json(["admin", "ready", "--project", str(project_root)], capsys)
     assert degraded_exit_code == 0
     assert degraded_index["healthy"] is False
+    assert degraded_index["ready_index"]["dirty_marker_count"] == 1
+    assert "ready_v3_dirty_markers" in degraded_index["ready_index"]["degraded_reasons"]
 
     human_exit_code, human_out, _ = _run_cli(["admin", "ready", "--project", str(project_root)], capsys)
     assert human_exit_code == 0
     assert "Ready Index" in human_out
     assert "Projections" in human_out
-    assert "Partition" in human_out
+    assert "No route cursors." in human_out
 
 
 def test_project_binding_reports_registration_convergence(
@@ -771,145 +773,6 @@ def test_log_read_pages_selected_attempt_bytes_and_reports_missing_logs(
         capsys,
     )
     assert zero_exit_code == 2
-
-
-def test_availability_set_applies_requested_transition_and_activation_policy(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    workspace = _setup_cli_workspace(tmp_path, monkeypatch, with_project=True)
-    cfg = workspace["cfg"]
-    project_root = workspace["project_root"]
-    create_group(cfg, "grp1", workers=["g1", "g2", "g3"])
-    task_id = _submit_task(project_root, capsys, group="grp1")["task_ids"][0]
-
-    now = datetime.now(timezone.utc)
-    mono = time.monotonic()
-    fake_obs = ClockObservation(
-        observation_id="obs-1",
-        provider="linux_adjtimex",
-        observed_at=now.isoformat().replace("+00:00", "Z"),
-        monotonic_observed_at=mono,
-        boot_id="boot-1",
-        lower_error_seconds=-0.01,
-        upper_error_seconds=0.01,
-        max_drift_rate=1e-6,
-        provider_margin_seconds=0.001,
-    )
-    monkeypatch.setattr(
-        "qqtools.plugins.qexp.runtime.availability.transitions.clock_evidence",
-        lambda _cfg: (fake_obs, now, mono),
-    )
-
-    # Reject --offer-now on private Task cleanly.
-    priv_offer_exit_code, _, _ = _run_json(
-        ["task", "availability", "set", task_id, "--offer-now", "--no-activate", "--project", str(project_root)],
-        capsys,
-    )
-    assert priv_offer_exit_code == 1
-
-    # Configure delayed spillover with --no-activate -> skips ensure_local_agent_active.
-    before_calls = len(workspace["activation_calls"])
-    delayed_share_exit_code, delayed_share, _ = _run_json(
-        [
-            "task",
-            "availability",
-            "set",
-            task_id,
-            "--sharing",
-            "spillover",
-            "--offer-after",
-            "10m",
-            "--fallback-machines",
-            "g2,g3",
-            "--no-activate",
-            "--project",
-            str(project_root),
-        ],
-        capsys,
-    )
-    assert delayed_share_exit_code == 0
-    assert len(workspace["activation_calls"]) == before_calls
-    assert delayed_share["action"] == "share_after"
-    assert delayed_share["eligible_helper_machines"] == ["g2", "g3"]
-    task_after_fb = load_task(cfg, task_id)
-    assert task_after_fb.placement_policy["sharing_mode"] == "spillover"
-    assert task_after_fb.placement_policy["offer_after_seconds"] == 600
-
-    # --offer-now on already-spillover task succeeds and invokes ensure_local_agent_active.
-    now_exit_code, now_payload, _ = _run_json(
-        ["task", "availability", "set", task_id, "--offer-now", "--project", str(project_root)],
-        capsys,
-    )
-    assert now_exit_code == 0
-    assert len(workspace["activation_calls"]) == before_calls + 1
-    assert now_payload["action"] == "manual_offer"
-    assert load_task(cfg, task_id).placement_runtime["queue_scope"] == "shared"
-
-    # Switch back to private (keep_local).
-    private_exit_code, private_result, _ = _run_json(
-        ["task", "availability", "set", task_id, "--sharing", "private", "--project", str(project_root)],
-        capsys,
-    )
-    assert private_exit_code == 0
-    assert private_result["action"] == "keep_local"
-    assert load_task(cfg, task_id).placement_policy["sharing_mode"] == "private"
-
-    # Combined `--sharing spillover --offer-now` transitions directly to shared queue.
-    immediate_share_exit_code, immediate_share, _ = _run_json(
-        [
-            "task",
-            "availability",
-            "set",
-            task_id,
-            "--sharing",
-            "spillover",
-            "--offer-now",
-            "--project",
-            str(project_root),
-        ],
-        capsys,
-    )
-    assert immediate_share_exit_code == 0
-    assert immediate_share["action"] == "share_now"
-    assert immediate_share["outcome"] == "completed"
-    reloaded = load_task(cfg, task_id)
-    assert reloaded.placement_policy["sharing_mode"] == "spillover"
-    assert reloaded.placement_runtime["queue_scope"] == "shared"
-
-    # Invalid flag combinations exit 2.
-    bad_invocations = [
-        ["task", "availability", "set", task_id, "--project", str(project_root)],
-        [
-            "task",
-            "availability",
-            "set",
-            task_id,
-            "--sharing",
-            "private",
-            "--offer-after",
-            "5m",
-            "--project",
-            str(project_root),
-        ],
-        ["task", "availability", "set", task_id, "--offer-now", "--offer-after", "5m", "--project", str(project_root)],
-        [
-            "task",
-            "availability",
-            "set",
-            task_id,
-            "--sharing",
-            "spillover",
-            "--offer-after",
-            "bogus",
-            "--project",
-            str(project_root),
-        ],
-    ]
-    for argv in bad_invocations:
-        bad_exit_code, _, _ = _run_json(argv, capsys)
-        assert bad_exit_code == 2
 
 
 def _config_cli_cfg(tmp_path: Path):

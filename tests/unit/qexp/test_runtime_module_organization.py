@@ -34,14 +34,13 @@ def _import_modules(path: Path, source: str | None = None) -> set[str]:
 
 def test_runtime_packages_export_owner_objects_without_private_names() -> None:
     import qqtools.plugins.qexp as qexp
-    from qqtools.plugins.qexp.runtime import availability, ready
-    from qqtools.plugins.qexp.runtime.ready import index, records
+    from qqtools.plugins.qexp.runtime import ready_v3
+    from qqtools.plugins.qexp.runtime.ready_v3 import facade, store
     from qqtools.plugins.qexp.runtime.resources import cpu_lane
 
-    assert all(not name.startswith("_") for name in ready.__all__)
-    assert all(not name.startswith("_") for name in availability.__all__)
-    assert ready.ReadyMarkerRef is records.ReadyMarkerRef
-    assert ready.ReadyClassification is index.ReadyClassification
+    assert all(not name.startswith("_") for name in ready_v3.__all__)
+    assert ready_v3.BucketEntry is store.BucketEntry
+    assert ready_v3.ReadyIndex is facade.ReadyIndex
     assert qexp.CpuLanePolicy is cpu_lane.CpuLanePolicy
     assert qexp.get_cpu_lane_policy is cpu_lane.get_cpu_lane_policy
     assert qexp.set_cpu_lane_capacity is cpu_lane.set_cpu_lane_capacity

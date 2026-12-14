@@ -144,7 +144,7 @@ def test_project_io_claim_rechecks_log_admission_after_task_authority_wait(tmp_p
             "cpu_slots": 0,
             "admitted_as_borrow": False,
             **{
-                field: candidate[field]
+                field: candidate.get(field)
                 for field in (
                     "task_id",
                     "attempt_id",

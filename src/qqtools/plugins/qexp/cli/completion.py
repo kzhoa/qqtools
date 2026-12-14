@@ -31,6 +31,10 @@ _TASK_HANDLE_SETS: dict[str, tuple[str, ...]] = {
     "porcelain_cancel": ("@last", "@running", "@queued", "@blocked", "@all"),
     "porcelain_wait": ("@last", "@running", "@queued", "@blocked", "@all"),
     "porcelain_retry": ("@last", "@failed", "@all"),
+    "task_move": ("@last", "@queued"),
+    "task_pause": ("@last", "@queued"),
+    "task_resume": ("@last", "@queued"),
+    "task_placement_set": ("@last", "@queued"),
 }
 
 _TASK_TARGET_HANDLERS = frozenset(
@@ -42,7 +46,10 @@ _TASK_TARGET_HANDLERS = frozenset(
         "porcelain_cancel",
         "porcelain_retry",
         "porcelain_wait",
-        "task_availability_set",
+        "task_move",
+        "task_pause",
+        "task_resume",
+        "task_placement_set",
         "task_dependencies_show",
         "task_dependencies_replace",
         "task_dependencies_add",
@@ -496,7 +503,7 @@ def complete_command_line(
             raw_candidates = _project_candidates(runtime_root)
         elif pending_opt == "--group":
             raw_candidates = _read_group_candidates(shared_root, deadline=deadline)
-        elif pending_opt == "--home-machine":
+        elif pending_opt == "--worker":
             raw_candidates = _read_machine_candidates(shared_root, deadline=deadline)
         elif pending_opt == "--depends-on":
             raw_candidates = _task_selector_candidates(
@@ -534,7 +541,7 @@ def complete_command_line(
     if active_pos is not None and active_pos.choices:
         candidates = [(str(c), "") for c in active_pos.choices]
     elif handler in _TASK_TARGET_HANDLERS and pos_idx == 0:
-        include_handles = handler != "task_availability_set" and not handler.startswith("task_dependencies_")
+        include_handles = not handler.startswith("task_dependencies_")
         candidates = _task_selector_candidates(
             handler,
             shared_root,

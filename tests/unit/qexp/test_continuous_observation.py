@@ -30,11 +30,12 @@ def test_task_show_details_combines_with_finite_and_watch_modes(watch: bool) -> 
 
 
 def _records(tmp_path: Path) -> tuple[TaskRecord, AttemptRecord]:
-    task = TaskRecord.new(
+    task = TaskRecord.new_ranked(
         task_id="task-1",
         machine="gpu-1",
         name="demo",
         spec=TaskSpec(["python", "train.py"], str(tmp_path), 1),
+        queue_rank=1,
     )
     attempt = AttemptRecord.claimed(
         task,

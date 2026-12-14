@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -28,7 +29,6 @@ from .lease import clock_capability, new_timed_offer_proof, persist_clock_observ
 from .locks import group_lock
 from .operation_store import operation_exists
 from .paths import group_path, machine_path, task_path
-from .ready.group_members import assert_group_ready_members_writable
 from .records import (
     COMPACT_TASK_ID_PATTERN,
     TaskSpec,
@@ -153,13 +153,47 @@ def _worker_additions(
     return {machine: additions[machine] for machine in sorted(additions)}
 
 
+def _normalize_raw_fork_b_placement(value: Any, *, label: str = "placement") -> dict[str, Any]:
+    if not isinstance(value, Mapping) or set(value) - {"mode", "machines"}:
+        raise ValueError(f"{label} must be a mapping with keys 'mode' and optional 'machines'.")
+    mode = value.get("mode")
+    if mode not in {"group", "machines"}:
+        raise ValueError(f"{label}.mode must be 'group' or 'machines'.")
+    if mode == "group":
+        raw_machines = value.get("machines")
+        if raw_machines is not None and (not isinstance(raw_machines, (list, tuple)) or len(raw_machines) > 0):
+            raise ValueError(f"{label}.machines must be empty or omitted when {label}.mode is 'group'.")
+        return {"mode": "group", "machines": []}
+    raw_machines = value.get("machines")
+    if not isinstance(raw_machines, (list, tuple)) or not raw_machines:
+        raise ValueError(f"{label}.machines must be a non-empty list of machine names when {label}.mode is 'machines'.")
+    cleaned: set[str] = set()
+    for idx, machine in enumerate(raw_machines):
+        if machine == "current":
+            cleaned.add("current")
+        else:
+            cleaned.add(validate_identifier(machine, f"{label}.machines[{idx}]"))
+    return {"mode": "machines", "machines": sorted(cleaned)}
+
+
 def _canonical_specs(specs: list[Mapping[str, Any]]) -> tuple[Mapping[str, Any], ...]:
     canonical: list[Mapping[str, Any]] = []
     for raw in specs:
         if not isinstance(raw, Mapping):
             raise ValueError("each submission task specification must be a mapping.")
         item = dict(raw)
-        item["home_machine"] = item.get("home_machine", "current")
+        if "placement" in item:
+            item["placement"] = _normalize_raw_fork_b_placement(item["placement"])
+        else:
+            item["home_machine"] = item.get("home_machine", "current")
+        if "placement_machines" in item and isinstance(item["placement_machines"], (list, tuple)):
+            pm_cleaned: list[str] = []
+            for idx, machine in enumerate(item["placement_machines"]):
+                if machine == "current":
+                    pm_cleaned.append("current")
+                else:
+                    pm_cleaned.append(validate_identifier(machine, f"placement_machines[{idx}]"))
+            item["placement_machines"] = pm_cleaned
         live_progress = validate_live_progress_request(item.get("live_progress"))
         if live_progress is None:
             item.pop("live_progress", None)
@@ -266,6 +300,169 @@ class SubmissionPlanInput:
         return self.raw_request_digest
 
 
+_RAW_PLACEMENT_STRIP_KEYS = frozenset(
+    {
+        "placement",
+        "placement_mode",
+        "placement_machines",
+        "home_machine",
+        "sharing_mode",
+        "fallback_machines",
+        "offer_after_seconds",
+    }
+)
+
+
+def _incoming_spec_ranked_placement(
+    req_spec: Mapping[str, Any],
+    *,
+    orig_machine: str,
+    group_name: str | None,
+    default_grouped_placement: str | None,
+) -> tuple[str, list[str]]:
+    from .submission import _ranked_placement_from_resolved
+
+    raw_placement = req_spec.get("placement")
+    if isinstance(raw_placement, Mapping):
+        mode = str(raw_placement.get("mode"))
+        if mode == "group":
+            return "group", []
+        raw_machines = raw_placement.get("machines") or ()
+        return "machines", sorted({orig_machine if m == "current" else str(m) for m in raw_machines})
+    if "placement_mode" in req_spec:
+        mode = str(req_spec.get("placement_mode"))
+        if mode == "group":
+            return "group", []
+        raw_machines = req_spec.get("placement_machines") or ()
+        return "machines", sorted({orig_machine if m == "current" else str(m) for m in raw_machines})
+    thawed = dict(_thaw(req_spec))
+    raw_home = thawed.get("home_machine", "current")
+    thawed["home_machine"] = orig_machine if raw_home in (None, "current") else str(raw_home)
+    return _ranked_placement_from_resolved(
+        thawed,
+        group_name=group_name,
+        default_grouped_placement=default_grouped_placement,
+    )
+
+
+def _matches_v146_persisted_digest(
+    submission: Mapping[str, Any],
+    effective_request: SubmissionPlanInput,
+    existing_digest: str,
+) -> bool:
+    """Verify SHA-256 raw_request_digest against semantically identical v1.4.6 raw request shapes."""
+    from .submission import _ranked_placement_from_resolved
+
+    context = submission.get("resolved_context")
+    if not isinstance(context, Mapping):
+        return False
+    orig_machine = submission.get("original_submitting_machine")
+    if not isinstance(orig_machine, str) or not orig_machine:
+        return False
+    if submission.get("target_group") != effective_request.group_name:
+        return False
+    persisted_specs = context.get("task_specs")
+    if not isinstance(persisted_specs, list) or len(persisted_specs) != len(effective_request.specs):
+        return False
+    persisted_default_grouped = context.get("default_grouped_placement")
+    if persisted_default_grouped not in {None, "group"}:
+        return False
+
+    stripped_tasks: list[dict[str, Any]] = []
+    home_choices_per_task: list[tuple[str, ...]] = []
+    for req_spec, p_spec in zip(effective_request.specs, persisted_specs, strict=True):
+        if not isinstance(p_spec, Mapping):
+            return False
+        in_mode, in_machines = _incoming_spec_ranked_placement(
+            req_spec,
+            orig_machine=orig_machine,
+            group_name=effective_request.group_name,
+            default_grouped_placement=effective_request.default_grouped_placement,
+        )
+        p_copy = dict(_thaw(p_spec))
+        if isinstance(p_copy.get("placement_machines"), list):
+            p_copy["placement_machines"] = [
+                orig_machine if m == "current" else str(m) for m in p_copy["placement_machines"]
+            ]
+        p_mode, p_machines = _ranked_placement_from_resolved(
+            p_copy,
+            group_name=effective_request.group_name,
+            default_grouped_placement=persisted_default_grouped,
+        )
+        is_pre_activation_legacy = (
+            submission.get("scheduling_model") is None
+            and persisted_default_grouped is None
+            and "placement_mode" not in p_spec
+        )
+        if (in_mode, in_machines) != (p_mode, p_machines):
+            if not (
+                is_pre_activation_legacy
+                and effective_request.group_name is not None
+                and in_mode == "group"
+                and p_mode == "machines"
+                and p_machines == [orig_machine]
+                and p_spec.get("sharing_mode") == "private"
+            ):
+                return False
+
+        stripped = {k: v for k, v in _thaw(req_spec).items() if k not in _RAW_PLACEMENT_STRIP_KEYS}
+        stripped_tasks.append(stripped)
+        p_home = p_spec.get("home_machine")
+        if not isinstance(p_home, str) or not p_home:
+            return False
+        if p_home == orig_machine:
+            home_choices_per_task.append(("current", orig_machine))
+        else:
+            home_choices_per_task.append((p_home,))
+
+    base_envelope: dict[str, Any] = {
+        "group": effective_request.group_name,
+        "worker_set": {
+            machine: _thaw(effective_request.worker_set_additions[machine])
+            for machine in sorted(effective_request.worker_set_additions)
+        },
+    }
+    if effective_request.worker_set_declared and not effective_request.worker_set_additions:
+        base_envelope["worker_set_declared"] = True
+    if effective_request.position_intent == "front":
+        base_envelope["position_intent"] = "front"
+    if persisted_default_grouped == "group":
+        base_envelope["default_grouped_placement"] = "group"
+
+    if len(home_choices_per_task) <= 8:
+        home_vectors: list[tuple[str, ...]] = list(itertools.product(*home_choices_per_task))
+    else:
+        first_vec = tuple(choices[0] for choices in home_choices_per_task)
+        last_vec = tuple(choices[-1] for choices in home_choices_per_task)
+        home_vectors = [first_vec] if first_vec == last_vec else [first_vec, last_vec]
+
+    for style in ("full", "minimal"):
+        for home_vec in home_vectors:
+            candidate_tasks: list[dict[str, Any]] = []
+            for stripped, p_spec, home_val in zip(stripped_tasks, persisted_specs, home_vec, strict=True):
+                cand = dict(stripped)
+                cand["home_machine"] = home_val
+                if style == "full":
+                    cand["sharing_mode"] = p_spec.get("sharing_mode", "private")
+                    cand["fallback_machines"] = _thaw(p_spec.get("fallback_machines", "group"))
+                    cand["offer_after_seconds"] = p_spec.get("offer_after_seconds")
+                else:
+                    if p_spec.get("sharing_mode") not in (None, "private"):
+                        cand["sharing_mode"] = p_spec["sharing_mode"]
+                    if p_spec.get("fallback_machines") not in (None, "group"):
+                        cand["fallback_machines"] = _thaw(p_spec["fallback_machines"])
+                    if p_spec.get("offer_after_seconds") is not None:
+                        cand["offer_after_seconds"] = p_spec["offer_after_seconds"]
+                if "placement_mode" in p_spec:
+                    cand["placement_mode"] = p_spec["placement_mode"]
+                if "placement_machines" in p_spec:
+                    cand["placement_machines"] = _thaw(p_spec["placement_machines"])
+                candidate_tasks.append(cand)
+            if semantic_digest({**base_envelope, "tasks": candidate_tasks}) == existing_digest:
+                return True
+    return False
+
+
 def submission_request_matches_existing(
     submission: Mapping[str, Any],
     request: SubmissionPlanInput,
@@ -277,9 +474,9 @@ def submission_request_matches_existing(
     On ranked Projects, ``run --group G`` (implicit group-pool) and
     ``run --group G --sharing private`` (explicit private) produce distinct
     ``raw_request_digest`` values and never conflate. Historical operations
-    created on legacy ``cursor_v1`` Projects before ranked activation
-    (``scheduling_model is None`` and no ``default_grouped_placement`` in
-    ``resolved_context``) remain replay-compatible across activation.
+    created on ``v1.4.6`` ranked Projects (which hashed legacy/defaulted
+    placement keys) or legacy ``cursor_v1`` Projects before ranked activation
+    remain replay-compatible across upgrades.
     """
     existing_digest = submission.get("raw_request_digest")
     if not isinstance(existing_digest, str) or not existing_digest:
@@ -294,7 +491,10 @@ def submission_request_matches_existing(
         )
         if is_historical_legacy:
             legacy_request = request.for_project_model(ranked=False)
-            return existing_digest == legacy_request.raw_request_digest
+            if existing_digest == legacy_request.raw_request_digest:
+                return True
+    if ranked_project:
+        return _matches_v146_persisted_digest(submission, effective_request, existing_digest)
     return False
 
 
@@ -359,6 +559,7 @@ def _resolved_specs(
     cfg: Any = None,
     allocate_task_ids: bool = True,
     kind: str = "",
+    ranked_project: bool = True,
 ) -> list[dict[str, Any]]:
     if working_directory is None:
         working_directory = str(Path.cwd())
@@ -378,7 +579,6 @@ def _resolved_specs(
         if task_id in seen:
             raise ValueError(f"duplicate task_id {task_id!r} in submission.")
         seen.add(task_id)
-        home_machine = _resolved_home(raw.get("home_machine"), submitting_machine)
         name = raw.get("name")
         if name is None and kind == "manifest":
             key = raw.get("key")
@@ -388,6 +588,59 @@ def _resolved_specs(
                 from .task_naming import derive_task_name
 
                 name = derive_task_name(command)
+
+        explicit_p_mode: str | None = None
+        explicit_p_machines: list[str] | None = None
+        if "placement" in raw:
+            norm_p = _normalize_raw_fork_b_placement(raw["placement"])
+            p_mode = norm_p["mode"]
+            if p_mode == "group":
+                resolved_p_machines: list[str] = []
+            else:
+                resolved_p_machines = sorted(
+                    {submitting_machine if m == "current" else str(m) for m in norm_p["machines"]}
+                )
+            if ranked_project:
+                home_machine = (
+                    resolved_p_machines[0]
+                    if p_mode == "machines" and len(resolved_p_machines) == 1
+                    else submitting_machine
+                )
+                sharing_mode = "private"
+                fallback_machines: str | list[str] = "group"
+                offer_after_seconds = None
+                explicit_p_mode = p_mode
+                explicit_p_machines = resolved_p_machines
+            else:
+                if p_mode == "group":
+                    home_machine = submitting_machine
+                    sharing_mode = "spillover"
+                    fallback_machines = "group"
+                else:
+                    home_machine = resolved_p_machines[0]
+                    if len(resolved_p_machines) == 1:
+                        sharing_mode = "private"
+                        fallback_machines = "group"
+                    else:
+                        sharing_mode = "spillover"
+                        fallback_machines = resolved_p_machines[1:]
+                offer_after_seconds = None
+        else:
+            home_machine = _resolved_home(raw.get("home_machine"), submitting_machine)
+            sharing_mode = raw.get("sharing_mode", "private")
+            fallback_machines = raw.get("fallback_machines", "group")
+            offer_after_seconds = raw.get("offer_after_seconds")
+            if "placement_mode" in raw:
+                explicit_p_mode = raw["placement_mode"]
+            if "placement_machines" in raw:
+                raw_pm = raw["placement_machines"] or []
+                explicit_p_machines = sorted(
+                    {
+                        submitting_machine if m == "current" else validate_identifier(m, "placement_machines")
+                        for m in raw_pm
+                    }
+                )
+
         resolved_item: dict[str, Any] = {
             "task_id": task_id,
             "name": name,
@@ -396,15 +649,15 @@ def _resolved_specs(
             "working_directory": raw.get("working_directory", working_directory),
             "requested_gpus": raw.get("requested_gpus", 1),
             "requested_cpus": raw.get("requested_cpus"),
-            "sharing_mode": raw.get("sharing_mode", "private"),
-            "fallback_machines": raw.get("fallback_machines", "group"),
-            "offer_after_seconds": raw.get("offer_after_seconds"),
+            "sharing_mode": sharing_mode,
+            "fallback_machines": fallback_machines,
+            "offer_after_seconds": offer_after_seconds,
             "depends_on_task_ids": normalize_dependency_ids(raw.get("depends_on_task_ids")),
         }
-        if "placement_mode" in raw:
-            resolved_item["placement_mode"] = raw["placement_mode"]
-        if "placement_machines" in raw:
-            resolved_item["placement_machines"] = list(raw["placement_machines"])
+        if explicit_p_mode is not None:
+            resolved_item["placement_mode"] = explicit_p_mode
+        if explicit_p_machines is not None:
+            resolved_item["placement_machines"] = explicit_p_machines
         result.append(resolved_item)
     key_ids = {raw["key"]: item["task_id"] for raw, item in zip(specs, result, strict=True) if "key" in raw}
     explicit = {raw["task_id"]: i for i, raw in enumerate(specs) if raw.get("task_id") is not None}
@@ -742,6 +995,9 @@ def _resolve_submission_plan(
     submitting_machine = cfg.machine_name
     working_directory = str(Path.cwd())
     is_canonical = True
+    from .submission import _ranked_placement_from_resolved
+
+    request = request.for_project_model(ranked=True)
     resolved = _resolved_specs(
         request.specs,
         submitting_machine,
@@ -749,36 +1005,26 @@ def _resolve_submission_plan(
         cfg=cfg,
         allocate_task_ids=allocate_task_ids,
         kind=request.kind,
+        ranked_project=True,
     )
     for item in resolved:
         _task_spec(item, is_canonical=is_canonical)
     staging_order = task_staging_order(resolved) if allocate_task_ids else ()
-    from .project_format import is_ranked_queue_project
-    from .submission import _ranked_placement_from_resolved
-
-    ranked_project = is_ranked_queue_project(cfg)
-    request = request.for_project_model(ranked=ranked_project)
-    if ranked_project:
-        machines_to_validate: set[str] = set()
-        if not request.group_name:
-            for item in resolved:
-                mode, machines = _ranked_placement_from_resolved(
-                    item,
-                    group_name=None,
-                    default_grouped_placement=None,
-                )
-                if mode == "group":
-                    raise SubmissionTargetInvalid("ungrouped tasks cannot use group-pool placement.")
-                for machine in machines:
-                    if machine != submitting_machine:
-                        machines_to_validate.add(machine)
-        for machine in sorted(machines_to_validate):
-            _validate_target_machine_record(cfg, machine)
-    else:
-        for machine in sorted(
-            {item["home_machine"] for item in resolved if item["home_machine"] != submitting_machine}
-        ):
-            _validate_target_machine_record(cfg, machine)
+    machines_to_validate: set[str] = set()
+    if not request.group_name:
+        for item in resolved:
+            mode, machines = _ranked_placement_from_resolved(
+                item,
+                group_name=None,
+                default_grouped_placement=None,
+            )
+            if mode == "group":
+                raise SubmissionTargetInvalid("ungrouped tasks cannot use group-pool placement.")
+            for machine in machines:
+                if machine != submitting_machine:
+                    machines_to_validate.add(machine)
+    for machine in sorted(machines_to_validate):
+        _validate_target_machine_record(cfg, machine)
 
     group = None
     group_precondition = _group_precondition(None)
@@ -786,8 +1032,6 @@ def _resolve_submission_plan(
     if request.group_name:
         lock_context = group_lock(cfg.shared_root, request.group_name) if acquire_group_lock else nullcontext()
         with lock_context:
-            if not ranked_project:
-                assert_group_ready_members_writable(cfg)
             group_file = group_path(cfg.shared_root, request.group_name)
             if group_file.exists():
                 group_reader = read_group_raw if acquire_group_lock else read_group
@@ -805,7 +1049,7 @@ def _resolve_submission_plan(
             resolved,
             group_name=request.group_name,
             planned_workers=planned_workers,
-            is_ranked=ranked_project,
+            is_ranked=True,
             default_grouped_placement=request.default_grouped_placement,
         )
     else:
@@ -816,7 +1060,7 @@ def _resolve_submission_plan(
             resolved,
             group_name=None,
             planned_workers={submitting_machine: {}},
-            is_ranked=ranked_project,
+            is_ranked=True,
             default_grouped_placement=None,
         )
 

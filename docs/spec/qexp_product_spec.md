@@ -1,37 +1,39 @@
 ---
 doc_type: spec
 status: active
-updated_at: 2026-12-12
+updated_at: 2026-12-13
 archived_at:
 ---
 
 # qexp Product Spec
 
-## Project format in 1.4.0
+## Project format in 1.5.0 (`ranked-queue-v1`)
 
-New Projects use Project format 7 with a ready-v2 writer floor and an empty
-required capability list. Opening an unsupported Project fails before mutation.
-Run the single-Project offline migration after preparing the 1.3.35 bridge.
-Task, Group and Attempt metadata keeps record schema 6. Shared registrations
-use version 1 with a boolean `recovery_prepared`. Enrollment publishes a new
-eligible registration as unprepared until the local rollback journal has been
-retired durably. A Project can be inspected or accept unactivated submissions
-before this machine registers. MachineRuntime storage is unchanged.
+New Projects use Project format 7 with `required_capabilities: ["task-events-v1", "ranked-queue-v1"]`,
+`<project>/.qexp/scheduling/rank-authority.json`, and the `<project>/.qexp/ready_v3/` First-Fit
+bucket index initialized in `active` state (with no legacy `.qexp/indexes/ready/` or
+`.qexp/operations/availability/` scaffolding). Opening an unsupported or un-activated `cursor_v1`
+Project fails closed before mutation. Existing `1.4.6` format-7 Projects upgrade via `L1` machine-rolling
+package installation and `qexp agent restart`: once all active registered peers advertise
+`"ranked-queue-v1"`, `agent/upgrade_discovery.py` activates `ranked-queue-v1` automatically (or an
+operator triggers/recovers activation explicitly with
+`qexp admin upgrade advance --project PATH --enable-ranked-queue`). The retired `1.4.0` offline Task ID
+converter (`qexp admin migrate`) is removed in `1.5.0`. Task, Group, and Attempt metadata keeps
+record schema 6. Shared registrations use version 1 with a boolean `recovery_prepared`. Enrollment
+publishes a new eligible registration as unprepared until the local rollback journal has been retired
+durably. A Project can be inspected or accept unactivated submissions before this machine registers.
 
-The offline converter accepts a completed released 1.3.35 bridge and its own
-interrupted conversion. Fresh and converted Projects use the same Group directory
-pin, locator layout and root-bound working-set index. The agent reports the ready-v2
-writer capability. A v1 ready writer declaration blocks writes and index repair.
-Terminal bridge Attempts with no execution authority store a null authority mode,
-preserving their attribution, outcome and retry restrictions. The online migration coordinator remains available for future
-plugins, including bounded advancement, progress reporting, pause and recovery.
+Historical terminal (`succeeded`, `failed`, `cancelled`) `cursor_v1` Task records remain directly
+readable on disk without an offline rewrite, normalizing in memory to Fork B+ `placement` with
+`scheduling = None`. Terminal Attempts with no execution authority store a null authority mode,
+preserving their attribution, outcome, and retry restrictions.
 
 ## One machine name per MachineRuntime
 
 A MachineRuntime has exactly one machine name, `agent.name`, set by `qexp agent init --machine NAME`.
 Every Project registered on that runtime uses it: `qexp project register PATH` and
 `qexp project register --from-pool` always enroll under `agent.name`, and the command accepts no
-per-Project name. Task `home_machine`, Group Worker Sets and shared registrations therefore name the
+per-Project name. Task `placement.machines`, Group Worker Sets and shared registrations therefore name the
 same machine that `qexp ps`, `qexp agent status`, `qexp admin binding` and `qexp run` display.
 
 `qexp agent name --set-to NAME` and `qexp agent config set --name NAME` succeed only when no local
@@ -42,8 +44,9 @@ already uses is always allowed.
 
 Replacement hardware that takes over a lost machine initializes under that machine's name
 (`qexp agent init --machine g2`) and runs `qexp project register PATH --adopt-existing` for each
-expired `g2` registration. A peer that helps without becoming `g2` uses Group Worker spillover,
-or retires the expired peer with `qexp admin retire` and retries or cancels its Tasks.
+expired `g2` registration. A peer that helps without becoming `g2` joins the Group Worker Set
+(with `placement.mode = "group"` or `qexp task placement set`), or retires the expired peer with
+`qexp admin retire` and retries or cancels its Tasks.
 Two hosts using one name in a Project is a machine-level naming collision; the superseded host
 removes the Project locally or renames itself once no other bindings remain.
 
@@ -59,14 +62,14 @@ for that binding. Project write commands,
 `project enable` and `admin rebind` fail with the same guidance; `project disable` and
 `project remove` stay available.
 
-### Explicit remote home machines
+### Explicit remote target workers
 
-`--home-machine NAME` still selects any machine with a current Project machine record. When the
-named home differs from the submitting machine and its shared registration is missing, expired,
-superseded or retired, `--dry-run` reports it in `preview.evidence_gaps`. A committed submission
-reports scheduling readiness `blocked` with reason `home_machine_ineligible`. Both human views
-warn and suggest how to restore scheduling or select the current machine. The committed view
-suggests inspecting the saved Task. The submission JSON keeps `schema_version` 1.
+`--worker NAME` (repeatable) and YAML `placement: {mode: "machines", machines: [...]}` select any
+machine with a current Project machine record (and active Group Worker membership when grouped).
+When every named target machine differs from the submitting machine and its shared registration is
+missing, expired, superseded, or retired, `--dry-run` reports it in `preview.evidence_gaps` and a
+committed submission warns with actionable remediation to restore scheduling or retarget placement.
+The submission JSON keeps `schema_version` 1.
 
 ## One-time registration protocol downtime exception
 
@@ -94,7 +97,7 @@ contract alone is not evidence that those checks have passed.
 
 ## Retiring an expired peer registration
 
-On a current-format 1.4.0 Project, an operator on another registered machine can preview retirement
+On a current-format Project, an operator on another registered machine can preview retirement
 with `qexp admin retire PATH --machine NAME --plan`. Inspect the generation, lease expiry,
 and unresolved work. Resolve active claims and non-terminal Attempts before running
 `qexp admin retire PATH --machine NAME --apply PLAN_ID`. A changed registration, competing
@@ -112,16 +115,17 @@ not block enrollment or execution. Local removal uses `qexp project remove`.
 ## Record schema 6 clock capability and local-safe execution
 
 This section supersedes prior statements that every qexp path needs chrony. Qualified clock
-capability permits `bounded_lease`; without it, machines that already satisfy Task queue scope,
-Worker Set, and fallback rules may win `holder_bound` claims. Locks, CAS, fencing, process
-identity, and local GPU reservations still serialize initial execution, while time-based
-cross-machine takeover is deliberately disabled.
+capability permits `bounded_lease`; without it, machines that satisfy Task `placement`
+(`mode: "group"` or `mode: "machines"`) and Group Worker Set rules may win `holder_bound` claims.
+Locks, CAS, fencing, process identity, and local GPU reservations still serialize initial execution,
+while time-based cross-machine takeover is deliberately disabled.
 
-`queued_home` remains home-only. In `queued_shared`, home and eligible remote workers compete
-and the winning machine's clock capability decides authority mode. Use `qexp task availability set TASK_ID` with `--sharing spillover`, optional
-`--offer-after 10m` and repeated `--fallback-machines`. Use `--sharing private` to
-restrict placement to home. Use `--offer-now` alone to offer an existing spillover Task. Doctor and agent status show provider,
-full/local-safe capability, authority mode, and exact blocked reasons.
+Machine-pinned Tasks (`placement: {mode: "machines", machines: [m1]}`) are claimable only by `m1`.
+Multi-machine (`placement.machines: [m1, m2, ...]`) and group-pool (`placement: {mode: "group", machines: []}`)
+Tasks allow eligible active workers to compete in ranked First-Fit order, and the winning machine's
+clock capability decides authority mode. Retarget unclaimed queued Tasks in place with
+`qexp task placement set TASK_ID --group-pool` or `qexp task placement set TASK_ID --worker MACHINE...`.
+Doctor and agent status show provider, full/local-safe capability, authority mode, and exact blocked reasons.
 
 ## Historical termination diagnostics
 
@@ -426,9 +430,10 @@ or a legacy reader.
 `qexp` is a lightweight, project-scoped experiment command queue for a trusted set of GPU
 machines.
 
-It is local-first:
+It is local-first for standalone work and Group-pooled across declared workers:
 
-- a Task defaults to the machine from which it is submitted
+- an ungrouped Task defaults to the machine from which it is submitted (`placement = {mode: "machines", machines: [<current>]}`)
+- a grouped Task defaults to its Group's active Worker Set (`placement = {mode: "group", machines: []}`), or pins to explicit machines via `--worker MACHINE` / `placement: {mode: "machines", machines: [...]}`
 - each machine has at most one active global `qexp agent`, serving explicitly registered projects
 - process, PID, local launch backend, and GPU reservation remain machine-local; qexp-captured
   Attempt stdout/stderr logs are shared for cross-machine inspection
@@ -438,11 +443,11 @@ the agent's current environment. Execution does not depend on interactive-shell 
 `show --watch` and `logs --follow` provide continuous read-only observation over shared truth
 and Attempt logs.
 
-It may optionally cooperate across machines:
+It cooperates across machines through ranked First-Fit scheduling:
 
-- a Task can permit spillover beyond its home machine
-- users or elapsed-time policy can offer unclaimed Tasks to a shared pool
-- idle eligible agents can pull shared Tasks
+- Tasks receive monotonic `scheduling.queue_rank` values at submission time (total order `(queue_rank, task_id)`)
+- idle eligible agents pull fitting queued Tasks from `ready_v3` in ranked First-Fit order
+- operators can reorder, pause/resume, or retarget unclaimed queued Tasks in place (`qexp task move`, `qexp task pause|resume`, `qexp task placement set`)
 - one globally exclusive claim decides who executes
 
 qexp does not require a central scheduler service and does not act as a remote shell.
@@ -454,9 +459,9 @@ It is responsible for:
 - organizing Tasks into a bounded Experiment Group
 - recording scheduling and execution Attempt history
 - running a lightweight local agent
-- showing Group, Task, Attempt, machine, and queue state
-- cancelling and retrying work
-- coordinating optional home-first spillover
+- showing Group, Task, Attempt, machine, and ranked queue state
+- cancelling, retrying, reordering, pausing/resuming, and retargeting work
+- coordinating multi-machine Group Worker Set and machine-subset placement
 - diagnosing and repairing scheduler metadata
 
 It is not responsible for:
@@ -508,33 +513,34 @@ not promise remote wake-up. The user therefore needs to SSH into each intended m
 start or wake its agent.
 
 Once the user already has 10 SSH sessions open, submitting one machine-specific manifest
-in each session is natural and efficient:
+in each session (optionally pinned with `--worker` or `placement: {mode: machines, machines: [current]}`)
+is natural and efficient:
 
 ```text
-g1: qexp run -f runs-g1.yaml --group stage-c1
-g2: qexp run -f runs-g2.yaml --group stage-c1
+g1: qexp run -f runs-g1.yaml --group stage-c1 --worker g1
+g2: qexp run -f runs-g2.yaml --group stage-c1 --worker g2
 ...
-g10: qexp run -f runs-g10.yaml --group stage-c1
+g10: qexp run -f runs-g10.yaml --group stage-c1 --worker g10
 ```
 
-This is not a product failure or an obsolete workflow. It expresses deliberate ownership:
-each machine receives first responsibility for the Tasks submitted there.
+This is not a product failure or an obsolete workflow. It expresses deliberate placement:
+each machine executes the Tasks pinned to it while Group observation aggregates all 10 submissions.
 
 ### 4.3 Why One Submission Must Also Work
 
-The same user may prefer to submit all 200 Tasks from g1 and then activate the remaining
-agents:
+The same user may prefer to submit all 200 Tasks from g1 into a Group Worker Set and then activate
+the remaining agents:
 
 ```text
-g1: submit all work
+g1: submit all work into stage-c1 (workers g1..g10, group-pool placement)
 g2...g10: start agents later
 ```
 
 This should not require 10 public Batch objects or manual reshaping of the experiment.
-Tasks should begin with a home machine and enter shared spillover only when user policy
-permits.
+Agents claim only work they can promptly execute, leaving remaining Tasks queued in monotonic
+`queue_rank` order for newly activated workers.
 
-### 4.4 Why Capacity Must Be Borrowed Dynamically
+### 4.4 Why Capacity Must Be Pooled and Controlled Dynamically
 
 Machine load is rarely balanced:
 
@@ -543,33 +549,25 @@ Machine load is rarely balanced:
 - agent activation times may differ
 - GPU counts and Task GPU requirements may differ
 
-Users need local ownership without permanently stranding work on an overloaded machine.
-On legacy `cursor_v1` Projects, the required behavior is owner-first work stealing:
+In `ranked-queue-v1` (Fork B+):
 
-1. the home machine gets first refusal
-2. the Task remains unclaimed while waiting locally
-3. policy may offer it to a shared pool
-4. any eligible idle agent may claim it
-5. the home agent may also claim it later if it becomes free
-
-On `ranked-queue-v1` Projects (Fork B+, owner-approved amendment), `home_machine` first-refusal,
-`home-before-shared`, `sharing_mode`, `fallback_machines`, `offer_after`, and `queue_scope` are
-retired in favor of orthogonal Task eligibility (`placement: {mode: "group" | "machines", machines: [...]}`),
-submission-time monotonic logical ordering (`scheduling.queue_rank`, total order `(queue_rank, task_id)`),
-and in-place unclaimed controls (`qexp run --front`, `qexp task move --front|--back`,
-`qexp task pause/resume`, and `qexp task placement set --group-pool|--worker ...`).
-
-Users express this through story-level controls rather than editing placement fields:
+1. Task **eligibility** (`placement: {mode: "group" | "machines", machines: [...]}`) is orthogonal to
+   **logical queue order** (`scheduling.queue_rank`, total order `(queue_rank, task_id)`).
+2. Candidate dispatch uses **First-Fit** across `(queue_rank, task_id)` (Invariant 1): a wide
+   head-of-line Task that does not fit currently unreserved GPUs does not block narrower fitting
+   Tasks behind it unless an explicit `Gather` overlay is active.
+3. Unclaimed queued Tasks can be reordered, paused/resumed, or retargeted in place without changing
+   Task ID, Attempt history, or dependency edges:
 
 ```bash
-qexp task availability set <task-id> --sharing spillover
-qexp task availability set <task-id> --sharing spillover --offer-after 10m
-qexp task availability set <task-id> --sharing spillover --fallback-machines g2 --fallback-machines g3
-qexp task availability set <task-id> --sharing private
+qexp run --front --group stage-c1 -- python urgent.py
+qexp task move <task-id> --front
+qexp task move <task-id> --back
+qexp task pause <task-id>
+qexp task resume <task-id>
+qexp task placement set <task-id> --group-pool
+qexp task placement set <task-id> --worker g2 --worker g3
 ```
-
-`share` expands the candidate set; it does not transfer ownership away from the home machine.
-`unshare` clears sharing policy and deadlines while preserving the Task home machine.
 
 ### 4.5 Why Failure Recovery Is Conservative
 
@@ -579,24 +577,27 @@ while disconnected from the shared filesystem or network.
 Automatically starting the same Task elsewhere can therefore create duplicate execution
 and conflicting side effects. qexp must distinguish:
 
-- an unclaimed queued Task whose home machine is unavailable
+- an unclaimed queued Task whose pinned worker is unavailable
 - a pre-launch claim that can be safely released
 - a running Attempt whose process state is unknown
 
-Only the first two may be automatically returned to schedulable work under defined rules.
-An ambiguously running durable Attempt retains ownership and blocks automatic retry. Historical
-`orphaned` records from supported older sources remain readable and recoverable.
+Only a pre-launch claim may be automatically returned to schedulable work after proven expiry, while
+an unclaimed queued Task pinned to an offline worker can be retargeted explicitly with
+`qexp task placement set`. An ambiguously running durable Attempt retains ownership and blocks
+automatic retry. Historical `orphaned` records from supported older sources remain readable and
+recoverable.
 
 ## 5. Product Goals
 
 qexp must:
 
 - keep single-Task submission lightweight
-- preserve current-machine behavior by default
+- preserve current-machine execution by default for ungrouped Tasks
 - let several machine-local submissions populate one Experiment Group
-- support one-machine submission followed by gradual agent activation
-- use home-first placement rather than immediate unrestricted global competition
-- allow explicitly permitted spillover to idle machines
+- support one-machine Group submission followed by gradual agent activation
+- separate orthogonal placement eligibility (`group` vs `machines`) from monotonic `queue_rank` order
+- dispatch eligible Tasks in ranked First-Fit order without head-of-line starvation from wide Tasks
+- support in-place reordering, single-Task pause/resume, and placement retargeting for unclaimed queued Tasks
 - keep logical Task counts stable across retries
 - preserve concrete machine-specific Attempt history
 - support later additions to an open Experiment Group
@@ -625,7 +626,7 @@ It may receive Tasks:
 - through multiple commands
 - from multiple machines
 - at different times
-- with different home or fallback placement
+- with group-pool or machine-subset placement
 
 Every published Group accepts later submissions, including while dispatch is paused.
 
@@ -636,14 +637,14 @@ Group is the primary observation and management boundary.
 A Task is one logical command that should eventually succeed, fail, be cancelled, or
 become blocked pending recovery.
 
-Task identity is stable across retry. Task owns:
+Task identity is stable across retry and in-place queue controls. Task owns:
 
 - command and working directory
-- requested qexp GPU count
+- requested qexp GPU count (or CPU slot count on the CPU lane)
 - Group membership
-- home machine
-- sharing policy and fallback constraint
-- current queue scope
+- Fork B+ `placement` (`mode: "group" | "machines"`, sorted unique `machines`)
+- `scheduling` state (`queue_rank`, `paused`, `paused_at`, optional `gather` overlay)
+- dependency edges (`depends_on_task_ids`)
 - current Attempt reference
 
 Task does not own a permanent PID, GPU assignment, exit code, or execution machine.
@@ -671,9 +672,9 @@ claimed | starting | running | succeeded | failed | cancelled | orphaned
 `claimed` is pre-launch and revocable through the fenced control protocol. `starting` means
 the final launch gate has committed and local process creation is authorized.
 
-Retry authorizes the next Attempt and returns the same Task to a queue. The concrete
-Attempt is created when a machine later claims that Task, because machine, GPU, claim, and
-fencing data do not exist before claim.
+Retry authorizes the next Attempt and returns the same Task to the queue (preserving its existing
+`queue_rank` and `placement`). The concrete Attempt is created when a machine later claims that Task,
+because machine, GPU, claim, and fencing data do not exist before claim.
 
 ### 6.4 Machine
 
@@ -699,9 +700,9 @@ It owns:
 - local process namespace
 - machine heartbeat and snapshots
 
-A Machine may be the home machine for one Task and a fallback worker for another Task. For a
-single Task, its home machine remains eligible by definition and must not also be listed as a
-helper.
+A Machine may execute ungrouped Tasks pinned to it, grouped Tasks pinned to a machine subset
+containing it, and grouped Tasks with `placement.mode = "group"` in Groups where it is an active
+Worker.
 
 ### 6.5 Submission Operation
 
@@ -1028,198 +1029,77 @@ creation time is unavailable, it may use `running_at`; it must never use `claime
 includes reservation and launch delay. Historical or unverified Attempts without either start
 record display an unavailable duration.
 
-## 9. Home-First Placement Protocol
+## 9. Fork B+ Ranked Placement and Queue Controls (`ranked-queue-v1`)
 
-### 9.1 Submission Policy
+### 9.1 Submission Placement & Manifest Policy
 
 Recommended manifest shape:
 
 ```yaml
 group:
+  name: stage-c1
   workers: [g1, g2, g3, g4]
 
 defaults:
   placement:
-    home_machine: current
-    sharing:
-      mode: spillover
-      fallback_machines: group
-      offer:
-        after_seconds: 600
+    mode: group
 
 tasks:
   - name: exp-001
     command: ["python", "entry.py", "--config", "exp001.yaml"]
 
-  - name: private-control
+  - name: pinned-control
     placement:
-      sharing:
-        mode: private
-    command: ["python", "entry.py", "--config", "private.yaml"]
+      mode: machines
+      machines: [g1]
+    command: ["python", "entry.py", "--config", "pinned.yaml"]
 ```
 
-Defaults:
+Placement rules and defaults:
 
-- `--group` overrides `group.name`; omission of both means an ungrouped private submission
+- `--group` overrides `group.name`; omission of both means an ungrouped standalone submission
 - a manifest `group` configuration block may identify the Group and configure its initial or
   additional Worker Set
 - `group.workers` is the only manifest Worker Set input; root `workers` and
   `defaults.placement.workers` are invalid
-- omitted `home_machine` resolves to the verified submitting machine
-- omitted `sharing.mode` means `private`
-- Task `placement` overlays `defaults.placement` field-by-field rather than replacing the whole
-  object
-- no Task is remotely claimable unless the user explicitly permits it
-- an ungrouped Task must remain private because no Group Worker Set exists to bound remote
-  execution
-- an ungrouped private Task may use a non-current home machine when that machine has a valid
-  current-generation Project machine record; the Task then remains claimable only by that home
-  machine
-- legacy Task-level `sharing_mode`, `fallback_machines`, and `offer_after_seconds` are accepted
-  only as deprecated aliases for the nested fields; declaring both forms for the same semantic
-  field is invalid
+- Fork B+ Task placement uses `placement: {mode: "group" | "machines", machines: list[str]}`:
+  - `mode == "group"` requires a non-null `group_name` and `machines == []` (or omitted in YAML); any active Worker in the Group Worker Set is eligible
+  - `mode == "machines"` requires a non-empty sorted unique list of machine names; when grouped, every listed machine must belong to the Group's planned active Worker Set; when ungrouped, each listed machine must have a valid current-generation Project machine record
+- omitted `placement` defaults to `{"mode": "group", "machines": []}` for grouped submissions and `{"mode": "machines", "machines": [<submitting_machine>]}` for ungrouped submissions
+- `"current"` inside `placement.machines` resolves to the verified submitting machine
+- `tasks[i].placement` overrides `defaults.placement` (and may specify `machines: [...]` alone when `defaults.placement.mode == "machines"`)
+- CLI repeatable `--worker MACHINE` overrides Task placement to `{"mode": "machines", "machines": sorted(unique(workers))}` across single-command, `clone`, and `-f` manifest modes
+- removed legacy `cursor_v1` placement keys (`home_machine`, `sharing`, `sharing_mode`, `fallback_machines`, `offer_after_seconds`) and CLI flags (`--home-machine`, `--sharing`, `--offer-after`, `--fallback-machines`, `--fallback-group`) are rejected before Project mutation
+- historical terminal (`succeeded`, `failed`, `cancelled`) `cursor_v1` Task records on upgraded Projects remain directly readable without an offline rewrite, normalizing in memory to Fork B+ `placement` with `scheduling = None`
 
-`home_machine` expresses first refusal on legacy `cursor_v1` Projects. It must not create an
-execution claim at submission time.
+Effective dispatch eligibility (`effective_dispatch_eligibility(task, group, machine)`) is the intersection of:
 
-On `ranked-queue-v1` Projects, Task placement replaces `placement_policy`/`placement_runtime` with
-the mutually exclusive closed-union Fork B+ fields `placement: {mode: "group" | "machines", machines: [...]}`
-and `scheduling: {queue_rank: int, paused: bool, paused_at: str | null, gather: object | null}`,
-while preserving legacy terminal records (`succeeded`/`failed`/`cancelled`) directly readable until
-lazily normalized on `retry` or `clone`.
+- `task.state.projection == "queued"`, `not task.is_paused`, no cancellation request, and `active_claim is None`
+- when grouped: Group `dispatch_state == "active"`, `machine` is an `active` Group Worker, and `requested_gpus` fits any finite `gpu_limit_gpus`
+- `base_placement(task).allows_machine(machine)` (`True` for `mode == "group"`, or `machine in placement.machines`)
+- no active temporary `Gather` overlay (`scheduling.gather`) targeting a different machine
 
-On legacy `cursor_v1` Projects, Task placement separates user authorization from scheduler state:
+### 9.2 Monotonic `queue_rank`, First-Fit, and Single-Task Pause
 
-```text
-placement_policy:
-  home_machine
-  sharing:
-    mode: private | spillover
-    fallback_constraint
-    offer_policy
+Every live ranked Task carries `scheduling: {queue_rank: int, paused: bool, paused_at: str | null, gather: {gather_id: str, target_machine: str, generation: int} | null}`:
 
-placement_runtime:
-  queue_scope: home | shared
-  offered_at
-  offer_reason
-  offered_by
-```
+- **Logical queue order:** `scheduling/rank-authority.json` allocates monotonic signed integer `queue_rank` blocks atomically at submission commit (`max_rank + 1 .. max_rank + k` by default, or `min_rank - k .. min_rank - 1` with `--front` preserving intra-batch input order). Total candidate ordering is `(queue_rank, task_id)`.
+- **First-Fit candidate selection (Invariant 1):** Candidate selection traverses eligible `(owner_key, eligibility_key, lane, width)` buckets in `ready_v3` across populated widths `1 .. free_capacity` and picks the minimum `(queue_rank, task_id)` whose dependency gate is `ready`. Wide head-of-line Tasks (`width > free_capacity`) do not block narrower fitting Tasks behind them unless an explicit `Gather` overlay is active.
+- **Single-Task pause:** `scheduling.paused = True` (with `paused_at` UTC timestamp and `state.reason = "task_paused"`) applies strictly to unclaimed `queued` Tasks—never to claimed, starting, running, or terminal Tasks. A paused Task is retired from `ready_v3` while keeping its `queue_rank`; resuming clears `paused`/`paused_at` and re-publishes the Task at its original `queue_rank`.
 
-Rules:
+### 9.3 In-Place Unclaimed Queue Controls
 
-- policy is revisioned user intent
-- runtime state may change only within policy
-- `private + shared` is invalid
-- agents may offer a spillover Task but may not convert a private Task into spillover
-- policy changes while claimed or running must not revoke or alter the current Attempt
+Post-submission queue controls mutate only committed, unclaimed `queued` Tasks in place without changing Task ID, Attempt history, or dependency edges (and never migrate or stop a running Attempt):
 
-### 9.2 Sharing Policies
+- `qexp task move <targets...> --front [--dry-run]` allocates a contiguous front rank block (`min_rank - k .. min_rank - 1`), preserving the existing `(queue_rank, task_id)` relative order among moved Tasks.
+- `qexp task move <targets...> --back [--dry-run]` allocates a contiguous back rank block (`max_rank + 1 .. max_rank + k`), preserving relative order among moved Tasks.
+- `qexp task pause <targets...> [--dry-run]` marks unclaimed queued Tasks paused and retires their `ready_v3` entries.
+- `qexp task resume <targets...> [--dry-run]` clears single-Task pause and restores `ready_v3` membership at the unchanged `queue_rank`.
+- `qexp task placement set <targets...> (--group-pool | --worker MACHINE...) [--dry-run]` updates `placement` in place while preserving `queue_rank` and `paused`, moving `ready_v3` bucket membership atomically when indexable (`--group-pool` requires grouped Tasks).
 
-Required policies:
+All four commands support `@queued` bulk selection (filtered to unclaimed queued Tasks), `--dry-run` preview, and `--format json` (`OutputKind.TASK_QUEUE_CONTROL`).
 
-```text
-private     only the home machine may claim
-spillover   the Task may enter the shared pool under its offer policy
-```
-
-Agents may open queue scope only within the user-approved policy. An agent must never turn
-`private` into `spillover` on its own.
-
-Fallback machines are restricted by:
-
-- the Group Worker Set
-- optional Task-specific constraints
-- current machine registration and drain state
-
-Effective remote eligibility is the intersection of all three constraints. No layer may
-broaden the one above it.
-
-### 9.3 Queue Scope
-
-Queued Tasks use:
-
-```text
-queued_home | queued_shared
-```
-
-`queued_home`:
-
-- has no active claim
-- is claimable only by the home machine
-- may become shared if policy permits
-
-`queued_shared`:
-
-- has no active claim
-- remains claimable by the home machine
-- is also claimable by permitted fallback machines
-- stays shared until claimed or otherwise controlled
-
-The home agent does not need a separate operation to take work back. It competes for the
-same shared Task when it becomes idle.
-
-### 9.4 Sharing And Offering Work
-
-Queued placement controls may change only committed, unclaimed queued Tasks. They do not migrate
-or stop a running Attempt.
-
-Supported controls:
-
-- `qexp task availability set <task-id> --sharing spillover` makes a grouped Task immediately available to eligible Group
-  helpers while retaining home eligibility.
-- `qexp task availability set <task-id> --sharing spillover --offer-after 10m` records a bounded deadline. An authorized Group
-  worker offers it only after current clock evidence proves the deadline has elapsed,
-  even when the home agent is stopped.
-- `qexp task availability set <task-id> --sharing spillover --fallback-machines g2 --fallback-machines g3` restricts helper eligibility to active Group
-  workers. The home machine must not be listed because it remains eligible by definition.
-- `qexp task availability set <task-id> --sharing private` resets policy to private, queue scope to home, and clears
-  delayed-offer state.
-- `qexp task availability set <task-id> --offer-now` requires an already-spillover Task. It cannot convert a
-  private Task into spillover.
-
-Successful placement controls return a human-readable result by default and a stable JSON
-envelope with `--format=json`. The envelope contains action, Task, Group, home machine, eligible
-helpers, effective time, resulting queue state, idempotency, operation id, and message.
-
-These are the only first-release triggers. The first-release manifest does not accept or
-advertise `on_overload`, `min_local_wait_seconds`, `max_offer_per_cycle`, or
-`cooldown_seconds`. Heartbeat staleness does not bypass `after_seconds`; the user may offer
-the Task manually when earlier sharing is required.
-
-Heartbeat-based early offering is a possible target capability, not a first-release
-promise. It requires a separate future product contract and acceptance criteria.
-
-Automatic overload offering is a future capability. It must not ship until deterministic
-thresholds, bounded selection, cooldown behavior, observability, and acceptance tests are
-specified. Machine snapshots may be advisory input to that future policy but can never
-directly allocate a Task to a remote machine.
-
-Elapsed-time offering does not require a central coordinator. Task commit persists
-`queued_home_at` and `offer_eligible_at`. Any active Group worker agent may scan due
-spillover Tasks and attempt a revisioned `queued_home -> queued_shared` transition.
-The home may also evaluate while draining. A different evaluator must be an active
-worker in that Task's Group; draining, removed, and non-member helpers cannot offer it.
-Membership is checked under the Group and Task locks. An ungrouped Task retains its
-supported home-only evaluator and cannot be offered by a helper.
-
-Rules:
-
-- timestamps use UTC wall-clock time on hosts required to run time synchronization
-- manual and elapsed-time triggers are the alternative first-release ways to authorize
-  the same idempotent transition
-- a concurrent claim or control transition changes the Task revision and makes a stale
-  offer attempt fail
-- correctness comes from authoritative Task state and CAS, not from the scanning agent or
-  a derived due-time index
-- bounded clock skew may slightly change the first-refusal duration but cannot broaden
-  placement authorization
-- the evaluator compares its own conservative UTC lower bound with the deadline UTC
-  upper bound derived from persisted creator evidence; machines' monotonic instants
-  are never compared, and zero delay still requires proof after submission commit
-- offering does not assign a claim or broaden fallback restrictions; normal shared
-  scheduling chooses the subsequent execution machine
-
-### 9.5 Claims
+### 9.4 Claims
 
 A claim is created only when an agent can promptly execute the Task.
 
@@ -1250,11 +1130,11 @@ being treated as free capacity.
 
 ## 10. Group Worker Set and Runtime Elasticity
 
-A Group Worker Set defines which machines may execute Group Tasks. For shared Tasks, it is
-also the maximum fallback-machine scope. When a Python submission supplies a per-machine
-`worker_set` mapping, each declaration accepts only `scheduling_role` and `gpu_limit_gpus`.
-Omitting them selects the primary role and no GPU limit. Unknown declaration fields fail
-validation before the submission is recorded.
+A Group Worker Set defines which machines may execute Group Tasks. For group-pool and
+machine-subset grouped Tasks, it is the maximum execution scope. When a Python submission supplies
+a per-machine `worker_set` mapping, each declaration accepts only `scheduling_role` and
+`gpu_limit_gpus`. Omitting them selects the primary role and no GPU limit. Unknown declaration
+fields fail validation before the submission is recorded.
 
 ### 10.1 Primary and Borrow Resource Pools
 
@@ -1265,15 +1145,13 @@ Each active Group Worker has one scheduling role:
   primary demand on that machine.
 
 Worker role is a local admission ordering rule after Task placement authorization. It does not
-broaden a private Task, alter a Task's home/fallback policy, reserve capacity, or preempt an
-existing Attempt. On legacy `cursor_v1` Projects, a primary demand that is runnable now or
-waiting only for qexp GPU aggregation blocks new borrow admission. On `ranked-queue-v1` Projects
-(Fork B+ Invariant 2), only currently fitting (`runnable_now`) Primary Tasks—and, when enabled,
-explicitly `Gather`ed Primary Tasks—block `borrow` and `Idle Job` on both GPU and CPU lanes;
-un-gathered wide Primary Tasks that do not fit currently unreserved capacity never withhold
-capacity from fitting `primary` or `borrow` work, while recording `min_aggregation_needed` so
-cached emptiness proofs invalidate as soon as free capacity reaches that width. Existing borrow
-Attempts continue after primary demand appears; only later borrow claims stop.
+broaden `placement.machines`, reserve capacity, or preempt an existing Attempt. Under Fork B+
+**Invariant 2** (`primary_demand`), only currently fitting (`runnable_now`) Primary Tasks—and, when
+enabled, explicitly `Gather`ed Primary Tasks—block `borrow` and `Idle Job` on both GPU and CPU
+lanes; un-gathered wide Primary Tasks that do not fit currently unreserved capacity never withhold
+capacity from fitting `primary` or `borrow` work, while recording `min_aggregation_needed` so cached
+`ready_v3` emptiness witnesses invalidate as soon as free capacity reaches that width. Existing
+borrow Attempts continue after primary demand appears; only later borrow claims stop.
 
 An enabled Project whose primary demand cannot be established also blocks new
 borrow in that resource lane. Returning failures and bounded maintenance yield
@@ -1286,20 +1164,17 @@ the registry commit, but never removes its reservations or supervision duties.
 All remaining admission checks still apply before another Project borrows.
 
 With Project I/O isolation, borrow eligibility comes from independent bounded
-primary scans, not the ordinary dispatch cursor reaching its end. All enabled
-bindings must complete the same scan and verification round. Missing or changed
-evidence denies borrowing without stopping healthy primary work. On legacy `cursor_v1`
-Projects, waiting for resource aggregation still counts as demand; on `ranked-queue-v1`
-Projects, un-gathered wide Primary Tasks do not block borrow (Invariant 2) and instead
-record `min_aggregation_needed` for proof invalidation; a request exceeding machine
-capacity does not count as demand in either model. A proof permits one new local reservation in the current
-controller turn and is discarded after restart or prerequisite changes. CPU and
-GPU borrow reservations retain their actual admission role for later inspection.
-Creating that provisional machine-local reservation is separate from selecting
-its shared claim request. A missed request grant neither extends the proof nor
-forces a full rescan for an already-created exact offer. Shared claim validation
-and existing provisional-offer recovery still determine whether it becomes an
-Attempt; no training starts merely because an offer was allocated.
+`ready_v3` primary scans (`probe_ranked_primary_demand`), not dispatch exhaustion. All enabled
+bindings must complete the same scan and emptiness-witness verification round. Missing or changed
+evidence denies borrowing without stopping healthy primary work. Un-gathered wide Primary Tasks do
+not block borrow (Invariant 2) and instead record `min_aggregation_needed` for witness invalidation;
+a request exceeding machine capacity does not count as demand. A proof permits one new local
+reservation in the current controller turn and is discarded after restart or prerequisite changes.
+CPU and GPU borrow reservations retain their actual admission role for later inspection. Creating
+that provisional machine-local reservation is separate from selecting its shared claim request. A
+missed request grant neither extends the proof nor forces a full rescan for an already-created exact
+offer. Shared claim validation and existing provisional-offer recovery still determine whether it
+becomes an Attempt; no training starts merely because an offer was allocated.
 
 `gpu_limit_gpus` is `null` or a positive integer for both Worker roles. `null` removes only the
 Group-level GPU limit; visible free qexp GPUs, placement, primary demand, and machine-wide
@@ -1315,18 +1190,19 @@ truth changes without re-registration.
 
 Worker Set invariants:
 
-- every grouped Task's home machine must be a claimable, non-draining Group worker when the
-  Task is committed
+- every machine in a grouped Task's `placement.machines` must be a claimable, non-draining Group
+  worker when the Task is committed (and `placement.mode == "group"` requires at least one
+  claimable, non-draining Group worker)
 - submission never adds the submitting machine to an existing Group's Worker Set implicitly
 - `group create` defaults to `{current}` when `--workers` is omitted; an explicit `--workers`
   list is the exact initial Worker Set
 - either input mode may atomically create a missing named Group; without a worker declaration its
   initial Worker Set is the verified submitting machine, while an explicit declaration is exact
-- an explicitly configured non-current home machine must already be a claimable worker
-- a manifest may add workers explicitly but must not silently remove or replace the existing
-  Worker Set
+- a manifest may add workers explicitly via `group.workers` (and `qexp clone --workers` may append
+  active/new workers), while `qexp run --workers` requires exact match against an existing Group's
+  active Worker Set; neither silently removes or replaces existing workers
 - removal and drain occur only through explicit Group machine operations
-- a draining machine cannot claim either home or shared Tasks from that Group
+- a draining machine cannot claim any Task from that Group
 
 Required operations:
 
@@ -1348,23 +1224,15 @@ recover automatically after interruption and cannot follow a reactivated worker.
 The upgrade itself is automatic and preserves running training; it requires no
 per-project activation command.
 
-
 Adding a machine:
 
-- makes it eligible for compatible queued shared Tasks
+- makes it eligible for compatible queued Group Tasks (`placement.mode == "group"` or later retargeted Tasks)
 - does not modify running or terminal Attempts
 - does not remotely start the agent
 
-Role and GPU-limit changes are Group-lock-linearized. They affect later claims but do not
-revoke a successfully created claim. Drain, remove, pause, cancellation, lease, and fencing keep
-their existing launch-gate meaning.
-
-Live ready membership is a derived, Group-partitioned projection. It records only current ready
-Task generations and is rebuilt from Task, Group, Submission, ready-marker, and candidate truth.
-Worker role changes therefore update candidates only for that Group's live references, rather than
-scanning project Task history. A missing, building, damaged, or revision-changing projection makes
-the primary-demand probe unresolved and blocks new borrow admission; it never means that primary
-demand is absent.
+Role and GPU-limit changes are Group-lock-linearized. They affect later claims and invalidate
+`ready_v3` emptiness witnesses via `groups_digest`, without revoking an already created claim.
+Drain, remove, pause, cancellation, lease, and fencing keep their existing launch-gate meaning.
 
 Draining a machine:
 
@@ -1374,17 +1242,17 @@ Draining a machine:
   work
 
 Removal must fail and report blocking Task IDs when any queued Task would become
-unclaimable. In particular:
+unclaimable (`post_transition_eligibility`). In particular:
 
-- a private Task whose home is the draining machine must be explicitly rehomed, have its
-  queued placement policy changed, or be cancelled
-- a `queued_home` spillover Task must be atomically offered, explicitly rehomed, or
-  cancelled
-- an already `queued_shared` Task may remain when another claimable worker is still allowed
-  by its fallback constraint and its static GPU quota can fit the Task; temporary
-  occupancy and Group pause do not count as structural stranding
-- queued availability changes remain allowed while the home worker is draining,
-  so sharing or offering work can resolve the blocker
+- every remaining unclaimed queued Task in the Group must retain at least one `active` Worker
+  permitted by `base_placement(task)` whose static `gpu_limit_gpus` can fit `requested_gpus`
+  (temporary Gather overlays, temporary occupancy, and Group/Task pause do not alter structural
+  stranding analysis)
+- a Task pinned solely to the draining machine (`placement: {mode: "machines", machines: [g5]}`)
+  must be retargeted via `qexp task placement set <task-id> (--group-pool | --worker ...)` or
+  cancelled before removal can complete
+- queued `task placement set` changes remain allowed while a previously listed worker is draining,
+  provided the new target placement has an active eligible worker
 - forced removal does not bypass queued-work safety checks
 
 Removal can remain `converging` while background membership confirmation catches
@@ -1409,7 +1277,7 @@ qexp run -- python train.py --config configs/a.yaml
 Expected behavior:
 
 - no YAML or Group is required
-- home machine defaults to current machine
+- `placement` defaults to `{mode: "machines", machines: [<current>]}`
 - remote claim is disabled by default
 - the current machine agent may auto-start
 
@@ -1419,55 +1287,55 @@ The user SSHs to each machine because its on-demand agent may be asleep.
 
 ```bash
 # g1
-qexp run -f runs-g1.yaml --group stage-c1
+qexp run -f runs-g1.yaml --group stage-c1 --worker g1
 
 # g2
-qexp run -f runs-g2.yaml --group stage-c1
+qexp run -f runs-g2.yaml --group stage-c1 --worker g2
 ```
 
-The same pattern continues through g10.
+The same pattern continues through g10 (or omits `--worker` to pool across `stage-c1`'s Worker Set).
 
 Expected behavior:
 
 - all Tasks belong to `stage-c1`
-- each Task defaults to the machine where it was submitted
+- `--worker gN` pins each batch to `gN` (or omitting `--worker` pools across `stage-c1`)
 - no public Batch objects are created
 - Group observation aggregates all 10 submissions
 - this workflow remains fully supported and is not treated as a compatibility fallback
 
 ### 11.3 Submit Once, Wake Other Agents Later
 
-The user submits all Tasks from g1 with spillover enabled, then SSHs to g2 through g10 and
-starts their agents.
+The user submits all Tasks from g1 into a Group with Worker Set `g1..g10` (default `mode: "group"`),
+then SSHs to g2 through g10 and starts their agents.
 
 Expected behavior:
 
-- Tasks begin with the configured home machine
+- Tasks are committed in monotonic `queue_rank` order with `placement = {mode: "group", machines: []}`
 - g1 claims only work it can promptly execute
-- remaining Tasks stay unclaimed
-- Tasks enter the shared pool only under their offer policy
-- newly activated agents pull compatible shared Tasks
+- remaining Tasks stay unclaimed in `ready_v3`
+- newly activated agents pull fitting queued Tasks in ranked First-Fit order
 - one global claim prevents duplicate execution
 
 If balanced simultaneous start matters, the user may submit into a paused Group, start all
 agents, and then resume the Group.
 
-### 11.4 Busy Home Machine Shares Work
+### 11.4 Busy Pinned Machine Pools or Reorders Work
 
-The home machine has no immediate qexp GPU capacity. The user either waits for the Task's
-`after_seconds` deadline or explicitly offers selected Tasks:
+A machine `g1` has a backlog of pinned Tasks while other Group workers are idle. The user retargets
+selected unclaimed queued Tasks to the Group pool (or specific workers) or moves urgent work to the
+front:
 
 ```bash
-qexp task availability set <task-id> --offer-now
+qexp task placement set <task-id> --group-pool
+qexp task move <urgent-task-id> --front
 ```
 
 Expected behavior:
 
-- only the selected or deadline-eligible unclaimed Tasks are offered
-- it does not broaden policy beyond user-approved fallback machines
-- it does not release or migrate running work
-- idle fallback agents may claim from the shared pool
-- the home agent may later claim remaining shared Tasks itself
+- only the targeted unclaimed queued Tasks change `placement` or `queue_rank`
+- Task IDs, Attempt history, and dependency edges remain unchanged
+- running Attempts are never released or migrated
+- idle eligible Group agents can immediately claim the retargeted Tasks in ranked First-Fit order
 
 ### 11.5 Add Control Experiments Later
 
@@ -1482,7 +1350,7 @@ Expected behavior:
 - Group total becomes 203
 - prior Task and Attempt history is unchanged
 - the Group becomes active again
-- new control Tasks may use different home or fallback policy
+- new control Tasks receive higher `queue_rank` values (or front ranks with `--front`) and may use group-pool or machine-subset placement
 - a paused Group accepts the addition and queues its Tasks
 
 ### 11.6 Add or Remove Machines During Execution
@@ -1493,7 +1361,7 @@ The user adds g11 after the Group has started:
 qexp group worker set stage-c1 g11 --add
 ```
 
-After g11's agent starts, it may claim compatible shared Tasks.
+After g11's agent starts, it may claim compatible `mode: "group"` queued Tasks.
 
 The user drains g5:
 
@@ -1503,19 +1371,16 @@ qexp group worker drain stage-c1 g5
 
 g5 stops taking new work and finishes current Attempts.
 
-### 11.7 Home Machine Disappears Before Claim
+### 11.7 Worker Disappears Before Claim
 
-For an unclaimed spillover Task:
+For an unclaimed Task eligible on other active workers (`mode: "group"` or multi-machine `placement.machines`):
 
-- its `after_seconds` deadline or explicit `qexp task availability set TASK_ID --offer-now` may move it to
-  `queued_shared`
-- another active eligible agent may claim it
+- another active eligible agent claims it in ranked First-Fit order
 - no orphan exists because no Attempt was active
 
-For a private Task:
+For an unclaimed Task pinned solely to the offline machine (`placement: {mode: "machines", machines: [g1]}`):
 
-- it remains home-only
-- the user must wait, change policy, or restore the home machine
+- it remains pinned until the user restores `g1`, retargets it with `qexp task placement set TASK_ID ...`, or cancels it
 
 ### 11.8 Claimed Machine Disappears
 
@@ -1590,9 +1455,10 @@ old process, which is why ambiguous automatic retry remains forbidden.
 
 ```bash
 qexp run --name qm9-seed-1 --group qm9-study -- python train.py --seed 1
-qexp run --home-machine gpu-b -- python train.py --seed 1
+qexp run --worker gpu-b -- python train.py --seed 1
+qexp run --front --group qm9-study -- python urgent.py
 qexp run -f runs.yaml
-qexp run -f runs.yaml --group qm9-study
+qexp run -f runs.yaml --group qm9-study --front
 ```
 
 Task dependencies are an explicit `all-of` list. Name every independent direct
@@ -1616,52 +1482,57 @@ a Group or on Tasks added to that Group later.
 
 Rules:
 
-- exactly one input mode is required: a nonempty command after `--` or one `--file` manifest
+- exactly one input mode is required: a nonempty command (with or without `--`) or one `--file` manifest
 - single-Task command submission must not require YAML
 - mode-specific options are rejected before activation or publication
 - Group is optional for ad hoc Tasks
-- `--expect-machine` verifies the local identity. `--home-machine` selects Task placement and
-  defaults to the verified current machine
-- a private Task is executable only by its home machine; a non-current private home requires a
-  valid current-generation Project machine record and does not require a Group
-- selecting a remote home never starts or controls that machine's agent
+- `--expect-machine` verifies the local identity. Repeatable `--worker MACHINE` selects explicit Task
+  `placement = {mode: "machines", machines: sorted(unique(workers))}`; when omitted, ungrouped Tasks
+  default to `[<verified_current_machine>]` and grouped CLI Tasks default to `{mode: "group", machines: []}`
+- an ungrouped Task pinned to non-current machine(s) requires valid current-generation Project
+  machine record(s) and does not require a Group
+- selecting a remote target worker never starts or controls that machine's agent
+- `--front` allocates a contiguous front-of-queue `queue_rank` block (`min_rank - k .. min_rank - 1`)
+  preserving intra-submission order; omitting `--front` appends at the back (`max_rank + 1 .. max_rank + k`)
 - either mode may create a missing named Group inside its Submission Operation
-- Existing Projects must complete the [offline Task ID migration](qexp_upgrade_guide.md#offline-task-id-migration-in-140)
-  before registration or admission on 1.4.0. Python submissions with an explicit
-  ID must use the same compact alphabet and length as generated IDs.
-- `run` and `submit` allocate Project-scoped 12-character lowercase Crockford Base32 Task IDs
+- `run` and `clone` allocate Project-scoped 12-character lowercase Crockford Base32 Task IDs;
+  Python submissions with an explicit ID must use the same compact alphabet and length
 - submission never creates a public Batch
 - `--no-activate` persists the Task without requesting local agent activation from that command
   invocation; an already-running eligible agent may still claim the Task
 - `--dry-run` performs resolution and read-only validation without registration, activation,
-  Task, Group, operation, idempotency, or clock-evidence writes. Internal temporary
+  Task, Group, rank-authority, `ready_v3`, operation, or idempotency writes. Internal temporary
   Task IDs may be used for plan validation; omitted input IDs remain null in preview output.
 
 The submission-owned option matrix is:
 
 | Option/input | Command mode | File mode |
 | --- | --- | --- |
-| `-- COMMAND...` | Required, nonempty literal argv | Rejected |
+| `[--] COMMAND...` | Required, nonempty argv | Rejected |
 | `-f, --file MANIFEST` | Rejected | Required exactly once |
-| `--project PATH`, `--group NAME`, `--idempotency-key KEY` | Supported | Supported |
-| `--name NAME`, `--depends-on TASK_ID` | Supported | Rejected; use Task fields |
+| `--project PATH`, `--group NAME`, `--workers SPEC`, `--front`, `--idempotency-key KEY` | Supported | Supported |
+| `--name NAME`, `--depends-on TARGET` | Supported | Rejected; use Task fields |
 | `--only KEY_GLOB`, `--deps fail\|include\|ignore` | Rejected | Supported (`--deps` requires `--only`, default `fail`) |
-| `--gpus N`, `--cpus N`, `--home-machine NAME`, `--cwd PATH` | Task values | Override every Task |
-| `--sharing`, `--offer-after` | Supported | Rejected; use manifest placement |
+| `--gpus N`, `--cpus N`, `--cpu`, `--worker MACHINE`, `--cwd PATH`, `-e/--env KEY=VALUE` | Task values | Override every Task |
+| `--no-inherit-env`, `--inherit-local-env`, `--live-progress`, `--no-live-progress` | Supported | Supported |
 | `--no-activate`, `--dry-run` | Supported | Supported |
-| `--format human|json`, `--quiet` | Supported | Supported |
+| `--format human|json`, `--json`, `-q/--quiet` | Supported | Supported |
 
-`--quiet --format json` and `--quiet --dry-run` are invalid. Unknown options, unknown manifest
-fields, duplicate YAML keys, empty Task lists, and file-mode rewrites of commands, Task IDs, names,
-or dependencies are rejected. An omitted idempotency key creates a fresh random key; dry-run may
-compare a supplied key but never reserves it.
+`--quiet --format json` and `--quiet --dry-run` are invalid. Unknown options, removed legacy
+placement flags (`--home-machine`, `--sharing`, `--offer-after`, `--fallback-machines`,
+`--fallback-group`), unknown manifest fields, removed legacy YAML placement keys, duplicate YAML
+keys, empty Task lists, and file-mode rewrites of commands, Task IDs, names, or dependencies are
+rejected. An omitted idempotency key creates a fresh random key; dry-run may compare a supplied key
+but never reserves it.
 
 ### 12.2 File input, overrides, and idempotency
 
-`submit --file` adds list input, manifest-default inheritance, whole-input validation, and atomic
+`run --file` adds list input, manifest-default inheritance, whole-input validation, and atomic
 multi-Task commit. It does not create a different Task type or lifecycle. `group.name` supplies a
 manifest Group selector and explicit `--group` takes precedence. Supported file-wide overrides are
-`--gpus`, `--cpus`, `--home-machine`, and `--cwd`; each applies to every Task.
+`--gpus`, `--cpus`, `--cpu`, `--worker`, `--cwd`, `-e/--env`, `--no-inherit-env`/`--inherit-local-env`,
+and `--live-progress`/`--no-live-progress`; each applies to every Task, while `--front` orders the
+entire submitted Task block at the front of the queue.
 The field precedence is explicit CLI, Task, manifest defaults, applicable Project policy, then the
 built-in default. An omitted CLI value never overwrites a manifest value.
 
@@ -1694,27 +1565,20 @@ Rules:
 - the first use of a key resolves and persists an immutable submission context before Task
   staging
 - that context includes the original submitting machine, target Group identity, every
-  Task after defaults and `home_machine: current` resolution, generated Task IDs,
-  effective placement constraints, and the submission's Worker Set additions
+  Task after defaults and `"current"` placement resolution, generated Task IDs,
+  resolved Fork B+ placement (`placement_mode`, `placement_machines`), and the submission's Worker Set additions
 - a retry loads the existing operation before resolving machine-relative values
 - the same key and canonical raw request reuse the first operation's resolved context and
-  converge even when retried from another machine
-- retry never reinterprets `current`, regenerates Task IDs, or recomputes Worker Set additions
+  converge even when retried from another machine (including across `1.4.6 -> 1.5.0` ranked submission upgrades)
+- retry never reinterprets `current`, regenerates Task IDs, reallocates `queue_rank` once planned, or recomputes Worker Set additions
   against newer Group state
 - the same key with a different canonical raw request fails with an idempotency conflict
 - incompatible later Group changes leave completion recoverably blocked; they do not
   silently rewrite the stored submission plan
 - a new invocation without the previous key is a new submission
-- if pre-commit publication of one grouped ready Task fails, the first failure receipt identifies
-  the affected Task and generation, its zero-based resolved input position when available, and the
-  stable publication stage, check, reason, and exception class; arbitrary exception text, Task
-  commands, paths, and environment values are never included
-- the same bounded diagnostic is retained by the aborted Submission Operation and projection
-  degraded reason when those independent writes succeed; failure of either write does not erase the
-  diagnostic returned by the submitting process or imply that the corresponding state is durable
 - manifest hashes are not implicit idempotency keys
 - `doctor` exposes interrupted operation IDs and keys for recovery
-- success output reports Group, created Task count, home machines, and spillover summary
+- success output reports Group, created Task count, placement summary, and `queue_rank` allocation
 - success output does not report a Batch ID
 
 Working-directory resolution is stable: command input without `--cwd` uses invocation cwd; file
@@ -1734,7 +1598,7 @@ pending, unknown, and preview results never present provisional IDs as committed
 `operation` is null before durable identification or contains `id` and nullable verified `state`.
 `task_ids` contains committed IDs in input order only for `committed`; `preview` is non-null only
 for successful preview; and `error` is null on success or contains stable `code` and `message`, plus
-an optional versioned `diagnostic` for a group-ready-member publication failure.
+an optional versioned `diagnostic`.
 Preview contains normalized `tasks` with input indexes and per-field sources, `group_action`,
 `worker_additions`, and `evidence_gaps`.
 
@@ -1752,12 +1616,11 @@ and avoid a duplicate submission, then supplies the scoped follow-up. With
 `--no-activate`, the result reports that this command skipped local activation.
 
 Manifest omission is distinct from explicit null. Null optional mappings (`group`, `defaults`,
-`placement`, `placement.sharing`, and `placement.sharing.offer`) behave as omitted mappings.
-`group.name`, `group.workers`, and `name` use their documented unspecified behavior;
-`requested_cpus` clears an inherited CPU request; and
-`placement.sharing.offer.after_seconds` clears an inherited delay. Null command, GPU count,
-working directory, home, sharing mode, fallback list, dependency list, or `tasks` is invalid.
-An explicitly empty worker declaration is not omission and must still satisfy placement.
+and `placement`) behave as omitted mappings. `group.name`, `group.workers`, and `name` use their
+documented unspecified behavior; `requested_cpus` clears an inherited CPU request; and `env` keys
+mapped to `null` unset inherited `defaults.env` entries. Null command, GPU count, working directory,
+`placement.mode`, `placement.machines` (when `mode == "machines"`), dependency list, or `tasks` is
+invalid. An explicitly empty worker declaration is not omission and must still satisfy placement.
 
 ## 13. Task Lifecycle and Cleanup
 
@@ -1890,13 +1753,14 @@ qexp machine list
 ```
 
 `qexp queue` is an Everyday strictly zero-side-effect (`L0`) read-only spatial queue view over
-registered Project Machines and persisted ready-queue cursors (`cursor_v1`). It renders physical
-GPU slot states (always labeling available slots `unreserved`, never `free`), per-machine
-waiting candidates with head-of-line obstruction reasons, separated dependency-waiting and CPU-only
-sections, and copyable Task IDs / `Next:` hints without acquiring locks, requesting repairs,
-advancing cursors, or creating local runtime directories. If a Project declares an unknown
-scheduling model, `qexp queue` exits `1` with `completeness: "unsupported"` and `summary: null`
-rather than fabricating queue counts.
+registered Project Machines and `ready_v3` ranked First-Fit buckets (`ranked_queue_v1`). It renders
+physical GPU slot states (always labeling available slots `unreserved`, never `free`), per-machine
+waiting candidates ordered by `(queue_rank, task_id)` with head-of-line obstruction reasons
+(including capacity, single-Task `paused`, Group pause, and `Gather` overlays), separated
+dependency-waiting and CPU-only sections, and copyable Task IDs / `Next:` hints without acquiring
+locks, requesting repairs, mutating `ready_v3`, or creating local runtime directories. If a Project
+declares an unknown scheduling model, `qexp queue` exits `1` with `completeness: "unsupported"` and
+`summary: null` rather than fabricating queue counts.
 
 `qexp status` reports local machine intake, not immediate GPU availability or
 whether a submitted Task will run. It does not visit shared Project directories.
@@ -2037,12 +1901,12 @@ Attempt/file boundaries use stderr; stdout remains only application log bytes.
 Group output should show:
 
 - dispatch controls and working-set visibility
-- `queued_home` and `queued_shared` counts
+- queued Task counts (including paused Tasks)
 - logical Task totals
 - Attempt totals and historical failures
 - blocked and orphaned work
 - Worker Set state
-- home and fallback machine distribution
+- Group-pool and machine-pinned placement distribution
 
 `top` currently reports project-wide counts, Tasks, and machine views. It does not define `--all` or `--group` filters.
 
@@ -2236,8 +2100,7 @@ visibility, atomic-write, and exclusive-claim semantics.
 The exact supported filesystem profiles and cross-host locking primitive must be validated
 and documented by the runtime specification and ADR before cross-machine dispatch ships.
 Participating hosts are also assumed to maintain bounded clock skew through
-operator-managed time synchronization; elapsed offering remains a soft placement-timing
-decision rather than an execution-safety boundary.
+operator-managed time synchronization for `bounded_lease` pre-launch coordination.
 
 ### 15.2 Explicit Machine Identity
 
@@ -2254,7 +2117,7 @@ not attest a physical server. The one global agent retains one shared GPU resour
 Operational commands derive the submitting machine from the unique local `MachineRuntime` binding
 for the canonical shared root and stable Project ID. Pass `--expect-machine` or set `QEXP_MACHINE`
 to assert the local identity. A mismatch reports the expected and actual names, fails
-before mutation, and suggests `--home-machine` for placement intent where applicable. Saved-context
+before mutation, and suggests `--worker` for placement intent where applicable. Saved-context
 machine/runtime fields and standalone `--runtime-root` inputs do not select operational identity or
 local resource ownership.
 
@@ -2293,11 +2156,13 @@ select machine identity. `qexp project register` is the normal enrollment path. 
 machine/runtime inputs. The legacy `admin migrate agent` workflow still requires explicit machine identity and may receive an
 explicit custom legacy runtime.
 
-`qexp run --home-machine <name>` selects Task placement independently. `current` and omission
-resolve to the verified local machine. A remote home needs valid current-generation shared Project
-machine metadata, but qexp does not remotely activate its agent or transfer project files. A remote
-home without a write-eligible registration is reported as described in
-[Explicit remote home machines](#explicit-remote-home-machines).
+`qexp run --worker <name>` (repeatable) selects explicit Task machine placement independently of the
+submitting machine. `"current"` and ungrouped omission resolve to the verified local machine, while
+grouped omission selects `{mode: "group", machines: []}`. A remote target machine needs valid
+current-generation shared Project machine metadata (and active Group Worker membership when grouped),
+but qexp does not remotely activate its agent or transfer project files. A target without a
+write-eligible registration is reported as described in
+[Explicit remote target workers](#explicit-remote-target-workers).
 
 Submission accepts `--project` as either an initialized Project directory or its `.qexp` control
 directory, never as an opaque ID. Command input resolves explicit `--project`,
@@ -2467,7 +2332,7 @@ Dispatch and launch use the current binding, ready route and claim authority.
 qexp records:
 
 - submission outcome
-- offer and claim transitions
+- placement, queue-rank, pause/resume, and claim transitions
 - Attempt start and finish
 - cancellation and retry
 - failure category and recovery state
@@ -2599,10 +2464,10 @@ they never rewrite policies frozen into existing Attempts.
 - `qexp wait <task-id> [--timeout <duration>]`
 - `qexp retry [--supersede-attempt <attempt-id>]`
 - `qexp cancel`
-- `qexp task availability set TASK_ID --sharing spillover`
-- `qexp task availability set TASK_ID --sharing private`
-- `qexp task availability set TASK_ID --offer-now`
-- `qexp task availability set TASK_ID`
+- `qexp task move <targets...> (--front | --back) [--dry-run]`
+- `qexp task pause <targets...> [--dry-run]`
+- `qexp task resume <targets...> [--dry-run]`
+- `qexp task placement set <targets...> (--group-pool | --worker MACHINE...) [--dry-run]`
 - `qexp admin attempts TASK_ID [--limit N] [--cursor TOKEN]`
 - `qexp admin attempts TASK_ID NUMBER`
 - `qexp admin log TASK_ID [--offset N] [--bytes N] [--attempt NUMBER]`
@@ -2618,7 +2483,7 @@ Implicit Project selection is reported once on stderr before log reading or foll
 Attempt changes, retry following, and file replacement do not repeat it.
 
 `qexp task list --format=json` returns stable Task summary records. In addition to identity,
-placement, phase, claim, and GPU fields, each record includes `depends_on_task_ids`,
+Fork B+ `placement`, `queue_rank`, `paused`, phase, claim, and GPU fields, each record includes `depends_on_task_ids`,
 `dependency_state`, and `dependency_reasons`. The IDs are sorted; a Task with no prerequisites
 has `[]`, `ready`, and `[]` respectively. `dependency_state` is `ready`, `waiting`, `blocked`,
 or `invalid`; each reason is an object containing the prerequisite `task_id` and its reason.
@@ -2653,13 +2518,14 @@ retry. It performs direct bounded Task, selected-Attempt, and dependency reads. 
 
 - `qexp group create`
 - `qexp group list`
-- `qexp group show`
+- `qexp group show [--progress]`
+- `qexp group set NAME (--live-progress | --no-live-progress)`
 - `qexp group wake`
 - `qexp group pause`
 - `qexp group resume`
 - `qexp group cancel`
 - `qexp group retry`
-- `qexp group worker list | add | set | drain | resume | remove`
+- `qexp group worker list | set | drain | resume | remove`
 
 `qexp group list` pages through the Project working set in Group-name order.
 Use `--all` to inventory all published Groups, including history. Both views
@@ -2717,7 +2583,7 @@ shell-safe continuation command.
 - `qexp admin repair --project PATH [--retry-intervention]`
 - `qexp admin clean --project PATH`
 - `qexp admin operation REFERENCE --project PATH`
-- `qexp admin upgrade status | advance [--project PATH]`
+- `qexp admin upgrade status | advance [--project PATH] [--enable-ranked-queue] [--allow-offer-after] [--enable-task-env-writers] [--enable-idle-job-activation-writers]`
 - `qexp admin upgrade pause | plan | apply | validate | resume --project PATH`
 - Bridge 1.3.35 only: `qexp admin migrate schema --project PATH --to-schema 6`
 - Bridge 1.3.35 only: `qexp admin migrate schema6 {check|start|status|attest|resume} --project PATH [--group-ready-members]`
@@ -2857,28 +2723,19 @@ validation-failed and admission-blocked states retain precedence and next action
   while verified absent local capacity may be released independently of shared finalization.
 - [ ] Single Task submission remains YAML-free.
 - [ ] New submissions create no public Batch identity.
-- [ ] Unsupported old schema fails fast and is not read, migrated, or partially imported.
+- [ ] Unsupported or un-activated `cursor_v1` schema fails fast and is not read or mutated by ordinary commands until `ranked-queue-v1` is activated.
 - [ ] Multiple machine-local submissions can populate one Group.
-- [ ] Omitted home machine resolves to the verified submitting machine.
-- [ ] On legacy `cursor_v1` Projects, a private Task may use a non-current home when its
-      current-generation Project machine record is valid, and only that home machine may claim it;
-      omitted sharing mode remains private.
-- [ ] On `ranked-queue-v1` Projects (§12 Submission Commands & §16 CLI Surface amendment),
-      `qexp run [--front] [--group G] [--workers g1,g2] [--worker g1 ...]` and
-      `qexp run -f manifest.yaml [--front]` allocate monotonic `queue_rank` blocks (grouped CLI
-      runs default to `placement = {mode: "group", machines: []}` while legacy manifests omitting
-      `sharing` preserve default-private semantics), and `qexp task move|pause|resume|placement set`
-      mutate unclaimed queued Tasks in-place without altering Task ID or breaking Invariants 1–3.
-- [ ] A Task is remotely claimable only when the user permits spillover.
-- [ ] Placement authorization and runtime queue scope are separate validated Task domains.
-- [ ] Agents cannot turn a private Task into spillover or produce `private + shared`.
-- [ ] Home machine receives first refusal without receiving a premature claim.
-- [ ] New spillover submissions without `offer.after_seconds` / `--offer-after` enter `queued_shared`
-      immediately at submit time (no clock proof required); delayed spillover uses `after_seconds`
-      or manual `qexp task availability set TASK_ID --offer-now`.
-- [ ] `--group` overrides manifest `group.name`; omission of both permits ungrouped private work.
+- [ ] Fresh Projects initialize `"ranked-queue-v1"`, `scheduling/rank-authority.json`, and `ready_v3/` directly without legacy `.qexp/indexes/ready/` or `.qexp/operations/availability/`.
+- [ ] Ungrouped submissions default to `placement = {mode: "machines", machines: [<verified_submitting_machine>]}` and grouped submissions default to `placement = {mode: "group", machines: []}`.
+- [ ] `qexp run [--front] [--group G] [--workers g1,g2] [--worker g1 ...]`, `qexp clone`, and
+      `qexp run -f manifest.yaml [--front]` allocate monotonic `queue_rank` blocks using Fork B+
+      `placement: {mode: group | machines, machines: [...]}`, and `qexp task move|pause|resume|placement set`
+      mutate unclaimed queued Tasks in place without altering Task ID or breaking Invariants 1–3.
+- [ ] Unclaimed standalone Tasks pinned to non-current machine(s) require valid current-generation Project machine records and remain claimable only by those machine(s).
+- [ ] First-Fit candidate selection (Invariant 1) allows narrower fitting queued Tasks to bypass un-gathered wide head-of-line Tasks (`width > free_capacity`), and Invariant 2 (`primary_demand`) withholds `borrow`/`Idle Job` capacity only for `runnable_now` or explicitly `Gather`ed Primary Tasks.
+- [ ] `--group` overrides manifest `group.name`; omission of both produces an ungrouped standalone submission.
 - [ ] Submission never implicitly adds its origin machine to a Group Worker Set; `qexp run --workers`
-      rejects mismatched Worker Sets on existing Groups and enforces `private` for ungrouped Tasks,
+      rejects mismatched Worker Sets on existing Groups and rejects `--workers` on ungrouped Tasks,
       while `qexp clone --workers` explicitly appends declared active/new workers to an existing
       Group without removing or replacing existing members (and rejects listed `draining`/`removing`
       workers).
@@ -2896,20 +2753,17 @@ validation-failed and admission-blocked states retain precedence and next action
 - [ ] Every CLI leaf is classified as finite, raw, continuous, or compatibility diagnostic;
       raw and continuous leaves reject structured format selection before domain work begins.
 - [ ] Finite JSON and human output use the same canonical result and preserve the same exit code.
-- [ ] Idle agents pull shared Tasks through a globally exclusive claim.
-- [ ] Home agents may later claim their own still-shared Tasks.
+- [ ] Idle eligible agents pull fitting queued Tasks from `ready_v3` through a globally exclusive claim.
 - [ ] Agents do not pre-claim more work than they can promptly execute.
 - [ ] Worker Set expansion and drain work during active execution.
-- [ ] Worker removal cannot strand private or home-only queued Tasks.
-- [ ] Pause and cancellation linearize against the final launch gate.
+- [ ] Worker removal cannot strand queued Tasks (`post_transition_eligibility` over durable base placement).
+- [ ] Pause (both Group dispatch pause and single-Task queued pause) and cancellation linearize against the final launch gate.
 - [ ] Every failed claim or launch path releases provisional GPU capacity idempotently.
-- [ ] Bulk submission exposes and enforces an explicit idempotency-key contract.
+- [ ] Bulk submission exposes and enforces an explicit idempotency-key contract (including `1.4.6 -> 1.5.0` ranked submission digest replay compatibility).
 - [ ] Cross-machine retry with the same key reuses the first operation's resolved
   submission context instead of reinterpreting `current`.
-- [ ] Elapsed-time offering works without a coordinator and remains safe under repeated
-  scans and claim races.
 - [ ] Running work is never migrated by clearing its claim.
-- [ ] Retry keeps Task count unchanged and materializes the next Attempt when a claim wins.
+- [ ] Retry keeps Task count and `queue_rank` unchanged and materializes the next Attempt when a claim wins.
 - [ ] Open settled Groups may accept later control experiments.
 - [ ] Sealed Groups reject additions until reopened.
 - [ ] Heartbeat loss alone never authorizes silent duplicate execution.
@@ -2958,7 +2812,7 @@ Page size may change between requests.
 
 JSON pages contain `items`, `next_cursor`, `consistency: "live"`,
 `index_generation`, and `stop_reason` (`page_full`, `budget_exhausted`, or
-`exhausted`). Items retain the legacy Task summary and complete dependency fields.
+`exhausted`). Items retain the Task summary and complete dependency fields.
 There is no exact count. Follow a non-null cursor even after an empty page.
 A full final page may require another request to discover the end.
 
@@ -3038,11 +2892,12 @@ retain their existing output. Presentation does not affect cursor identity.
 
 The ordered presets are:
 
-- progress: task,state,overall-progress,activity,report-age,location
-- placement: task,state,requested-gpus,home,queue,location
-- overall: task,state,overall-progress,location
+- progress: `task,state,overall-progress,activity,report-age,location`
+- placement: `task,state,requested-gpus,placement,queue-rank,paused,location`
+- overall: `task,state,overall-progress,location`
 
-The registry also includes name, group, claimed-machine, dependency and reason.
+The registry also includes `name`, `group`, `claimed-machine`, `dependency`, and `reason`
+(legacy `home` and `queue` fields are removed in `1.5.0`).
 Task identity is `name (task_id)` or the complete ID. Location comes only from
 the selected identity-checked Attempt, never claim or historical inference.
 Terminal placement is absent; orphaned placement is explicitly labeled.
@@ -3207,7 +3062,7 @@ rebind, resume, confirmation and agent startup commands.
 Surface rules, target/option grammar, and human-output contracts
 are governed by [`qexp_cli_design.md`](qexp_cli_design.md).
 
-`qexp` exposes one canonical command tree organized into Everyday commands (`ps`, `history`, `run`, `clone`, `show`, `why`, `logs`, `cancel`, `retry`, `wait`, `gpus`, `cpus`, `notify`, `use`, `up`, `down`, `status`, `doctor`), Management resources (`project`, `agent`, `task`, `group`, `machine`), and single-word `admin` diagnostics/recovery commands (`check`, `repair`, `clean`, `binding`, `ready`, `operation`, `log`, `attempts`, `retire`, `rebind`, `unstick`, `upgrade`, `migrate`). Bare `qexp` prints grouped help split across Everyday, Management, and Admin & Recovery commands without side effects. Common aliases are command-local: `--json` is equivalent to `--format json`, `-p` aliases `--project`, `-q` aliases `--quiet` where submission or `retry` supports quiet IDs, `-y` aliases `--yes` on confirming mutations and initialization, and `-w` aliases `--watch` on `ps` and `show`. Raw/continuous commands (`logs`, `show --watch`, `ps --watch`, `agent run`) reject both `--format` and `--json` before performing domain work, while redirected log output preserves application bytes verbatim including non-UTF-8 sequences.
+`qexp` exposes one canonical command tree organized into Everyday commands (`ps`, `queue`, `history`, `run`, `clone`, `show`, `why`, `logs`, `cancel`, `retry`, `wait`, `gpus`, `cpus`, `notify`, `use`, `completion`, `up`, `down`, `status`, `doctor`), Management resources (`project`, `agent`, `task`, `group`, `machine`), and single-word `admin` diagnostics/recovery commands (`check`, `repair`, `clean`, `binding`, `ready`, `operation`, `log`, `attempts`, `retire`, `rebind`, `unstick`, `upgrade`; `migrate` was retired in `1.5.0`). Bare `qexp` prints grouped help split across Everyday, Management, and Admin & Recovery commands without side effects. Common aliases are command-local: `--json` is equivalent to `--format json`, `-p` aliases `--project`, `-q` aliases `--quiet` where submission or `retry` supports quiet IDs, `-y` aliases `--yes` on confirming mutations and initialization, and `-w` aliases `--watch` on `ps`, `queue`, and `show`. Raw/continuous commands (`logs`, `show --watch`, `ps --watch`, `queue --watch`, `agent run`) reject both `--format` and `--json` before performing domain work, while redirected log output preserves application bytes verbatim including non-UTF-8 sequences.
 
 After a freshly committed `run` or `clone` (never on `--dry-run`, failed
 submissions, or idempotent key replays), `qexp` serializes and atomically records
@@ -3221,24 +3076,24 @@ submission; resolving a missing or cleaned `@last` Task fails with
 proven-unique prefix, or `@last`, rejecting names, globs, and phase handles
 with exit 2), fails closed on uncommitted or cleanup-blocked tasks or missing/corrupt
 `SubmissionOperation` metadata (exit 1), inherits task-level `spec`, `name`,
-`group`, `sharing`, `live_progress`, and task-layer `env`/`inherit_mode` while
+`group`, Fork B+ `placement`, `live_progress`, and task-layer `env`/`inherit_mode` while
 resampling submit-side runtime capture and omitting source `depends_on_task_ids`
 by default, supports GPU↔CPU lane switching via `--gpus` / `--cpus` / `--cpu`,
-sanitizes inherited placement on `--no-group` / `--sharing` / `--group` /
-cross-machine home changes, appends missing active/new workers to an existing
-Group under `--workers` without removing or replacing existing members (rejecting
-listed `draining`/`removing` workers, whereas `qexp run --workers` keeps exact-match
-semantics), and emits `OutputKind.SUBMISSION` (`schema_version: 1`,
-`mode: "command"`) with `env` values strictly redacted to `env_keys`.
+sanitizes inherited placement on `--no-group` / `--worker` / `--group` changes,
+appends missing active/new workers to an existing Group under `--workers` without
+removing or replacing existing members (rejecting listed `draining`/`removing`
+workers, whereas `qexp run --workers` keeps exact-match semantics), and emits
+`OutputKind.SUBMISSION` (`schema_version: 1`, `mode: "command"`) with `env`
+values strictly redacted to `env_keys`.
 
 Task-scoped Attempt inspection (`qexp admin attempts TASK_ID`, `qexp admin attempts
 TASK_ID NUMBER`) performs bounded numeric paging and direct O(1) lookup of
 `<shared-root>/attempts/<task-id>/<number>.json`. Bounded log-range reads
 (`qexp admin log`), read-only local reservation inspection
-(`qexp agent reservations`), explicit-Project Ready index inspection
+(`qexp agent reservations`), explicit-Project `ready_v3` index inspection
 (`qexp admin ready --project PATH`), binding convergence inspection
-(`qexp admin binding`), and atomic availability configuration
-(`qexp task availability set`)
+(`qexp admin binding`), and in-place unclaimed Task queue controls
+(`qexp task move`, `qexp task pause`, `qexp task resume`, `qexp task placement set`)
 expose stable finite JSON contracts.
 
 The flat `logs` command, `admin log`, and the log tail in `why` read regular
@@ -3250,13 +3105,13 @@ ellipsis and suffix. Follow-up hints contain at most two distinct actions chosen
 view and Task state. They omit the Project locator only when ordinary selection would resolve
 the same Project from the same directory and environment.
 
-Passing `--details` on finite human observations (`show`, `ps`, `why`, `status`, `doctor`, `project status`, `agent status`,
+Passing `--details` on finite human observations (`show`, `ps`, `queue`, `why`, `status`, `doctor`, `project status`, `agent status`,
 `project config show`) and resource shortcuts (`gpus`, `cpus`, including edits) adds
 diagnostic evidence and copyable follow-up commands while emitting
 identical finite JSON to non-`--details` calls. Target resolution distinguishes
 read-only lookups (interactive TTY numbered picker for `logs`, `show`, `why`,
-`wait`) from mutations (`clone`, `cancel`, `retry`, which accept exact full ID, `@last`,
-or a proven-unique ID prefix; phase handles are available for bulk `cancel`/`retry` selections)
+`wait`) from mutations (`clone`, `cancel`, `retry`, `task move`, `task pause`, `task resume`, `task placement set`, which accept exact full ID, `@last`,
+or a proven-unique ID prefix; phase handles are available for bulk selections)
 and rejects names, substrings, globs, or incomplete/ambiguous lookups with exit 2,
 even on TTY.
 Guarded mutations freeze full IDs,
@@ -3276,24 +3131,14 @@ When the Task index is rebuilding, `ps` reports partial counts if the directory
 scan reaches its budget. Group wait requires a complete selection and returns
 exit 6 if its fallback scan cannot establish membership within budget.
 
-### Offline migration inspection
+### Local binding drain and retired 1.4.0 offline migration
 
-The 1.3.36 schema 6 maintenance candidate exposes `project drain PATH` and
-`admin migrate-preflight PATH`. The target exposes `admin migrate PATH --dry-run`
-and `project drain PATH [--wait] [--timeout SECONDS]`. Disable local admission
-before draining. A completed drain exits 0. A pending or timed-out drain exits
-2. Enabled admission or unreadable evidence can cause exit 1.
-The target retains its migration state, phase, renames, blocker and exit codes.
-Both inspections return ordered checks with category, machine or Project scope,
-status, reason and details. Blocked checks count failures and retain bounded
-examples. Invalid advisory progress snapshots and superseded Group-ready journals
-are reported as warnings. Dry run preserves them. Apply discards them under
-the migration fence after authoritative checks pass. Dependent checks report `not_checked` and the failed prerequisite.
-Local drain reports separate GPU and CPU reservation lanes and recovery evidence,
-including representative identities and inspection completeness.
+`qexp project drain PATH [--wait] [--timeout SECONDS]` services terminal cleanup on a disabled
+local binding. Disable local admission before draining. A completed drain exits 0; a pending or
+timed-out drain exits 2; enabled admission or unreadable evidence exits 1. Local drain reports
+separate GPU and CPU reservation lanes and recovery evidence, including representative identities
+and inspection completeness.
 
-An initial ready inventory precedes rebuild and verification. Apply repeats
-the checks under the schema lock. A blocked fenced migration reports its
-verified phase and the target resume command. Keep machines drained and storage
-exclusive until completion. Converter scan progress goes to stderr, leaving one
-final JSON result on stdout. See the [upgrade procedure](qexp_upgrade_guide.md#offline-task-id-migration-in-140).
+The `1.4.0` single-Project offline Task ID migration command (`qexp admin migrate`,
+`QQTOOLS-COMPAT-0029`) was retired and removed in `1.5.0`. See the
+[upgrade guide](qexp_upgrade_guide.md#l1-rolling-upgrade-146---150-ranked-queue-v1-cutover).

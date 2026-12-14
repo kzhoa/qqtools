@@ -15,7 +15,7 @@ from ..runtime.group_namespace import read_group
 from ..runtime.operation_store import operation_exists
 from ..runtime.placement import task_gather_blocks_machine, task_machine_matches
 from ..runtime.project_activation import read_activation_watermark
-from ..runtime.project_format import is_ranked_queue_project, validate_project_format
+from ..runtime.project_format import validate_project_format
 from ..runtime.ready_v3 import (
     BucketEntry,
     MatchedBucket,
@@ -293,12 +293,15 @@ def _group_header_allows_dispatch(
     return True
 
 
+# QQTOOLS-COMPAT-0037: Bounded L1 v1.4.6-controller / v1.5.0-worker shim for initial empty legacy probe_state.
 def _is_initial_empty_legacy_probe_state(probe_state: Mapping[str, Any]) -> bool:
     """Return True iff *probe_state* is an untouched initial legacy PrimaryProbeSession (not a cross-model resume)."""
     if "scheduling_model" in probe_state:
         return False
     routes = probe_state.get("routes")
-    if not isinstance(routes, Mapping) or not routes:
+    if not isinstance(routes, Mapping) or not routes or not set(routes).issubset({"shared", "home"}):
+        return False
+    if probe_state.get("next_recheck_scope") is not None:
         return False
     for route in routes.values():
         if not isinstance(route, Mapping):
@@ -308,6 +311,8 @@ def _is_initial_empty_legacy_probe_state(probe_state: Mapping[str, Any]) -> bool
         if route.get("revision") not in (None, 0):
             return False
         if route.get("cursor") is not None:
+            return False
+        if route.get("recheck") is not None:
             return False
     return True
 
@@ -331,8 +336,6 @@ def observe_ranked_candidate(
 ) -> dict[str, Any]:
     """Select the lowest-ranked fitting runnable candidate from ready_v3 in O(sum E_{g,M} * W_populated)."""
     validate_project_format(cfg)
-    if not is_ranked_queue_project(cfg):
-        raise RuntimeError("observe_ranked_candidate called on a non-ranked-queue Project.")
 
     if has_dirty_markers(cfg):
         if recover_dirty:
@@ -622,8 +625,6 @@ def probe_ranked_primary_demand(
     across serialized continuation slices (reset when watermark invalidates continuation).
     """
     validate_project_format(cfg)
-    if not is_ranked_queue_project(cfg):
-        raise RuntimeError("probe_ranked_primary_demand called on a non-ranked-queue Project.")
 
     # Deserialize continuation state; watermark alignment is verified by bounded_first_fit_scan
     # without performing a redundant uncharged O(G) Group witness scan beforehand (P1-8).
@@ -635,7 +636,7 @@ def probe_ranked_primary_demand(
     prior_limit_usage: dict[str, int] = {}
 
     if probe_state is not None:
-        if _is_initial_empty_legacy_probe_state(probe_state):
+        if _is_initial_empty_legacy_probe_state(probe_state):  # QQTOOLS-COMPAT-0037
             pass
         elif probe_state.get("scheduling_model") != "ranked_queue_v1":
             raise ValueError("cross-model primary probe continuation rejected.")
@@ -848,7 +849,7 @@ def probe_ranked_primary_demand(
             "min_aggregation_needed": min_agg,
             "min_exceeded_visible_needed": min_exceeded,
             "limit_blocked_group_usage": dict(limit_usage),
-            "earliest_offer_deadline_utc": None,
+            "earliest_offer_deadline_utc": None,  # QQTOOLS-COMPAT-0037: L1 v1.4.6 wire-envelope shim
         }
         return {
             "scheduling_model": "ranked_queue_v1",
@@ -874,8 +875,6 @@ def verify_ranked_primary_emptiness(
     if target.get("scheduling_model") != "ranked_queue_v1":
         return False
     validate_project_format(cfg)
-    if not is_ranked_queue_project(cfg):
-        return False
     current = _capture_witness_bounded(cfg, budget=budget)
     if current is None:
         return False
@@ -919,8 +918,6 @@ def probe_ranked_quiescence(
 ) -> dict[str, Any]:
     """Caller-preserving quiescence / idle_job_probe / scheduling_readiness_publish for ranked-queue-v1."""
     validate_project_format(cfg)
-    if not is_ranked_queue_project(cfg):
-        raise RuntimeError("probe_ranked_quiescence called on a non-ranked-queue Project.")
 
     if isinstance(continuation, Mapping):
         if "lane" in continuation and (

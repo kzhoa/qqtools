@@ -48,8 +48,8 @@ def make_schema6_project(tmp_path: Path, monkeypatch, *, before_downgrade=None):
     from qqtools.plugins.qexp.runtime.group_discovery import locator
     from qqtools.plugins.qexp.runtime.group_namespace import authority_path
     from qqtools.plugins.qexp.runtime.paths import shared_paths
+    from qqtools.plugins.qexp.runtime.project_format import SUPPORTED_REQUIRED_CAPABILITIES
     from qqtools.plugins.qexp.runtime.submission import submit_specs
-    from qqtools.plugins.qexp.task_id_migration import SUPPORTED_REQUIRED_CAPABILITIES
 
     cfg = init_shared_root(tmp_path / ".qexp", "host", runtime_root=tmp_path / "rt")
     with monkeypatch.context() as patch:

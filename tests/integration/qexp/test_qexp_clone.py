@@ -406,37 +406,33 @@ def test_clone_placement_sanitization_and_cross_machine_group_mismatch(tmp_path:
         group_name="g-two",
     )
 
-    # 1. Cross-machine clone from gpu-3 (not in g-two) fails closed with actionable hints (exit 2).
-    assert main([*base3, "clone", src.task_id]) == 2
+    # 1. Cross-machine clone from gpu-3 (not in g-two) with --worker gpu-3 fails closed with actionable hints (exit 2).
+    assert main([*base3, "clone", src.task_id, "--worker", "gpu-3"]) == 2
     err = capsys.readouterr().err
-    assert "not an active worker in Group 'g-two'" in err
-    assert "--home-machine gpu-1" in err
-    assert "--workers <machine>" in err
-    assert "--no-group" in err
+    assert "are not active in Group 'g-two'" in err
 
-    # 1b. Cross-machine clone from gpu-3 with --workers gpu-3 previews overrides and expands g-two cleanly.
-    assert main([*base3, "clone", src.task_id, "--workers", "gpu-3", "--dry-run"]) == 0
+    # 1b. Cross-machine clone from gpu-3 with --workers gpu-3 --worker gpu-3 previews overrides and expands g-two cleanly.
+    assert main([*base3, "clone", src.task_id, "--workers", "gpu-3", "--worker", "gpu-3", "--dry-run"]) == 0
     dry_workers_out = capsys.readouterr().out
     assert "overrides: workers=gpu-3" in dry_workers_out
-    assert main([*base3, "clone", src.task_id, "--workers", "gpu-3", "--json"]) == 0
+    assert main([*base3, "clone", src.task_id, "--workers", "gpu-3", "--worker", "gpu-3", "--json"]) == 0
     expanded_res = json.loads(capsys.readouterr().out)
     assert expanded_res["outcome"] == "committed"
     expanded_task = load_task(cfg1, expanded_res["task_ids"][0])
     assert expanded_task.group_name == "g-two"
-    assert expanded_task.placement_policy["home_machine"] == "gpu-3"
+    assert expanded_task.placement == {"mode": "machines", "machines": ["gpu-3"]}
     assert set(read_json(group_path(cfg1.shared_root, "g-two"))["group"]["worker_set"]) == {"gpu-1", "gpu-2", "gpu-3"}
 
-    # 2. Same-group cross-machine clone from gpu-2 strips gpu-2 from fallback_constraint -> falls back to "group"
+    # 2. Same-group cross-machine clone from gpu-2 preserves Fork B+ placement
     # AND resamples submitting_runtime_id & captured env from gpu-2!
     assert main([*base2, "clone", src.task_id, "--dry-run", "--json"]) == 0
     dry_sanitized = json.loads(capsys.readouterr().out)
-    assert dry_sanitized["preview"]["tasks"][0]["sources"]["fallback_machines"] == "cli"
+    assert dry_sanitized["preview"]["tasks"][0]["placement"] == {"mode": "machines", "machines": ["gpu-1", "gpu-2"]}
     monkeypatch.setenv("HF_ENDPOINT", "https://mirror.gpu2.example")
     assert main([*base2, "clone", src.task_id, "--json"]) == 0
     res2 = json.loads(capsys.readouterr().out)
     t2 = load_task(cfg1, res2["task_ids"][0])
-    assert t2.placement_policy["home_machine"] == "gpu-2"
-    assert t2.placement_policy["fallback_constraint"] == "group"
+    assert t2.placement == {"mode": "machines", "machines": ["gpu-1", "gpu-2"]}
     op2 = read_json(submission_path(cfg1.shared_root, t2.submission_operation_id))
     assert (
         op2["task_env"]["submitting_runtime_id"]
@@ -446,59 +442,21 @@ def test_clone_placement_sanitization_and_cross_machine_group_mismatch(tmp_path:
     )
     assert op2["task_env"]["captured_present"].get("HF_ENDPOINT") == "https://mirror.gpu2.example"
 
-    # 3. --no-group automatically resets sharing to private and clears fallback/offer
+    # 3. --no-group automatically resets placement to current machine (gpu-3)
     assert main([*base3, "clone", src.task_id, "--no-group", "--json"]) == 0
     res3 = json.loads(capsys.readouterr().out)
     assert res3["group"] == {"name": None, "source": "none", "disposition": "none"}
     t3 = load_task(cfg1, res3["task_ids"][0])
     assert t3.group_name is None
-    assert t3.placement_policy["sharing_mode"] == "private"
-    assert t3.placement_policy["fallback_constraint"] == "group"
-    assert t3.placement_policy["offer_after_seconds"] is None
+    assert t3.placement == {"mode": "machines", "machines": ["gpu-3"]}
 
-    # 4. --no-group --sharing spillover fails exit 2
-    assert main([*base3, "clone", src.task_id, "--no-group", "--sharing", "spillover", "--json"]) == 2
+    # 4. --group g-other with --worker gpu-2 succeeds; inherited gpu-1 (not in g-other) fails exit 2
+    assert main([*base2, "clone", src.task_id, "--group", "g-other", "--json"]) == 2
     capsys.readouterr()
-
-    # 5. --sharing private clears fallback and offer_after; --sharing private --offer-after fails exit 2
-    assert main([*base1, "clone", src.task_id, "--sharing", "private", "--json"]) == 0
-    t5 = load_task(cfg1, json.loads(capsys.readouterr().out)["task_ids"][0])
-    assert t5.placement_policy["sharing_mode"] == "private"
-    assert t5.placement_policy["fallback_constraint"] == "group"
-    assert main([*base1, "clone", src.task_id, "--sharing", "private", "--offer-after", "10m", "--json"]) == 2
-    capsys.readouterr()
-
-    # 6. --group g-other resets fallback_constraint to "group"
-    assert main([*base2, "clone", src.task_id, "--group", "g-other", "--json"]) == 0
+    assert main([*base2, "clone", src.task_id, "--group", "g-other", "--worker", "gpu-2", "--json"]) == 0
     t6 = load_task(cfg1, json.loads(capsys.readouterr().out)["task_ids"][0])
     assert t6.group_name == "g-other"
-    assert t6.placement_policy["fallback_constraint"] == "group"
-
-    # 7. Inherited offer_after_seconds is preserved when --sharing is omitted, and cleared on explicit --sharing spillover
-    [timed_src] = submit_specs(
-        cfg1,
-        [
-            {
-                "name": "timed-spill",
-                "command": ["python", "train.py"],
-                "working_directory": str(tmp_path),
-                "requested_gpus": 1,
-                "home_machine": "gpu-1",
-                "sharing_mode": "spillover",
-                "offer_after_seconds": 600,
-            }
-        ],
-        group_name="g-two",
-    )
-    assert main([*base1, "clone", timed_src.task_id, "--json"]) == 0
-    t7_preserved = load_task(cfg1, json.loads(capsys.readouterr().out)["task_ids"][0])
-    assert t7_preserved.placement_policy["sharing_mode"] == "spillover"
-    assert t7_preserved.placement_policy["offer_after_seconds"] == 600
-
-    assert main([*base1, "clone", timed_src.task_id, "--sharing", "spillover", "--json"]) == 0
-    t7_reset = load_task(cfg1, json.loads(capsys.readouterr().out)["task_ids"][0])
-    assert t7_reset.placement_policy["sharing_mode"] == "spillover"
-    assert t7_reset.placement_policy["offer_after_seconds"] is None
+    assert t6.placement == {"mode": "machines", "machines": ["gpu-2"]}
 
     # 8. Leading KEY=VALUE extraction after `--` and explicit `--name` override
     assert main([*base1, "clone", src.task_id, "--name", "custom-fork", "--", "SEED=99", "python", "eval.py"]) == 0
@@ -553,10 +511,6 @@ def test_clone_validation_edges_and_cancelled_retry_show_why_loop(tmp_path: Path
     assert main([*base, "clone", src.task_id, "--unset-env", "QEXP_TASK_ID"]) == 2
     capsys.readouterr()
     assert main([*base, "clone", src.task_id, "--", "env", "QEXP_FOO=1", "python"]) == 2
-    capsys.readouterr()
-
-    # --offer-after on inherited private task without --sharing spillover fails exit 2
-    assert main([*base, "clone", src.task_id, "--offer-after", "5m"]) == 2
     capsys.readouterr()
 
     # [C3a] + [C1] `qexp show` on cancelled task shows Env keys (no values) and Next: qexp clone <id>

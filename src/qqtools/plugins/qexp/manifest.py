@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import re
 import shlex
-import warnings
 from collections import deque
 from collections.abc import Hashable, Mapping, Sequence
 from dataclasses import dataclass
@@ -40,21 +39,24 @@ _TASK_KEYS = {
     "requested_cpus",
     "working_directory",
     "placement",
-    "sharing_mode",
-    "fallback_machines",
-    "offer_after_seconds",
     "depends_on_task_ids",
     "live_progress",
     "env",
 }
-_PLACEMENT_KEYS = {"home_machine", "sharing"}
-_SHARING_KEYS = {"mode", "fallback_machines", "offer"}
-_OFFER_KEYS = {"after_seconds"}
-_FLAT_PLACEMENT_FIELDS = {
-    "sharing_mode": ("placement.sharing.mode", "sharing_mode"),
-    "fallback_machines": ("placement.sharing.fallback_machines", "fallback_machines"),
-    "offer_after_seconds": ("placement.sharing.offer.after_seconds", "offer_after_seconds"),
-}
+_PLACEMENT_KEYS = {"mode", "machines"}
+_LEGACY_PLACEMENT_KEYS = frozenset(
+    {
+        "home_machine",
+        "sharing",
+        "sharing_mode",
+        "fallback_machines",
+        "offer_after_seconds",
+    }
+)
+_FORK_B_PLACEMENT_HINT = (
+    "use Fork B+ placement: {mode: group | machines, machines: [...]} "
+    "(omit 'machines' when mode is 'group'; provide a non-empty 'machines' list when mode is 'machines')."
+)
 
 
 class _UniqueKeySafeLoader(yaml.SafeLoader):
@@ -94,6 +96,12 @@ def _optional_mapping(value: Any, path: str) -> dict[str, Any]:
     if value is None:
         return {}
     return _mapping(value, path)
+
+
+def _reject_legacy_placement_keys(value: Mapping[str, Any], path: str) -> None:
+    for key in value:
+        if key in _LEGACY_PLACEMENT_KEYS:
+            raise ValueError(f"{path}.{key} uses removed legacy placement syntax; {_FORK_B_PLACEMENT_HINT}")
 
 
 def _reject_unknown(value: dict[str, Any], allowed: set[str], path: str) -> None:
@@ -136,43 +144,6 @@ def _working_directory(value: Any, path: str) -> str:
     return value
 
 
-def _home_machine(value: Any, path: str) -> str:
-    if value == "current":
-        return "current"
-    validate_identifier(value, path)
-    return value
-
-
-def _sharing_mode(value: Any, path: str) -> str:
-    if value not in {"private", "spillover"}:
-        raise ValueError(f"{path} must be 'private' or 'spillover'.")
-    return value
-
-
-def _fallback(value: Any, path: str) -> str | list[str]:
-    if value == "group":
-        return "group"
-    if not isinstance(value, list) or not value:
-        raise ValueError(f"{path} must be 'group' or a non-empty list of machine names.")
-    seen: set[str] = set()
-    result: list[str] = []
-    for index, item in enumerate(value):
-        validate_identifier(item, f"{path}[{index}]")
-        if item in seen:
-            raise ValueError(f"{path} must not contain duplicate machine {item!r}.")
-        seen.add(item)
-        result.append(item)
-    return result
-
-
-def _offer_after(value: Any, path: str) -> int | None:
-    if value is None:
-        return None
-    if not isinstance(value, int) or isinstance(value, bool) or value < 0:
-        raise ValueError(f"{path} must be a non-negative integer or null.")
-    return value
-
-
 def _live_progress(value: Any, path: str) -> bool | None:
     """Validate an optional manifest live-progress choice without coercion."""
     if value is None or type(value) is bool:
@@ -192,12 +163,23 @@ def read_submission_manifest(path: Path) -> dict[str, Any]:
     except yaml.YAMLError as exc:
         raise ValueError(f"Invalid submission manifest: {exc}") from exc
     root = _mapping(value, "root")
+    if "defaults" in root and root["defaults"] is not None:
+        defaults_map = _mapping(root["defaults"], "defaults")
+        _reject_legacy_placement_keys(defaults_map, "defaults")
+        if "placement" in defaults_map and defaults_map["placement"] is not None:
+            defaults_placement = _mapping(defaults_map["placement"], "defaults.placement")
+            _reject_legacy_placement_keys(defaults_placement, "defaults.placement")
     entries = root.get("tasks")
     if not isinstance(entries, list) or not entries:
         raise ValueError("tasks must be a non-empty list.")
     for i, raw in enumerate(entries):
         label = f"tasks[{i}]"
-        _reject_unknown(_mapping(raw, label), _TASK_KEYS, label)
+        entry_map = _mapping(raw, label)
+        _reject_legacy_placement_keys(entry_map, label)
+        _reject_unknown(entry_map, _TASK_KEYS, label)
+        if "placement" in entry_map and entry_map["placement"] is not None:
+            task_placement = _mapping(entry_map["placement"], f"{label}.placement")
+            _reject_legacy_placement_keys(task_placement, f"{label}.placement")
     validate_manifest_keys(entries)
     return root
 
@@ -326,62 +308,51 @@ class ManifestNormalization:
         }
 
 
-def _placement(value: Any, path: str) -> dict[str, Any]:
-    placement = _optional_mapping(value, path)
+def _parse_fork_b_placement(
+    value: Any,
+    path: str,
+    *,
+    group_name: str | None,
+    submitting_machine: str | None = None,
+    inherited_mode: str | None = None,
+) -> dict[str, Any] | None:
+    if value is None:
+        return None
+    placement = _mapping(value, path)
+    _reject_legacy_placement_keys(placement, path)
     _reject_unknown(placement, _PLACEMENT_KEYS, path)
-    result: dict[str, Any] = {}
-    if "home_machine" in placement:
-        result["home_machine"] = _home_machine(placement["home_machine"], f"{path}.home_machine")
-    sharing = _optional_mapping(placement.get("sharing"), f"{path}.sharing")
-    _reject_unknown(sharing, _SHARING_KEYS, f"{path}.sharing")
-    if "mode" in sharing:
-        result["sharing_mode"] = _sharing_mode(sharing["mode"], f"{path}.sharing.mode")
-    if "fallback_machines" in sharing:
-        result["fallback_machines"] = _fallback(sharing["fallback_machines"], f"{path}.sharing.fallback_machines")
-    offer = _optional_mapping(sharing.get("offer"), f"{path}.sharing.offer")
-    _reject_unknown(offer, _OFFER_KEYS, f"{path}.sharing.offer")
-    if "after_seconds" in offer:
-        result["offer_after_seconds"] = _offer_after(offer["after_seconds"], f"{path}.sharing.offer.after_seconds")
-    return result
-
-
-def _merge_placement(defaults: dict[str, Any], task: dict[str, Any]) -> dict[str, Any]:
-    merged = {
-        "home_machine": defaults.get("home_machine", "current"),
-        "sharing_mode": defaults.get("sharing_mode", "private"),
-        "fallback_machines": defaults.get("fallback_machines", "group"),
-        "offer_after_seconds": defaults.get("offer_after_seconds"),
-    }
-    merged.update(task)
-    if merged["sharing_mode"] == "private":
-        merged["fallback_machines"] = "group"
-        merged["offer_after_seconds"] = None
-    return merged
-
-
-def _apply_flat_fields(entry: dict[str, Any], placement: dict[str, Any], task_path: str) -> dict[str, Any]:
-    result = dict(placement)
-    used: list[str] = []
-    for flat_name, (nested_label, canonical) in _FLAT_PLACEMENT_FIELDS.items():
-        if flat_name not in entry:
-            continue
-        if canonical in result:
-            raise ValueError(f"{task_path} declares {nested_label} and {flat_name}.")
-        used.append(flat_name)
-        if flat_name == "sharing_mode":
-            result[canonical] = _sharing_mode(entry[flat_name], f"{task_path}.{flat_name}")
-        elif flat_name == "fallback_machines":
-            result[canonical] = _fallback(entry[flat_name], f"{task_path}.{flat_name}")
-        else:
-            result[canonical] = _offer_after(entry[flat_name], f"{task_path}.{flat_name}")
-    if used:
-        label = entry.get("name") or entry.get("key") or task_path
-        warnings.warn(
-            f"{task_path} ({label}) uses deprecated flat placement fields: {', '.join(used)}.",
-            FutureWarning,
-            stacklevel=3,
+    if "mode" in placement:
+        mode = placement["mode"]
+    elif inherited_mode == "machines" and "machines" in placement:
+        mode = "machines"
+    else:
+        raise ValueError(f"{path}.mode must be 'group' or 'machines'; {_FORK_B_PLACEMENT_HINT}")
+    if mode not in {"group", "machines"}:
+        raise ValueError(f"{path}.mode must be 'group' or 'machines'; {_FORK_B_PLACEMENT_HINT}")
+    if mode == "group":
+        if "machines" in placement:
+            raw_machines = placement["machines"]
+            if not isinstance(raw_machines, list) or len(raw_machines) > 0:
+                raise ValueError(
+                    f"{path}.machines is forbidden when {path}.mode is 'group' (omit 'machines' or pass [])."
+                )
+        if group_name is None:
+            raise ValueError(f"{path}.mode 'group' requires a grouped manifest (set group.name or pass --group).")
+        return {"mode": "group", "machines": []}
+    raw_machines = placement.get("machines")
+    if not isinstance(raw_machines, list) or not raw_machines:
+        raise ValueError(
+            f"{path}.machines is required and must be a non-empty list of machine names when {path}.mode is 'machines'."
         )
-    return result
+    resolved: set[str] = set()
+    for index, item in enumerate(raw_machines):
+        if item == "current":
+            target = submitting_machine if submitting_machine is not None else "current"
+        else:
+            validate_identifier(item, f"{path}.machines[{index}]")
+            target = item
+        resolved.add(target)
+    return {"mode": "machines", "machines": sorted(resolved)}
 
 
 def _resolve_working_directory(value: str, *, manifest_directory: Path) -> str:
@@ -398,21 +369,6 @@ def _validate_lane(spec: dict[str, Any], index: int) -> None:
         raise ValueError(f"tasks[{index}] cannot request CPUs with requested_gpus > 0.")
     if gpus == 0 and (cpus is None or cpus <= 0):
         raise ValueError(f"tasks[{index}] requested_gpus == 0 requires positive requested_cpus.")
-
-
-def _validate_group_placement(placement: dict[str, Any], path: str) -> None:
-    if placement.get("sharing_mode") == "private" and (
-        "fallback_machines" in placement or "offer_after_seconds" in placement
-    ):
-        raise ValueError(f"{path} declares private sharing with fallback or offer.")
-
-
-def _validate_effective_placement(placement: dict[str, Any], path: str) -> None:
-    """Validate an already merged placement while allowing default ``group`` fallback."""
-    if placement.get("sharing_mode") == "private" and (
-        placement.get("fallback_machines") not in (None, "group") or placement.get("offer_after_seconds") is not None
-    ):
-        raise ValueError(f"{path} declares private sharing with fallback or offer.")
 
 
 def _normalize_only_patterns(only: Sequence[str]) -> tuple[str, ...]:
@@ -508,6 +464,7 @@ def parse_submission_manifest(
     requested_gpus: int | None | object = UNSET,
     requested_cpus: int | None | object = UNSET,
     home_machine: str | None | object = UNSET,
+    submitting_machine: str | None = None,
     working_directory: str | Path | None | object = UNSET,
     env_override: Mapping[str, str] | None | object = UNSET,
     inherit_env: str | object = UNSET,
@@ -529,6 +486,8 @@ def parse_submission_manifest(
     if not manifest_path.is_absolute():
         manifest_path = invocation_cwd / manifest_path
     manifest_path = manifest_path.resolve()
+    if submitting_machine is not None:
+        validate_identifier(submitting_machine, "submitting_machine")
     live_progress_value = _live_progress(
         None if live_progress_override is UNSET else live_progress_override,
         "live_progress_override",
@@ -551,7 +510,7 @@ def parse_submission_manifest(
     ):
         raise ValueError("requested_cpus override must be a positive integer or null.")
     if home_machine is not UNSET and home_machine is not None:
-        _home_machine(home_machine, "home_machine override")
+        raise ValueError(f"home_machine override is no longer supported for manifests; {_FORK_B_PLACEMENT_HINT}")
     if (
         working_directory is not UNSET
         and working_directory is not None
@@ -559,7 +518,7 @@ def parse_submission_manifest(
     ):
         raise ValueError("working_directory override must be a path or null.")
 
-    root = read_submission_manifest(manifest_path) if document is None else document
+    root = read_submission_manifest(manifest_path) if document is None else _mapping(document, "root")
     _reject_unknown(root, _ROOT_KEYS, "root")
     group = _optional_mapping(root.get("group"), "group")
     _reject_unknown(group, _GROUP_KEYS, "group")
@@ -582,11 +541,14 @@ def parse_submission_manifest(
         raise ValueError("manifest group.workers requires an effective Group name.")
 
     defaults = _optional_mapping(root.get("defaults"), "defaults")
+    _reject_legacy_placement_keys(defaults, "defaults")
     _reject_unknown(defaults, _DEFAULTS_KEYS, "defaults")
-    default_placement = _apply_flat_fields(
-        defaults, _placement(defaults.get("placement"), "defaults.placement"), "defaults"
+    default_placement = _parse_fork_b_placement(
+        defaults.get("placement"),
+        "defaults.placement",
+        group_name=effective_group,
+        submitting_machine=submitting_machine,
     )
-    _validate_group_placement(default_placement, "defaults.placement")
     default_live_progress = None
     if "live_progress" in defaults:
         default_live_progress = _live_progress(defaults["live_progress"], "defaults.live_progress")
@@ -606,8 +568,24 @@ def parse_submission_manifest(
     tasks = root.get("tasks")
     if not isinstance(tasks, list) or not tasks:
         raise ValueError("tasks must be a non-empty list.")
+    for raw_idx, raw_entry in enumerate(tasks):
+        raw_path = f"tasks[{raw_idx}]"
+        raw_map = _mapping(raw_entry, raw_path)
+        _reject_legacy_placement_keys(raw_map, raw_path)
+        _reject_unknown(raw_map, _TASK_KEYS, raw_path)
+        if "placement" in raw_map and raw_map["placement"] is not None:
+            raw_placement = _mapping(raw_map["placement"], f"{raw_path}.placement")
+            _reject_legacy_placement_keys(raw_placement, f"{raw_path}.placement")
+    validate_manifest_keys(tasks)
     if only is not None:
         tasks = _filter_manifest_entries(tasks, only=only, deps_mode=deps_mode)
+
+    default_single_machine = submitting_machine if submitting_machine is not None else "current"
+    omitted_default_placement = (
+        {"mode": "group", "machines": []}
+        if effective_group is not None
+        else {"mode": "machines", "machines": [default_single_machine]}
+    )
 
     normalized: list[dict[str, Any]] = []
     sources: list[dict[str, str]] = []
@@ -615,14 +593,36 @@ def parse_submission_manifest(
     for index, raw_entry in enumerate(tasks):
         task_path = f"tasks[{index}]"
         entry = _mapping(raw_entry, task_path)
+        _reject_legacy_placement_keys(entry, task_path)
         _reject_unknown(entry, _TASK_KEYS, task_path)
         if "command" not in entry:
             raise ValueError(f"{task_path}.command is required.")
-        task_placement = _apply_flat_fields(
-            entry, _placement(entry.get("placement"), f"{task_path}.placement"), task_path
+        task_placement = _parse_fork_b_placement(
+            entry.get("placement"),
+            f"{task_path}.placement",
+            group_name=effective_group,
+            submitting_machine=submitting_machine,
+            inherited_mode=default_placement["mode"] if default_placement is not None else None,
         )
-        _validate_group_placement(task_placement, task_path)
-        placement = _merge_placement(default_placement, task_placement)
+        if task_placement is not None:
+            effective_placement = {
+                "mode": task_placement["mode"],
+                "machines": list(task_placement["machines"]),
+            }
+            placement_source = "task"
+        elif default_placement is not None:
+            effective_placement = {
+                "mode": default_placement["mode"],
+                "machines": list(default_placement["machines"]),
+            }
+            placement_source = "defaults"
+        else:
+            effective_placement = {
+                "mode": omitted_default_placement["mode"],
+                "machines": list(omitted_default_placement["machines"]),
+            }
+            placement_source = "builtin"
+
         task_live_progress = (
             _live_progress(entry.get("live_progress"), f"{task_path}.live_progress")
             if "live_progress" in entry
@@ -655,19 +655,6 @@ def parse_submission_manifest(
         else:
             effective_cpus, cpu_source = None, "builtin"
 
-        if home_machine is not UNSET:
-            effective_home, home_source = home_machine, "cli"
-        elif "home_machine" in placement:
-            effective_home, home_source = (
-                placement["home_machine"],
-                "task" if "home_machine" in task_placement else "defaults",
-            )
-        else:
-            effective_home, home_source = "current", "builtin"
-        if effective_home is None:
-            raise ValueError(f"{task_path}.placement.home_machine cannot be null.")
-        effective_home = _home_machine(effective_home, f"{task_path}.home_machine")
-
         if working_directory is not UNSET:
             effective_cwd, cwd_source = working_directory, "cli"
             if effective_cwd is None:
@@ -699,7 +686,7 @@ def parse_submission_manifest(
         # is checked after every supported bulk override has been applied.
         task_command = _command(entry["command"], f"{task_path}.command")
         _check_env_wrapper_smuggling(task_command)
-        item = {
+        item: dict[str, Any] = {
             **({"key": key} if key is not None else {}),
             **({"depends_on_keys": sorted(set(refs))} if refs else {}),
             "name": name,
@@ -708,10 +695,7 @@ def parse_submission_manifest(
             "requested_cpus": effective_cpus,
             "working_directory": effective_cwd,
             "depends_on_task_ids": dependencies,
-            "home_machine": effective_home,
-            "sharing_mode": placement.get("sharing_mode", "private"),
-            "fallback_machines": placement.get("fallback_machines", "group"),
-            "offer_after_seconds": placement.get("offer_after_seconds"),
+            "placement": effective_placement,
         }
         # Released keyless manifests included an unset ID in their idempotency digest.
         if key is None and not refs:
@@ -737,23 +721,6 @@ def parse_submission_manifest(
             item["inherit_env"] = inherit_env_value
         env_source = "cli" if cli_env else "task" if task_env_keys else "defaults" if default_env else "builtin"
         inherit_source = "cli" if inherit_env_value != "auto" else "builtin"
-        if "sharing_mode" not in item or item["sharing_mode"] is None:
-            raise ValueError(f"{task_path}.placement.sharing.mode cannot be null.")
-        _sharing_mode(item["sharing_mode"], f"{task_path}.sharing.mode")
-        if item["fallback_machines"] is None:
-            raise ValueError(f"{task_path}.placement.sharing.fallback_machines cannot be null.")
-        item["fallback_machines"] = _fallback(item["fallback_machines"], f"{task_path}.sharing.fallback_machines")
-        item["offer_after_seconds"] = _offer_after(
-            item["offer_after_seconds"], f"{task_path}.sharing.offer.after_seconds"
-        )
-        _validate_effective_placement(
-            {
-                "sharing_mode": item["sharing_mode"],
-                "fallback_machines": item["fallback_machines"],
-                "offer_after_seconds": item["offer_after_seconds"],
-            },
-            task_path,
-        )
         _validate_lane(item, index)
         normalized.append(item)
         sources.append(
@@ -765,22 +732,7 @@ def parse_submission_manifest(
                 "requested_gpus": gpu_source,
                 "requested_cpus": cpu_source,
                 "working_directory": cwd_source,
-                "home_machine": home_source,
-                "sharing_mode": "task"
-                if "sharing_mode" in task_placement
-                else "defaults"
-                if "sharing_mode" in default_placement
-                else "builtin",
-                "fallback_machines": "task"
-                if "fallback_machines" in task_placement
-                else "defaults"
-                if "fallback_machines" in default_placement
-                else "builtin",
-                "offer_after_seconds": "task"
-                if "offer_after_seconds" in task_placement
-                else "defaults"
-                if "offer_after_seconds" in default_placement
-                else "builtin",
+                "placement": placement_source,
                 "depends_on_task_ids": "task" if "depends_on_task_ids" in entry else "builtin",
                 "live_progress": live_progress_source,
                 "env": env_source,
@@ -811,10 +763,7 @@ def normalize_command_submission(
     name: str | None = None,
     group: str | None = None,
     working_directory: str | Path | None = None,
-    home_machine: str = "current",
-    sharing_mode: str = "private",
-    fallback_machines: str | list[str] = "group",
-    offer_after_seconds: int | None = None,
+    placement: Mapping[str, Any] | None = None,
     depends_on_task_ids: list[str] | None = None,
     live_progress_override: bool | None = None,
     env: Mapping[str, str] | None = None,
@@ -822,7 +771,7 @@ def normalize_command_submission(
     invocation_cwd: Path | None = None,
     project_directory: Path | None = None,
 ) -> tuple[dict[str, Any], dict[str, str]]:
-    """Normalize command mode using the same runtime-facing Task keys."""
+    """Normalize command mode using the canonical Fork B+ runtime-facing Task keys."""
     if not command or any(not isinstance(item, str) for item in command):
         raise ValueError("submit requires a non-empty command argv.")
     _check_env_wrapper_smuggling(command)
@@ -839,17 +788,29 @@ def normalize_command_submission(
     _requested_gpus(requested_gpus, "requested_gpus")
     _requested_cpus(requested_cpus, "requested_cpus")
     live_progress_value = _live_progress(live_progress_override, "live_progress_override")
-    item = {
+    if placement is not None:
+        parsed_placement = _parse_fork_b_placement(
+            dict(placement) if isinstance(placement, Mapping) else placement,
+            "placement",
+            group_name=group,
+        )
+        assert parsed_placement is not None
+        effective_placement = parsed_placement
+        placement_source = "cli"
+    elif group is not None:
+        effective_placement = {"mode": "group", "machines": []}
+        placement_source = "builtin"
+    else:
+        effective_placement = {"mode": "machines", "machines": ["current"]}
+        placement_source = "builtin"
+    item: dict[str, Any] = {
         "task_id": None,
         "name": name,
         "command": list(command),
         "requested_gpus": requested_gpus,
         "requested_cpus": requested_cpus,
         "working_directory": str(directory),
-        "home_machine": _home_machine(home_machine, "home_machine"),
-        "sharing_mode": _sharing_mode(sharing_mode, "sharing_mode"),
-        "fallback_machines": _fallback(fallback_machines, "fallback_machines"),
-        "offer_after_seconds": _offer_after(offer_after_seconds, "offer_after_seconds"),
+        "placement": effective_placement,
         "depends_on_task_ids": _depends_on(depends_on_task_ids or [], "depends_on_task_ids"),
     }
     if live_progress_value is not None:
@@ -858,7 +819,6 @@ def normalize_command_submission(
         item["env"] = validated_env
     if validated_inherit != "auto":
         item["inherit_env"] = validated_inherit
-    _validate_effective_placement(item, "command placement")
     _validate_lane(item, 0)
     return item, {
         "task_id": "builtin",
@@ -867,10 +827,7 @@ def normalize_command_submission(
         "requested_gpus": "cli",
         "requested_cpus": "cli" if requested_cpus is not None else "builtin",
         "working_directory": "cli" if working_directory is not None else "builtin",
-        "home_machine": "cli",
-        "sharing_mode": "cli",
-        "fallback_machines": "builtin",
-        "offer_after_seconds": "cli" if offer_after_seconds is not None else "builtin",
+        "placement": placement_source,
         "depends_on_task_ids": "cli" if depends_on_task_ids else "builtin",
         "live_progress": "cli" if live_progress_value is not None else "group",
         "env": "cli" if validated_env else "builtin",

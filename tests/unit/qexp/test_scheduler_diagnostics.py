@@ -12,13 +12,9 @@ import pytest
 from qqtools.plugins.qexp.agent import scheduler_diagnostics as diagnostic_module
 from qqtools.plugins.qexp.agent.bindings import ProjectBinding
 from qqtools.plugins.qexp.agent.context import MachineRuntime
-from qqtools.plugins.qexp.agent.dispatch_probe import (
-    _enablement_reconciliation_probe,
-    _scheduler_diagnostic_probe,
-    _termination_convergence_probe,
-)
+from qqtools.plugins.qexp.agent.dispatch_loop import _termination_convergence_probe
 from qqtools.plugins.qexp.agent.inventory import InventoryReconciliation, ProjectInventoryEntry
-from qqtools.plugins.qexp.agent.primary_demand import PrimaryDemandProbe
+from qqtools.plugins.qexp.agent.lifecycle import _enablement_reconciliation_probe
 from qqtools.plugins.qexp.agent.scheduler_diagnostics import SchedulerDiagnosticStore
 
 
@@ -61,47 +57,6 @@ def _observe(store: SchedulerDiagnosticStore, index: int = 1, *, project_id: str
         details={"exception_type": "OSError", "errno": 5},
         observed_at=f"2026-09-28T00:00:{index:02d}Z",
     )
-
-
-def test_unresolved_primary_probe_records_borrow_blocking_decision_without_duplicating_finding(
-    tmp_path: Path,
-) -> None:
-    runtime = MachineRuntime(tmp_path / "machine-runtime")
-    binding = ProjectBinding(
-        project_id="project-a",
-        shared_root=tmp_path / "project" / ".qexp",
-        machine_name="gpu-1",
-        registration_generation="registration-1",
-        runtime_instance_id=runtime.instance_id,
-        runtime_root=str(runtime.root),
-    )
-    probe = PrimaryDemandProbe(
-        "unresolved",
-        (
-            {
-                "reason": "ready_index_unreadable",
-                "project_id": binding.project_id,
-                "exception_type": "OSError",
-            },
-        ),
-    )
-
-    diagnostic = _scheduler_diagnostic_probe(
-        runtime,
-        lane="gpu",
-        probe=probe,
-        registry_revision=7,
-        bindings={binding.project_id: binding},
-        covered_project_ids={binding.project_id},
-        available_capacity=2,
-        borrow_denied=True,
-    )
-
-    assert diagnostic["identity"]["reason_code"] == "borrow_blocked_unresolved_primary"
-    assert diagnostic["identity"]["resource_lane"] == "gpu"
-    assert diagnostic["source_revision"] == {"registry_revision": 7}
-    assert diagnostic["coverage"] == "incomplete"
-    assert [item["identity"]["reason_code"] for item in diagnostic["findings"]] == ["ready_index_unreadable"]
 
 
 def test_termination_convergence_finding_is_bounded_and_resolves(tmp_path: Path) -> None:

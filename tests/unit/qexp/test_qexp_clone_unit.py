@@ -140,7 +140,7 @@ def test_submission_clone_human_receipt_dry_run_and_paused_group_note() -> None:
                     "requested_gpus": 2,
                     "requested_cpus": None,
                     "working_directory": "/shared/proj",
-                    "home_machine": "gpu-1",
+                    "placement": {"mode": "machines", "machines": ["gpu-1"]},
                     "env_keys": ["LR", "SECRET_TOKEN"],
                     "sources": {"command": "inherited", "requested_gpus": "cli"},
                 }
@@ -176,8 +176,8 @@ def test_show_why_and_batch_retry_cancelled_hints_and_env_keys() -> None:
             "group_name": "g1",
             "depends_on_task_ids": [],
             "spec": {"command": ["python", "train.py"], "requested_gpus": 1},
-            "placement_policy": {"home_machine": "gpu-1"},
-            "placement_runtime": {"queue_scope": "home"},
+            "placement": {"mode": "machines", "machines": ["gpu-1"]},
+            "scheduling": None,
             "state": {"projection": "cancelled", "reason": "cancelled_by_user"},
             "control": {"cancellation_operation_id": "op-c1"},
             "attempt_control": {"current_attempt_id": "att-1"},
@@ -267,14 +267,13 @@ def test_inspect_task_extracts_redacted_env_keys_only_when_nonempty(tmp_path: Pa
     assert "secret_val_b" not in json.dumps(inspected_with_env)
 
 
-def test_clone_and_home_machine_tab_completion(tmp_path: Path, monkeypatch) -> None:
+def test_clone_and_worker_tab_completion(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.chdir(tmp_path)
     runtime_root = tmp_path / "rt"
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=runtime_root)
     MachineRuntime(runtime_root).ensure_binding(cfg.shared_root, "gpu-1")
     (cfg.shared_root / "machines" / "gpu-2").mkdir(parents=True, exist_ok=True)
     task = submit(cfg, ["echo", "hello"], name="demo")
-    # Also ensure legacy task without cache works via fallback scan.
     assert isinstance(TaskSpec, type)
 
     monkeypatch.setenv("QEXP_MACHINE_RUNTIME_ROOT", str(runtime_root))
@@ -287,12 +286,12 @@ def test_clone_and_home_machine_tab_completion(tmp_path: Path, monkeypatch) -> N
     assert "@all" not in clone_targets
 
     start = time.monotonic()
-    machines = complete_command_line(["qexp", "clone", "@last", "--home-machine", ""], cword=4, shell="bash")
+    machines = complete_command_line(["qexp", "clone", "@last", "--worker", ""], cword=4, shell="bash")
     assert (time.monotonic() - start) < 0.25
     assert "gpu-1" in machines
     assert "gpu-2" in machines
 
-    run_machines = complete_command_line(["qexp", "run", "--home-machine", ""], cword=3, shell="bash")
+    run_machines = complete_command_line(["qexp", "run", "--worker", ""], cword=3, shell="bash")
     assert "gpu-1" in run_machines
     assert "gpu-2" in run_machines
 
@@ -312,6 +311,7 @@ def test_clone_help_groups_at_terminal_width(width: int, tty: bool, monkeypatch)
     basic, advanced = help_result.out.split("Basic Options:", 1)[1].split("Advanced Options:", 1)
     assert "--name" in basic and "-n " not in basic
     assert "--unset-env" in basic and "--no-group" in basic and "--dry-run" in basic
-    assert "--home-machine" in advanced and "--no-live-progress" in advanced and "--idempotency-key" in advanced
+    assert "--worker" in help_result.out and "--home-machine" not in help_result.out
+    assert "--no-live-progress" in advanced and "--idempotency-key" in advanced
     assert "Example: qexp clone @last --gpus 2 -- python train.py" in " ".join(help_result.out.split())
     assert all(len(line) <= width for line in help_result.out.splitlines())

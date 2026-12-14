@@ -77,8 +77,22 @@ def _attempt_elapsed_seconds(attempt: Mapping[str, Any], *, now: datetime | None
     return delta if delta >= 0 else None
 
 
+def _format_placement_display(placement: object, *, detailed: bool = False) -> str | None:
+    if not isinstance(placement, Mapping):
+        return None
+    mode = placement.get("mode")
+    if mode == "group":
+        return "group-pool" if detailed else "group"
+    if mode == "machines":
+        machines = placement.get("machines")
+        if isinstance(machines, Sequence) and not isinstance(machines, (str, bytes, bytearray)) and machines:
+            return ",".join(_sanitize(item) for item in machines)
+    return None
+
+
 def _task_rows(tasks: Sequence[Mapping[str, Any]]) -> list[tuple[Any, ...]]:
-    include_queue = any(item.get("queue_scope") not in {None, "", "home"} for item in tasks)
+    include_rank = any(item.get("queue_rank") is not None for item in tasks)
+    include_paused = any(bool(item.get("paused")) for item in tasks)
     include_machine = any(item.get("claim_machine") not in {None, ""} for item in tasks)
     include_dependency = any(
         item.get("dependency_state") not in {None, "", "ready"} or item.get("depends_on_task_ids") for item in tasks
@@ -92,10 +106,12 @@ def _task_rows(tasks: Sequence[Mapping[str, Any]]) -> list[tuple[Any, ...]]:
             item.get("phase"),
             item.get("gpus"),
             item.get("group"),
-            item.get("home_machine"),
+            _format_placement_display(item.get("placement")),
         ]
-        if include_queue:
-            row.append(item.get("queue_scope"))
+        if include_rank:
+            row.append(item.get("queue_rank"))
+        if include_paused:
+            row.append("yes" if item.get("paused") else "no")
         if include_machine:
             row.append(item.get("claim_machine"))
         if include_dependency:
@@ -115,15 +131,18 @@ def _task_rows(tasks: Sequence[Mapping[str, Any]]) -> list[tuple[Any, ...]]:
 def _render_task_table(
     tasks: Sequence[Mapping[str, Any]], *, color: bool = False, terminal_width: int | None = None
 ) -> str:
-    include_queue = any(item.get("queue_scope") not in {None, "", "home"} for item in tasks)
+    include_rank = any(item.get("queue_rank") is not None for item in tasks)
+    include_paused = any(bool(item.get("paused")) for item in tasks)
     include_machine = any(item.get("claim_machine") not in {None, ""} for item in tasks)
     include_dependency = any(
         item.get("dependency_state") not in {None, "", "ready"} or item.get("depends_on_task_ids") for item in tasks
     )
     include_reason = any(item.get("reason") not in {None, ""} for item in tasks)
-    headers = ["Task ID", "Name", "State", "GPUs", "Group", "Home"]
-    if include_queue:
-        headers.append("Queue")
+    headers = ["Task ID", "Name", "State", "GPUs", "Group", "Placement"]
+    if include_rank:
+        headers.append("Rank")
+    if include_paused:
+        headers.append("Paused")
     if include_machine:
         headers.append("Machine")
     if include_dependency:
@@ -297,22 +316,11 @@ def _render_task_show(result: Mapping[str, Any], presentation: Mapping[str, obje
     task = result.get("task", result)
     spec = task.get("spec", {})
     resource_key, resource_unit = _task_resource_field(spec)
-    placement = task.get("placement_policy") or {}
-    runtime = task.get("placement_runtime") or {}
-    ranked_placement = task.get("placement")
-    ranked_scheduling = task.get("scheduling")
-    if ranked_placement is not None and not placement:
-        mode = ranked_placement.get("mode")
-        machines = ranked_placement.get("machines") or []
-        placement = {
-            "home_machine": "group" if mode == "group" else ",".join(machines),
-            "sharing_mode": mode,
-        }
-        runtime = {
-            "queue_scope": "ranked_v3",
-            "queue_position": result.get("ranked_queue_position"),
-            "paused": (ranked_scheduling or {}).get("paused", False),
-        }
+    ranked_placement = task.get("placement") if isinstance(task.get("placement"), Mapping) else None
+    ranked_scheduling = task.get("scheduling") if isinstance(task.get("scheduling"), Mapping) else None
+    placement_compact = _format_placement_display(ranked_placement, detailed=False)
+    placement_detailed = _format_placement_display(ranked_placement, detailed=True)
+    is_paused = bool(ranked_scheduling.get("paused")) if ranked_scheduling is not None else False
     state = task.get("state", {})
     control = task.get("control", {})
     attempts = result.get("attempts", ())
@@ -381,8 +389,9 @@ def _render_task_show(result: Mapping[str, Any], presentation: Mapping[str, obje
             ("State", _sanitize_optional(state.get("projection"))),
             ("Reason", _sanitize_optional(state.get("reason"))),
             ("Resources", f"{spec[resource_key]} {resource_unit}"),
-            ("Machine", _sanitize_optional(current_attempt.get("machine_name") or placement.get("home_machine"))),
+            ("Machine", _sanitize_optional(current_attempt.get("machine_name") or placement_compact)),
             ("Queue position", queue_pos_text),
+            ("Paused", "yes" if is_paused else None),
             ("Elapsed", elapsed_text),
             ("Dependencies", deps_text),
             ("Group", task.get("group_name")),
@@ -438,24 +447,11 @@ def _render_task_show(result: Mapping[str, Any], presentation: Mapping[str, obje
             "Execution",
             (
                 ("Original submitting machine", _sanitize_optional(submission.get("original_submitting_machine"))),
-                (
-                    (
-                        "Placement",
-                        "group-pool"
-                        if ranked_placement.get("mode") == "group"
-                        else ",".join(ranked_placement.get("machines") or ()),
-                    )
-                    if ranked_placement is not None
-                    else ("Home machine", _sanitize_optional(placement.get("home_machine")))
-                ),
-                ("Queue position", queue_pos_text)
-                if ranked_placement is not None
-                else ("Queue scope", _sanitize_optional(runtime.get("queue_scope"))),
-                ("Paused", "yes" if (ranked_scheduling or {}).get("paused") else "no")
-                if ranked_placement is not None
-                else (None, None),
+                ("Placement", placement_detailed),
+                ("Queue position", queue_pos_text),
+                ("Paused", "yes" if is_paused else "no"),
                 ("Gather", _sanitize_optional(str((ranked_scheduling or {}).get("gather"))))
-                if ranked_placement is not None and (ranked_scheduling or {}).get("gather") is not None
+                if ranked_scheduling is not None and ranked_scheduling.get("gather") is not None
                 else (None, None),
                 ("Current Attempt", current_attempt.get("attempt_number") if current_attempt else None),
                 ("Attempt phase", _sanitize_optional(current_attempt.get("phase")) if current_attempt else None),
@@ -628,22 +624,6 @@ def _render_dependencies(result: Mapping[str, Any], _presentation: Mapping[str, 
     return _details(tuple((str(label).replace("_", " ").capitalize(), value) for label, value in result.items()))
 
 
-def _render_availability(result: Mapping[str, Any], _presentation: Mapping[str, object]) -> str:
-    return _operation(
-        result.get("action"),
-        str(result.get("outcome", "completed")).replace("_", " "),
-        (
-            ("Task ID", result.get("task_id")),
-            ("Queue scope", result.get("resulting_state")),
-            ("Eligible machines", result.get("eligible_helper_machines")),
-            ("Home machine", result.get("home_machine")),
-            ("Effective at", result.get("effective_at")),
-            ("Operation ID", result.get("operation_id")),
-            ("Reason", result.get("message")),
-        ),
-    )
-
-
 def _render_task_wait(result: Mapping[str, Any], _presentation: Mapping[str, object]) -> str:
     outcome = result.get("outcome")
     table = _table(
@@ -685,12 +665,20 @@ def _validate_task_items(items: Sequence[Any], label: str) -> None:
             "reason",
             "gpus",
             "group",
-            "home_machine",
-            "queue_scope",
+            "placement",
+            "queue_rank",
+            "paused",
             "current_attempt_id",
             "claim_machine",
         ):
             _required(task, key, f"{label}[{index}]")
+        placement = _required_mapping(task, "placement", f"{label}[{index}]")
+        if placement.get("mode") not in {"group", "machines"}:
+            raise ValueError(f"{label}[{index}].placement.mode must be 'group' or 'machines'")
+        _required_sequence(placement, "machines", f"{label}[{index}].placement")
+        if task["queue_rank"] is not None and type(task["queue_rank"]) is not int:
+            raise TypeError(f"{label}[{index}].queue_rank must be an integer or null")
+        _required_bool(task, "paused", f"{label}[{index}]")
         if "depends_on_task_ids" in task or "dependency_state" in task:
             _required(task, "dependency_state", f"{label}[{index}]")
             _required_sequence(task, "depends_on_task_ids", f"{label}[{index}]")
@@ -721,17 +709,21 @@ def _validate_task_show(result: Any) -> None:
     resource_key, _ = _task_resource_field(spec)
     for key in ("command", resource_key):
         _required(spec, key, "task-show payload.task.spec")
-    if "placement" in task and "scheduling" in task:
-        _required_mapping(task, "placement", "task-show payload.task")
-        _required_mapping(task, "scheduling", "task-show payload.task")
-    else:
-        placement = _required_mapping(task, "placement_policy", "task-show payload.task")
-        _required(placement, "home_machine", "task-show payload.task.placement_policy")
-        runtime = _required_mapping(task, "placement_runtime", "task-show payload.task")
-        _required(runtime, "queue_scope", "task-show payload.task.placement_runtime")
     state = _required_mapping(task, "state", "task-show payload.task")
     for key in ("projection", "reason"):
         _required(state, key, "task-show payload.task.state")
+    placement = _required_mapping(task, "placement", "task-show payload.task")
+    if placement.get("mode") not in {"group", "machines"}:
+        raise ValueError("task-show payload.task.placement.mode must be 'group' or 'machines'")
+    _required_sequence(placement, "machines", "task-show payload.task.placement")
+    raw_scheduling = _required(task, "scheduling", "task-show payload.task")
+    if raw_scheduling is not None:
+        sched = _mapping(raw_scheduling, "task-show payload.task.scheduling")
+        if type(_required(sched, "queue_rank", "task-show payload.task.scheduling")) is not int:
+            raise TypeError("task-show payload.task.scheduling.queue_rank must be an integer")
+        _required_bool(sched, "paused", "task-show payload.task.scheduling")
+    elif state.get("projection") not in {"succeeded", "failed", "cancelled"}:
+        raise ValueError("task-show payload.task.scheduling cannot be null for non-terminal Tasks")
     control = _required_mapping(task, "control", "task-show payload.task")
     _required(control, "cancellation_operation_id", "task-show payload.task.control")
     _required_mapping(value, "dependency_gate", "task-show payload")
@@ -808,20 +800,6 @@ def _validate_dependencies(result: Any) -> None:
     _required_sequence(value, "depends_on_task_ids", "dependencies payload")
 
 
-def _validate_availability(result: Any) -> None:
-    value = _mapping(result, "availability payload")
-    for key in (
-        "action",
-        "outcome",
-        "task_id",
-        "resulting_state",
-        "eligible_helper_machines",
-        "message",
-    ):
-        _required(value, key, "availability payload")
-    _sequence(value["eligible_helper_machines"], "availability payload.eligible_helper_machines")
-
-
 def _validate_task_queue_control(value: object) -> None:
     if not isinstance(value, Mapping):
         raise ValueError("task queue control payload must be a mapping.")
@@ -851,7 +829,6 @@ CONTRACTS = {
     OutputKind.TASK_WATCH: OutputContract(_validate_task_watch, _render_task_watch),
     OutputKind.TASK_RECOVER_PRELAUNCH: OutputContract(_validate_prelaunch_recovery, _render_prelaunch_recovery),
     OutputKind.DEPENDENCIES: OutputContract(_validate_dependencies, _render_dependencies),
-    OutputKind.AVAILABILITY: OutputContract(_validate_availability, _render_availability),
     OutputKind.TASK_QUEUE_CONTROL: OutputContract(_validate_task_queue_control, _render_task_queue_control),
     OutputKind.TASK_WAIT: OutputContract(_validate_task_wait, _render_task_wait),
 }

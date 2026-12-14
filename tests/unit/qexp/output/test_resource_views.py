@@ -20,8 +20,9 @@ def test_task_list_prioritizes_daily_fields_and_stays_terminal_width() -> None:
                 "reason": None,
                 "gpus": 1,
                 "group": "experiment",
-                "home_machine": "gpu-1",
-                "queue_scope": "home",
+                "placement": {"mode": "machines", "machines": ["gpu-1"]},
+                "queue_rank": 1,
+                "paused": False,
                 "current_attempt_id": None,
                 "claim_machine": None,
                 "depends_on_task_ids": [],
@@ -31,7 +32,7 @@ def test_task_list_prioritizes_daily_fields_and_stays_terminal_width() -> None:
     )
 
     header = output.splitlines()[0]
-    assert all(label in header for label in ("Task ID", "Name", "State", "GPUs", "Group", "Home"))
+    assert all(label in header for label in ("Task ID", "Name", "State", "GPUs", "Group", "Placement"))
     assert "Attempt" not in header
     assert "Dependencies" not in header
     assert max(map(len, output.splitlines())) <= 120
@@ -224,8 +225,8 @@ def test_task_show_selects_the_authoritative_attempt_not_lexicographic_tail() ->
                     "group_name": None,
                     "depends_on_task_ids": [],
                     "spec": {"command": ["python", "train.py"], "requested_gpus": 1},
-                    "placement_policy": {"home_machine": "gpu-1"},
-                    "placement_runtime": {"queue_scope": "home"},
+                    "placement": {"mode": "machines", "machines": ["gpu-1"]},
+                    "scheduling": None,
                     "state": {"projection": "failed", "reason": "exit_nonzero"},
                     "control": {"cancellation_operation_id": None},
                     "attempt_control": {"current_attempt_id": "attempt-10"},

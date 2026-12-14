@@ -10,8 +10,6 @@ from functools import partial
 from typing import Any, Protocol
 
 from .bindings import ProjectBinding
-from .dispatch_probe import PrimaryProbeSession
-from .primary_probe_transport import encode_probe_session
 from .project_io.protocol import PROJECT_IO_CAPACITY, ProjectIORequest
 from .project_io.transport import ProjectIOProtocolError
 from .working_set import BindingTurn
@@ -535,7 +533,7 @@ class IdleJobDemandCoordinator:
         if self._capacity_key != capacity_key or self._rounds.get(cache_identity) is not expected_round:
             return
         state = (
-            encode_probe_session(PrimaryProbeSession(), binding.project_id, "gpu")
+            {"scheduling_model": "ranked_queue_v1", "continuation": None}
             if expected_round is None
             else expected_round.probe_state
         )

@@ -19,7 +19,7 @@ from .group_namespace import group_authority_identity
 from .locks import task_lock
 from .operation_store import locate_operation_path
 from .paths import attempt_path
-from .placement import task_machine_matches
+from .placement import base_placement, post_transition_eligibility
 from .records import AttemptRecord, TaskRecord, utc_now, validate_identifier
 from .store import read_json
 from .tasks import load_task, save_task
@@ -707,50 +707,18 @@ def _classify_queued(
 ) -> None:
     group = data["group"]
     target_machine = control["machine_name"]
-    if task.is_ranked_queue:
-        workers = group.get("worker_set")
-        if type(workers) is not dict:
-            raise _BlockedStep("group_worker_set_invalid")
-        if not task_machine_matches(task, target_machine):
-            is_blocker = False
-            classification = "queued_other_home"
-        else:
-            has_other_worker = any(
-                name != target_machine
-                and type(worker) is dict
-                and worker.get("state") == "active"
-                and task_machine_matches(task, name)
-                and (
-                    not task.spec.requested_gpus
-                    or worker.get("gpu_limit_gpus") is None
-                    or worker["gpu_limit_gpus"] >= task.spec.requested_gpus
-                )
-                for name, worker in workers.items()
-            )
-            is_blocker = not has_other_worker
-            classification = "queued_shared_blocked" if is_blocker else "queued_shared"
-        _set_sensitive(discovery, member, task, classification, is_blocker, None)
-        return
-    queue_scope = task.placement_runtime.get("queue_scope")
-    sharing_mode = task.placement_policy.get("sharing_mode")
-    if queue_scope == "home" or sharing_mode == "private":
-        is_blocker = task.placement_policy.get("home_machine") == target_machine
-        classification = "queued_home" if is_blocker else "queued_other_home"
+    workers = group.get("worker_set")
+    if type(workers) is not dict:
+        raise _BlockedStep("group_worker_set_invalid")
+    placement = base_placement(task)
+    if not placement.allows_machine(target_machine):
+        is_blocker = False
+        classification = "queued_other_home"
     else:
-        workers = group.get("worker_set")
-        if type(workers) is not dict:
-            raise _BlockedStep("group_worker_set_invalid")
-        has_other_worker = any(
-            name != target_machine
-            and type(worker) is dict
-            and worker.get("state") == "active"
-            and task_machine_matches(task, name)
-            and (
-                not task.spec.requested_gpus
-                or worker.get("gpu_limit_gpus") is None
-                or worker["gpu_limit_gpus"] >= task.spec.requested_gpus
-            )
-            for name, worker in workers.items()
+        has_other_worker = post_transition_eligibility(
+            task,
+            group,
+            exclude_machine=target_machine,
         )
         is_blocker = not has_other_worker
         classification = "queued_shared_blocked" if is_blocker else "queued_shared"

@@ -482,10 +482,10 @@ def test_mixed_descriptor_waiting_preserves_earliest_retry_deadline_both_orders(
     # Order 1: availability descriptor due in 2s; group_cancel selected and gets a 60s wait.
     avail = activate_work(
         cfg,
-        prepare_work(cfg, kind="availability", target_id="avail-early", work_generation="gen-1"),
+        prepare_work(cfg, kind="cleanup", target_id="avail-early", work_generation="gen-1"),
         publish_activation=False,
     )
-    avail_key = dict(kind="availability", target_id="avail-early", work_generation="gen-1")
+    avail_key = dict(kind="cleanup", target_id="avail-early", work_generation="gen-1")
     early_due = (datetime.now(timezone.utc) + timedelta(seconds=2)).isoformat()
     update_work(cfg, **avail_key, state="waiting", due_at=early_due, publish_activation=False)
     update_work(
@@ -527,14 +527,14 @@ def test_controller_schedules_earliest_deadline_across_mixed_descriptors(tmp_pat
     # Coexisting idle-blocking descriptor due in 15s while group_cancel is due in 90s.
     avail = activate_work(
         cfg,
-        prepare_work(cfg, kind="availability", target_id="avail-ctrl", work_generation="gen-1"),
+        prepare_work(cfg, kind="cleanup", target_id="avail-ctrl", work_generation="gen-1"),
         publish_activation=False,
     )
     early_due = (datetime.now(timezone.utc) + timedelta(seconds=15)).isoformat()
     late_due = (datetime.now(timezone.utc) + timedelta(seconds=90)).isoformat()
     update_work(
         cfg,
-        kind="availability",
+        kind="cleanup",
         target_id=avail["identity"]["target_id"],
         work_generation=avail["identity"]["work_generation"],
         state="waiting",
@@ -582,10 +582,10 @@ def test_idle_blocking_classification_avoids_unbounded_descriptor_reads(
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
     future = (datetime.now(timezone.utc) + timedelta(seconds=120)).isoformat()
     for idx in range(25):
-        prepared = prepare_work(cfg, kind="availability", target_id=f"prepared-{idx}", work_generation="gen-1")
+        prepared = prepare_work(cfg, kind="cleanup", target_id=f"prepared-{idx}", work_generation="gen-1")
         update_work(
             cfg,
-            kind="availability",
+            kind="cleanup",
             target_id=prepared["identity"]["target_id"],
             work_generation=prepared["identity"]["work_generation"],
             state="prepared",
@@ -666,7 +666,7 @@ def test_l1_mixed_version_tolerance_for_legacy_queue_slots_and_cursor_without_ne
     assert after["cursor"]["coverage_wait_retries"] == 2
 
     # 2. Pre-existing queue.json active_slots written by an older version (only identity + filename, no state/due_at).
-    avail = prepare_work(cfg, kind="availability", target_id="legacy-slot", work_generation="gen-1")
+    avail = prepare_work(cfg, kind="cleanup", target_id="legacy-slot", work_generation="gen-1")
     queue_path = maintenance_outbox._state_path(cfg)
     raw_queue = read_json(queue_path)
     for pos_key, entry in raw_queue["maintenance_queue"]["active_slots"].items():
@@ -696,10 +696,10 @@ def test_crash_between_descriptor_write_and_queue_update_fails_closed_and_repair
     """B11: a crash after writing a mutated descriptor cannot leave present-but-stale slot metadata."""
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
     future = (datetime.now(timezone.utc) + timedelta(seconds=120)).isoformat()
-    prepared = prepare_work(cfg, kind="availability", target_id="crash-target", work_generation="gen-1")
+    prepared = prepare_work(cfg, kind="cleanup", target_id="crash-target", work_generation="gen-1")
     update_work(
         cfg,
-        kind="availability",
+        kind="cleanup",
         target_id=prepared["identity"]["target_id"],
         work_generation=prepared["identity"]["work_generation"],
         state="prepared",

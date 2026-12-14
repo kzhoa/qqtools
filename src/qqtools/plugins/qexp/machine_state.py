@@ -14,8 +14,6 @@ from .runtime import store
 from .runtime.locks import exclusive
 from .runtime.paths import local_paths
 from .runtime.project_format import RANKED_QUEUE_CAPABILITY
-from .runtime.ready import READY_WRITER_CAPABILITY
-from .runtime.ready.group_members import GROUP_READY_MEMBERS_CAPABILITY
 from .runtime.records import utc_now
 from .runtime.store import read_json
 
@@ -176,10 +174,8 @@ def _write_machine_snapshots_locked(
             "started_at": started_at,
             "heartbeat_at": now,
             "heartbeat_interval_seconds": heartbeat_interval_seconds,
-            "writer_capability": READY_WRITER_CAPABILITY,
+            "writer_capability": RANKED_QUEUE_CAPABILITY,
             "writer_capabilities": [
-                READY_WRITER_CAPABILITY,
-                GROUP_READY_MEMBERS_CAPABILITY,
                 RANKED_QUEUE_CAPABILITY,
             ],
             "idle_since_at": idle_since_at,

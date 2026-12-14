@@ -9,9 +9,8 @@ import pytest
 from qqtools.plugins.qexp import init_shared_root, submit
 from qqtools.plugins.qexp.runtime import dependencies
 from qqtools.plugins.qexp.runtime import submission_control as control
-from qqtools.plugins.qexp.runtime.availability.transitions import _submission_committed
 from qqtools.plugins.qexp.runtime.paths import submission_path
-from qqtools.plugins.qexp.runtime.ready import classify_ready_marker, routes
+from qqtools.plugins.qexp.runtime.ready_v3 import bucket_address_for_task, verify_ranked_bucket_membership
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
 from tests.helpers.qexp.scheduling import claim_task, is_task_claim_eligible
 
@@ -37,10 +36,14 @@ def source_path(cfg, operation):
     return submission_path(cfg.shared_root, operation["submission"]["operation_id"])
 
 
-def reference(cfg, task):
-    result = routes.reference_for_generation(cfg, task.task_id, task.ready_generation)
-    assert result is not None
-    return result
+def _in_ranked_bucket(cfg, task) -> bool:
+    return verify_ranked_bucket_membership(
+        cfg,
+        bucket_address_for_task(task).bucket_key,
+        task_id=task.task_id,
+        queue_rank=int(task.queue_rank),
+        ready_gen=int(task.ready_generation),
+    )
 
 
 def test_large_proof_consumers_do_not_open_bulk_source(submitted, monkeypatch):
@@ -59,15 +62,13 @@ def test_large_proof_consumers_do_not_open_bulk_source(submitted, monkeypatch):
         assert os.fspath(path) != os.fspath(source), "healthy reader opened retained bulk source"
         return original_os_open(path, *args, **kwargs)
 
-    ready_ref = reference(cfg, task)
     with monkeypatch.context() as guard:
         guard.setattr(type(source), "open", guarded_open)
         guard.setattr(os, "open", guarded_os_open)
         assert control.read_submission_state(cfg, task.submission_operation_id) == "committed"
-        assert classify_ready_marker(cfg, ready_ref).classification == "claimable"
+        assert _in_ranked_bucket(cfg, task)
         assert is_task_claim_eligible(cfg, task)
         assert dependencies.is_committed_submission_task(cfg, task)
-        assert _submission_committed(cfg, task)
         attempt = claim_task(cfg, task.task_id, [0])
         assert attempt is not None
         assert attempt.task_id == task.task_id
@@ -82,8 +83,7 @@ def test_precommit_task_and_marker_do_not_authorize_dispatch(submitted, state):
     assert control.read_submission_state(cfg, task.submission_operation_id) == state
     assert not is_task_claim_eligible(cfg, task)
     assert not dependencies.is_committed_submission_task(cfg, task)
-    assert not _submission_committed(cfg, task)
-    assert classify_ready_marker(cfg, reference(cfg, task)).classification != "claimable"
+    assert claim_task(cfg, task.task_id, [0]) is None
 
 
 @pytest.mark.parametrize("state", ["committing", "aborted"])
@@ -268,5 +268,5 @@ def test_small_source_remains_claimable_with_unavailable_derived_state(submitted
         state["root"] = str(cfg.shared_root.parent / "foreign")
         atomic_replace(state_path, state)
     assert control.read_submission_state(cfg, task.submission_operation_id) == "committed"
-    assert classify_ready_marker(cfg, reference(cfg, task)).classification == "claimable"
+    assert _in_ranked_bucket(cfg, task)
     assert claim_task(cfg, task.task_id, [0]) is not None

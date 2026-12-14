@@ -210,6 +210,8 @@ def _watch_queue_loop(
 
     def _next_frame(*, is_first: bool) -> str:
         nonlocal last_good_payload, prev_reservation_ids
+        from ..runtime.project_format import UnsupportedFormatError
+
         try:
             payload = build_queue_view(
                 cfg,
@@ -219,15 +221,9 @@ def _watch_queue_loop(
                 local_runtime_root=local_root,
                 explicit_project=explicit_project,
             )
-            if payload.get("completeness") == "unsupported":
-                err = payload.get("error") or {}
-                raise CliOperationalError(
-                    str(err.get("message") or "Unsupported scheduling model."),
-                    code="unsupported_scheduling_model",
-                )
         except QueueFilterError as exc:
             raise CliOperationalError(str(exc), code=exc.code) from exc
-        except CliOperationalError:
+        except (CliOperationalError, UnsupportedFormatError):
             raise
         except Exception as exc:
             if is_first or last_good_payload is None:
@@ -275,22 +271,6 @@ def _watch_queue_loop(
             _watch_sleep(interval)
     except KeyboardInterrupt:
         return CommandOutcome(130)
-
-
-def _project_uses_ranked_grouped_default(control_root: Path) -> bool:
-    """Return True only when the target Project control root already enables or is activating ranked-queue-v1."""
-    from ..runtime.project_format import RANKED_QUEUE_ACTIVATING_FENCE, RANKED_QUEUE_CAPABILITY
-
-    schema_file = shared_paths(control_root)["schema"] / "version.json"
-    if not schema_file.exists():
-        return False
-    try:
-        doc = read_json(schema_file)
-        schema = doc.get("schema") if isinstance(doc, dict) else None
-        caps = schema.get("required_capabilities") if isinstance(schema, dict) else None
-    except (OSError, TypeError, ValueError):
-        return False
-    return isinstance(caps, list) and (RANKED_QUEUE_CAPABILITY in caps or RANKED_QUEUE_ACTIVATING_FENCE in caps)
 
 
 def _registered_project_machines(shared_root: Path) -> list[str]:
@@ -436,8 +416,6 @@ def prepare_porcelain_run_request(
         for value, option in (
             (args.name, "-n/--name"),
             (args.depends_on, "--depends-on"),
-            (args.sharing, "--sharing"),
-            (args.offer_after_seconds, "--offer-after"),
         ):
             if value is not None:
                 raise SubmissionInputError(f"{option} is only valid in command mode.")
@@ -529,8 +507,6 @@ def prepare_porcelain_run_request(
         cli_env[env_key] = env_val
 
     if mode == "command":
-        if args.group is None and args.sharing == "spillover":
-            raise SubmissionInputError("ungrouped tasks must use private placement; pass --group to use spillover.")
         try:
             leading_env, command = extract_leading_env_and_command(command)
             merged_command_env = validate_explicit_env({**leading_env, **cli_env}, "env", allow_none=False)
@@ -550,6 +526,11 @@ def prepare_porcelain_run_request(
         else:
             workers = {}
             workers_declared = False
+        explicit_placement = (
+            {"mode": "machines", "machines": sorted(deduped_placement_workers)}
+            if deduped_placement_workers is not None
+            else None
+        )
         try:
             item, field_sources = normalize_command_submission(
                 command,
@@ -558,9 +539,7 @@ def prepare_porcelain_run_request(
                 name=effective_name,
                 group=group_name,
                 working_directory=args.cwd,
-                home_machine="current" if args.home_machine is None else args.home_machine,
-                sharing_mode="private" if args.sharing is None else args.sharing,
-                offer_after_seconds=args.offer_after_seconds,
+                placement=explicit_placement,
                 depends_on_task_ids=resolve_submission_dependencies(selection, runtime_root, args.depends_on),
                 live_progress_override=args.live_progress_override,
                 env=merged_command_env,
@@ -570,35 +549,13 @@ def prepare_porcelain_run_request(
             )
         except ValueError as exc:
             raise SubmissionInputError(str(exc)) from exc
-        if deduped_placement_workers is not None:
-            item["placement_mode"] = "machines"
-            item["placement_machines"] = sorted(deduped_placement_workers)
-        # Resolve implicit grouped placement only for ranked-queue-v1 Projects (P0-1 / P0-2):
-        # legacy cursor_v1 Projects must never set or persist default_grouped_placement so
-        # older strict decoders remain L1-compatible and unfinished legacy submissions crossing
-        # activation preserve their original private placement. The runtime submission fence
-        # re-verifies Project model under schema_writer_lock before hashing or persisting.
-        default_grouped_placement = (
-            "group"
-            if (
-                group_name is not None
-                and args.home_machine is None
-                and args.sharing is None
-                and deduped_placement_workers is None
-                and _project_uses_ranked_grouped_default(selection.control_root)
-            )
-            else None
-        )
+        default_grouped_placement = "group" if (group_name is not None and deduped_placement_workers is None) else None
         specs = (item,)
         command_sources = dict(field_sources)
         if requested_gpus is None:
             command_sources["requested_gpus"] = "builtin"
         if args.name is None:
             command_sources["name"] = "derived"
-        if args.home_machine is None:
-            command_sources["home_machine"] = "builtin"
-        if args.sharing is None:
-            command_sources["sharing_mode"] = "builtin"
         field_sources = (command_sources,)
     else:
         try:
@@ -612,7 +569,6 @@ def prepare_porcelain_run_request(
                 else UNSET,
                 requested_gpus=requested_gpus if requested_gpus is not None else UNSET,
                 requested_cpus=requested_cpus if requested_cpus is not None else UNSET,
-                home_machine=args.home_machine if args.home_machine is not None else UNSET,
                 working_directory=args.cwd if args.cwd is not None else UNSET,
                 env_override=validated_cli_env if validated_cli_env else UNSET,
                 inherit_env=inherit_env if inherit_env != "auto" else UNSET,
@@ -882,14 +838,6 @@ def dispatch_porcelain_project(
             )
         except QueueFilterError as exc:
             raise CliOperationalError(str(exc), code=exc.code) from exc
-        if payload.get("completeness") == "unsupported":
-            if getattr(args, "format", "human") == "json":
-                return CommandOutcome(1, CliOutput(OutputKind.QUEUE, payload))
-            err = payload.get("error") or {}
-            raise CliOperationalError(
-                str(err.get("message") or "Unsupported Project scheduling model; upgrade qqtools."),
-                code="unsupported_scheduling_model",
-            )
         presentation: dict[str, object] = {
             "project_line": project_line,
             "details": bool(getattr(args, "details", False)),

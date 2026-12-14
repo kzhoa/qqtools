@@ -86,10 +86,8 @@ _OUTCOME_UNKNOWN_ON_WORKER_EXIT = frozenset(
         "recovery_group_authority",
         "recovery_capture_transition",
         "scheduler_claim",
-        "scheduler_cursor_commit",
         "scheduler_launch_authorize",
         "scheduler_reservation_reconcile",
-        "scheduler_due_offer",
         "scheduler_ready_index_build",
         "maintenance_descriptor_advance",
         "maintenance_flush_event",
@@ -115,6 +113,7 @@ _RETRYABLE_ON_WORKER_EXIT = frozenset(
         "scheduler_primary_probe",
         "scheduler_verify_primary_emptiness",
         "scheduler_quiescence_probe",
+        "scheduler_due_offer",  # QQTOOLS-COMPAT-0037: non-mutating worker no-op
         "idle_job_probe",
         "idle_decision_guard",
         "activation_observe",
@@ -129,6 +128,20 @@ if (
     or _OUTCOME_UNKNOWN_ON_WORKER_EXIT | _RETRYABLE_ON_WORKER_EXIT != PROJECT_IO_OPERATIONS
 ):
     raise RuntimeError("Project I/O worker-exit recovery policy must partition every operation.")
+
+# QQTOOLS-COMPAT-0037: Prior-incarnation v1.4.6 operation kinds tolerated during restart recovery.
+_LEGACY_V146_OPERATIONS = frozenset(
+    {
+        "scheduler_cursor_commit",
+        "scheduler_observe",
+        "scheduler_claim",
+        "scheduler_primary_probe",
+        "scheduler_verify_primary_emptiness",
+        "scheduler_quiescence_probe",
+        "idle_job_probe",
+        "scheduler_due_offer",
+    }
+)
 
 
 def _request_digest(request: ProjectIORequest) -> str:
@@ -532,7 +545,7 @@ class ProjectIOExecutor:
         *,
         lane: str,
         admission_role: str,
-        cursor_namespace: str,
+        cursor_namespace: str | None = None,
         source_revisions: Mapping[str, object] | None = None,
         free_capacity: int | None = None,
         group_gpu_usage: Mapping[str, int] | None = None,
@@ -543,8 +556,9 @@ class ProjectIOExecutor:
             "machine_name": getattr(binding, "machine_name", None),
             "lane": lane,
             "admission_role": admission_role,
-            "cursor_namespace": cursor_namespace,
         }
+        if cursor_namespace is not None:
+            params["cursor_namespace"] = cursor_namespace
         if free_capacity is not None:
             params["free_capacity"] = int(free_capacity)
         if group_gpu_usage is not None:
@@ -636,7 +650,7 @@ class ProjectIOExecutor:
         visible_capacity: int,
         free_capacity: int,
         group_gpu_usage: Mapping[str, int],
-        probe_state: Mapping[str, Any],
+        probe_state: Mapping[str, Any] | None = None,
     ) -> ProjectIORequest:
         """Persist an independent read-only primary-demand continuation."""
         return self._prepare_request(
@@ -657,23 +671,6 @@ class ProjectIOExecutor:
             source_revisions=None,
         )
 
-    def prepare_scheduler_cursor_commit(
-        self,
-        binding: object,
-        registry_revision: int,
-        *,
-        cursor: Mapping[str, Any],
-        source_revisions: Mapping[str, object] | None = None,
-    ) -> ProjectIORequest:
-        """Persist one compare-and-commit request for advisory ready cursors."""
-        return self._prepare_request(
-            binding,
-            registry_revision,
-            "scheduler_cursor_commit",
-            {"machine_name": getattr(binding, "machine_name", None), "cursor": cursor},
-            source_revisions=source_revisions,
-        )
-
     def prepare_scheduler_claim(
         self,
         binding: object,
@@ -683,11 +680,13 @@ class ProjectIOExecutor:
         admission_role: str,
         candidate: Mapping[str, Any],
         offer: Mapping[str, Any],
-        cursor: Mapping[str, Any],
+        cursor: Mapping[str, Any] | None = None,
         request_id: str,
         source_revisions: Mapping[str, object] | None = None,
     ) -> ProjectIORequest:
         """Persist one exact shared claim request for a preallocated local offer."""
+        if cursor is not None:
+            raise ValueError("ranked scheduler_claim must not supply a legacy cursor.")
         reservation_record = {
             "reservation_id": offer.get("reservation_id"),
             "acquisition_id": offer.get("acquisition_id"),
@@ -719,7 +718,6 @@ class ProjectIOExecutor:
                 "admission_role": admission_role,
                 "candidate": candidate,
                 "offer": offer,
-                "cursor": cursor,
             },
             source_revisions=source_revisions,
             request_id=request_id,
@@ -819,24 +817,6 @@ class ProjectIOExecutor:
                 "machine_name": getattr(binding, "machine_name", None),
                 "reservation_identity": identity,
             },
-            source_revisions={},
-        )
-
-    def prepare_scheduler_due_offer(
-        self,
-        binding: object,
-        registry_revision: int,
-    ) -> ProjectIORequest:
-        """Persist one bounded due-offer maintenance request."""
-        if getattr(binding, "enabled", None) is not True:
-            raise ProjectIOProtocolError("due-offer maintenance requires an enabled current binding.")
-        if getattr(binding, "runtime_instance_id", None) != self.runtime_id:
-            raise ProjectIOProtocolError("due-offer maintenance binding belongs to a different runtime.")
-        return self._prepare_request(
-            binding,
-            registry_revision,
-            "scheduler_due_offer",
-            {"machine_name": getattr(binding, "machine_name", None)},
             source_revisions={},
         )
 
@@ -2352,6 +2332,116 @@ class ProjectIOExecutor:
                 raise ProjectIOProtocolError("executor epoch changed while reading unresolved requests.")
             return tuple(sorted(requests.values(), key=lambda request: request.request_id))
 
+    def _retire_prior_incarnation_v146_records_locked(self, epoch: ProjectIOEpoch) -> bool:
+        """QQTOOLS-COMPAT-0037: Retire dead prior-epoch v1.4.6 envelopes on restart."""
+        from ...runtime.worker_lock_wait import clear_worker_wait
+
+        request_ids, requests_overflow = self._directory_ids(
+            "requests", limit=PROJECT_IO_CAPACITY + 1, discard_temporaries=True
+        )
+        process_ids, processes_overflow = self._directory_ids(
+            "processes", limit=PROJECT_IO_CAPACITY + 1, discard_temporaries=True
+        )
+        result_ids, results_overflow = self._directory_ids(
+            "results", limit=PROJECT_IO_CAPACITY + 1, discard_temporaries=True
+        )
+        all_ids = set(request_ids) | set(process_ids) | set(result_ids)
+        if requests_overflow or processes_overflow or results_overflow or len(all_ids) > PROJECT_IO_CAPACITY:
+            return False
+        req_set = set(request_ids)
+        proc_set = set(process_ids)
+        res_set = set(result_ids)
+        retired_any = False
+        for request_id in sorted(all_ids):
+            try:
+                if request_id in req_set:
+                    self._load_request(request_id)
+                if request_id in proc_set:
+                    self._load_process(request_id)
+                if request_id in res_set:
+                    self._load_result(request_id)
+                continue
+            except ProjectIOProtocolError:
+                return False
+            except ValueError:
+                pass
+            envelopes: dict[str, dict[str, Any]] = {}
+            for lane, record_type, present in (
+                ("requests", "project_io_request", request_id in req_set),
+                ("processes", "project_io_process", request_id in proc_set),
+                ("results", "project_io_result", request_id in res_set),
+            ):
+                if not present:
+                    continue
+                path = self._record_path(lane, request_id)
+                self._validate_local_path(path, must_exist=True)
+                try:
+                    raw = json.loads(
+                        read_json_bytes_limited(
+                            path, max_bytes=PROJECT_IO_MAX_RECORD_BYTES, record_type=record_type
+                        ).decode("utf-8")
+                    )
+                except (OSError, UnicodeDecodeError, ValueError):
+                    return False
+                if not isinstance(raw, dict) or set(raw) != {record_type} or not isinstance(raw[record_type], dict):
+                    return False
+                env = raw[record_type]
+                req_part = env.get("request") if lane == "results" else env
+                if (
+                    not isinstance(req_part, dict)
+                    or req_part.get("protocol_version") != PROJECT_IO_PROTOCOL_VERSION
+                    or req_part.get("runtime_id") != self.runtime_id
+                    or req_part.get("request_id") != request_id
+                    or not isinstance(req_part.get("executor_epoch"), str)
+                    or not req_part.get("executor_epoch")
+                    or req_part.get("executor_epoch") == epoch.executor_epoch
+                    or req_part.get("operation_kind") not in _LEGACY_V146_OPERATIONS
+                ):
+                    return False
+                envelopes[lane] = env
+            if "processes" in envelopes:
+                proc_env = envelopes["processes"]
+                pid = proc_env.get("pid")
+                ticks = proc_env.get("start_time_ticks")
+                if type(pid) is not int or pid <= 0 or type(ticks) is not int or ticks <= 0:
+                    return False
+                if inspect_process_identity(pid, ticks) != _PROCESS_ABSENT:
+                    return False
+                clear_worker_wait(self.paths, request_id, pid)
+            req_env = envelopes.get("requests")
+            if isinstance(req_env, dict) and req_env.get("operation_kind") == "scheduler_claim":
+                params = req_env.get("parameters")
+                offer = params.get("offer") if isinstance(params, dict) else None
+                if isinstance(offer, dict):
+                    try:
+                        offer_identity = ReservationIdentity.from_record(
+                            {
+                                "reservation_id": offer.get("reservation_id"),
+                                "acquisition_id": offer.get("acquisition_id"),
+                                "project_id": offer.get("project_id"),
+                                "shared_root": offer.get("shared_root"),
+                                "task_id": offer.get("task_id"),
+                                "attempt_id": offer.get("attempt_id"),
+                                "fencing_token": offer.get("fencing_token"),
+                                "gpu_ids": offer.get("gpu_ids") if offer.get("lane") == "gpu" else None,
+                                "cpu_slots": offer.get("cpu_slots") if offer.get("lane") == "cpu" else None,
+                                "executor_owner": {
+                                    "executor_epoch": req_env.get("executor_epoch"),
+                                    "request_id": request_id,
+                                    "registration_generation": req_env.get("registration_generation"),
+                                },
+                            }
+                        )
+                        if classify_executor_offer(self.runtime.root, offer_identity) == "matching_provisional":
+                            release_executor_offer(self.runtime.root, offer_identity, "prior_incarnation_v146_stale")
+                    except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+                        pass
+            for lane in ("processes", "results", "requests"):
+                _durable_unlink(self._record_path(lane, request_id))
+            self._children.pop(request_id, None)
+            retired_any = True
+        return retired_any
+
     def _reconcile_locked(
         self, *, replay_archives: bool = True, epoch: ProjectIOEpoch | None = None
     ) -> tuple[dict[str, ProjectIORequest], dict[str, ProjectIOProcess], dict[str, ProjectIOResult]]:
@@ -2360,8 +2450,13 @@ class ProjectIOExecutor:
         # would otherwise be misclassified as a live worker indefinitely.
         self._reap_pool()
         try:
-            requests, processes, results = self._scan_records(discard_temporaries=True)
             epoch = epoch or self._load_epoch()
+            try:
+                requests, processes, results = self._scan_records(discard_temporaries=True)
+            except ValueError:
+                if not replay_archives or not self._retire_prior_incarnation_v146_records_locked(epoch):
+                    raise
+                requests, processes, results = self._scan_records(discard_temporaries=True)
         except BaseException:
             self._close_pool()
             raise
@@ -2430,7 +2525,17 @@ class ProjectIOExecutor:
             for request_id, request in tuple(requests.items()):
                 if request_id in processes:
                     continue
-                archived = self._find_resolution(request_id, request)
+                try:
+                    archived = self._find_resolution(request_id, request)
+                except ValueError:
+                    # QQTOOLS-COMPAT-0037: Tolerate prior-epoch v1.4.6 resolved archive mismatch.
+                    if (
+                        request.executor_epoch != epoch.executor_epoch
+                        and request.operation_kind in _LEGACY_V146_OPERATIONS
+                    ):
+                        archived = ("stale", None)
+                    else:
+                        raise
                 if archived is None:
                     if request.executor_epoch == epoch.executor_epoch:
                         continue
@@ -2649,18 +2754,6 @@ class ProjectIOExecutor:
                 _durable_unlink(self._record_path("results", request_id))
             return True
 
-    def reset_ambiguous_cursor_commit_for_retry(
-        self,
-        request_id: str,
-        current_request: ProjectIORequest,
-    ) -> bool:
-        """Make one exact current-epoch idempotent cursor CAS replayable."""
-        return self._reset_ambiguous_request_for_retry(
-            request_id,
-            current_request,
-            operation_kind="scheduler_cursor_commit",
-        )
-
     def reset_ambiguous_replayable_request_for_retry(
         self,
         request_id: str,
@@ -2681,7 +2774,7 @@ class ProjectIOExecutor:
     def reset_ambiguous_scheduler_work(self, request: ProjectIORequest) -> bool:
         """Make the same bounded scheduling request replayable after a possible shared write."""
         if request.operation_kind not in SCHEDULER_WORK_OPERATIONS:
-            raise ValueError("Expected a due-offer or ready-index request.")
+            raise ValueError("Expected a ready-index request.")
         return self._reset_ambiguous_request_for_retry(
             request.request_id, request, operation_kind=request.operation_kind
         )
@@ -2773,16 +2866,6 @@ class ProjectIOExecutor:
                     return False
                 _durable_unlink(self._record_path("results", request_id))
             return True
-
-    def resolve_stale_cursor_commit(
-        self,
-        request_id: str,
-        current_request: ProjectIORequest,
-    ) -> bool:
-        """Archive an obsolete cursor intent only after proving process absence."""
-        if current_request.operation_kind != "scheduler_cursor_commit":
-            raise ValueError("stale cursor resolution requires scheduler_cursor_commit.")
-        return self._resolve_stale_request(request_id, current_request)
 
     def resolve_stale_request(self, request_id: str, current_request: ProjectIORequest) -> bool:
         """Archive an exact stale request after the private process-absence checks."""

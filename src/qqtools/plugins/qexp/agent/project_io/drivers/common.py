@@ -81,8 +81,7 @@ VALIDATION_INDEPENDENT_RECONCILIATION_OPERATION_KINDS = frozenset(
         "idle_job_probe",
         "idle_decision_guard",
         "scheduler_claim",
-        "scheduler_cursor_commit",
-        "scheduler_due_offer",
+        "scheduler_due_offer",  # QQTOOLS-COMPAT-0037: L1 v1.4.6-controller worker no-op
         "scheduler_ready_index_build",
         "maintenance_descriptor_advance",
         "maintenance_flush_event",
@@ -162,11 +161,10 @@ SERVICE_CLASS_BY_OPERATION_KIND = {
     "scheduler_observe": "primary",
     "scheduler_primary_probe": "primary",
     "scheduler_verify_primary_emptiness": "primary",
-    "scheduler_cursor_commit": "primary",
     "scheduler_claim": "primary",
     "scheduler_launch_authorize": "primary",
     "scheduler_reservation_reconcile": "primary",
-    "scheduler_due_offer": "background",
+    "scheduler_due_offer": "background",  # QQTOOLS-COMPAT-0037
     "scheduler_quiescence_probe": "primary",
     "idle_job_probe": "primary",
     "idle_decision_guard": "background",
@@ -271,8 +269,7 @@ class DriverServices:
                 deadline=deadline,
                 work_family=(
                     f"{parts[0]}_{parts[1]}"
-                    if kind
-                    in {"scheduler_observe", "scheduler_primary_probe", "scheduler_cursor_commit", "scheduler_claim"}
+                    if kind in {"scheduler_observe", "scheduler_primary_probe", "scheduler_claim"}
                     else "default"
                 ),
                 work_key=(

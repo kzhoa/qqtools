@@ -39,7 +39,6 @@ if TYPE_CHECKING:
     from ..runtime.work_budget import AdaptiveBatchSizer
     from .activation_consumer_retirement import ActivationConsumerRetirements
     from .activation_wake import ActivationWakeFence
-    from .dispatch_probe import PrimaryProbeSession
     from .launch_handoff_state import LaunchHandoffState
     from .registration import MachineRegistration
     from .working_set import BindingWorkingSet
@@ -224,12 +223,6 @@ class MachineRuntime:
         self.authority_process_intents: dict[str, dict[str, Any]] = {}
         self.authority_process_observations: dict[str, dict[str, Any]] = {}
         self.authority_process_next_due: dict[tuple[str, ...], float] = {}
-
-    @cached_property
-    def primary_probe(self) -> PrimaryProbeSession:
-        from .dispatch_probe import PrimaryProbeSession
-
-        return PrimaryProbeSession()
 
     @cached_property
     def pending_launch_handoffs(self) -> LaunchHandoffState:

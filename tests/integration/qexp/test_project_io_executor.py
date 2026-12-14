@@ -17,9 +17,7 @@ import pytest
 
 from qqtools.plugins.qexp import init_shared_root, submit
 from qqtools.plugins.qexp.agent.context import MachineRuntime
-from qqtools.plugins.qexp.agent.dispatch_probe import PrimaryProbeSession
 from qqtools.plugins.qexp.agent.lifecycle import get_machine_agent_status
-from qqtools.plugins.qexp.agent.primary_probe_transport import encode_probe_session
 from qqtools.plugins.qexp.agent.project_io import executor as project_io_executor_module
 from qqtools.plugins.qexp.agent.project_io import worker as project_io_worker_module
 from qqtools.plugins.qexp.agent.project_io.executor import ProjectIOExecutor, ProjectIOProtocolError
@@ -43,13 +41,6 @@ from qqtools.plugins.qexp.runtime.locks import exclusive, shared
 from qqtools.plugins.qexp.runtime.paths import attempt_path, local_paths, shared_paths
 from qqtools.plugins.qexp.runtime.project_activation import compact_project_activation, publish_project_activation
 from qqtools.plugins.qexp.runtime.project_activation_consumers import read_consumer_progress
-from qqtools.plugins.qexp.runtime.ready import (
-    ReadyCursor,
-    compare_and_commit_ready_cursor,
-    load_ready_cursor,
-    repair_ready_index,
-)
-from qqtools.plugins.qexp.runtime.ready import traversal as ready_traversal
 from qqtools.plugins.qexp.runtime.records import utc_now
 from qqtools.plugins.qexp.runtime.resources.cpu_lane import initialize_cpu_lane_capacity, reserve_cpu
 from qqtools.plugins.qexp.runtime.resources.reservations import (
@@ -765,7 +756,7 @@ def test_upgrade_worker_absence_preserves_ambiguous_journal_recovery(tmp_path: P
         executor.shutdown()
 
 
-@pytest.mark.parametrize("prepare_name", ["prepare_scheduler_due_offer", "prepare_scheduler_ready_index_build"])
+@pytest.mark.parametrize("prepare_name", ["prepare_scheduler_ready_index_build"])
 @pytest.mark.parametrize("cross_write_boundary", [False, True])
 @pytest.mark.parametrize("late_epoch_fence", [False, True])
 def test_scheduler_worker_error_preserves_write_boundary(
@@ -788,8 +779,6 @@ def test_scheduler_worker_error_preserves_write_boundary(
             before_shared_mutation()
         if late_epoch_fence:
             executor.fence_epoch()
-            if kind == "scheduler_due_offer":
-                return {"outcome": "noop", "reason": "no_due_deadline", "task_id": None}
             return {"state": "active", "revision": 1, "phase": None, "build_id": None}
         raise OSError("injected scheduler I/O failure")
 
@@ -815,7 +804,7 @@ def test_scheduler_worker_error_preserves_write_boundary(
         assert result.evidence == {"exception_type": "OSError"}
 
 
-@pytest.mark.parametrize("prepare_name", ["prepare_scheduler_due_offer", "prepare_scheduler_ready_index_build"])
+@pytest.mark.parametrize("prepare_name", ["prepare_scheduler_ready_index_build"])
 def test_scheduler_mutation_worker_absence_replays_exact_request(
     tmp_path: Path,
     prepare_name: str,
@@ -966,8 +955,11 @@ def test_primary_probe_reuses_capacity_policy_in_fresh_worker(tmp_path, requeste
     runtime = MachineRuntime(tmp_path / "machine")
     initialize_machine(runtime, "gpu-1")
     cfg, binding, revision = _registered(tmp_path, "primary", runtime)
-    submit(cfg, ["echo", "primary"], requested_gpus=requested, working_dir=tmp_path)
-    repair_ready_index(cfg)
+    task = submit(cfg, ["echo", "primary"], requested_gpus=requested, working_dir=tmp_path)
+    if demand == "waiting_for_aggregation":
+        task_rec = load_task(cfg, task.task_id)
+        task_rec.scheduling["gather"] = {"gather_id": "g-probe", "target_machine": "gpu-1", "generation": 1}
+        save_task(cfg, task_rec)
     executor = ProjectIOExecutor(runtime)
     executor.begin_epoch()
     try:
@@ -982,13 +974,15 @@ def test_primary_probe_reuses_capacity_policy_in_fresh_worker(tmp_path, requeste
             visible_capacity=2,
             free_capacity=free,
             group_gpu_usage={},
-            probe_state=encode_probe_session(PrimaryProbeSession(), binding.project_id, "gpu"),
+            probe_state={"scheduling_model": "ranked_queue_v1", "continuation": None},
         )
         executor.start(request.request_id)
         result = _wait_for_result(executor, request.request_id)
         assert result.status == "completed"
+        assert result.evidence["scheduling_model"] == "ranked_queue_v1"
         assert result.evidence["demand"] == demand
-        assert (result.evidence["route_revisions"] is not None) == (demand == "no_primary_demand")
+        assert result.evidence["route_revisions"] is None
+        assert ("emptiness_witness" in result.evidence) == (demand == "no_primary_demand")
         assert _project_snapshot(cfg.shared_root) == before
         assert _wait_for_consumed(executor, request) == result
     finally:
@@ -1015,17 +1009,19 @@ def test_scheduler_quiescence_probe_sees_both_lanes_and_roles_without_shared_mut
         working_dir=tmp_path,
         **kwargs,
     )
-    repair_ready_index(cfg)
     executor = ProjectIOExecutor(runtime)
     executor.begin_epoch()
     try:
         before = _project_snapshot(cfg.shared_root)
         request = executor.prepare_scheduler_quiescence_probe(
-            binding, revision, probe_state=encode_probe_session(PrimaryProbeSession(), binding.project_id, "gpu")
+            binding,
+            revision,
+            probe_state={"scheduling_model": "ranked_queue_v1", "continuation": None},
         )
         assert executor.start(request.request_id) is not None
         result = _wait_for_consumed(executor, request)
         assert result.status == "completed"
+        assert result.evidence["scheduling_model"] == "ranked_queue_v1"
         assert result.evidence["state"] == "active"
         assert _project_snapshot(cfg.shared_root) == before
         assert executor.unresolved_requests() == ()
@@ -1037,12 +1033,11 @@ def test_primary_verification_rejects_changed_completed_route(tmp_path):
     runtime = MachineRuntime(tmp_path / "machine")
     initialize_machine(runtime, "gpu-1")
     cfg, binding, revision = _registered(tmp_path, "primary", runtime)
-    repair_ready_index(cfg)
     executor = ProjectIOExecutor(runtime)
     executor.begin_epoch()
     try:
 
-        def run_probe(state, phase):
+        def run_probe(state, phase="scan"):
             request = executor.prepare_scheduler_primary_probe(
                 binding,
                 revision,
@@ -1061,13 +1056,48 @@ def test_primary_verification_rejects_changed_completed_route(tmp_path):
             _wait_for_consumed(executor, request)
             return result
 
-        scanned = run_probe(encode_probe_session(PrimaryProbeSession(), binding.project_id, "gpu"), "scan")
+        def verify_witness(witness):
+            target = {
+                "scheduling_model": "ranked_queue_v1",
+                "project_id": binding.project_id,
+                "shared_root": str(cfg.shared_root),
+                "machine_name": binding.machine_name,
+                "index_revision": witness["index_revision"],
+                "rebuild_generation": witness["rebuild_generation"],
+                "owners_revision": witness["owners_revision"],
+                "owners_digest": witness["owners_digest"],
+                "groups_digest": witness["groups_digest"],
+                "activation_epoch": witness["activation_epoch"],
+                "activation_sequence": witness["activation_sequence"],
+            }
+            request = executor.prepare_scheduler_verify_primary_emptiness(
+                binding,
+                revision,
+                lane="gpu",
+                round_id="a" * 32,
+                targets=[target],
+            )
+            executor.start(request.request_id)
+            result = _wait_for_result(executor, request.request_id)
+            assert result.status == "completed"
+            _wait_for_consumed(executor, request)
+            return result
+
+        scanned = run_probe({"scheduling_model": "ranked_queue_v1", "continuation": None}, "scan")
         assert scanned.evidence["demand"] == "no_primary_demand"
+        witness = scanned.evidence["emptiness_witness"]
+        assert verify_witness(witness).evidence == {
+            "verified_project_ids": (binding.project_id,),
+            "stale_project_ids": (),
+        }
+
         submit(cfg, ["echo", "new-primary"], working_dir=tmp_path)
-        verified = run_probe(scanned.evidence["probe_state"], "verify")
-        assert verified.evidence["demand"] == "unresolved"
-        assert verified.evidence["route_revisions"] is None
-        rescanned = run_probe(verified.evidence["probe_state"], "scan")
+        verified = verify_witness(witness)
+        assert verified.evidence == {
+            "verified_project_ids": (),
+            "stale_project_ids": (binding.project_id,),
+        }
+        rescanned = run_probe({"scheduling_model": "ranked_queue_v1", "continuation": None}, "scan")
         assert rescanned.evidence["demand"] == "runnable_now"
     finally:
         executor.shutdown()
@@ -1077,11 +1107,10 @@ def test_scheduler_quiescence_restarts_a_completed_route_after_new_work(tmp_path
     runtime = MachineRuntime(tmp_path / "machine")
     initialize_machine(runtime, "gpu-1")
     cfg, binding, revision = _registered(tmp_path, "project", runtime)
-    repair_ready_index(cfg)
     executor = ProjectIOExecutor(runtime)
     executor.begin_epoch()
     try:
-        state = encode_probe_session(PrimaryProbeSession(), binding.project_id, "gpu")
+        state = {"scheduling_model": "ranked_queue_v1", "continuation": None}
         request = executor.prepare_scheduler_quiescence_probe(binding, revision, probe_state=state)
         assert executor.start(request.request_id) is not None
         empty = _wait_for_consumed(executor, request)
@@ -1104,38 +1133,52 @@ def test_scheduler_quiescence_restarts_a_completed_route_after_new_work(tmp_path
 
 def test_scheduler_quiescence_restarts_an_unfinished_census_after_revision_change(tmp_path):
     from qqtools.plugins.qexp.commands.group import change_worker, create_group
+    from qqtools.plugins.qexp.scheduling.offline_authority import cancel_task
 
     runtime = MachineRuntime(tmp_path / "machine")
     initialize_machine(runtime, "gpu-1")
     cfg, binding, revision = _registered(tmp_path, "project", runtime)
+    init_shared_root(cfg.shared_root, "gpu-2", runtime_root=tmp_path / "other-runtime")
     create_group(cfg, "limited-group")
-    change_worker(cfg, "limited-group", "gpu-1", "set", gpu_limit_gpus=1, has_gpu_limit=True)
-    for index in range(65):
-        submit(
+    change_worker(cfg, "limited-group", "gpu-1", "add")
+    change_worker(cfg, "limited-group", "gpu-2", "add")
+    for index in range(1, 66):
+        task = submit(
             cfg,
             ["echo", "work"],
-            requested_gpus=2,
+            requested_gpus=1,
             group="limited-group",
+            placement={"mode": "group", "machines": []},
             task_id=f"{index:012d}",
             working_dir=tmp_path,
         )
-    repair_ready_index(cfg)
+        task_rec = load_task(cfg, task.task_id)
+        task_rec.scheduling["gather"] = {"gather_id": f"g-{index}", "target_machine": "gpu-2", "generation": 1}
+        save_task(cfg, task_rec)
     executor = ProjectIOExecutor(runtime)
     executor.begin_epoch()
     try:
         request = executor.prepare_scheduler_quiescence_probe(
-            binding, revision, probe_state=encode_probe_session(PrimaryProbeSession(), binding.project_id, "gpu")
+            binding,
+            revision,
+            probe_state={"scheduling_model": "ranked_queue_v1", "continuation": None},
         )
         assert executor.start(request.request_id) is not None
         partial = _wait_for_consumed(executor, request)
         assert partial.status == "completed"
         assert partial.evidence["state"] == "pending"
-        route = partial.evidence["probe_state"]["routes"]["home"]
-        assert not route["is_complete"]
-        assert route["cursor"] is not None
+        cont = partial.evidence["probe_state"]["continuation"]
+        assert cont is not None and (cont.get("cursor") is not None or cont.get("pinned_witness") is not None)
 
-        change_worker(cfg, "limited-group", "gpu-1", "set", gpu_limit_gpus=2, has_gpu_limit=True)
-        submit(cfg, ["echo", "new-work"], requested_gpus=2, group="limited-group", working_dir=tmp_path)
+        submit(
+            cfg,
+            ["echo", "new-work"],
+            requested_gpus=1,
+            group="limited-group",
+            placement={"mode": "machines", "machines": ["gpu-1"]},
+            position_intent="front",
+            working_dir=tmp_path,
+        )
         before = _project_snapshot(cfg.shared_root)
         request = executor.prepare_scheduler_quiescence_probe(
             binding, revision, probe_state=partial.evidence["probe_state"]
@@ -1144,8 +1187,8 @@ def test_scheduler_quiescence_restarts_an_unfinished_census_after_revision_chang
         changed = _wait_for_consumed(executor, request)
         assert changed.status == "completed"
         assert changed.evidence["state"] == "active"
-        # The newly eligible prefix must be checked, not the old cursor suffix.
-        assert changed.evidence["probe_state"]["routes"]["home"]["cursor"] is None
+        # The newly eligible prefix must be checked, not skipped by the old continuation.
+        assert changed.evidence["probe_state"]["continuation"] is None
         assert _project_snapshot(cfg.shared_root) == before
     finally:
         executor.shutdown()
@@ -1157,7 +1200,6 @@ def test_probe_does_not_inherit_dispatch_cursor_suffix(tmp_path, operation):
     initialize_machine(runtime, "gpu-1")
     cfg, binding, revision = _registered(tmp_path, "primary", runtime)
     task = submit(cfg, ["echo", "primary"], working_dir=tmp_path)
-    repair_ready_index(cfg)
     executor = ProjectIOExecutor(runtime)
     executor.begin_epoch()
     try:
@@ -1166,22 +1208,12 @@ def test_probe_does_not_inherit_dispatch_cursor_suffix(tmp_path, operation):
             revision,
             lane="gpu",
             admission_role="primary",
-            cursor_namespace=f"scheduler-{binding.project_id}-primary-gpu",
         )
         executor.start(observation.request_id)
         observed = _wait_for_result(executor, observation.request_id)
         assert observed.evidence["candidate"]["task_id"] == task.task_id
         _wait_for_consumed(executor, observation)
-        commit = executor.prepare_scheduler_cursor_commit(
-            binding,
-            revision,
-            cursor=observed.evidence["cursor"],
-            source_revisions=observed.evidence["source_revisions"],
-        )
-        executor.start(commit.request_id)
-        assert _wait_for_result(executor, commit.request_id).status == "completed"
-        _wait_for_consumed(executor, commit)
-        state = encode_probe_session(PrimaryProbeSession(), binding.project_id, "gpu")
+        state = {"scheduling_model": "ranked_queue_v1", "continuation": None}
         if operation == "quiescence":
             request = executor.prepare_scheduler_quiescence_probe(binding, revision, probe_state=state)
         else:
@@ -1215,8 +1247,7 @@ def test_probe_does_not_inherit_dispatch_cursor_suffix(tmp_path, operation):
 def test_stale_primary_probe_reclaims_only_readonly_progress(tmp_path, started):
     runtime = MachineRuntime(tmp_path / "machine")
     initialize_machine(runtime, "gpu-1")
-    cfg, binding, revision = _registered(tmp_path, "primary", runtime)
-    repair_ready_index(cfg)
+    _cfg, binding, revision = _registered(tmp_path, "primary", runtime)
     executor = ProjectIOExecutor(runtime)
     executor.begin_epoch()
     try:
@@ -1230,7 +1261,7 @@ def test_stale_primary_probe_reclaims_only_readonly_progress(tmp_path, started):
             visible_capacity=1,
             free_capacity=1,
             group_gpu_usage={},
-            probe_state=encode_probe_session(PrimaryProbeSession(), binding.project_id, "gpu"),
+            probe_state={"scheduling_model": "ranked_queue_v1", "continuation": None},
         )
         if started:
             executor.start(request.request_id)
@@ -1693,7 +1724,7 @@ def test_activation_observe_derives_compacted_reconstruction_floor(
     assert result.evidence["replay"] == {
         "epoch": checkpoint["epoch"],
         "sequence": checkpoint["sequence"],
-        "reconstructed_floor": checkpoint["sequence"],
+        "reconstructed_floor": 3,
         "complete": True,
     }
 
@@ -1734,7 +1765,7 @@ def test_activation_observe_advances_replay_in_bounded_batches(
     second_result = _wait_for_result(executor, second.request_id)
     assert second_result.evidence["replay"] == {
         "epoch": checkpoint["epoch"],
-        "sequence": 257,
+        "sequence": checkpoint["sequence"],
         "reconstructed_floor": None,
         "complete": True,
     }
@@ -1801,7 +1832,7 @@ def test_activation_reobservation_refreshes_a_concurrently_advanced_compaction_f
     refreshed_replay = refreshed_result.evidence["replay"]
     assert refreshed_replay == {
         "epoch": checkpoint["epoch"],
-        "sequence": 556,
+        "sequence": checkpoint["sequence"],
         "reconstructed_floor": 512,
         "complete": True,
     }
@@ -2056,18 +2087,18 @@ def test_scheduler_observe_returns_exact_candidate_without_mutating_project(tmp_
         revision,
         lane="gpu",
         admission_role="primary",
-        cursor_namespace="scheduler-primary-gpu",
     )
     executor.start(request.request_id)
     result = _wait_for_result(executor, request.request_id)
 
     assert result.status == "completed"
+    assert result.evidence["scheduling_model"] == "ranked_queue_v1"
     assert result.evidence["outcome"] == "candidate"
     assert result.evidence["reason"] == "candidate_ready"
     assert result.evidence["candidate"]["task_id"] == task.task_id
     assert result.evidence["candidate"]["attempt_id"] == f"{task.task_id}-attempt-1"
     assert result.evidence["candidate"]["lane"] == "gpu"
-    assert result.evidence["cursor"]["namespace"] == "scheduler-primary-gpu"
+    assert result.evidence["cursor"] is None
     assert _project_snapshot(cfg.shared_root) == before
     assert _wait_for_consumed(executor, request) == result
 
@@ -2414,337 +2445,23 @@ def test_scheduler_launch_authorize_post_write_epoch_change_reports_outcome_unkn
     assert result.reason_code == "project_io_outcome_unknown"
 
 
-def test_scheduler_observe_uses_its_independent_cursor_namespace(tmp_path: Path) -> None:
-    runtime = MachineRuntime(tmp_path / "machine")
-    initialize_machine(runtime, "gpu-1")
-    cfg, binding, revision = _registered(tmp_path, "project-a", runtime)
-    task = submit(cfg, ["echo", "ok"], working_dir=tmp_path)
-    reservation = read_json(
-        shared_paths(cfg.shared_root)["ready_reservations"] / f"{task.task_id}.{task.ready_generation}.json"
-    )["ready_reservation"]
-    namespace = "scheduler-primary-gpu"
-    atomic_replace(
-        shared_paths(cfg.shared_root)["ready_cursors"] / f"{namespace}.gpu-1.home.json",
-        {
-            "cursor": {
-                "schema_version": 1,
-                "project_id": namespace,
-                "machine_name": "gpu-1",
-                "queue_scope": "home",
-                "catalog_page": str(reservation["catalog_page"]),
-                "partition": reservation["partition"],
-                "after_name": reservation["marker_name"],
-                "revision": 1,
-            }
-        },
-    )
-    executor = ProjectIOExecutor(runtime)
-    executor.begin_epoch()
-
-    request = executor.prepare_scheduler_observe(
-        binding,
-        revision,
-        lane="gpu",
-        admission_role="primary",
-        cursor_namespace=namespace,
-    )
-    executor.start(request.request_id)
-    result = _wait_for_result(executor, request.request_id)
-
-    assert result.status == "completed"
-    assert result.evidence["outcome"] == "none"
-    assert result.evidence["cursor"]["routes"]["home"]["observed"]["after_name"] == reservation["marker_name"]
-
-
-def test_scheduler_cursor_commit_advances_only_the_exact_observed_cursor(tmp_path: Path) -> None:
-    runtime = MachineRuntime(tmp_path / "machine")
-    initialize_machine(runtime, "gpu-1")
-    cfg, binding, revision = _registered(tmp_path, "project-a", runtime)
-    task = submit(cfg, ["echo", "ok"], working_dir=tmp_path)
-    namespace = "scheduler-primary-gpu"
-    executor = ProjectIOExecutor(runtime)
-    executor.begin_epoch()
-
-    observe = executor.prepare_scheduler_observe(
-        binding,
-        revision,
-        lane="gpu",
-        admission_role="primary",
-        cursor_namespace=namespace,
-    )
-    executor.start(observe.request_id)
-    observed = _wait_for_consumed(executor, observe)
-    cursor = dict(observed.evidence["cursor"])
-    assert observed.evidence["candidate"]["task_id"] == task.task_id
-
-    commit = executor.prepare_scheduler_cursor_commit(binding, revision, cursor=cursor)
-    executor.start(commit.request_id)
-    committed = _wait_for_consumed(executor, commit)
-
-    assert committed.status == "completed"
-    assert committed.evidence["routes"] == {"home": "committed", "shared": "already_applied"}
-    saved = load_ready_cursor(cfg, namespace, "home")
-    expected = cursor["routes"]["home"]["next"]
-    assert {
-        "catalog_page": saved.catalog_page,
-        "partition": saved.partition,
-        "after_name": saved.after_name,
-        "revision": saved.revision,
-    } == expected
-
-    stale_cursor = {
-        **cursor,
-        "routes": {
-            **cursor["routes"],
-            "home": {
-                "observed": cursor["routes"]["home"]["observed"],
-                "next": {
-                    **cursor["routes"]["home"]["next"],
-                    "revision": cursor["routes"]["home"]["next"]["revision"] + 1,
-                },
-            },
-        },
-    }
-    stale = executor.prepare_scheduler_cursor_commit(binding, revision, cursor=stale_cursor)
-    executor.start(stale.request_id)
-    stale_result = _wait_for_consumed(executor, stale)
-
-    assert stale_result.evidence["routes"]["home"] == "stale"
-    assert load_ready_cursor(cfg, namespace, "home") == saved
-
-
-def test_ready_cursor_commit_rechecks_authority_at_replace_boundary(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1")
-    namespace = "scheduler-primary-gpu"
-    observed = load_ready_cursor(cfg, namespace, "home")
-    next_cursor = ReadyCursor(namespace, cfg.machine_name, "home", 0, "00", "task-a.1.json", 1)
-    authority_current = [True]
-    original_replace = ready_traversal.atomic_replace
-
-    def fence_at_replace(path, value, *, before_replace=None, io_step_observer=None):
-        assert before_replace is not None
-        authority_current[0] = False
-        return original_replace(
-            path,
-            value,
-            before_replace=before_replace,
-            io_step_observer=io_step_observer,
-        )
-
-    def require_authority() -> None:
-        if not authority_current[0]:
-            raise RuntimeError("authority fenced before replace")
-
-    monkeypatch.setattr(ready_traversal, "atomic_replace", fence_at_replace)
-
-    with pytest.raises(RuntimeError, match="fenced before replace"):
-        compare_and_commit_ready_cursor(
-            cfg,
-            namespace,
-            "home",
-            observed,
-            next_cursor,
-            mutation_guard=require_authority,
-        )
-
-    assert load_ready_cursor(cfg, namespace, "home") == observed
-
-
-def test_ready_cursor_compare_and_commit_serializes_divergent_writers(tmp_path: Path) -> None:
-    cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1")
-    namespace = "scheduler-primary-gpu"
-    observed = load_ready_cursor(cfg, namespace, "home")
-    first_next = ReadyCursor(namespace, cfg.machine_name, "home", 0, "00", "task-a.1.json", 1)
-    second_next = ReadyCursor(namespace, cfg.machine_name, "home", 0, "00", "task-b.1.json", 1)
-    first_at_guard = threading.Event()
-    release_first = threading.Event()
-    second_at_guard = threading.Event()
-    outcomes: dict[str, str] = {}
-    failures: list[BaseException] = []
-
-    def run(name: str, next_cursor: ReadyCursor, guard) -> None:
-        try:
-            outcomes[name] = compare_and_commit_ready_cursor(
-                cfg,
-                namespace,
-                "home",
-                observed,
-                next_cursor,
-                mutation_guard=guard,
-            )
-        except BaseException as exc:
-            failures.append(exc)
-
-    def first_guard() -> None:
-        first_at_guard.set()
-        assert release_first.wait(5)
-
-    first = threading.Thread(target=run, args=("first", first_next, first_guard))
-    second = threading.Thread(target=run, args=("second", second_next, second_at_guard.set))
-    first.start()
-    assert first_at_guard.wait(5)
-    second.start()
-    assert not second_at_guard.wait(0.1)
-    release_first.set()
-    first.join(5)
-    second.join(5)
-
-    assert not first.is_alive() and not second.is_alive()
-    assert failures == []
-    assert outcomes == {"first": "committed", "second": "stale"}
-    assert not second_at_guard.is_set()
-    assert load_ready_cursor(cfg, namespace, "home") == first_next
-
-
-def test_ready_cursor_commit_rejects_unknown_replace_outcome(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1")
-    namespace = "scheduler-primary-gpu"
-    observed = load_ready_cursor(cfg, namespace, "home")
-    next_cursor = ReadyCursor(namespace, cfg.machine_name, "home", 0, "00", "task-a.1.json", 1)
-
-    def unknown_replace(_path, _value, *, before_replace=None, io_step_observer=None):
-        del io_step_observer
-        assert before_replace is not None
-        before_replace(None)
-        return None
-
-    monkeypatch.setattr(ready_traversal, "atomic_replace", unknown_replace)
-
-    with pytest.raises(OSError, match="durability"):
-        compare_and_commit_ready_cursor(
-            cfg,
-            namespace,
-            "home",
-            observed,
-            next_cursor,
-            mutation_guard=lambda: None,
-        )
-
-    assert load_ready_cursor(cfg, namespace, "home") == observed
-
-
-def test_cursor_commit_fence_after_first_route_is_unknown_and_replays(tmp_path: Path) -> None:
-    runtime = MachineRuntime(tmp_path / "machine")
-    initialize_machine(runtime, "gpu-1")
-    cfg, binding, revision = _registered(tmp_path, "project-a", runtime)
-    executor = ProjectIOExecutor(runtime)
-    executor.begin_epoch()
-    namespace = "scheduler-primary-gpu"
-    initial = {"catalog_page": 0, "partition": None, "after_name": None, "revision": 0}
-    cursor = {
-        "namespace": namespace,
-        "routes": {
-            "home": {
-                "observed": initial,
-                "next": {"catalog_page": 0, "partition": "00", "after_name": "task-a.1.json", "revision": 1},
-            },
-            "shared": {
-                "observed": initial,
-                "next": {"catalog_page": 0, "partition": "00", "after_name": "task-b.1.json", "revision": 1},
-            },
-        },
-    }
-    request = executor.prepare_scheduler_cursor_commit(binding, revision, cursor=cursor)
-    shared_lock = shared_paths(cfg.shared_root)["ready_locks"] / f"cursor.{namespace}.{cfg.machine_name}.shared.lock"
-
-    with exclusive(shared_lock):
-        executor.start(request.request_id)
-        deadline = time.monotonic() + 5
-        while load_ready_cursor(cfg, namespace, "home").revision != 1 and time.monotonic() < deadline:
-            time.sleep(0.02)
-        assert load_ready_cursor(cfg, namespace, "home").revision == 1
-        executor.fence_epoch()
-
-    partial = _wait_for_result(executor, request.request_id)
-    assert partial.status == "outcome_unknown"
-    assert partial.reason_code == "project_io_scheduler_cursor_commit_failed"
-    assert load_ready_cursor(cfg, namespace, "home").after_name == "task-a.1.json"
-    assert load_ready_cursor(cfg, namespace, "shared").revision == 0
-
-    deadline = time.monotonic() + 5
-    while executor._record_path("processes", request.request_id).exists() and time.monotonic() < deadline:
-        executor.poll()
-        time.sleep(0.02)
-    executor.begin_epoch()
-    replay = executor.prepare_scheduler_cursor_commit(binding, revision, cursor=cursor)
-    executor.start(replay.request_id)
-    replayed = _wait_for_consumed(executor, replay)
-
-    assert replayed.status == "completed"
-    assert replayed.evidence["routes"] == {"home": "already_applied", "shared": "committed"}
-
-
-def test_scheduler_cursor_commit_post_write_epoch_change_reports_outcome_unknown(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    runtime = MachineRuntime(tmp_path / "machine")
-    initialize_machine(runtime, "gpu-1")
-    cfg, binding, revision = _registered(tmp_path, "project-a", runtime)
-    executor = ProjectIOExecutor(runtime)
-    executor.begin_epoch()
-    namespace = f"scheduler-{binding.project_id}-primary-gpu"
-    initial = {"catalog_page": 0, "partition": None, "after_name": None, "revision": 0}
-    cursor = {
-        "namespace": namespace,
-        "routes": {
-            "home": {
-                "observed": initial,
-                "next": {"catalog_page": 0, "partition": "00", "after_name": "task-a.1.json", "revision": 1},
-            },
-            "shared": {"observed": initial, "next": initial},
-        },
-    }
-    request = executor.prepare_scheduler_cursor_commit(binding, revision, cursor=cursor)
-    pid = os.getpid()
-    ticks = project_io_worker_module._process_start_time_ticks(pid)
-    assert ticks is not None
-    process = ProjectIOProcess(
-        request=request,
-        pid=pid,
-        start_time_ticks=ticks,
-        started_at="2026-09-28T00:00:00+00:00",
-        state="running",
-    )
-    executor._write_record(
-        executor._record_path("processes", request.request_id),
-        process.to_dict(),
-        "project_io_process",
-    )
-    original = project_io_scheduler_ops._scheduler_cursor_commit
-
-    def commit_then_fence(req, rt, paths, fence, **kwargs):
-        evidence = original(req, rt, paths, fence, **kwargs)
-        assert fence.write_possible is True
-        executor.fence_epoch()
-        return evidence
-
-    monkeypatch.setattr(project_io_scheduler_ops, "_scheduler_cursor_commit", commit_then_fence)
-    assert project_io_worker_module._run(runtime.root, request.request_id) == 0
-    result = executor.load_result(request.request_id)
-    assert result is not None
-    assert result.status == "outcome_unknown"
-    assert result.reason_code == "project_io_scheduler_cursor_commit_failed"
-
-
-def test_stale_cursor_resolution_retains_owned_live_child_without_process_record(tmp_path: Path) -> None:
+def test_stale_primary_probe_resolution_retains_owned_live_child_without_process_record(tmp_path: Path) -> None:
     runtime = MachineRuntime(tmp_path / "machine")
     initialize_machine(runtime, "gpu-1")
     _cfg, binding, revision = _registered(tmp_path, "project-a", runtime)
     executor = ProjectIOExecutor(runtime)
     executor.begin_epoch()
-    initial = {"catalog_page": 0, "partition": None, "after_name": None, "revision": 0}
-    request = executor.prepare_scheduler_cursor_commit(
+    request = executor.prepare_scheduler_primary_probe(
         binding,
         revision,
-        cursor={
-            "namespace": "scheduler-project-a-primary-gpu",
-            "routes": {
-                "home": {"observed": initial, "next": initial},
-                "shared": {"observed": initial, "next": initial},
-            },
-        },
+        lane="gpu",
+        round_id="a" * 32,
+        phase="scan",
+        capacity_digest="b" * 64,
+        visible_capacity=1,
+        free_capacity=1,
+        group_gpu_usage={},
+        probe_state={"scheduling_model": "ranked_queue_v1", "continuation": None},
     )
 
     class LiveChild:
@@ -2754,7 +2471,7 @@ def test_stale_cursor_resolution_retains_owned_live_child_without_process_record
 
     executor._children[request.request_id] = LiveChild()
 
-    assert executor.resolve_stale_cursor_commit(request.request_id, request) is False
+    assert executor.resolve_stale_primary_probe(request.request_id, request) is False
     assert executor._record_path("requests", request.request_id).exists()
     assert request.request_id in executor._children
     executor._children.clear()
@@ -2765,9 +2482,8 @@ def test_scheduler_observe_rejects_oversized_project_record_before_parsing(tmp_p
     initialize_machine(runtime, "gpu-1")
     cfg, binding, revision = _registered(tmp_path, "project-a", runtime)
     task = submit(cfg, ["echo", "ok"], working_dir=tmp_path)
-    namespace = "scheduler-primary-gpu"
-    task_path = shared_paths(cfg.shared_root)["tasks"] / f"{task.task_id}.json"
-    task_path.write_bytes(task_path.read_bytes() + b" " * (8 * 1024 * 1024 + 1))
+    task_file = shared_paths(cfg.shared_root)["tasks"] / f"{task.task_id}.json"
+    task_file.write_bytes(task_file.read_bytes() + b" " * (8 * 1024 * 1024 + 1))
     executor = ProjectIOExecutor(runtime)
     executor.begin_epoch()
 
@@ -2776,7 +2492,6 @@ def test_scheduler_observe_rejects_oversized_project_record_before_parsing(tmp_p
         revision,
         lane="gpu",
         admission_role="primary",
-        cursor_namespace=namespace,
     )
     executor.start(request.request_id)
     result = _wait_for_result(executor, request.request_id)
@@ -2801,12 +2516,10 @@ def test_scheduler_claim_commits_shared_truth_without_touching_local_offer(tmp_p
         revision,
         lane="gpu",
         admission_role="primary",
-        cursor_namespace="scheduler-primary-gpu",
     )
     executor.start(observe.request_id)
     observed = _wait_for_result(executor, observe.request_id)
     candidate = dict(observed.evidence["candidate"])
-    cursor = dict(observed.evidence["cursor"])
     assert _wait_for_consumed(executor, observe) == observed
     request_id = uuid.uuid4().hex
     reservation = reserve(
@@ -2853,7 +2566,6 @@ def test_scheduler_claim_commits_shared_truth_without_touching_local_offer(tmp_p
         admission_role="primary",
         candidate=candidate,
         offer=offer,
-        cursor=cursor,
         request_id=request_id,
         source_revisions=observed.evidence["source_revisions"],
     )
@@ -2951,18 +2663,15 @@ def test_scheduler_retains_cursor_for_fresh_observation(tmp_path: Path, reason: 
     task = submit(cfg, ["echo", "ok"], working_dir=tmp_path)
     executor = ProjectIOExecutor(runtime)
     executor_epoch = executor.begin_epoch()
-    namespace = "scheduler-primary-gpu"
     observe = executor.prepare_scheduler_observe(
         binding,
         revision,
         lane="gpu",
         admission_role="primary",
-        cursor_namespace=namespace,
     )
     executor.start(observe.request_id)
     observed = _wait_for_consumed(executor, observe)
     candidate = dict(observed.evidence["candidate"])
-    cursor = dict(observed.evidence["cursor"])
     request_id = uuid.uuid4().hex
     reservation = reserve(
         runtime.root,
@@ -3016,7 +2725,6 @@ def test_scheduler_retains_cursor_for_fresh_observation(tmp_path: Path, reason: 
         admission_role="primary",
         candidate=candidate,
         offer=offer,
-        cursor=cursor,
         request_id=request_id,
         source_revisions=observed.evidence["source_revisions"],
     )
@@ -3028,12 +2736,11 @@ def test_scheduler_retains_cursor_for_fresh_observation(tmp_path: Path, reason: 
     assert result.status == "completed"
     assert result.evidence["outcome"] == "no_claim"
     assert result.evidence["reason"] == reason
-    assert result.evidence["cursor_routes"] == {"home": "already_applied", "shared": "already_applied"}
-    assert load_ready_cursor(cfg, namespace, "home").after_name == cursor["routes"]["home"]["observed"]["after_name"]
+    assert result.evidence["cursor_routes"] is None
     assert classify_executor_offer(runtime.root, identity) == "matching_provisional"
 
     # Revision-only churn leaves this Task eligible. A subsequent observation
-    # must still find it instead of silently abandoning it behind the cursor.
+    # must still find it instead of silently abandoning it in ready_v3.
     if reason == "attempt_logs_unverified":
         proof.write_bytes(saved_proof)
     refreshed = executor.prepare_scheduler_observe(
@@ -3041,96 +2748,11 @@ def test_scheduler_retains_cursor_for_fresh_observation(tmp_path: Path, reason: 
         revision,
         lane="gpu",
         admission_role="primary",
-        cursor_namespace=namespace,
     )
     executor.start(refreshed.request_id)
     current = _wait_for_consumed(executor, refreshed)
     assert current.evidence["candidate"]["task_id"] == task.task_id
     assert current.evidence["candidate"]["task_revision"] == changed.meta["revision"]
-
-
-def test_scheduler_no_claim_binding_fence_makes_cursor_outcome_unknown(tmp_path: Path) -> None:
-    runtime = MachineRuntime(tmp_path / "machine")
-    initialize_machine(runtime, "gpu-1")
-    cfg, binding, revision = _registered(tmp_path, "project-a", runtime)
-    task = submit(cfg, ["echo", "ok"], working_dir=tmp_path)
-    executor = ProjectIOExecutor(runtime)
-    executor_epoch = executor.begin_epoch()
-    namespace = "scheduler-primary-gpu"
-    observe = executor.prepare_scheduler_observe(
-        binding,
-        revision,
-        lane="gpu",
-        admission_role="primary",
-        cursor_namespace=namespace,
-    )
-    executor.start(observe.request_id)
-    observed = _wait_for_consumed(executor, observe)
-    candidate = dict(observed.evidence["candidate"])
-    cursor = dict(observed.evidence["cursor"])
-    request_id = uuid.uuid4().hex
-    reservation = reserve(
-        runtime.root,
-        task.task_id,
-        [0],
-        attempt_id=candidate["attempt_id"],
-        fencing_token=candidate["fencing_token"],
-        project_id=binding.project_id,
-        shared_root=str(binding.shared_root),
-        machine_name=binding.machine_name,
-        executor_epoch=executor_epoch,
-        executor_request_id=request_id,
-        registration_generation=binding.registration_generation,
-    )["reservation"]
-    offer = {
-        "offer_id": reservation["reservation_id"],
-        "acquisition_id": reservation["acquisition_id"],
-        "reservation_id": reservation["reservation_id"],
-        "executor_epoch": executor_epoch,
-        "request_id": request_id,
-        "project_id": binding.project_id,
-        "shared_root": str(binding.shared_root),
-        "registration_generation": binding.registration_generation,
-        "task_id": task.task_id,
-        "attempt_id": candidate["attempt_id"],
-        "attempt_number": candidate["attempt_number"],
-        "fencing_token": candidate["fencing_token"],
-        "lane": "gpu",
-        "gpu_ids": [0],
-        "cpu_slots": 0,
-        "group_name": None,
-        "group_dispatch_epoch": None,
-        "group_worker_set_epoch": None,
-        "worker_state_epoch": None,
-        "worker_scheduling_role": None,
-        "gpu_limit_gpus": None,
-        "admitted_as_borrow": False,
-    }
-    changed = load_task(cfg, task.task_id)
-    changed.meta["revision"] += 1
-    save_task(cfg, changed)
-    claim = executor.prepare_scheduler_claim(
-        binding,
-        revision,
-        lane="gpu",
-        admission_role="primary",
-        candidate=candidate,
-        offer=offer,
-        cursor=cursor,
-        request_id=request_id,
-        source_revisions=observed.evidence["source_revisions"],
-    )
-    initial_cursor = load_ready_cursor(cfg, namespace, "home")
-    runtime.set_enabled(binding.project_id, False)
-
-    executor.start(claim.request_id)
-    result = _wait_for_result(executor, claim.request_id)
-
-    assert result.status == "outcome_unknown"
-    assert result.reason_code == "project_io_outcome_unknown"
-    assert load_ready_cursor(cfg, namespace, "home") == initial_cursor
-    assert classify_executor_offer(runtime.root, ReservationIdentity.from_record(reservation)) == "matching_provisional"
-    executor.shutdown()
 
 
 def test_one_live_request_per_exact_binding_is_enforced(tmp_path: Path) -> None:
@@ -3975,9 +3597,11 @@ def test_worker_start_measures_spawn_and_delayed_ticks_separately(tmp_path, monk
 def test_dependency_scan_advances_dispatch_and_keeps_incomplete_probes_open(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
-    from qqtools.plugins.qexp.agent.project_io.scheduling import dependency_scan
+    from qqtools.plugins.qexp.agent.project_io.scheduling.stalls import ScanYield
+    from qqtools.plugins.qexp.runtime.ready_v3 import rebuild_ready_v3
     from qqtools.plugins.qexp.runtime.tasks import save_task
     from qqtools.plugins.qexp.runtime.work_budget import SliceBudget
+    from qqtools.plugins.qexp.scheduling import ranked_dispatch
 
     runtime = MachineRuntime(tmp_path / "machine")
     initialize_machine(runtime, "gpu-1")
@@ -3991,30 +3615,26 @@ def test_dependency_scan_advances_dispatch_and_keeps_incomplete_probes_open(tmp_
         parent.state.update(projection="succeeded", reason="completed")
         parent.meta["revision"] += 1
         save_task(cfg, parent)
-    repair_ready_index(cfg)
+    rebuild_ready_v3(cfg)
     now = 0
-    read_edge = dependency_scan._dependency_edge
+    real_operation_exists = ranked_dispatch.operation_exists
 
-    def slow_read(*args):
+    def slow_operation_exists(*args, **kwargs):
         nonlocal now
-        now += 60_000_000
-        return read_edge(*args)
+        now += 600_000_000
+        return real_operation_exists(*args, **kwargs)
 
     worker = project_io_scheduler_ops
-    monkeypatch.setattr(dependency_scan, "_dependency_edge", slow_read)
+    monkeypatch.setattr(ranked_dispatch, "operation_exists", slow_operation_exists)
     monkeypatch.setattr(worker, "SliceBudget", lambda: SliceBudget(clock_ns=lambda: now))
     executor = ProjectIOExecutor(runtime)
     executor.begin_epoch()
-    namespace = "scheduler-primary-gpu"
-    request = executor.prepare_scheduler_observe(
-        binding, revision, lane="gpu", admission_role="primary", cursor_namespace=namespace
-    )
+    request = executor.prepare_scheduler_observe(binding, revision, lane="gpu", admission_role="primary")
     first = worker._scheduler_observe(request, runtime.root)
     assert first["reason"] == "slice_exhausted"
-    positions = first["cursor"]["routes"]["home"]
-    assert positions["next"]["after_name"] == f"{parents[-1].task_id}.{parents[-1].ready_generation}.json"
-    sample = first.pop("_scan_yield")
-    assert sample.dependency_offset == 1
+    assert first["continuation"]["dependency_task_id"] == child.task_id
+    assert first["continuation"]["dependency_after_index"] == 1
+    sample = ScanYield("home", "dependency", 0, None, None, 0, 0, child.task_id, 1, 1, 600, 3)
     encoded = ProjectIOResult(request, "completed", None, utc_now(), first, scan_yield=sample).to_dict()
     decoded = ProjectIOResult.from_dict(encoded)
     assert decoded.scan_yield == sample
@@ -4022,20 +3642,14 @@ def test_dependency_scan_advances_dispatch_and_keeps_incomplete_probes_open(tmp_
     encoded["project_io_result"]["scan_yield"]["unknown"] = "field"
     with pytest.raises(ValueError, match="unknown fields"):
         ProjectIOResult.from_dict(encoded)
-    observed = worker._cursor_from_position(namespace, cfg.machine_name, "home", positions["observed"])
-    advanced = worker._cursor_from_position(namespace, cfg.machine_name, "home", positions["next"])
-    compare_and_commit_ready_cursor(cfg, namespace, "home", observed, advanced, mutation_guard=lambda: None)
-    resumed = worker._scheduler_observe(request, runtime.root)
+
+    resumed_request = replace(request, parameters={**request.parameters, "ranked_continuation": first["continuation"]})
+    resumed = worker._scheduler_observe(resumed_request, runtime.root)
     assert resumed["candidate"]["task_id"] == child.task_id
-    next_cursor = worker._cursor_from_position(
-        namespace, cfg.machine_name, "home", resumed["cursor"]["routes"]["home"]["next"]
-    )
-    compare_and_commit_ready_cursor(cfg, namespace, "home", advanced, next_cursor, mutation_guard=lambda: None)
-    assert worker._scheduler_observe(request, runtime.root)["candidate"]["task_id"] == other.task_id
 
     # Probe continuations are independent of the dispatch prefix and cannot close
     # a census while the first Task's prerequisites are only partially checked.
-    state = encode_probe_session(PrimaryProbeSession(), binding.project_id, "gpu")
+    state = {"scheduling_model": "ranked_queue_v1", "continuation": None}
 
     def probe_request(kind, **parameters):
         return SimpleNamespace(
@@ -4073,6 +3687,14 @@ def test_dependency_scan_advances_dispatch_and_keeps_incomplete_probes_open(tmp_
         claim_task(cfg, child.task_id, [0], reservation_runtime_root=runtime.root, project_id=binding.project_id)
         is None
     )
+    # With child blocked on an unsatisfied prerequisite, dispatch advances past child to other.
+    after_block = worker._scheduler_observe(request, runtime.root)
+    if after_block["reason"] == "slice_exhausted":
+        next_req = replace(
+            request, parameters={**request.parameters, "ranked_continuation": after_block["continuation"]}
+        )
+        after_block = worker._scheduler_observe(next_req, runtime.root)
+    assert after_block["candidate"]["task_id"] == other.task_id
     executor.shutdown()
 
 
@@ -4123,10 +3745,11 @@ def test_worker_status_explains_live_registration_lock_wait(tmp_path):
 
 
 def test_slow_shared_scan_claims_free_pair_without_disturbing_running_attempt(tmp_path, monkeypatch):
-    from qqtools.plugins.qexp.agent.project_io.scheduling import dependency_scan
-    from qqtools.plugins.qexp.commands.task import share
+    from qqtools.plugins.qexp.commands.group import create_group
+    from qqtools.plugins.qexp.runtime.ready_v3 import rebuild_ready_v3
     from qqtools.plugins.qexp.runtime.resources.reservations import active_reservations
     from qqtools.plugins.qexp.runtime.work_budget import SliceBudget
+    from qqtools.plugins.qexp.scheduling import ranked_dispatch
 
     runtime = MachineRuntime(tmp_path / "machine")
     initialize_machine(runtime, "gpu-1")
@@ -4142,8 +3765,6 @@ def test_slow_shared_scan_claims_free_pair_without_disturbing_running_attempt(tm
         task.state.update(projection="succeeded", reason="completed")
         task.meta["revision"] += 1
         save_task(cfg, task)
-    from qqtools.plugins.qexp.commands.group import create_group
-
     create_group(cfg, "training")
     queued = []
     for i in range(3):
@@ -4153,18 +3774,12 @@ def test_slow_shared_scan_claims_free_pair_without_disturbing_running_attempt(tm
             task_id=f"j{i:011d}",
             group="training",
             requested_gpus=2,
-            sharing_mode="spillover",
+            placement={"mode": "group", "machines": []},
             depends_on_task_ids=[t.task_id for t in parents],
             working_dir=tmp_path,
         )
-        share(cfg, task.task_id)
         queued.append(task.task_id)
-    from qqtools.plugins.qexp.runtime.ready import delete_stale_ready_marker, iter_ready_marker_refs
-
-    for marker in iter_ready_marker_refs(cfg, "home"):
-        assert delete_stale_ready_marker(cfg, marker), marker
-    assert all(load_task(cfg, item).placement_runtime["queue_scope"] == "shared" for item in queued)
-    repair_ready_index(cfg)
+    rebuild_ready_v3(cfg)
     worker = project_io_scheduler_ops
     executor = ProjectIOExecutor(runtime)
     from qqtools.plugins.qexp.agent.project_io.controller import ProjectIOController
@@ -4178,10 +3793,7 @@ def test_slow_shared_scan_claims_free_pair_without_disturbing_running_attempt(tm
     _, bindings = runtime.load_registry()
     _advance_until_validated(controller, bindings, revision, binding.project_id)
     _observe_working_set_activation(runtime, controller, bindings, revision)
-    namespace = f"scheduler-{binding.project_id}-primary-gpu"
-    request = executor.prepare_scheduler_observe(
-        binding, revision, lane="gpu", admission_role="primary", cursor_namespace=namespace
-    )
+    request = executor.prepare_scheduler_observe(binding, revision, lane="gpu", admission_role="primary")
     now = 0
     slices = []
 
@@ -4190,39 +3802,31 @@ def test_slow_shared_scan_claims_free_pair_without_disturbing_running_attempt(tm
         slices.append(result)
         return result
 
-    def delay_read(module, name):
-        original = getattr(module, name)
+    real_operation_exists = ranked_dispatch.operation_exists
 
-        def delayed(*args, **kwargs):
-            nonlocal now
-            now += 125_000_000
-            return original(*args, **kwargs)
-
-        monkeypatch.setattr(module, name, delayed)
+    def delayed_operation_exists(*args, **kwargs):
+        nonlocal now
+        now += 60_000_000
+        return real_operation_exists(*args, **kwargs)
 
     monkeypatch.setattr(worker, "SliceBudget", budget)
-    delay_read(worker, "load_ready_cursor")
-    delay_read(ready_traversal, "read_json")
-    delay_read(dependency_scan, "_dependency_edge")
+    monkeypatch.setattr(ranked_dispatch, "operation_exists", delayed_operation_exists)
+    current_request = request
+    observation = None
     for _ in range(len(parents) + 1):
-        observation = worker._scheduler_observe(request, runtime.root)
+        observation = worker._scheduler_observe(current_request, runtime.root)
         assert slices[-1].operations_used <= 256 and slices[-1].records_used <= 64
-        assert slices[-1].elapsed_ms >= 250
         if observation["candidate"]:
             break
         assert observation["reason"] == "slice_exhausted"
-        assert observation["_scan_yield"].scope == "shared"
-        for scope, route in observation["cursor"]["routes"].items():
-            before, after = [
-                worker._cursor_from_position(namespace, cfg.machine_name, scope, route[key])
-                for key in ("observed", "next")
-            ]
-            assert (
-                compare_and_commit_ready_cursor(cfg, namespace, scope, before, after, mutation_guard=lambda: None)
-                != "stale"
-            )
+        assert observation["continuation"] is not None
+        assert slices[-1].elapsed_ms >= 50
+        current_request = replace(
+            request, parameters={**request.parameters, "ranked_continuation": observation["continuation"]}
+        )
 
     assert len(slices) == 2
+    assert observation is not None
     task_id = observation["candidate"]["task_id"]
     assert task_id in queued
     # Deliver the measured worker's exact envelope to normal controller consumption.
@@ -4253,16 +3857,42 @@ def test_slow_shared_scan_claims_free_pair_without_disturbing_running_attempt(tm
 
 
 def test_primary_scan_resumes_past_a_full_operation_budget(tmp_path, monkeypatch):
-    from qqtools.plugins.qexp.runtime.ready import routes
+    from qqtools.plugins.qexp.runtime.paths import task_path
+    from qqtools.plugins.qexp.runtime.ready_v3 import rebuild_ready_v3
     from qqtools.plugins.qexp.runtime.work_budget import SliceBudget
 
     runtime = MachineRuntime(tmp_path / "machine")
     initialize_machine(runtime, "gpu-1")
     cfg, binding, revision = _registered(tmp_path, "prefix", runtime)
-    # These ordinary slots have no primary projection, just like borrow-only work.
-    for number in range(260):
-        routes.reserve_ready_generation(cfg, f"b{number:011d}", 1, "home", cfg.machine_name)
-    primary = submit(cfg, ["true"], task_id="z00000000001", working_dir=tmp_path)
+    blocked = submit(cfg, ["true"], task_id="b00000000001", working_dir=tmp_path)
+    submit(cfg, ["true"], task_id="z00000000001", working_dir=tmp_path)
+    proto = submit(cfg, ["true"], task_id="p99999999999", working_dir=tmp_path)
+    proto_dict = proto.to_dict()
+    dep_ids = []
+    for number in range(130):
+        dep_id = f"p{number:011d}"
+        dep_doc = json.loads(json.dumps(proto_dict))
+        dep_doc["task"]["task_id"] = dep_id
+        dep_doc["task"]["state"]["projection"] = "succeeded"
+        dep_doc["task"]["state"]["reason"] = "completed"
+        atomic_replace(task_path(cfg.shared_root, dep_id), dep_doc)
+        dep_ids.append(dep_id)
+    failed_id = "z99999999999"
+    failed_doc = json.loads(json.dumps(proto_dict))
+    failed_doc["task"]["task_id"] = failed_id
+    failed_doc["task"]["state"]["projection"] = "failed"
+    failed_doc["task"]["state"]["reason"] = "nonzero_exit"
+    atomic_replace(task_path(cfg.shared_root, failed_id), failed_doc)
+    dep_ids.append(failed_id)
+    proto.state.update(projection="succeeded", reason="completed")
+    proto.meta["revision"] += 1
+    save_task(cfg, proto)
+    blocked_rec = load_task(cfg, blocked.task_id)
+    blocked_rec.depends_on_task_ids = sorted(dep_ids)
+    blocked_rec.meta["revision"] += 1
+    atomic_replace(task_path(cfg.shared_root, blocked.task_id), blocked_rec.to_dict())
+    rebuild_ready_v3(cfg)
+
     worker = project_io_scheduler_ops
     slices = []
 
@@ -4274,7 +3904,7 @@ def test_primary_scan_resumes_past_a_full_operation_budget(tmp_path, monkeypatch
     monkeypatch.setattr(worker, "SliceBudget", fresh_budget)
     executor = ProjectIOExecutor(runtime)
     executor.begin_epoch()
-    state = encode_probe_session(PrimaryProbeSession(), binding.project_id, "gpu")
+    state = {"scheduling_model": "ranked_queue_v1", "continuation": None}
     request = executor.prepare_scheduler_primary_probe(
         binding,
         revision,
@@ -4295,33 +3925,58 @@ def test_primary_scan_resumes_past_a_full_operation_budget(tmp_path, monkeypatch
         state = result["probe_state"]
         if tick == 0:
             assert result["demand"] == "unresolved"
-            assert state["routes"]["home"]["cursor"]["after_name"].startswith("b")
+            assert state["continuation"]["dependency_task_id"] == blocked.task_id
             assert slices[-1].operations_used == 256
         else:
             assert result["demand"] == "runnable_now"
-            assert state["routes"]["home"]["cursor"]["after_name"] < primary.task_id
+            assert state is None
     executor.shutdown()
 
 
 def test_primary_lookup_at_hard_limit_retains_the_unexamined_slot(tmp_path):
-    from qqtools.plugins.qexp.runtime.ready import peek_primary_ready_marker
+    from qqtools.plugins.qexp.runtime.ready_v3 import bounded_first_fit_scan
     from qqtools.plugins.qexp.runtime.work_budget import SliceBudget
 
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1")
     task = submit(cfg, ["true"], working_dir=tmp_path)
-    budget = SliceBudget(clock_ns=lambda: 0, operations_used=254)
-    peek = peek_primary_ready_marker(cfg, "probe", "home", None, budget)
-    assert peek.exhausted and peek.cursor.after_name is None
+    budget = SliceBudget(clock_ns=lambda: 0, operations_used=255)
+    selected_ids: list[str] = []
+
+    def select_first(_bucket, entry):
+        selected_ids.append(entry.task_id)
+        return "select"
+
+    first = bounded_first_fit_scan(
+        cfg,
+        machine_name="gpu-1",
+        lane="gpu",
+        max_width=1,
+        evaluator=select_first,
+        budget=budget,
+    )
+    assert first["status"] == "budget_reached"
+    assert selected_ids == []
     assert budget.operations_used == 256
-    resumed = peek_primary_ready_marker(cfg, "probe", "home", peek.cursor, SliceBudget(clock_ns=lambda: 0))
-    assert resumed.reference.task_id == task.task_id
+    assert first["continuation"] is not None and not first["continuation"].cursor_active
+    resumed = bounded_first_fit_scan(
+        cfg,
+        machine_name="gpu-1",
+        lane="gpu",
+        max_width=1,
+        evaluator=select_first,
+        continuation=first["continuation"],
+        budget=SliceBudget(clock_ns=lambda: 0),
+    )
+    assert resumed["status"] == "selected"
+    assert selected_ids == [task.task_id]
 
 
 @pytest.mark.parametrize("kind", ["scheduler_primary_probe", "scheduler_quiescence_probe", "idle_job_probe"])
 def test_slow_empty_probe_finishes_only_after_both_watermarks_verify(tmp_path, monkeypatch, kind):
     from types import SimpleNamespace
 
-    from qqtools.plugins.qexp.agent import primary_demand
+    from qqtools.plugins.qexp.runtime.ready_v3 import ready_v3_state_path
+    from qqtools.plugins.qexp.runtime.ready_v3 import traversal as ready_v3_traversal
     from qqtools.plugins.qexp.runtime.work_budget import SliceBudget
 
     runtime = MachineRuntime(tmp_path / "machine")
@@ -4337,34 +3992,18 @@ def test_slow_empty_probe_finishes_only_after_both_watermarks_verify(tmp_path, m
         return result
 
     monkeypatch.setattr(worker, "SliceBudget", budget)
-    read_revision = worker.ready_routes.ready_index_route_revision
-    final_reads = []
+    real_read_owners = ready_v3_traversal.read_ready_v3_owners
+
+    def slow_read_owners(*args, **kwargs):
+        nonlocal now
+        now += 30_000_000
+        return real_read_owners(*args, **kwargs)
+
+    monkeypatch.setattr(ready_v3_traversal, "read_ready_v3_owners", slow_read_owners)
+    state_file = ready_v3_state_path(cfg.shared_root)
+    initial_rev = read_json(state_file)["ready_v3"]["index_revision"]
     changed = False
-
-    def slow_revision(*args, **kwargs):
-        nonlocal now, changed
-        now += 125_000_000
-        value = read_revision(*args, **kwargs)
-        # The worker's final verification reads both completed routes. Invalidate
-        # one before it can grant absence, then leave the new revision stable.
-        if is_final[0]:
-            final_reads.append(args[1])
-            if args[1] == "home":
-                changed = True
-        return value + int(changed and args[1] == "home")
-
-    is_final = [False]
-    completed_revisions = PrimaryProbeSession.completed_revisions
-
-    def completed(session, *args):
-        completed = completed_revisions(session, *args)
-        is_final[0] = completed is not None
-        return completed
-
-    monkeypatch.setattr(PrimaryProbeSession, "completed_revisions", completed)
-    monkeypatch.setattr(worker.ready_routes, "ready_index_route_revision", slow_revision)
-    monkeypatch.setattr(primary_demand, "ready_index_route_revision", slow_revision)
-    state = encode_probe_session(PrimaryProbeSession(), binding.project_id, "gpu")
+    state = {"scheduling_model": "ranked_queue_v1", "continuation": None}
     request = SimpleNamespace(
         operation_kind=kind,
         canonical_shared_root=str(cfg.shared_root),
@@ -4384,24 +4023,28 @@ def test_slow_empty_probe_finishes_only_after_both_watermarks_verify(tmp_path, m
             "cpu_capacity": 1,
         },
     )
-    for _ in range(5):  # two routes plus one invalidation and rescan
-        is_final[0] = False
-        final_reads.clear()
+    finished = False
+    for _ in range(8):
         if kind == "scheduler_primary_probe":
             result = worker._scheduler_primary_probe(request, runtime.root)
             finished = result["demand"] == "no_primary_demand"
-            if not finished:
+            if finished:
+                assert result["emptiness_witness"]["index_revision"] == initial_rev + 1
+            else:
                 assert result["route_revisions"] is None
+                assert "emptiness_witness" not in result
         else:
             result = worker._scheduler_quiescence_probe(request, runtime.root)
             finished = result["state"] == "quiescent"
         assert slices[-1].operations_used <= 256 and slices[-1].records_used <= 64
         if finished:
-            assert set(final_reads) == {"home", "shared"}
             break
+        if not changed:
+            raw_state = read_json(state_file)
+            raw_state["ready_v3"]["index_revision"] = initial_rev + 1
+            atomic_replace(state_file, raw_state)
+            changed = True
         request.parameters["probe_state"] = result["probe_state"]
-        if changed:
-            assert not result["probe_state"]["routes"]["home"]["is_complete"]
     assert finished and changed and len(slices) >= 3
 
 
@@ -4412,30 +4055,16 @@ def test_paused_dispatch_marker_does_not_hide_next_eligible_task(tmp_path):
     initialize_machine(runtime, "gpu-1")
     cfg, binding, revision = _registered(tmp_path, "paused-prefix", runtime)
     create_group(cfg, "paused")
-    first = submit(cfg, ["true"], group="paused", task_id="a00000000000", working_dir=tmp_path)
+    submit(cfg, ["true"], group="paused", task_id="a00000000000", working_dir=tmp_path)
     second = submit(cfg, ["true"], task_id="b00000000000", working_dir=tmp_path)
     group_control(cfg, "paused", "pause")
     executor = ProjectIOExecutor(runtime)
     executor.begin_epoch()
     worker = project_io_scheduler_ops
-    namespace = f"scheduler-{binding.project_id}-primary-gpu"
-    observe = executor.prepare_scheduler_observe(
-        binding, revision, lane="gpu", admission_role="primary", cursor_namespace=namespace
-    )
-    initial = worker._scheduler_observe(observe, runtime.root)
-    assert initial["reason"] == "candidate_unresolved"
-    assert "_scan_yield" not in initial
-    positions = initial["cursor"]["routes"]["home"]
-    assert positions["next"]["after_name"].startswith(first.task_id)
-    before, after = [
-        worker._cursor_from_position(namespace, cfg.machine_name, "home", positions[key])
-        for key in ("observed", "next")
-    ]
-    assert (
-        compare_and_commit_ready_cursor(cfg, namespace, "home", before, after, mutation_guard=lambda: None)
-        == "committed"
-    )
-    assert worker._scheduler_observe(observe, runtime.root)["candidate"]["task_id"] == second.task_id
+    observe = executor.prepare_scheduler_observe(binding, revision, lane="gpu", admission_role="primary")
+    observed = worker._scheduler_observe(observe, runtime.root)
+    assert observed["outcome"] == "candidate"
+    assert observed["candidate"]["task_id"] == second.task_id
     executor.shutdown()
 
 
@@ -4445,13 +4074,10 @@ def test_worker_publishes_scan_telemetry_only_to_capable_executor(tmp_path, monk
 
     runtime = MachineRuntime(tmp_path / "machine")
     initialize_machine(runtime, "gpu-1")
-    cfg, binding, revision = _registered(tmp_path, "yield-wire", runtime)
+    _cfg, binding, revision = _registered(tmp_path, "yield-wire", runtime)
     executor = ProjectIOExecutor(runtime)
     executor.begin_epoch()
-    namespace = f"scheduler-{binding.project_id}-primary-gpu"
-    request = executor.prepare_scheduler_observe(
-        binding, revision, lane="gpu", admission_role="primary", cursor_namespace=namespace
-    )
+    request = executor.prepare_scheduler_observe(binding, revision, lane="gpu", admission_role="primary")
     process = ProjectIOProcess(
         request=request, pid=os.getpid(), start_time_ticks=1, started_at=utc_now(), state="running"
     )
@@ -4471,49 +4097,14 @@ def test_worker_publishes_scan_telemetry_only_to_capable_executor(tmp_path, monk
     )
     wire = read_json(executor._record_path("results", request.request_id))["project_io_result"]
     assert ("scan_yield" in wire) == supports_yields
-    assert set(wire["evidence"]) == {"outcome", "candidate", "cursor", "source_revisions", "reason"}
+    assert set(wire["evidence"]) == {
+        "scheduling_model",
+        "outcome",
+        "reason",
+        "source_revisions",
+        "candidate",
+        "cursor",
+        "continuation",
+        "witness",
+    }
     assert executor.load_result(request.request_id).scan_yield == (sample if supports_yields else None)
-
-
-def test_home_wrap_at_hard_limit_does_not_replay_empty_catalogs(tmp_path, monkeypatch):
-    from qqtools.plugins.qexp.commands.group import create_group
-    from qqtools.plugins.qexp.commands.task import share
-    from qqtools.plugins.qexp.runtime.ready import routes
-    from qqtools.plugins.qexp.runtime.work_budget import SliceBudget, WorkBudgetPolicy
-
-    runtime = MachineRuntime(tmp_path / "machine")
-    initialize_machine(runtime, "gpu-1")
-    cfg, binding, revision = _registered(tmp_path, "catalog-tail", runtime)
-    create_group(cfg, "work")
-    task = submit(cfg, ["true"], group="work", working_dir=tmp_path)
-    share(cfg, task.task_id)
-    home = routes.route_key("home", cfg.machine_name)
-    page = read_json(routes.catalog_path(cfg.shared_root, home, 0))["ready_catalog"]
-    for n in range(7):
-        atomic_replace(
-            routes.catalog_path(cfg.shared_root, home, n),
-            {"ready_catalog": {**page, "page": n, "partitions": [], "successor": n + 1 if n < 6 else None}},
-        )
-    worker = project_io_scheduler_ops
-    monkeypatch.setattr(
-        worker, "SliceBudget", lambda: SliceBudget(WorkBudgetPolicy(operation_hard_limit=16), clock_ns=lambda: 0)
-    )
-    executor = ProjectIOExecutor(runtime)
-    executor.begin_epoch()
-    namespace = f"scheduler-{binding.project_id}-primary-gpu"
-    request = executor.prepare_scheduler_observe(
-        binding, revision, lane="gpu", admission_role="primary", cursor_namespace=namespace
-    )
-    first = worker._scheduler_observe(request, runtime.root)
-    assert first["reason"] == "slice_exhausted" and first["_scan_yield"].operations == 16
-    route = first["cursor"]["routes"]["home"]
-    before, after = [
-        worker._cursor_from_position(namespace, cfg.machine_name, "home", route[key]) for key in ("observed", "next")
-    ]
-    assert after.catalog_page == 6
-    assert (
-        compare_and_commit_ready_cursor(cfg, namespace, "home", before, after, mutation_guard=lambda: None)
-        == "committed"
-    )
-    assert worker._scheduler_observe(request, runtime.root)["candidate"]["task_id"] == task.task_id
-    executor.shutdown()

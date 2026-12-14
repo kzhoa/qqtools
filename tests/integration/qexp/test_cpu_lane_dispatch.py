@@ -185,6 +185,6 @@ def test_normal_access_rejects_a_legacy_cpu_lane_root(tmp_path: Path) -> None:
     atomic_replace(path, schema)
 
     before = path.read_bytes()
-    with pytest.raises(RuntimeError, match="1[.]3[.]35"):
+    with pytest.raises(RuntimeError, match="expected schema 7"):
         validate_root_contract(cfg)
     assert path.read_bytes() == before

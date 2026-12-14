@@ -6,17 +6,19 @@ from pathlib import Path
 import pytest
 
 from qqtools.plugins.qexp import batch_submit, init_shared_root
-from qqtools.plugins.qexp.commands import task as task_commands
 from qqtools.plugins.qexp.commands.group import change_worker, create_group, group_control
+from qqtools.plugins.qexp.commands.task import submit_request
 from qqtools.plugins.qexp.config_types import RootConfig
+from qqtools.plugins.qexp.manifest import parse_submission_manifest
 from qqtools.plugins.qexp.runtime import submission as submission_runtime
 from qqtools.plugins.qexp.runtime import submission_plan
 from qqtools.plugins.qexp.runtime.paths import group_path, submission_path, task_path
-from qqtools.plugins.qexp.runtime.ready.primary_candidates import candidate_path, route_key
-from qqtools.plugins.qexp.runtime.ready.routes import reference_for_generation
+from qqtools.plugins.qexp.runtime.placement import base_placement
+from qqtools.plugins.qexp.runtime.ready_v3 import bucket_address_for_task, verify_ranked_bucket_membership
 from qqtools.plugins.qexp.runtime.store import read_json
 from qqtools.plugins.qexp.runtime.submission import SubmissionFinalizationError, advance_submission_cleanup_step
 from qqtools.plugins.qexp.runtime.tasks import load_task
+from qqtools.plugins.qexp.submission_contracts import ProjectSelection, SubmissionRequest
 from tests.helpers.qexp_discovery import discover_group, finish_group_cancel
 
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
@@ -32,34 +34,95 @@ def _existing_group(cfg: RootConfig, name: str = "exp") -> None:
     create_group(cfg, name)
 
 
-def test_nested_task_private_overrides_spillover_defaults(tmp_path: Path):
+def test_fork_b_placement_inheritance_overrides_and_defaults(tmp_path: Path):
     cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
-    _existing_group(cfg)
+    init_shared_root(cfg.shared_root, "g2", runtime_root=tmp_path / "g2-rt")
+    create_group(cfg, "exp", workers=["g1", "g2"])
+
+    # 1. defaults.placement (group) -> tasks[].placement (machines: [current]) override & inheritance
     manifest = _manifest(
         tmp_path,
         """
 defaults:
   placement:
-    sharing:
-      mode: spillover
-      fallback_machines: group
-      offer:
-        after_seconds: 600
+    mode: group
 tasks:
-  - name: private-control
+  - name: inherited-pool
+    command: [echo, pool]
+  - name: pinned-current
     placement:
-      sharing:
-        mode: private
-    command: [echo, ok]
+      mode: machines
+      machines: [current]
+    command: [echo, pinned]
 """,
     )
+    pool_task, pinned_task = batch_submit(cfg, manifest, group="exp")
+    assert base_placement(pool_task).to_dict() == {"mode": "group", "machines": []}
+    assert base_placement(pinned_task).to_dict() == {"mode": "machines", "machines": ["g1"]}
 
-    task = batch_submit(cfg, manifest, group="exp")[0]
+    # 2. defaults.placement (mode: machines) -> tasks[].placement (machines: [g2] inheriting mode, or mode: group)
+    machines_default_manifest = _manifest(
+        tmp_path,
+        """
+defaults:
+  placement:
+    mode: machines
+    machines: [g1, g2]
+tasks:
+  - name: inherited-subset
+    command: [echo, subset]
+  - name: narrowed-machines
+    placement:
+      machines: [g2]
+    command: [echo, narrowed]
+  - name: back-to-group
+    placement:
+      mode: group
+    command: [echo, grp]
+""",
+    )
+    parsed = parse_submission_manifest(machines_default_manifest, group_name="exp", submitting_machine="g1")
+    assert [item["placement"] for item in parsed.specs] == [
+        {"mode": "machines", "machines": ["g1", "g2"]},
+        {"mode": "machines", "machines": ["g2"]},
+        {"mode": "group", "machines": []},
+    ]
+    assert [src["placement"] for src in parsed.field_sources] == ["defaults", "task", "task"]
 
-    assert task.placement_policy["sharing_mode"] == "private"
-    assert task.placement_policy["fallback_constraint"] == "group"
-    assert task.placement_policy["offer_after_seconds"] is None
-    assert task.placement_runtime["offer_eligible_at"] is None
+    # Dry-run preview preserves placement without persisting tasks
+    before_tasks = set((cfg.shared_root / "tasks").glob("*.json"))
+    preview = submit_request(
+        cfg,
+        SubmissionRequest(
+            mode="file",
+            specs=parsed.specs,
+            group_name=parsed.group_name,
+            group_source="cli",
+            workers=parsed.workers,
+            workers_declared=parsed.workers_declared,
+            project=ProjectSelection(cfg.project_root, "cli"),
+            invocation_cwd=tmp_path,
+            manifest_path=machines_default_manifest,
+            idempotency_key=None,
+            dry_run=True,
+            field_sources=parsed.field_sources,
+            default_grouped_placement="group",
+        ),
+    )
+    assert len(preview.tasks) == 3
+    assert set((cfg.shared_root / "tasks").glob("*.json")) == before_tasks
+
+    subset_task, narrowed_task, group_task = batch_submit(cfg, machines_default_manifest, group="exp")
+    assert base_placement(subset_task).to_dict() == {"mode": "machines", "machines": ["g1", "g2"]}
+    assert base_placement(narrowed_task).to_dict() == {"mode": "machines", "machines": ["g2"]}
+    assert base_placement(group_task).to_dict() == {"mode": "group", "machines": []}
+
+    # 3. Omitted placement defaults: grouped -> {mode: group, machines: []}, ungrouped -> {mode: machines, machines: [g1]}
+    omitted_manifest = _manifest(tmp_path, "tasks:\n  - command: [echo, omitted]\n")
+    grouped_omitted = batch_submit(cfg, omitted_manifest, group="exp")[0]
+    ungrouped_omitted = batch_submit(cfg, omitted_manifest)[0]
+    assert base_placement(grouped_omitted).to_dict() == {"mode": "group", "machines": []}
+    assert base_placement(ungrouped_omitted).to_dict() == {"mode": "machines", "machines": ["g1"]}
 
 
 def test_manifest_normalizes_primary_and_borrow_workers(tmp_path: Path):
@@ -219,35 +282,28 @@ group:
   workers: [g2, g3]
 defaults:
   placement:
-    home_machine: g2
-    sharing:
-      mode: spillover
-      fallback_machines: group
+    mode: group
 tasks:
   - name: shared
     command: [echo, shared]
   - name: private
     placement:
-      home_machine: current
-      sharing:
-        mode: private
+      mode: machines
+      machines: [current]
     command: [echo, private]
   - name: constrained
     placement:
-      sharing:
-        fallback_machines: [g3]
+      mode: machines
+      machines: [g3, g2]
     command: [echo, constrained]
 """,
     )
 
     shared, private, constrained = batch_submit(cfg, manifest, group="exp")
 
-    assert shared.placement_policy["home_machine"] == "g2"
-    assert shared.placement_policy["sharing_mode"] == "spillover"
-    assert private.placement_policy["home_machine"] == "g1"
-    assert private.placement_policy["sharing_mode"] == "private"
-    assert constrained.placement_policy["home_machine"] == "g2"
-    assert constrained.placement_policy["fallback_constraint"] == ["g3"]
+    assert base_placement(shared).to_dict() == {"mode": "group", "machines": []}
+    assert base_placement(private).to_dict() == {"mode": "machines", "machines": ["g1"]}
+    assert base_placement(constrained).to_dict() == {"mode": "machines", "machines": ["g2", "g3"]}
     group = read_json(group_path(cfg.shared_root, "exp"))
     assert set(group["group"]["worker_set"]) == {"g1", "g2", "g3"}
 
@@ -260,7 +316,8 @@ def test_current_home_and_generated_task_ids_are_frozen_for_idempotency(tmp_path
         """
 tasks:
   - placement:
-      home_machine: current
+      mode: machines
+      machines: [current]
     command: [echo, ok]
 """,
     )
@@ -270,7 +327,7 @@ tasks:
     second = batch_submit(other, manifest, group="exp", idempotency_key="same")[0]
 
     assert second.task_id == first.task_id
-    assert second.placement_policy["home_machine"] == "g1"
+    assert base_placement(second).to_dict() == {"mode": "machines", "machines": ["g1"]}
 
 
 def test_group_workers_allow_new_home_and_are_recorded_in_resolved_context(tmp_path: Path):
@@ -284,7 +341,8 @@ group:
   workers: [g2]
 tasks:
   - placement:
-      home_machine: g2
+      mode: machines
+      machines: [g2]
     command: [echo, ok]
 """,
     )
@@ -292,7 +350,7 @@ tasks:
     task = batch_submit(cfg, manifest, group="exp", idempotency_key="workers")[0]
     operation = read_json(submission_path(cfg.shared_root, task.submission_operation_id))
 
-    assert task.placement_policy["home_machine"] == "g2"
+    assert base_placement(task).to_dict() == {"mode": "machines", "machines": ["g2"]}
     assert operation["submission"]["resolved_context"]["worker_set_additions"] == {
         "g2": {"scheduling_role": "primary", "gpu_limit_gpus": None}
     }
@@ -361,80 +419,81 @@ def test_manifest_group_name_is_used_and_cli_group_overrides_it(tmp_path: Path):
     assert from_cli[0].group_name == "from-cli"
 
 
-def test_flat_task_fields_work_with_deprecation_warning(tmp_path: Path):
+@pytest.mark.parametrize(
+    ("body", "expected_field"),
+    [
+        ("defaults:\n  home_machine: g1\ntasks:\n  - command: [echo, ok]\n", r"defaults\.home_machine"),
+        (
+            "defaults:\n  placement:\n    home_machine: g1\ntasks:\n  - command: [echo, ok]\n",
+            r"defaults\.placement\.home_machine",
+        ),
+        (
+            "defaults:\n  placement:\n    sharing:\n      mode: spillover\ntasks:\n  - command: [echo, ok]\n",
+            r"defaults\.placement\.sharing",
+        ),
+        ("tasks:\n  - home_machine: g1\n    command: [echo, ok]\n", r"tasks\[0\]\.home_machine"),
+        ("tasks:\n  - sharing_mode: spillover\n    command: [echo, ok]\n", r"tasks\[0\]\.sharing_mode"),
+        ("tasks:\n  - fallback_machines: [g2]\n    command: [echo, ok]\n", r"tasks\[0\]\.fallback_machines"),
+        ("tasks:\n  - offer_after_seconds: 60\n    command: [echo, ok]\n", r"tasks\[0\]\.offer_after_seconds"),
+        (
+            "tasks:\n  - placement:\n      sharing:\n        mode: private\n    command: [echo, ok]\n",
+            r"tasks\[0\]\.placement\.sharing",
+        ),
+        (
+            "tasks:\n  - placement:\n      offer_after_seconds: 60\n    command: [echo, ok]\n",
+            r"tasks\[0\]\.placement\.offer_after_seconds",
+        ),
+    ],
+)
+def test_manifest_rejects_legacy_placement_keys_with_fork_b_guidance(
+    tmp_path: Path, body: str, expected_field: str
+) -> None:
     cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
-    _existing_group(cfg)
-    manifest = _manifest(
-        tmp_path,
-        """
-tasks:
-  - name: legacy
-    sharing_mode: spillover
-    fallback_machines: group
-    offer_after_seconds: null
-    command: [echo, ok]
-""",
-    )
-
-    with pytest.warns(FutureWarning, match="deprecated flat placement fields"):
-        task = batch_submit(cfg, manifest, group="exp")[0]
-
-    assert task.placement_policy["sharing_mode"] == "spillover"
-
-
-def test_rejects_flat_and_nested_duplicate_semantic_fields(tmp_path: Path):
-    cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
-    manifest = _manifest(
-        tmp_path,
-        """
-tasks:
-  - sharing_mode: spillover
-    placement:
-      sharing:
-        mode: spillover
-    command: [echo, ok]
-""",
-    )
-
-    with pytest.raises(ValueError, match=r"tasks\[0\] declares placement\.sharing\.mode and sharing_mode"):
+    manifest = _manifest(tmp_path, body)
+    with pytest.raises(ValueError, match=rf"{expected_field}.*Fork B\+ placement"):
         batch_submit(cfg, manifest, group="exp")
 
+    valid_manifest = _manifest(tmp_path, "tasks:\n  - command: [echo, ok]\n")
+    with pytest.raises(ValueError, match=r"home_machine override is no longer supported.*Fork B\+ placement"):
+        parse_submission_manifest(valid_manifest, home_machine="g1")
 
-def test_rejects_task_private_with_task_level_fallback_or_offer(tmp_path: Path):
+
+@pytest.mark.parametrize(
+    ("body", "group_arg", "message"),
+    [
+        (
+            "tasks:\n  - placement:\n      mode: group\n      machines: [g1]\n    command: [echo, ok]\n",
+            "exp",
+            r"tasks\[0\]\.placement\.machines is forbidden when tasks\[0\]\.placement\.mode is 'group'",
+        ),
+        (
+            "tasks:\n  - placement:\n      mode: machines\n    command: [echo, ok]\n",
+            "exp",
+            r"tasks\[0\]\.placement\.machines is required",
+        ),
+        (
+            "tasks:\n  - placement:\n      mode: machines\n      machines: []\n    command: [echo, ok]\n",
+            "exp",
+            r"tasks\[0\]\.placement\.machines is required",
+        ),
+        (
+            "tasks:\n  - placement:\n      mode: spillover\n    command: [echo, ok]\n",
+            "exp",
+            r"tasks\[0\]\.placement\.mode must be 'group' or 'machines'",
+        ),
+        (
+            "defaults:\n  placement:\n    machines: [g1]\ntasks:\n  - command: [echo, ok]\n",
+            "exp",
+            r"defaults\.placement\.mode must be 'group' or 'machines'",
+        ),
+    ],
+)
+def test_manifest_rejects_invalid_fork_b_placement_combinations(
+    tmp_path: Path, body: str, group_arg: str | None, message: str
+) -> None:
     cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
-    manifest = _manifest(
-        tmp_path,
-        """
-tasks:
-  - placement:
-      sharing:
-        mode: private
-        fallback_machines: group
-    command: [echo, ok]
-""",
-    )
-
-    with pytest.raises(ValueError, match=r"tasks\[0\] declares private sharing with fallback or offer"):
-        batch_submit(cfg, manifest, group="exp")
-
-
-def test_rejects_defaults_private_with_fallback_or_offer(tmp_path: Path):
-    cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
-    manifest = _manifest(
-        tmp_path,
-        """
-defaults:
-  placement:
-    sharing:
-      mode: private
-      fallback_machines: group
-tasks:
-  - command: [echo, ok]
-""",
-    )
-
-    with pytest.raises(ValueError, match="defaults.placement declares private sharing with fallback or offer"):
-        batch_submit(cfg, manifest, group="exp")
+    with pytest.raises(ValueError, match=message):
+        batch_submit(cfg, _manifest(tmp_path, body), group=group_arg)
 
 
 def test_failed_submission_removes_operation_owned_group(tmp_path: Path):
@@ -447,7 +506,8 @@ group:
   workers: [g2]
 tasks:
   - placement:
-      home_machine: g2
+      mode: machines
+      machines: [g2]
     command: [echo, ok]
 """,
     )
@@ -472,7 +532,8 @@ group:
   workers: [g2]
 tasks:
   - placement:
-      home_machine: g2
+      mode: machines
+      machines: [g2]
     command: [echo, ok]
 """,
     )
@@ -496,16 +557,21 @@ tasks:
     assert read_json(operation_files[0])["submission"]["state"] == "aborted"
 
 
-def test_resumable_worker_rollback_removes_primary_candidates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+def test_resumable_worker_rollback_removes_provisional_worker_and_preserves_ready_v3(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
     cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
     init_shared_root(cfg.shared_root, "g2", runtime_root=tmp_path / "g2-rt")
     create_group(cfg, "exp", workers=["g1"])
     seed = batch_submit(cfg, _manifest(tmp_path, "tasks:\n  - command: [echo, seed]\n"), group="exp")[0]
-    task_commands.share(cfg, seed.task_id)
     seed = load_task(cfg, seed.task_id)
-    reference = reference_for_generation(cfg, seed.task_id, seed.ready_generation)
-    assert reference is not None
-    candidate = candidate_path(cfg, route_key("shared", "g2"), reference.identity)
+    assert verify_ranked_bucket_membership(
+        cfg,
+        bucket_address_for_task(seed).bucket_key,
+        task_id=seed.task_id,
+        queue_rank=int(seed.queue_rank),
+        ready_gen=int(seed.ready_generation),
+    )
     original_task_locks = submission_runtime.task_locks
 
     class SimulatedCrash(BaseException):
@@ -534,15 +600,23 @@ tasks:
 
     group = read_json(group_path(cfg.shared_root, "exp"))
     operation_id = group["group"]["pending_submission_commit"]["operation_id"]
-    assert candidate.exists()
+    assert "g2" in group["group"]["worker_set"]
 
-    for _ in range(4):
-        advance_submission_cleanup_step(cfg, operation_id)
-        if "g2" not in read_json(group_path(cfg.shared_root, "exp"))["group"]["worker_set"]:
+    for _ in range(6):
+        res = advance_submission_cleanup_step(cfg, operation_id)
+        if res["state"] == "completed":
             break
 
-    assert "g2" not in read_json(group_path(cfg.shared_root, "exp"))["group"]["worker_set"]
-    assert not candidate.exists()
+    final_group = read_json(group_path(cfg.shared_root, "exp"))["group"]
+    assert "g2" not in final_group["worker_set"]
+    assert final_group["pending_submission_commit"] is None
+    assert verify_ranked_bucket_membership(
+        cfg,
+        bucket_address_for_task(seed).bucket_key,
+        task_id=seed.task_id,
+        queue_rank=int(seed.queue_rank),
+        ready_gen=int(seed.ready_generation),
+    )
 
 
 def test_committed_operation_keeps_group_pending_when_finalizer_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -555,7 +629,8 @@ group:
   workers: [g2]
 tasks:
   - placement:
-      home_machine: g2
+      mode: machines
+      machines: [g2]
     command: [echo, ok]
 """,
     )
@@ -602,7 +677,8 @@ group:
   workers: [g2]
 tasks:
   - placement:
-      home_machine: g2
+      mode: machines
+      machines: [g2]
     command: [echo, ok]
 """,
     )
@@ -644,7 +720,8 @@ def test_rejects_home_or_fallback_outside_active_planned_workers(tmp_path: Path)
         """
 tasks:
   - placement:
-      home_machine: g2
+      mode: machines
+      machines: [g2]
     command: [echo, ok]
 """,
     )
@@ -653,34 +730,33 @@ tasks:
         batch_submit(cfg, manifest, group="exp")
 
 
-def test_allows_ungrouped_private_remote_home_but_rejects_spillover(tmp_path: Path):
+def test_allows_ungrouped_remote_machine_but_rejects_group_mode(tmp_path: Path):
     cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
     init_shared_root(cfg.shared_root, "g2", runtime_root=tmp_path / "g2-rt")
-    spillover = _manifest(
+    group_mode = _manifest(
         tmp_path,
         """
 tasks:
   - placement:
-      sharing:
-        mode: spillover
+      mode: group
     command: [echo, ok]
 """,
     )
-    with pytest.raises(ValueError, match="ungrouped tasks must use private placement"):
-        batch_submit(cfg, spillover)
+    with pytest.raises(ValueError, match="requires a grouped manifest"):
+        batch_submit(cfg, group_mode)
 
-    remote_home = _manifest(
+    remote_machine = _manifest(
         tmp_path,
         """
 tasks:
   - placement:
-      home_machine: g2
+      mode: machines
+      machines: [g2]
     command: [echo, ok]
 """,
     )
-    task = batch_submit(cfg, remote_home)[0]
-    assert task.placement_policy["home_machine"] == "g2"
-    assert task.placement_policy["sharing_mode"] == "private"
+    task = batch_submit(cfg, remote_machine)[0]
+    assert base_placement(task).to_dict() == {"mode": "machines", "machines": ["g2"]}
 
 
 def test_compact_ids_resolve_manifest_keys_before_freezing_plan(tmp_path, monkeypatch):
@@ -718,7 +794,6 @@ tasks:
 
 def test_manifest_replay_finishes_interrupted_dependent_publication(tmp_path, monkeypatch):
     from qqtools.plugins.qexp.runtime.dependency_projection import projected_dependents
-    from qqtools.plugins.qexp.runtime.ready.routes import publication_state
 
     cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
     manifest = _manifest(
@@ -746,8 +821,15 @@ tasks:
     downstream, upstream = batch_submit(cfg, manifest, idempotency_key="recover")
     assert projected_dependents(cfg, upstream.task_id) == [downstream.task_id]
     assert downstream.depends_on_task_ids == [upstream.task_id]
-    reference = reference_for_generation(cfg, downstream.task_id, downstream.ready_generation)
-    assert publication_state(cfg, reference) == "committed"
+    for published in (upstream, downstream):
+        loaded = load_task(cfg, published.task_id)
+        assert verify_ranked_bucket_membership(
+            cfg,
+            bucket_address_for_task(loaded).bucket_key,
+            task_id=loaded.task_id,
+            queue_rank=int(loaded.queue_rank),
+            ready_gen=int(loaded.ready_generation),
+        )
 
 
 @pytest.mark.parametrize("invalid_state", ["cleaning", "uncommitted"])
@@ -953,7 +1035,7 @@ def test_bounded_cleanup_waits_for_other_submissions_projection(tmp_path):
 def test_keyless_manifest_replays_persisted_pre_compact_request(tmp_path, monkeypatch):
     cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
     manifest = _manifest(tmp_path, "tasks:\n  - command: [echo, hello]\n")
-    # Exact normalized request emitted by the released manifest reader.
+    # Exact normalized request emitted by the v1.4.6 manifest reader.
     old = dict(
         task_id=None,
         name=None,

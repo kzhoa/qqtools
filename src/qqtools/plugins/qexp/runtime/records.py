@@ -183,6 +183,57 @@ def _validate_ranked_scheduling(scheduling: object) -> None:
             raise ValueError("ranked task scheduling.gather.generation must be a positive integer.")
 
 
+def _validate_legacy_placement_fields(placement_policy: object, placement_runtime: object) -> None:
+    if not isinstance(placement_policy, dict) or not isinstance(placement_runtime, dict):
+        raise ValueError("legacy task record must include both placement_policy and placement_runtime.")
+    if placement_policy.get("sharing_mode") not in SHARING_MODES:
+        raise ValueError("task sharing_mode is invalid.")
+    validate_identifier(placement_policy.get("home_machine"), "placement_policy.home_machine")
+    if placement_policy["sharing_mode"] == "private" and placement_runtime.get("queue_scope") == "shared":
+        raise ValueError("private tasks cannot enter the shared queue.")
+    proof = placement_runtime.get("offer_clock_evidence")
+    if proof is not None:
+        required = {"creator_observation", "deadline_monotonic_at"}
+        observation_fields = {
+            "observation_id",
+            "provider",
+            "observed_at",
+            "monotonic_observed_at",
+            "boot_id",
+            "lower_error_seconds",
+            "upper_error_seconds",
+            "max_drift_rate",
+            "provider_margin_seconds",
+        }
+        observation = proof.get("creator_observation") if isinstance(proof, dict) else None
+        if (
+            not isinstance(proof, dict)
+            or set(proof) != required
+            or not isinstance(observation, dict)
+            or set(observation) != observation_fields
+            or not isinstance(proof["deadline_monotonic_at"], (int, float))
+        ):
+            raise ValueError("timed offer clock proof is invalid.")
+
+
+def _normalize_legacy_placement_to_ranked(
+    placement_policy: dict[str, Any],
+    *,
+    group_name: str | None,
+) -> dict[str, Any]:
+    home = validate_identifier(placement_policy.get("home_machine"), "placement_policy.home_machine")
+    if group_name is not None and placement_policy.get("sharing_mode") == "spillover":
+        fallback = placement_policy.get("fallback_constraint", "group")
+        if fallback == "group":
+            return {"mode": "group", "machines": []}
+        if isinstance(fallback, (list, tuple)):
+            machines = sorted(
+                {home, *(validate_identifier(item, "placement_policy.fallback_constraint") for item in fallback)}
+            )
+            return {"mode": "machines", "machines": machines}
+    return {"mode": "machines", "machines": [home]}
+
+
 def validate_task_record_for_project(task: "TaskRecord", *, ranked_queue: bool) -> None:
     """Enforce context-aware closed-union TaskRecord shape rules for a Project."""
     if not ranked_queue:
@@ -231,6 +282,14 @@ class TaskRecord:
     def gather_state(self) -> dict[str, Any] | None:
         return self.scheduling.get("gather") if self.scheduling is not None else None
 
+    @property
+    def gather_target(self) -> str | None:
+        gather = self.gather_state
+        if not isinstance(gather, dict):
+            return None
+        target = gather.get("target_machine")
+        return target if isinstance(target, str) and target else None
+
     def __post_init__(self) -> None:
         validate_identifier(self.task_id, "task_id")
         validate_group_name(self.group_name)
@@ -264,40 +323,17 @@ class TaskRecord:
                 "mixed-shape task record cannot combine legacy placement_policy/runtime with ranked placement/scheduling."
             )
         if has_any_ranked:
-            if not (has_ranked_placement and has_ranked_scheduling):
+            if not has_ranked_placement:
                 raise ValueError("ranked task record must include both placement and scheduling.")
             _validate_ranked_placement(self.placement, group_name=self.group_name)
-            _validate_ranked_scheduling(self.scheduling)
+            if has_ranked_scheduling:
+                _validate_ranked_scheduling(self.scheduling)
+            elif self.state.get("projection") not in TERMINAL_TASK_PHASES:
+                raise ValueError("ranked task record must include both placement and scheduling.")
         elif has_any_legacy:
             if not (has_legacy_policy and has_legacy_runtime):
                 raise ValueError("legacy task record must include both placement_policy and placement_runtime.")
-            if self.placement_policy.get("sharing_mode") not in SHARING_MODES:
-                raise ValueError("task sharing_mode is invalid.")
-            if self.placement_policy["sharing_mode"] == "private" and self.placement_runtime["queue_scope"] == "shared":
-                raise ValueError("private tasks cannot enter the shared queue.")
-            proof = self.placement_runtime.get("offer_clock_evidence")
-            if proof is not None:
-                required = {"creator_observation", "deadline_monotonic_at"}
-                observation_fields = {
-                    "observation_id",
-                    "provider",
-                    "observed_at",
-                    "monotonic_observed_at",
-                    "boot_id",
-                    "lower_error_seconds",
-                    "upper_error_seconds",
-                    "max_drift_rate",
-                    "provider_margin_seconds",
-                }
-                observation = proof.get("creator_observation") if isinstance(proof, dict) else None
-                if (
-                    not isinstance(proof, dict)
-                    or set(proof) != required
-                    or not isinstance(observation, dict)
-                    or set(observation) != observation_fields
-                    or not isinstance(proof["deadline_monotonic_at"], (int, float))
-                ):
-                    raise ValueError("timed offer clock proof is invalid.")
+            _validate_legacy_placement_fields(self.placement_policy, self.placement_runtime)
         else:
             raise ValueError(
                 "task record must provide either legacy placement_policy/runtime or ranked placement/scheduling."
@@ -316,81 +352,6 @@ class TaskRecord:
                 for key in ("clock_error_bound_seconds", "clock_provider", "clock_observation_id", "lease_expires_at")
             ):
                 raise ValueError("holder-bound claim cannot contain lease evidence.")
-
-    @classmethod
-    def new(
-        cls,
-        *,
-        task_id: str,
-        machine: str,
-        spec: TaskSpec,
-        group_name: str | None = None,
-        name: str | None = None,
-        sharing_mode: str = "private",
-        fallback_machines: str | list[str] = "group",
-        offer_after_seconds: int | None = None,
-        offer_eligible_at: str | None = None,
-        offer_clock_evidence: dict[str, Any] | None = None,
-        operation_id: str | None = None,
-        depends_on_task_ids: list[str] | None = None,
-    ) -> "TaskRecord":
-        validate_identifier(task_id, "task_id")
-        validate_identifier(machine, "machine_name")
-        validate_group_name(group_name)
-        if group_name is None and sharing_mode != "private":
-            raise ValueError("ungrouped tasks must use private placement.")
-        if sharing_mode not in SHARING_MODES:
-            raise ValueError("sharing_mode must be 'private' or 'spillover'.")
-        if offer_after_seconds is not None and sharing_mode != "spillover":
-            raise ValueError("offer_after_seconds requires spillover placement.")
-        now = utc_now()
-        immediate_share = sharing_mode == "spillover" and offer_after_seconds is None
-        if offer_after_seconds is not None:
-            if not isinstance(offer_after_seconds, int) or offer_after_seconds < 0:
-                raise ValueError("offer_after_seconds must be a non-negative integer or null.")
-            if not isinstance(offer_eligible_at, str) or offer_clock_evidence is None:
-                raise ValueError("timed offer requires a deadline and qualified clock proof.")
-        elif offer_eligible_at is not None or offer_clock_evidence is not None:
-            raise ValueError("only timed offers may contain clock proof data.")
-        return cls(
-            task_id=task_id,
-            group_name=group_name,
-            group_membership_sequence=None,
-            submission_operation_id=operation_id,
-            name=name,
-            depends_on_task_ids=sorted(depends_on_task_ids or []),
-            ready_generation=0,
-            spec=spec,
-            placement_policy={
-                "home_machine": machine,
-                "sharing_mode": sharing_mode,
-                "fallback_constraint": fallback_machines,
-                "offer_after_seconds": offer_after_seconds,
-            },
-            placement_runtime={
-                "queue_scope": "shared" if immediate_share else "home",
-                "queued_home_at": now,
-                "offer_eligible_at": offer_eligible_at,
-                "offer_clock_evidence": offer_clock_evidence,
-                "offered_at": now if immediate_share else None,
-                "offer_reason": "submit" if immediate_share else None,
-                "offered_by": machine if immediate_share else None,
-            },
-            state={"projection": "queued", "reason": None, "phase_changed_at": now},
-            control={
-                "cancellation_requested_at": None,
-                "cancellation_operation_id": None,
-                "terminate_running": False,
-                "requested_by": None,
-                "termination_acknowledged_at": None,
-                "termination_result": None,
-                "cleanup_operation_id": None,
-                "cleanup_state": None,
-            },
-            attempt_control={"next_attempt_number": 1, "current_attempt_id": None, "current_attempt_number": None},
-            claim_control={"fencing_epoch": 0, "active_claim": None},
-            meta=_meta(machine),
-        )
 
     @classmethod
     def new_ranked(
@@ -462,6 +423,8 @@ class TaskRecord:
         )
 
     def to_dict(self) -> dict[str, Any]:
+        if self.placement is None:
+            raise ValueError("TaskRecord.to_dict() requires canonical Fork B+ placement.")
         body: dict[str, Any] = {
             "task_id": self.task_id,
             "group_name": self.group_name,
@@ -471,25 +434,17 @@ class TaskRecord:
             "depends_on_task_ids": list(self.depends_on_task_ids),
             "ready_generation": self.ready_generation,
             "spec": self.spec.to_dict(),
+            "placement": self.placement,
+            "scheduling": self.scheduling,
+            "state": self.state,
+            "control": self.control,
+            "attempt_control": self.attempt_control,
+            "claim_control": self.claim_control,
         }
-        if self.is_ranked_queue:
-            body["placement"] = self.placement
-            body["scheduling"] = self.scheduling
-        else:
-            body["placement_policy"] = self.placement_policy
-            body["placement_runtime"] = self.placement_runtime
-        body.update(
-            {
-                "state": self.state,
-                "control": self.control,
-                "attempt_control": self.attempt_control,
-                "claim_control": self.claim_control,
-            }
-        )
         return {"meta": self.meta, "task": body}
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "TaskRecord":
+    def from_dict(cls, data: dict[str, Any], *, allow_legacy_non_terminal: bool = False) -> "TaskRecord":
         if not isinstance(data, dict) or set(data) != {"meta", "task"}:
             raise ValueError("task document must contain exact top-level keys {'meta', 'task'}.")
         task = data["task"]
@@ -512,11 +467,30 @@ class TaskRecord:
         legacy_keys = {"placement_policy", "placement_runtime"}
         ranked_keys = {"placement", "scheduling"}
         extra_keys = set(task) - common_keys
+        state_doc = task.get("state")
+        projection = state_doc.get("projection") if isinstance(state_doc, dict) else None
         if extra_keys == legacy_keys:
-            placement_policy = task["placement_policy"]
-            placement_runtime = task["placement_runtime"]
-            placement = None
-            scheduling = None
+            if projection in TERMINAL_TASK_PHASES:
+                _validate_legacy_placement_fields(task["placement_policy"], task["placement_runtime"])
+                placement_policy = None
+                placement_runtime = None
+                placement = _normalize_legacy_placement_to_ranked(
+                    task["placement_policy"],
+                    group_name=task.get("group_name"),
+                )
+                scheduling = None
+            elif allow_legacy_non_terminal:
+                # QQTOOLS-COMPAT-0037: Activation-only decode of live cursor_v1 Tasks during L1 upgrade.
+                _validate_legacy_placement_fields(task["placement_policy"], task["placement_runtime"])
+                placement_policy = task["placement_policy"]
+                placement_runtime = task["placement_runtime"]
+                placement = None
+                scheduling = None
+            else:
+                raise ValueError(
+                    f"Non-terminal legacy cursor_v1 TaskRecord {task.get('task_id')!r} is rejected; "
+                    "activate ranked-queue-v1 before reading/writing live Tasks."
+                )
         elif extra_keys == ranked_keys:
             placement_policy = None
             placement_runtime = None

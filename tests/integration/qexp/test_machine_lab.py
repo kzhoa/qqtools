@@ -8,7 +8,6 @@ import pytest
 
 from qqtools.plugins.qexp import init_shared_root, submit
 from qqtools.plugins.qexp.commands.group import change_worker, create_group
-from qqtools.plugins.qexp.commands.task import offer
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
 from qqtools.plugins.qexp.runtime.tasks import load_task
 from tests.helpers.qexp.architecture import SingleHostMachineLab
@@ -75,8 +74,7 @@ def test_machine_lab_two_participants_produce_one_real_task_claim(tmp_path: Path
     cfg = init_shared_root(lab.shared_root, "gpu-1", runtime_root=tmp_path / "bootstrap-runtime")
     create_group(cfg, "workers")
     change_worker(cfg, "workers", "gpu-2", "add")
-    task = submit(cfg, ["echo", "claim"], group="workers", sharing_mode="spillover")
-    offer(cfg, task.task_id)
+    task = submit(cfg, ["echo", "claim"], group="workers")
     first = lab.start("first")
     second = lab.start("second")
 
@@ -130,8 +128,7 @@ def test_machine_lab_cancel_and_launch_gate_have_one_lock_order(tmp_path: Path) 
     cfg = init_shared_root(lab.shared_root, "gpu-1", runtime_root=tmp_path / "bootstrap-runtime")
     create_group(cfg, "workers")
     change_worker(cfg, "workers", "gpu-2", "add")
-    task = submit(cfg, ["echo", "race"], group="workers", sharing_mode="spillover")
-    offer(cfg, task.task_id)
+    task = submit(cfg, ["echo", "race"], group="workers")
     first = lab.start("first")
     second = lab.start("second")
     try:
@@ -168,8 +165,7 @@ def test_machine_lab_rejects_a_stale_fencing_token_after_a_successor_claim(tmp_p
     cfg = init_shared_root(lab.shared_root, "gpu-1", runtime_root=tmp_path / "bootstrap-runtime")
     create_group(cfg, "workers")
     change_worker(cfg, "workers", "gpu-2", "add")
-    task = submit(cfg, ["echo", "fencing"], group="workers", sharing_mode="spillover")
-    offer(cfg, task.task_id)
+    task = submit(cfg, ["echo", "fencing"], group="workers")
     first = lab.start("first")
     second = lab.start("second")
     try:

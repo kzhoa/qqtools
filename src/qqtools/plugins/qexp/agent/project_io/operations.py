@@ -206,13 +206,6 @@ def _spec_map() -> dict[str, OperationSpec]:
             replay_reconciler=_dispatch(scheduler_ops, "reconcile_fenced_claim"),
         ),
         OperationSpec(
-            "scheduler_cursor_commit",
-            _dispatch(scheduler_ops, "_scheduler_cursor_commit"),
-            mutating=True,
-            retryable_error_reason="project_io_scheduler_cursor_commit_failed",
-            outcome_unknown_reason="project_io_scheduler_cursor_commit_failed",
-        ),
-        OperationSpec(
             "scheduler_launch_authorize",
             _dispatch(scheduler_ops, "_scheduler_launch_authorize"),
             mutating=True,
@@ -224,10 +217,11 @@ def _spec_map() -> dict[str, OperationSpec]:
             mutating=True,
             retryable_error_reason="project_io_scheduler_reservation_reconcile_failed",
         ),
+        # QQTOOLS-COMPAT-0037: Bounded L1 worker-side no-op for v1.4.6 scheduler_due_offer requests.
         OperationSpec(
             "scheduler_due_offer",
-            _dispatch(scheduler_ops, "_run_scheduler_work"),
-            mutating=True,
+            _dispatch(scheduler_ops, "_scheduler_due_offer_noop"),
+            mutating=False,
             retryable_error_reason="project_io_scheduler_due_offer_failed",
         ),
         OperationSpec(

@@ -11,8 +11,6 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from ..config_types import RootConfig
-from ..runtime.availability.offer_deadlines import advance_deadline_index_rebuild_step
-from ..runtime.availability.transitions import reconcile_availability_operations
 from ..runtime.dependency_projection import advance_rebuild, inspect_projection
 from ..runtime.directory_capture import read_directory_entry
 from ..runtime.group_control_step import GroupSettlementPending
@@ -31,12 +29,10 @@ from .project_format import project_id
 PHASES = (
     "submission",
     "cleanup",
-    "availability",
     "group_cancel",
-    "deadline_index",
     "orphan_recovery",
-    "ready_index",
-    "group_ready_members",
+    "rank_authority",
+    "ready_v3",
     "task_observation",
     "submission_control",
     "final_verification",
@@ -59,12 +55,10 @@ PHASE_OPERATION_RESERVATIONS = {
     "descriptor_initialization": 24,
     "submission": 24,
     "cleanup": 96,
-    "availability": 80,
     "group_cancel": 112,
-    "deadline_index": 112,
     "orphan_recovery": 128,
-    "ready_index": 176,
-    "group_ready_members": 176,
+    "rank_authority": 112,
+    "ready_v3": 176,
     "task_observation": 112,
     "submission_control": 112,
     "final_verification": 176,
@@ -488,10 +482,13 @@ def _new_descriptor(cfg: RootConfig) -> dict[str, Any]:
     identity = _expected_identity(cfg, generation)
     now = utc_now()
     source_revision = _read_source_revision(cfg)
+    prior_degraded_reasons: list[str] = []
     try:
-        from ..runtime.ready import read_ready_index_status
+        from .ready_v3 import read_ready_v3_state
 
-        prior_degraded_reasons = list(read_ready_index_status(cfg).get("degraded_reasons", []))
+        rv3_state = read_ready_v3_state(cfg)
+        if isinstance(rv3_state, dict) and isinstance(rv3_state.get("degraded_reason"), str):
+            prior_degraded_reasons.append(rv3_state["degraded_reason"])
     except (AttributeError, FileNotFoundError, KeyError, OSError, RuntimeError, TypeError, ValueError):
         prior_degraded_reasons = []
     return {
@@ -543,7 +540,7 @@ def _advance_operation_phase(
     dict[str, str] | None,
     dict[str, Any] | None,
 ]:
-    kind = {"cleanup": "cleanup", "availability": "availability", "group_cancel": "group_control"}[phase]
+    kind = {"cleanup": "cleanup", "group_cancel": "group_control"}[phase]
     phase_cursor = dict(record["cursor"])
     before = phase_cursor.get("operation_cursor")
     if type(before) is not dict or before.get("kind") != kind:
@@ -654,124 +651,96 @@ def _advance_operation_phase(
             and after["cycle"] > before["cycle"]
         )
         return phase_cursor, phase_done, repaired, blocked, None, None
-    elif phase == "availability":
-        results = reconcile_availability_operations(cfg, limit=1, cursor=operation_cursor)
-        for result in results:
-            operation_id = result.get("operation_id")
-            if not isinstance(operation_id, str):
-                continue
-            if result.get("state") == "blocked":
-                blocked.append(operation_id)
-                return (
-                    record["cursor"],
-                    False,
-                    repaired,
-                    blocked,
-                    {
-                        "code": "availability_operation_incomplete",
-                        "phase": phase,
-                        "type": "Intervention",
-                    },
-                    None,
-                )
-            repaired.append(operation_id)
-    else:
-        from ..runtime.operation_store import iter_active_operation_paths
-        from .group_cancellation import advance_indexed_cancel
 
-        pending_id = phase_cursor.get("pending_operation_id")
-        if isinstance(pending_id, str):
-            path = locate_operation_path(cfg, "group_control", pending_id)
-            if not path.exists():
-                outcome = {"state": "intervention", "reason": "group_cancel_operation_missing"}
-            else:
-                operation = read_json_limited(
-                    path,
-                    max_bytes=_MAX_SOURCE_RECORD_BYTES,
-                    record_type="maintenance_group_cancel",
-                )
-                control = operation.get("group_control", {})
-                key = dict(kind="group_cancel", target_id=pending_id, work_generation=pending_id)
-                registered = read_work(cfg, **key) if control.get("state") == "blocked" else None
-                work_state = registered["state"] if registered else None
-                if control.get("state") != "blocked" or work_state in {"running", "pending"}:
-                    control = advance_indexed_cancel(cfg, path, reservation_runtime_root=reservation_runtime_root)
-                    registered = read_work(cfg, **key) if control and control.get("state") != "completed" else None
-                    work_state = registered["state"] if registered else None
-                if control is None or control.get("state") == "completed":
-                    outcome = {"state": "completed"}
-                elif control.get("state") == "blocked" and work_state not in {"running", "pending"}:
-                    outcome = {
-                        "state": "intervention",
-                        "reason": control.get("blocked_reason") or "group_cancel_blocked",
-                    }
-                else:
-                    outcome = {
-                        "state": work_state or "intervention",
-                        "reason": control.get("blocked_reason"),
-                    }
-            if outcome.get("state") == "intervention":
-                blocked.append(pending_id)
-                return (
-                    phase_cursor,
-                    False,
-                    repaired,
-                    blocked,
-                    {
-                        "code": str(outcome.get("reason") or "group_cancel_operation_incomplete"),
-                        "phase": phase,
-                        "type": "Intervention",
-                    },
-                    None,
-                )
-            if outcome.get("state") == "completed":
-                repaired.append(pending_id)
-                phase_cursor.pop("pending_operation_id", None)
-                phase_cursor.pop("group_cancel_child", None)
-            else:
-                phase_result = {"state": "waiting"} if outcome.get("state") == "waiting" else None
-            return phase_cursor, False, repaired, blocked, None, phase_result
+    from ..runtime.operation_store import iter_active_operation_paths
+    from .group_cancellation import advance_indexed_cancel
 
-        operation_path = next(
-            iter(
-                iter_active_operation_paths(
-                    cfg,
-                    "group_control",
-                    limit=1,
-                    cursor=operation_cursor,
-                )
-            ),
-            None,
-        )
-        if operation_path is not None:
+    pending_id = phase_cursor.get("pending_operation_id")
+    if isinstance(pending_id, str):
+        path = locate_operation_path(cfg, "group_control", pending_id)
+        if not path.exists():
+            outcome = {"state": "intervention", "reason": "group_cancel_operation_missing"}
+        else:
             operation = read_json_limited(
-                operation_path,
+                path,
                 max_bytes=_MAX_SOURCE_RECORD_BYTES,
                 record_type="maintenance_group_cancel",
             )
             control = operation.get("group_control", {})
-            if (
-                control.get("operation_type") == "cancel"
-                and control.get("state") in {"preparing", "converging", "waiting_ack", "blocked"}
-                and isinstance(control.get("operation_id"), str)
-            ):
-                phase_cursor["pending_operation_id"] = control["operation_id"]
-        after = operation_cursor
-        phase_cursor["operation_cursor"] = after
-        phase_done = (
-            operation_path is None
-            and type(before.get("cycle")) is int
-            and type(after.get("cycle")) is int
-            and after["cycle"] > before["cycle"]
-        )
-        return phase_cursor, phase_done, repaired, blocked, None, None
+            key = dict(kind="group_cancel", target_id=pending_id, work_generation=pending_id)
+            registered = read_work(cfg, **key) if control.get("state") == "blocked" else None
+            work_state = registered["state"] if registered else None
+            if control.get("state") != "blocked" or work_state in {"running", "pending"}:
+                control = advance_indexed_cancel(cfg, path, reservation_runtime_root=reservation_runtime_root)
+                registered = read_work(cfg, **key) if control and control.get("state") != "completed" else None
+                work_state = registered["state"] if registered else None
+            if control is None or control.get("state") == "completed":
+                outcome = {"state": "completed"}
+            elif control.get("state") == "blocked" and work_state not in {"running", "pending"}:
+                outcome = {
+                    "state": "intervention",
+                    "reason": control.get("blocked_reason") or "group_cancel_blocked",
+                }
+            else:
+                outcome = {
+                    "state": work_state or "intervention",
+                    "reason": control.get("blocked_reason"),
+                }
+        if outcome.get("state") == "intervention":
+            blocked.append(pending_id)
+            return (
+                phase_cursor,
+                False,
+                repaired,
+                blocked,
+                {
+                    "code": str(outcome.get("reason") or "group_cancel_operation_incomplete"),
+                    "phase": phase,
+                    "type": "Intervention",
+                },
+                None,
+            )
+        if outcome.get("state") == "completed":
+            repaired.append(pending_id)
+            phase_cursor.pop("pending_operation_id", None)
+            phase_cursor.pop("group_cancel_child", None)
+        else:
+            phase_result = {"state": "waiting"} if outcome.get("state") == "waiting" else None
+        return phase_cursor, False, repaired, blocked, None, phase_result
 
+    operation_path = next(
+        iter(
+            iter_active_operation_paths(
+                cfg,
+                "group_control",
+                limit=1,
+                cursor=operation_cursor,
+            )
+        ),
+        None,
+    )
+    if operation_path is not None:
+        operation = read_json_limited(
+            operation_path,
+            max_bytes=_MAX_SOURCE_RECORD_BYTES,
+            record_type="maintenance_group_cancel",
+        )
+        control = operation.get("group_control", {})
+        if (
+            control.get("operation_type") == "cancel"
+            and control.get("state") in {"preparing", "converging", "waiting_ack", "blocked"}
+            and isinstance(control.get("operation_id"), str)
+        ):
+            phase_cursor["pending_operation_id"] = control["operation_id"]
     after = operation_cursor
     phase_cursor["operation_cursor"] = after
     phase_done = (
-        type(before.get("cycle")) is int and type(after.get("cycle")) is int and after["cycle"] > before["cycle"]
+        operation_path is None
+        and type(before.get("cycle")) is int
+        and type(after.get("cycle")) is int
+        and after["cycle"] > before["cycle"]
     )
-    return phase_cursor, phase_done, repaired, blocked, None, phase_result
+    return phase_cursor, phase_done, repaired, blocked, None, None
 
 
 def _advance_submission_phase(
@@ -884,50 +853,20 @@ def _advance_orphan_phase(
     )
 
 
-def _advance_ready_phase(cfg: RootConfig, record: dict[str, Any]) -> maintenance_steps.ReadyIndexStepResult:
+def _advance_rank_authority_phase(cfg: RootConfig, record: dict[str, Any]) -> maintenance_steps.RankAuthorityStepResult:
+    return maintenance_steps.advance_rank_authority_step(cfg, cursor=record["cursor"])
+
+
+def _advance_ready_v3_phase(cfg: RootConfig, record: dict[str, Any]) -> maintenance_steps.ReadyV3StepResult:
     try:
-        return maintenance_steps.advance_ready_index_step(
+        return maintenance_steps.advance_ready_v3_step(
             cfg,
             cursor=record["cursor"],
             prior_degraded_reasons=record["prior_degraded_reasons"],
         )
-    except maintenance_steps.ReadyIndexStepError as exc:
+    except maintenance_steps.ReadyV3StepError as exc:
         record["prior_degraded_reasons"] = list(exc.prior_degraded_reasons)
         raise exc.cause
-
-
-def _advance_group_members_phase(
-    cfg: RootConfig, descriptor: dict[str, Any]
-) -> maintenance_steps.GroupReadyMembersStepResult:
-    identity = descriptor.get("build_identity")
-    if isinstance(identity, dict) and identity.get("kind") == "group_ready_members" and identity.get("audit_id"):
-        from .ready.group_members import read_group_ready_members_state
-
-        try:
-            projection = read_group_ready_members_state(cfg)
-        except (OSError, RuntimeError, ValueError, KeyError, TypeError):
-            pass  # Let the normal repair path diagnose unavailable evidence.
-        else:
-            audit = projection.get("audit")
-            # An interleaved check can finish the exact audit this descriptor started.
-            if (
-                projection["state"] == "active"
-                and projection["projection_id"] == identity.get("projection_id")
-                and isinstance(audit, dict)
-                and audit.get("projection_id") == projection["projection_id"]
-                and audit.get("audit_id") == identity["audit_id"]
-                and audit.get("state") == "completed"
-                and audit.get("phase") == "completed"
-            ):
-                return maintenance_steps.GroupReadyMembersStepResult(
-                    cursor={},
-                    completed=True,
-                    repaired=(),
-                    blocked=(),
-                    failure=None,
-                    build_identity=dict(identity),
-                )
-    return maintenance_steps.advance_group_ready_members_step(cfg, cursor=descriptor["cursor"])
 
 
 def _advance_observation_phase(cfg: RootConfig, record: dict[str, Any]) -> maintenance_steps.TaskObservationStepResult:
@@ -981,24 +920,11 @@ def _advance_phase(
     if phase == "submission":
         cursor, done, repaired, blocked, failure = _advance_submission_phase(cfg, record)
         return _full_audit_step_result(cursor, done, repaired, blocked, failure, None)
-    if phase in {"cleanup", "availability", "group_cancel"}:
+    if phase in {"cleanup", "group_cancel"}:
         cursor, done, repaired, blocked, failure, phase_result = _advance_operation_phase(
             cfg, record, phase, reservation_runtime_root=reservation_runtime_root
         )
         return _full_audit_step_result(cursor, done, repaired, blocked, failure, phase_result)
-    if phase == "deadline_index":
-        outcome = advance_deadline_index_rebuild_step(cfg, cursor=record["cursor"] or None)
-        repaired = []
-        if outcome.get("rebuilt"):
-            repaired.append(f"offer_deadline_indexes:{outcome['rebuilt']}")
-        phase_result = (
-            {"state": "waiting", "reason": "deadline_index_task_lock_busy"}
-            if outcome.get("state") == "waiting"
-            else None
-        )
-        return _full_audit_step_result(
-            outcome["cursor"], outcome.get("state") == "completed", repaired, [], None, phase_result
-        )
     if phase == "orphan_recovery":
         result = _advance_orphan_phase(cfg, record, reservation_runtime_root)
         return _full_audit_step_result(
@@ -1010,19 +936,29 @@ def _advance_phase(
             None,
             result.meaningful_progress,
         )
-    if phase == "ready_index":
-        result = _advance_ready_phase(cfg, record)
-        record["prior_degraded_reasons"] = list(result.prior_degraded_reasons)
-        if result.build_identity is not None:
-            record["build_identity"] = dict(result.build_identity)
+    if phase == "rank_authority":
+        result = _advance_rank_authority_phase(cfg, record)
         return _full_audit_step_result(
-            result.cursor, result.completed, result.repaired, result.blocked, result.failure, None
+            result.cursor,
+            result.completed,
+            result.repaired,
+            result.blocked,
+            result.failure,
+            None,
+            result.meaningful_progress,
         )
-    if phase == "group_ready_members":
-        result = _advance_group_members_phase(cfg, record)
+    if phase == "ready_v3":
+        result = _advance_ready_v3_phase(cfg, record)
+        record["prior_degraded_reasons"] = list(result.prior_degraded_reasons)
         record["build_identity"] = None if result.build_identity is None else dict(result.build_identity)
         return _full_audit_step_result(
-            result.cursor, result.completed, result.repaired, result.blocked, result.failure, None
+            result.cursor,
+            result.completed,
+            result.repaired,
+            result.blocked,
+            result.failure,
+            None,
+            result.meaningful_progress,
         )
     if phase == "task_observation":
         result = _advance_observation_phase(cfg, record)
@@ -1083,24 +1019,27 @@ def _public_progress(
     phase = record.get("phase") if record is not None else PHASES[0]
     phase_index = PHASES.index(phase) if phase in PHASES else 0
     deferred = [] if record is not None and record.get("state") == "completed" else list(PHASES[phase_index:])[:12]
-    ready_status: dict[str, Any] = {}
-    members_status: dict[str, Any] = {}
+    ready_v3_status: dict[str, Any] = {}
+    rank_authority_status: dict[str, Any] = {}
     prior_reasons = list(record.get("prior_degraded_reasons", [])) if record is not None else []
     try:
-        from ..runtime.ready import read_ready_index_status
+        from .ready_v3 import read_ready_v3_state
 
-        ready_status = read_ready_index_status(cfg)
-        if record is None:
-            prior_reasons = list(ready_status.get("degraded_reasons", []))
+        rv3 = read_ready_v3_state(cfg)
+        ready_v3_status = dict(rv3) if isinstance(rv3, dict) else {"state": "missing"}
+        if record is None and isinstance(ready_v3_status.get("degraded_reason"), str):
+            prior_reasons = [ready_v3_status["degraded_reason"]]
     except (AttributeError, FileNotFoundError, KeyError, OSError, RuntimeError, TypeError, ValueError):
-        ready_status = {"state": "unavailable"}
+        ready_v3_status = {"state": "unavailable"}
     try:
-        from ..runtime.ready.group_members import group_ready_members_state, read_group_ready_members_state
+        from .rank_authority import rank_authority_path, read_rank_authority
 
-        members_status = read_group_ready_members_state(cfg)
-        members_status.setdefault("state", group_ready_members_state(cfg))
-    except (AttributeError, FileNotFoundError, KeyError, OSError, RuntimeError, TypeError, ValueError):
-        members_status = {"state": "unavailable"}
+        if not rank_authority_path(cfg.shared_root).exists():
+            rank_authority_status = {"state": "missing"}
+        else:
+            rank_authority_status = {"state": "active", **read_rank_authority(cfg)}
+    except (AttributeError, FileNotFoundError, KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
+        rank_authority_status = {"state": "unavailable", "detail": str(exc)}
     if observations is None:
         try:
             observations = inspect_observation(cfg)
@@ -1151,12 +1090,8 @@ def _public_progress(
         "meaningful_progress_at": None if record is None else record["meaningful_progress_at"],
         "failure": None if record is None else record["failure"],
         "intervention": intervention,
-        "ready_index": {
-            "state": ready_status.get("state"),
-            "build": ready_status.get("build") or {},
-            "degraded_reasons": ready_status.get("degraded_reasons", []),
-        },
-        "group_ready_members": members_status,
+        "ready_v3": ready_v3_status,
+        "rank_authority": rank_authority_status,
         "prior_degraded_reasons": prior_reasons,
         "task_observation": observations,
         "submission_control": submission_control,
@@ -1275,7 +1210,7 @@ def advance_full_audit(
                             phase_lock = None
                             phase_lock_entered = False
                             try:
-                                if record["phase"] in {"group_ready_members", "final_verification"}:
+                                if record["phase"] == "final_verification":
                                     phase_lock = schema_lock(cfg.shared_root, blocking=False)
                                     has_schema_lock = phase_lock.__enter__()
                                     phase_lock_entered = True

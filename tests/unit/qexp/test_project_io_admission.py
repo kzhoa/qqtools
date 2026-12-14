@@ -57,72 +57,6 @@ def test_capture_and_upgrade_prerequisites_do_not_starve_periodic_metadata():
     assert executed == expected * 2
 
 
-def test_deadline_scans_cannot_fill_every_executor_slot():
-    admission = ProjectIOAdmission()
-    owners = [_intent(f"project-{index}").owner for index in range(4)]
-    scans = [ServiceIntent(owner, "background", "scheduler_due_offer", ()) for owner in owners]
-    executed = []
-
-    admission.begin(owners, blocked=(), free_slots=4)
-    _offer_all(admission, scans, executed)
-    admission.finish()
-
-    assert len(executed) == 1
-    assert executed[0] in scans
-
-
-def test_deadline_scan_yields_owner_slot_to_finite_primary_work():
-    admission = ProjectIOAdmission()
-    owners = [_intent(f"project-{index}").owner for index in range(4)]
-    scans = [ServiceIntent(owner, "background", "scheduler_due_offer", ()) for owner in owners]
-    primary = [
-        ServiceIntent(owner, "primary", "scheduler_claim", ("epoch", f"attempt-{index}"), "gpu_primary")
-        for index, owner in enumerate(owners)
-    ]
-    executed = []
-
-    admission.begin(owners, blocked=(), free_slots=4)
-    _offer_all(admission, [*scans, *primary], executed)
-    admission.finish()
-
-    assert executed == primary
-
-
-def test_deadline_scan_yields_owner_slot_to_noncritical_primary_work():
-    admission = ProjectIOAdmission()
-    owner = _intent("project").owner
-    scan = ServiceIntent(owner, "background", "scheduler_due_offer", ())
-    quiescence = ServiceIntent(owner, "primary", "scheduler_quiescence_probe", ())
-    executed = []
-
-    admission.begin([owner], blocked=(), free_slots=1)
-    _offer_all(admission, [scan, quiescence], executed)
-    admission.finish()
-
-    assert executed == [quiescence]
-
-
-def test_yielding_deadline_scan_cannot_pin_other_background_work():
-    admission = ProjectIOAdmission()
-    owner = _intent("project").owner
-    authority = ServiceIntent(owner, "authority", "authority_terminal_observe", ())
-    scan = ServiceIntent(owner, "background", "scheduler_due_offer", ())
-    maintenance = ServiceIntent(owner, "background", "maintenance_descriptor_advance", ())
-    executed = []
-
-    for _ in range(12):
-        admission.begin([owner], blocked=(), free_slots=1)
-        _offer_all(admission, [scan, maintenance, authority], executed)
-        admission.finish()
-
-    assert maintenance in executed
-    assert scan not in executed
-    admission.begin([owner], blocked=(), free_slots=1)
-    _offer_all(admission, [scan], executed)
-    admission.finish()
-    assert executed[-1] == scan
-
-
 def test_progress_publish_continuation_runs_once_before_ordinary_background_rotation():
     admission = ProjectIOAdmission()
     owner = _intent("a").owner
@@ -148,20 +82,19 @@ def test_progress_publish_continuation_runs_once_before_ordinary_background_rota
     assert executed == [observe, publish, ordinary, observe]
 
 
-def test_cursor_commit_then_finite_quiescence_and_discovery_precede_borrow_refresh():
+def test_finite_quiescence_and_discovery_precede_borrow_refresh():
     admission = ProjectIOAdmission()
     owner = _intent("a").owner
     primary = ServiceIntent(owner, "primary", "scheduler_observe", (), "gpu_primary")
     quiescence = ServiceIntent(owner, "primary", "scheduler_quiescence_probe", ())
     borrow = ServiceIntent(owner, "primary", "scheduler_observe", (), "gpu_borrow")
-    periodic = ServiceIntent(owner, "primary", "scheduler_cursor_commit", (), "gpu_primary")
-    intents = [periodic, borrow, quiescence, primary]
+    intents = [borrow, quiescence, primary]
     executed = []
     for _ in range(len(intents) * 2):
         admission.begin([owner], blocked=(), free_slots=1)
         _offer_all(admission, intents, executed)
         admission.finish()
-    assert executed == [periodic, quiescence, primary, borrow] * 2
+    assert executed == [quiescence, primary, borrow] * 2
 
 
 def test_due_authority_override_preserves_ordinary_family_rotation():

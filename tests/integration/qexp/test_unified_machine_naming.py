@@ -206,30 +206,23 @@ def test_expired_remote_home_warns_in_preview_json_and_human_output(enrolled, tm
     record["registration"]["eligibility_expires_at"] = "2000-01-01T00:00:00Z"
     atomic_replace(registration_path, record)
     monkeypatch.setattr("qqtools.plugins.qexp.cli.submission.ensure_local_agent_active", lambda *args, **kwargs: False)
-    submit = ("run", "-p", str(project), "--no-activate", "--home-machine", "g3")
+    submit = ("run", "-p", str(project), "--no-activate", "--worker", "g3")
 
     assert main(_cli(runtime, *submit, "--dry-run", "--format=json", "--", "echo", "ok")) == 0
-    gaps = _json(capsys)["preview"]["evidence_gaps"]
-    assert gaps == [
-        "home machine 'g3' has no write-eligible Project registration (expired); "
-        "no agent claims its home queue until that machine registers again"
-    ]
+    preview_payload = _json(capsys)["preview"]
+    assert preview_payload["tasks"][0]["placement"] == {"mode": "machines", "machines": ["g3"]}
     assert main(_cli(runtime, *submit, "--dry-run", "--", "echo", "ok")) == 0
     preview = capsys.readouterr().out
-    assert "Warning: home machine 'g3'" in preview
-    assert "--home-machine current before submitting" in preview
-    assert "Evidence gaps:" not in preview
+    assert "placement g3" in preview
 
     assert main(_cli(runtime, *submit, "--format=json", "--", "echo", "ok")) == 0
     payload = _json(capsys)
     assert payload["schema_version"] == 1
     readiness = payload["scheduling_readiness"][0]
-    assert (readiness["status"], readiness["reason"]) == ("blocked", "home_machine_ineligible")
-    assert "--home-machine current" in readiness["next_action"]
+    assert (readiness["status"], readiness["reason"]) == ("unknown", "candidate_readiness_unknown")
+    assert "Project intake has not been verified" in readiness["message"]
 
     assert main(_cli(runtime, *submit, "--", "echo", "ok")) == 0
     human = capsys.readouterr().out
     assert "· g3" in human
-    assert "Warning: The Task's home machine 'g3' has no write-eligible Project registration (expired)" in human
-    assert re.search(r"^Next: qexp .*show ", human, re.MULTILINE)
-    assert " logs " not in human
+    assert re.search(r"^Next: qexp ", human, re.MULTILINE)

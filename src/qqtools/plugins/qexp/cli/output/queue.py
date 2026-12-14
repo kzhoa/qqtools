@@ -20,7 +20,7 @@ from .primitives import (
     _required_sequence,
     _sanitize,
 )
-from .style import CYAN, GREEN, YELLOW, style_bold, style_dim, style_error, style_text, style_warning
+from .style import CYAN, GREEN, YELLOW, style_bold, style_dim, style_text, style_warning
 
 _DIM_MAGENTA = "\x1b[2;35m"
 
@@ -117,14 +117,10 @@ def validate_queue(payload: Any) -> None:
         raise ValueError("queue.observed_at must be a string")
     _required_mapping(data, "filters", "queue")
     completeness = data.get("completeness")
-    if completeness not in {"complete", "partial", "unsupported"}:
-        raise ValueError(f"queue.completeness must be complete, partial, or unsupported; got {completeness!r}")
+    if completeness not in {"complete", "partial"}:
+        raise ValueError(f"queue.completeness must be complete or partial; got {completeness!r}")
     _required_mapping(data, "observation_budget", "queue")
-    if completeness == "unsupported":
-        if data.get("summary") is not None:
-            raise ValueError("queue.summary must be null when completeness is 'unsupported'")
-    else:
-        _required_mapping(data, "summary", "queue")
+    _required_mapping(data, "summary", "queue")
     _required_sequence(data, "machines", "queue")
     _required_sequence(data, "shared_pools", "queue")
     _required_sequence(data, "dependency_waiting", "queue")
@@ -132,12 +128,36 @@ def validate_queue(payload: Any) -> None:
     _required_sequence(data, "next_actions", "queue")
 
 
+def _placement_tag(placement: object) -> str:
+    if isinstance(placement, Mapping):
+        mode = placement.get("mode")
+        if mode == "group":
+            return "group"
+        if mode == "machines":
+            machines = placement.get("machines")
+            if isinstance(machines, Sequence) and not isinstance(machines, (str, bytes, bytearray)) and machines:
+                return ",".join(_sanitize(item) for item in machines)
+    return ""
+
+
+def _candidate_meta_label(cand: Mapping[str, Any], *, sep: str, include_placement: bool = True) -> str:
+    parts: list[str] = []
+    rank = cand.get("queue_rank")
+    if type(rank) is int:
+        parts.append(f"#{rank}")
+    if include_placement:
+        ptag = _placement_tag(cand.get("placement"))
+        if ptag:
+            parts.append(ptag)
+    return sep.join(parts)
+
+
 def _can_use_approach_a(
     payload: Mapping[str, Any],
     *,
     details: bool,
 ) -> bool:
-    """Return whether guarded Approach A shared-track collapse is strictly safe (§5.1)."""
+    """Return whether guarded Approach A shared-track collapse preserves rank order safely."""
     if details:
         return False
     filters = payload.get("filters") or {}
@@ -148,6 +168,7 @@ def _can_use_approach_a(
         return False
     machines = payload.get("machines") or []
     machine_map = {m["machine_name"]: m for m in machines if isinstance(m, Mapping) and m.get("machine_name")}
+    all_collapsed_ids = {str(t["task_id"]) for pool in shared_pools for t in (pool.get("tasks") or ())}
     for pool in shared_pools:
         eligible = list(pool.get("eligible_machines") or ())
         if len(eligible) <= 1:
@@ -158,22 +179,27 @@ def _can_use_approach_a(
         if not pool_task_ids:
             return False
         pool_task_set = set(pool_task_ids)
-        reference_sig: list[tuple[str, str, str]] | None = None
+        reference_sig: list[tuple[str, str, str, bool]] | None = None
         for name in eligible:
             m = machine_map[name]
             if m.get("freshness") != "fresh" or m.get("resource_freshness") != "fresh":
                 return False
-            shared_cands = [
-                c
-                for c in m.get("waiting_candidates") or ()
-                if c.get("lane") == "gpu" and c.get("task_id") in pool_task_set
-            ]
-            # Check identical order, identical admission_role, and no differing machine-specific obstruction.
+            gpu_cands = [c for c in m.get("waiting_candidates") or () if c.get("lane") == "gpu"]
+            # Collapsing shared tasks to the bottom is only rank-faithful when no uncollapsed
+            # machine-pinned GPU task sits AFTER a collapsed shared task on that machine.
+            seen_collapsed = False
+            for c in gpu_cands:
+                if str(c.get("task_id")) in all_collapsed_ids:
+                    seen_collapsed = True
+                elif seen_collapsed:
+                    return False
+            shared_cands = [c for c in gpu_cands if c.get("task_id") in pool_task_set]
             sig = [
                 (
                     str(c.get("task_id")),
                     str(c.get("admission_role") or ""),
                     str(c.get("reason") or ""),
+                    bool(c.get("paused")),
                 )
                 for c in shared_cands
             ]
@@ -196,81 +222,67 @@ def _human_reason(
     reason = str(cand.get("reason") or "unresolved")
     req = int(cand.get("requested_gpus") or 0)
     unres = len(machine.get("unreserved_gpu_ids") or ())
-    scope = str(cand.get("queue_scope") or "home")
     machine_name = _sanitize(machine.get("machine_name"), empty="machine")
     sep = " - " if ascii_mode else " · "
 
+    if cand.get("paused") is True or reason == "task_paused":
+        return "paused" if compact else "task paused"
     if reason == "first_observed_candidate":
-        base = "ready" if compact else f"ready{sep}first observed candidate"
-    elif reason == "queued":
-        base = "queued"
-    elif reason == "hol_waiting_gpus":
+        return "ready" if compact else f"ready{sep}first observed candidate"
+    if reason == "queued":
+        return "queued"
+    if reason in {"waiting_gpus", "hol_waiting_gpus"}:
         if compact:
-            base = f"needs {req}{sep}{unres} unreserved" if unres > 0 else "waiting for GPUs"
-        elif unres == 0:
-            base = "waiting for unreserved GPUs"
-        else:
-            base = f"needs {req} GPUs{sep}{unres} unreserved (blocking behind)"
-    elif reason == "hol_waiting_cpus":
-        base = "waiting for CPUs" if compact else "waiting for unreserved CPU slots"
-    elif reason == "external_vram_hold":
+            return f"needs {req}{sep}{unres} unreserved" if unres > 0 else "waiting for GPUs"
+        if unres == 0:
+            return "waiting for unreserved GPUs"
+        return f"needs {req} GPUs{sep}{unres} unreserved"
+    if reason in {"waiting_cpus", "hol_waiting_cpus"}:
+        return "waiting for CPUs" if compact else "waiting for unreserved CPU slots"
+    if reason == "external_vram_hold":
         ext_slots = [
             str(s.get("gpu_id")) for s in machine.get("gpu_slots") or () if s.get("state") == "unreserved_external_vram"
         ]
         gpu_text = ",".join(ext_slots) if ext_slots else "?"
-        base = f"ext-vram on GPU {gpu_text}" if compact else f"waiting{sep}external VRAM on GPU(s) {gpu_text}"
-    elif reason == "blocked_behind_hol":
-        blocker = _sanitize(cand.get("blocked_by_task_id"), empty="head")
-        blocker_scope = _sanitize(cand.get("blocked_by_scope") or scope, empty=scope)
-        base = f"behind {blocker}" if compact else f"behind {blocker} on {blocker_scope} route"
-    elif reason == "infeasible_width":
+        return f"ext-vram on GPU {gpu_text}" if compact else f"waiting{sep}external VRAM on GPU(s) {gpu_text}"
+    if reason == "infeasible_width":
         req_c = int(cand.get("requested_cpus") or 0)
         if cand.get("lane") == "cpu" or (req == 0 and req_c > 0):
-            base = (
+            return (
                 f"needs {req_c}C{sep}exceeds limit"
                 if compact
                 else f"needs {req_c} CPUs{sep}exceeds {machine_name} capacity/limit"
             )
-        else:
-            base = (
-                f"needs {req}G{sep}exceeds limit"
-                if compact
-                else f"needs {req} GPUs{sep}exceeds {machine_name} capacity/limit"
-            )
-    elif reason == "group_gpu_limit":
+        return (
+            f"needs {req}G{sep}exceeds limit"
+            if compact
+            else f"needs {req} GPUs{sep}exceeds {machine_name} capacity/limit"
+        )
+    if reason == "group_gpu_limit":
         used_g = cand.get("group_used_gpus")
         limit_g = cand.get("gpu_limit_gpus")
         if type(used_g) is int and type(limit_g) is int:
-            base = (
+            return (
                 f"group GPU limit ({used_g}/{limit_g})"
                 if compact
                 else f"group GPU limit ({used_g}/{limit_g} on {machine_name})"
             )
-        else:
-            base = "group GPU limit" if compact else f"group GPU limit on {machine_name}"
-    elif reason == "waiting_on_dependency":
-        base = "waiting on dependency"
-    elif reason == "dependency_pending":
-        base = "checking dependencies"
-    elif reason == "group_paused":
-        base = "group paused"
-    elif reason == "borrow_waiting_primary":
-        base = f"borrow{sep}waiting primary" if compact else f"borrow{sep}waiting for primary work"
-    elif reason == "machine_unavailable":
+        return "group GPU limit" if compact else f"group GPU limit on {machine_name}"
+    if reason == "waiting_on_dependency":
+        return "waiting on dependency"
+    if reason == "dependency_pending":
+        return "checking dependencies"
+    if reason == "group_paused":
+        return "group paused"
+    if reason == "borrow_waiting_primary":
+        return f"borrow{sep}waiting primary" if compact else f"borrow{sep}waiting for primary work"
+    if reason == "machine_unavailable":
         if machine.get("freshness") != "fresh":
             state = _sanitize(machine.get("freshness"), empty="unavailable")
-            base = f"agent {state}"
-        else:
-            res_state = _sanitize(machine.get("resource_freshness"), empty="unavailable")
-            base = f"gpu {res_state}"
-    else:
-        base = "observation incomplete / unresolved"
-
-    offer_until = cand.get("offer_eligible_at")
-    if isinstance(offer_until, str) and offer_until:
-        suffix = f"home-only on {machine_name} until {offer_until}"
-        base = f"{base}{sep}{suffix}" if base else suffix
-    return base
+            return f"agent {state}"
+        res_state = _sanitize(machine.get("resource_freshness"), empty="unavailable")
+        return f"gpu {res_state}"
+    return "observation incomplete / unresolved"
 
 
 def _group_consecutive_slots(slots: Sequence[Mapping[str, Any]]) -> list[tuple[Mapping[str, Any], int]]:
@@ -395,6 +407,8 @@ def _format_carriage(
     if name and name != tid:
         parts.append(name)
     parts.append(width_tok)
+    if cand.get("paused") is True:
+        parts.append("paused")
     body = " ".join(parts)
     if shared_mark:
         return f"[ {body}{shared_mark.rstrip()} ]"
@@ -449,17 +463,15 @@ def _render_machine_details(machine: Mapping[str, Any], *, indent: str, color: b
             color=color,
         )
     )
-    cursors = machine.get("cursors")
-    if isinstance(cursors, Mapping) and cursors:
+    buckets = machine.get("matched_buckets")
+    if isinstance(buckets, Sequence) and not isinstance(buckets, (str, bytes)) and buckets:
         parts = []
-        for key in sorted(cursors):
-            c = cursors[key]
-            if isinstance(c, Mapping):
-                part = c.get("partition") or "-"
-                after = c.get("after_name") or "-"
-                parts.append(f"{key}=p{c.get('catalog_page', 0)}/{part}/{after}")
+        for b in buckets:
+            if isinstance(b, Mapping):
+                bkey = _sanitize(b.get("bucket_key"), empty="?")
+                parts.append(f"{bkey}(r{b.get('revision', 0)},{b.get('entry_count', 0)})")
         if parts:
-            lines.append(style_dim(f"{indent}cursors: {', '.join(parts)}", color=color))
+            lines.append(style_dim(f"{indent}ready_v3: {', '.join(parts)}", color=color))
     warnings = machine.get("warnings") or []
     if warnings:
         lines.append(style_warning(f"{indent}warnings: {', '.join(str(w) for w in warnings)}", color=color))
@@ -490,15 +502,6 @@ def render_queue(payload: Mapping[str, Any], presentation: Mapping[str, object])
             lines.append(f"Project: {proj_path}")
 
     completeness = payload.get("completeness")
-    if completeness == "unsupported":
-        err = payload.get("error") or {}
-        msg = _sanitize(
-            err.get("message"),
-            empty=f"Unsupported scheduling model {payload.get('scheduling_model')!r}; upgrade qqtools.",
-        )
-        lines.append(style_error(msg, color=color))
-        return "\n".join(lines)
-
     summary = payload.get("summary") or {}
     machines: list[Mapping[str, Any]] = list(payload.get("machines") or ())
     shared_pools: list[Mapping[str, Any]] = list(payload.get("shared_pools") or ())
@@ -510,7 +513,6 @@ def render_queue(payload: Mapping[str, Any], presentation: Mapping[str, object])
     arrow = "<==" if ascii_mode else "◀═"
     couple = "==" if ascii_mode else "══"
     front_arrow = "<" if ascii_mode else "◀"
-    route_arrow = "->" if ascii_mode else "→"
     em_dash = "-" if ascii_mode else _EM_DASH
 
     # Header line.
@@ -583,7 +585,7 @@ def render_queue(payload: Mapping[str, Any], presentation: Mapping[str, object])
             gpu_hdr = "".join(_pad_cells(f"GPU {gid}", slot_w) for gid in shared_physical_ids)
             lines.append(
                 style_dim(
-                    f"{' ' * name_col}{gpu_hdr}  WAITING  {front_arrow} front first (home {route_arrow} shared)",
+                    f"{' ' * name_col}{gpu_hdr}  WAITING  {front_arrow} rank order (first-fit)",
                     color=color,
                 )
             )
@@ -628,16 +630,18 @@ def render_queue(payload: Mapping[str, Any], presentation: Mapping[str, object])
                     car = _format_carriage(head, ascii_mode=ascii_mode, show_shared_marker=not use_approach_a)
                     lines.append(f"{style_bold(prefix, color=color)}{bar}{bar_pad}  {arrow} {car}")
                     sub_indent = " " * (name_col + bar_pad_w + 2 + _cell_width(arrow) + 1)
-                    scope = _sanitize(head.get("queue_scope"), empty="home")
+                    meta = _candidate_meta_label(head, sep=sep)
                     reason_txt = _human_reason(head, machine, compact=False, ascii_mode=ascii_mode)
-                    lines.append(f"{sub_indent}{style_dim(f'{scope}{sep}{reason_txt}', color=color)}")
+                    sub_txt = f"{meta}{sep}{reason_txt}" if meta else reason_txt
+                    lines.append(f"{sub_indent}{style_dim(sub_txt, color=color)}")
                     for extra_cand in gpu_waiting[1:3]:
                         ecar = _format_carriage(
                             extra_cand, ascii_mode=ascii_mode, show_shared_marker=not use_approach_a
                         )
                         ereason = _human_reason(extra_cand, machine, compact=False, ascii_mode=ascii_mode)
-                        escope = _sanitize(extra_cand.get("queue_scope"), empty="home")
-                        lines.append(f"{sub_indent}{arrow} {ecar}  {style_dim(f'{escope}{sep}{ereason}', color=color)}")
+                        emeta = _candidate_meta_label(extra_cand, sep=sep)
+                        esub = f"{emeta}{sep}{ereason}" if emeta else ereason
+                        lines.append(f"{sub_indent}{arrow} {ecar}  {style_dim(esub, color=color)}")
                     if len(gpu_waiting) > 3:
                         lines.append(style_dim(f"{sub_indent}+{len(gpu_waiting) - 3} more queued", color=color))
                 else:
@@ -661,9 +665,10 @@ def render_queue(payload: Mapping[str, Any], presentation: Mapping[str, object])
                 indent = " " * name_col
                 for cand in gpu_waiting[:4]:
                     car = _format_carriage(cand, ascii_mode=ascii_mode, show_shared_marker=not use_approach_a)
-                    scope = _sanitize(cand.get("queue_scope"), empty="home")
+                    meta = _candidate_meta_label(cand, sep=sep)
                     reason_txt = _human_reason(cand, machine, compact=False, ascii_mode=ascii_mode)
-                    lines.append(f"{indent}{arrow} {car}  {style_dim(f'{scope}{sep}{reason_txt}', color=color)}")
+                    sub_txt = f"{meta}{sep}{reason_txt}" if meta else reason_txt
+                    lines.append(f"{indent}{arrow} {car}  {style_dim(sub_txt, color=color)}")
                 if len(gpu_waiting) > 4:
                     lines.append(style_dim(f"{indent}+{len(gpu_waiting) - 4} more queued", color=color))
 
@@ -711,8 +716,10 @@ def render_queue(payload: Mapping[str, Any], presentation: Mapping[str, object])
                 car = _format_carriage(
                     cand, ascii_mode=ascii_mode, show_shared_marker=not use_approach_a, max_name_cells=16
                 )
+                meta = _candidate_meta_label(cand, sep=sep, include_placement=False)
                 reason_txt = _human_reason(cand, machine, compact=True, ascii_mode=ascii_mode)
-                lines.append(f"    {arrow} {car}  {style_dim(reason_txt, color=color)}")
+                sub_txt = f"{meta}{sep}{reason_txt}" if meta else reason_txt
+                lines.append(f"    {arrow} {car}  {style_dim(sub_txt, color=color)}")
             if len(gpu_waiting) > 3:
                 lines.append(style_dim(f"    +{len(gpu_waiting) - 3} more queued", color=color))
             badge = _idle_job_badge(machine)
@@ -759,10 +766,11 @@ def render_queue(payload: Mapping[str, Any], presentation: Mapping[str, object])
                     f" {_truncate_cells(raw_name, 16, ascii_mode=ascii_mode)}" if raw_name and raw_name != tid else ""
                 )
                 shared_tag = (" <-> " if ascii_mode else " ↔ ") if not use_approach_a and cand.get("shared") else ""
+                meta = _candidate_meta_label(cand, sep=sep)
+                reason_txt = _human_reason(cand, machine, compact=True, ascii_mode=ascii_mode)
+                sub_txt = f"{meta}{sep}{reason_txt}" if meta else reason_txt
                 lines.append(f"  {num}. {tid}{name_part} {req_g}G{shared_tag.rstrip()}")
-                lines.append(
-                    f"     {style_dim(_human_reason(cand, machine, compact=True, ascii_mode=ascii_mode), color=color)}"
-                )
+                lines.append(f"     {style_dim(sub_txt, color=color)}")
             badge = _idle_job_badge(machine)
             if badge:
                 lines.append(f"  {style_warning(badge, color=color)}")
@@ -780,7 +788,7 @@ def render_queue(payload: Mapping[str, Any], presentation: Mapping[str, object])
             el = ", ".join(str(x) for x in pool.get("eligible_machines") or ())
             lines.append(
                 f"{style_bold('Shared', color=color)}{sep}{el} "
-                f"{style_dim('(one machine may claim each; runs after machine home queue)', color=color)}"
+                f"{style_dim('(one machine may claim each; ordered by queue rank)', color=color)}"
             )
             tasks = list(pool.get("tasks") or ())
             shown = tasks[:2]
@@ -814,13 +822,15 @@ def render_queue(payload: Mapping[str, Any], presentation: Mapping[str, object])
             name = _sanitize(item.get("name"), empty="")
             req_c = int(item.get("requested_cpus") or 1)
             el = ",".join(str(x) for x in item.get("eligible_machines") or ())
+            meta = _candidate_meta_label(item, sep=sep, include_placement=False)
             cpu_reason = _human_reason(
                 {"lane": "cpu", **item},
                 {"machine_name": el or "machine"},
                 compact=True,
                 ascii_mode=ascii_mode,
             )
-            lines.append(f"  {tid}  {name} ({req_c}C)  {el}{sep}{cpu_reason}")
+            rank_prefix = f"{meta}{sep}" if meta else ""
+            lines.append(f"  {tid}  {name} ({req_c}C)  {rank_prefix}{el}{sep}{cpu_reason}")
 
     # Dependency waiting section.
     if dependency_waiting:
@@ -833,7 +843,9 @@ def render_queue(payload: Mapping[str, Any], presentation: Mapping[str, object])
             req_c = int(item.get("requested_cpus") or 0)
             res_tok = f"{req_g}G" if req_g > 0 else f"{req_c}C"
             deps = ", ".join(str(d) for d in item.get("unmet_dependency_ids") or ())
-            lines.append(f"       {tid}  {name} ({res_tok})  after {deps}")
+            meta = _candidate_meta_label(item, sep=sep)
+            meta_suffix = f"  [{meta}]" if meta else ""
+            lines.append(f"       {tid}  {name} ({res_tok}){meta_suffix}  after {deps}")
 
     if details:
         obs = payload.get("observation_budget") or {}

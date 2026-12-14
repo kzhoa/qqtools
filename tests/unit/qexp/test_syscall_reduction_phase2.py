@@ -20,32 +20,16 @@ from qqtools.plugins.qexp.agent.project_io import fence as fence_module
 from qqtools.plugins.qexp.agent.project_io.handlers import machine_ops, scheduler_ops
 from qqtools.plugins.qexp.agent.project_io.protocol import ProjectIOEpoch, ProjectIORequest
 from qqtools.plugins.qexp.agent.setup import initialize_machine
-from qqtools.plugins.qexp.commands.group import change_worker, create_group
-from qqtools.plugins.qexp.commands.task import retry
 from qqtools.plugins.qexp.config_types import RootConfig
 from qqtools.plugins.qexp.infrastructure.clock import ClockObservation
 from qqtools.plugins.qexp.layout import load_machine_registration, save_machine_registration
 from qqtools.plugins.qexp.runtime import lease, store
-from qqtools.plugins.qexp.runtime.availability import transitions as availability_transitions
 from qqtools.plugins.qexp.runtime.paths import local_paths, machine_project_paths, machine_registration_path
-from qqtools.plugins.qexp.runtime.ready import (
-    ReadyMarkerRef,
-    advance_ready_index_build,
-    delete_ready_marker,
-    primary_candidates,
-    read_ready_index_status,
-    repair_ready_index,
-    routes,
-)
-from qqtools.plugins.qexp.runtime.ready import state as ready_state
-from qqtools.plugins.qexp.runtime.ready.diagnostics import build_diagnostic
-from qqtools.plugins.qexp.runtime.ready.index import batch_stage_new_tasks
-from qqtools.plugins.qexp.runtime.records import TaskRecord, TaskSpec, utc_now
+from qqtools.plugins.qexp.runtime.ready_v3 import bucket_address_for_task
+from qqtools.plugins.qexp.runtime.records import utc_now
 from qqtools.plugins.qexp.runtime.resources.reservations import reserve
-from qqtools.plugins.qexp.runtime.tasks import load_task, save_task
+from qqtools.plugins.qexp.runtime.tasks import load_task
 from qqtools.plugins.qexp.scheduling import project_io_transitions
-from qqtools.plugins.qexp.scheduling.offline_authority import fail_attempt
-from tests.helpers.qexp.scheduling import claim_task
 
 
 def _make_healthy_clock_health(runtime_root: Path, project_id: str) -> None:
@@ -131,203 +115,6 @@ def _write_active_epoch(paths: dict[str, Path], runtime_id: str, epoch: str = "a
     )
 
 
-def test_delete_ready_marker_coalesces_allocator_writes_and_recovers(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
-    create_group(cfg, "grp")
-    change_worker(cfg, "grp", "gpu-1", "set", role="primary")
-    task_primary = submit(cfg, ["echo", "p"], group="grp")
-    change_worker(cfg, "grp", "gpu-1", "set", role="borrow")
-    task_borrow = submit(cfg, ["echo", "b"], group="grp")
-
-    # Test primary marker deletion: 1 allocator read, 2 allocator writes, both advancing revision.
-    change_worker(cfg, "grp", "gpu-1", "set", role="primary")
-    from qqtools.plugins.qexp.runtime.ready import index as ready_index
-
-    alloc_path = routes.allocator_path(cfg.shared_root, "home.gpu-1")
-    alloc_reads = 0
-    alloc_writes: list[tuple[int, str]] = []
-    real_read_json = ready_index.read_json
-    real_routes_read_json = routes.read_json
-    real_replace = ready_index.atomic_replace
-
-    def spy_read(path: Path):
-        nonlocal alloc_reads
-        if path == alloc_path:
-            alloc_reads += 1
-        return real_read_json(path)
-
-    def spy_routes_read(path: Path):
-        nonlocal alloc_reads
-        if path == alloc_path:
-            alloc_reads += 1
-        return real_routes_read_json(path)
-
-    def spy_replace(path: Path, value: dict, *args, **kwargs):
-        if path == alloc_path:
-            ctrl = value["ready_allocator"]
-            alloc_writes.append((ctrl["revision"], ctrl["primary_state"]))
-        return real_replace(path, value, *args, **kwargs)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(ready_index, "read_json", spy_read)
-        patch.setattr(routes, "read_json", spy_routes_read)
-        patch.setattr(ready_index, "atomic_replace", spy_replace)
-        assert delete_ready_marker(cfg, task_primary.task_id, task_primary.ready_generation) is True
-
-    assert alloc_reads == 1
-    assert len(alloc_writes) == 2
-    assert alloc_writes[0][1] == "updating"
-    assert alloc_writes[1][1] == "active"
-    assert alloc_writes[1][0] == alloc_writes[0][0] + 1
-
-    # Non-primary marker deletion: 1 allocator write.
-    change_worker(cfg, "grp", "gpu-1", "set", role="borrow")
-    alloc_writes.clear()
-    with monkeypatch.context() as patch:
-        patch.setattr(ready_index, "atomic_replace", spy_replace)
-        assert delete_ready_marker(cfg, task_borrow.task_id, task_borrow.ready_generation) is True
-    assert len(alloc_writes) == 1
-    assert alloc_writes[0][1] == "active"
-
-    # Simulated crash between Write #1 and Write #2 leaves primary_state="updating" and advances revision.
-    change_worker(cfg, "grp", "gpu-1", "set", role="primary")
-    task_crash = submit(cfg, ["echo", "crash"], group="grp")
-    rev_before = routes.ready_index_route_revision(cfg, "home", primary_only=False)
-
-    def crash_on_second_alloc(path: Path, value: dict, *args, **kwargs):
-        if path == alloc_path and value["ready_allocator"]["primary_state"] == "active":
-            raise OSError("simulated crash before Write #2")
-        return real_replace(path, value, *args, **kwargs)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(ready_index, "atomic_replace", crash_on_second_alloc)
-        with pytest.raises(OSError, match="simulated crash before Write #2"):
-            delete_ready_marker(cfg, task_crash.task_id, task_crash.ready_generation)
-
-    rev_mid = routes.ready_index_route_revision(cfg, "home", primary_only=False)
-    assert rev_mid == rev_before + 1
-    with pytest.raises(ValueError, match="ready allocator is unreadable"):
-        routes.ready_index_route_revision(cfg, "home", primary_only=True)
-    # Subsequent ready degradation + repair rebuild recovers cleanly.
-    ready_state.mark_ready_index_degraded(
-        cfg,
-        build_diagnostic("build_invalid", stage="build_state", object_name="build"),
-    )
-    repaired = repair_ready_index(cfg)
-    while repaired["state"] == "building":
-        repaired = advance_ready_index_build(cfg)
-    assert repaired["state"] == "active"
-    assert routes.ready_index_route_revision(cfg, "home", primary_only=True) >= 0
-
-
-def test_primary_candidates_targeted_removal_and_scope_transition_generation_bump(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    assert hasattr(primary_candidates, "remove_candidate_from_all_routes_under_lock")
-    cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
-    create_group(cfg, "grp")
-    change_worker(cfg, "grp", "gpu-1", "set", role="primary")
-    change_worker(cfg, "grp", "gpu-2", "add", role="primary")
-
-    # Ensure home.* and shared.* candidate directories exist.
-    home_route = primary_candidates.route_path(cfg, "home.gpu-1")
-    shared_route_1 = primary_candidates.route_path(cfg, "shared.gpu-1")
-    shared_route_2 = primary_candidates.route_path(cfg, "shared.gpu-2")
-    for directory in (home_route, shared_route_1, shared_route_2):
-        directory.mkdir(parents=True, exist_ok=True)
-
-    home_ref = ReadyMarkerRef("task-h1", 1, "home", "gpu-1", "0000000000000001", 0, "task-h1.1.json")
-    home_task = TaskRecord.new(
-        task_id="task-h1",
-        machine="gpu-1",
-        spec=TaskSpec(command=["echo", "h"], working_directory="/tmp", requested_gpus=1),
-        group_name="grp",
-    )
-    home_task.ready_generation = 1
-    with primary_candidates.projection_lock(cfg):
-        scandir_calls = 0
-        real_scandir = os.scandir
-
-        def spy_scandir(p):
-            nonlocal scandir_calls
-            scandir_calls += 1
-            return real_scandir(p)
-
-        monkeypatch.setattr(primary_candidates.os, "scandir", spy_scandir)
-        primary_candidates.sync_task_candidate_under_lock(cfg, home_task, home_ref)
-        assert scandir_calls == 0
-        assert (home_route / "task-h1.1.json").exists()
-        primary_candidates.remove_candidate_for_reference_under_lock(cfg, home_ref)
-        assert scandir_calls == 0
-        assert not (home_route / "task-h1.1.json").exists()
-
-    # Shared scope must never unlink/touch home.* directories and skips target routes in sync.
-    shared_ref = ReadyMarkerRef("task-s1", 2, "shared", "gpu-1", "0000000000000001", 0, "task-s1.2.json")
-    shared_task = TaskRecord.new(
-        task_id="task-s1",
-        machine="gpu-1",
-        spec=TaskSpec(command=["echo", "s"], working_directory="/tmp", requested_gpus=1),
-        group_name="grp",
-    )
-    shared_task.placement_runtime["queue_scope"] = "shared"
-    shared_task.ready_generation = 2
-    ghost_in_home = home_route / f"{shared_ref.identity}.json"
-    ghost_in_home.write_text("{}", encoding="utf-8")
-    with primary_candidates.projection_lock(cfg):
-        primary_candidates.sync_task_candidate_under_lock(cfg, shared_task, shared_ref)
-        assert (shared_route_1 / f"{shared_ref.identity}.json").exists()
-        assert (shared_route_2 / f"{shared_ref.identity}.json").exists()
-        primary_candidates.remove_candidate_for_reference_under_lock(cfg, shared_ref)
-        assert not (shared_route_1 / f"{shared_ref.identity}.json").exists()
-        assert not (shared_route_2 / f"{shared_ref.identity}.json").exists()
-        # Home directory was never touched by shared-scope removal.
-        assert ghost_in_home.exists()
-
-    # Pin invariant: home <-> shared transitions bump ready_generation and identity == f"{task_id}.{generation}".
-    t = submit(cfg, ["echo", "scope"], group="grp", sharing_mode="private")
-    gen_home = t.ready_generation
-    availability_transitions.apply_availability_transition(
-        cfg,
-        availability_transitions.AvailabilityTransitionRequest(
-            action="share_now",
-            task_id=t.task_id,
-            helper_machines=["gpu-2"],
-        ),
-    )
-    offered = load_task(cfg, t.task_id)
-    assert offered.placement_runtime["queue_scope"] == "shared"
-    assert offered.ready_generation == gen_home + 1
-
-    # Retry reset from terminal/shared also bumps ready_generation and forces queue_scope="home".
-    claim = claim_task(cfg, offered.task_id, [0])
-    assert claim is not None
-    assert fail_attempt(cfg, offered.task_id, claim.attempt_id, claim.current_fencing_token, "test_retry")
-    retried = retry(cfg, t.task_id)
-    assert retried.placement_runtime["queue_scope"] == "home"
-    assert retried.ready_generation == gen_home + 2
-
-
-def test_hot_ready_writers_skip_ensure_ready_layout(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
-    monkeypatch.setattr(
-        ready_state,
-        "ensure_ready_layout",
-        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("hot path must not call ensure_ready_layout")),
-    )
-    ref = routes.reserve_slot(cfg, "task-layout-1", 1, "home", "gpu-1")
-    assert ref.task_id == "task-layout-1"
-    with routes.primary_route_update_transaction(cfg, [("home", "gpu-1")]):
-        pass
-    batch_stage_new_tasks(cfg, [])
-
-
 def test_scheduler_claim_single_lock_and_pre_lock_duplicate_race_fallback(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -335,14 +122,6 @@ def test_scheduler_claim_single_lock_and_pre_lock_duplicate_race_fallback(
     runtime, cfg, binding, revision = _setup_registered_project(tmp_path)
     task = submit(cfg, ["echo", "claim"])
     stored = load_task(cfg, task.task_id)
-    ref = routes.reference_for_generation(cfg, task.task_id, stored.ready_generation)
-    assert ref is not None
-    route = routes.route_key(ref.queue_scope, cfg.machine_name)
-    catalog = store.read_json(routes.catalog_path(cfg.shared_root, route, ref.catalog_page))["ready_catalog"]
-    partition = store.read_json(
-        routes.partition_record_path(cfg.shared_root, ref.queue_scope, cfg.machine_name, ref.partition)
-    )["ready_partition"]
-    ready_status = read_ready_index_status(cfg)
 
     res = reserve(
         runtime.project_paths(binding.project_id)["root"],
@@ -378,18 +157,14 @@ def test_scheduler_claim_single_lock_and_pre_lock_duplicate_race_fallback(
         "cpu_slots": 0,
     }
     candidate = {
+        "scheduling_model": "ranked_queue_v1",
+        "kind": "ready_v3_bucket_entry",
         "task_id": task.task_id,
         "group_name": None,
         "task_revision": stored.meta["revision"],
         "ready_generation": stored.ready_generation,
-        "ready_scope": ref.queue_scope,
-        "home_machine": ref.home_machine,
-        "partition": ref.partition,
-        "catalog_page": ref.catalog_page,
-        "marker_name": ref.marker_name,
-        "ready_identity": ref.identity,
-        "catalog_revision": catalog["revision"],
-        "ready_revision": partition["revision"],
+        "queue_rank": stored.queue_rank,
+        "bucket_key": bucket_address_for_task(stored).bucket_key,
         "attempt_number": 1,
         "attempt_id": f"{task.task_id}-attempt-1",
         "fencing_token": 1,
@@ -399,10 +174,7 @@ def test_scheduler_claim_single_lock_and_pre_lock_duplicate_race_fallback(
         "admission_role": "primary",
     }
     source_revisions = {
-        "ready_index": ready_status["revision"],
         "task": stored.meta["revision"],
-        "ready_catalog": catalog["revision"],
-        "ready_partition": partition["revision"],
     }
     req = SimpleNamespace(
         request_id=uuid.uuid4().hex,
@@ -456,7 +228,7 @@ def test_scheduler_claim_single_lock_and_pre_lock_duplicate_race_fallback(
         patch.setattr(project_io_transitions, "load_machine_registration", spy_trans_load_reg)
         result = scheduler_ops._scheduler_claim(req, runtime.root, fence)
 
-    assert result["outcome"] == "claimed"
+    assert result["outcome"] == "claimed", result
     assert auth_lock_entries == 1
     assert reg_reads <= 2
 
@@ -532,14 +304,6 @@ def test_scheduler_claim_single_lock_and_pre_lock_duplicate_race_fallback(
     # Verify save_task receives mutation_fence=mutation_fence inside claim_project_io_candidate.
     task2 = submit(cfg, ["echo", "fenced-claim"])
     stored2 = load_task(cfg, task2.task_id)
-    ref2 = routes.reference_for_generation(cfg, task2.task_id, stored2.ready_generation)
-    assert ref2 is not None
-    route2 = routes.route_key(ref2.queue_scope, cfg.machine_name)
-    cat2 = store.read_json(routes.catalog_path(cfg.shared_root, route2, ref2.catalog_page))["ready_catalog"]
-    part2 = store.read_json(
-        routes.partition_record_path(cfg.shared_root, ref2.queue_scope, cfg.machine_name, ref2.partition)
-    )["ready_partition"]
-    rs2 = read_ready_index_status(cfg)
     res2 = reserve(
         runtime.project_paths(binding.project_id)["root"],
         task2.task_id,
@@ -575,19 +339,12 @@ def test_scheduler_claim_single_lock_and_pre_lock_duplicate_race_fallback(
         "task_id": task2.task_id,
         "task_revision": stored2.meta["revision"],
         "ready_generation": stored2.ready_generation,
-        "partition": ref2.partition,
-        "catalog_page": ref2.catalog_page,
-        "marker_name": ref2.marker_name,
-        "ready_identity": ref2.identity,
-        "catalog_revision": cat2["revision"],
-        "ready_revision": part2["revision"],
+        "queue_rank": stored2.queue_rank,
+        "bucket_key": bucket_address_for_task(stored2).bucket_key,
         "attempt_id": f"{task2.task_id}-attempt-1",
     }
     sr2 = {
-        "ready_index": rs2["revision"],
         "task": stored2.meta["revision"],
-        "ready_catalog": cat2["revision"],
-        "ready_partition": part2["revision"],
     }
     req2 = SimpleNamespace(
         request_id=uuid.uuid4().hex,

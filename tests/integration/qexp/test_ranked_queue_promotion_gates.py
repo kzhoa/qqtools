@@ -279,6 +279,25 @@ def test_gate_01_cli_queue_controls_real_dispatch_exit_codes_and_presentation(
     assert "Queue position: unknown" in out_unk
 
 
+def _legacy_task_dict(task_id: str, machine: str, spec: TaskSpec, *, ready_generation: int = 0) -> dict[str, object]:
+    raw = TaskRecord.new_ranked(task_id=task_id, machine=machine, spec=spec, queue_rank=1).to_dict()
+    task = raw["task"]
+    task.pop("placement", None)
+    task.pop("scheduling", None)
+    task["ready_generation"] = ready_generation
+    task["placement_policy"] = {
+        "home_machine": machine,
+        "sharing_mode": "private",
+        "fallback_constraint": "group",
+        "offer_after_seconds": None,
+    }
+    task["placement_runtime"] = {
+        "queue_scope": "home",
+        "shared_ready_at": None,
+    }
+    return raw
+
+
 def test_gate_02_project_io_upgrade_worker_recovers_activating_fence_with_mixed_projects(tmp_path: Path) -> None:
     """Scenario 2 (B2, S1): genuine ProjectIOExecutor upgrade_service worker finishes ranked-queue-activating-v1."""
     runtime = MachineRuntime(tmp_path / "runtime-g1")
@@ -287,9 +306,8 @@ def test_gate_02_project_io_upgrade_worker_recovers_activating_fence_with_mixed_
     binding = runtime.add_binding(cfg.shared_root, cfg.machine_name)
     # Create legacy queued Task and place Project into ranked-queue-activating-v1 fence (simulating post-fence crash)
     spec = TaskSpec(command=["echo", "legacy"], working_directory=str(tmp_path), requested_gpus=1)
-    legacy_task = TaskRecord.new(task_id="act_t1", machine="g1", spec=spec)
-    legacy_task.ready_generation = 1
-    atomic_replace(task_path(cfg.shared_root, legacy_task.task_id), legacy_task.to_dict())
+    legacy_task_dict = _legacy_task_dict("act_t1", "g1", spec, ready_generation=1)
+    atomic_replace(task_path(cfg.shared_root, "act_t1"), legacy_task_dict)
 
     schema = read_json(schema_version_path(cfg))
     schema["schema"]["required_capabilities"] = [RANKED_QUEUE_ACTIVATING_FENCE]
@@ -346,8 +364,8 @@ def test_gate_03_legacy_private_manifest_and_clone_outside_group_after_activatio
     }
     atomic_replace(group_path(cfg.shared_root, "gMix"), grp)
 
-    # 1. Legacy private manifest submitted after ranked activation preserves ("machines", ["g2"])!
-    manifest_file = tmp_path / "legacy_priv.yaml"
+    # 1. Fork B+ private manifest submitted after ranked activation preserves ("machines", ["g2"])!
+    manifest_file = tmp_path / "priv.yaml"
     manifest_file.write_text(
         f"""
 group:
@@ -357,9 +375,8 @@ tasks:
     working_directory: "{tmp_path}"
     requested_gpus: 1
     placement:
-      home_machine: g2
-      sharing:
-        mode: private
+      mode: machines
+      machines: [g2]
 """,
         encoding="utf-8",
     )
@@ -629,10 +646,7 @@ def test_gate_07_strict_depends_on_and_transient_quiescence_primary_proof(tmp_pa
     cfg, _rt = _init_registered_project(tmp_path, machine="g1", ranked=True)
     spec = TaskSpec(command=["echo", "d"], working_directory=str(tmp_path), requested_gpus=1)
 
-    for model_task in (
-        TaskRecord.new_ranked(task_id="ranked_bad_deps", machine="g1", spec=spec, queue_rank=1),
-        TaskRecord.new(task_id="legacy_bad_deps", machine="g1", spec=spec),
-    ):
+    for model_task in (TaskRecord.new_ranked(task_id="ranked_bad_deps", machine="g1", spec=spec, queue_rank=1),):
         base = model_task.to_dict()
         # Missing key
         d_missing = json.loads(json.dumps(base))
@@ -772,9 +786,9 @@ def test_gate_09_partial_activation_absent_journal_rank_recovery_and_corrupt_sub
     cfg, _rt = _init_registered_project(tmp_path / "rec_ok", machine="g1", ranked=False)
     spec = TaskSpec(command=["echo", "r"], working_directory=str(tmp_path), requested_gpus=1)
     t_ranked = TaskRecord.new_ranked(task_id="pre_t1", machine="g1", spec=spec, queue_rank=42)
-    t_legacy = TaskRecord.new(task_id="pre_t2", machine="g1", spec=spec)
+    t_legacy = _legacy_task_dict("pre_t2", "g1", spec)
     atomic_replace(task_path(cfg.shared_root, t_ranked.task_id), t_ranked.to_dict())
-    atomic_replace(task_path(cfg.shared_root, t_legacy.task_id), t_legacy.to_dict())
+    atomic_replace(task_path(cfg.shared_root, "pre_t2"), t_legacy)
     schema = read_json(schema_version_path(cfg))
     schema["schema"]["required_capabilities"] = [RANKED_QUEUE_ACTIVATING_FENCE]
     atomic_replace(schema_version_path(cfg), schema)

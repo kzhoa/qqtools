@@ -103,7 +103,8 @@ def test_help_distinguishes_assertion_setup_and_placement(capsys) -> None:
     assert exc_info.value.code == 0
     root_help = " ".join(capsys.readouterr().out.split())
     assert "--expect-machine" in root_help
-    assert "--home-machine" in root_help
+    assert "--worker" in root_help
+    assert "--home-machine" not in root_help
     assert "identity assertion" in root_help
 
     with pytest.raises(SystemExit) as exc_info:

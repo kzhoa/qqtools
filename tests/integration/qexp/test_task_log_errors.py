@@ -17,7 +17,13 @@ from qqtools.plugins.qexp.runtime.tasks import load_task, save_task
 
 def _make_project_with_queued_task(tmp_path: Path, task_id: str) -> Path:
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
-    task = TaskRecord.new(task_id=task_id, machine="gpu-1", name="train", spec=TaskSpec(["true"], str(tmp_path), 1))
+    task = TaskRecord.new_ranked(
+        task_id=task_id,
+        machine="gpu-1",
+        name="train",
+        spec=TaskSpec(["true"], str(tmp_path), 1),
+        queue_rank=1,
+    )
     save_task(cfg, task)
     return tmp_path
 

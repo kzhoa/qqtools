@@ -54,7 +54,7 @@ def test_prebridge_project_is_unchanged_by_readiness_publication(retired):
         return {p.relative_to(cfg.shared_root): p.lstat().st_mtime_ns for p in cfg.shared_root.rglob("*")}
 
     before = snapshot()
-    with pytest.raises(RuntimeError, match="1.3.35"):
+    with pytest.raises(RuntimeError, match="Unsupported qexp schema 6"):
         store.publish_project_readiness(
             cfg,
             identity,
@@ -234,25 +234,27 @@ def test_empty_queue_dispatch_reports_fault_and_verifies_authorized_successor(re
     assert confirmed["status"] == "enabled_awaiting_agent"
     assert store.read_project_readiness(cfg, "g3")["status"] != "ready"
     runtime = MachineRuntime(runtime.root)
-    # A drained catalog may span more than the 256-operation worker slice.
-    from qqtools.plugins.qexp.runtime.ready import routes, state
-    from qqtools.plugins.qexp.runtime.store import atomic_replace
+    # A drained ready_v3 bucket may span more than the 64-evaluation worker slice.
+    from qqtools.plugins.qexp.runtime.ready_v3 import (
+        BucketAddress,
+        BucketEntry,
+        BucketMutation,
+        apply_batch_ready_v3_mutations,
+    )
 
-    route = routes.route_key("home", cfg.machine_name)
-    for page in range(140):
-        atomic_replace(
-            routes.catalog_path(cfg.shared_root, route, page),
-            {
-                "ready_catalog": {
-                    "schema_version": state.READY_PROTOCOL_VERSION,
-                    "route": route,
-                    "page": page,
-                    "partitions": [],
-                    "revision": 1,
-                    "successor": page + 1 if page < 139 else None,
-                }
-            },
-        )
+    bucket = BucketAddress(owner_key=f"machine.{cfg.machine_name}", eligibility_key="all", lane="gpu", width=1)
+    apply_batch_ready_v3_mutations(
+        cfg,
+        [
+            BucketMutation(
+                task_id=f"stale-{i:03d}",
+                old_bucket_key=None,
+                new_bucket=bucket,
+                new_entry=BucketEntry(queue_rank=i + 1, task_id=f"stale-{i:03d}", ready_gen=1),
+            )
+            for i in range(70)
+        ],
+    )
     ready = drive_to("ready", successor)
     assert ready["fault_event_id"] == fault["fault_event_id"]
     events = [json.loads(p.read_text()) for p in shared_paths(cfg.shared_root)["events"].rglob("*.json")]
@@ -263,7 +265,6 @@ def test_shared_task_remains_schedulable_by_other_worker(retired, tmp_path):
     from dataclasses import replace
 
     from qqtools.plugins.qexp import submit
-    from qqtools.plugins.qexp.commands import task as tasks
     from qqtools.plugins.qexp.commands.group import change_worker, create_group
     from qqtools.plugins.qexp.runtime.tasks import load_task
     from qqtools.plugins.qexp.task_scheduling_readiness import TaskSchedulingObserver
@@ -273,9 +274,8 @@ def test_shared_task_remains_schedulable_by_other_worker(retired, tmp_path):
     publish_fault(cfg, identity)
     create_group(cfg, "exp")
     change_worker(cfg, "exp", "g2", "add")
-    change_worker(cfg, "exp", "g4", "add")
+    change_worker(cfg, "exp", "g3", "add")
     task = submit(cfg, ["echo", "ok"], group="exp")
-    tasks.share(cfg, task.task_id, helper_machines=["g2"])
     explanation = TaskSchedulingObserver(cfg).inspect(load_task(cfg, task.task_id))
     assert explanation["status"] == "unknown"
     candidates = {item["machine_name"]: item["project_readiness"]["status"] for item in explanation["candidates"]}
@@ -301,15 +301,14 @@ def test_undersized_candidate_preserves_other_machine_action(
     retired, monkeypatch, peer_status, peer_capacity, reason, role
 ):
     from qqtools.plugins.qexp import submit, task_scheduling_readiness
-    from qqtools.plugins.qexp.commands import task as tasks
     from qqtools.plugins.qexp.commands.group import change_worker, create_group
     from qqtools.plugins.qexp.runtime.tasks import load_task
 
     runtime, cfg, _ = retired
     create_group(cfg, "exp")
     change_worker(cfg, "exp", "g2", "add")
+    change_worker(cfg, "exp", "g3", "add")
     task = submit(cfg, ["echo", "ok"], group="exp", requested_gpus=2)
-    tasks.share(cfg, task.task_id, helper_machines=["g2"])
 
     def readiness(cfg, machine):
         return {
@@ -383,9 +382,8 @@ def test_running_agent_launches_original_queued_task_once_after_confirmation(
 
 
 def test_budget_exhaustion_after_route_wrap_resumes_final_verification(retired, monkeypatch, tmp_path):
-    from qqtools.plugins.qexp.agent.dispatch_probe import PrimaryProbeSession
-    from qqtools.plugins.qexp.agent.primary_probe_transport import encode_probe_session
     from qqtools.plugins.qexp.agent.project_io.handlers import scheduler_ops
+    from qqtools.plugins.qexp.scheduling import ranked_dispatch
 
     _, cfg, identity = retired
     request = SimpleNamespace(
@@ -397,33 +395,34 @@ def test_budget_exhaustion_after_route_wrap_resumes_final_verification(retired, 
         project_id=identity.project_id,
         parameters={"machine_name": cfg.machine_name},
     )
-    probe = encode_probe_session(PrimaryProbeSession(), identity.project_id, "gpu")
-    read_revision = scheduler_ops.ready_routes.ready_index_route_revision
+    original_scan = ranked_dispatch.bounded_first_fit_scan
     seen = []
+    exhaust_on_cpu = True
 
-    def bounded_revision(cfg, scope, budget, **kwargs):
-        if seen:
-            raise scheduler_ops.ready_routes.ReadyProbeBudgetExhausted
-        return read_revision(cfg, scope, budget, **kwargs)
+    def wrapped_scan(*args, **kwargs):
+        lane = kwargs["lane"]
+        seen.append(lane)
+        if lane == "cpu" and exhaust_on_cpu:
+            return {
+                "status": "budget_reached",
+                "continuation": None,
+                "witness": None,
+            }
+        return original_scan(*args, **kwargs)
 
-    original_peek = scheduler_ops.peek_ready_marker
-
-    def peek(*args, **kwargs):
-        result = original_peek(*args, **kwargs)
-        seen.append(args[2])
-        return result
-
-    monkeypatch.setattr(scheduler_ops, "peek_ready_marker", peek)
     with monkeypatch.context() as patch:
-        patch.setattr(scheduler_ops.ready_routes, "ready_index_route_revision", bounded_revision)
-        first = scheduler_ops._scheduler_quiescence_probe(request, tmp_path, probe_state=probe)
+        patch.setattr(ranked_dispatch, "bounded_first_fit_scan", wrapped_scan)
+        first = scheduler_ops._scheduler_quiescence_probe(request, tmp_path, probe_state=None)
     assert first["state"] == "pending"
-    assert first["probe_state"]["routes"]["home"]["is_complete"]
-    assert (
-        scheduler_ops._scheduler_quiescence_probe(request, tmp_path, probe_state=first["probe_state"])["state"]
-        == "quiescent"
-    )
-    assert seen == ["home", "shared"]
+    assert first["probe_state"]["scheduling_model"] == "ranked_queue_v1"
+    assert first["probe_state"]["continuation"]["lane"] == "cpu"
+    assert first["probe_state"]["continuation"]["pinned_witness"] is not None
+    exhaust_on_cpu = False
+    with monkeypatch.context() as patch:
+        patch.setattr(ranked_dispatch, "bounded_first_fit_scan", wrapped_scan)
+        second = scheduler_ops._scheduler_quiescence_probe(request, tmp_path, probe_state=first["probe_state"])
+    assert second["state"] == "quiescent"
+    assert seen == ["gpu", "cpu", "cpu"]
 
 
 def test_committed_submission_observations_report_unreadable_and_over_budget_tasks(retired, monkeypatch):
@@ -459,7 +458,7 @@ def test_why_displays_the_candidate_readiness_reason_in_both_formats(retired, ca
     from qqtools.plugins.qexp import submit, task_scheduling_readiness
 
     runtime, cfg, _ = retired
-    task = submit(cfg, ["true"], home_machine=cfg.machine_name)
+    task = submit(cfg, ["true"], placement={"mode": "machines", "machines": [cfg.machine_name]})
     monkeypatch.setattr(
         task_scheduling_readiness,
         "read_project_readiness",

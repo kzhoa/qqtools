@@ -1,6 +1,5 @@
 """Initial inventory used by schema 6 maintenance and the target converter."""
 
-# QQTOOLS-COMPAT-0029: initial schema 6 inventory for the offline cutover.
 from __future__ import annotations
 
 import hashlib

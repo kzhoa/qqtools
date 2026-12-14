@@ -171,19 +171,16 @@ def test_hydration_reflects_unchanged_phase_updates_immediately(tmp_path: Path):
     cfg = _make_cfg(tmp_path)
     task = submit(cfg, ["true"], task_id="hydr00000001", name="alpha", group="g1")
 
-    # Mutate queue_scope and reason without changing (phase, group_name, name) -> Phase 1.2 fast path.
+    # Mutate reason without changing (phase, group_name, name) -> Phase 1.2 fast path.
     with task_writer_lock(cfg, task.task_id, "g1"):
         loaded = load_task(cfg, task.task_id)
-        loaded.placement_policy["sharing_mode"] = "spillover"
-        loaded.placement_runtime["queue_scope"] = "shared"
-        loaded.state["reason"] = "shared_by_operator"
+        loaded.state["reason"] = "updated_by_operator"
         loaded.meta["revision"] += 1
         save_task(cfg, loaded)
 
     page = observer.list_tasks_page(cfg, name="alpha")
     assert len(page["items"]) == 1
-    assert page["items"][0]["queue_scope"] == "shared"
-    assert page["items"][0]["reason"] == "shared_by_operator"
+    assert page["items"][0]["reason"] == "updated_by_operator"
 
     # Delete task permanently and verify phase counts drop to 0.
     with task_writer_lock(cfg, task.task_id, "g1"):
@@ -260,10 +257,10 @@ def test_l2_upgrade_from_1_4_1_deletes_generations_and_gates_old_writers(tmp_pat
     submit(cfg, ["true"], task_id="a1b2c3d4e5f1", group="g1", name="n1")
     submit(cfg, ["true"], task_id="a1b2c3d4e5f2", group="g1", name="n2")
 
-    # Simulate a 1.4.1 project: required_capabilities=[] and legacy generations/ present.
+    # Simulate a project missing task-events-v1 with legacy generations/ present.
     schema_file = schema_version_path(cfg)
     doc = read_json(schema_file)
-    doc["schema"]["required_capabilities"] = []
+    doc["schema"]["required_capabilities"] = ["ranked-queue-v1"]
     atomic_replace(schema_file, doc)
     legacy_dir = projection.observation_path(cfg) / "generations" / "deadbeef"
     legacy_dir.mkdir(parents=True, exist_ok=True)
@@ -282,7 +279,9 @@ def test_l2_upgrade_from_1_4_1_deletes_generations_and_gates_old_writers(tmp_pat
     assert upgraded_schema.get("required_capabilities", []) != []
     # Unknown capability still fails closed.
     with pytest.raises(UnsupportedFormatError):
-        validate_project_schema({**upgraded_schema, "required_capabilities": [TASK_EVENTS_CAPABILITY, "future-v9"]})
+        validate_project_schema(
+            {**upgraded_schema, "required_capabilities": [TASK_EVENTS_CAPABILITY, "ranked-queue-v1", "future-v9"]}
+        )
 
     # Queries immediately see both tasks from the fresh snapshot.
     page = observer.list_tasks_page(cfg)

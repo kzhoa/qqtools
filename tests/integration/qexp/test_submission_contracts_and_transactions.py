@@ -626,7 +626,7 @@ def test_interruption_after_commit_preserves_verified_ids(
 def test_recovery_identifiers_are_disclosed_before_provisional_group_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    from qqtools.plugins.qexp.runtime import submission as submission_runtime
+    from qqtools.plugins.qexp.runtime.ready_v3 import ReadyIndex
     from qqtools.plugins.qexp.runtime.submission import SubmissionPending
 
     project, cfg, machine_runtime = _project(tmp_path)
@@ -636,8 +636,8 @@ def test_recovery_identifiers_are_disclosed_before_provisional_group_failure(
         encoding="utf-8",
     )
     monkeypatch.setattr(
-        submission_runtime,
-        "sync_primary_ready_group",
+        ReadyIndex,
+        "prepare_submission",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(SubmissionPending("projection failed")),
     )
 
@@ -656,7 +656,7 @@ def test_recovery_identifiers_are_disclosed_before_provisional_group_failure(
 
     captured = capsys.readouterr()
     result = json.loads(captured.out)
-    assert result["outcome"] == "pending"
+    assert result["outcome"] == "rejected"
     assert result["operation"]["id"]
     assert result["idempotency_key"]
     assert f"operation_id={result['operation']['id']}" in captured.err

@@ -36,10 +36,10 @@ from ..runtime.operation_store import (
     write_active_operation,
 )
 from ..runtime.paths import local_paths, shared_paths, task_path
+from ..runtime.placement import base_placement
 from ..runtime.progress import cleanup_local_progress
 from ..runtime.progress_cleanup_v3 import cleanup_local_progress_v3
 from ..runtime.progress_v2 import cleanup_local_progress_v2
-from ..runtime.ready import retire_current_ready_generation
 from ..runtime.records import RECORD_SCHEMA_VERSION, AttemptRecord, TaskRecord, new_id, utc_now
 from ..runtime.responsibility_capture import capture_cleanup_guard, cleanup_runtime_guard
 from ..runtime.store import atomic_replace, iter_json, read_json
@@ -97,11 +97,7 @@ def _clean_blockers(cfg: RootConfig, task: TaskRecord, *, reservation_runtime_ro
 
 
 def _cleanup_required_machines(cfg: RootConfig, task: TaskRecord) -> list[str]:
-    machines = {cfg.machine_name}
-    if task.is_ranked_queue and task.placement is not None:
-        machines.update(task.placement.get("machines") or [])
-    elif task.placement_policy is not None:
-        machines.add(task.placement_policy["home_machine"])
+    machines = {cfg.machine_name, *base_placement(task).machines}
     attempts_dir = shared_paths(cfg.shared_root)["attempts"] / task.task_id
     for path in iter_json(attempts_dir):
         machines.add(AttemptRecord.from_dict(read_json(path)).machine_name)
@@ -227,7 +223,6 @@ def _start_cleanup_operation(
         task.meta["revision"] += 1
         task.meta["updated_at"] = now
         save_task(cfg, task)
-    retire_current_ready_generation(cfg, task)
     write_event(
         cfg,
         "task_cleanup_started",
@@ -428,7 +423,8 @@ def _reconcile_cleanup_operations(
         raise ValueError("waived_unregistered_machines must be a sequence of machine names.")
     waived_unregistered = tuple(waived_unregistered_machines)
     results: list[dict[str, Any]] = []
-    for operation_path in iter_active_operation_paths(cfg, "cleanup", limit=limit, cursor=cursor):
+    operation_paths = list(iter_active_operation_paths(cfg, "cleanup", limit=limit, cursor=cursor))
+    for operation_path in operation_paths:
         operation = read_json(operation_path)
         cleanup = operation.get("cleanup", {})
         if cleanup.get("state") not in {"preparing", "waiting_ack"}:
@@ -582,12 +578,6 @@ def clean(
     }
     if dry_run:
         result["waiver_preview"] = waiver_preview
-    from ..runtime.ready.group_members_rebuild import cleanup_group_ready_member_archives
-
-    if not dry_run:
-        result["group_ready_member_archive_cleanup"] = cleanup_group_ready_member_archives(
-            cfg, max_work_items=max_work_items
-        )
 
     eligible_candidate_ids: set[str] = set()
 

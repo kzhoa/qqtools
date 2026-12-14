@@ -22,7 +22,6 @@ from qqtools.plugins.qexp.runtime.group_namespace import activate_group_authorit
 from qqtools.plugins.qexp.runtime.locks import schema_lock
 from qqtools.plugins.qexp.runtime.operation_store import active_operation_path
 from qqtools.plugins.qexp.runtime.paths import group_path
-from qqtools.plugins.qexp.runtime.ready import state
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
 from qqtools.plugins.qexp.runtime.tasks import load_task
 
@@ -115,25 +114,6 @@ def test_legacy_removal_blocks_without_changing_worker_task_or_capacity(project)
     assert current["operation_id"] != legacy["operation_id"]
 
 
-@pytest.mark.parametrize("damage", ["degraded", "missing", "absent"])
-def test_current_ready_repair_keeps_enforced_writer_floor(project, damage):
-    from qqtools.plugins.qexp.runtime.ready.rebuild import begin_ready_index_build
-
-    cfg = project
-    assert activate(cfg)
-    path = cfg.shared_root / "indexes/ready/state.json"
-    value = read_json(path)
-    if damage == "missing":
-        path.unlink()
-    else:
-        value["ready_index"]["state"] = damage
-        atomic_replace(path, value)
-    status = begin_ready_index_build(cfg, is_repair=True)
-    assert status["writer_capability"] == "ready-v2"
-    with pytest.raises(RuntimeError, match="requires writer capability"):
-        state.assert_ready_writer_compatible(cfg, "ready-v1")
-
-
 @pytest.mark.parametrize("command", ["create", "set", "pause"])
 def test_writer_resolves_namespace_after_acquiring_schema_lock(project, monkeypatch, command):
     from contextlib import contextmanager
@@ -201,26 +181,6 @@ def test_namespace_identity_is_independent_of_host_device_numbers(project, monke
     assert read_group(cfg.shared_root, "experiment")["group"]["name"] == "experiment"
 
 
-@pytest.mark.parametrize("damage", ["missing", "absent"])
-def test_lost_ready_floor_rejects_task_writes(project, damage):
-    from qqtools.plugins.qexp.runtime.tasks import save_task
-
-    cfg = project
-    task = submit(cfg, ["true"], group="experiment")
-    assert activate(cfg)
-    path = cfg.shared_root / "indexes/ready/state.json"
-    if damage == "missing":
-        path.unlink()
-    else:
-        value = read_json(path)
-        value["ready_index"]["state"] = "absent"
-        atomic_replace(path, value)
-    task.state["projection"] = "cancelled"
-    with pytest.raises(RuntimeError, match="writer floor has no ready state"):
-        save_task(cfg, task)
-    assert load_task(cfg, task.task_id).state["projection"] == "queued"
-
-
 def test_machine_status_separates_capture_from_group_activation(project, tmp_path, monkeypatch):
     from qqtools.plugins.qexp.agent.lifecycle import get_machine_agent_status
 
@@ -238,31 +198,3 @@ def test_machine_status_separates_capture_from_group_activation(project, tmp_pat
     assert active["group_authority"] == {"state": "active", "directory": "groups-v2", "diagnostic_only": True}
     group_namespace.authority_path(cfg.shared_root).write_text("broken")
     assert group_namespace.inspect_group_authority(cfg)["state"] == "unavailable"
-
-
-def test_empty_ready_activation_keeps_schema_writer_floor(project):
-    cfg = project
-    assert activate(cfg)
-    (cfg.shared_root / "indexes/ready/state.json").unlink()
-    state.ensure_ready_layout(cfg)
-    state._activate_empty_ready_index(cfg, "recreated")
-    assert state.read_state_record(cfg)[1]["writer_capability"] == "ready-v2"
-    with pytest.raises(RuntimeError, match="requires writer capability"):
-        state.assert_ready_writer_compatible(cfg, "ready-v1")
-
-
-def test_unknown_ready_writer_is_rejected_before_projection_repair(project, monkeypatch):
-    from qqtools.plugins.qexp.runtime.ready import rebuild
-
-    cfg = project
-    assert activate(cfg)
-    path = cfg.shared_root / "indexes/ready/state.json"
-    value = read_json(path)
-    value["ready_index"].update(state="degraded", writer_capability="ready-future")
-    atomic_replace(path, value)
-    monkeypatch.setattr(
-        rebuild, "_reset_ready_projection_for_repair", lambda *_args: pytest.fail("unsupported writer reset projection")
-    )
-    with pytest.raises(RuntimeError, match="unknown writer capability"):
-        rebuild.begin_ready_index_build(cfg, is_repair=True)
-    assert read_json(path) == value

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import heapq
 import json
 import math
 import os
+import re
 import shlex
 import stat
 import time
@@ -27,20 +29,34 @@ from ..runtime.group_namespace import (
     group_directory,
     read_group,
 )
+from ..runtime.observation.event_log import EventLogCorruptionError, decode_frames, events_root
 from ..runtime.operation_store import operation_exists
 from ..runtime.paths import local_paths, shared_paths, task_path
-from ..runtime.placement import task_machine_matches
-from ..runtime.project_format import RANKED_QUEUE_ACTIVATING_FENCE, RANKED_QUEUE_CAPABILITY, schema_version_path
+from ..runtime.placement import base_placement, task_machine_matches
+from ..runtime.project_format import (
+    RANKED_QUEUE_ACTIVATING_FENCE,
+    RANKED_QUEUE_CAPABILITY,
+    UnsupportedFormatError,
+    schema_version_path,
+)
 from ..runtime.project_format import project_id as compute_project_id
-from ..runtime.ready.index import classify_ready_marker
-from ..runtime.ready.traversal import ReadyCursor, _cursor_path, _default_cursor, load_ready_cursor, peek_ready_marker
+from ..runtime.ready_v3 import (
+    READY_V3_SCHEMA_VERSION,
+    BucketEntry,
+    MatchedBucket,
+    ready_v3_bucket_page_path,
+    ready_v3_dirty_dir,
+    ready_v3_owner_manifest_path,
+    ready_v3_owner_subsets_path,
+    ready_v3_owners_path,
+    ready_v3_state_path,
+)
 from ..runtime.records import TaskRecord, normalize_group_record, utc_now, validate_identifier
 from ..runtime.store import JSONRecordSizeError
 from ..runtime.submission_control import SubmissionControlUnavailable, read_submission_state
-from ..runtime.work_budget import SliceBudget, WorkBudgetPolicy
 
 SCHEMA_VERSION = 1
-SUPPORTED_SCHEDULING_MODEL = "cursor_v1"
+SCHEDULING_MODEL = "ranked_queue_v1"
 
 DEFAULT_MAX_MACHINES = 32
 DEFAULT_MAX_CANDIDATES_PER_ROUTE = 32
@@ -49,6 +65,7 @@ DEFAULT_MAX_TASK_HYDRATIONS = 128
 DEFAULT_MAX_TOTAL_BYTES = 2 * 1024 * 1024  # 2 MiB
 DEFAULT_WALL_BUDGET_MS = 1500
 _DEFAULT_HEARTBEAT_INTERVAL_SECONDS = 10.0
+_SEQ_FILE_RE = re.compile(r"^([0-9]{8})\.(json|jsonl)$")
 
 
 class QueueBudgetExhausted(Exception):
@@ -417,45 +434,40 @@ def _parse_iso_utc(raw: object) -> datetime | None:
 
 
 def _detect_scheduling_model(cfg: RootConfig, budget: QueueObservationBudget) -> tuple[str, list[str]]:
-    """Select the projection engine strictly from the Project's activated protocol."""
-    model = SUPPORTED_SCHEDULING_MODEL
-    active_features: list[str] = []
+    """Verify the Project is an active ranked-queue-v1 Project under the shared budget."""
+    active_features: list[str] = [RANKED_QUEUE_CAPABILITY]
     try:
         schema_doc = budget.read_json_cached(schema_version_path(cfg), max_single_bytes=65536, record_type="schema")
-        schema = schema_doc.get("schema")
-        if isinstance(schema, Mapping):
-            declared = schema.get("scheduling_model")
-            if isinstance(declared, str) and declared:
-                model = declared
-            features = schema.get("active_features")
-            if isinstance(features, list) and all(isinstance(item, str) for item in features):
-                active_features = list(features)
-            caps = schema.get("required_capabilities")
-            if isinstance(caps, list) and all(isinstance(item, str) for item in caps):
-                if RANKED_QUEUE_ACTIVATING_FENCE in caps and not (isinstance(declared, str) and declared):
-                    model = RANKED_QUEUE_ACTIVATING_FENCE
-                    if not active_features:
-                        active_features = [RANKED_QUEUE_ACTIVATING_FENCE]
-                elif RANKED_QUEUE_CAPABILITY in caps and not (isinstance(declared, str) and declared):
-                    model = "ranked_queue_v1"
-                    if not active_features:
-                        active_features = [RANKED_QUEUE_CAPABILITY]
-    except (FileNotFoundError, OSError, TypeError, ValueError, QueueBudgetExhausted):
-        pass
-    scheduling_path = cfg.shared_root / "project" / "scheduling.json"
-    try:
-        sched_doc = budget.read_json_cached(scheduling_path, max_single_bytes=65536, record_type="scheduling")
-        sched = sched_doc.get("scheduling") if isinstance(sched_doc.get("scheduling"), Mapping) else sched_doc
-        if isinstance(sched, Mapping):
-            declared = sched.get("scheduling_model") or sched.get("model")
-            if isinstance(declared, str) and declared:
-                model = declared
-            features = sched.get("active_features")
-            if isinstance(features, list) and all(isinstance(item, str) for item in features):
-                active_features = list(features)
-    except (FileNotFoundError, OSError, TypeError, ValueError, QueueBudgetExhausted):
-        pass
-    return model, active_features
+    except FileNotFoundError:
+        return SCHEDULING_MODEL, active_features
+    except QueueBudgetExhausted:
+        return SCHEDULING_MODEL, active_features
+    except (OSError, TypeError, ValueError) as exc:
+        raise UnsupportedFormatError(f"unreadable schema: {exc}") from exc
+
+    schema = schema_doc.get("schema")
+    if not isinstance(schema, Mapping):
+        raise UnsupportedFormatError(None)
+    caps = schema.get("required_capabilities")
+    if not isinstance(caps, list) or not all(isinstance(item, str) for item in caps):
+        raise UnsupportedFormatError(dict(schema))
+    if RANKED_QUEUE_ACTIVATING_FENCE in caps:
+        raise UnsupportedFormatError(dict(schema))
+    if RANKED_QUEUE_CAPABILITY not in caps:
+        raise UnsupportedFormatError(
+            dict(schema),
+            message=(
+                f"Project has not activated {RANKED_QUEUE_CAPABILITY!r}; "
+                "wait for automatic peer activation or run "
+                "`qexp admin upgrade advance --project PATH --enable-ranked-queue`."
+            ),
+        )
+    features = schema.get("active_features")
+    if isinstance(features, list) and all(isinstance(item, str) for item in features):
+        active_features = list(features)
+        if RANKED_QUEUE_CAPABILITY not in active_features:
+            active_features.append(RANKED_QUEUE_CAPABILITY)
+    return SCHEDULING_MODEL, active_features
 
 
 def _discover_machines(
@@ -1116,7 +1128,7 @@ def _observe_machine_state(
         "external_vram": external_vram_summary,
         "cpu_lane": cpu_lane,
         "idle_job": idle_job,
-        "cursors": {},
+        "matched_buckets": [],
         "observed_candidates": {"gpu": None, "cpu": None},
         "waiting_candidates": [],
         "external_blockers": [],
@@ -1131,22 +1143,19 @@ def _eligible_machines_for_task(
     group_record: Mapping[str, Any] | None,
     all_machines: list[str],
 ) -> list[str]:
-    if task.placement_runtime.get("queue_scope") == "home":
-        home = task.placement_policy.get("home_machine")
-        return [home] if isinstance(home, str) and home else []
-    candidates: list[str] = []
+    placement = base_placement(task)
     if group_record is not None:
         worker_set = group_record.get("worker_set")
         if isinstance(worker_set, Mapping):
             pool = sorted(m for m, w in worker_set.items() if isinstance(w, Mapping) and w.get("state") == "active")
         else:
             pool = all_machines
+    elif placement.mode == "machines":
+        registered = set(all_machines)
+        pool = [m for m in placement.machines if m in registered] or list(placement.machines)
     else:
         pool = all_machines
-    for m in pool:
-        if task_machine_matches(task, m):
-            candidates.append(m)
-    return candidates
+    return [m for m in pool if task_machine_matches(task, m)]
 
 
 def _classify_gpu_fit_and_reason(
@@ -1158,33 +1167,20 @@ def _classify_gpu_fit_and_reason(
     group_used_gpus: int,
     group_gpu_usage_known: bool = True,
     has_primary_demand: bool,
-    hol_blocker_task_id: str | None,
     is_observed_candidate: bool,
-    now_dt: datetime,
-) -> tuple[str, str, str | None, str | None]:
-    """Return ``(fit, reason, blocked_by_task_id, offer_delayed_until)`` for one GPU Task."""
-    offer_delayed_until: str | None = None
-    if (
-        task.placement_runtime.get("queue_scope") == "home"
-        and task.placement_policy.get("sharing_mode") == "spillover"
-        and task.placement_policy.get("home_machine") == machine_view["machine_name"]
-    ):
-        offer_raw = task.placement_runtime.get("offer_eligible_at")
-        offer_dt = _parse_iso_utc(offer_raw)
-        if offer_dt is not None and offer_dt > now_dt and isinstance(offer_raw, str):
-            offer_delayed_until = offer_raw
-
+) -> tuple[str, str]:
+    """Return ``(fit, reason)`` for one First-Fit ranked GPU Task."""
     if machine_view["freshness"] != "fresh" or machine_view["resource_freshness"] != "fresh":
-        return "unknown", "machine_unavailable", None, offer_delayed_until
+        return "unknown", "machine_unavailable"
 
     req = task.spec.requested_gpus
     visible_count = len(machine_view["visible_gpu_ids"])
     unreserved_count = len(machine_view["unreserved_gpu_ids"])
     usable_count = len(machine_view["usable_unreserved_gpu_ids"])
 
-    # Permanent infeasibility checked BEFORE transient group_gpu_limit (§3.3).
+    # Permanent infeasibility checked BEFORE transient group_gpu_limit.
     if req > visible_count or (gpu_limit_gpus is not None and req > gpu_limit_gpus):
-        return "infeasible_width", "infeasible_width", None, offer_delayed_until
+        return "infeasible_width", "infeasible_width"
 
     if req > unreserved_count:
         fit = "needs_more_gpus"
@@ -1194,34 +1190,31 @@ def _classify_gpu_fit_and_reason(
         fit = "fits"
 
     if admission_role == "borrow" and has_primary_demand:
-        return fit, "borrow_waiting_primary", None, offer_delayed_until
+        return fit, "borrow_waiting_primary"
 
     if gpu_limit_gpus is not None:
         if group_used_gpus + req > gpu_limit_gpus:
-            return "needs_more_gpus", "group_gpu_limit", None, offer_delayed_until
+            return "needs_more_gpus", "group_gpu_limit"
         if not group_gpu_usage_known and len(machine_view["reserved_gpu_ids"]) + req > gpu_limit_gpus:
-            return "unknown", "unresolved", None, offer_delayed_until
-
-    if hol_blocker_task_id is not None:
-        return fit, "blocked_behind_hol", hol_blocker_task_id, offer_delayed_until
+            return "unknown", "unresolved"
 
     if fit == "needs_more_gpus":
-        return fit, "hol_waiting_gpus", None, offer_delayed_until
+        return fit, "waiting_gpus"
 
     if fit == "external_vram_hold":
-        return fit, "external_vram_hold", None, offer_delayed_until
+        return fit, "external_vram_hold"
 
     if is_observed_candidate:
-        return "fits", "first_observed_candidate", None, offer_delayed_until
-    return "fits", "queued", None, offer_delayed_until
+        return "fits", "first_observed_candidate"
+    return "fits", "queued"
 
 
 _CPU_REASON_PRIORITY: dict[str, int] = {
     "first_observed_candidate": 0,
-    "hol_waiting_cpus": 1,
-    "blocked_behind_hol": 2,
-    "borrow_waiting_primary": 3,
-    "queued": 4,
+    "waiting_cpus": 1,
+    "borrow_waiting_primary": 2,
+    "queued": 3,
+    "task_paused": 4,
     "group_paused": 5,
     "dependency_pending": 6,
     "infeasible_width": 7,
@@ -1236,109 +1229,624 @@ def _classify_cpu_fit_and_reason(
     machine_view: Mapping[str, Any],
     admission_role: str,
     has_primary_demand: bool,
-    hol_blocker_task_id: str | None,
     is_observed_candidate: bool,
-) -> tuple[str, str, str | None]:
+) -> tuple[str, str]:
     if machine_view["freshness"] != "fresh":
-        return "unknown", "machine_unavailable", None
+        return "unknown", "machine_unavailable"
     cpu_lane = machine_view["cpu_lane"]
     req = task.spec.requested_cpus or 1
     if cpu_lane.get("observable"):
         cap = int(cpu_lane.get("capacity_slots") or 0)
         used = int(cpu_lane.get("reserved_slots") or 0)
         if req > cap:
-            return "infeasible_width", "infeasible_width", None
+            return "infeasible_width", "infeasible_width"
         fit = "fits" if req <= max(0, cap - used) else "needs_more_cpus"
     else:
-        # Never infer remote CPU fit (§3.1, §4.2).
+        # Never infer remote CPU fit.
         fit = "unknown"
     if admission_role == "borrow" and has_primary_demand:
-        return fit, "borrow_waiting_primary", None
-    if hol_blocker_task_id is not None:
-        return fit, "blocked_behind_hol", hol_blocker_task_id
+        return fit, "borrow_waiting_primary"
     if fit == "needs_more_cpus":
-        return fit, "hol_waiting_cpus", None
+        return fit, "waiting_cpus"
     if is_observed_candidate:
-        return fit, "first_observed_candidate", None
-    return fit, "queued", None
+        return fit, "first_observed_candidate"
+    return fit, "queued"
 
 
-def _load_ready_cursor_with_fallback(
+def _is_submission_committed_budgeted(
     target_cfg: RootConfig,
-    cursor_namespace: str,
-    scope: str,
+    task: TaskRecord,
     budget: QueueObservationBudget,
-) -> tuple[ReadyCursor, bool]:
-    """Load persisted cursor and report whether a corrupt/unreadable file triggered fallback."""
-    path = _cursor_path(target_cfg.shared_root, cursor_namespace, target_cfg.machine_name, scope)  # type: ignore[arg-type]
-    if not path.exists():
-        return _default_cursor(cursor_namespace, target_cfg.machine_name, scope), False  # type: ignore[arg-type]
+) -> tuple[bool, bool]:
+    """Return ``(is_committed, unresolved)`` strictly read-only."""
+    op_id = task.submission_operation_id
+    if not op_id:
+        return True, False
     try:
-        raw = budget.read_json_cached(path, max_single_bytes=65536, record_type="ready_cursor")
-        cursor_obj = raw.get("cursor")
-        if not isinstance(cursor_obj, Mapping):
-            raise ValueError("cursor missing")
-        loaded = load_ready_cursor(
-            target_cfg,
-            cursor_namespace,
-            scope,  # type: ignore[arg-type]
-            read_json_fn=budget.read_json_cached,
-        )
-        # If the persisted file had a non-zero revision or invalid schema, detect fallback.
-        expected_rev = cursor_obj.get("revision")
-        if type(expected_rev) is not int or expected_rev < 0 or loaded.revision != expected_rev:
-            return loaded, True
-        if loaded.partition != cursor_obj.get("partition") or loaded.after_name != cursor_obj.get("after_name"):
-            return loaded, True
-        return loaded, False
+        state = budget.read_submission_state_cached(target_cfg, op_id)
+    except FileNotFoundError:
+        return False, False
     except QueueBudgetExhausted:
         raise
-    except (OSError, KeyError, TypeError, ValueError):
-        return _default_cursor(cursor_namespace, target_cfg.machine_name, scope), True  # type: ignore[arg-type]
+    except (SubmissionControlUnavailable, OSError, RuntimeError, TypeError, ValueError, KeyError):
+        return False, True
+    return state == "committed", False
+
+
+def _read_ready_v3_header_budgeted(
+    shared_root: Path,
+    budget: QueueObservationBudget,
+) -> tuple[Mapping[str, Any] | None, bool, Mapping[str, Any], bool]:
+    """Read ready_v3 state, dirty-marker presence, and owners catalog without writing."""
+    state_path = ready_v3_state_path(shared_root)
+    try:
+        raw_state = budget.read_json_cached(state_path, max_single_bytes=65536, record_type="ready_v3_state")
+    except FileNotFoundError:
+        return None, False, {}, False
+    except QueueBudgetExhausted:
+        raise
+    except (OSError, TypeError, ValueError):
+        return None, False, {}, True
+
+    body = raw_state.get("ready_v3")
+    if (
+        not isinstance(body, Mapping)
+        or body.get("schema_version") != READY_V3_SCHEMA_VERSION
+        or body.get("state") not in {"active", "dirty", "building", "rebuilding", "degraded"}
+        or type(body.get("index_revision")) is not int
+        or type(body.get("rebuild_generation")) is not int
+    ):
+        return None, False, {}, True
+
+    has_dirty = False
+    dirty_dir = ready_v3_dirty_dir(shared_root)
+    if dirty_dir.is_dir():
+        try:
+            with os.scandir(dirty_dir) as entries:
+                has_dirty = any(
+                    entry.name.endswith(".json") and entry.is_file(follow_symlinks=False) for entry in entries
+                )
+        except OSError:
+            return body, True, {}, True
+
+    owners_path = ready_v3_owners_path(shared_root)
+    try:
+        owners_doc = budget.read_json_cached(owners_path, max_single_bytes=262144, record_type="ready_v3_owners")
+    except FileNotFoundError:
+        return body, has_dirty, {}, False
+    except QueueBudgetExhausted:
+        raise
+    except (OSError, TypeError, ValueError):
+        return body, has_dirty, {}, True
+
+    owners_body = owners_doc.get("owners")
+    entries_map = owners_body.get("entries") if isinstance(owners_body, Mapping) else None
+    if not isinstance(entries_map, Mapping):
+        return body, has_dirty, {}, True
+    return body, has_dirty, entries_map, False
+
+
+def _list_matching_buckets_budgeted(
+    shared_root: Path,
+    owners_entries: Mapping[str, Any],
+    *,
+    machine_name: str,
+    lane: str,
+    budget: QueueObservationBudget,
+) -> tuple[list[MatchedBucket], bool]:
+    """Discover populated ready_v3 buckets eligible for *machine_name* on *lane* under shared budget."""
+    matched: list[MatchedBucket] = []
+    incomplete = False
+    for owner_key, owner_meta in sorted(owners_entries.items()):
+        if not isinstance(owner_meta, Mapping):
+            incomplete = True
+            continue
+        owner_type = owner_meta.get("owner_type")
+        group_name: str | None = None
+        if owner_type == "group":
+            raw_group = owner_meta.get("group_name")
+            if not isinstance(raw_group, str) or not raw_group:
+                continue
+            group_name = raw_group
+        elif owner_type == "machine":
+            if owner_meta.get("machine_name") != machine_name:
+                continue
+        elif owner_type != "standalone":
+            continue
+
+        manifest_path = ready_v3_owner_manifest_path(shared_root, owner_key)
+        try:
+            manifest_doc = budget.read_json_cached(
+                manifest_path, max_single_bytes=262144, record_type="ready_v3_manifest"
+            )
+        except QueueBudgetExhausted:
+            raise
+        except (FileNotFoundError, OSError, TypeError, ValueError):
+            incomplete = True
+            continue
+
+        manifest = manifest_doc.get("manifest")
+        buckets = manifest.get("buckets") if isinstance(manifest, Mapping) else None
+        if not isinstance(manifest, Mapping) or not isinstance(buckets, Mapping):
+            incomplete = True
+            continue
+        if manifest.get("revision") != owner_meta.get("revision"):
+            incomplete = True
+            continue
+        if not buckets:
+            continue
+
+        subsets_entries: Mapping[str, Any] | None = None
+        for bname, bmeta in sorted(buckets.items()):
+            if not isinstance(bmeta, Mapping) or bmeta.get("lane") != lane:
+                continue
+            try:
+                width = int(bmeta["width"])
+                revision = int(bmeta["revision"])
+                page_count = int(bmeta["page_count"])
+                entry_count = int(bmeta["entry_count"])
+                elig = str(bmeta["eligibility_key"])
+            except (KeyError, TypeError, ValueError):
+                incomplete = True
+                continue
+            if page_count <= 0 or entry_count <= 0:
+                continue
+            if elig == "pool":
+                if owner_type != "group":
+                    continue
+            elif elig.startswith("pin."):
+                if elig[len("pin.") :] != machine_name:
+                    continue
+            elif elig.startswith("subset."):
+                if subsets_entries is None:
+                    subsets_path = ready_v3_owner_subsets_path(shared_root, owner_key)
+                    try:
+                        subsets_doc = budget.read_json_cached(
+                            subsets_path, max_single_bytes=262144, record_type="ready_v3_subsets"
+                        )
+                        raw_sub = subsets_doc.get("subsets")
+                        raw_entries = raw_sub.get("entries") if isinstance(raw_sub, Mapping) else None
+                        if not isinstance(raw_entries, Mapping):
+                            raise ValueError("subsets entries missing")
+                        subsets_entries = raw_entries
+                    except QueueBudgetExhausted:
+                        raise
+                    except (FileNotFoundError, OSError, TypeError, ValueError):
+                        incomplete = True
+                        break
+                sid = elig[len("subset.") :]
+                raw_machines = subsets_entries.get(sid)
+                if not isinstance(raw_machines, list) or not all(isinstance(m, str) for m in raw_machines):
+                    incomplete = True
+                    continue
+                if machine_name not in raw_machines:
+                    continue
+            else:
+                continue
+
+            raw_bounds = bmeta.get("page_bounds")
+            parsed_bounds: list[tuple[int, str, int, str, int]] = []
+            if isinstance(raw_bounds, list):
+                try:
+                    for pb in raw_bounds:
+                        if isinstance(pb, Mapping):
+                            parsed_bounds.append(
+                                (
+                                    int(pb["min_rank"]),
+                                    str(pb["min_task_id"]),
+                                    int(pb["max_rank"]),
+                                    str(pb["max_task_id"]),
+                                    int(pb["entry_count"]),
+                                )
+                            )
+                except (KeyError, TypeError, ValueError):
+                    incomplete = True
+                    continue
+            matched.append(
+                MatchedBucket(
+                    owner_key=owner_key,
+                    bucket_name=bname,
+                    bucket_key=f"{owner_key}/{bname}",
+                    eligibility_key=elig,
+                    lane=lane,
+                    width=width,
+                    revision=revision,
+                    page_count=page_count,
+                    entry_count=entry_count,
+                    group_name=group_name,
+                    page_bounds=tuple(parsed_bounds),
+                )
+            )
+    return matched, incomplete
+
+
+def _read_bucket_page_budgeted(
+    shared_root: Path,
+    bucket: MatchedBucket,
+    page_index: int,
+    budget: QueueObservationBudget,
+) -> list[BucketEntry] | None:
+    """Read and verify one ready_v3 bucket page strictly through QueueObservationBudget."""
+    expected_rev = bucket.revision if bucket.revision > 0 else None
+    path = ready_v3_bucket_page_path(
+        shared_root,
+        bucket.owner_key,
+        bucket.bucket_name,
+        page_index,
+        revision=expected_rev,
+    )
+    try:
+        doc = budget.read_json_cached(path, max_single_bytes=131072, record_type="ready_v3_page")
+    except FileNotFoundError:
+        if expected_rev is None:
+            return None
+        fallback = ready_v3_bucket_page_path(shared_root, bucket.owner_key, bucket.bucket_name, page_index)
+        try:
+            doc = budget.read_json_cached(fallback, max_single_bytes=131072, record_type="ready_v3_page")
+        except FileNotFoundError:
+            return None
+        except QueueBudgetExhausted:
+            raise
+        except (OSError, TypeError, ValueError):
+            return None
+    except QueueBudgetExhausted:
+        raise
+    except (OSError, TypeError, ValueError):
+        return None
+
+    body = doc.get("page")
+    if not isinstance(body, Mapping) or not isinstance(body.get("entries"), list):
+        return None
+    if body.get("bucket_key") != bucket.bucket_key or body.get("page_index") != page_index:
+        return None
+    if expected_rev is not None and body.get("revision") != expected_rev:
+        return None
+    try:
+        entries = [BucketEntry.from_dict(item) for item in body["entries"] if isinstance(item, dict)]
+    except (KeyError, TypeError, ValueError):
+        return None
+    if len(entries) != len(body["entries"]):
+        return None
+    if page_index < len(bucket.page_bounds) and len(entries) != bucket.page_bounds[page_index][4]:
+        return None
+    return entries
+
+
+def _discover_paused_queued_tasks_budgeted(
+    cfg: RootConfig,
+    budget: QueueObservationBudget,
+    *,
+    group_filter: str | None = None,
+) -> tuple[list[TaskRecord], bool]:
+    """Discover single-Task paused queued Tasks with zero disk writes or lock acquisitions."""
+    shared_root = cfg.shared_root
+    target_cfg = RootConfig.from_canonical_paths(shared_root, cfg.project_root, cfg.machine_name, cfg.runtime_root)
+    obs_state_path = shared_paths(shared_root)["indexes"] / "task-observation" / "state.json"
+    candidate_ids: list[str] = []
+    incomplete = False
+
+    if obs_state_path.exists():
+        try:
+            obs_state = budget.read_json_cached(
+                obs_state_path, max_single_bytes=65536, record_type="task_observation_state"
+            )
+            epoch = obs_state.get("generation") if obs_state.get("state") == "active" else None
+            if isinstance(epoch, str) and epoch:
+                epoch_path = events_root(cfg) / epoch
+                snaps_path = epoch_path / "snapshots"
+                streams_path = epoch_path / "streams"
+                latest_snap_seq = 0
+                latest_snap_file: Path | None = None
+                if snaps_path.is_dir():
+                    with os.scandir(snaps_path) as snap_entries:
+                        for entry in snap_entries:
+                            m = _SEQ_FILE_RE.fullmatch(entry.name)
+                            if m and m.group(2) == "json" and entry.is_file(follow_symlinks=False):
+                                seq = int(m.group(1))
+                                if seq > latest_snap_seq:
+                                    latest_snap_seq = seq
+                                    latest_snap_file = snaps_path / entry.name
+
+                # Pre-check total event-log bytes so historical logs never starve active queue budget.
+                estimated_bytes = 0
+                if latest_snap_file is not None:
+                    estimated_bytes += latest_snap_file.lstat().st_size
+                stream_files: list[tuple[str, int, Path]] = []
+                if streams_path.is_dir():
+                    with os.scandir(streams_path) as m_dirs:
+                        for m_entry in sorted(m_dirs, key=lambda item: item.name):
+                            if not m_entry.is_dir(follow_symlinks=False):
+                                continue
+                            with os.scandir(m_entry.path) as seg_entries:
+                                for seg in sorted(seg_entries, key=lambda item: item.name):
+                                    m = _SEQ_FILE_RE.fullmatch(seg.name)
+                                    if m and m.group(2) == "jsonl" and seg.is_file(follow_symlinks=False):
+                                        seg_path = Path(m_entry.path) / seg.name
+                                        estimated_bytes += seg_path.lstat().st_size
+                                        stream_files.append((m_entry.name, int(m.group(1)), seg_path))
+
+                remaining_bytes = max(0, budget.max_total_bytes - budget.bytes_consumed)
+                if estimated_bytes <= max(65536, remaining_bytes // 2):
+                    # Replay rolled-back submissions + latest winner per (task_id, submission_op_id) in memory.
+                    rolled_back: set[tuple[str, str]] = set()
+                    permanent_deleted: set[str] = set()
+                    sub_rows: dict[tuple[str, str], tuple[str, int, str | None, str | None]] = {}
+                    hwm: dict[str, tuple[int, int]] = {}
+                    if latest_snap_file is not None:
+                        snap_doc = budget.read_json_cached(
+                            latest_snap_file, max_single_bytes=1048576, record_type="task_events_snapshot"
+                        )
+                        raw_hwm = snap_doc.get("high_water_marks")
+                        if isinstance(raw_hwm, Mapping):
+                            for hm, pos in raw_hwm.items():
+                                if isinstance(pos, Mapping):
+                                    hwm[str(hm)] = (int(pos.get("segment_seq", 0)), int(pos.get("byte_offset", 0)))
+                        raw_tasks = snap_doc.get("tasks")
+                        if isinstance(raw_tasks, Mapping):
+                            for tid, row in raw_tasks.items():
+                                if not isinstance(row, Mapping):
+                                    continue
+                                sub_id = str(row.get("submission_operation_id") or "")
+                                if row.get("permanent"):
+                                    permanent_deleted.add(str(tid))
+                                elif row.get("deleted"):
+                                    rolled_back.add((str(tid), sub_id))
+                                else:
+                                    sub_rows[(str(tid), sub_id)] = (
+                                        str(row.get("created_at") or ""),
+                                        int(row.get("task_revision", 0)),
+                                        row.get("phase") if isinstance(row.get("phase"), str) else None,
+                                        row.get("group_name") if isinstance(row.get("group_name"), str) else None,
+                                    )
+
+                    for m_name, seq, seg_path in stream_files:
+                        hwm_seq, hwm_off = hwm.get(m_name, (0, 0))
+                        if seq < hwm_seq:
+                            continue
+                        raw_seg = budget.read_bytes_budgeted(
+                            seg_path, max_single_bytes=1048576, record_type="task_events_segment"
+                        )
+                        start_off = hwm_off if seq == hwm_seq else 0
+                        if start_off >= len(raw_seg):
+                            continue
+                        frames, _next_off, _trunc = decode_frames(raw_seg[start_off:], start_offset=start_off)
+                        for _end_off, ev in frames:
+                            tid = str(ev["task_id"])
+                            if tid in permanent_deleted:
+                                continue
+                            sub_id = str(ev.get("submission_operation_id") or "")
+                            if ev["op"] == "delete":
+                                if ev.get("permanent"):
+                                    permanent_deleted.add(tid)
+                                    for key in [k for k in sub_rows if k[0] == tid]:
+                                        sub_rows.pop(key, None)
+                                else:
+                                    rolled_back.add((tid, sub_id))
+                                    sub_rows.pop((tid, sub_id), None)
+                            else:
+                                if (tid, sub_id) in rolled_back:
+                                    continue
+                                ev_rev = int(ev.get("task_revision", 0))
+                                prev = sub_rows.get((tid, sub_id))
+                                if prev is None or ev_rev >= prev[1]:
+                                    sub_rows[(tid, sub_id)] = (
+                                        str(ev.get("created_at") or ""),
+                                        ev_rev,
+                                        ev.get("phase") if isinstance(ev.get("phase"), str) else None,
+                                        ev.get("group_name") if isinstance(ev.get("group_name"), str) else None,
+                                    )
+
+                    winners: dict[str, tuple[tuple[str, str], str | None, str | None]] = {}
+                    for (tid, sub_id), (created_at, _rev, phase, grp) in sub_rows.items():
+                        order_key = (created_at, sub_id)
+                        cur_win = winners.get(tid)
+                        if cur_win is None or order_key > cur_win[0]:
+                            winners[tid] = (order_key, phase, grp)
+                    for tid, (_ord, phase, grp) in sorted(winners.items()):
+                        if phase == "queued" and (group_filter is None or grp == group_filter):
+                            candidate_ids.append(tid)
+        except QueueBudgetExhausted:
+            incomplete = True
+        except (EventLogCorruptionError, OSError, TypeError, ValueError, KeyError):
+            incomplete = True
+    else:
+        tasks_dir = shared_paths(shared_root)["tasks"]
+        if tasks_dir.is_dir():
+            try:
+                remaining_hydrations = max(0, budget.max_task_hydrations - budget.task_hydrations_consumed)
+                with os.scandir(tasks_dir) as entries:
+                    for entry in sorted(entries, key=lambda item: item.name):
+                        if not entry.name.endswith(".json") or not entry.is_file(follow_symlinks=False):
+                            continue
+                        if len(candidate_ids) >= remaining_hydrations:
+                            incomplete = True
+                            break
+                        candidate_ids.append(entry.name[:-5])
+            except OSError:
+                incomplete = True
+
+    paused_tasks: list[TaskRecord] = []
+    for tid in candidate_ids:
+        try:
+            task = budget.hydrate_task(shared_root, tid)
+        except QueueBudgetExhausted:
+            incomplete = True
+            break
+        if task is None or not task.is_ranked_queue or not task.is_paused or task.queue_rank is None:
+            continue
+        if task.state.get("projection") != "queued":
+            continue
+        if task.claim_control.get("active_claim") is not None:
+            continue
+        if task.control.get("cancellation_requested_at") is not None:
+            continue
+        try:
+            committed, unresolved = _is_submission_committed_budgeted(target_cfg, task, budget)
+        except QueueBudgetExhausted:
+            incomplete = True
+            break
+        if unresolved:
+            incomplete = True
+            continue
+        if not committed:
+            continue
+        paused_tasks.append(task)
+
+    paused_tasks.sort(key=lambda item: (int(item.queue_rank or 0), item.task_id))
+    return paused_tasks, incomplete
+
+
+@dataclass(slots=True)
+class _MergedBucketStream:
+    bucket: MatchedBucket
+    page_index: int = 0
+    entries: list[BucketEntry] = field(default_factory=list)
+    offset: int = 0
+    loaded: bool = False
+
+
+def _iter_ranked_lane_items_budgeted(
+    shared_root: Path,
+    matched_buckets: list[MatchedBucket],
+    paused_tasks: list[TaskRecord],
+    *,
+    lane: str,
+    budget: QueueObservationBudget,
+) -> tuple[list[tuple[int, str, BucketEntry | None, TaskRecord | None]], bool]:
+    """Merge matching ready_v3 bucket entries and paused Tasks in strict ``(queue_rank, task_id)`` order."""
+    streams = [_MergedBucketStream(bucket=b) for b in matched_buckets if b.page_count > 0]
+    # Heap items: (rank, task_id, kind, index, is_loaded)
+    # kind == 0: ready_v3 bucket stream; kind == 1: pre-hydrated paused Task
+    heap: list[tuple[int, str, int, int, bool]] = []
+    incomplete = False
+
+    def _push_stream(s_idx: int) -> None:
+        nonlocal incomplete
+        st = streams[s_idx]
+        if st.page_index >= st.bucket.page_count:
+            return
+        if st.loaded and st.offset < len(st.entries):
+            e = st.entries[st.offset]
+            heapq.heappush(heap, (int(e.queue_rank), e.task_id, 0, s_idx, True))
+            return
+        if len(st.bucket.page_bounds) == st.bucket.page_count:
+            pb = st.bucket.page_bounds[st.page_index]
+            heapq.heappush(heap, (int(pb[0]), str(pb[1]), 0, s_idx, False))
+            return
+        try:
+            loaded = _read_bucket_page_budgeted(shared_root, st.bucket, st.page_index, budget)
+        except QueueBudgetExhausted:
+            incomplete = True
+            return
+        if loaded is None:
+            incomplete = True
+            return
+        st.entries = loaded
+        st.offset = 0
+        st.loaded = True
+        if st.entries:
+            e = st.entries[0]
+            heapq.heappush(heap, (int(e.queue_rank), e.task_id, 0, s_idx, True))
+        else:
+            st.page_index += 1
+            st.loaded = False
+            _push_stream(s_idx)
+
+    for idx in range(len(streams)):
+        _push_stream(idx)
+    lane_paused = [t for t in paused_tasks if (lane == "cpu") == t.spec.is_cpu_only and t.queue_rank is not None]
+    for p_idx, p_task in enumerate(lane_paused):
+        heapq.heappush(heap, (int(p_task.queue_rank or 0), p_task.task_id, 1, p_idx, True))
+
+    merged: list[tuple[int, str, BucketEntry | None, TaskRecord | None]] = []
+    hard_cap = max(128, budget.max_candidates_per_route * 4)
+    while heap:
+        try:
+            budget.check_wall_time()
+        except QueueBudgetExhausted:
+            incomplete = True
+            break
+        rank, tid, kind, idx, is_loaded = heapq.heappop(heap)
+        if kind == 1:
+            merged.append((rank, tid, None, lane_paused[idx]))
+        else:
+            st = streams[idx]
+            if not is_loaded:
+                try:
+                    loaded = _read_bucket_page_budgeted(shared_root, st.bucket, st.page_index, budget)
+                except QueueBudgetExhausted:
+                    incomplete = True
+                    break
+                if loaded is None:
+                    incomplete = True
+                    break
+                st.entries = loaded
+                st.offset = 0
+                st.loaded = True
+                if st.entries:
+                    e = st.entries[0]
+                    heapq.heappush(heap, (int(e.queue_rank), e.task_id, 0, idx, True))
+                else:
+                    st.page_index += 1
+                    st.loaded = False
+                    _push_stream(idx)
+                continue
+            entry = st.entries[st.offset]
+            st.offset += 1
+            merged.append((int(entry.queue_rank), entry.task_id, entry, None))
+            if st.offset < len(st.entries):
+                nxt = st.entries[st.offset]
+                heapq.heappush(heap, (int(nxt.queue_rank), nxt.task_id, 0, idx, True))
+            else:
+                st.page_index += 1
+                st.entries = []
+                st.offset = 0
+                st.loaded = False
+                _push_stream(idx)
+        if len(merged) >= hard_cap:
+            if heap:
+                incomplete = True
+            break
+    return merged, incomplete
 
 
 def _scan_machine_queues(
     cfg: RootConfig,
-    proj_id: str,
     machine_view: dict[str, Any],
     group_gpu_usage: Mapping[str, int],
     *,
     group_gpu_usage_known: bool = True,
+    ready_v3_state: Mapping[str, Any] | None,
+    ready_v3_has_dirty: bool,
+    ready_v3_owners: Mapping[str, Any],
+    ready_v3_corrupt: bool,
+    paused_tasks: list[TaskRecord],
     all_machines: list[str],
     group_filter: str | None,
     budget: QueueObservationBudget,
-    now_dt: datetime,
     dependency_waiting_map: dict[str, dict[str, Any]],
     cpu_waiting_map: dict[str, dict[str, Any]],
 ) -> bool:
-    """Scan ready routes for one Machine M using a synthetic read-only RootConfig.
-
-    Returns ``True`` if observation was truncated or incomplete.
-    """
+    """Scan ready_v3 buckets + paused Tasks for one Machine M in ``(queue_rank, task_id)`` First-Fit order."""
     machine_name = machine_view["machine_name"]
     target_cfg = RootConfig.from_canonical_paths(cfg.shared_root, cfg.project_root, machine_name, cfg.runtime_root)
 
-    # Check ready index state without writing.
-    ready_state_path = shared_paths(cfg.shared_root)["ready"] / "state.json"
-    try:
-        state_doc = budget.read_json_cached(ready_state_path, max_single_bytes=65536, record_type="ready_state")
-        ready_status = state_doc.get("ready_index")
-        if not isinstance(ready_status, Mapping) or ready_status.get("state") != "active":
-            machine_view["warnings"].append("ready_index_inactive")
-            return False
-    except FileNotFoundError:
-        # Fresh project with no ready index yet: empty queue.
-        return False
-    except QueueBudgetExhausted:
-        return True
-    except (OSError, TypeError, ValueError):
+    if ready_v3_corrupt:
         machine_view["warnings"].append("ready_index_unavailable")
         return True
+    if ready_v3_state is None:
+        return False
 
     incomplete = False
+    if ready_v3_has_dirty:
+        incomplete = True
+        if "ready_v3_dirty" not in machine_view["warnings"]:
+            machine_view["warnings"].append("ready_v3_dirty")
+    if ready_v3_state.get("state") != "active":
+        machine_view["warnings"].append("ready_index_inactive")
+        return ready_v3_state.get("state") == "degraded"
+
     primary_demand_by_lane: dict[str, bool] = {"gpu": False, "cpu": False}
-    hol_blocker_by_lane: dict[str, str | None] = {"gpu": None, "cpu": None}
-    hol_blocker_scope_by_lane: dict[str, str | None] = {"gpu": None, "cpu": None}
     seen_waiting_task_ids: set[str] = set()
     seen_external_blocker_ids: set[str] = set()
     found_filtered_group_candidate: dict[str, bool] = {"gpu": False, "cpu": False}
@@ -1347,483 +1855,276 @@ def _scan_machine_queues(
         return budget.dependency_gate_cached(target_cfg, task)
 
     for lane in ("gpu", "cpu"):
+        try:
+            matched_buckets, bucket_inc = _list_matching_buckets_budgeted(
+                cfg.shared_root,
+                ready_v3_owners,
+                machine_name=machine_name,
+                lane=lane,
+                budget=budget,
+            )
+        except QueueBudgetExhausted:
+            return True
+        if bucket_inc:
+            incomplete = True
+            if "ready_index_unavailable" not in machine_view["warnings"]:
+                machine_view["warnings"].append("ready_index_unavailable")
+
+        for b in matched_buckets:
+            machine_view["matched_buckets"].append(
+                {
+                    "bucket_key": b.bucket_key,
+                    "lane": b.lane,
+                    "width": b.width,
+                    "revision": b.revision,
+                    "entry_count": b.entry_count,
+                }
+            )
+
+        merged_items, merge_inc = _iter_ranked_lane_items_budgeted(
+            cfg.shared_root,
+            matched_buckets,
+            paused_tasks,
+            lane=lane,
+            budget=budget,
+        )
+        if merge_inc:
+            incomplete = True
+
         for admission_role in ("primary", "borrow"):
-            cursor_namespace = f"scheduler-{proj_id}-{admission_role}-{lane}"
-            cursors_for_pass: dict[str, ReadyCursor] = {}
-            for scope in ("home", "shared"):
+            route_candidates = 0
+            seen_in_pass: set[str] = set()
+            for _rank, tid, bucket_entry, pre_task in merged_items:
+                if tid in seen_in_pass:
+                    continue
+                seen_in_pass.add(tid)
+
+                if pre_task is not None:
+                    task = pre_task
+                else:
+                    assert bucket_entry is not None
+                    try:
+                        hydrated = budget.hydrate_task(cfg.shared_root, bucket_entry.task_id)
+                    except QueueBudgetExhausted:
+                        incomplete = True
+                        break
+                    if hydrated is None:
+                        continue
+                    if not hydrated.is_ranked_queue or hydrated.ready_generation != bucket_entry.ready_gen:
+                        continue
+                    if (
+                        hydrated.state.get("projection") != "queued"
+                        or hydrated.claim_control.get("active_claim") is not None
+                        or hydrated.control.get("cancellation_requested_at") is not None
+                        or hydrated.is_paused
+                    ):
+                        continue
+                    task = hydrated
+
+                if (lane == "cpu") != task.spec.is_cpu_only:
+                    continue
+                if not task_machine_matches(task, machine_name):
+                    continue
+
                 try:
-                    cur, cursor_fallback = _load_ready_cursor_with_fallback(
-                        target_cfg,
-                        cursor_namespace,
-                        scope,
-                        budget,
-                    )
+                    sub_committed, sub_unresolved = _is_submission_committed_budgeted(target_cfg, task, budget)
                 except QueueBudgetExhausted:
                     incomplete = True
-                    return True
-                if cursor_fallback:
+                    break
+                if not sub_unresolved and not sub_committed:
+                    continue
+
+                # Check Group membership, active worker state, and admission_role.
+                group_record, gpu_limit, role_match, group_paused, group_unresolved = _check_group_for_machine(
+                    cfg.shared_root, task, machine_name, admission_role, budget
+                )
+                if not group_unresolved and not role_match:
+                    continue
+
+                # Evaluate dependency gate.
+                try:
+                    gate = dep_scanner(task)
+                except QueueBudgetExhausted:
                     incomplete = True
-                    if "cursor_fallback" not in machine_view["warnings"]:
-                        machine_view["warnings"].append("cursor_fallback")
-                cursors_for_pass[scope] = cur
-                machine_view["cursors"][f"{admission_role}_{lane}_{scope}"] = {
-                    "catalog_page": cur.catalog_page,
-                    "partition": cur.partition,
-                    "after_name": cur.after_name,
-                    "fallback": cursor_fallback,
-                }
+                    break
 
-            # Phase A: strict _scheduler_observe single-pass for observed_candidates[lane].
-            # Never wraps home ahead of shared; stops on first claimable candidate (even HoL),
-            # candidate_unresolved, or dependency_pending.
-            observed_for_pass: tuple[TaskRecord, str, Mapping[str, Any] | None, int | None] | None = None
-            pass_unresolved = False
-            if machine_view["observed_candidates"][lane] is None and not (
-                admission_role == "borrow" and primary_demand_by_lane[lane]
-            ):
-                for scope in ("home", "shared"):
-                    cur = cursors_for_pass[scope]
-                    slice_budget = SliceBudget(
-                        WorkBudgetPolicy(
-                            record_hard_limit=max(32, budget.max_candidates_per_route),
-                            operation_hard_limit=max(64, budget.max_candidates_per_route * 4),
-                            soft_deadline_ms=max(1, budget.wall_budget_ms),
-                        )
+                if gate.state in {"waiting", "blocked"}:
+                    if group_filter is None or task.group_name == group_filter:
+                        if task.task_id not in dependency_waiting_map:
+                            unmet = [item["task_id"] for item in gate.reasons if "task_id" in item]
+                            dependency_waiting_map[task.task_id] = {
+                                "task_id": task.task_id,
+                                "name": task.name,
+                                "group_name": task.group_name,
+                                "queue_rank": task.queue_rank,
+                                "paused": task.is_paused,
+                                "placement": base_placement(task).to_dict(),
+                                "requested_gpus": task.spec.requested_gpus if not task.spec.is_cpu_only else 0,
+                                "requested_cpus": (task.spec.requested_cpus or 1) if task.spec.is_cpu_only else 0,
+                                "unmet_dependency_ids": unmet or list(task.depends_on_task_ids),
+                            }
+                    continue
+                if gate.state == "invalid":
+                    continue
+
+                if task.task_id in seen_waiting_task_ids:
+                    continue
+
+                grp_used = group_gpu_usage.get(task.group_name, 0) if task.group_name else 0
+                if task.is_paused:
+                    fit = "unknown"
+                    reason = "task_paused"
+                elif group_paused:
+                    fit = "unknown"
+                    reason = "group_paused"
+                elif gate.state == "pending":
+                    incomplete = True
+                    fit = "unknown"
+                    reason = "dependency_pending"
+                elif sub_unresolved or group_unresolved:
+                    incomplete = True
+                    if admission_role == "primary":
+                        primary_demand_by_lane[lane] = True
+                    fit = "unknown"
+                    reason = "unresolved"
+                elif lane == "gpu":
+                    can_be_first_obs = machine_view["observed_candidates"]["gpu"] is None
+                    fit, reason = _classify_gpu_fit_and_reason(
+                        task=task,
+                        machine_view=machine_view,
+                        admission_role=admission_role,
+                        gpu_limit_gpus=gpu_limit,
+                        group_used_gpus=grp_used,
+                        group_gpu_usage_known=group_gpu_usage_known,
+                        has_primary_demand=primary_demand_by_lane["gpu"],
+                        is_observed_candidate=can_be_first_obs,
                     )
-                    stop_pass = False
-                    while True:
-                        try:
-                            budget.check_wall_time()
-                            peek = peek_ready_marker(
-                                target_cfg,
-                                cursor_namespace,
-                                scope,
-                                cur,
-                                slice_budget,
-                                read_only=True,
-                                resumable=True,
-                                read_json_fn=budget.read_json_cached,
-                            )
-                        except QueueBudgetExhausted:
-                            incomplete = True
-                            stop_pass = True
-                            break
-                        cur = peek.cursor
-                        if peek.exhausted:
-                            incomplete = True
-                            stop_pass = True
-                            break
-                        if peek.unresolved:
-                            pass_unresolved = True
-                            stop_pass = True
-                            break
-                        if peek.reference is None:
-                            # Reached route tail (wrapped=True) -> move from home to shared.
-                            break
-                        try:
-                            classification = classify_ready_marker(
-                                target_cfg,
-                                peek.reference,
-                                read_only=True,
-                                should_request_repair=False,
-                                read_json_fn=budget.read_json_cached,
-                                load_task_fn=budget.hydrate_task,
-                                read_submission_state_fn=budget.read_submission_state_cached,
-                                read_group_fn=budget.read_group_cached,
-                                scan_dependencies=dep_scanner,
-                            )
-                        except QueueBudgetExhausted:
-                            incomplete = True
-                            stop_pass = True
-                            break
-                        if classification.classification == "permanently_stale":
-                            continue
-                        if classification.classification == "temporarily_unavailable":
-                            if classification.reason == "dependency_pending":
-                                incomplete = True
-                                stop_pass = True
-                                break
-                            if classification.reason.startswith("dependency_"):
-                                continue
-                            # Mirrors _scheduler_candidate: other temporarily_unavailable => candidate_unresolved
-                            pass_unresolved = True
-                            stop_pass = True
-                            break
-                        if classification.classification != "claimable" or classification.task is None:
-                            pass_unresolved = True
-                            stop_pass = True
-                            break
-                        task = classification.task
-                        if (lane == "cpu") != task.spec.is_cpu_only:
-                            continue
-                        if not task_machine_matches(task, machine_name):
-                            continue
-                        group_record, gpu_limit, role_match, group_unresolved = _check_group_for_machine(
-                            cfg.shared_root, task, machine_name, admission_role, budget
-                        )
-                        if group_unresolved:
-                            pass_unresolved = True
-                            stop_pass = True
-                            break
-                        if not role_match:
-                            continue
-                        if lane == "gpu" and gpu_limit is not None and task.spec.requested_gpus > gpu_limit:
-                            continue
-                        observed_for_pass = (task, scope, group_record, gpu_limit)
-                        stop_pass = True
-                        break
-                    if stop_pass:
-                        break
-
-                if pass_unresolved and admission_role == "primary":
-                    primary_demand_by_lane[lane] = True
-                if observed_for_pass is not None:
-                    obs_task, obs_scope, _obs_group, obs_limit = observed_for_pass
-                    if lane == "gpu":
-                        grp_used = group_gpu_usage.get(obs_task.group_name, 0) if obs_task.group_name else 0
-                        fit, reason, _, _ = _classify_gpu_fit_and_reason(
-                            task=obs_task,
-                            machine_view=machine_view,
-                            admission_role=admission_role,
-                            gpu_limit_gpus=obs_limit,
-                            group_used_gpus=grp_used,
-                            group_gpu_usage_known=group_gpu_usage_known,
-                            has_primary_demand=False,
-                            hol_blocker_task_id=None,
-                            is_observed_candidate=True,
-                            now_dt=now_dt,
-                        )
-                        if admission_role == "primary" and reason not in {"infeasible_width", "group_gpu_limit"}:
-                            primary_demand_by_lane[lane] = True
-                        if reason in {"hol_waiting_gpus", "external_vram_hold"}:
-                            hol_blocker_by_lane["gpu"] = obs_task.task_id
-                            hol_blocker_scope_by_lane["gpu"] = obs_scope
-                    else:
-                        fit, reason, _ = _classify_cpu_fit_and_reason(
-                            task=obs_task,
-                            machine_view=machine_view,
-                            admission_role=admission_role,
-                            has_primary_demand=False,
-                            hol_blocker_task_id=None,
-                            is_observed_candidate=True,
-                        )
-                        if admission_role == "primary" and reason not in {"infeasible_width"}:
-                            primary_demand_by_lane[lane] = True
-                        if reason == "hol_waiting_cpus":
-                            hol_blocker_by_lane["cpu"] = obs_task.task_id
-                            hol_blocker_scope_by_lane["cpu"] = obs_scope
-                    # Only record primary candidate as observed_candidate if it is not skipped
-                    # (or if no borrow pass will supersede a skipped infeasible primary candidate).
-                    if not (admission_role == "primary" and reason in {"infeasible_width", "group_gpu_limit"}):
-                        machine_view["observed_candidates"][lane] = {
-                            "task_id": obs_task.task_id,
+                    if admission_role == "primary" and reason not in {
+                        "infeasible_width",
+                        "group_gpu_limit",
+                        "group_paused",
+                        "task_paused",
+                    }:
+                        primary_demand_by_lane["gpu"] = True
+                    if reason == "first_observed_candidate":
+                        machine_view["observed_candidates"]["gpu"] = {
+                            "task_id": task.task_id,
+                            "queue_rank": task.queue_rank,
+                            "selection_scope": "project",
+                            "fit": fit,
+                            "admission": "unverified",
+                            "reason": reason,
+                        }
+                else:
+                    can_be_first_obs = machine_view["observed_candidates"]["cpu"] is None
+                    fit, reason = _classify_cpu_fit_and_reason(
+                        task=task,
+                        machine_view=machine_view,
+                        admission_role=admission_role,
+                        has_primary_demand=primary_demand_by_lane["cpu"],
+                        is_observed_candidate=can_be_first_obs,
+                    )
+                    if admission_role == "primary" and reason not in {
+                        "infeasible_width",
+                        "group_paused",
+                        "task_paused",
+                    }:
+                        primary_demand_by_lane["cpu"] = True
+                    if reason == "first_observed_candidate":
+                        machine_view["observed_candidates"]["cpu"] = {
+                            "task_id": task.task_id,
+                            "queue_rank": task.queue_rank,
                             "selection_scope": "project",
                             "fit": fit,
                             "admission": "unverified",
                             "reason": reason,
                         }
 
-            # Phase B: Extended waiting_candidates with mandatory single-revolution ring wrap.
-            for scope in ("home", "shared"):
-                start_cursor = cursors_for_pass[scope]
-                cur = start_cursor
-                has_start_offset = (
-                    (start_cursor.catalog_page or 0) != 0
-                    or start_cursor.partition is not None
-                    or start_cursor.after_name is not None
-                )
-                wrapped_once = False
-                wrapped_hol_blocker: str | None = None
-                visited_markers: set[tuple[str, str]] = set()
-                route_candidates = 0
-                slice_budget = SliceBudget(
-                    WorkBudgetPolicy(
-                        record_hard_limit=max(64, budget.max_candidates_per_route * 2),
-                        operation_hard_limit=max(128, budget.max_candidates_per_route * 6),
-                        soft_deadline_ms=max(1, budget.wall_budget_ms),
-                    )
-                )
-                while True:
-                    try:
-                        budget.check_wall_time()
-                        peek = peek_ready_marker(
-                            target_cfg,
-                            cursor_namespace,
-                            scope,
-                            cur,
-                            slice_budget,
-                            read_only=True,
-                            resumable=True,
-                            read_json_fn=budget.read_json_cached,
-                        )
-                    except QueueBudgetExhausted:
-                        incomplete = True
-                        break
-                    cur = peek.cursor
-                    if peek.exhausted:
-                        incomplete = True
-                        break
-                    if peek.unresolved:
-                        incomplete = True
-                        break
-                    if peek.reference is None:
-                        if wrapped_once or not has_start_offset:
-                            break
-                        wrapped_once = True
-                        continue
-                    marker_key = (peek.reference.partition, peek.reference.marker_name)
-                    if marker_key in visited_markers:
-                        break
-                    visited_markers.add(marker_key)
-                    hit_start_boundary = (
-                        wrapped_once
-                        and start_cursor.partition is not None
-                        and start_cursor.after_name is not None
-                        and peek.reference.partition == start_cursor.partition
-                        and peek.reference.marker_name == start_cursor.after_name
-                    )
-
-                    try:
-                        classification = classify_ready_marker(
-                            target_cfg,
-                            peek.reference,
-                            read_only=True,
-                            should_request_repair=False,
-                            read_json_fn=budget.read_json_cached,
-                            load_task_fn=budget.hydrate_task,
-                            read_submission_state_fn=budget.read_submission_state_cached,
-                            read_group_fn=budget.read_group_cached,
-                            scan_dependencies=dep_scanner,
-                        )
-                    except QueueBudgetExhausted:
-                        incomplete = True
-                        break
-
-                    if classification.classification == "permanently_stale":
-                        if hit_start_boundary:
-                            break
-                        continue
-
-                    task = classification.task
-                    if task is None:
-                        if hit_start_boundary:
-                            break
-                        continue
-                    if (lane == "cpu") != task.spec.is_cpu_only:
-                        if hit_start_boundary:
-                            break
-                        continue
-                    if not task_machine_matches(task, machine_name):
-                        if hit_start_boundary:
-                            break
-                        continue
-
-                    # Handle dependency waiting / blocked separately.
-                    if classification.classification == "temporarily_unavailable" and classification.reason in {
-                        "dependency_waiting",
-                        "dependency_blocked",
-                    }:
-                        if group_filter is None or task.group_name == group_filter:
-                            if task.task_id not in dependency_waiting_map:
-                                gate = dep_scanner(task)
-                                unmet = [item["task_id"] for item in gate.reasons if "task_id" in item]
-                                dependency_waiting_map[task.task_id] = {
-                                    "task_id": task.task_id,
-                                    "name": task.name,
-                                    "group_name": task.group_name,
-                                    "requested_gpus": task.spec.requested_gpus if not task.spec.is_cpu_only else 0,
-                                    "requested_cpus": (task.spec.requested_cpus or 1) if task.spec.is_cpu_only else 0,
-                                    "unmet_dependency_ids": unmet or list(task.depends_on_task_ids),
-                                }
-                        if hit_start_boundary:
-                            break
-                        continue
-
-                    # Check group worker membership and role.
-                    group_record, gpu_limit, role_match, group_unresolved = _check_group_for_machine(
-                        cfg.shared_root, task, machine_name, admission_role, budget
-                    )
-                    if not group_unresolved and not role_match:
-                        if hit_start_boundary:
-                            break
-                        continue
-
-                    if task.task_id in seen_waiting_task_ids:
-                        if hit_start_boundary:
-                            break
-                        continue
-
-                    active_hol_scope: str | None = None
-                    grp_used = 0
+                # Honest --group G filtering: surface higher-rank external candidates ahead of G.
+                if group_filter is not None and task.group_name != group_filter:
                     if (
-                        classification.classification == "temporarily_unavailable"
-                        and classification.reason == "group_paused"
+                        not found_filtered_group_candidate[lane]
+                        and task.task_id not in seen_external_blocker_ids
+                        and reason not in {"group_paused", "task_paused", "infeasible_width"}
                     ):
-                        fit = "unknown"
-                        reason = "group_paused"
-                        blocked_by = None
-                        offer_until = None
-                    elif (
-                        classification.classification == "temporarily_unavailable"
-                        and classification.reason == "dependency_pending"
-                    ):
-                        fit = "unknown"
-                        reason = "dependency_pending"
-                        blocked_by = None
-                        offer_until = None
-                    elif classification.classification != "claimable" or group_unresolved:
-                        fit = "unknown"
-                        reason = "unresolved"
-                        blocked_by = None
-                        offer_until = None
-                    else:
-                        obs_cand = machine_view["observed_candidates"][lane]
-                        is_obs = obs_cand is not None and obs_cand["task_id"] == task.task_id
-                        # Never let a wrapped display candidate override the active observation's HoL blocker.
-                        active_hol_id = (
-                            None
-                            if is_obs
-                            else (
-                                wrapped_hol_blocker
-                                if wrapped_once and wrapped_hol_blocker is not None
-                                else (None if hol_blocker_by_lane[lane] == task.task_id else hol_blocker_by_lane[lane])
-                            )
-                        )
-                        active_hol_scope = (
-                            scope
-                            if wrapped_once and wrapped_hol_blocker is not None
-                            else hol_blocker_scope_by_lane[lane]
-                        )
-                        if lane == "gpu":
-                            grp_used = group_gpu_usage.get(task.group_name, 0) if task.group_name else 0
-                            fit, reason, blocked_by, offer_until = _classify_gpu_fit_and_reason(
-                                task=task,
-                                machine_view=machine_view,
-                                admission_role=admission_role,
-                                gpu_limit_gpus=gpu_limit,
-                                group_used_gpus=grp_used,
-                                group_gpu_usage_known=group_gpu_usage_known,
-                                has_primary_demand=primary_demand_by_lane["gpu"],
-                                hol_blocker_task_id=active_hol_id,
-                                is_observed_candidate=is_obs,
-                                now_dt=now_dt,
-                            )
-                            if admission_role == "primary" and reason not in {
-                                "infeasible_width",
-                                "group_gpu_limit",
-                                "group_paused",
-                            }:
-                                primary_demand_by_lane["gpu"] = True
-                            if reason in {"hol_waiting_gpus", "external_vram_hold"}:
-                                if wrapped_once:
-                                    if wrapped_hol_blocker is None:
-                                        wrapped_hol_blocker = task.task_id
-                                elif hol_blocker_by_lane["gpu"] is None:
-                                    hol_blocker_by_lane["gpu"] = task.task_id
-                                    hol_blocker_scope_by_lane["gpu"] = scope
-                        else:
-                            fit, reason, blocked_by = _classify_cpu_fit_and_reason(
-                                task=task,
-                                machine_view=machine_view,
-                                admission_role=admission_role,
-                                has_primary_demand=primary_demand_by_lane["cpu"],
-                                hol_blocker_task_id=active_hol_id,
-                                is_observed_candidate=is_obs,
-                            )
-                            offer_until = None
-                            if admission_role == "primary" and reason not in {"infeasible_width", "group_paused"}:
-                                primary_demand_by_lane["cpu"] = True
-                            if reason == "hol_waiting_cpus":
-                                if wrapped_once:
-                                    if wrapped_hol_blocker is None:
-                                        wrapped_hol_blocker = task.task_id
-                                elif hol_blocker_by_lane["cpu"] is None:
-                                    hol_blocker_by_lane["cpu"] = task.task_id
-                                    hol_blocker_scope_by_lane["cpu"] = scope
-
-                    # Honest --group G filtering (§3.4): surface ANY higher-priority active-pass external candidate ahead of G.
-                    # Wrapped display entries sit behind the cursor and must never assert priority over an active-pass candidate.
-                    if group_filter is not None and task.group_name != group_filter:
-                        if (
-                            not wrapped_once
-                            and not found_filtered_group_candidate[lane]
-                            and task.task_id not in seen_external_blocker_ids
-                            and reason not in {"group_paused", "infeasible_width"}
-                        ):
-                            seen_external_blocker_ids.add(task.task_id)
-                            machine_view["external_blockers"].append(
-                                {
-                                    "task_id": task.task_id,
-                                    "group_name": task.group_name,
-                                    "lane": lane,
-                                    "requested_gpus": task.spec.requested_gpus if lane == "gpu" else 0,
-                                    "reason": reason,
-                                }
-                            )
-                        if hit_start_boundary:
-                            break
-                        continue
-
-                    if not wrapped_once and group_filter is not None and task.group_name == group_filter:
-                        found_filtered_group_candidate[lane] = True
-
-                    # Exact-cap check: only mark partial when a (max_candidates_per_route + 1)-th candidate exists.
-                    if route_candidates >= budget.max_candidates_per_route:
-                        incomplete = True
-                        machine_view["route_truncated"] = True
-                        if "route_truncated" not in machine_view["warnings"]:
-                            machine_view["warnings"].append("route_truncated")
-                        budget.mark_exhausted("route_candidates")
-                        break
-
-                    seen_waiting_task_ids.add(task.task_id)
-                    route_candidates += 1
-                    eligible = _eligible_machines_for_task(task, group_record, all_machines)
-                    is_shared = scope == "shared" and len(eligible) > 1
-                    entry: dict[str, Any] = {
-                        "task_id": task.task_id,
-                        "name": task.name,
-                        "group_name": task.group_name,
-                        "lane": lane,
-                        "requested_gpus": task.spec.requested_gpus if lane == "gpu" else 0,
-                        "requested_cpus": (task.spec.requested_cpus or 1) if lane == "cpu" else 0,
-                        "queue_scope": scope,
-                        "admission_role": admission_role,
-                        "shared": is_shared,
-                        "wrapped": wrapped_once,
-                        "eligible_machines": eligible or [machine_name],
-                        "selection_scope": "project",
-                        "fit": fit,
-                        "admission": "unverified",
-                        "reason": reason,
-                        "blocked_by_task_id": blocked_by,
-                    }
-                    if reason == "blocked_behind_hol" and active_hol_scope is not None:
-                        entry["blocked_by_scope"] = active_hol_scope
-                    if reason == "group_gpu_limit" and gpu_limit is not None:
-                        entry["group_used_gpus"] = grp_used
-                        entry["gpu_limit_gpus"] = gpu_limit
-                    if offer_until is not None:
-                        entry["offer_eligible_at"] = offer_until
-                    machine_view["waiting_candidates"].append(entry)
-
-                    if lane == "cpu":
-                        existing_cpu = cpu_waiting_map.get(task.task_id)
-                        if existing_cpu is None or _CPU_REASON_PRIORITY.get(reason, 99) < _CPU_REASON_PRIORITY.get(
-                            str(existing_cpu.get("reason")), 99
-                        ):
-                            cpu_waiting_map[task.task_id] = {
+                        seen_external_blocker_ids.add(task.task_id)
+                        machine_view["external_blockers"].append(
+                            {
                                 "task_id": task.task_id,
-                                "name": task.name,
                                 "group_name": task.group_name,
-                                "requested_cpus": task.spec.requested_cpus or 1,
-                                "eligible_machines": eligible or [machine_name],
+                                "queue_rank": task.queue_rank,
+                                "lane": lane,
+                                "requested_gpus": task.spec.requested_gpus if lane == "gpu" else 0,
                                 "reason": reason,
                             }
+                        )
+                    continue
 
-                    if hit_start_boundary:
-                        break
+                if group_filter is not None and task.group_name == group_filter:
+                    found_filtered_group_candidate[lane] = True
 
+                # Exact-cap check: only mark partial when a (max_candidates_per_route + 1)-th candidate exists.
+                if route_candidates >= budget.max_candidates_per_route:
+                    incomplete = True
+                    machine_view["route_truncated"] = True
+                    if "route_truncated" not in machine_view["warnings"]:
+                        machine_view["warnings"].append("route_truncated")
+                    budget.mark_exhausted("route_candidates")
+                    break
+
+                seen_waiting_task_ids.add(task.task_id)
+                route_candidates += 1
+                placement_dict = base_placement(task).to_dict()
+                eligible = _eligible_machines_for_task(task, group_record, all_machines)
+                is_shared = len(eligible) > 1
+                entry: dict[str, Any] = {
+                    "task_id": task.task_id,
+                    "name": task.name,
+                    "group_name": task.group_name,
+                    "lane": lane,
+                    "requested_gpus": task.spec.requested_gpus if lane == "gpu" else 0,
+                    "requested_cpus": (task.spec.requested_cpus or 1) if lane == "cpu" else 0,
+                    "queue_rank": task.queue_rank,
+                    "paused": task.is_paused,
+                    "placement": placement_dict,
+                    "admission_role": admission_role,
+                    "shared": is_shared,
+                    "eligible_machines": eligible or [machine_name],
+                    "selection_scope": "project",
+                    "fit": fit,
+                    "admission": "unverified",
+                    "reason": reason,
+                    "blocked_by_task_id": None,
+                }
+                if reason == "group_gpu_limit" and gpu_limit is not None:
+                    entry["group_used_gpus"] = grp_used
+                    entry["gpu_limit_gpus"] = gpu_limit
+                machine_view["waiting_candidates"].append(entry)
+
+                if lane == "cpu":
+                    existing_cpu = cpu_waiting_map.get(task.task_id)
+                    if existing_cpu is None or _CPU_REASON_PRIORITY.get(reason, 99) < _CPU_REASON_PRIORITY.get(
+                        str(existing_cpu.get("reason")), 99
+                    ):
+                        cpu_waiting_map[task.task_id] = {
+                            "task_id": task.task_id,
+                            "name": task.name,
+                            "group_name": task.group_name,
+                            "queue_rank": task.queue_rank,
+                            "paused": task.is_paused,
+                            "placement": placement_dict,
+                            "requested_cpus": task.spec.requested_cpus or 1,
+                            "eligible_machines": eligible or [machine_name],
+                            "reason": reason,
+                        }
+
+    machine_view["waiting_candidates"].sort(
+        key=lambda item: (
+            0 if item.get("admission_role") == "primary" else 1,
+            int(item["queue_rank"]) if type(item.get("queue_rank")) is int else 0,
+            str(item.get("task_id") or ""),
+        )
+    )
     return incomplete
 
 
@@ -1833,10 +2134,10 @@ def _check_group_for_machine(
     machine_name: str,
     admission_role: str,
     budget: QueueObservationBudget,
-) -> tuple[Mapping[str, Any] | None, int | None, bool, bool]:
-    """Return ``(group_record, gpu_limit_gpus, role_matches, unresolved)``."""
+) -> tuple[Mapping[str, Any] | None, int | None, bool, bool, bool]:
+    """Return ``(group_record, gpu_limit_gpus, role_matches, group_paused, unresolved)``."""
     if task.group_name is None:
-        return None, None, admission_role == "primary", False
+        return None, None, admission_role == "primary", False, False
     try:
         group_doc = budget.read_group_cached(shared_root, task.group_name)
     except QueueBudgetExhausted:
@@ -1849,25 +2150,26 @@ def _check_group_for_machine(
         OSError,
         ValueError,
     ):
-        return None, None, False, True
+        return None, None, False, False, True
     group_record = group_doc.get("group")
     if not isinstance(group_record, Mapping):
-        return None, None, False, True
+        return None, None, False, False, True
     worker_set = group_record.get("worker_set")
     if not isinstance(worker_set, Mapping):
-        return group_record, None, False, True
+        return group_record, None, False, False, True
     worker = worker_set.get(machine_name)
     if not isinstance(worker, Mapping) or worker.get("state") != "active":
-        return group_record, None, False, False
+        return group_record, None, False, False, False
     role = worker.get("scheduling_role", "primary")
     gpu_limit = worker.get("gpu_limit_gpus")
     if gpu_limit is not None and type(gpu_limit) is not int:
-        return group_record, None, False, True
-    return group_record, gpu_limit, role == admission_role, False
+        return group_record, None, False, False, True
+    group_paused = group_record.get("dispatch_state") == "paused"
+    return group_record, gpu_limit, role == admission_role, group_paused, False
 
 
 def _build_shared_pools(machines: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Aggregate deduplicated shared candidate pools across Machines."""
+    """Aggregate deduplicated shared candidate pools across Machines in ``(queue_rank, task_id)`` order."""
     pools: dict[tuple[tuple[str, ...], str], list[dict[str, Any]]] = {}
     seen_in_pool: dict[tuple[tuple[str, ...], str], set[str]] = {}
     for machine in machines:
@@ -1887,12 +2189,18 @@ def _build_shared_pools(machines: list[dict[str, Any]]) -> list[dict[str, Any]]:
                     "task_id": cand["task_id"],
                     "name": cand["name"],
                     "group_name": cand["group_name"],
+                    "queue_rank": cand.get("queue_rank"),
+                    "paused": bool(cand.get("paused")),
+                    "placement": cand.get("placement"),
                     "requested_gpus": cand["requested_gpus"],
                     "requested_cpus": cand["requested_cpus"],
                 }
             )
     result: list[dict[str, Any]] = []
     for (eligible, role), tasks in sorted(pools.items()):
+        tasks.sort(
+            key=lambda item: (int(item["queue_rank"]) if type(item.get("queue_rank")) is int else 0, item["task_id"])
+        )
         result.append(
             {
                 "eligible_machines": list(eligible),
@@ -1912,15 +2220,16 @@ def _build_next_actions(
     project_args = f" -p {shlex.quote(explicit_project)}" if explicit_project else ""
     actions: list[str] = []
 
-    # Prioritize HoL blocker or blocked head candidate for `qexp why`.
+    # Prioritize obstructed or paused candidates for `qexp why`.
     for machine in machines:
         for cand in machine["waiting_candidates"]:
             if cand.get("reason") in {
-                "hol_waiting_gpus",
+                "waiting_gpus",
                 "external_vram_hold",
                 "infeasible_width",
                 "group_gpu_limit",
                 "group_paused",
+                "task_paused",
             }:
                 actions.append(f"qexp why {cand['task_id']}{project_args}")
                 break
@@ -1958,7 +2267,7 @@ def build_queue_view(
     budget: QueueObservationBudget | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Build one bounded, strictly zero-side-effect queue view payload."""
+    """Build one bounded, strictly zero-side-effect ranked queue view payload."""
     active_budget = budget or QueueObservationBudget()
     now_dt = now.astimezone(timezone.utc) if now is not None else datetime.now(timezone.utc)
     observed_at = now_dt.replace(microsecond=0).isoformat().replace("+00:00", "Z") if now is not None else utc_now()
@@ -1971,30 +2280,6 @@ def build_queue_view(
     filters_block = {"worker": worker, "group": group}
 
     scheduling_model, active_features = _detect_scheduling_model(cfg, active_budget)
-    if scheduling_model != SUPPORTED_SCHEDULING_MODEL:
-        return {
-            "schema_version": SCHEMA_VERSION,
-            "scheduling_model": scheduling_model,
-            "active_features": active_features,
-            "project": project_block,
-            "observed_at": observed_at,
-            "filters": filters_block,
-            "completeness": "unsupported",
-            "observation_budget": active_budget.to_dict(),
-            "summary": None,
-            "machines": [],
-            "shared_pools": [],
-            "dependency_waiting": [],
-            "cpu_waiting": [],
-            "next_actions": [],
-            "error": {
-                "code": "unsupported_scheduling_model",
-                "message": (
-                    f"Unsupported Project scheduling model {scheduling_model!r}; "
-                    "upgrade qqtools to inspect this Project's queue."
-                ),
-            },
-        }
 
     partial = False
     try:
@@ -2020,6 +2305,23 @@ def build_queue_view(
         except QueueBudgetExhausted:
             partial = True
 
+    ready_v3_state: Mapping[str, Any] | None = None
+    ready_v3_has_dirty = False
+    ready_v3_owners: Mapping[str, Any] = {}
+    ready_v3_corrupt = False
+    try:
+        ready_v3_state, ready_v3_has_dirty, ready_v3_owners, ready_v3_corrupt = _read_ready_v3_header_budgeted(
+            cfg.shared_root, active_budget
+        )
+    except QueueBudgetExhausted:
+        partial = True
+
+    paused_tasks: list[TaskRecord] = []
+    if ready_v3_state is not None and not ready_v3_corrupt and ready_v3_state.get("state") == "active":
+        paused_tasks, paused_inc = _discover_paused_queued_tasks_budgeted(cfg, active_budget, group_filter=None)
+        if paused_inc:
+            partial = True
+
     machines: list[dict[str, Any]] = []
     dependency_waiting_map: dict[str, dict[str, Any]] = {}
     cpu_waiting_map: dict[str, dict[str, Any]] = {}
@@ -2037,14 +2339,17 @@ def build_queue_view(
             )
             scan_partial = _scan_machine_queues(
                 cfg,
-                proj_id,
                 machine_view,
                 group_gpu_usage,
                 group_gpu_usage_known=group_gpu_usage_known,
+                ready_v3_state=ready_v3_state,
+                ready_v3_has_dirty=ready_v3_has_dirty,
+                ready_v3_owners=ready_v3_owners,
+                ready_v3_corrupt=ready_v3_corrupt,
+                paused_tasks=paused_tasks,
                 all_machines=all_registered,
                 group_filter=group,
                 budget=active_budget,
-                now_dt=now_dt,
                 dependency_waiting_map=dependency_waiting_map,
                 cpu_waiting_map=cpu_waiting_map,
             )
@@ -2059,11 +2364,18 @@ def build_queue_view(
         partial = True
 
     shared_pools = _build_shared_pools(machines)
-    dependency_waiting = list(dependency_waiting_map.values())
-    cpu_waiting = list(cpu_waiting_map.values())
+    dependency_waiting = sorted(
+        dependency_waiting_map.values(),
+        key=lambda item: (int(item["queue_rank"]) if type(item.get("queue_rank")) is int else 0, item["task_id"]),
+    )
+    cpu_waiting = sorted(
+        cpu_waiting_map.values(),
+        key=lambda item: (int(item["queue_rank"]) if type(item.get("queue_rank")) is int else 0, item["task_id"]),
+    )
 
-    # Deduplicated summary aggregation (§6).
+    # Deduplicated summary aggregation.
     unique_queued_task_ids: set[str] = set()
+    unique_paused_task_ids: set[str] = set()
     stale_machine_count = 0
     visible_gpus = 0
     reserved_visible_gpus = 0
@@ -2074,6 +2386,8 @@ def build_queue_view(
     for machine in machines:
         for cand in machine["waiting_candidates"]:
             unique_queued_task_ids.add(cand["task_id"])
+            if cand.get("paused") is True:
+                unique_paused_task_ids.add(cand["task_id"])
         is_fresh_machine = machine["freshness"] == "fresh" and machine["resource_freshness"] == "fresh"
         if not is_fresh_machine:
             stale_machine_count += 1
@@ -2088,6 +2402,8 @@ def build_queue_view(
 
     for cpu_item in cpu_waiting:
         unique_queued_task_ids.add(cpu_item["task_id"])
+        if cpu_item.get("paused") is True:
+            unique_paused_task_ids.add(cpu_item["task_id"])
 
     summary = {
         "machine_count": len(machines),
@@ -2098,6 +2414,7 @@ def build_queue_view(
         "unreserved_gpus": unreserved_gpus,
         "unknown_gpus": unknown_gpus,
         "queued_tasks": len(unique_queued_task_ids),
+        "paused_tasks": len(unique_paused_task_ids),
         "dependency_waiting_tasks": len(dependency_waiting),
     }
 
@@ -2128,8 +2445,8 @@ __all__ = [
     "DEFAULT_MAX_TASK_HYDRATIONS",
     "DEFAULT_MAX_TOTAL_BYTES",
     "DEFAULT_WALL_BUDGET_MS",
+    "SCHEDULING_MODEL",
     "SCHEMA_VERSION",
-    "SUPPORTED_SCHEDULING_MODEL",
     "QueueBudgetExhausted",
     "QueueFilterError",
     "QueueObservationBudget",

@@ -91,7 +91,7 @@ class MatchedBucket:
         raw_bounds = data.get("page_bounds", ())
         parsed_bounds: list[tuple[int, str, int, str, int]] = []
 
-        if isinstance(raw_bounds, list):
+        if isinstance(raw_bounds, (list, tuple)):
             for pb in raw_bounds:
                 if isinstance(pb, Mapping):
                     parsed_bounds.append(
@@ -547,7 +547,7 @@ def list_matching_buckets(
 
             raw_bounds = bmeta.get("page_bounds")
             parsed_bounds: list[tuple[int, str, int, str, int]] = []
-            if isinstance(raw_bounds, list):
+            if isinstance(raw_bounds, (list, tuple)):
                 for pb in raw_bounds:
                     if isinstance(pb, Mapping):
                         parsed_bounds.append(

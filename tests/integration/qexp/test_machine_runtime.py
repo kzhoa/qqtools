@@ -40,7 +40,6 @@ from qqtools.plugins.qexp.agent.lifecycle import (
 from qqtools.plugins.qexp.agent.project_io.executor import ProjectIOExecutor
 from qqtools.plugins.qexp.agent.setup import initialize_machine
 from qqtools.plugins.qexp.commands.cleanup import clean
-from qqtools.plugins.qexp.commands.group import create_group
 from qqtools.plugins.qexp.commands.task import cancel, submit
 from qqtools.plugins.qexp.executor import LaunchHandle, LaunchHandoff
 from qqtools.plugins.qexp.project_maintenance import maintain_project
@@ -60,7 +59,6 @@ from qqtools.plugins.qexp.runtime.resources.reservations import (
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
 from qqtools.plugins.qexp.runtime.tasks import load_task
 from tests.fixtures.qexp_legacy_ownership import persist_legacy_orphan
-from tests.helpers.qexp.clock import set_offer_evaluation_time
 from tests.helpers.qexp.lifecycle import wait_until
 from tests.helpers.qexp.scheduling import (
     attached_project_io_executor,
@@ -1218,30 +1216,6 @@ def test_machine_cleanup_keeps_other_project_reservation_with_same_task_id(tmp_p
 
     assert reserved_gpu_ids(runtime.root) == {1}
     assert [item["project_id"] for item in active_reservations(runtime.root)] == [second_binding.project_id]
-
-
-def test_machine_maintenance_offers_elapsed_work(tmp_path: Path, monkeypatch) -> None:
-    cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "legacy-runtime")
-    create_group(cfg, "exp")
-    task = submit(
-        cfg,
-        ["echo", "ok"],
-        group="exp",
-        sharing_mode="spillover",
-        offer_after_seconds=0,
-    )
-    runtime = MachineRuntime(tmp_path / "machine-runtime")
-    runtime.add_binding(cfg.shared_root, cfg.machine_name)
-
-    with attached_project_io_executor(runtime):
-        run_isolated_dispatch_until(
-            runtime,
-            lambda _items: load_task(cfg, task.task_id).placement_runtime["queue_scope"] == "shared",
-            available_gpus=[],
-            executor=_RecordingExecutor(),
-        )
-
-    assert load_task(cfg, task.task_id).placement_runtime["queue_scope"] == "shared"
 
 
 def test_machine_maintenance_releases_only_its_project_stale_reservations(tmp_path: Path) -> None:

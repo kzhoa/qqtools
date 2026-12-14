@@ -1,6 +1,5 @@
 """Read-only schema 6 record inspection shared by the maintenance bridge and converter."""
 
-# QQTOOLS-COMPAT-0029: initial schema 6 inventory for the offline cutover.
 from __future__ import annotations
 
 import json

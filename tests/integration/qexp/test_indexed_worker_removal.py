@@ -7,12 +7,13 @@ import pytest
 
 from qqtools.plugins.qexp import submit
 from qqtools.plugins.qexp.commands.group import change_worker, reconcile_group_cancel_operations
-from qqtools.plugins.qexp.commands.task import keep_local, retry, share
+from qqtools.plugins.qexp.commands.task import retry
 from qqtools.plugins.qexp.runtime.authority_lock import authority_locks
 from qqtools.plugins.qexp.runtime.group_discovery.rechecks import GroupRechecks
 from qqtools.plugins.qexp.runtime.operation_store import locate_operation_path
 from qqtools.plugins.qexp.runtime.paths import group_path, task_path
 from qqtools.plugins.qexp.runtime.store import read_json
+from qqtools.plugins.qexp.runtime.task_queue_controls import set_task_placement
 from qqtools.plugins.qexp.runtime.tasks import load_task
 from qqtools.plugins.qexp.scheduling.offline_authority import cancel_task, fail_attempt
 from tests.helpers.qexp.scheduling import authorize_launch, claim_task
@@ -104,20 +105,24 @@ def test_census_reads_one_member_per_step_and_never_unrelated_history(tmp_path, 
         assert control(cfg, operation_id)["state"] == "completed"
 
 
-@pytest.mark.parametrize("sharing", ["private", "home", "shared_allowed", "shared_excluded"])
-def test_queued_placement_blockers_follow_fallback_contract(tmp_path, sharing):
+@pytest.mark.parametrize("placement_case", ["pinned_g1", "group_pool", "subset_allowed", "subset_excluded"])
+def test_queued_placement_blockers_follow_fallback_contract(tmp_path, placement_case):
     cfg = isolated_group(tmp_path, tail=0)
     change_worker(cfg, "experiment", "g2", "add")
     change_worker(cfg, "experiment", "g3", "add")
-    task = submit(cfg, ["true"], group="experiment")
-    if sharing == "home":
-        share(cfg, task.task_id, after_seconds=3600, helper_machines=["g2"])
-    elif sharing.startswith("shared"):
-        share(cfg, task.task_id, helper_machines=["g2" if sharing == "shared_allowed" else "g3"])
+    if placement_case == "pinned_g1":
+        placement = {"mode": "machines", "machines": ["g1"]}
+    elif placement_case == "group_pool":
+        placement = {"mode": "group", "machines": []}
+    elif placement_case == "subset_allowed":
+        placement = {"mode": "machines", "machines": ["g1", "g2"]}
+    else:
+        placement = {"mode": "machines", "machines": ["g1", "g3"]}
+    task = submit(cfg, ["true"], group="experiment", placement=placement)
     change_worker(cfg, "experiment", "g3", "drain")
     discover(cfg)
     operation_id = remove(cfg)
-    if sharing == "shared_allowed":
+    if placement_case in {"group_pool", "subset_allowed"}:
         assert finish(cfg, operation_id)["blockers"] == []
         assert load_task(cfg, task.task_id).state["projection"] == "queued"
     else:
@@ -129,8 +134,7 @@ def test_queued_placement_blockers_follow_fallback_contract(tmp_path, sharing):
 def test_removing_listed_helper_keeps_active_home_as_alternative_executor(tmp_path):
     cfg = isolated_group(tmp_path, tail=0)
     change_worker(cfg, "experiment", "g2", "add")
-    task = submit(cfg, ["true"], group="experiment")
-    share(cfg, task.task_id, helper_machines=["g2"])
+    task = submit(cfg, ["true"], group="experiment", placement={"mode": "machines", "machines": ["g1", "g2"]})
     discover(cfg)
 
     operation_id = change_worker(cfg, "experiment", "g2", "remove")["worker_control"]["operation_id"]
@@ -142,11 +146,11 @@ def test_removing_listed_helper_keeps_active_home_as_alternative_executor(tmp_pa
 def test_later_committed_members_extend_removal_watermark(tmp_path):
     cfg = isolated_group(tmp_path, tail=0)
     change_worker(cfg, "experiment", "g2", "add")
-    first = submit(cfg, ["true"], group="experiment")
+    first = submit(cfg, ["true"], group="experiment", placement={"mode": "machines", "machines": ["g1"]})
     discover(cfg)
     operation_id = remove(cfg)
     advance_until(cfg, operation_id, lambda value: first.task_id in value["blockers"])
-    # Submission correctly rejects a draining home. New members can still join
+    # Submission correctly rejects a draining worker target. New members can still join
     # through another active worker and must enter the final membership proof.
     peer = replace(cfg, machine_name="g2", runtime_root=cfg.runtime_root.parent / "peer")
     later = submit(peer, ["true"], group="experiment")
@@ -178,20 +182,21 @@ def test_retry_after_terminal_member_is_visited_blocks_removal(tmp_path):
     finish(cfg, operation_id)
 
 
-def test_offer_clears_blocker_and_keep_local_reinstates_it(tmp_path):
+def test_placement_retarget_clears_blocker_and_draining_peer_reinstates_it(tmp_path):
     cfg = isolated_group(tmp_path, tail=0)
     change_worker(cfg, "experiment", "g2", "add")
-    first = submit(cfg, ["true"], group="experiment")
-    blocker = submit(cfg, ["true"], group="experiment")
+    first = submit(cfg, ["true"], group="experiment", placement={"mode": "machines", "machines": ["g1"]})
+    blocker = submit(cfg, ["true"], group="experiment", placement={"mode": "machines", "machines": ["g1"]})
     discover(cfg)
     operation_id = remove(cfg)
     advance_until(cfg, operation_id, lambda value: first.task_id in value["blockers"])
-    share(cfg, first.task_id, helper_machines=["g2"])
+    res = set_task_placement(cfg, [first.task_id], mode="group")
+    assert res["accepted"] and not res["failed"], res
     advance_until(cfg, operation_id, lambda value: first.task_id not in value["blockers"])
-    keep_local(cfg, first.task_id)
+    change_worker(cfg, "experiment", "g2", "drain")
     cancel_task(cfg, blocker.task_id)
     advance_until(cfg, operation_id, lambda value: first.task_id in value["blockers"])
-    share(cfg, first.task_id, helper_machines=["g2"])
+    change_worker(cfg, "experiment", "g2", "resume")
     finish(cfg, operation_id)
 
 
@@ -200,9 +205,8 @@ def test_worker_policy_change_rechecks_only_sensitive_members(tmp_path, monkeypa
     change_worker(cfg, "experiment", "g2", "add")
     terminal = submit(cfg, ["true"], group="experiment")
     cancel_task(cfg, terminal.task_id)
-    shared = submit(cfg, ["true"], group="experiment")
-    blocker = submit(cfg, ["true"], group="experiment")
-    share(cfg, shared.task_id, helper_machines=["g2"])
+    shared = submit(cfg, ["true"], group="experiment", placement={"mode": "machines", "machines": ["g1", "g2"]})
+    blocker = submit(cfg, ["true"], group="experiment", placement={"mode": "machines", "machines": ["g1"]})
     discover(cfg)
     operation_id = remove(cfg)
     advance_until(cfg, operation_id, lambda value: value["discovery"]["member_cursor"] == 3)
@@ -502,8 +506,13 @@ def test_archive_retry_does_not_reopen_committed_removal_for_later_task_retry(tm
 def test_shared_fallback_static_quota_must_fit_task(tmp_path):
     cfg = isolated_group(tmp_path, tail=0)
     change_worker(cfg, "experiment", "g2", "add", gpu_limit_gpus=1, has_gpu_limit=True)
-    task = submit(cfg, ["true"], requested_gpus=2, group="experiment")
-    share(cfg, task.task_id, helper_machines=["g2"])
+    task = submit(
+        cfg,
+        ["true"],
+        requested_gpus=2,
+        group="experiment",
+        placement={"mode": "machines", "machines": ["g1", "g2"]},
+    )
     discover(cfg)
     operation_id = remove(cfg)
     advance_until(cfg, operation_id, lambda value: task.task_id in value["blockers"])
@@ -515,7 +524,7 @@ def test_shared_fallback_static_quota_must_fit_task(tmp_path):
 def test_repeat_remove_returns_addressed_operation_without_replacing_latest_snapshot(tmp_path):
     cfg = isolated_group(tmp_path, tail=0)
     change_worker(cfg, "experiment", "g2", "add")
-    task = submit(cfg, ["true"], group="experiment")
+    task = submit(cfg, ["true"], group="experiment", placement={"mode": "machines", "machines": ["g1"]})
     discover(cfg)
     first = remove(cfg)
     advance_until(cfg, first, lambda value: task.task_id in value["blockers"])
@@ -525,103 +534,6 @@ def test_repeat_remove_returns_addressed_operation_without_replacing_latest_snap
     assert repeated["operation_id"] == first
     assert repeated["state"] == "waiting_ack"
     assert read_json(group_path(cfg.shared_root, "experiment"))["worker_control"]["operation_id"] == second
-
-
-def test_progress_only_removal_steps_do_not_refresh_group_ready_projection(tmp_path, monkeypatch):
-    from qqtools.plugins.qexp.runtime import worker_removal
-
-    cfg = isolated_group(tmp_path, tail=0)
-    task = submit(cfg, ["true"], group="experiment")
-    discover(cfg)
-    operation_id = remove(cfg)
-    advance_until(cfg, operation_id, lambda value: task.task_id in value["blockers"])
-
-    def forbidden(*args, **kwargs):
-        raise AssertionError("status update refreshed the Group ready projection")
-
-    with monkeypatch.context() as patch:
-        patch.setattr(worker_removal, "primary_projection_routes_for_group", forbidden)
-        patch.setattr(worker_removal, "sync_primary_ready_group", forbidden)
-        for _ in range(5):
-            reconcile_group_cancel_operations(cfg)
-    assert control(cfg, operation_id)["state"] == "waiting_ack"
-
-
-@pytest.mark.parametrize("cut", ["draining", "removing"])
-def test_interrupted_projection_is_repaired_before_operation_retires(tmp_path, monkeypatch, cut):
-    from qqtools.plugins.qexp.runtime import worker_removal
-
-    cfg = isolated_group(tmp_path, tail=0)
-    discover(cfg)
-    original = worker_removal.sync_primary_ready_group
-    repaired = []
-
-    def fail_projection(cfg, group, *, previous_workers):
-        state = read_json(group_path(cfg.shared_root, group))["group"]["worker_set"]["g1"]["state"]
-        if state == cut:
-            raise OSError("projection interrupted")
-        return original(cfg, group, previous_workers=previous_workers)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(worker_removal, "sync_primary_ready_group", fail_projection)
-        with pytest.raises(OSError, match="projection interrupted"):
-            finish(cfg, remove(cfg))
-    group = read_json(group_path(cfg.shared_root, "experiment"))
-    operation_id = group["group"]["worker_set"]["g1"]["removal_operation_id"]
-    assert control(cfg, operation_id)["state"] != "completed"
-    # A second failure must still leave recovery discoverable, even when the
-    # authoritative Worker already says removing.
-    with monkeypatch.context() as patch:
-        patch.setattr(worker_removal, "sync_primary_ready_group", fail_projection)
-        with pytest.raises(OSError, match="projection interrupted"):
-            reconcile_group_cancel_operations(cfg)
-    assert control(cfg, operation_id)["state"] != "completed"
-
-    def repair(cfg, group, *, previous_workers):
-        repaired.append(previous_workers["g1"]["state"])
-        return original(cfg, group, previous_workers=previous_workers)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(worker_removal, "sync_primary_ready_group", repair)
-        finish(cfg, operation_id)
-    assert repaired[0] == "active"
-
-
-@pytest.mark.parametrize("cancel_before_replay", [False, True])
-def test_real_ready_route_recovers_after_interrupted_drain(tmp_path, monkeypatch, cancel_before_replay):
-    from qqtools.plugins.qexp.runtime import worker_removal
-    from qqtools.plugins.qexp.runtime.ready.routes import allocator_path
-
-    cfg = isolated_group(tmp_path, tail=0)
-    task = submit(cfg, ["true"], group="experiment")
-    discover(cfg)
-    allocator = allocator_path(cfg.shared_root, "home.g1")
-    assert read_json(allocator)["ready_allocator"]["primary_state"] == "active"
-
-    def interrupt(*args, **kwargs):
-        raise OSError("real route projection interrupted")
-
-    with monkeypatch.context() as patch:
-        patch.setattr(worker_removal, "sync_primary_ready_group", interrupt)
-        with pytest.raises(OSError, match="real route"):
-            remove(cfg)
-    group = read_json(group_path(cfg.shared_root, "experiment"))
-    operation_id = group["group"]["worker_set"]["g1"]["removal_operation_id"]
-    assert control(cfg, operation_id)["state"] == "preparing"
-    assert read_json(allocator)["ready_allocator"]["primary_state"] == "degraded"
-    if cancel_before_replay:
-        cancel_task(cfg, task.task_id)
-        # Removing the last ready member repairs its original route even though
-        # subsequent Group projection discovery no longer includes that route.
-        assert read_json(allocator)["ready_allocator"]["primary_state"] == "active"
-        finish(cfg, operation_id)
-    else:
-        advance_until(cfg, operation_id, lambda value: task.task_id in value["blockers"])
-        assert read_json(allocator)["ready_allocator"]["primary_state"] == "active"
-        assert control(cfg, operation_id)["state"] == "waiting_ack"
-        cancel_task(cfg, task.task_id)
-        finish(cfg, operation_id)
-    assert read_json(allocator)["ready_allocator"]["primary_state"] == "active"
 
 
 @pytest.mark.parametrize("interruption", ["before_registration", "wake_completion"])

@@ -7,7 +7,9 @@ from qqtools.plugins.qexp.runtime.records import AttemptRecord, TaskRecord, Task
 
 
 def _terminal_pair():
-    task = TaskRecord.new(task_id="task-1", machine="gpu-1", spec=TaskSpec(["echo", "ok"], "/tmp", 1))
+    task = TaskRecord.new_ranked(
+        task_id="task-1", machine="gpu-1", spec=TaskSpec(["echo", "ok"], "/tmp", 1), queue_rank=1
+    )
     attempt = AttemptRecord.claimed(
         task, "gpu-1", [0], "reservation-1", 1, authority_mode="holder_bound", clock_evidence=None
     )

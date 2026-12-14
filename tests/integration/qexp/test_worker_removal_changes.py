@@ -6,13 +6,12 @@ import os
 import pytest
 
 from qqtools.plugins.qexp import submit
-from qqtools.plugins.qexp.commands.task import share
+from qqtools.plugins.qexp.runtime import task_queue_controls
 from qqtools.plugins.qexp.runtime.authority_lock import authority_locks
-from qqtools.plugins.qexp.runtime.availability import transitions
 from qqtools.plugins.qexp.runtime.group_discovery.changes import settle_task_change
 from qqtools.plugins.qexp.runtime.group_discovery.rechecks import GroupRechecks
 from qqtools.plugins.qexp.runtime.paths import attempt_path
-from qqtools.plugins.qexp.runtime.ready.routes import reference_for_generation
+from qqtools.plugins.qexp.runtime.ready_v3 import bucket_address_for_task, verify_ranked_bucket_membership
 from qqtools.plugins.qexp.runtime.store import read_json
 from qqtools.plugins.qexp.runtime.tasks import load_task
 from qqtools.plugins.qexp.scheduling import offline_authority, project_io_transitions
@@ -23,12 +22,25 @@ from tests.helpers.qexp_discovery import isolated_group
 pytestmark = pytest.mark.integration
 
 
+def _in_ranked_bucket(cfg, task, ready_gen: int | None = None) -> bool:
+    if task.queue_rank is None:
+        return False
+    gen = task.ready_generation if ready_gen is None else ready_gen
+    return verify_ranked_bucket_membership(
+        cfg,
+        bucket_address_for_task(task).bucket_key,
+        task_id=task.task_id,
+        queue_rank=int(task.queue_rank),
+        ready_gen=int(gen),
+    )
+
+
 def prepare(tmp_path):
     from qqtools.plugins.qexp.commands.group import change_worker
 
     cfg = isolated_group(tmp_path, tail=0)
     change_worker(cfg, "experiment", "g2", "add")
-    task = submit(cfg, ["true"], group="experiment")
+    task = submit(cfg, ["true"], group="experiment", placement={"mode": "machines", "machines": ["g1"]})
     journal = GroupRechecks(cfg.shared_root, "experiment")
     with authority_locks(cfg, task):
         journal.snapshot(initialize=True)
@@ -37,9 +49,9 @@ def prepare(tmp_path):
 
 def kill_at_transition(cfg, task_id, transition, cut):
     if transition == "availability":
-        module = transitions
-        symbol = "prepare_ready_transition" if cut == "before_task" else "save_task"
-        action = lambda: share(cfg, task_id, helper_machines=["g2"])
+        module = task_queue_controls
+        symbol = "save_task"
+        action = lambda: task_queue_controls.set_task_placement(cfg, [task_id], mode="machines", machines=["g1", "g2"])
     elif transition == "claim":
         module = test_scheduling
         symbol = "save_task" if cut == "after_task" else "atomic_replace"
@@ -53,6 +65,8 @@ def kill_at_transition(cfg, task_id, transition, cut):
     original = getattr(module, symbol)
 
     def crash(*args, **kwargs):
+        if transition == "availability" and cut == "before_task":
+            os._exit(79)
         result = original(*args, **kwargs)
         if symbol != "atomic_replace" or "/attempts/" in str(args[0]):
             os._exit(79)
@@ -96,11 +110,11 @@ def test_availability_ready_handoff_recovers_process_death(tmp_path, cut):
     if cut == "before_task":
         assert state == "aborted"
         assert current.to_dict() == task.to_dict()
-        assert reference_for_generation(cfg, task.task_id, task.ready_generation + 1) is None
+        assert _in_ranked_bucket(cfg, current, current.ready_generation)
     else:
         assert state == "committed"
-        assert current.placement_runtime["queue_scope"] == "shared"
-        assert reference_for_generation(cfg, task.task_id, current.ready_generation) is not None
+        assert current.placement == {"mode": "machines", "machines": ["g1", "g2"]}
+        assert _in_ranked_bucket(cfg, current, current.ready_generation)
 
 
 @pytest.mark.parametrize("cut", ["after_task", "after_attempt"])
@@ -142,21 +156,21 @@ def test_launch_obligation_never_invents_authorization(tmp_path, cut):
 
 def test_availability_uncertain_task_save_preserves_authoritative_ready_generation(tmp_path, monkeypatch):
     cfg, task, journal = prepare(tmp_path)
-    original = transitions.save_task
+    original = task_queue_controls.save_task
 
     def uncertain(*args, **kwargs):
         original(*args, **kwargs)
         raise OSError("Task rename committed before error")
 
     with monkeypatch.context() as patch:
-        patch.setattr(transitions, "save_task", uncertain)
+        patch.setattr(task_queue_controls, "save_task", uncertain)
         with pytest.raises(OSError, match="rename committed"):
-            share(cfg, task.task_id, helper_machines=["g2"])
+            task_queue_controls.set_task_placement(cfg, [task.task_id], mode="machines", machines=["g1", "g2"])
     current = load_task(cfg, task.task_id)
     assert current.ready_generation == task.ready_generation + 1
-    assert reference_for_generation(cfg, task.task_id, current.ready_generation) is not None
     event = journal.read(journal.snapshot(), 1)
     assert settle(cfg, event) == (True, [])
+    assert _in_ranked_bucket(cfg, current, current.ready_generation)
 
 
 def test_queued_cancel_publishes_a_removal_recheck(tmp_path):
@@ -232,7 +246,7 @@ def test_claim_materialization_failure_does_not_leave_permanent_obligation(tmp_p
     assert event["owner"] == "claim"
     assert event["state"] == "in_flight"
     assert settle(cfg, event) == (True, [])
-    assert reference_for_generation(cfg, task.task_id, current.ready_generation) is not None
+    assert _in_ranked_bucket(cfg, current, current.ready_generation)
     assert test_scheduling.claim_task(cfg, task.task_id, [0]) is not None
 
 

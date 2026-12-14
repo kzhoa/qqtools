@@ -659,20 +659,6 @@ def test_retry_can_explicitly_supersede_exact_live_durable_attempt(tmp_path: Pat
     assert len(active_reservations(cfg.runtime_root)) == 2
 
 
-def test_offer_requests_local_agent_activation(tmp_path: Path, monkeypatch):
-    cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
-    create_group(cfg, "demo")
-    task = submit(cfg, ["echo", "ok"], group="demo", sharing_mode="spillover")
-    reasons: list[str] = []
-    monkeypatch.setattr(
-        "qqtools.plugins.qexp.cli.project_handlers.ensure_local_agent_active",
-        lambda cfg, *, reason, **kwargs: reasons.append(reason) or True,
-    )
-
-    assert main([*_base_args(cfg), "task", "availability", "set", task.task_id, "--offer-now"]) == 0
-    assert reasons == ["task-availability-set"]
-
-
 def test_group_resume_requests_local_agent_activation(tmp_path: Path, monkeypatch):
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
     main([*_base_args(cfg), "group", "create", "demo"])
@@ -882,7 +868,7 @@ def test_legacy_project_requires_explicit_migration(tmp_path: Path, monkeypatch,
 
     assert main([*base, "start", "--timeout", "0.1"]) == 2
     output = capsys.readouterr().out
-    assert "1.3.35" in output
+    assert "Unsupported qexp schema" in output
     assert "expected schema 7" in output
     assert "admin migrate agent" not in output
 

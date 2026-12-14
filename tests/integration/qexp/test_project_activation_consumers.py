@@ -257,8 +257,9 @@ def test_automatic_compaction_requires_snapshot_reconstruction(tmp_path: Path, m
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
     identity = _identity(cfg)
     monkeypatch.setattr(activation_module, "_COMPACTION_BATCH", 3)
+    # init_shared_root already publishes sequence 1 (group_activity); two more reach _COMPACTION_BATCH=3.
     last = None
-    for index in range(3):
+    for index in range(2):
         last = publish_project_activation(cfg, f"change_{index}")["project_activation"]
     register_consumer(cfg.shared_root, **identity, process_fence="process-a")
 

@@ -351,37 +351,28 @@ def _reconcile_settled_ready_publication(
     previous_generation: int | None = None,
     details: dict[str, Any] | None = None,
 ) -> bool:
-    """Model-aware ready publication settlement for Group change recovery (P1-4, S3, S4)."""
-    from ..project_format import is_ranked_queue_project
+    """Ready publication settlement for Group change recovery (P1-4, S3, S4)."""
+    del previous_generation
+    from ..ready_v3 import bucket_address_for_task, reconcile_task_ready_v3
 
-    if is_ranked_queue_project(cfg):
-        from ..ready_v3 import bucket_address_for_task, reconcile_task_ready_v3
-
-        old_bkeys: list[str] = []
-        if isinstance(details, dict):
-            old_key = details.get("old_bucket_key")
-            if isinstance(old_key, str) and old_key:
-                old_bkeys.append(old_key)
-            prev_place = details.get("previous_placement")
-            if isinstance(prev_place, dict) and task.is_ranked_queue:
-                prev_copy = TaskRecord.from_dict(task.to_dict())
-                prev_copy.placement = dict(prev_place)
-                old_bkeys.append(bucket_address_for_task(prev_copy).bucket_key)
-        op_id = details.get("ready_v3_op_id") if isinstance(details, dict) else None
-        reconcile_task_ready_v3(
-            cfg,
-            task,
-            old_bucket_keys=old_bkeys,
-            op_id=op_id if isinstance(op_id, str) and op_id else None,
-            delete_marker=True,
-        )
-        return True
-    from ..ready import commit_ready_publication, retire_previous_ready_generation
-
-    if not commit_ready_publication(cfg, task):
-        return False
-    if previous_generation is not None:
-        retire_previous_ready_generation(cfg, previous_generation, task)
+    old_bkeys: list[str] = []
+    if isinstance(details, dict):
+        old_key = details.get("old_bucket_key")
+        if isinstance(old_key, str) and old_key:
+            old_bkeys.append(old_key)
+        prev_place = details.get("previous_placement")
+        if isinstance(prev_place, dict) and task.is_ranked_queue:
+            prev_copy = TaskRecord.from_dict(task.to_dict())
+            prev_copy.placement = dict(prev_place)
+            old_bkeys.append(bucket_address_for_task(prev_copy).bucket_key)
+    op_id = details.get("ready_v3_op_id") if isinstance(details, dict) else None
+    reconcile_task_ready_v3(
+        cfg,
+        task,
+        old_bucket_keys=old_bkeys,
+        op_id=op_id if isinstance(op_id, str) and op_id else None,
+        delete_marker=True,
+    )
     return True
 
 
@@ -391,27 +382,20 @@ def _retire_settled_ready_generation(
     *,
     details: dict[str, Any] | None = None,
 ) -> None:
-    """Model-aware ready retirement for Group change recovery (P1-4, S4)."""
-    from ..project_format import is_ranked_queue_project
+    """Ready retirement for Group change recovery (P1-4, S4)."""
+    from ..ready_v3 import retire_task_ready_v3_from_buckets
 
-    if is_ranked_queue_project(cfg):
-        from ..ready_v3 import retire_task_ready_v3_from_buckets
-
-        extra: list[str] = []
-        if isinstance(details, dict) and isinstance(details.get("old_bucket_key"), str) and details["old_bucket_key"]:
-            extra.append(details["old_bucket_key"])
-        op_id = details.get("ready_v3_op_id") if isinstance(details, dict) else None
-        retire_task_ready_v3_from_buckets(
-            cfg,
-            task,
-            extra_bucket_keys=extra,
-            op_id=op_id if isinstance(op_id, str) and op_id else None,
-            delete_marker=True,
-        )
-        return
-    from ..ready import retire_current_ready_generation
-
-    retire_current_ready_generation(cfg, task)
+    extra: list[str] = []
+    if isinstance(details, dict) and isinstance(details.get("old_bucket_key"), str) and details["old_bucket_key"]:
+        extra.append(details["old_bucket_key"])
+    op_id = details.get("ready_v3_op_id") if isinstance(details, dict) else None
+    retire_task_ready_v3_from_buckets(
+        cfg,
+        task,
+        extra_bucket_keys=extra,
+        op_id=op_id if isinstance(op_id, str) and op_id else None,
+        delete_marker=True,
+    )
 
 
 def _settle_withdrawn_claim(
@@ -558,22 +542,14 @@ def _settle_retry(
     event: dict[str, Any],
     task: TaskRecord,
 ) -> bool:
-    from ..project_format import is_ranked_queue_project
-
     evidence = event["evidence"]
     details = evidence["details"]
     reserved_generation = _detail_positive_int(details, "reserved_generation")
     if reserved_generation is None or reserved_generation <= evidence["ready_generation_before"]:
         return False
-    ranked = is_ranked_queue_project(cfg)
     if _exact_before_state(cfg, task, evidence):
-        if ranked:
-            op_id = details.get("ready_v3_op_id")
-            _reconcile_settled_ready_publication(cfg, task, details={"ready_v3_op_id": op_id} if op_id else None)
-        elif task.ready_generation < reserved_generation:
-            from ..ready import delete_ready_marker
-
-            delete_ready_marker(cfg, task.task_id, reserved_generation)
+        op_id = details.get("ready_v3_op_id")
+        _reconcile_settled_ready_publication(cfg, task, details={"ready_v3_op_id": op_id} if op_id else None)
         return _resolve(journal, event, "aborted")
 
     if (
@@ -995,17 +971,7 @@ def _settle(
         # Completed cleanup permanently retires this exact Task identity. Its
         # witness supersedes older mutations without replaying any of them;
         # the consumer reads that witness separately for historical effects.
-        from ..project_format import is_ranked_queue_project
-
-        if is_ranked_queue_project(cfg):
-            _retire_settled_ready_generation(cfg, witness, details=event["evidence"]["details"])
-        elif event["owner"] in {"retry", "availability"}:
-            reserved_generation = _detail_positive_int(event["evidence"]["details"], "reserved_generation")
-            if reserved_generation is None:
-                return False
-            from ..ready import delete_ready_marker
-
-            delete_ready_marker(cfg, event["task_id"], reserved_generation)
+        _retire_settled_ready_generation(cfg, witness, details=event["evidence"]["details"])
         return _resolve(journal, event, "committed")
     if event["owner"] == "retry":
         return _settle_retry(cfg, journal, event, task)

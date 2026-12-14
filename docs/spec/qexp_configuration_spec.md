@@ -20,7 +20,7 @@ Every configurable field in `qexp` MUST bind to exactly one primary scope accord
 | **Machine** | `<machine_runtime_root>/...` (default `~/.qqtools/qexp-machine`) | Single host; applies across all Projects bound to this MachineRuntime | Local hardware & noise floor, GPU/CPU budgets, daemon residency & diagnostics, Idle Job, per-Project enrollment toggle, private notification credentials/policies | `qexp agent config`, `qexp gpus`, `qexp cpus`, `qexp notify`, `qexp project enable/disable` |
 | **Project** | `<project>/.qexp/...` (shared filesystem) | All machines enrolled in the Project | Protocol & correctness parameters that every machine MUST agree on (lease/clock bounds, launch-handoff timeout, progress publish interval) and one-way L1 upgrade activation gates | `qexp project config`, `qexp admin upgrade` |
 | **Group** | `<project>/.qexp/groups-v2/` & `group-observation/` | Single experiment sweep within a Project | Sweep-scoped dispatch state, Worker Set membership/roles/GPU caps, and sweep submission defaults (`live_progress`) | `qexp group set`, `qexp group pause/resume`, `qexp group worker` |
-| **Task** *(post-submission)* | `<project>/.qexp/tasks/<task_id>.json` | Single Task | Post-submission availability/sharing policy and dependency edges | `qexp task availability set`, `qexp task dependencies` |
+| **Task** *(post-submission)* | `<project>/.qexp/tasks/<task_id>.json` | Single Task | Post-submission unclaimed queue rank, pause state, placement eligibility, and dependency edges | `qexp task move`, `qexp task pause/resume`, `qexp task placement set`, `qexp task dependencies` |
 | **User Context** | `~/.qqtools/qexp-context.json` | Single OS user on current host | Lowest-precedence default Project pointer | `qexp use` |
 | **Process Env** | Ephemeral OS environment | Single CLI invocation or agent process | Runtime root overrides, fallback GPU allowlist, Project/machine assertions, terminal rendering | `QEXP_*`, `NO_COLOR`, `TERM` |
 
@@ -31,7 +31,7 @@ Every configurable field in `qexp` MUST bind to exactly one primary scope accord
 3. **No secrets in shared `.qexp/` storage:** Webhook URLs, signing secrets, and API tokens MUST live only in owner-private MachineRuntime files (`0700`/`0600`) or environment variables referenced by name.
 4. **CLI/Manifest-Only Options (MUST NOT become persisted config):**
    - Per-invocation viewer behavior: `--follow-retries` (`logs -f`/`show -w`), `-n/--tail` (`why`), `--format json`, `--watch`
-   - Per-submission intent: `-e/--env`, `env:`, `--no-inherit-env`, `--inherit-local-env`, `--sharing`, `--offer-after`, `--workers`, `--only`, `--deps`
+   - Per-submission intent: `-e/--env`, `env:`, `--no-inherit-env`, `--inherit-local-env`, `--worker`, `--front`, `placement:`, `--workers`, `--only`, `--deps`
    - Fixed specification constants: `resolve_task_env()` curated key-env allowlist, read-time Live Progress precedence (`Push > Pull > No report yet`)
 
 ---
@@ -137,9 +137,38 @@ Every configurable field in `qexp` MUST bind to exactly one primary scope accord
 
 ### 3.8 Task-Scoped Post-Submission Mutable Fields (`Task`)
 
-- **Storage:** `<project>/.qexp/tasks/<task_id>.json`
-- **Availability (`qexp task availability set <TASK_ID>`):** `placement_policy.sharing_mode` (`"private"` \| `"spillover"`), `offer_after_seconds` / `--offer-now`, `fallback_machines` / `--fallback-group`.
+- **Storage:** `<project>/.qexp/tasks/<task_id>.json` (unclaimed queued Tasks only; retired `qexp task availability set` is removed in `1.5.0`)
+- **Placement (`qexp task placement set <TASK_ID> (--group-pool | --worker MACHINE...)`):** `placement.mode` (`"group"` \| `"machines"`) and sorted unique `placement.machines` (`[]` when `mode == "group"`).
+- **Queue ordering & pause (`qexp task move <TASK_ID> (--front | --back)`, `qexp task pause/resume <TASK_ID>`):** `scheduling.queue_rank` (monotonic signed integer), `scheduling.paused` (`bool`), and `scheduling.paused_at` (UTC timestamp or `null`).
 - **Dependencies (`qexp task dependencies {show,replace,add,remove} <TASK_ID>`):** `depends_on_task_ids` (unclaimed queued/blocked Tasks only).
+
+#### 3.8.1 Canonical Fork B+ YAML Manifest Placement Grammar (`manifest.py`)
+
+Batch submission manifests (`qexp run -f MANIFEST`) use a canonical `placement` mapping matching `TaskRecord.placement` and `qexp run --worker`:
+
+```yaml
+group:
+  name: stage-c1
+  workers: [g1, g2]
+
+defaults:
+  placement:
+    mode: group            # "group" | "machines"
+    # machines: [g1, g2]   # required iff mode == "machines"; forbidden (omit or []) for "group"
+
+tasks:
+  - key: train
+    command: ["python", "train.py"]
+    placement:
+      mode: machines
+      machines: [g1]
+```
+
+- **Inheritance & overrides:** `tasks[i].placement` inherits from and overrides `defaults.placement` (when `defaults.placement.mode == "machines"`, `tasks[i].placement` may override `machines: [...]` without repeating `mode: machines`). CLI `--worker MACHINE` (repeatable) overrides manifest `placement` across all submitted Tasks to `{"mode": "machines", "machines": sorted(unique(workers))}`.
+- **Omitted `placement` defaults:** When `placement` is omitted (or `null`), grouped manifests (`group.name` or CLI `--group`) default to `{"mode": "group", "machines": []}` and ungrouped manifests default to `{"mode": "machines", "machines": [<submitting_machine>]}`.
+- **`"current"` token:** `"current"` inside `placement.machines` resolves to the verified submitting machine and is deduplicated and sorted canonically with any other listed machine identifiers.
+- **Mode constraints:** `mode: "group"` requires a grouped submission and forbids non-empty `machines` (`machines` must be omitted or `[]`); `mode: "machines"` requires a non-empty `machines` list of valid machine names.
+- **Legacy key rejection:** Removed `cursor_v1` placement keys (`home_machine`, `sharing`, `sharing_mode`, `fallback_machines`, `offer_after_seconds`) anywhere in `defaults`, `defaults.placement`, `tasks[i]`, or `tasks[i].placement` fail validation before Project mutation with an explicit error pointing to `placement: {mode: group | machines, machines: [...]}`.
 
 ### 3.9 User Saved CLI Context (`User Context`)
 

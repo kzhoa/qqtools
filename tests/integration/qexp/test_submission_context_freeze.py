@@ -15,11 +15,23 @@ pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
 def test_cross_machine_idempotency_reuses_original_home_and_workers(tmp_path: Path):
     cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "g1")
     create_group(cfg, "exp")
-    first = submit(cfg, ["echo", "ok"], group="exp", sharing_mode="spillover", idempotency_key="same")
+    first = submit(
+        cfg,
+        ["echo", "ok"],
+        group="exp",
+        placement={"mode": "machines", "machines": ["current"]},
+        idempotency_key="same",
+    )
     other = RootConfig(cfg.shared_root, cfg.project_root, "g2", tmp_path / "g2")
-    second = submit(other, ["echo", "ok"], group="exp", sharing_mode="spillover", idempotency_key="same")
+    second = submit(
+        other,
+        ["echo", "ok"],
+        group="exp",
+        placement={"mode": "machines", "machines": ["current"]},
+        idempotency_key="same",
+    )
     assert second.task_id == first.task_id
-    assert second.placement_policy["home_machine"] == "g1"
+    assert second.placement == {"mode": "machines", "machines": ["g1"]}
 
 
 class AbruptSubmissionInterruption(BaseException):
@@ -41,13 +53,13 @@ def test_callback_mutation_cannot_change_the_frozen_submission_decision(tmp_path
     def mutate_request(_operation_id: str, _key: str) -> None:
         command[1] = "after"
         dependencies.append("late-parent")
-        specs[0]["home_machine"] = "other"
+        specs[0]["placement"] = {"mode": "machines", "machines": ["other"]}
 
     result = submission_runtime.submit_specs(cfg, specs, on_prepared=mutate_request)
 
     assert result[0].spec.command == ["echo", "before"]
     assert result[0].depends_on_task_ids == []
-    assert result[0].placement_policy["home_machine"] == "g1"
+    assert result[0].placement == {"mode": "machines", "machines": ["g1"]}
 
 
 def test_unfinished_replay_does_not_reenter_planning_or_retry_machine_defaults(
@@ -85,7 +97,7 @@ def test_unfinished_replay_does_not_reenter_planning_or_retry_machine_defaults(
     assert replayed.operation_id == operation["operation_id"]
     assert replayed[0].task_id == planned_id
     assert replayed[0].spec.working_directory == str(first_directory)
-    assert replayed[0].placement_policy["home_machine"] == "g1"
+    assert replayed[0].placement == {"mode": "machines", "machines": ["g1"]}
 
 
 def test_new_group_replay_uses_the_original_submitting_machine_as_owner(
@@ -124,5 +136,5 @@ def test_new_group_replay_uses_the_original_submitting_machine_as_owner(
     )
 
     group = read_json(group_path(cfg.shared_root, "new-group"))
-    assert replayed[0].placement_policy["home_machine"] == "g1"
+    assert replayed[0].placement == {"mode": "machines", "machines": ["g1"]}
     assert group["meta"]["updated_by"]["machine_name"] == "g1"

@@ -9,19 +9,15 @@ from pathlib import Path
 import pytest
 
 from qqtools.plugins.qexp import init_shared_root
-from qqtools.plugins.qexp.commands.group import create_group
 from qqtools.plugins.qexp.commands.task import submit
 from qqtools.plugins.qexp.runtime import maintenance_outbox as maintenance_outbox_module
 from qqtools.plugins.qexp.runtime import maintenance_service as maintenance_module
-from qqtools.plugins.qexp.runtime.availability import offer_deadlines as offer_deadline_module
-from qqtools.plugins.qexp.runtime.availability.offer_deadlines import remove_deadline_index
 from qqtools.plugins.qexp.runtime.group_discovery import discovery as group_service
 from qqtools.plugins.qexp.runtime.group_discovery import locator
 from qqtools.plugins.qexp.runtime.locks import group_writer_lock
 from qqtools.plugins.qexp.runtime.maintenance import advance_maintenance_work
 from qqtools.plugins.qexp.runtime.observation import maintenance as observation_maintenance
 from qqtools.plugins.qexp.runtime.observation import projection as observation_projection
-from qqtools.plugins.qexp.runtime.paths import shared_paths
 from qqtools.plugins.qexp.runtime.project_activation import (
     activation_checkpoint_path,
     activation_event_path,
@@ -31,7 +27,6 @@ from qqtools.plugins.qexp.runtime.project_activation import (
     read_project_activation_events,
     recover_project_activation,
 )
-from qqtools.plugins.qexp.runtime.ready import bump_primary_ready_revision
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
 from tests.helpers.qexp_discovery import isolated_group
 
@@ -44,6 +39,8 @@ def _activation(cfg) -> dict[str, object]:
 
 def test_activation_checkpoint_retains_epoch_and_serializes_publishers(tmp_path: Path) -> None:
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
+    initial = read_project_activation(cfg.shared_root)
+    base_seq = initial["project_activation"]["sequence"] if initial is not None else 0
 
     with ThreadPoolExecutor(max_workers=8) as pool:
         records = list(pool.map(lambda index: publish_project_activation(cfg, f"test_{index}"), range(32)))
@@ -52,13 +49,17 @@ def test_activation_checkpoint_retains_epoch_and_serializes_publishers(tmp_path:
     epochs = {record["project_activation"]["epoch"] for record in records}
     sequences = sorted(record["project_activation"]["sequence"] for record in records)
     assert len(epochs) == 1
-    assert sequences == list(range(1, 33))
+    assert sequences == list(range(base_seq + 1, base_seq + 33))
     assert persisted["epoch"] in epochs
-    assert persisted["sequence"] == 32
+    assert persisted["sequence"] == base_seq + 32
     assert persisted["reason"].startswith("test_")
 
-    events = read_project_activation_events(cfg.shared_root, epoch=persisted["epoch"], after_sequence=0, limit=64)
-    assert [event["project_activation_event"]["sequence"] for event in events] == list(range(1, 33))
+    events = read_project_activation_events(
+        cfg.shared_root, epoch=persisted["epoch"], after_sequence=base_seq, limit=64
+    )
+    assert [event["project_activation_event"]["sequence"] for event in events] == list(
+        range(base_seq + 1, base_seq + 33)
+    )
 
 
 def test_activation_replay_rejects_a_missing_suffix_event(tmp_path: Path) -> None:
@@ -68,8 +69,10 @@ def test_activation_replay_rejects_a_missing_suffix_event(tmp_path: Path) -> Non
     activation_event_path(cfg.shared_root, first["epoch"], first["sequence"]).unlink()
 
     with pytest.raises((RuntimeError, ValueError, FileNotFoundError)):
-        read_project_activation_events(cfg.shared_root, epoch=first["epoch"], after_sequence=0, limit=2)
-    assert _activation(cfg)["sequence"] == 2
+        read_project_activation_events(
+            cfg.shared_root, epoch=first["epoch"], after_sequence=first["sequence"] - 1, limit=2
+        )
+    assert _activation(cfg)["sequence"] == second["sequence"]
     activation_event_path(cfg.shared_root, second["epoch"], second["sequence"]).unlink()
     with pytest.raises(RuntimeError, match="missing event"):
         recover_project_activation(cfg.shared_root)
@@ -79,6 +82,7 @@ def test_event_write_failure_never_advances_the_visible_checkpoint(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
+    before = read_project_activation(cfg.shared_root)
     from qqtools.plugins.qexp.runtime import project_activation as activation_module
 
     original_replace = activation_module.atomic_replace
@@ -92,15 +96,16 @@ def test_event_write_failure_never_advances_the_visible_checkpoint(
     with pytest.raises(OSError, match="event storage unavailable"):
         publish_project_activation(cfg, "interrupted")
 
-    assert read_project_activation(cfg.shared_root) is None
+    assert read_project_activation(cfg.shared_root) == before
 
 
 def test_activation_transaction_hides_prepared_event_until_truth_handoff(tmp_path: Path) -> None:
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
+    before = read_project_activation(cfg.shared_root)
 
     with project_activation_transaction(cfg, "covered_change") as prepared:
         activation = prepared["project_activation"]
-        assert read_project_activation(cfg.shared_root) is None
+        assert read_project_activation(cfg.shared_root) == before
         assert activation_event_path(cfg.shared_root, activation["epoch"], activation["sequence"]).is_file()
 
     assert _activation(cfg) == activation
@@ -110,6 +115,8 @@ def test_checkpoint_failure_is_recovered_before_the_next_sequence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
+    before = read_project_activation(cfg.shared_root)
+    before_seq = before["project_activation"]["sequence"] if before is not None else 0
     from qqtools.plugins.qexp.runtime import project_activation as activation_module
 
     original_replace = activation_module.atomic_replace
@@ -126,7 +133,7 @@ def test_checkpoint_failure_is_recovered_before_the_next_sequence(
     with pytest.raises(OSError, match="checkpoint storage unavailable"):
         publish_project_activation(cfg, "interrupted")
 
-    assert read_project_activation(cfg.shared_root) is None
+    assert read_project_activation(cfg.shared_root) == before
     recovered = recover_project_activation(cfg.shared_root)["project_activation"]
     assert recovered["reason"] == "interrupted"
     second = publish_project_activation(cfg, "next")["project_activation"]
@@ -135,14 +142,17 @@ def test_checkpoint_failure_is_recovered_before_the_next_sequence(
     events = read_project_activation_events(
         cfg.shared_root,
         epoch=second["epoch"],
-        after_sequence=0,
-        limit=second["sequence"],
+        after_sequence=before_seq,
+        limit=2,
     )
     assert [event["project_activation_event"]["reason"] for event in events] == ["interrupted", "next"]
 
 
 def test_checkpoint_without_event_rotates_to_a_replayable_epoch(tmp_path: Path) -> None:
+    import shutil
+
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
+    shutil.rmtree(cfg.shared_root / "operations" / "project-activation-v1" / "events", ignore_errors=True)
     legacy_epoch = "12345678123456781234567812345678"
     project_id = read_json(cfg.shared_root / "project" / "identity.json")["project"]["project_id"]
     atomic_replace(
@@ -188,7 +198,7 @@ def test_corrupt_activation_checkpoint_fails_closed_without_replacement(tmp_path
                 "identity": {"project_id": "wrong-project"},
                 "epoch": "0" * 32,
                 "sequence": 9,
-                "reason": "ready_route_update",
+                "reason": "submission_commit",
                 "updated_at": "2026-09-25T00:00:00+00:00",
             }
         },
@@ -196,23 +206,26 @@ def test_corrupt_activation_checkpoint_fails_closed_without_replacement(tmp_path
     before = path.read_bytes()
 
     with pytest.raises((RuntimeError, ValueError)):
-        publish_project_activation(cfg, "ready_route_update")
+        publish_project_activation(cfg, "submission_commit")
 
     assert path.read_bytes() == before
 
 
-def test_ready_route_change_commits_activation_with_the_route_revision(tmp_path: Path) -> None:
+def test_submission_commit_advances_project_activation(tmp_path: Path) -> None:
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
+    before = _activation(cfg)
 
-    bump_primary_ready_revision(cfg, "home", "gpu-1")
+    submit(cfg, ["echo", "first"])
     first = _activation(cfg)
-    bump_primary_ready_revision(cfg, "home", "gpu-1", lane="cpu")
+    submit(cfg, ["echo", "second"])
     second = _activation(cfg)
 
-    assert first["sequence"] == 1
+    assert first["epoch"] == before["epoch"]
+    assert first["sequence"] > before["sequence"]
+    assert first["reason"] == "submission_commit"
     assert second["epoch"] == first["epoch"]
-    assert second["sequence"] == 2
-    assert second["reason"] == "ready_route_update"
+    assert second["sequence"] > first["sequence"]
+    assert second["reason"] == "submission_commit"
 
 
 def test_group_transition_publishes_locator_and_wakes_project(tmp_path: Path) -> None:
@@ -263,70 +276,6 @@ def test_fenced_group_locator_failure_stops_transition_after_wake(
     assert _activation(cfg)["reason"] == "group_locator_maintenance"
 
 
-def test_deadline_noop_and_removal_publish_only_real_changes(tmp_path: Path) -> None:
-    cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
-    create_group(cfg, "experiment")
-
-    task = submit(
-        cfg,
-        ["echo", "ok"],
-        group="experiment",
-        sharing_mode="spillover",
-        offer_after_seconds=60,
-    )
-    after_add = _activation(cfg)
-
-    # Re-submitting the already materialized deadline projection is a no-op.
-    from qqtools.plugins.qexp.runtime.availability.offer_deadlines import sync_deadline_index
-
-    sync_deadline_index(cfg, task)
-    after_noop = _activation(cfg)
-    remove_deadline_index(cfg, task.task_id)
-    after_remove = _activation(cfg)
-    remove_deadline_index(cfg, task.task_id)
-
-    assert after_noop["sequence"] == after_add["sequence"]
-    assert after_remove["sequence"] == after_add["sequence"] + 1
-    assert after_remove["reason"] == "offer_deadline_update"
-    assert _activation(cfg)["sequence"] == after_remove["sequence"]
-
-
-def test_deadline_index_syncs_links_before_activation_commit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
-    create_group(cfg, "experiment")
-    synced: set[Path] = set()
-    original_sync = offer_deadline_module._sync_directory
-    original_sync_fd = offer_deadline_module._sync_directory_fd
-
-    def record_sync(path: Path) -> None:
-        synced.add(path)
-        original_sync(path)
-
-    def record_sync_fd(descriptor: int, path: Path) -> None:
-        synced.add(path)
-        original_sync_fd(descriptor, path)
-
-    monkeypatch.setattr(offer_deadline_module, "_sync_directory", record_sync)
-    monkeypatch.setattr(offer_deadline_module, "_sync_directory_fd", record_sync_fd)
-    task = submit(
-        cfg,
-        ["echo", "ok"],
-        group="experiment",
-        sharing_mode="spillover",
-        offer_after_seconds=60,
-    )
-
-    paths = shared_paths(cfg.shared_root)
-    assert paths["offer_deadlines"] in synced
-    assert paths["offer_deadlines_active"] in synced
-    synced.clear()
-
-    remove_deadline_index(cfg, task.task_id)
-
-    assert paths["offer_deadlines"] in synced
-    assert paths["offer_deadlines_active"] in synced
-
-
 def test_observation_rebuild_request_commits_wake_after_state_change(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -349,28 +298,13 @@ def test_observation_rebuild_request_commits_wake_after_state_change(
     assert _activation(cfg)["reason"] == "observation_rebuild_request"
 
 
-@pytest.mark.parametrize("producer", ["deadline", "observation"])
 def test_business_wake_provenance_survives_crash_before_descriptor_activation(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    producer: str,
 ) -> None:
-    if producer == "deadline":
-        cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
-        create_group(cfg, "experiment")
-        task = submit(
-            cfg,
-            ["echo", "ok"],
-            group="experiment",
-            sharing_mode="spillover",
-            offer_after_seconds=60,
-        )
-        action = lambda: remove_deadline_index(cfg, task.task_id)
-        expected_reason = "offer_deadline_update"
-    else:
-        cfg = isolated_group(tmp_path, tail=0)
-        action = lambda: observation_maintenance.request_rebuild(cfg)
-        expected_reason = "observation_rebuild_request"
+    cfg = isolated_group(tmp_path, tail=0)
+    action = lambda: observation_maintenance.request_rebuild(cfg)
+    expected_reason = "observation_rebuild_request"
 
     real_activate = maintenance_outbox_module.activate_work
 
@@ -383,12 +317,11 @@ def test_business_wake_provenance_survives_crash_before_descriptor_activation(
     committed = _activation(cfg)
     assert committed["reason"] == expected_reason
     monkeypatch.setattr(maintenance_outbox_module, "activate_work", real_activate)
-    if producer == "observation":
-        monkeypatch.setattr(
-            maintenance_module,
-            "_advance_projection_work",
-            lambda *_args, **_kwargs: {"state": "completed", "proof": {"source": "test"}},
-        )
+    monkeypatch.setattr(
+        maintenance_module,
+        "_advance_projection_work",
+        lambda *_args, **_kwargs: {"state": "completed", "proof": {"source": "test"}},
+    )
 
     advance_maintenance_work(cfg, reservation_runtime_root=cfg.runtime_root)
 
@@ -401,20 +334,12 @@ def test_business_wake_provenance_upgrades_reused_prepared_descriptor(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
-    create_group(cfg, "experiment")
-    task = submit(
-        cfg,
-        ["echo", "ok"],
-        group="experiment",
-        sharing_mode="spillover",
-        offer_after_seconds=60,
-    )
+    cfg = isolated_group(tmp_path, tail=0)
     prepared = maintenance_outbox_module.prepare_target_work(
         cfg,
-        kind="deadline_index",
-        target_id=task.task_id,
-        phase="remove",
+        kind="task_observation",
+        target_id="project",
+        phase="rebuild_request",
     )
     assert prepared["state"] == "prepared"
     assert prepared["cursor"] == {}
@@ -425,39 +350,38 @@ def test_business_wake_provenance_upgrades_reused_prepared_descriptor(
 
     monkeypatch.setattr(maintenance_outbox_module, "activate_work", crash_after_business_wake)
     with pytest.raises(OSError, match="synthetic producer exit"):
-        remove_deadline_index(cfg, task.task_id)
+        observation_maintenance.request_rebuild(cfg)
     committed = _activation(cfg)
-    assert committed["reason"] == "offer_deadline_update"
+    assert committed["reason"] == "observation_rebuild_request"
     persisted = maintenance_outbox_module.read_work(
         cfg,
-        kind="deadline_index",
-        target_id=task.task_id,
+        kind="task_observation",
+        target_id="project",
         work_generation=prepared["identity"]["work_generation"],
     )
     assert persisted is not None
     assert persisted["cursor"]["activation_mode"] == "business"
 
     monkeypatch.setattr(maintenance_outbox_module, "activate_work", real_activate)
+    monkeypatch.setattr(
+        maintenance_module,
+        "_advance_projection_work",
+        lambda *_args, **_kwargs: {"state": "completed", "proof": {"source": "test"}},
+    )
     advance_maintenance_work(cfg, reservation_runtime_root=cfg.runtime_root)
 
     recovered = _activation(cfg)
     assert recovered["sequence"] == committed["sequence"]
-    assert recovered["reason"] == "offer_deadline_update"
+    assert recovered["reason"] == "observation_rebuild_request"
 
 
 def test_prepared_descriptor_before_business_transaction_recovers_with_maintenance_wake(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
-    create_group(cfg, "experiment")
-    task = submit(
-        cfg,
-        ["echo", "ok"],
-        group="experiment",
-        sharing_mode="spillover",
-        offer_after_seconds=60,
-    )
+    cfg = isolated_group(tmp_path, tail=0)
+    obs_state = observation_projection.read_state(cfg)
+    observation_projection.write_state(cfg, {**obs_state, "dirty": True})
     before = _activation(cfg)
 
     @contextmanager
@@ -465,40 +389,45 @@ def test_prepared_descriptor_before_business_transaction_recovers_with_maintenan
         raise OSError("synthetic pre-transaction exit")
         yield
 
-    real_transaction = offer_deadline_module.project_activation_transaction
+    real_transaction = observation_maintenance.project_activation_transaction
     monkeypatch.setattr(
-        offer_deadline_module,
+        observation_maintenance,
         "project_activation_transaction",
         crash_before_business_transaction,
     )
     with pytest.raises(OSError, match="synthetic pre-transaction exit"):
-        remove_deadline_index(cfg, task.task_id)
+        observation_maintenance.request_rebuild(cfg)
     monkeypatch.setattr(
-        offer_deadline_module,
+        observation_maintenance,
         "project_activation_transaction",
         real_transaction,
+    )
+    monkeypatch.setattr(
+        maintenance_module,
+        "_advance_projection_work",
+        lambda *_args, **_kwargs: {"state": "completed", "proof": {"source": "test"}},
     )
 
     prepared = maintenance_outbox_module.prepare_target_work(
         cfg,
-        kind="deadline_index",
-        target_id=task.task_id,
-        phase="remove",
+        kind="task_observation",
+        target_id="project",
+        phase="rebuild_request",
     )
     assert prepared["cursor"].get("activation_mode") is None
     for _ in range(32):
         advance_maintenance_work(cfg, reservation_runtime_root=cfg.runtime_root)
         current = maintenance_outbox_module.read_work(
             cfg,
-            kind="deadline_index",
-            target_id=task.task_id,
+            kind="task_observation",
+            target_id="project",
             work_generation=prepared["identity"]["work_generation"],
         )
         assert current is not None
         if current["state"] != "prepared":
             break
     else:
-        raise AssertionError("prepared deadline descriptor was not recovered")
+        raise AssertionError("prepared task_observation descriptor was not recovered")
 
     recovered = _activation(cfg)
     assert recovered["sequence"] > before["sequence"]

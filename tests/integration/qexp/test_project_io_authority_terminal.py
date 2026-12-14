@@ -28,14 +28,12 @@ from qqtools.plugins.qexp.commands.task import retry
 from qqtools.plugins.qexp.layout import shared_attempt_log_path
 from qqtools.plugins.qexp.runtime import claims as claims_module
 from qqtools.plugins.qexp.runtime.observation import projection as observation_projection
-from qqtools.plugins.qexp.runtime.paths import attempt_path, local_paths
-from qqtools.plugins.qexp.runtime.ready.index import write_ready_marker
-from qqtools.plugins.qexp.runtime.ready.routes import reference_for_generation
+from qqtools.plugins.qexp.runtime.paths import attempt_path, local_paths, shared_paths
 from qqtools.plugins.qexp.runtime.records import AttemptRecord
 from qqtools.plugins.qexp.runtime.resources.reservations import reservation_snapshot
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
 from qqtools.plugins.qexp.runtime.tasks import load_task, save_task
-from qqtools.plugins.qexp.scheduling.offline_authority import cancel_task, expire_claim, fail_attempt
+from qqtools.plugins.qexp.scheduling.offline_authority import cancel_task, fail_attempt
 from tests.fixtures.qexp_legacy_ownership import persist_legacy_orphan
 from tests.helpers.qexp.scheduling import claim_task
 
@@ -525,20 +523,10 @@ def test_authority_terminal_publish_always_returns_bounded_lifecycle_event(tmp_p
 def test_authority_terminal_publish_recovers_each_truth_write_boundary(tmp_path: Path, fail_at: int) -> None:
     running = _running_attempt(tmp_path)
     parameters = _terminal_publish_parameters(running)
-    task = load_task(running.cfg, running.task_id)
-    generation = task.ready_generation
-    # Model a ready projection left behind by interrupted claim-time retirement.
-    task.ready_generation -= 1
-    write_ready_marker(
-        running.cfg,
-        task,
-        generation=generation,
-        source_transition="submit",
-        source_revision=task.meta["revision"],
-        target_revision=task.meta["revision"],
+    claim_archive_file = (
+        shared_paths(running.cfg.shared_root)["claim_archive"] / running.task_id / f"{running.fencing_token}.json"
     )
-    reference = reference_for_generation(running.cfg, running.task_id, generation)
-    assert reference is not None
+    assert not claim_archive_file.exists()
 
     def interrupt_after_boundary() -> None:
         attempt_written = AttemptRecord.from_dict(read_json(running.attempt_file)).phase == "succeeded"
@@ -557,9 +545,10 @@ def test_authority_terminal_publish_recovers_each_truth_write_boundary(tmp_path:
     assert partial_attempt.phase == "succeeded"
     if fail_at == 2:
         assert load_task(running.cfg, running.task_id).state["projection"] == "running"
+        assert not claim_archive_file.exists()
     else:
         assert load_task(running.cfg, running.task_id).state["projection"] == "succeeded"
-    assert reference_for_generation(running.cfg, running.task_id, generation) == reference
+        assert claim_archive_file.exists()
 
     replay = publish_project_io_terminal_transition(
         running.cfg,
@@ -572,7 +561,7 @@ def test_authority_terminal_publish_recovers_each_truth_write_boundary(tmp_path:
     assert replay["lifecycle_event"]["phase"] == "succeeded"
     assert load_task(running.cfg, running.task_id).state["projection"] == "succeeded"
     assert AttemptRecord.from_dict(read_json(running.attempt_file)).phase == "succeeded"
-    assert reference_for_generation(running.cfg, running.task_id, generation) is None
+    assert claim_archive_file.exists()
 
 
 def test_authority_terminal_publish_cross_epoch_worker_replay_survives_transient_failure(

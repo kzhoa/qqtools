@@ -29,7 +29,13 @@ from qqtools.plugins.qexp.runtime.group_namespace import read_group
 from qqtools.plugins.qexp.runtime.lease import clock_capability, load_lease_policy, persist_clock_observation
 from qqtools.plugins.qexp.runtime.operation_store import operation_exists
 from qqtools.plugins.qexp.runtime.paths import attempt_path
-from qqtools.plugins.qexp.runtime.ready import retire_current_ready_generation
+from qqtools.plugins.qexp.runtime.ready_v3 import (
+    apply_task_ready_v3_update,
+    bucket_address_for_task,
+    read_ready_v3_state,
+    task_is_ready_v3_indexable,
+    write_dirty_marker,
+)
 from qqtools.plugins.qexp.runtime.records import AttemptRecord, TaskRecord, normalize_group_record, utc_now
 from qqtools.plugins.qexp.runtime.resources.cpu_lane import attach_cpu, release_cpu, reserve_cpu
 from qqtools.plugins.qexp.runtime.resources.reservations import attach, release, reserve, reserve_admitted
@@ -140,7 +146,7 @@ def claim_task(
     if log_admission_status(cfg.shared_root)["state"] != "ready":
         return None
     task = load_task(cfg, task_id)
-    if task.placement_policy["home_machine"] != cfg.machine_name and not is_task_claim_eligible(cfg, task):
+    if task.is_paused or not is_task_claim_eligible(cfg, task):
         return None
     policy = load_lease_policy(cfg)
     capability = clock_capability(cfg, policy)
@@ -157,7 +163,7 @@ def claim_task(
         if not ready:
             return None
         task = load_task(cfg, task_id)
-        if not is_task_claim_eligible(cfg, task):
+        if task.is_paused or not is_task_claim_eligible(cfg, task):
             return None
         if not dependency_gate(cfg, task).is_ready:
             return None
@@ -233,7 +239,7 @@ def claim_task(
             "attempt_number": attempt_number,
             "machine_name": cfg.machine_name,
             "reservation_id": attempt.reservation_id,
-            "queue_origin": task.placement_runtime["queue_scope"],
+            "queue_origin": "ranked_v3",
             "fencing_token": token,
             "claimed_at": utc_now(),
             "authority_mode": authority_mode,
@@ -259,6 +265,18 @@ def claim_task(
             attempt.authorization["worker_scheduling_role"] = worker["scheduling_role"]
             attempt.authorization["gpu_limit_gpus"] = worker["gpu_limit_gpus"]
             attempt.authorization["admitted_as_borrow"] = worker["scheduling_role"] == "borrow"
+        pre_claim_snapshot = TaskRecord.from_dict(task.to_dict())
+        rv3_state = read_ready_v3_state(cfg)
+        rv3_active = rv3_state is not None and rv3_state.get("state") == "active"
+        dirty_op_id: str | None = None
+        if rv3_active and task_is_ready_v3_indexable(pre_claim_snapshot):
+            dirty_op_id = write_dirty_marker(
+                cfg,
+                task_ids=[task.task_id],
+                old_bucket_keys=[bucket_address_for_task(pre_claim_snapshot).bucket_key],
+                new_bucket_keys=[],
+                expected_ready_gen={task.task_id: task.ready_generation},
+            )
         with record_task_change(
             cfg,
             task,
@@ -295,8 +313,23 @@ def claim_task(
                     "attempt_materialization_failed",
                     reservation_runtime_root=reservation_runtime_root,
                 )
+                if rv3_active:
+                    apply_task_ready_v3_update(
+                        cfg,
+                        previous_task=pre_claim_snapshot,
+                        current_task=task,
+                        op_id=dirty_op_id,
+                        delete_marker=True,
+                    )
                 raise
-            retire_current_ready_generation(cfg, task)
+            if rv3_active:
+                apply_task_ready_v3_update(
+                    cfg,
+                    previous_task=pre_claim_snapshot,
+                    current_task=task,
+                    op_id=dirty_op_id,
+                    delete_marker=True,
+                )
             return attempt
 
 

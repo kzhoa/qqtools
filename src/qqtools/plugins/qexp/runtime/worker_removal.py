@@ -17,7 +17,6 @@ from .operation_store import archive_operation, locate_operation_path, write_act
 from .paths import group_path, shared_paths
 from .project_activation import project_activation_transaction
 from .project_format import validate_project_format
-from .ready import primary_projection_routes_for_group, primary_route_update_transaction, sync_primary_ready_group
 from .records import RECORD_SCHEMA_VERSION, new_id, normalize_group_record, utc_now, validate_identifier
 from .responsibility_store import DurableIO
 from .store import atomic_replace, read_json
@@ -58,20 +57,12 @@ def _publish_group(
     name = data["group"]["name"]
     data["meta"]["revision"] += 1
     data["meta"]["updated_at"] = utc_now()
-    from .project_format import is_ranked_queue_project
-
     if previous_workers == data["group"]["worker_set"]:
         atomic_replace(group_path(cfg.shared_root, name), data)
         return
     activity = nullcontext() if activity_worker is None else record_group_activity(cfg, data, worker=activity_worker)
-    if is_ranked_queue_project(cfg):
-        with project_activation_transaction(cfg, "group_worker_change"), activity:
-            atomic_replace(group_path(cfg.shared_root, name), data)
-        return
-    routes = primary_projection_routes_for_group(cfg, name)
-    with primary_route_update_transaction(cfg, routes), activity:
+    with project_activation_transaction(cfg, "group_worker_change"), activity:
         atomic_replace(group_path(cfg.shared_root, name), data)
-        sync_primary_ready_group(cfg, name, previous_workers=previous_workers)
 
 
 def begin_worker_removal_locked(

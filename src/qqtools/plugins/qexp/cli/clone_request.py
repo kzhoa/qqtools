@@ -17,7 +17,8 @@ from ..project_resolution import resolve_submission_project
 from ..runtime.dependencies import is_committed_submission_task
 from ..runtime.group_namespace import GroupRecordNotFound, read_group
 from ..runtime.paths import group_path, submission_path
-from ..runtime.records import TaskRecord, normalize_group_record, validate_identifier
+from ..runtime.placement import base_placement
+from ..runtime.records import TaskRecord, normalize_group_record, validate_group_name, validate_identifier
 from ..runtime.store import read_json
 from ..runtime.submission_plan import SubmissionTargetInvalid
 from ..runtime.task_env import (
@@ -175,76 +176,6 @@ def _resolve_clone_resources(args: argparse.Namespace, source_task: TaskRecord) 
     return source_task.spec.requested_gpus, None, False, False
 
 
-def _sanitize_clone_placement(
-    args: argparse.Namespace,
-    source_task: TaskRecord,
-    *,
-    effective_group: str | None,
-    effective_home: str,
-) -> tuple[str, str | list[str], int | None]:
-    if source_task.is_ranked_queue and source_task.placement is not None:
-        if source_task.placement.get("mode") == "group":
-            src_sharing = "spillover"
-            src_fallback: str | list[str] = "group"
-        else:
-            src_machines = list(source_task.placement.get("machines") or [])
-            if effective_group is not None and len(src_machines) > 1:
-                src_sharing = "spillover"
-                src_fallback = src_machines
-            else:
-                src_sharing = "private"
-                src_fallback = "group"
-        src_offer_after = None
-    else:
-        src_policy = source_task.placement_policy or {}
-        src_sharing = str(src_policy.get("sharing_mode") or "private")
-        src_fallback = src_policy.get("fallback_constraint", "group")
-        src_offer_after = src_policy.get("offer_after_seconds")
-
-    cli_group = getattr(args, "group", None)
-    cli_sharing = getattr(args, "sharing", None)
-    cli_offer_after = getattr(args, "offer_after_seconds", None)
-
-    if effective_group is None:
-        if cli_sharing == "spillover":
-            raise SubmissionInputError("ungrouped tasks must use private placement; pass --group to use spillover.")
-        if cli_offer_after is not None:
-            raise SubmissionInputError("ungrouped tasks must use private placement and cannot set --offer-after.")
-        return "private", "group", None
-
-    if cli_sharing == "private":
-        if cli_offer_after is not None:
-            raise SubmissionInputError("--sharing private cannot be combined with --offer-after.")
-        return "private", "group", None
-
-    if cli_sharing == "spillover":
-        effective_sharing = "spillover"
-        # Explicit --sharing spillover without --offer-after resets to immediate sharing under D2.
-        effective_offer_after = cli_offer_after
-    else:
-        effective_sharing = src_sharing
-        if cli_offer_after is not None:
-            if effective_sharing == "private":
-                raise SubmissionInputError(
-                    "--offer-after requires --sharing spillover (source Task uses private placement)."
-                )
-            effective_offer_after = cli_offer_after
-        else:
-            effective_offer_after = src_offer_after
-
-    if effective_sharing == "private":
-        return "private", "group", None
-
-    if cli_group is not None and cli_group != source_task.group_name:
-        effective_fallback: str | list[str] = "group"
-    elif isinstance(src_fallback, list):
-        filtered = [machine for machine in src_fallback if machine != effective_home]
-        effective_fallback = filtered if filtered else "group"
-    else:
-        effective_fallback = src_fallback
-    return effective_sharing, effective_fallback, effective_offer_after
-
-
 def prepare_porcelain_clone_request(
     args: argparse.Namespace,
     cfg: RootConfig,
@@ -303,12 +234,28 @@ def prepare_porcelain_clone_request(
 
     no_group = bool(getattr(args, "no_group", False))
     cli_group = getattr(args, "group", None)
-    if no_group and getattr(args, "sharing", None) == "spillover":
-        raise SubmissionInputError("ungrouped tasks must use private placement; pass --group to use spillover.")
-    if no_group and getattr(args, "offer_after_seconds", None) is not None:
-        raise SubmissionInputError("ungrouped tasks must use private placement and cannot set --offer-after.")
-    if getattr(args, "sharing", None) == "private" and getattr(args, "offer_after_seconds", None) is not None:
-        raise SubmissionInputError("--sharing private cannot be combined with --offer-after.")
+    if cli_group is not None:
+        try:
+            validate_group_name(cli_group)
+        except ValueError as exc:
+            raise SubmissionInputError(str(exc)) from exc
+
+    raw_placement_workers = getattr(args, "placement_workers", None)
+    position_intent = "front" if bool(getattr(args, "front", False)) else None
+    deduped_placement_workers: list[str] | None = None
+    if raw_placement_workers is not None:
+        seen_w: set[str] = set()
+        deduped_placement_workers = []
+        for raw_w in raw_placement_workers:
+            if not isinstance(raw_w, str) or not raw_w.strip():
+                raise SubmissionInputError("--worker cannot be empty.")
+            try:
+                validated_w = validate_identifier(raw_w.strip(), "worker")
+            except ValueError as exc:
+                raise SubmissionInputError(str(exc)) from exc
+            if validated_w not in seen_w:
+                seen_w.add(validated_w)
+                deduped_placement_workers.append(validated_w)
 
     runtime: MachineRuntime = execution_context.machine_runtime
     try:
@@ -373,17 +320,9 @@ def prepare_porcelain_clone_request(
         effective_group = source_task.group_name
         group_source = "inherited" if effective_group is not None else "none"
 
-    requested_home = "current" if getattr(args, "home_machine", None) is None else args.home_machine
-    effective_home = cfg.machine_name if requested_home == "current" else requested_home
-
-    effective_sharing, effective_fallback, effective_offer_after = _sanitize_clone_placement(
-        args,
-        source_task,
-        effective_group=effective_group,
-        effective_home=effective_home,
-    )
-
     raw_workers = getattr(args, "workers", None)
+    if effective_group is None and raw_workers is not None and deduped_placement_workers is not None:
+        raise SubmissionInputError("--workers and --worker cannot both be passed for ungrouped tasks.")
     if raw_workers is not None:
         workers, workers_declared = _resolve_run_workers(
             raw_workers,
@@ -395,21 +334,22 @@ def prepare_porcelain_clone_request(
         workers = {}
         workers_declared = False
 
-    inherited_placement_mode: str | None = None
-    inherited_placement_machines: list[str] | None = None
-    if (
-        source_task.is_ranked_queue
-        and source_task.placement is not None
-        and getattr(args, "home_machine", None) is None
-        and getattr(args, "sharing", None) is None
-        and not no_group
-    ):
-        if source_task.placement.get("mode") == "machines":
-            inherited_placement_mode = "machines"
-            inherited_placement_machines = list(source_task.placement.get("machines") or [])
-        elif source_task.placement.get("mode") == "group" and effective_group is not None:
-            inherited_placement_mode = "group"
-            inherited_placement_machines = []
+    src_placement = base_placement(source_task)
+    if deduped_placement_workers is not None:
+        effective_placement: dict[str, Any] = {
+            "mode": "machines",
+            "machines": sorted(deduped_placement_workers),
+        }
+        placement_source = "cli"
+    elif no_group:
+        effective_placement = {"mode": "machines", "machines": ["current"]}
+        placement_source = "cli"
+    elif src_placement.mode == "group" and effective_group is not None:
+        effective_placement = {"mode": "group", "machines": []}
+        placement_source = "inherited"
+    else:
+        effective_placement = {"mode": "machines", "machines": list(src_placement.machines)}
+        placement_source = "inherited"
 
     dry_run_group_paused = False
     if effective_group is not None:
@@ -430,42 +370,30 @@ def prepare_porcelain_clone_request(
                 if existing_worker is not None and existing_worker.get("state") != "active":
                     continue
                 planned_active.add(machine)
-            if inherited_placement_mode == "group":
+            if effective_placement["mode"] == "group":
                 if not planned_active:
                     raise SubmissionTargetInvalid(
                         f"Group {effective_group!r} has no active workers for cloned group-pool Task. "
                         "Pass --workers <machine>, --group <new_group>, or --no-group."
                     )
-            elif inherited_placement_mode == "machines":
-                target_machines = list(inherited_placement_machines or ())
+            else:
+                target_machines = [
+                    cfg.machine_name if m == "current" else str(m) for m in (effective_placement.get("machines") or ())
+                ]
                 missing_workers = [m for m in target_machines if m not in planned_active]
                 if not target_machines or missing_workers:
                     sorted_active = sorted(active_workers)
                     active_desc = ", ".join(sorted_active) if sorted_active else "none"
                     hint = (
-                        f"Pass --home-machine {sorted_active[0]}, --workers <machine>, --group <new_group>, or --no-group."
+                        f"Pass --worker {sorted_active[0]}, --workers <machine>, --group <new_group>, or --no-group."
                         if sorted_active
                         else "Pass --workers <machine>, --group <new_group>, or --no-group."
                     )
+                    label = "Placement" if placement_source == "cli" else "Inherited placement"
                     raise SubmissionTargetInvalid(
-                        f"Inherited placement worker(s) {missing_workers!r} are not active in Group "
+                        f"{label} worker(s) {missing_workers!r} are not active in Group "
                         f"{effective_group!r} (active workers: {active_desc}). {hint}"
                     )
-            elif effective_home not in planned_active:
-                sorted_active = sorted(active_workers)
-                if sorted_active:
-                    hint = (
-                        f"Pass --home-machine {sorted_active[0]}, "
-                        "--workers <machine>, --group <new_group>, or --no-group."
-                    )
-                    active_desc = ", ".join(sorted_active)
-                else:
-                    hint = "Pass --workers <machine>, --group <new_group>, or --no-group."
-                    active_desc = "none"
-                raise SubmissionTargetInvalid(
-                    f"Machine {effective_home!r} is not an active worker in Group {effective_group!r} "
-                    f"(active workers: {active_desc}). {hint}"
-                )
             dry_run_group_paused = group_doc["group"].get("dispatch_state") == "paused"
 
     merged_env_dict = dict(inherited_env)
@@ -494,10 +422,7 @@ def prepare_porcelain_clone_request(
             name=effective_name,
             group=effective_group,
             working_directory=effective_cwd,
-            home_machine=requested_home,
-            sharing_mode=effective_sharing,
-            fallback_machines=effective_fallback,
-            offer_after_seconds=effective_offer_after,
+            placement=effective_placement,
             depends_on_task_ids=resolved_deps,
             live_progress_override=effective_live_progress,
             env=effective_env,
@@ -514,32 +439,7 @@ def prepare_porcelain_clone_request(
     sources["requested_gpus"] = "cli" if gpus_overridden else "inherited"
     sources["requested_cpus"] = "cli" if cpus_overridden else ("inherited" if requested_cpus is not None else "builtin")
     sources["working_directory"] = cwd_source
-    sources["home_machine"] = "cli" if getattr(args, "home_machine", None) is not None else "builtin"
-    sources["sharing_mode"] = "cli" if (getattr(args, "sharing", None) is not None or no_group) else "inherited"
-    src_fallback = (
-        ("group" if source_task.placement.get("mode") == "group" else list(source_task.placement.get("machines") or []))
-        if source_task.is_ranked_queue and source_task.placement is not None
-        else (source_task.placement_policy or {}).get("fallback_constraint", "group")
-    )
-    sources["fallback_machines"] = (
-        "cli"
-        if (
-            effective_sharing == "private"
-            or no_group
-            or (cli_group is not None and cli_group != source_task.group_name)
-            or effective_fallback != src_fallback
-        )
-        else "inherited"
-    )
-    sources["offer_after_seconds"] = (
-        "cli"
-        if (
-            getattr(args, "offer_after_seconds", None) is not None
-            or getattr(args, "sharing", None) is not None
-            or no_group
-        )
-        else ("inherited" if effective_offer_after is not None else "builtin")
-    )
+    sources["placement"] = placement_source
     sources["depends_on_task_ids"] = "cli" if cli_deps else "builtin"
     sources["live_progress"] = (
         "cli"
@@ -551,12 +451,9 @@ def prepare_porcelain_clone_request(
         "cli" if explicit_inherit_env is not None else ("inherited" if effective_inherit_env != "auto" else "builtin")
     )
 
-    if inherited_placement_mode == "machines":
-        item["placement_mode"] = "machines"
-        item["placement_machines"] = list(inherited_placement_machines or ())
-    elif inherited_placement_mode == "group":
-        item["placement_mode"] = "group"
-        item["placement_machines"] = []
+    default_grouped_placement = (
+        "group" if (effective_group is not None and effective_placement["mode"] == "group") else None
+    )
 
     request = SubmissionRequest(
         mode="command",
@@ -577,6 +474,8 @@ def prepare_porcelain_clone_request(
         group_existed=(
             group_path(selection.control_root, effective_group).exists() if effective_group is not None else None
         ),
+        position_intent=position_intent,
+        default_grouped_placement=default_grouped_placement,
     )
 
     override_parts: list[str] = []
@@ -598,19 +497,12 @@ def prepare_porcelain_clone_request(
         override_parts.append(f"group={effective_group}")
     if raw_workers is not None:
         override_parts.append(f"workers={raw_workers}")
-    if getattr(args, "home_machine", None) is not None:
-        override_parts.append(f"home={effective_home}")
-    src_sharing = (
-        ("spillover" if source_task.placement.get("mode") == "group" else "private")
-        if source_task.is_ranked_queue and source_task.placement is not None
-        else str((source_task.placement_policy or {}).get("sharing_mode") or "private")
-    )
-    if getattr(args, "sharing", None) is not None:
-        override_parts.append(f"sharing={effective_sharing}")
-    elif no_group and src_sharing == "spillover":
-        override_parts.append("sharing=private")
-    if getattr(args, "offer_after_seconds", None) is not None:
-        override_parts.append(f"offer_after={effective_offer_after}s")
+    if deduped_placement_workers is not None:
+        override_parts.append(f"worker={','.join(sorted(deduped_placement_workers))}")
+    elif no_group and src_placement.mode == "group":
+        override_parts.append("placement=current")
+    if position_intent == "front":
+        override_parts.append("front=true")
     added_env_keys = sorted(set(cli_env) | set(leading_env))
     removed_env_keys = sorted(unset_set - (set(cli_env) | set(leading_env)))
     if added_env_keys or removed_env_keys:

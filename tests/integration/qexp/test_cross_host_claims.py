@@ -5,7 +5,6 @@ import pytest
 from qqtools.plugins.qexp import init_shared_root, submit
 from qqtools.plugins.qexp.agent.context import MachineRuntime
 from qqtools.plugins.qexp.commands.group import change_worker, create_group
-from qqtools.plugins.qexp.commands.task import offer
 from qqtools.plugins.qexp.config_types import RootConfig
 from qqtools.plugins.qexp.runtime.paths import shared_paths
 from qqtools.plugins.qexp.runtime.resources.reservations import reserved_gpu_ids
@@ -20,9 +19,8 @@ pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
 def _offered_task_and_remote_cfg(tmp_path: Path) -> tuple[RootConfig, RootConfig, str]:
     cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "gpu-1")
     create_group(cfg, "exp")
-    task = submit(cfg, ["echo", "ok"], group="exp", sharing_mode="spillover")
     change_worker(cfg, "exp", "gpu-2", "add")
-    offer(cfg, task.task_id)
+    task = submit(cfg, ["echo", "ok"], group="exp")
     remote_cfg = RootConfig(
         cfg.shared_root,
         cfg.project_root,

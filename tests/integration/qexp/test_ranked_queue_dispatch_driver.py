@@ -1,11 +1,11 @@
-"""Card B end-to-end integration tests for Round-3 ranked-queue dispatch & Project-I/O fixes.
+"""Card B end-to-end integration tests for ranked-queue dispatch & Project-I/O boundaries.
 
 Covers real boundaries for:
-- P1-1: True mixed-Project (cursor_v1 + ranked_queue_v1) SchedulerDispatchDriver / ProjectIOController
-  where dirty ranked observations (ready_v3_dirty / ready_index_inactive) leave the sibling legacy
-  cursor_v1 Project completely unaffected during cursor commits and dispatch cycles.
-- P0-5: Driver validation sets (advance_scheduler_claims & validate_empty_observation) accepting
-  "ready_index_inactive" ranked observation reason cleanly without raising ValueError.
+- P1-1: Multi-Project SchedulerDispatchDriver / ProjectIOController isolation where dirty ranked
+  observations (ready_v3_dirty / ready_index_inactive) schedule background repair for the dirty Project
+  while leaving sibling healthy ranked Projects completely unaffected during claims and dispatch cycles.
+- P0-5: Driver validation sets (advance_scheduler_claims) accepting "ready_index_inactive" ranked
+  observation reason cleanly without raising ValueError.
 - P0-8: Missing, corrupt, or unreadable referenced Group failing closed ("unresolved" / "pending")
   in probe_ranked_primary_demand, probe_ranked_quiescence, verify_ranked_primary_emptiness, and
   observe_ranked_candidate (never certifying false absence or quiescence).
@@ -27,25 +27,15 @@ from qqtools.plugins.qexp.agent import dispatch_loop
 from qqtools.plugins.qexp.agent.context import MachineRuntime
 from qqtools.plugins.qexp.agent.dispatch_loop import dispatch_machine_cycle_locked
 from qqtools.plugins.qexp.agent.project_io.controller import ProjectIOController
-from qqtools.plugins.qexp.agent.project_io.drivers.scheduler_dispatch import SchedulerDispatchDriver
 from qqtools.plugins.qexp.agent.project_io.executor import ProjectIOExecutor
 from qqtools.plugins.qexp.agent.project_io.handlers.scheduler_ops import _scheduler_verify_primary_emptiness
 from qqtools.plugins.qexp.agent.project_io.protocol import PROJECT_IO_PROTOCOL_VERSION, ProjectIORequest
 from qqtools.plugins.qexp.agent.setup import initialize_machine
 from qqtools.plugins.qexp.commands.group import change_worker, create_group
 from qqtools.plugins.qexp.executor import Executor as JobExecutor
-from qqtools.plugins.qexp.runtime.paths import ready_state_path, shared_paths
-from qqtools.plugins.qexp.runtime.project_activation import publish_project_activation
-from qqtools.plugins.qexp.runtime.project_format import (
-    RANKED_QUEUE_CAPABILITY,
-    TASK_EVENTS_CAPABILITY,
-    project_id,
-    schema_version_path,
-)
-from qqtools.plugins.qexp.runtime.rank_authority import initialize_rank_authority
-from qqtools.plugins.qexp.runtime.ready.traversal import load_ready_cursor
+from qqtools.plugins.qexp.runtime.paths import shared_paths
+from qqtools.plugins.qexp.runtime.project_format import project_id
 from qqtools.plugins.qexp.runtime.ready_v3 import (
-    ensure_ready_v3_initialized,
     has_dirty_markers,
     ready_v3_state_path,
     rebuild_ready_v3,
@@ -54,7 +44,7 @@ from qqtools.plugins.qexp.runtime.ready_v3 import (
 from qqtools.plugins.qexp.runtime.records import TaskRecord, TaskSpec, utc_now
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
 from qqtools.plugins.qexp.runtime.submission import submit_specs
-from qqtools.plugins.qexp.runtime.tasks import save_task
+from qqtools.plugins.qexp.runtime.tasks import load_task, save_task
 from qqtools.plugins.qexp.runtime.work_budget import (
     RuntimeDiagnostics,
     SliceBudget,
@@ -79,18 +69,9 @@ def _cleanup_executors(monkeypatch: pytest.MonkeyPatch):
     yield from track_and_shutdown_project_io_executors(monkeypatch)
 
 
-def _register_project(tmp_path: Path, name: str, runtime: MachineRuntime, *, ranked: bool = False):
+def _register_project(tmp_path: Path, name: str, runtime: MachineRuntime, *, ranked: bool = True):
+    del ranked
     cfg = init_shared_root(tmp_path / name / ".qexp", "gpu-1", runtime_root=runtime.root)
-    if ranked:
-        schema_doc = read_json(schema_version_path(cfg))
-        caps = list(schema_doc["schema"].get("required_capabilities") or [TASK_EVENTS_CAPABILITY])
-        if RANKED_QUEUE_CAPABILITY not in caps:
-            caps.append(RANKED_QUEUE_CAPABILITY)
-        schema_doc["schema"]["required_capabilities"] = caps
-        atomic_replace(schema_version_path(cfg), schema_doc)
-        initialize_rank_authority(cfg, min_rank=0, max_rank=0, revision=1)
-        ensure_ready_v3_initialized(cfg)
-        publish_project_activation(cfg, "ranked_queue_initialized")
     binding = runtime.add_binding(cfg.shared_root, cfg.machine_name)
     revision, bindings = runtime.load_registry()
     return cfg, binding, revision, bindings
@@ -166,32 +147,32 @@ def _collect_observations_for_all(
     )
 
 
-def test_mixed_project_dirty_ranked_observation_preserves_legacy_cursor_commits_and_dispatch(
+def test_multi_project_dirty_ranked_observation_preserves_sibling_project_dispatch(
     tmp_path: Path,
 ) -> None:
-    """P1-1: Dirty ranked observation (ready_v3_dirty) on a mixed-Project machine never breaks legacy cursor_v1."""
+    """P1-1: Dirty ranked observation (ready_v3_dirty) schedules repair for that Project without disrupting sibling Projects."""
     runtime = MachineRuntime(tmp_path / "machine")
     initialize_machine(runtime, "gpu-1")
 
-    legacy_cfg, legacy_binding, _rev, _ = _register_project(tmp_path, "legacy-proj", runtime, ranked=False)
-    ranked_cfg, ranked_binding, revision, bindings = _register_project(tmp_path, "ranked-proj", runtime, ranked=True)
+    sibling_cfg, sibling_binding, _rev, _ = _register_project(tmp_path, "sibling-proj", runtime)
+    dirty_cfg, dirty_binding, revision, bindings = _register_project(tmp_path, "dirty-proj", runtime)
 
-    # Create a cancelled/ineligible legacy task or CPU-only task so legacy GPU scan traverses and advances its cursor
-    submit(legacy_cfg, ["echo", "cpu-work"], working_dir=tmp_path, requested_gpus=0, requested_cpus=1)
+    # Create a CPU-only task on sibling_cfg so its GPU lane has no runnable GPU candidate initially.
+    submit(sibling_cfg, ["echo", "cpu-work"], working_dir=tmp_path, requested_gpus=0, requested_cpus=1)
 
-    # Stage a real dirty marker on the ranked Project so _scheduler_observe returns outcome="none", reason="ready_v3_dirty"
-    ranked_sub = submit_specs(
-        ranked_cfg,
+    # Stage a real dirty marker on dirty_cfg so _scheduler_observe returns outcome="none", reason="ready_v3_dirty".
+    dirty_sub = submit_specs(
+        dirty_cfg,
         [{"command": ["echo", "ranked-q"], "working_directory": str(tmp_path), "requested_gpus": 1}],
     )
     write_dirty_marker(
-        ranked_cfg,
-        task_ids=[ranked_sub[0].task_id],
+        dirty_cfg,
+        task_ids=[dirty_sub[0].task_id],
         old_bucket_keys=[],
         new_bucket_keys=[],
-        expected_ready_gen={ranked_sub[0].task_id: 1},
+        expected_ready_gen={dirty_sub[0].task_id: 1},
     )
-    assert has_dirty_markers(ranked_cfg) is True
+    assert has_dirty_markers(dirty_cfg) is True
 
     executor = ProjectIOExecutor(runtime)
     executor.begin_epoch()
@@ -210,85 +191,49 @@ def test_mixed_project_dirty_ranked_observation_preserves_legacy_cursor_commits_
             admission_role="primary",
             free_capacity=2,
         )
-        assert observed[ranked_binding.project_id]["outcome"] == "none"
-        assert observed[ranked_binding.project_id]["reason"] == "ready_v3_dirty"
-        assert observed[legacy_binding.project_id]["outcome"] == "none"
-        assert observed[legacy_binding.project_id]["reason"] == "no_candidate"
+        assert observed[dirty_binding.project_id]["outcome"] == "none"
+        assert observed[dirty_binding.project_id]["reason"] == "ready_v3_dirty"
+        assert observed[sibling_binding.project_id]["outcome"] == "none"
+        assert observed[sibling_binding.project_id]["reason"] == "no_candidate"
 
-        # Forward ALL outcome="none" observations (exact dispatch_loop.py behavior!) into advance_scheduler_cursor_commits
-        empty_scans = {pid: ev for pid, ev in observed.items() if ev["outcome"] == "none"}
-        assert set(empty_scans) == {ranked_binding.project_id, legacy_binding.project_id}
+        driver = controller._scheduler_driver
+        assert any(ident.project_id == dirty_binding.project_id for ident in driver.ready_index_build_policy.needed)
+        assert not any(
+            ident.project_id == sibling_binding.project_id for ident in driver.ready_index_build_policy.needed
+        )
 
-        # Must NOT raise ValueError, must schedule ready_index repair for ranked, and must commit legacy cursor!
-        controller.advance_scheduler_cursor_commits(
+        # Forwarding all observations into advance_scheduler_claims must NOT raise ValueError.
+        claim_res = controller.advance_scheduler_claims(
             bindings,
             revision,
             lane="gpu",
             admission_role="primary",
-            observations=empty_scans,
+            observations=observed,
+            available_gpu_ids=[0, 1],
+            available_cpu_slots=4,
         )
+        assert claim_res == {}
 
-        driver = controller._scheduler_driver
-        assert any(ident.project_id == ranked_binding.project_id for ident in driver.ready_index_build_policy.needed)
-
-        committed = {}
-        deadline = time.monotonic() + 8.0
-        while time.monotonic() < deadline:
-            committed = controller.advance_scheduler_cursor_commits(
-                bindings,
-                revision,
-                lane="gpu",
-                admission_role="primary",
-                observations={},
-            )
-            if legacy_binding.project_id in committed:
-                break
-            time.sleep(0.02)
-        else:
-            raise AssertionError("healthy legacy cursor commit did not complete")
-
-        assert ranked_binding.project_id not in committed
-        expected_home = observed[legacy_binding.project_id]["cursor"]["routes"]["home"]["next"]
-        saved_cursor = load_ready_cursor(
-            legacy_cfg,
-            observed[legacy_binding.project_id]["cursor"]["namespace"],
-            "home",
-        )
-        assert {
-            "catalog_page": saved_cursor.catalog_page,
-            "partition": saved_cursor.partition,
-            "after_name": saved_cursor.after_name,
-            "revision": saved_cursor.revision,
-        } == expected_home
-
-        # Unobserved/forged dirty observation is STILL rejected by provenance checking
-        with pytest.raises(ValueError, match="not produced"):
-            controller.advance_scheduler_cursor_commits(
-                bindings,
-                revision,
-                lane="gpu",
-                admission_role="primary",
-                observations={ranked_binding.project_id: observed[ranked_binding.project_id]},
-            )
-
-        # Also exercise a full dispatch_machine_cycle_locked pass with a dirty ranked project + runnable legacy GPU task
+        # Exercise full dispatch_machine_cycle_locked passes with dirty_cfg + a runnable sibling GPU task.
         write_dirty_marker(
-            ranked_cfg,
-            task_ids=[ranked_sub[0].task_id],
+            dirty_cfg,
+            task_ids=[dirty_sub[0].task_id],
             old_bucket_keys=[],
             new_bucket_keys=[],
-            expected_ready_gen={ranked_sub[0].task_id: 1},
+            expected_ready_gen={dirty_sub[0].task_id: 1},
             op_id="dirty_cycle_check",
         )
-        legacy_gpu_task = submit(legacy_cfg, ["echo", "legacy-gpu"], working_dir=tmp_path, requested_gpus=1)
+        sibling_gpu_task = submit(sibling_cfg, ["echo", "sibling-gpu"], working_dir=tmp_path, requested_gpus=1)
         diagnostics = RuntimeDiagnostics()
         with activate_diagnostics(diagnostics):
-            for _ in range(6):
+            for _ in range(100):
                 dispatch_machine_cycle_locked(runtime, available_gpus=[0], executor=JobExecutor(), supervise=False)
+                if load_task(sibling_cfg, sibling_gpu_task.task_id).state["projection"] != "queued":
+                    break
                 time.sleep(0.03)
         snap = diagnostics.snapshot()
         assert snap["counters"].get("scheduler.isolated.gpu.advance_failed", 0) == 0
-        assert legacy_gpu_task.task_id
+        assert load_task(sibling_cfg, sibling_gpu_task.task_id).state["projection"] != "queued"
     finally:
         if coordinator := getattr(runtime, "attempt_supervision_coordinator", None):
             coordinator.close()
@@ -300,9 +245,9 @@ def test_driver_accepts_ready_index_inactive_ranked_observation_cleanly(tmp_path
     runtime = MachineRuntime(tmp_path / "machine")
     initialize_machine(runtime, "gpu-1")
 
-    legacy_cfg, legacy_binding, _rev, _ = _register_project(tmp_path, "legacy-p05", runtime, ranked=False)
-    ranked_cfg, ranked_binding, revision, bindings = _register_project(tmp_path, "ranked-p05", runtime, ranked=True)
-    assert legacy_cfg is not None
+    healthy_cfg, healthy_binding, _rev, _ = _register_project(tmp_path, "healthy-p05", runtime)
+    ranked_cfg, ranked_binding, revision, bindings = _register_project(tmp_path, "ranked-p05", runtime)
+    assert healthy_cfg is not None
 
     # Simulate interrupted rebuild leaving ready_v3/state.json in state="rebuilding" with no dirty markers
     state_doc = read_json(ready_v3_state_path(ranked_cfg.shared_root))
@@ -325,55 +270,33 @@ def test_driver_accepts_ready_index_inactive_ranked_observation_cleanly(tmp_path
             free_capacity=2,
         )
         ranked_ev = observed[ranked_binding.project_id]
+        healthy_ev = observed[healthy_binding.project_id]
         assert ranked_ev["scheduling_model"] == "ranked_queue_v1"
         assert ranked_ev["outcome"] == "none"
         assert ranked_ev["reason"] == "ready_index_inactive"
+        assert healthy_ev["scheduling_model"] == "ranked_queue_v1"
+        assert healthy_ev["outcome"] == "none"
+        assert healthy_ev["reason"] == "no_candidate"
 
-        # 1. Static empty-observation validator accepts ready_index_inactive
-        SchedulerDispatchDriver.validate_empty_observation(
-            ranked_binding.project_id,
-            ranked_ev,
-            "gpu",
-            "primary",
+        assert any(
+            ident.project_id == ranked_binding.project_id
+            for ident in controller._scheduler_driver.ready_index_build_policy.needed
         )
 
-        # 2. advance_scheduler_claims observation validation set accepts ready_index_inactive without ValueError
+        # advance_scheduler_claims observation validation set accepts ready_index_inactive alongside no_candidate
         claim_res = controller.advance_scheduler_claims(
-            bindings,
-            revision,
-            lane="gpu",
-            admission_role="primary",
-            observations={ranked_binding.project_id: ranked_ev},
-            available_gpu_ids=[0, 1],
-            available_cpu_slots=4,
-        )
-        assert claim_res == {}
-
-        # 3. advance_scheduler_cursor_commits accepts mixed {ranked: ready_index_inactive, legacy: no_candidate}
-        controller.advance_scheduler_cursor_commits(
             bindings,
             revision,
             lane="gpu",
             admission_role="primary",
             observations={
                 ranked_binding.project_id: ranked_ev,
-                legacy_binding.project_id: observed[legacy_binding.project_id],
+                healthy_binding.project_id: healthy_ev,
             },
+            available_gpu_ids=[0, 1],
+            available_cpu_slots=4,
         )
-        deadline = time.monotonic() + 8.0
-        while time.monotonic() < deadline:
-            done = controller.advance_scheduler_cursor_commits(
-                bindings,
-                revision,
-                lane="gpu",
-                admission_role="primary",
-                observations={},
-            )
-            if legacy_binding.project_id in done:
-                break
-            time.sleep(0.02)
-        else:
-            raise AssertionError("legacy cursor commit did not finish alongside ranked ready_index_inactive")
+        assert claim_res == {}
     finally:
         executor.shutdown()
 

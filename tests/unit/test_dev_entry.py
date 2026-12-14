@@ -48,10 +48,46 @@ def test_entry_forwards_pytest_arguments_and_exit_code(entry, monkeypatch, args)
         return 5
 
     monkeypatch.setattr(entry, "run", run)
+    monkeypatch.setattr(entry, "resolve_worker_count", lambda *, cap: cap)
     assert entry.main(["test", *args]) == 5
     assert calls == [
-        [sys.executable, "-m", "tox", "run", "--workdir", str(entry.tox_work_dir()), "-e", "unit", "--", *args]
+        [
+            sys.executable,
+            "-m",
+            "tox",
+            "run",
+            "--workdir",
+            str(entry.tox_work_dir()),
+            "-e",
+            "unit",
+            "--",
+            "-n",
+            "8",
+            *args,
+        ]
     ]
+
+
+def test_entry_test_respects_worker_env_override_and_explicit_n_flag(entry, monkeypatch, capsys):
+    calls = []
+    monkeypatch.setattr(entry, "run", lambda command: calls.append(command) or 0)
+
+    monkeypatch.setenv("QQTOOLS_TEST_WORKERS", "4")
+    assert entry.main(["test", "-q"]) == 0
+    assert calls[-1][-3:] == ["-n", "4", "-q"]
+
+    monkeypatch.setenv("QQTOOLS_TEST_WORKERS", "1")
+    assert entry.main(["test", "-q"]) == 0
+    assert calls[-1][-2:] == ["--", "-q"]
+
+    monkeypatch.setenv("QQTOOLS_TEST_WORKERS", "4")
+    for explicit in (["-n", "2", "-q"], ["-n0", "-q"], ["--numprocesses=3", "-q"]):
+        assert entry.main(["test", *explicit]) == 0
+        assert calls[-1][-len(explicit) - 1 :] == ["--", *explicit]
+
+    monkeypatch.setenv("QQTOOLS_TEST_WORKERS", "invalid")
+    assert entry.main(["test", "-q"]) == 2
+    assert "QQTOOLS_TEST_WORKERS" in capsys.readouterr().err
 
 
 def test_tox_work_dir_is_shared_in_user_data_dir(entry, monkeypatch, tmp_path):

@@ -138,7 +138,7 @@ def probe_live_namespace_upgrade(cfg, root: Path, module: Path, workload: str, *
         os.kill(int(starts[0]), 0)
         assert not (root / "finished").exists()
         assert (root / "starts.txt").read_text().splitlines() == starts
-        assert read_json(cfg.shared_root / "indexes/ready/state.json")["ready_index"]["writer_capability"] == "ready-v2"
+        assert read_json(cfg.shared_root / "ready_v3/state.json")["ready_v3"]["state"] == "active"
         assert (cfg.shared_root / "groups-v2/rollout.json").is_file()
         _target_agent(runtime.root, "stop", target_source, root)
         (root / "release").touch()

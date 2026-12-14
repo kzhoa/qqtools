@@ -428,6 +428,19 @@ def _progress_value(
     return f"{int(seconds // 86400)}d"
 
 
+def _placement_value(row: Mapping[str, object]) -> str:
+    placement = row.get("placement")
+    if isinstance(placement, Mapping):
+        mode = placement.get("mode")
+        if mode == "group":
+            return "group"
+        if mode == "machines":
+            machines = placement.get("machines")
+            if isinstance(machines, Sequence) and not isinstance(machines, (str, bytes, bytearray)) and machines:
+                return ",".join(_sanitize(item) for item in machines)
+    return _EM_DASH
+
+
 def _value_for_field(
     row: Mapping[str, object],
     field_name: str,
@@ -445,10 +458,12 @@ def _value_for_field(
         return _human(row.get("gpus", row.get("requested_gpus")))
     if field_name == "group":
         return _text_field(row.get("group", row.get("group_name")), 24, context)
-    if field_name == "home":
-        return _human(row.get("home_machine"))
-    if field_name == "queue":
-        return _human(row.get("queue_scope"))
+    if field_name == "placement":
+        return _placement_value(row)
+    if field_name == "queue-rank":
+        return _human(row.get("queue_rank"))
+    if field_name == "paused":
+        return _human(bool(row.get("paused")))
     if field_name == "claimed-machine":
         return _human(row.get("claim_machine"))
     if field_name == "dependency":

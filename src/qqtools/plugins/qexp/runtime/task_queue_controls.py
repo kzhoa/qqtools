@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any, Iterable, Literal
 
 from .locks import task_writer_lock
-from .project_format import is_ranked_queue_project, validate_project_format
+from .project_format import validate_project_format
 from .rank_authority import allocate_back, allocate_front
 from .ready_v3 import (
     apply_task_ready_v3_update,
@@ -21,11 +21,6 @@ from .tasks import load_task, save_task
 
 def _require_ranked_project(cfg: object) -> None:
     validate_project_format(cfg)
-    if not is_ranked_queue_project(cfg):
-        raise RuntimeError(
-            "This operation requires a ranked-queue-v1 Project. "
-            "Activate it with `qexp admin upgrade advance --project PATH --enable-ranked-queue`."
-        )
 
 
 def _ordered_unique(task_ids: Iterable[str]) -> list[str]:

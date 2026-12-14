@@ -321,7 +321,9 @@ def _summarize_project_tasks(
                 "task_id": str(raw.get("task_id") or ""),
                 "name": raw.get("name"),
                 "group": raw_group,
-                "home_machine": raw.get("home_machine"),
+                "placement": raw.get("placement"),
+                "queue_rank": raw.get("queue_rank"),
+                "paused": bool(raw.get("paused")),
                 "claim_machine": raw.get("claim_machine"),
                 "phase": phase,
                 "lane": raw.get("lane"),
@@ -565,6 +567,14 @@ def build_task_why(
 
     external_vram_holds: list[dict[str, Any]] = []
     if phase == "queued" and task.get("spec", {}).get("lane") == "gpu":
+        from ..runtime.placement import TaskPlacement
+
+        placement_filter: TaskPlacement | None = None
+        if isinstance(task.get("placement"), Mapping):
+            try:
+                placement_filter = TaskPlacement.from_dict(task["placement"])
+            except ValueError:
+                placement_filter = None
         requested_gpus = int(task.get("spec", {}).get("requested_gpus") or 1)
         seen_machines: set[str] = set()
         if isinstance(reservations, Mapping):
@@ -572,7 +582,12 @@ def build_task_why(
             gpu_policy = reservations.get("gpu_policy") or {}
             ext = gpu_policy.get("external_vram") if isinstance(gpu_policy, Mapping) else None
             unreserved = list(gpu_policy.get("unreserved_gpu_ids") or ())
-            if isinstance(m_name, str) and isinstance(ext, Mapping) and ext.get("policy") == "skip-busy":
+            if (
+                isinstance(m_name, str)
+                and (placement_filter is None or placement_filter.allows_machine(m_name))
+                and isinstance(ext, Mapping)
+                and ext.get("policy") == "skip-busy"
+            ):
                 blocked = set(ext.get("blocked_gpu_ids") or ext.get("busy_gpu_ids") or ())
                 usable = [gid for gid in unreserved if gid not in blocked]
                 if blocked and len(usable) < requested_gpus:
@@ -591,7 +606,11 @@ def build_task_why(
                     )
         for item in _collect_project_external_vram(cfg):
             m_name = item["machine_name"]
-            if m_name in seen_machines or item.get("policy") != "skip-busy":
+            if (
+                m_name in seen_machines
+                or item.get("policy") != "skip-busy"
+                or (placement_filter is not None and not placement_filter.allows_machine(m_name))
+            ):
                 continue
             blocked = set(item.get("blocked_gpu_ids") or item.get("busy_gpu_ids") or ())
             free = list(item.get("free_gpu_ids") or ())

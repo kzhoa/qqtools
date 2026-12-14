@@ -4,26 +4,41 @@ from qqtools.plugins.qexp.runtime.records import TaskRecord, TaskSpec, normalize
 
 
 def test_task_record_has_no_batch_or_retry_truth(tmp_path):
-    task = TaskRecord.new(
+    task = TaskRecord.new_ranked(
         task_id="task-1",
         machine="gpu-1",
         spec=TaskSpec(["echo", "ok"], str(tmp_path), 1),
+        queue_rank=1,
     )
     payload = task.to_dict()["task"]
     assert "batch_id" not in payload
     assert "lineage" not in payload
-    assert payload["placement_policy"]["home_machine"] == "gpu-1"
+    assert payload["placement"] == {"mode": "machines", "machines": ["gpu-1"]}
 
 
-def test_private_task_cannot_become_shared(tmp_path):
-    task = TaskRecord.new(task_id="task-1", machine="gpu-1", spec=TaskSpec(["echo"], str(tmp_path), 1))
-    task.placement_runtime["queue_scope"] = "shared"
-    try:
-        TaskRecord.from_dict(task.to_dict())
-    except ValueError as exc:
-        assert "private" in str(exc)
-    else:
-        raise AssertionError("private task was accepted in shared scope")
+def test_private_legacy_terminal_task_cannot_have_shared_scope(tmp_path):
+    raw = TaskRecord.new_ranked(
+        task_id="task-1",
+        machine="gpu-1",
+        spec=TaskSpec(["echo"], str(tmp_path), 1),
+        queue_rank=1,
+    ).to_dict()
+    raw["task"].pop("placement")
+    raw["task"].pop("scheduling")
+    raw["task"]["placement_policy"] = {
+        "home_machine": "gpu-1",
+        "sharing_mode": "private",
+        "fallback_constraint": "group",
+        "offer_after_seconds": None,
+    }
+    raw["task"]["placement_runtime"] = {
+        "queue_scope": "shared",
+        "offer_eligible_at": None,
+        "offer_clock_evidence": None,
+    }
+    raw["task"]["state"]["projection"] = "succeeded"
+    with pytest.raises(ValueError, match="private"):
+        TaskRecord.from_dict(raw)
 
 
 def test_group_worker_requires_canonical_fields():
@@ -59,7 +74,7 @@ def test_task_spec_rejects_boolean_gpu_count(tmp_path):
 @pytest.mark.parametrize("lane,gpus,cpus", [("gpu", 1, None), ("cpu", 0, 2)])
 def test_task_resource_lane_round_trips(tmp_path, lane, gpus, cpus):
     spec = TaskSpec(["echo", "ok"], str(tmp_path), gpus, cpus, lane)
-    task = TaskRecord.new(task_id="task-1", machine="gpu-1", spec=spec)
+    task = TaskRecord.new_ranked(task_id="task-1", machine="gpu-1", spec=spec, queue_rank=1)
     assert task.to_dict()["task"]["spec"]["lane"] == lane
     assert TaskRecord.from_dict(task.to_dict()).spec == spec
 

@@ -19,7 +19,6 @@ class OutputKind(str, Enum):
     TASK_WATCH = "task-watch"
     TASK_RECOVER_PRELAUNCH = "task-recover-prelaunch"
     DEPENDENCIES = "dependencies"
-    AVAILABILITY = "availability"
     TASK_QUEUE_CONTROL = "task-queue-control"
     GROUP_LIST = "group-list"
     GROUP_SHOW = "group-show"
@@ -46,7 +45,6 @@ class OutputKind(str, Enum):
     UPGRADE_ADVANCE = "upgrade-advance"
     UPGRADE_PROJECT = "upgrade-project"
     UPGRADE_REPAIR = "upgrade-repair"
-    OFFLINE_MIGRATION = "offline-migration"
     SUBMISSION = "submission"
     CONTEXT = "context"
     DOCTOR_VERIFY = "doctor-verify"
@@ -149,7 +147,6 @@ _KIND_TO_MODULE: dict[OutputKind, str] = {
     OutputKind.TASK_WATCH: "task",
     OutputKind.TASK_RECOVER_PRELAUNCH: "task",
     OutputKind.DEPENDENCIES: "task",
-    OutputKind.AVAILABILITY: "task",
     OutputKind.TASK_QUEUE_CONTROL: "task",
     OutputKind.TASK_WAIT: "task",
     OutputKind.GROUP_LIST: "group",
@@ -182,7 +179,6 @@ _KIND_TO_MODULE: dict[OutputKind, str] = {
     OutputKind.UPGRADE_ADVANCE: "admin",
     OutputKind.UPGRADE_PROJECT: "admin",
     OutputKind.UPGRADE_REPAIR: "admin",
-    OutputKind.OFFLINE_MIGRATION: "admin",
     OutputKind.DOCTOR_VERIFY: "admin",
     OutputKind.DOCTOR_REPAIR: "admin",
     OutputKind.CLEAN: "admin",

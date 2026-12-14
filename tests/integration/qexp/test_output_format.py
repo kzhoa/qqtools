@@ -50,8 +50,9 @@ def test_task_list_defaults_to_human_and_json_is_explicit(tmp_path: Path, capsys
             "phase": "queued",
             "reason": None,
             "gpus": 1,
-            "home_machine": "gpu-1",
-            "queue_scope": "home",
+            "placement": {"mode": "machines", "machines": ["gpu-1"]},
+            "queue_rank": 1,
+            "paused": False,
             "current_attempt_id": None,
             "claim_machine": None,
             "depends_on_task_ids": [],
@@ -271,9 +272,9 @@ def test_invalid_format_is_rejected_before_task_action(tmp_path: Path, monkeypat
         called = True
         raise AssertionError("workflow must not run")
 
-    monkeypatch.setattr("qqtools.plugins.qexp.cli.project_handlers.task_commands.offer", fail_if_called)
+    monkeypatch.setattr("qqtools.plugins.qexp.cli.project_handlers.task_commands.load_task", fail_if_called)
     with pytest.raises(SystemExit):
-        main([*_base_args(cfg), "task", "availability", "set", "task_x", "--offer-now", f"--format={value}"])
+        main([*_base_args(cfg), "task", "dependencies", "show", "task_x", f"--format={value}"])
     assert called is False
 
 

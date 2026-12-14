@@ -202,14 +202,6 @@ class ProjectIOController:
         self._scheduler_driver.observations = value
 
     @property
-    def _empty_observations(self) -> dict[ServiceKey, Mapping[str, Any]]:
-        return self._scheduler_driver.empty_observations
-
-    @_empty_observations.setter
-    def _empty_observations(self, value: dict[ServiceKey, Mapping[str, Any]]) -> None:
-        self._scheduler_driver.empty_observations = value
-
-    @property
     def _primary_rounds(self):
         return self._scheduler_driver.primary_rounds
 
@@ -425,20 +417,6 @@ class ProjectIOController:
             group_gpu_usage=group_gpu_usage,
         )
 
-    @_admission_operation
-    def advance_scheduler_cursor_commits(
-        self,
-        bindings: Sequence[ProjectBinding],
-        registry_revision: int,
-        *,
-        lane: str,
-        admission_role: str,
-        observations: Mapping[str, Mapping[str, Any]],
-    ) -> dict[str, Mapping[str, Any]]:
-        return self._scheduler_driver.advance_scheduler_cursor_commits(
-            bindings, registry_revision, lane=lane, admission_role=admission_role, observations=observations
-        )
-
     def scheduler_is_quiescent(self, binding: ProjectBinding, registry_revision: int) -> bool:
         if not isinstance(binding, ProjectBinding):
             raise ValueError("binding must be a ProjectBinding value.")
@@ -643,18 +621,6 @@ class ProjectIOController:
 
     def retry_scheduler_launch_authorization(self, reservation: ReservationIdentity) -> None:
         self._scheduler_driver.retry_scheduler_launch_authorization(reservation)
-
-    @_admission_operation
-    def advance_scheduler_due_offers(
-        self,
-        bindings: Sequence[ProjectBinding],
-        registry_revision: int,
-        *,
-        start_excluded_project_ids: Collection[str] = (),
-    ) -> dict[str, Mapping[str, Any]]:
-        return self._scheduler_driver.advance_scheduler_due_offers(
-            bindings, registry_revision, start_excluded_project_ids=start_excluded_project_ids
-        )
 
     @_admission_operation
     def advance_scheduler_ready_index_builds(

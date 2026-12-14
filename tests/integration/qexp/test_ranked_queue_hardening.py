@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -11,12 +10,7 @@ import pytest
 
 from qqtools.plugins.qexp.agent.bindings import ProjectBinding
 from qqtools.plugins.qexp.agent.project_io.drivers.scheduler_dispatch import SchedulerDispatchDriver
-from qqtools.plugins.qexp.agent.project_io.handlers.scheduler_ops import (
-    _scheduler_cursor_commit,
-    _scheduler_observe,
-    _scheduler_primary_probe,
-    _scheduler_quiescence_probe,
-)
+from qqtools.plugins.qexp.agent.project_io.handlers.scheduler_ops import _scheduler_primary_probe
 from qqtools.plugins.qexp.agent.project_io.protocol import ValidationIdentity
 from qqtools.plugins.qexp.agent.project_io.protocol.records import PROJECT_IO_PROTOCOL_VERSION, ProjectIORequest
 from qqtools.plugins.qexp.config_types import RootConfig
@@ -32,23 +26,22 @@ from qqtools.plugins.qexp.runtime.paths import (
     machine_path,
     machine_registration_path,
     shared_paths,
-    submission_path,
     task_path,
 )
 from qqtools.plugins.qexp.runtime.project_format import (
     PROJECT_FORMAT_VERSION,
-    RANKED_QUEUE_ACTIVATING_FENCE,
     RANKED_QUEUE_CAPABILITY,
+    TASK_EVENTS_CAPABILITY,
+    UnsupportedFormatError,
     is_ranked_queue_activating,
     is_ranked_queue_project,
     schema_version_path,
+    validate_project_format,
 )
 from qqtools.plugins.qexp.runtime.rank_authority import initialize_rank_authority, repair_rank_authority
 from qqtools.plugins.qexp.runtime.ready_v3 import (
-    MAX_SUBSETS_PER_OWNER,
     BucketEntry,
     ReadyV3StorageError,
-    bucket_address_for_task,
     compact_bucket_stale_entries,
     ensure_ready_v3_initialized,
     has_dirty_markers,
@@ -72,7 +65,7 @@ from qqtools.plugins.qexp.runtime.records import (
     utc_now,
 )
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
-from qqtools.plugins.qexp.runtime.submission import SubmissionRejected, preview_specs, submit_specs
+from qqtools.plugins.qexp.runtime.submission import preview_specs, submit_specs
 from qqtools.plugins.qexp.runtime.submission_plan import (
     _validate_placement_against_workers,
     normalize_submission_request,
@@ -80,7 +73,6 @@ from qqtools.plugins.qexp.runtime.submission_plan import (
 from qqtools.plugins.qexp.runtime.task_queue_controls import move_tasks, pause_tasks, resume_tasks, set_task_placement
 from qqtools.plugins.qexp.runtime.tasks import load_task, save_task
 from qqtools.plugins.qexp.runtime.upgrade.ranked_queue_activation import activate_ranked_queue
-from qqtools.plugins.qexp.scheduling.project_io_transitions import claim_project_io_candidate
 from qqtools.plugins.qexp.scheduling.ranked_dispatch import observe_ranked_candidate, probe_ranked_quiescence
 
 
@@ -96,8 +88,8 @@ def _init_project(
     runtime = tmp_path.resolve() / "runtime"
     cfg = RootConfig(project_root=proj, shared_root=shared, runtime_root=runtime, machine_name=machine)
     ensure_shared_layout(cfg)
-    schema_caps = [RANKED_QUEUE_CAPABILITY] if ranked else []
-    writer_caps = ["ready-v2", "group-ready-members-v1", *schema_caps]
+    schema_caps = [TASK_EVENTS_CAPABILITY, RANKED_QUEUE_CAPABILITY] if ranked else [TASK_EVENTS_CAPABILITY]
+    writer_caps = [RANKED_QUEUE_CAPABILITY] if ranked else []
     atomic_replace(
         schema_version_path(cfg),
         {
@@ -256,13 +248,14 @@ def test_frozen_mappingproxy_probes_and_cross_lane_quiescence(tmp_path: Path) ->
     atomic_replace(task_path(cfg.shared_root, t_run.task_id), t_run.to_dict())
     rebuild_ready_v3(cfg)
 
-    # 1. Initial empty legacy PrimaryProbeSession frozen in ProjectIORequest succeeds on ranked Project (P0-2)
-    from qqtools.plugins.qexp.agent.primary_demand import PrimaryProbeSession
-    from qqtools.plugins.qexp.agent.primary_probe_transport import encode_probe_session
-
-    session = PrimaryProbeSession()
-    session.begin_round("gpu", [("fedcba9876543210", "home", "gpu"), ("fedcba9876543210", "shared", "gpu")])
-    initial_legacy_probe_state = encode_probe_session(session, "fedcba9876543210", "gpu")
+    # 1. Initial empty legacy probe_state frozen in ProjectIORequest succeeds on ranked Project (L1 shim, P0-2)
+    initial_legacy_probe_state = {
+        "routes": {
+            "home": {"is_complete": False, "revision": None, "cursor": None, "recheck": None},
+            "shared": {"is_complete": False, "revision": None, "cursor": None, "recheck": None},
+        },
+        "next_recheck_scope": None,
+    }
     req_primary = ProjectIORequest(
         protocol_version=PROJECT_IO_PROTOCOL_VERSION,
         runtime_id="0" * 64,
@@ -390,7 +383,7 @@ def test_durable_submission_never_aborted_on_post_commit_sidecar_error(tmp_path:
     cfg = _init_project(tmp_path / "p_sub", ranked=True)
     spec = [{"command": ["echo", "durable"], "working_directory": str(tmp_path), "requested_gpus": 1}]
     with patch(
-        "qqtools.plugins.qexp.runtime.ready_v3.apply_batch_ready_v3_mutations",
+        "qqtools.plugins.qexp.runtime.ready_v3.ReadyIndex.commit_submission",
         side_effect=OSError("simulated sidecar disk failure"),
     ):
         with pytest.raises(OSError, match="simulated sidecar disk failure"):
@@ -403,7 +396,7 @@ def test_durable_submission_never_aborted_on_post_commit_sidecar_error(tmp_path:
 
 def test_standalone_ranked_cpu_reservation(tmp_path: Path) -> None:
     """P0-6: standalone ranked CPU candidate reserves CPU via real reserve_cpu() without KeyError."""
-    from qqtools.plugins.qexp.runtime.resources.cpu_lane import release_cpu, set_cpu_lane_capacity
+    from qqtools.plugins.qexp.runtime.resources.cpu_lane import set_cpu_lane_capacity
 
     cfg = _init_project(tmp_path / "p_cpu", ranked=True)
     set_cpu_lane_capacity(cfg.runtime_root, capacity=4)
@@ -453,19 +446,16 @@ def test_standalone_ranked_cpu_reservation(tmp_path: Path) -> None:
 
 
 def test_model_validation_preview_and_grouped_workers(tmp_path: Path) -> None:
-    """P0-8, P1-11, P1-12: legacy rejects --front/--worker, ranked rejects offer_after>0, grouped allows remote --worker."""
+    """P0-8, P1-11, P1-12: un-activated legacy project fails closed, preview honors --front, grouped allows remote worker."""
     legacy_cfg = _init_project(tmp_path / "p_leg", ranked=False)
     ranked_cfg = _init_project(tmp_path / "p_rnk", ranked=True)
 
     base_spec = [{"command": ["echo", "hi"], "working_directory": str(tmp_path), "requested_gpus": 1}]
-    # P0-8: legacy rejects --front and --worker
-    with pytest.raises(SubmissionRejected, match="--front"):
-        preview_specs(legacy_cfg, base_spec, position_intent="front")
-    with pytest.raises(SubmissionRejected, match="Ranked placement"):
-        preview_specs(legacy_cfg, [{**base_spec[0], "placement_mode": "machines", "placement_machines": ["g1"]}])
-    # P0-8: ranked rejects offer_after > 0
-    with pytest.raises(SubmissionRejected, match="offer-after"):
-        preview_specs(ranked_cfg, [{**base_spec[0], "sharing_mode": "spillover", "offer_after_seconds": 30}])
+    # Fail-closed admission for un-activated Projects
+    with pytest.raises(UnsupportedFormatError, match="ranked-queue-v1"):
+        validate_project_format(legacy_cfg)
+    with pytest.raises(UnsupportedFormatError, match="ranked-queue-v1"):
+        submit_specs(legacy_cfg, base_spec)
 
     # P1-11: preview_specs forwards position_intent="front" into raw_request_digest & idempotency check
     from qqtools.plugins.qexp.runtime.submission import IdempotencyConflict
@@ -474,7 +464,7 @@ def test_model_validation_preview_and_grouped_workers(tmp_path: Path) -> None:
         base_spec, group_name=None, kind="single", worker_set=None, position_intent="front"
     )
     req_back = normalize_submission_request(
-        base_spec, group_name=None, kind="single", worker_set=None, position_intent="back"
+        base_spec, group_name=None, kind="single", worker_set=None, position_intent=None
     )
     assert req_front.raw_request_digest != req_back.raw_request_digest
     sub_front = submit_specs(ranked_cfg, base_spec, idempotency_key="idem-front-preview", position_intent="front")
@@ -482,13 +472,22 @@ def test_model_validation_preview_and_grouped_workers(tmp_path: Path) -> None:
     prev_front = preview_specs(ranked_cfg, base_spec, idempotency_key="idem-front-preview", position_intent="front")
     assert prev_front.operation_state == "committed"
     with pytest.raises(IdempotencyConflict):
-        preview_specs(ranked_cfg, base_spec, idempotency_key="idem-front-preview", position_intent="back")
+        preview_specs(ranked_cfg, base_spec, idempotency_key="idem-front-preview", position_intent=None)
 
-    # P1-12: grouped ranked placement_mode="machines" validates placement_machines without requiring home_machine in Group
+    # P1-12: grouped Fork B+ placement validates target machines without requiring submitting machine in Group
     _validate_placement_against_workers(
-        [{"home_machine": "g1", "sharing_mode": "private", "placement_mode": "machines", "placement_machines": ["g2"]}],
+        [
+            {
+                "home_machine": "g1",
+                "placement": {"mode": "machines", "machines": ["g2"]},
+                "placement_mode": "machines",
+                "placement_machines": ["g2"],
+                "requested_gpus": 1,
+            }
+        ],
         group_name="gRemote",
         planned_workers={"g2": {"state": "active"}},
+        is_ranked=True,
     )
 
 

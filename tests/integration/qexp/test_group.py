@@ -21,7 +21,7 @@ pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
 def test_group_membership_sequences_and_workers_are_authoritative(tmp_path: Path):
     cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
     create_group(cfg, "exp")
-    first = submit(cfg, ["echo", "one"], group="exp", sharing_mode="spillover")
+    first = submit(cfg, ["echo", "one"], group="exp")
     manifest = tmp_path / "manifest.yaml"
     manifest.write_text("tasks:\n  - command: [echo, two]\n", encoding="utf-8")
     second = batch_submit(cfg, manifest, group="exp")[0]
@@ -247,15 +247,15 @@ def test_group_retry_rejects_new_failed_attempt_at_retry_boundary(tmp_path, monk
     fail_current()
     from qqtools.plugins.qexp.commands import task as task_commands
 
-    reserve_generation = task_commands.reserve_ready_generation
+    original_load_task = task_commands.load_task
 
-    def racing_reserve(*args, **kwargs):
-        monkeypatch.setattr(task_commands, "reserve_ready_generation", reserve_generation)
+    def racing_load_task(*args, **kwargs):
+        monkeypatch.setattr(task_commands, "load_task", original_load_task)
         group_commands.retry(cfg, task.task_id)
         fail_current()
-        return reserve_generation(*args, **kwargs)
+        return original_load_task(*args, **kwargs)
 
-    monkeypatch.setattr(task_commands, "reserve_ready_generation", racing_reserve)
+    monkeypatch.setattr(task_commands, "load_task", racing_load_task)
     result = group_retry_failed(cfg, "exp")
     assert result["retried_count"] == 0
     assert result["skipped"]["other"] == [task.task_id]

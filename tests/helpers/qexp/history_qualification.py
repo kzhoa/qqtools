@@ -160,6 +160,10 @@ def _write_operation(cfg, operation, operation_id, key, identifiers):
     submission["raw_request_digest"] = request.raw_request_digest
     submission["resolved_context_digest"] = hashlib.sha256(json.dumps(context, sort_keys=True).encode()).hexdigest()
     submission["staged_task_count"] = len(identifiers)
+    commit_plan = submission.get("commit_plan")
+    if isinstance(commit_plan, dict) and commit_plan.get("allocated_ranks") is not None:
+        base_rank = commit_plan["allocated_ranks"][0] if commit_plan["allocated_ranks"] else 1
+        commit_plan["allocated_ranks"] = [base_rank + offset for offset in range(len(identifiers))]
     if isinstance(operation.get("task_env"), dict):
         old_env = operation["task_env"]
         template_entry = old_env["tasks"][0]

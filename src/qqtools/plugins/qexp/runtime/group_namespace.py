@@ -310,23 +310,18 @@ def initialize_group_authority(root: Path, project_id: str) -> None:
 
 
 def inspect_group_authority(cfg: object) -> dict[str, Any]:
-    from .ready.state import assert_ready_writer_compatible
-
     try:
         directory = group_directory(cfg.shared_root)
-        assert_ready_writer_compatible(cfg)
         return {"state": "active", "directory": directory.name, "diagnostic_only": True}
     except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
         return {"state": "unavailable", "detail": str(exc), "diagnostic_only": True}
 
 
 def activate_group_authority_locked(cfg: object) -> bool:
-    """Verify the built-in Group authority and its ready writer under the schema fence."""
+    """Verify the built-in Group authority under the schema fence."""
     from .project_format import validate_project_format
-    from .ready.state import assert_ready_writer_compatible
 
     validate_project_format(cfg)
-    assert_ready_writer_compatible(cfg)
     if not is_group_authority_isolated(cfg.shared_root):
         raise RuntimeError("Project Group authority is unavailable")
     return True

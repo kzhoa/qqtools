@@ -19,10 +19,11 @@ from qqtools.plugins.qexp.runtime.tasks import load_task, save_task
 
 
 def _make_task(task_id: str = "task-001", *, phase: str = "queued", group_name: str | None = None) -> TaskRecord:
-    task = TaskRecord.new(
+    task = TaskRecord.new_ranked(
         task_id=task_id,
         machine="gpu-1",
         spec=TaskSpec(command=["echo", "hi"], working_directory="/tmp", requested_gpus=1),
+        queue_rank=1,
         group_name=group_name,
     )
     task.state["projection"] = phase

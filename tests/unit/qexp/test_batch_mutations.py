@@ -18,7 +18,7 @@ def _cfg(tmp_path: Path) -> RootConfig:
 
 
 def _failed_pair() -> tuple[TaskRecord, AttemptRecord]:
-    task = TaskRecord.new(task_id="task-1", machine="gpu-1", spec=TaskSpec(["true"], "/tmp", 1))
+    task = TaskRecord.new_ranked(task_id="task-1", machine="gpu-1", spec=TaskSpec(["true"], "/tmp", 1), queue_rank=1)
     task.state.update({"projection": "failed", "reason": None})
     task.attempt_control.update(
         current_attempt_number=1,
@@ -53,7 +53,9 @@ def _frozen_target(cfg: RootConfig, task: TaskRecord) -> batch_mutations.FrozenT
 
 def test_freeze_task_rejects_embedded_task_id_mismatch(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     cfg = _cfg(tmp_path)
-    embedded = TaskRecord.new(task_id="embedded-task", machine="gpu-1", spec=TaskSpec(["true"], "/tmp", 1))
+    embedded = TaskRecord.new_ranked(
+        task_id="embedded-task", machine="gpu-1", spec=TaskSpec(["true"], "/tmp", 1), queue_rank=1
+    )
     monkeypatch.setattr(batch_mutations, "load_task", lambda _cfg, _task_id: embedded)
 
     with pytest.raises(ObservationError, match="record contains Task ID 'embedded-task'"):

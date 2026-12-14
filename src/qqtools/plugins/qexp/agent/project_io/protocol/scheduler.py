@@ -1,9 +1,10 @@
-"""Wire contracts for due-offer and ready-index scheduling operations."""
+"""Wire contracts for ready-index and bounded L1 due-offer scheduling operations."""
 
 from typing import Any, Mapping
 
 from .fields import _require_exact_keys, _require_identifier
 
+# QQTOOLS-COMPAT-0037: Retain "scheduler_due_offer" wire contract for bounded L1 worker no-op.
 OPERATIONS = frozenset({"scheduler_due_offer", "scheduler_ready_index_build"})
 
 
@@ -18,6 +19,7 @@ def validate_source(kind: str, revisions: Mapping[str, Any], offer_id: str | Non
         raise ValueError(f"{kind} cannot name a provisional offer.")
 
 
+# QQTOOLS-COMPAT-0037: Bounded L1 wire-envelope validator for worker-side scheduler_due_offer no-op.
 def validate_due_offer_evidence(evidence: dict[str, Any]) -> None:
     _require_exact_keys(
         evidence,

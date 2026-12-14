@@ -11,7 +11,6 @@ from ..config_types import RootConfig
 from .claims import archive_claim
 from .group_discovery.task_change_journal import record_task_change
 from .paths import attempt_path
-from .ready import retire_current_ready_generation
 from .records import AttemptRecord, TaskRecord, utc_now
 from .resources.reservations import release as release_gpu_reservation
 from .store import atomic_replace, fenced_mutations, read_json
@@ -225,10 +224,6 @@ def _commit_terminal_transition_locked(
         if mutation_fence is None:
             return TerminalCommitResult("already_committed", None, reservation_id, reservation_machine)
         mutation_fence()
-        from .project_format import is_ranked_queue_project
-
-        if not is_ranked_queue_project(cfg):
-            retire_current_ready_generation(cfg, task)
         finished_at = attempt.timestamps.get("finished_at")
         if not isinstance(finished_at, str) or not finished_at:
             finished_at = task.meta.get("updated_at")
@@ -304,10 +299,6 @@ def _commit_terminal_transition_locked(
         save_task(cfg, task, mutation_fence=mutation_fence)
         if mutation_fence is not None:
             mutation_fence()
-        from .project_format import is_ranked_queue_project
-
-        if not is_ranked_queue_project(cfg):
-            retire_current_ready_generation(cfg, task)
     event = _terminal_lifecycle_event(
         cfg,
         task,
@@ -356,10 +347,6 @@ def _commit_missing_attempt_transition(
         save_task(cfg, task, mutation_fence=mutation_fence)
         if mutation_fence is not None:
             mutation_fence()
-        from .project_format import is_ranked_queue_project
-
-        if not is_ranked_queue_project(cfg):
-            retire_current_ready_generation(cfg, task)
     return TerminalCommitResult("committed", None, reservation_id, reservation_machine)
 
 

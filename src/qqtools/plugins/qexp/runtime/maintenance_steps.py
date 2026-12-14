@@ -11,17 +11,15 @@ from typing import Any
 from ..config_types import RootConfig
 from .attempt_recovery import finalize_orphaned_attempt, recover_running_attempt
 from .directory_capture import read_directory_entry
+from .locks import schema_lock
 from .observation.maintenance import ObservationMaintenance, request_rebuild
 from .observation.projection import inspect_observation
 from .paths import shared_paths
 from .process_evidence import inspect_group_identity
-from .ready.diagnostics import parse_ready_reason
-from .ready.group_members import group_ready_members_state
-from .ready.group_members_rebuild import repair_group_ready_members
-from .ready.rebuild import ready_task_projection_issue, repair_ready_index
-from .ready.state import mark_ready_index_degraded, read_ready_index_state
+from .rank_authority import repair_rank_authority
+from .ready_v3 import ReadyIndex, ReadyV3StorageError, read_ready_v3_state, ready_v3_dirty_dir
 from .records import AttemptRecord, TaskRecord, utc_now
-from .store import atomic_replace, read_json_limited
+from .store import atomic_replace, check_mutation_fence, read_json_limited
 from .submission_control import inspect_submission_control, request_control_rebuild
 from .submission_control_maintenance import SubmissionControlMaintenance
 
@@ -29,7 +27,17 @@ SOURCE_RECORD_MAX_BYTES = 1_048_576
 
 
 @dataclass(frozen=True)
-class ReadyIndexStepResult:
+class RankAuthorityStepResult:
+    cursor: dict[str, Any]
+    completed: bool
+    repaired: tuple[str, ...]
+    blocked: tuple[str, ...]
+    failure: dict[str, str] | None
+    meaningful_progress: bool
+
+
+@dataclass(frozen=True)
+class ReadyV3StepResult:
     cursor: dict[str, Any]
     completed: bool
     repaired: tuple[str, ...]
@@ -37,16 +45,7 @@ class ReadyIndexStepResult:
     failure: dict[str, str] | None
     prior_degraded_reasons: tuple[str, ...]
     build_identity: dict[str, str] | None
-
-
-@dataclass(frozen=True)
-class GroupReadyMembersStepResult:
-    cursor: dict[str, Any]
-    completed: bool
-    repaired: tuple[str, ...]
-    blocked: tuple[str, ...]
-    failure: dict[str, str] | None
-    build_identity: dict[str, str] | None
+    meaningful_progress: bool
 
 
 @dataclass(frozen=True)
@@ -77,7 +76,7 @@ class OrphanRecoveryStepResult:
     meaningful_progress: bool
 
 
-class ReadyIndexStepError(RuntimeError):
+class ReadyV3StepError(RuntimeError):
     """Carry detected degradation evidence across a failed side effect."""
 
     def __init__(self, prior_degraded_reasons: tuple[str, ...], cause: BaseException) -> None:
@@ -103,7 +102,7 @@ def is_transient_failure(exception: BaseException) -> bool:
     }
 
 
-def _ready_result(
+def _ready_v3_result(
     cursor: dict[str, Any],
     *,
     completed: bool,
@@ -112,8 +111,9 @@ def _ready_result(
     failure: dict[str, str] | None,
     prior_degraded_reasons: list[str],
     build_identity: dict[str, str] | None,
-) -> ReadyIndexStepResult:
-    return ReadyIndexStepResult(
+    meaningful_progress: bool,
+) -> ReadyV3StepResult:
+    return ReadyV3StepResult(
         cursor=dict(cursor),
         completed=completed,
         repaired=tuple(repaired),
@@ -121,172 +121,300 @@ def _ready_result(
         failure=_copy_mapping(failure),
         prior_degraded_reasons=tuple(prior_degraded_reasons),
         build_identity=_copy_mapping(build_identity),
+        meaningful_progress=meaningful_progress,
     )
 
 
-def advance_ready_index_step(
+def advance_rank_authority_step(
+    cfg: RootConfig,
+    *,
+    cursor: dict[str, Any],
+) -> RankAuthorityStepResult:
+    """Audit and repair scheduling/rank-authority.json against authoritative Tasks and Submissions."""
+    current_cursor = dict(cursor)
+    findings = ReadyIndex(cfg).inspect_health()
+    corrupt_truth = next(
+        (item for item in findings if item.code in {"submission_corrupt", "task_record_corrupt"}),
+        None,
+    )
+    if corrupt_truth is not None:
+        return RankAuthorityStepResult(
+            cursor=current_cursor,
+            completed=False,
+            repaired=(),
+            blocked=("rank_authority",),
+            failure={
+                "code": corrupt_truth.code,
+                "phase": "rank_authority",
+                "type": "Intervention",
+            },
+            meaningful_progress=False,
+        )
+    needs_repair = any(
+        item.code in {"rank_authority_missing", "rank_authority_corrupt", "rank_authority_mismatch"}
+        for item in findings
+    )
+    if not needs_repair:
+        return RankAuthorityStepResult(
+            cursor={},
+            completed=True,
+            repaired=(),
+            blocked=(),
+            failure=None,
+            meaningful_progress=True,
+        )
+    try:
+        repair_rank_authority(cfg)
+    except (OSError, RuntimeError, TypeError, ValueError) as exc:
+        if is_transient_failure(exc):
+            raise
+        return RankAuthorityStepResult(
+            cursor=current_cursor,
+            completed=False,
+            repaired=(),
+            blocked=("rank_authority",),
+            failure={
+                "code": "rank_authority_repair_failed",
+                "phase": "rank_authority",
+                "type": "AuthorityFailure",
+            },
+            meaningful_progress=False,
+        )
+    return RankAuthorityStepResult(
+        cursor={},
+        completed=True,
+        repaired=("rank_authority",),
+        blocked=(),
+        failure=None,
+        meaningful_progress=True,
+    )
+
+
+def advance_ready_v3_step(
     cfg: RootConfig,
     *,
     cursor: dict[str, Any],
     prior_degraded_reasons: list[str] | tuple[str, ...],
-) -> ReadyIndexStepResult:
-    """Advance one bounded ready-index audit or rebuild step."""
+) -> ReadyV3StepResult:
+    """Audit, recover write-ahead dirty markers, or rebuild ready_v3 via ReadyIndex."""
     current_cursor = dict(cursor)
     reasons = list(prior_degraded_reasons)
-    mode = current_cursor.get("mode", "audit")
-    build_identity: dict[str, str] | None = None
-    if mode == "audit":
-        offset = current_cursor.get("offset", 0)
-        if type(offset) is not int or offset < 0:
-            raise ValueError("ready-index audit cursor is invalid.")
-        directory = shared_paths(cfg.shared_root)["tasks"]
-        name, next_offset = read_directory_entry(directory, offset)
-        if name is None:
-            if read_ready_index_state(cfg) == "active":
-                return _ready_result(
+    index = ReadyIndex(cfg)
+    findings = index.inspect_health()
+    for finding in findings:
+        if finding.code.startswith("ready_v3_"):
+            if finding.code not in reasons:
+                reasons.append(finding.code)
+
+    corrupt_truth = next(
+        (item for item in findings if item.code in {"submission_corrupt", "task_record_corrupt"}),
+        None,
+    )
+    if corrupt_truth is not None:
+        return _ready_v3_result(
+            current_cursor,
+            completed=False,
+            repaired=[],
+            blocked=["ready_v3"],
+            failure={
+                "code": corrupt_truth.code,
+                "phase": "ready_v3",
+                "type": "Intervention",
+            },
+            prior_degraded_reasons=reasons,
+            build_identity=None,
+            meaningful_progress=False,
+        )
+
+    rv3_findings = [item for item in findings if item.code.startswith("ready_v3_")]
+    if not rv3_findings:
+        return _ready_v3_result(
+            {},
+            completed=True,
+            repaired=[],
+            blocked=[],
+            failure=None,
+            prior_degraded_reasons=reasons,
+            build_identity=None,
+            meaningful_progress=True,
+        )
+
+    finding_codes = {item.code for item in rv3_findings}
+    if finding_codes == {"ready_v3_dirty_markers"} and current_cursor.get("mode") != "build":
+        try:
+            reconciled = index.recover_dirty(max_markers=16)
+        except (OSError, ReadyV3StorageError, RuntimeError, TypeError, ValueError) as exc:
+            if is_transient_failure(exc):
+                raise ReadyV3StepError(tuple(reasons), exc) from exc
+            reconciled = 0
+        else:
+            post_findings = [item for item in index.inspect_health() if item.code.startswith("ready_v3_")]
+            if not post_findings:
+                return _ready_v3_result(
                     {},
                     completed=True,
-                    repaired=[],
+                    repaired=[f"ready_v3_dirty:{reconciled}"],
                     blocked=[],
                     failure=None,
                     prior_degraded_reasons=reasons,
                     build_identity=None,
+                    meaningful_progress=True,
                 )
-            return _ready_result(
-                {"mode": "build"},
-                completed=False,
-                repaired=[],
-                blocked=[],
-                failure=None,
-                prior_degraded_reasons=reasons,
-                build_identity=None,
-            )
-        next_cursor = {"mode": "audit", "offset": next_offset}
-        if not name.endswith(".json"):
-            return _ready_result(
-                next_cursor,
-                completed=False,
-                repaired=[],
-                blocked=[],
-                failure=None,
-                prior_degraded_reasons=reasons,
-                build_identity=None,
-            )
-        task = TaskRecord.from_dict(
-            read_json_limited(directory / name, max_bytes=SOURCE_RECORD_MAX_BYTES, record_type="ready_audit_task")
-        )
-        if read_ready_index_state(cfg) != "active":
-            return _ready_result(
-                {"mode": "build"},
-                completed=False,
-                repaired=[],
-                blocked=[],
-                failure=None,
-                prior_degraded_reasons=reasons,
-                build_identity=None,
-            )
-        issue = ready_task_projection_issue(cfg, task.task_id)
-        if issue is None:
-            return _ready_result(
-                next_cursor,
-                completed=False,
-                repaired=[],
-                blocked=[],
-                failure=None,
-                prior_degraded_reasons=reasons,
-                build_identity=None,
-            )
+            if reconciled > 0 and {item.code for item in post_findings} == {"ready_v3_dirty_markers"}:
+                return _ready_v3_result(
+                    {"mode": "dirty"},
+                    completed=False,
+                    repaired=[f"ready_v3_dirty:{reconciled}"],
+                    blocked=[],
+                    failure=None,
+                    prior_degraded_reasons=reasons,
+                    build_identity=None,
+                    meaningful_progress=True,
+                )
+
+    rv3_state = read_ready_v3_state(cfg)
+    if (
+        isinstance(rv3_state, dict)
+        and rv3_state.get("state") == "building"
+        and "ready_v3_dirty_marker_corrupt" not in finding_codes
+    ):
         try:
-            diagnostic = parse_ready_reason(issue).diagnostic
-        except ValueError:
-            diagnostic = None
-        if diagnostic is None:
-            return _ready_result(
-                next_cursor,
+            build_res = index.advance_build(max_tasks=16)
+        except (OSError, ReadyV3StorageError, RuntimeError, TypeError, ValueError) as exc:
+            if is_transient_failure(exc):
+                raise ReadyV3StepError(tuple(reasons), exc) from exc
+            return _ready_v3_result(
+                current_cursor,
                 completed=False,
                 repaired=[],
-                blocked=["ready_index"],
+                blocked=["ready_v3"],
                 failure={
-                    "code": "ready_index_audit_unverifiable",
-                    "phase": "ready_index",
-                    "type": "ProjectionEvidence",
+                    "code": "ready_v3_rebuild_failed",
+                    "phase": "ready_v3",
+                    "type": "ProjectionFailure",
                 },
                 prior_degraded_reasons=reasons,
                 build_identity=None,
+                meaningful_progress=False,
             )
-        if issue not in reasons:
-            reasons.append(issue)
-        try:
-            mark_ready_index_degraded(cfg, diagnostic)
-        except (AttributeError, FileNotFoundError, KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
-            raise ReadyIndexStepError(tuple(reasons), exc) from exc
-        return _ready_result(
-            {"mode": "build"},
+        build_id = build_res.get("build_id")
+        build_identity = {"kind": "ready_v3", "build_id": build_id} if isinstance(build_id, str) and build_id else None
+        if build_res.get("state") == "building":
+            next_cursor: dict[str, Any] = {"mode": "build"}
+            if isinstance(build_id, str) and build_id:
+                next_cursor["build_id"] = build_id
+            return _ready_v3_result(
+                next_cursor,
+                completed=False,
+                repaired=[],
+                blocked=[],
+                failure=None,
+                prior_degraded_reasons=reasons,
+                build_identity=build_identity,
+                meaningful_progress=True,
+            )
+        if build_res.get("state") == "degraded":
+            return _ready_v3_result(
+                current_cursor,
+                completed=False,
+                repaired=[],
+                blocked=["ready_v3"],
+                failure={
+                    "code": "ready_v3_rebuild_failed",
+                    "phase": "ready_v3",
+                    "type": "ProjectionFailure",
+                },
+                prior_degraded_reasons=reasons,
+                build_identity=build_identity,
+                meaningful_progress=False,
+            )
+        if not [item for item in index.inspect_health() if item.code.startswith("ready_v3_")]:
+            return _ready_v3_result(
+                {},
+                completed=True,
+                repaired=["ready_v3"],
+                blocked=[],
+                failure=None,
+                prior_degraded_reasons=reasons,
+                build_identity=build_identity,
+                meaningful_progress=True,
+            )
+
+    corrupt_marker_paths = [
+        Path(item.path)
+        for item in rv3_findings
+        if item.code == "ready_v3_dirty_marker_corrupt" and isinstance(item.path, str)
+    ]
+    dirty_root = ready_v3_dirty_dir(cfg.shared_root)
+    try:
+        with schema_lock(cfg.shared_root):
+            for marker_path in corrupt_marker_paths:
+                if marker_path.parent == dirty_root:
+                    check_mutation_fence(marker_path)
+                    marker_path.unlink(missing_ok=True)
+            final_state = index.rebuild(hold_schema_lock=False)
+    except (OSError, ReadyV3StorageError, RuntimeError, TypeError, ValueError) as exc:
+        if is_transient_failure(exc):
+            raise ReadyV3StepError(tuple(reasons), exc) from exc
+        return _ready_v3_result(
+            current_cursor,
             completed=False,
             repaired=[],
-            blocked=[],
-            failure=None,
+            blocked=["ready_v3"],
+            failure={
+                "code": "ready_v3_rebuild_failed",
+                "phase": "ready_v3",
+                "type": "ProjectionFailure",
+            },
             prior_degraded_reasons=reasons,
             build_identity=None,
+            meaningful_progress=False,
         )
 
-    if mode != "build":
-        raise ValueError("ready-index phase cursor is invalid.")
-    prior_state = read_ready_index_state(cfg)
-    try:
-        ready_record = repair_ready_index(cfg, max_tasks=1, bounded_initialization=True)
-    except (AttributeError, FileNotFoundError, KeyError, OSError, RuntimeError, TypeError, ValueError):
-        return _ready_result(
+    if final_state.get("state") != "active":
+        return _ready_v3_result(
             current_cursor,
             completed=False,
             repaired=[],
-            blocked=["ready_index"],
+            blocked=["ready_v3"],
             failure={
-                "code": "ready_index_rebuild_failed",
-                "phase": "ready_index",
+                "code": "ready_v3_rebuild_failed",
+                "phase": "ready_v3",
                 "type": "ProjectionFailure",
             },
             prior_degraded_reasons=reasons,
             build_identity=None,
+            meaningful_progress=False,
         )
-    if ready_record.get("state") == "degraded":
-        return _ready_result(
+
+    remaining_errors = [
+        item for item in index.inspect_health() if item.code.startswith("ready_v3_") and item.severity == "error"
+    ]
+    if remaining_errors:
+        return _ready_v3_result(
             current_cursor,
             completed=False,
             repaired=[],
-            blocked=["ready_index"],
+            blocked=["ready_v3"],
             failure={
-                "code": "ready_index_rebuild_failed",
-                "phase": "ready_index",
+                "code": remaining_errors[0].code,
+                "phase": "ready_v3",
                 "type": "ProjectionFailure",
             },
             prior_degraded_reasons=reasons,
             build_identity=None,
+            meaningful_progress=False,
         )
-    build = ready_record.get("build") or {}
-    if isinstance(build, dict) and isinstance(build.get("build_id"), str):
-        build_identity = {"kind": "ready_index", "build_id": build["build_id"]}
-    if ready_record.get("state") == "active":
-        repaired = []
-        if prior_state != "active":
-            repaired.append(f"ready_index:{build.get('repaired', 0)}:{build.get('stale_removed', 0)}")
-        return _ready_result(
-            {},
-            completed=True,
-            repaired=repaired,
-            blocked=[],
-            failure=None,
-            prior_degraded_reasons=reasons,
-            build_identity=build_identity,
-        )
-    return _ready_result(
-        current_cursor,
-        completed=False,
-        repaired=[],
+
+    return _ready_v3_result(
+        {},
+        completed=True,
+        repaired=["ready_v3"],
         blocked=[],
         failure=None,
         prior_degraded_reasons=reasons,
-        build_identity=build_identity,
+        build_identity=None,
+        meaningful_progress=True,
     )
 
 
@@ -560,58 +688,6 @@ def advance_orphan_recovery_step(
         blocked=[],
         failure=None,
         meaningful_progress=True,
-    )
-
-
-def advance_group_ready_members_step(
-    cfg: RootConfig,
-    *,
-    cursor: dict[str, Any],
-) -> GroupReadyMembersStepResult:
-    """Advance one bounded Group ready-members repair step."""
-    initial_state = group_ready_members_state(cfg)
-    projection_record = repair_group_ready_members(cfg, max_work_items=1, bounded_initialization=True)
-    state = projection_record.get("state")
-    audit = projection_record.get("audit") if isinstance(projection_record.get("audit"), dict) else {}
-    build = projection_record.get("build") if isinstance(projection_record.get("build"), dict) else {}
-    identity: dict[str, str] = {"kind": "group_ready_members"}
-    for key in ("build_id", "projection_id"):
-        value = build.get(key) if key == "build_id" else projection_record.get(key)
-        if isinstance(value, str):
-            identity[key] = value
-    if isinstance(audit.get("audit_id"), str):
-        identity["audit_id"] = audit["audit_id"]
-    build_identity = identity if len(identity) > 1 else None
-    if state == "degraded":
-        return GroupReadyMembersStepResult(
-            cursor={},
-            completed=False,
-            repaired=(),
-            blocked=("group_ready_members",),
-            failure={
-                "code": "group_ready_members_rebuild_failed",
-                "phase": "group_ready_members",
-                "type": "ProjectionFailure",
-            },
-            build_identity=_copy_mapping(build_identity),
-        )
-    if state == "active" and audit.get("state") == "completed":
-        repaired = ("group_ready_members",) if initial_state != "active" else ()
-        return GroupReadyMembersStepResult(
-            cursor={},
-            completed=True,
-            repaired=repaired,
-            blocked=(),
-            failure=None,
-            build_identity=_copy_mapping(build_identity),
-        )
-    return GroupReadyMembersStepResult(
-        cursor={},
-        completed=False,
-        repaired=(),
-        blocked=(),
-        failure=None,
-        build_identity=_copy_mapping(build_identity),
     )
 
 

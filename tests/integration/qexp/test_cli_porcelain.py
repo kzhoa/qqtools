@@ -1630,7 +1630,7 @@ def test_ps_columns_group_filter_and_blocked_selectors(
     ps_all = _summarize_project_tasks(cfg, selected_project_id="p", task_limit=50)
     by_id = {row["task_id"]: row for row in ps_all["tasks"]}
     assert by_id[t_run.task_id]["claim_machine"] == "g1"
-    assert by_id[t_run.task_id]["home_machine"] == "g1"
+    assert by_id[t_run.task_id]["placement"] == {"mode": "group", "machines": []}
     assert by_id[t_run.task_id]["group"] == "alpha"
 
     assert main(["ps", "--project", str(cfg.project_root), "--group", "alpha"]) == 0

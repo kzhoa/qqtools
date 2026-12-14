@@ -44,7 +44,6 @@ from ..runtime.lease import (
 from ..runtime.operation_store import operation_exists
 from ..runtime.paths import attempt_path, local_paths, shared_paths
 from ..runtime.process_evidence import inspect_group_identity, inspect_wrapper_identity
-from ..runtime.ready import retire_current_ready_generation
 from ..runtime.records import AttemptRecord, TaskRecord, utc_now
 from ..runtime.resources.cpu_lane import has_active_cpu_reservation, release_cpu
 from ..runtime.resources.reservations import ReservationIdentity, release
@@ -162,7 +161,6 @@ def cancel_task(
         if task.state["projection"] in {"succeeded", "failed", "cancelled"}:
             return task
         claim = task.claim_control.get("active_claim") or {}
-        from ..runtime.project_format import is_ranked_queue_project
         from ..runtime.ready_v3 import (
             apply_task_ready_v3_update,
             bucket_address_for_task,
@@ -170,8 +168,7 @@ def cancel_task(
             write_dirty_marker,
         )
 
-        ranked_project = is_ranked_queue_project(cfg)
-        pre_cancel = TaskRecord.from_dict(task.to_dict()) if ranked_project else None
+        pre_cancel = TaskRecord.from_dict(task.to_dict())
         has_saved_task = False
         task.control.update(
             {
@@ -198,7 +195,7 @@ def cancel_task(
             ):
                 if not claim and task.state["projection"] == "queued":
                     task.state.update({"projection": "cancelled", "reason": "cancelled_by_user"})
-                if ranked_project and pre_cancel is not None and task_is_ready_v3_indexable(pre_cancel):
+                if task_is_ready_v3_indexable(pre_cancel):
                     old_bkey = bucket_address_for_task(pre_cancel).bucket_key
                     cancel_dirty_op = write_dirty_marker(
                         cfg,
@@ -210,19 +207,14 @@ def cancel_task(
                 task.meta["revision"] += 1
                 task.meta["updated_at"] = utc_now()
                 save_task(cfg, task)
-                if ranked_project:
-                    if pre_cancel is not None and (
-                        cancel_dirty_op is not None or task.state["projection"] == "cancelled"
-                    ):
-                        apply_task_ready_v3_update(
-                            cfg,
-                            previous_task=pre_cancel,
-                            current_task=task,
-                            op_id=cancel_dirty_op,
-                            delete_marker=True,
-                        )
-                elif task.state["projection"] == "cancelled":
-                    retire_current_ready_generation(cfg, task)
+                if cancel_dirty_op is not None or task.state["projection"] == "cancelled":
+                    apply_task_ready_v3_update(
+                        cfg,
+                        previous_task=pre_cancel,
+                        current_task=task,
+                        op_id=cancel_dirty_op,
+                        delete_marker=True,
+                    )
     if cancel_result is not None:
         if cancel_result.reservation_id and cancel_result.reservation_machine_name == cfg.machine_name:
             _release_task_reservation(

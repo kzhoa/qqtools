@@ -28,14 +28,14 @@ def _imports(path: Path) -> set[str]:
 def test_shared_maintenance_steps_have_narrow_named_contracts() -> None:
     from qqtools.plugins.qexp.runtime import maintenance_steps
 
-    assert tuple(inspect.signature(maintenance_steps.advance_ready_index_step).parameters) == (
+    assert tuple(inspect.signature(maintenance_steps.advance_rank_authority_step).parameters) == (
+        "cfg",
+        "cursor",
+    )
+    assert tuple(inspect.signature(maintenance_steps.advance_ready_v3_step).parameters) == (
         "cfg",
         "cursor",
         "prior_degraded_reasons",
-    )
-    assert tuple(inspect.signature(maintenance_steps.advance_group_ready_members_step).parameters) == (
-        "cfg",
-        "cursor",
     )
     assert tuple(inspect.signature(maintenance_steps.advance_task_observation_step).parameters) == (
         "cfg",
@@ -51,7 +51,15 @@ def test_shared_maintenance_steps_have_narrow_named_contracts() -> None:
         "reservation_runtime_root",
     )
 
-    assert tuple(maintenance_steps.ReadyIndexStepResult.__dataclass_fields__) == (
+    assert tuple(maintenance_steps.RankAuthorityStepResult.__dataclass_fields__) == (
+        "cursor",
+        "completed",
+        "repaired",
+        "blocked",
+        "failure",
+        "meaningful_progress",
+    )
+    assert tuple(maintenance_steps.ReadyV3StepResult.__dataclass_fields__) == (
         "cursor",
         "completed",
         "repaired",
@@ -59,14 +67,7 @@ def test_shared_maintenance_steps_have_narrow_named_contracts() -> None:
         "failure",
         "prior_degraded_reasons",
         "build_identity",
-    )
-    assert tuple(maintenance_steps.GroupReadyMembersStepResult.__dataclass_fields__) == (
-        "cursor",
-        "completed",
-        "repaired",
-        "blocked",
-        "failure",
-        "build_identity",
+        "meaningful_progress",
     )
     assert tuple(maintenance_steps.TaskObservationStepResult.__dataclass_fields__) == (
         "cursor",
@@ -197,15 +198,14 @@ def test_outbox_full_audit_delegates_with_the_service_invocation_ledger(monkeypa
     assert result["maintenance_state"] == "running"
 
 
-def test_ready_step_copies_caller_owned_continuation(monkeypatch) -> None:
+def test_ready_v3_step_copies_caller_owned_continuation(monkeypatch) -> None:
     from qqtools.plugins.qexp.runtime import maintenance_steps
 
     cursor = {"mode": "audit", "offset": 7}
     degraded_reasons = ["existing"]
-    monkeypatch.setattr(maintenance_steps, "read_directory_entry", lambda *_args, **_kwargs: (None, 9))
-    monkeypatch.setattr(maintenance_steps, "read_ready_index_state", lambda _cfg: "active")
+    monkeypatch.setattr(maintenance_steps.ReadyIndex, "inspect_health", lambda _self: [])
 
-    result = maintenance_steps.advance_ready_index_step(
+    result = maintenance_steps.advance_ready_v3_step(
         SimpleNamespace(shared_root=Path("/unused")),
         cursor=cursor,
         prior_degraded_reasons=degraded_reasons,
@@ -315,31 +315,25 @@ def test_observation_step_reports_progress_without_cursor_change(monkeypatch) ->
     assert cursor == {"requested": True}
 
 
-def test_ready_step_preserves_detected_reason_when_degradation_write_fails(monkeypatch) -> None:
+def test_ready_v3_step_preserves_detected_reason_when_transient_recovery_fails(monkeypatch) -> None:
     from qqtools.plugins.qexp.runtime import maintenance_full_audit, maintenance_steps
 
-    diagnostic = object()
-    issue = "observed-projection-damage"
+    issue = "ready_v3_dirty_markers"
     cfg = SimpleNamespace(shared_root=Path("/unused"))
-    record = {"cursor": {"mode": "audit", "offset": 0}, "prior_degraded_reasons": []}
-    monkeypatch.setattr(maintenance_steps, "read_directory_entry", lambda *_args, **_kwargs: ("task.json", 1))
-    monkeypatch.setattr(maintenance_steps, "read_ready_index_state", lambda _cfg: "active")
-    monkeypatch.setattr(maintenance_steps.TaskRecord, "from_dict", lambda _value: SimpleNamespace(task_id="task"))
-    monkeypatch.setattr(maintenance_steps, "read_json_limited", lambda *_args, **_kwargs: {})
-    monkeypatch.setattr(maintenance_steps, "ready_task_projection_issue", lambda *_args: issue)
+    record = {"cursor": {"mode": "dirty"}, "prior_degraded_reasons": []}
     monkeypatch.setattr(
-        maintenance_steps,
-        "parse_ready_reason",
-        lambda _value: SimpleNamespace(diagnostic=diagnostic),
+        maintenance_steps.ReadyIndex,
+        "inspect_health",
+        lambda _self: [SimpleNamespace(code=issue)],
     )
     monkeypatch.setattr(
-        maintenance_steps,
-        "mark_ready_index_degraded",
-        lambda *_args: (_ for _ in ()).throw(RuntimeError("queue reconstruction in progress")),
+        maintenance_steps.ReadyIndex,
+        "recover_dirty",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(BlockingIOError(11, "transient lock contention")),
     )
 
-    with pytest.raises(RuntimeError, match="queue reconstruction in progress"):
-        maintenance_full_audit._advance_ready_phase(cfg, record)
+    with pytest.raises(BlockingIOError, match="transient lock contention"):
+        maintenance_full_audit._advance_ready_v3_phase(cfg, record)
 
     assert record["prior_degraded_reasons"] == [issue]
 

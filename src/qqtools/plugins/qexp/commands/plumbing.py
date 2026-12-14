@@ -30,8 +30,18 @@ from ..layout import project_id
 from ..runtime.observation.api import ObservationError
 from ..runtime.observation.projection import inspect_observation, read_prefix_candidates
 from ..runtime.paths import attempt_path, machine_registration_path, shared_log_path, shared_paths, task_path
-from ..runtime.ready.protocol import projection_state_path
-from ..runtime.ready.state import read_ready_index_status
+from ..runtime.project_format import RANKED_QUEUE_CAPABILITY
+from ..runtime.rank_authority import rank_authority_path, read_rank_authority
+from ..runtime.ready_v3 import (
+    ReadyIndex,
+    ReadyV3StorageError,
+    list_dirty_markers,
+    read_owner_manifest,
+    read_ready_v3_owners,
+    read_ready_v3_state,
+    ready_v3_state_path,
+)
+from ..runtime.ready_v3.layout import ready_v3_build_path
 from ..runtime.records import TASK_ID_PATTERN, AttemptRecord, TaskRecord, validate_identifier
 from ..runtime.registration_authority import registration_state
 from ..runtime.registration_protocol import MAX_REGISTRATION_RECORD_BYTES, validate_registration
@@ -711,89 +721,155 @@ def inspect_agent_reservations(
     }
 
 
-def _read_primary_ready_status(cfg: RootConfig) -> dict[str, Any]:
-    path = projection_state_path(cfg)
-    if not path.exists():
-        return {"state": "absent", "completed_build_id": None, "updated_at": None}
+def _read_ready_v3_build_info(root: Path) -> dict[str, Any] | None:
+    build_path = ready_v3_build_path(root)
+    if not build_path.exists():
+        return None
     try:
-        raw = read_json(path).get("primary_ready_index")
-        if not isinstance(raw, dict):
-            raise ValueError("primary ready state is malformed.")
+        raw = read_json(build_path)
+        body = raw.get("build") if isinstance(raw, dict) else None
+        if not isinstance(body, dict):
+            return {"state": "unreadable"}
+        return dict(body)
+    except (OSError, TypeError, ValueError):
+        return {"state": "unreadable"}
+
+
+def _read_rank_authority_status(cfg: RootConfig) -> dict[str, Any]:
+    path = rank_authority_path(cfg.shared_root)
+    if not path.exists():
+        return {"state": "absent", "min_rank": None, "max_rank": None, "revision": None}
+    try:
+        authority = read_rank_authority(cfg)
         return {
-            "state": raw.get("state", "degraded"),
-            "completed_build_id": raw.get("completed_build_id"),
-            "updated_at": raw.get("updated_at"),
+            "state": "active",
+            "min_rank": authority["min_rank"],
+            "max_rank": authority["max_rank"],
+            "revision": authority["revision"],
         }
     except (OSError, TypeError, ValueError, KeyError) as exc:
-        return {"state": "degraded", "completed_build_id": None, "updated_at": None, "error": str(exc)}
-
-
-def _ready_cursor_files(directory: Path, limit: int) -> tuple[list[Path], int]:
-    """Collect a bounded cursor-path sample while retaining an exact file count."""
-    files: list[Path] = []
-    total = 0
-    with os.scandir(directory) as entries:
-        for entry in entries:
-            if not entry.name.endswith(".json") or not entry.is_file(follow_symlinks=False):
-                continue
-            total += 1
-            if len(files) < limit:
-                files.append(directory / entry.name)
-    files.sort()
-    return files, total
+        return {"state": "degraded", "min_rank": None, "max_rank": None, "revision": None, "error": str(exc)}
 
 
 def inspect_ready_index(cfg: RootConfig, *, cursor_limit: int = 50) -> dict[str, Any]:
-    """Read Ready index state, primary projection, observation health, and bounded route cursors."""
+    """Read ready_v3 state, bounded bucket catalog, rank authority, and observation health."""
     if type(cursor_limit) is not int or not 1 <= cursor_limit <= _CURSOR_LIMIT_MAX:
         raise ValueError(f"--limit must be an integer from 1 through {_CURSOR_LIMIT_MAX}.")
-    ready_status = read_ready_index_status(cfg)
-    primary_status = _read_primary_ready_status(cfg)
+    root = cfg.shared_root
+    state_path = ready_v3_state_path(root)
+    rv3_state = read_ready_v3_state(cfg) if state_path.exists() else None
+    if not state_path.exists():
+        state_name = "absent"
+        index_rev = None
+        rebuild_gen = None
+    elif rv3_state is None:
+        state_name = "degraded"
+        index_rev = None
+        rebuild_gen = None
+    else:
+        state_name = str(rv3_state["state"])
+        index_rev = int(rv3_state["index_revision"])
+        rebuild_gen = int(rv3_state["rebuild_generation"])
+
+    build_info = _read_ready_v3_build_info(root)
+    dirty_files = [path.name for path in list_dirty_markers(cfg)]
+    findings = ReadyIndex(cfg).inspect_health()
+    error_findings = [finding for finding in findings if finding.severity == "error"]
+
+    owners_rev: int | None = None
+    owner_count = 0
+    total_buckets = 0
+    buckets_sample: list[dict[str, Any]] = []
+    try:
+        owners_doc = read_ready_v3_owners(cfg, require_present=state_path.exists())
+        owners_rev = int(owners_doc.get("revision", 0))
+        owners_entries = owners_doc.get("entries", {})
+        if isinstance(owners_entries, dict):
+            owner_count = len(owners_entries)
+            for owner_key in sorted(owners_entries):
+                try:
+                    manifest = read_owner_manifest(root, owner_key, require_present=True)
+                except (ReadyV3StorageError, OSError, ValueError):
+                    continue
+                manifest_buckets = manifest.get("buckets", {})
+                if not isinstance(manifest_buckets, dict):
+                    continue
+                for bucket_name, bmeta in sorted(manifest_buckets.items()):
+                    if not isinstance(bmeta, dict):
+                        continue
+                    total_buckets += 1
+                    if len(buckets_sample) < cursor_limit:
+                        buckets_sample.append(
+                            {
+                                "owner_key": owner_key,
+                                "bucket_name": bucket_name,
+                                "bucket_key": f"{owner_key}/{bucket_name}",
+                                "eligibility_key": bmeta.get("eligibility_key"),
+                                "lane": bmeta.get("lane"),
+                                "width": bmeta.get("width"),
+                                "revision": bmeta.get("revision"),
+                                "page_count": bmeta.get("page_count"),
+                                "entry_count": bmeta.get("entry_count"),
+                            }
+                        )
+    except (ReadyV3StorageError, OSError, ValueError):
+        pass
+
+    degraded_reasons: list[str] = []
+    if rv3_state is not None and rv3_state.get("degraded_reason"):
+        degraded_reasons.append(str(rv3_state["degraded_reason"]))
+    for finding in findings:
+        if finding.code not in degraded_reasons and (
+            finding.severity == "error" or finding.code == "ready_v3_dirty_markers"
+        ):
+            degraded_reasons.append(finding.code)
+
+    ready_status: dict[str, Any] = {
+        "format": "ready_v3",
+        "state": state_name,
+        "revision": index_rev,
+        "index_revision": index_rev,
+        "rebuild_generation": rebuild_gen,
+        "updated_at": rv3_state.get("updated_at") if rv3_state is not None else None,
+        "writer_capability": RANKED_QUEUE_CAPABILITY,
+        "build": build_info,
+        "dirty_marker_count": len(dirty_files),
+        "dirty_markers": dirty_files[:cursor_limit],
+        "owners_revision": owners_rev,
+        "owner_count": owner_count,
+        "bucket_count": total_buckets,
+        "degraded_reasons": degraded_reasons,
+        "findings": [finding.to_dict() for finding in findings],
+    }
+    rank_authority_status = _read_rank_authority_status(cfg)
     obs_status = inspect_observation(cfg)
 
-    cursors_dir = shared_paths(cfg.shared_root)["ready_cursors"]
-    cursor_files, total_cursor_files = (
-        _ready_cursor_files(cursors_dir, cursor_limit) if cursors_dir.is_dir() else ([], 0)
-    )
-    cursors: list[dict[str, Any]] = []
-    for path in cursor_files[:cursor_limit]:
-        try:
-            record = read_json(path).get("cursor")
-            if not isinstance(record, dict):
-                raise ValueError("cursor payload is malformed")
-            cursors.append(
-                {
-                    "file": path.name,
-                    "machine_name": record.get("machine_name"),
-                    "queue_scope": record.get("queue_scope"),
-                    "catalog_page": record.get("catalog_page"),
-                    "partition": record.get("partition"),
-                    "after_name": record.get("after_name"),
-                    "revision": record.get("revision"),
-                    "state": "ok",
-                }
-            )
-        except (OSError, TypeError, ValueError, KeyError) as exc:
-            cursors.append({"file": path.name, "state": "unreadable", "error": str(exc)})
-
     healthy = bool(
-        ready_status.get("state") == "active"
+        state_name == "active"
+        and not error_findings
+        and not dirty_files
+        and rank_authority_status.get("state") == "active"
         and obs_status.get("state") == "active"
         and not obs_status.get("dirty")
-        and primary_status.get("state") in {"active", "absent"}
     )
     return {
         "schema_version": 1,
         "project_root": str(cfg.project_root),
         "shared_root": str(cfg.shared_root),
         "project_id": project_id(cfg.shared_root),
+        "scheduling_model": "ranked_queue_v1",
         "healthy": healthy,
         "ready_index": ready_status,
-        "primary_ready_index": primary_status,
+        "ready_v3": ready_status,
+        "rank_authority": rank_authority_status,
+        "buckets": buckets_sample,
+        "buckets_truncated": total_buckets > cursor_limit,
+        "total_buckets": total_buckets,
+        "primary_ready_index": {"state": "retired", "completed_build_id": None, "updated_at": None},
         "observation_index": obs_status,
-        "route_cursors": cursors,
-        "cursors_truncated": total_cursor_files > cursor_limit,
-        "total_cursor_files": total_cursor_files,
+        "route_cursors": [],
+        "cursors_truncated": False,
+        "total_cursor_files": 0,
     }
 
 

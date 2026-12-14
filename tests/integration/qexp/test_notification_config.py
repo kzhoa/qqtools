@@ -229,7 +229,7 @@ def test_notify_on_group_end_to_end_terminal_commit_and_multi_machine_dedup(
     project_id = rt1.resolve_project_binding(cfg.shared_root).project_id
     create_group(cfg, "e2e-sweep", workers=["gpu-1", "gpu-2"])
     t1 = submit(cfg, ["true"], name="step-1", group="e2e-sweep")
-    t2 = submit(cfg, ["false"], name="step-2", group="e2e-sweep", sharing_mode="spillover")
+    t2 = submit(cfg, ["false"], name="step-2", group="e2e-sweep")
     att1 = claim_task(cfg, t1.task_id, [0])
     att2 = claim_task(cfg2, t2.task_id, [0])
     assert att1 is not None and att2 is not None

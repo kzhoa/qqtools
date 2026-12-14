@@ -52,7 +52,6 @@ _LAZY_IMPORTS: dict[str, tuple[str, str | None]] = {
     "TASK_ID_PATTERN": ("..runtime.records", "TASK_ID_PATTERN"),
     "ObservationError": ("..runtime.observation.api", "ObservationError"),
     "UnsupportedFormatError": ("..runtime.project_format", "UnsupportedFormatError"),
-    "format_failure_diagnostic": ("..runtime.ready", "format_failure_diagnostic"),
     "ENRICHED_FIELDS": ("..task_list_fields", "ENRICHED_FIELDS"),
     "resolve_task_fields": ("..task_list_fields", "resolve_task_fields"),
     "maybe_bootstrap_for_porcelain": (".bootstrap", "maybe_bootstrap_for_porcelain"),
@@ -116,7 +115,6 @@ _KNOWN_LOCAL_HANDLERS = frozenset(
         "admin_upgrade_validate",
         "admin_upgrade_resume",
         "admin_check",
-        "admin_migrate",
     }
 )
 _KNOWN_PORCELAIN_LOCAL_HANDLERS = frozenset({"porcelain_gpus", "porcelain_cpus"})
@@ -666,7 +664,7 @@ def _resolve_cfg(
         if assertion is not None and assertion != verified_machine:
             raise CliUsageError(
                 f"Local project binding is {verified_machine!r}, but --expect-machine asserted {assertion!r}.\n"
-                f"Use '--home-machine {assertion}' to select Task placement."
+                f"Use '--worker {assertion}' to select Task placement."
             )
         if getattr(args, "dry_run", False) or args.command_spec.handler in {
             "porcelain_notify_show",
@@ -1116,13 +1114,6 @@ def dispatch_command(args: argparse.Namespace, raw_argv: list[str]) -> int:
             sub_cmd_err = _lazy("SubmissionCommandError")
             if isinstance(exc, sub_cmd_err):
                 payload, exit_code = _lazy("_submission_error_payload")(args, exc.error)
-                diagnostic_line = None
-                error_value = payload.get("error")
-                if isinstance(error_value, dict) and error_value.get("diagnostic") is not None:
-                    try:
-                        diagnostic_line = _lazy("format_failure_diagnostic")(error_value["diagnostic"])
-                    except (TypeError, ValueError):
-                        diagnostic_line = None
                 if getattr(args, "quiet", False):
                     for task_id in payload["task_ids"]:
                         print(task_id)
@@ -1134,8 +1125,6 @@ def dispatch_command(args: argparse.Namespace, raw_argv: list[str]) -> int:
                     _print_committed_submission_error(args, payload, execution_context)
                 else:
                     print(f"qexp: {exc}", file=sys.stderr)
-                if diagnostic_line is not None and getattr(args, "format", "human") != "json":
-                    print(diagnostic_line, file=sys.stderr)
                 return exit_code
         if isinstance(exc, (ValueError, RuntimeError, OSError)):
             if handler == "porcelain_wait" and getattr(args, "format", "human") == "json":

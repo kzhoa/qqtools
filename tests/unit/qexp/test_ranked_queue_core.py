@@ -7,8 +7,6 @@ from pathlib import Path
 
 import pytest
 
-from qqtools.plugins.qexp.agent.dispatch_probe import PrimaryProbeSession
-from qqtools.plugins.qexp.agent.primary_probe_transport import decode_probe_session, encode_probe_session
 from qqtools.plugins.qexp.config_types import RootConfig
 from qqtools.plugins.qexp.layout import ensure_shared_layout
 from qqtools.plugins.qexp.machine_dispatch_plan import PrimaryCandidateObservation, evaluate_primary_candidate
@@ -213,8 +211,23 @@ def test_capability_fence_and_contradictory_schema_rejected(tmp_path: Path) -> N
 
 def test_task_record_closed_union_dual_shape_validation(tmp_path: Path) -> None:
     spec = TaskSpec(command=["echo", "ok"], working_directory=str(tmp_path), requested_gpus=1)
-    legacy = TaskRecord.new(task_id="legacy000001", machine="g1", spec=spec)
     ranked = TaskRecord.new_ranked(task_id="ranked000001", machine="g1", spec=spec, queue_rank=1)
+    legacy_raw = ranked.to_dict()
+    legacy_raw["task"]["task_id"] = "legacy000001"
+    legacy_raw["task"].pop("placement")
+    legacy_raw["task"].pop("scheduling")
+    legacy_raw["task"]["placement_policy"] = {
+        "home_machine": "g1",
+        "sharing_mode": "private",
+        "fallback_constraint": "group",
+        "offer_after_seconds": None,
+    }
+    legacy_raw["task"]["placement_runtime"] = {
+        "queue_scope": "home",
+        "offer_eligible_at": None,
+        "offer_clock_evidence": None,
+    }
+    legacy = TaskRecord.from_dict(legacy_raw, allow_legacy_non_terminal=True)
 
     # Context-aware validation
     validate_task_record_for_project(legacy, ranked_queue=False)
@@ -226,9 +239,10 @@ def test_task_record_closed_union_dual_shape_validation(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="legacy cursor_v1 non-terminal"):
         validate_task_record_for_project(legacy, ranked_queue=True)
 
-    # Legacy terminal Task is directly readable on ranked-queue-v1
-    legacy.state["projection"] = "succeeded"
-    validate_task_record_for_project(legacy, ranked_queue=True)
+    # Legacy terminal Task decodes into Fork B+ placement and is directly readable on ranked-queue-v1
+    legacy_raw["task"]["state"]["projection"] = "succeeded"
+    legacy_terminal = TaskRecord.from_dict(legacy_raw)
+    validate_task_record_for_project(legacy_terminal, ranked_queue=True)
 
     # Mixed-shape rejected on from_dict
     mixed = ranked.to_dict()
@@ -485,13 +499,9 @@ def test_invariant2_primary_demand_and_slice_persisted_min_aggregation_gpu_and_c
         lane="gpu",
         activation_epoch=gpu_probe["emptiness_witness"]["activation_epoch"],
         activation_sequence=gpu_probe["emptiness_witness"]["activation_sequence"],
-        shared_revision=0,
-        home_revision=0,
         min_aggregation_needed=gpu_probe["emptiness_witness"]["min_aggregation_needed"],
         min_exceeded_visible_needed=None,
         limit_blocked_group_usage=(),
-        earliest_offer_deadline_utc=None,
-        scheduling_model="ranked_queue_v1",
     )
     now = datetime.now(timezone.utc)
     assert proof.is_locally_valid(visible_capacity=8, free_capacity=2, group_gpu_usage={}, now_utc=now) is True
@@ -502,14 +512,24 @@ def test_invariant2_primary_demand_and_slice_persisted_min_aggregation_gpu_and_c
     assert cpu_probe["demand"] == "no_primary_demand"
     assert cpu_probe["emptiness_witness"]["min_aggregation_needed"] == 8
 
-    # Transport round-trip preserves min_aggregation_needed across slices
-    session = PrimaryProbeSession()
-    key = ("proj1", "shared", "gpu")
-    session.begin_route(key, 1)
-    session.record_route_witness(key, aggregation_needed=4)
-    encoded = encode_probe_session(session, "proj1", "gpu")
-    decoded = decode_probe_session(encoded, "proj1", "g1", "gpu")
-    assert decoded.aggregated_witness([key])["min_aggregation_needed"] == 4
+    # Transport round-trip preserves min_aggregation_needed across slices via probe_state
+    _add_ranked_task(cfg, "wide_gpu_6", rank=2, workdir=tmp_path, gpus=6)
+    partial_probe = probe_ranked_primary_demand(
+        cfg, machine_name="g1", lane="gpu", visible_capacity=8, free_capacity=2, max_evaluations=1
+    )
+    assert partial_probe["demand"] == "unresolved"
+    assert partial_probe["probe_state"]["min_aggregation_needed"] == 4
+    resumed_probe = probe_ranked_primary_demand(
+        cfg,
+        machine_name="g1",
+        lane="gpu",
+        visible_capacity=8,
+        free_capacity=2,
+        probe_state=partial_probe["probe_state"],
+        max_evaluations=5,
+    )
+    assert resumed_probe["demand"] == "no_primary_demand"
+    assert resumed_probe["emptiness_witness"]["min_aggregation_needed"] == 4
 
 
 def test_gather_non_target_enforcement_and_pending_activation_blocks_borrow(tmp_path: Path) -> None:
@@ -793,8 +813,9 @@ def test_concurrent_width_insertions_and_readonly_task_views(tmp_path: Path) -> 
 
     t1 = load_task(cfg, "conc_w1")
     view = build_task_view(t1)
-    assert view["queue_scope"] == "ranked_v3"
+    assert view["placement"] == {"mode": "group", "machines": []}
     assert view["queue_rank"] == 1
+    assert view["paused"] is False
     show_payload = {
         "task": t1.to_dict()["task"],
         "dependency_gate": {"state": "ready", "reasons": []},

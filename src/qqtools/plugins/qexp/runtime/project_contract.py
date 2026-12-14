@@ -10,7 +10,7 @@ from .attempt_logs import log_admission_status
 from .group_discovery.activation import validate_group_service_readiness
 from .group_namespace import group_directory
 from .group_working_set import require_active_index
-from .paths import machine_path, machine_registration_path, shared_paths
+from .paths import machine_path, machine_registration_path
 from .project_activation import _read_regular_json, read_project_id
 from .project_format import UnsupportedFormatError, validate_machine_document, validate_project_format
 from .registration_protocol import read_registration_document, validate_registration
@@ -63,13 +63,6 @@ def validate_project_layout(cfg: RootConfig) -> None:
     if missing:
         raise RuntimeError(f"qexp Project root is incomplete; missing {missing}.")
     group_directory(cfg.shared_root)
-    required_subdirs = [
-        shared_paths(cfg.shared_root)["availability"],
-        shared_paths(cfg.shared_root)["offer_deadlines"],
-    ]
-    missing_subdirs = sorted(str(path.relative_to(cfg.shared_root)) for path in required_subdirs if not path.is_dir())
-    if missing_subdirs:
-        raise RuntimeError(f"qexp Project root is incomplete; missing {missing_subdirs}.")
 
 
 def validate_root_contract(

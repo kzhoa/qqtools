@@ -32,7 +32,6 @@ from ..runtime.work_budget import (
 )
 from .context import MachineRuntime, ProjectBinding
 from .control_plane_health import snapshot_batch_error_code
-from .dispatch_probe import _termination_convergence_probe
 from .helpers import _read_pid
 from .idle_job_demand import idle_job_capacity_key
 from .launch_handoff import _LaunchHandoffBatch
@@ -43,6 +42,68 @@ from .project_io.supervision.coordinator import AttemptSupervisionCoordinator
 from .scheduler_diagnostics import SchedulerDiagnosticStore
 
 _SCHEDULER_DIAGNOSTIC_PUBLISH_INTERVAL_NS = 5_000_000_000
+
+
+def _termination_convergence_probe(
+    runtime: MachineRuntime,
+    coordinator: AttemptSupervisionCoordinator,
+    bindings: Sequence[ProjectBinding],
+    registry_revision: int,
+) -> dict[str, object]:
+    """Translate bounded termination convergence results into derived diagnostics."""
+    source_revision = {"registry_revision": registry_revision}
+    raw_findings = coordinator.read_termination_convergence_diagnostics(bindings, registry_revision)
+    findings: list[dict[str, object]] = []
+    for raw in raw_findings:
+        identity = {
+            "producer": "termination_convergence",
+            "reason_code": raw["reason"],
+            "component": "scheduler",
+            "stage": "reconciliation",
+            "check": "termination_convergence",
+            "scope_type": "project_attempt",
+            "runtime_id": runtime.instance_id,
+            "project_id": raw["project_id"],
+            "registration_generation": raw["registration_generation"],
+            "attempt_id": raw["attempt_id"],
+            "registry_revision": registry_revision,
+        }
+        findings.append(
+            {
+                "identity": identity,
+                "severity": "fault" if raw["state"] == "invalid" else "wait",
+                "source_revision": source_revision,
+                "details": {
+                    "diagnostic_code": raw["reason"],
+                    "progress": raw["state"],
+                },
+            }
+        )
+    is_converged = not findings
+    return {
+        "identity": {
+            "producer": "termination_convergence",
+            "reason_code": ("termination_convergence_complete" if is_converged else "termination_convergence_pending"),
+            "component": "scheduler",
+            "stage": "reconciliation",
+            "check": "termination_convergence",
+            "scope_type": "machine",
+            "runtime_id": runtime.instance_id,
+            "registry_revision": registry_revision,
+        },
+        "outcome": "converged" if is_converged else "blocked",
+        "coverage": "complete",
+        "source_revision": source_revision,
+        "details": {"progress": "converged" if is_converged else "blocked"},
+        "findings": findings,
+        "covered_bindings": [
+            {
+                "project_id": binding.project_id,
+                "registration_generation": binding.registration_generation,
+            }
+            for binding in bindings
+        ],
+    }
 
 
 def _observe_gpu_policy(
@@ -778,22 +839,6 @@ def _dispatch_isolated_machine_cycle(
     primary_candidates: dict[str, Mapping[str, Any]] = {}
     primary_unknown = False
 
-    try:
-        pending_launch_projects = {project_id for project_id, _attempt_id in runtime.pending_launch_identities()}
-        due_offer_completions = controller.advance_scheduler_due_offers(
-            [binding for binding in ordered_bindings if binding.project_id not in blocked_projects],
-            registry_revision,
-            start_excluded_project_ids=pending_launch_projects,
-        )
-        if any(
-            evidence.get("outcome") == "offered"
-            for evidence in due_offer_completions.values()
-            if isinstance(evidence, Mapping)
-        ):
-            runtime.last_cycle_had_demand = True
-    except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError):
-        runtime.last_cycle_had_demand = True
-
     idle_capacity_inputs: tuple[int, tuple[int, ...], int, int] | None = None
 
     def local_capacity() -> tuple[list[int], int, int, int]:
@@ -907,11 +952,6 @@ def _dispatch_isolated_machine_cycle(
 
         all_current_validated = len(validated_bindings) == len(enabled_bindings)
         try:
-            empty_scans = {
-                project_id: evidence
-                for project_id, evidence in observations.items()
-                if isinstance(evidence, Mapping) and evidence.get("outcome") == "none"
-            }
             candidates = {
                 project_id: evidence
                 for project_id, evidence in observations.items()
@@ -989,17 +1029,6 @@ def _dispatch_isolated_machine_cycle(
                 )
             else:
                 controller.invalidate_borrow_admission(lane)
-            controller.advance_scheduler_cursor_commits(
-                ordered_bindings,
-                registry_revision,
-                lane=lane,
-                admission_role="borrow",
-                observations={
-                    project_id: evidence
-                    for project_id, evidence in borrow_observations.items()
-                    if isinstance(evidence, Mapping) and evidence.get("outcome") == "none"
-                },
-            )
             borrow_completions = controller.advance_scheduler_claims(
                 ordered_bindings,
                 registry_revision,
@@ -1012,13 +1041,6 @@ def _dispatch_isolated_machine_cycle(
             )
             if any(evidence.get("outcome") == "claimed" for evidence in borrow_completions.values()):
                 runtime.last_cycle_had_demand = True
-            controller.advance_scheduler_cursor_commits(
-                ordered_bindings,
-                registry_revision,
-                lane=lane,
-                admission_role="primary",
-                observations=empty_scans,
-            )
         except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError):
             diagnostic_increment(f"scheduler.isolated.{lane}.advance_failed")
             if ordered_bindings:

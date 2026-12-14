@@ -21,11 +21,12 @@ def _cfg(tmp_path: Path) -> RootConfig:
 
 
 def _task(task_id: str, *, name: str | None = None) -> TaskRecord:
-    return TaskRecord.new(
+    return TaskRecord.new_ranked(
         task_id=task_id,
         machine="gpu-1",
         name=name,
         spec=TaskSpec(["true"], "/tmp", 1),
+        queue_rank=1,
     )
 
 

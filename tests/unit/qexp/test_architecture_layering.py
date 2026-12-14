@@ -144,3 +144,84 @@ def test_synthetic_upward_import_in_runtime_fails_ast_check(tmp_path: Path) -> N
         "runtime/bad_top_level.py:1: from ..agent",
         "runtime/bad_type_checking.py:3: from ..domain",
     ]
+
+
+_RAW_PLACEMENT_ATTRS = frozenset({"placement_policy", "placement_runtime"})
+_RAW_PLACEMENT_ACCESS_ALLOWLIST = frozenset(
+    {
+        "runtime/records.py",
+        "runtime/upgrade/ranked_queue_activation.py",
+    }
+)
+
+
+def _raw_legacy_placement_accesses_in_file(path: Path, qexp_root: Path) -> list[str]:
+    rel = path.relative_to(qexp_root).as_posix()
+    if rel in _RAW_PLACEMENT_ACCESS_ALLOWLIST:
+        return []
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    violations: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and node.attr in _RAW_PLACEMENT_ATTRS:
+            violations.append(f"{rel}:{node.lineno}: attribute .{node.attr}")
+        elif isinstance(node, ast.Subscript):
+            key = node.slice
+            if isinstance(key, ast.Constant) and key.value in _RAW_PLACEMENT_ATTRS:
+                violations.append(f"{rel}:{node.lineno}: subscript [{key.value!r}]")
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr in {"get", "pop", "setdefault"}
+            and node.args
+            and isinstance(node.args[0], ast.Constant)
+            and node.args[0].value in _RAW_PLACEMENT_ATTRS
+        ):
+            violations.append(f"{rel}:{node.lineno}: .{node.func.attr}({node.args[0].value!r})")
+    return violations
+
+
+def _find_raw_legacy_placement_accesses(
+    qexp_root: Path = QEXP_ROOT,
+    *,
+    paths: Sequence[Path] | None = None,
+) -> list[str]:
+    target_paths = sorted(qexp_root.rglob("*.py")) if paths is None else paths
+    violations: list[str] = []
+    for path in target_paths:
+        violations.extend(_raw_legacy_placement_accesses_in_file(path, qexp_root))
+    return sorted(violations)
+
+
+def test_no_raw_legacy_placement_access_outside_codecs() -> None:
+    assert _find_raw_legacy_placement_accesses(QEXP_ROOT) == []
+
+
+def test_ready_v3_has_zero_agent_imports() -> None:
+    paths = sorted((QEXP_ROOT / "runtime" / "ready_v3").rglob("*.py"))
+    assert paths
+    assert _find_upward_imports(QEXP_ROOT / "runtime" / "ready_v3", PERMITTED_FOR_RUNTIME, paths=paths) == []
+
+
+def test_synthetic_raw_legacy_placement_access_fails_ast_check(tmp_path: Path) -> None:
+    fake_qexp = tmp_path / "qexp"
+    (fake_qexp / "runtime" / "upgrade").mkdir(parents=True)
+    (fake_qexp / "runtime" / "records.py").write_text("x = task.placement_policy\n", encoding="utf-8")
+    (fake_qexp / "runtime" / "upgrade" / "ranked_queue_activation.py").write_text(
+        "y = task.placement_runtime\n", encoding="utf-8"
+    )
+    (fake_qexp / "bad_access.py").write_text(
+        "def f(task, d):\n"
+        "    a = task.placement_policy\n"
+        "    b = task.placement_runtime\n"
+        "    c = d['placement_policy']\n"
+        "    e = d.get('placement_runtime')\n"
+        "    return a, b, c, e\n",
+        encoding="utf-8",
+    )
+
+    assert _find_raw_legacy_placement_accesses(fake_qexp) == [
+        "bad_access.py:2: attribute .placement_policy",
+        "bad_access.py:3: attribute .placement_runtime",
+        "bad_access.py:4: subscript ['placement_policy']",
+        "bad_access.py:5: .get('placement_runtime')",
+    ]

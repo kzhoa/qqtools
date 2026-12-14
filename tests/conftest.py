@@ -334,7 +334,6 @@ def qexp_healthy_clock(monkeypatch):
         "scheduling.offline_authority",
         "runtime.attempt_recovery",
         "runtime.submission_plan",
-        "runtime.availability.transitions",
         "doctor",
     ):
         monkeypatch.setattr(f"qqtools.plugins.qexp.{module}.clock_capability", lambda *_args: capability)

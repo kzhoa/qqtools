@@ -20,11 +20,7 @@ from qqtools.plugins.qexp.commands.group import (
 )
 from qqtools.plugins.qexp.doctor import repair_metadata
 from qqtools.plugins.qexp.executor import LaunchHandle, LaunchHandoff
-from qqtools.plugins.qexp.project_maintenance import (
-    classify_reservation,
-    offer_due_tasks,
-    reconcile_project_reservations,
-)
+from qqtools.plugins.qexp.project_maintenance import classify_reservation, reconcile_project_reservations
 from qqtools.plugins.qexp.runner import run_attempt
 from qqtools.plugins.qexp.runtime.attempt_recovery import recover_running_attempt
 from qqtools.plugins.qexp.runtime.claims import archive_claim
@@ -50,7 +46,6 @@ from qqtools.plugins.qexp.scheduling.offline_authority import (
     resume_starting_attempt,
 )
 from tests.helpers.qexp import scheduling as scheduling_helpers
-from tests.helpers.qexp.clock import set_offer_evaluation_time
 from tests.helpers.qexp.scheduling import (
     attached_project_io_executor,
     authorize_launch,
@@ -605,7 +600,7 @@ def test_expired_provisional_is_reclaimed_before_next_reservation(tmp_path: Path
 def test_authorized_attempt_does_not_expire_or_rotate_fencing_token(tmp_path: Path):
     cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
     _existing_group(cfg)
-    task = submit(cfg, ["echo", "ok"], group="exp", sharing_mode="spillover")
+    task = submit(cfg, ["echo", "ok"], group="exp", placement={"mode": "group", "machines": []})
     attempt = claim_task(cfg, task.task_id, [0])
     assert attempt is not None
     assert authorize_launch(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token)
@@ -686,7 +681,7 @@ def test_resident_accepts_supported_historical_orphan_handoff(tmp_path: Path):
 def test_blocked_orphan_with_missing_process_finalizes_and_releases_gpu(tmp_path: Path, monkeypatch):
     cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
     _existing_group(cfg)
-    task = submit(cfg, ["echo", "ok"], group="exp", sharing_mode="spillover")
+    task = submit(cfg, ["echo", "ok"], group="exp", placement={"mode": "group", "machines": []})
     attempt = claim_task(cfg, task.task_id, [0])
     assert attempt is not None
     assert authorize_launch(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token)
@@ -757,7 +752,7 @@ def test_orphan_partial_terminal_replays_persisted_result(tmp_path: Path, monkey
 def test_partial_recovery_finalize_preserves_monotonic_fencing_epoch(tmp_path: Path, monkeypatch):
     cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
     _existing_group(cfg)
-    task = submit(cfg, ["echo", "ok"], group="exp", sharing_mode="spillover")
+    task = submit(cfg, ["echo", "ok"], group="exp", placement={"mode": "group", "machines": []})
     attempt = claim_task(cfg, task.task_id, [0])
     assert attempt is not None
     assert authorize_launch(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token)
@@ -797,7 +792,7 @@ def test_partial_recovery_finalize_preserves_monotonic_fencing_epoch(tmp_path: P
 def test_reconcile_finishes_recovery_when_manifest_write_was_interrupted(tmp_path: Path, monkeypatch):
     cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
     _existing_group(cfg)
-    task = submit(cfg, ["echo", "ok"], group="exp", sharing_mode="spillover")
+    task = submit(cfg, ["echo", "ok"], group="exp", placement={"mode": "group", "machines": []})
     attempt = claim_task(cfg, task.task_id, [0])
     assert attempt is not None
     assert authorize_launch(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token)
@@ -842,7 +837,7 @@ def test_authority_restart_finishes_interrupted_recovery(tmp_path: Path, monkeyp
 
     cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
     _existing_group(cfg)
-    task = submit(cfg, ["echo", "ok"], group="exp", sharing_mode="spillover")
+    task = submit(cfg, ["echo", "ok"], group="exp", placement={"mode": "group", "machines": []})
     attempt = claim_task(cfg, task.task_id, [0])
     assert attempt is not None
     old_token = attempt.current_fencing_token
@@ -1027,7 +1022,7 @@ def test_terminal_accounting_transient_failure_retries_next_tick(tmp_path: Path,
 def test_agent_supervises_recovered_child_without_runner(tmp_path: Path, monkeypatch):
     cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
     _existing_group(cfg)
-    task = submit(cfg, ["echo", "ok"], group="exp", sharing_mode="spillover")
+    task = submit(cfg, ["echo", "ok"], group="exp", placement={"mode": "group", "machines": []})
     attempt = claim_task(cfg, task.task_id, [0])
     assert attempt is not None
     assert authorize_launch(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token)
@@ -1055,18 +1050,6 @@ def test_agent_supervises_recovered_child_without_runner(tmp_path: Path, monkeyp
     monkeypatch.setattr(offline_authority, "renew_attempt_lease", lambda *args: renewed.append(args[3]) or True)
     reconcile_running_tasks(cfg)
     assert renewed == [load_task(cfg, task.task_id).claim_control["active_claim"]["fencing_token"]]
-
-
-def test_elapsed_offer_is_applied_by_home_agent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
-    _existing_group(cfg)
-    task = submit(cfg, ["echo", "ok"], group="exp", sharing_mode="spillover", offer_after_seconds=0)
-    set_offer_evaluation_time(monkeypatch, cfg, task.task_id, seconds_after_deadline=-1)
-    offer_due_tasks(cfg)
-    assert load_task(cfg, task.task_id).placement_runtime["queue_scope"] == "home"
-    set_offer_evaluation_time(monkeypatch, cfg, task.task_id)
-    offer_due_tasks(cfg)
-    assert load_task(cfg, task.task_id).placement_runtime["queue_scope"] == "shared"
 
 
 def test_worker_removal_drains_before_reporting_home_queue_blocker(tmp_path: Path):
@@ -1177,7 +1160,7 @@ def test_group_cancel_persists_snapshot_operation(tmp_path: Path):
 def test_default_group_cancel_does_not_block_authorized_attempt_recovery(tmp_path: Path):
     cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
     _existing_group(cfg)
-    task = submit(cfg, ["echo", "ok"], group="exp", sharing_mode="spillover")
+    task = submit(cfg, ["echo", "ok"], group="exp", placement={"mode": "group", "machines": []})
     attempt = claim_task(cfg, task.task_id, [0])
     assert attempt is not None
     assert authorize_launch(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token)
@@ -1202,7 +1185,7 @@ def test_default_group_cancel_does_not_block_authorized_attempt_recovery(tmp_pat
 def test_doctor_replays_terminating_group_cancel_intent(tmp_path: Path):
     cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
     _existing_group(cfg)
-    task = submit(cfg, ["echo", "ok"], group="exp", sharing_mode="spillover")
+    task = submit(cfg, ["echo", "ok"], group="exp", placement={"mode": "group", "machines": []})
     attempt = claim_task(cfg, task.task_id, [0])
     assert attempt is not None
     assert authorize_launch(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token)
@@ -1223,7 +1206,7 @@ def test_doctor_replays_terminating_group_cancel_intent(tmp_path: Path):
 def test_agent_reconciliation_completes_group_cancel_operation(tmp_path: Path, monkeypatch):
     cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
     _existing_group(cfg)
-    task = submit(cfg, ["echo", "ok"], group="exp", sharing_mode="spillover")
+    task = submit(cfg, ["echo", "ok"], group="exp", placement={"mode": "group", "machines": []})
     attempt = claim_task(cfg, task.task_id, [0])
     assert attempt is not None
     assert authorize_launch(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token)
@@ -1258,7 +1241,7 @@ def test_agent_reconciliation_completes_group_cancel_operation(tmp_path: Path, m
 def test_group_show_reports_reconciled_cancel_operation(tmp_path: Path, monkeypatch):
     cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
     _existing_group(cfg)
-    task = submit(cfg, ["echo", "ok"], group="exp", sharing_mode="spillover")
+    task = submit(cfg, ["echo", "ok"], group="exp", placement={"mode": "group", "machines": []})
     attempt = claim_task(cfg, task.task_id, [0])
     assert attempt is not None
     assert authorize_launch(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token)
@@ -1724,7 +1707,12 @@ def test_bound_worker_removals_have_independent_ownership(tmp_path):
     cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
     _enable_bound_worker_removal(cfg)
     _existing_group(cfg)
-    task = submit(cfg, ["echo", "queued"], group="exp")
+    task = submit(
+        cfg,
+        ["echo", "queued"],
+        group="exp",
+        placement={"mode": "machines", "machines": ["g1"]},
+    )
     first = change_worker(cfg, "exp", "g1", "remove")["worker_control"]
     change_worker(cfg, "exp", "g2", "add")
     second = change_worker(cfg, "exp", "g2", "remove")["worker_control"]

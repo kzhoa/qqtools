@@ -73,32 +73,27 @@ def test_failed_nonblocking_schema_writer_lock_is_not_reentrant(tmp_path) -> Non
                 assert not nested
 
 
-def test_malformed_narrow_activation_state_falls_back_to_wide_fence(tmp_path) -> None:
+def test_malformed_narrow_activation_state_returns_false(tmp_path) -> None:
     from qqtools.plugins.qexp.machine_config import init_shared_root
 
     cfg = init_shared_root(tmp_path / ".qexp", "host", runtime_root=tmp_path / "rt")
+    assert is_schema_narrow_protocol_active(cfg) is True
 
     atomic_replace(
-        cfg.shared_root / "indexes" / "ready" / "group-members" / "state.json",
-        {"group_ready_members": 1},
+        cfg.shared_root / "schema" / "version.json",
+        {"schema": 1},
     )
 
     assert is_schema_narrow_protocol_active(cfg) is False
-    with schema_writer_lock(cfg, blocking=False) as acquired:
-        assert acquired
 
 
-def test_incomplete_active_member_state_does_not_select_narrow_fence(tmp_path) -> None:
+def test_unactivated_schema_does_not_select_narrow_fence(tmp_path) -> None:
     class Config:
         shared_root = tmp_path / ".qexp"
 
     atomic_replace(
         Config.shared_root / "schema" / "version.json",
-        {"schema": {"required_capabilities": ["group-ready-members-v1"]}},
-    )
-    atomic_replace(
-        Config.shared_root / "indexes" / "ready" / "group-members" / "state.json",
-        {"group_ready_members": {"state": "active"}},
+        {"schema": {"version": 7, "required_capabilities": ["task-events-v1"]}},
     )
 
     assert is_schema_narrow_protocol_active(Config()) is False

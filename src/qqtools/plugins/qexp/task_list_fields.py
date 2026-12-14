@@ -14,8 +14,9 @@ FIELD_HEADINGS: Mapping[str, str] = {
     "state": "State",
     "requested-gpus": "GPUs",
     "group": "Group",
-    "home": "Home",
-    "queue": "Queue",
+    "placement": "Placement",
+    "queue-rank": "Rank",
+    "paused": "Paused",
     "claimed-machine": "Claimed machine",
     "dependency": "Dependency",
     "reason": "Reason",
@@ -31,8 +32,9 @@ FIELD_PURPOSES: Mapping[str, str] = {
     "state": "Task projection",
     "requested-gpus": "requested GPU count",
     "group": "Group name",
-    "home": "home machine",
-    "queue": "queue scope",
+    "placement": "Task placement target (group or machines)",
+    "queue-rank": "monotonic queue rank",
+    "paused": "whether queued dispatch is paused",
     "claimed-machine": "active claim machine",
     "dependency": "dependency gate and IDs",
     "reason": "Task-truth reason",
@@ -45,7 +47,7 @@ FIELD_PURPOSES: Mapping[str, str] = {
 VIEWS: Mapping[str, tuple[str, ...] | None] = {
     "default": None,
     "progress": ("task", "state", "overall-progress", "activity", "report-age", "location"),
-    "placement": ("task", "state", "requested-gpus", "home", "queue", "location"),
+    "placement": ("task", "state", "requested-gpus", "placement", "queue-rank", "paused", "location"),
     "overall": ("task", "state", "overall-progress", "location"),
 }
 

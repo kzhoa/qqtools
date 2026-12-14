@@ -24,7 +24,10 @@ def is_supported_required_capabilities(value: object) -> bool:
         return False
     if len(set(value)) != len(value):
         return False
-    return all(isinstance(item, str) and item in SUPPORTED_REQUIRED_CAPABILITIES for item in value)
+    return (
+        all(isinstance(item, str) and item in SUPPORTED_REQUIRED_CAPABILITIES for item in value)
+        and RANKED_QUEUE_CAPABILITY in value
+    )
 
 
 def _format_unsupported_message(detected: object, message: str | None = None) -> str:
@@ -42,7 +45,7 @@ def _format_unsupported_message(detected: object, message: str | None = None) ->
                 return (
                     f"Project is currently activating {RANKED_QUEUE_CAPABILITY!r} "
                     f"(fence {RANKED_QUEUE_ACTIVATING_FENCE!r} is active); ordinary readers/writers are fenced. "
-                    "Complete recovery via `qexp admin upgrade advance`."
+                    "Complete recovery via `qexp admin upgrade advance --project PATH --enable-ranked-queue`."
                 )
             unsupported = [
                 item for item in caps if not isinstance(item, str) or item not in SUPPORTED_REQUIRED_CAPABILITIES
@@ -54,10 +57,17 @@ def _format_unsupported_message(detected: object, message: str | None = None) ->
                     f"with supported capabilities {sorted(SUPPORTED_REQUIRED_CAPABILITIES)!r}. "
                     "Upgrade qqtools on this machine before accessing this Project."
                 )
+            if RANKED_QUEUE_CAPABILITY not in caps:
+                return (
+                    f"qexp Project requires capability {RANKED_QUEUE_CAPABILITY!r} "
+                    f"(found required_capabilities={caps!r}); ordinary readers/writers cannot access un-activated "
+                    "cursor_v1 Projects. Wait for automatic peer activation or run "
+                    "`qexp admin upgrade advance --project PATH --enable-ranked-queue`."
+                )
     return (
         f"Unsupported qexp schema {detected!r}; expected schema {PROJECT_FORMAT_VERSION}. "
-        "Complete the qqtools 1.3.35 bridge and the 1.4.0 offline migration "
-        "(docs/spec/qexp_upgrade_guide.md)."
+        "Wait for automatic peer activation or run "
+        "`qexp admin upgrade advance --project PATH --enable-ranked-queue`."
     )
 
 

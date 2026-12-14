@@ -1,23 +1,74 @@
 ---
 doc_type: spec
 status: active
-updated_at: 2026-12-12
+updated_at: 2026-12-13
 archived_at:
 ---
 
 # qexp Upgrade and Ready-Index Recovery Guide
 
 This guide is for an existing qexp project rooted at `PROJECT_ROOT` (for example,
-`/mnt/share/myproject/.qexp`). Run commands with its explicit Project path. Use the [1.3.35 bridge appendix](qexp_1_3_35_bridge.md) for earlier data formats.
+`/mnt/share/myproject/.qexp`). Run commands with its explicit Project path. Use the [1.3.35 bridge appendix](qexp_1_3_35_bridge.md) for historical pre-1.4.0 data formats.
 
-Before upgrading any existing installation to 1.4.0, complete the released
-1.3.35 bridge on every participating machine and verify each Project. Follow
-the [historical migration support matrix](#historical-migration-support-matrix).
-Fresh installations can initialize a Project directly on 1.4.0.
+## L1 Rolling Upgrade: `1.4.6 -> 1.5.0` (`ranked-queue-v1` cutover)
 
-Projects created with 1.3.35 start with a verified empty Attempt log inventory.
-Existing Projects acquire the writer fence and verify their historical Attempts
-through the upgrade coordinator.
+`qqtools 1.5.0` completes the `L1` (`legacy_removed`) cutover to `ranked-queue-v1` scheduling
+(`QQTOOLS-COMPAT-0037`). Running training processes continue uninterrupted without a coordinated
+fleet stop or workload drain:
+
+1. **Normal machine-rolling procedure (run on one machine at a time):**
+
+   ```bash
+   python -m pip install --upgrade qqtools
+   qexp agent restart
+   ```
+
+   Between `pip install --upgrade` and `qexp agent restart`, a bounded single-host wire-envelope
+   shim allows an already-running `1.4.6` controller to communicate with newly spawned `1.5.0`
+   `project_io_worker` subprocesses, and `ProjectIOExecutor` tolerates prior-epoch `1.4.6` request/result
+   envelopes across restart recovery.
+
+2. **Automatic peer-gated `ranked-queue-v1` activation:**
+   - Ordinary `1.5.0` readers and writers fail closed in `validate_project_schema()` unless
+     `"ranked-queue-v1"` is present in `schema/version.json::required_capabilities`.
+   - Upgraded `1.5.0` machine agents automatically inspect all locally registered Projects via
+     `agent/upgrade_discovery.py`. Once all active peers registered on a legacy `cursor_v1` Project
+     advertise `"ranked-queue-v1"`, the agent automatically executes fenced `ranked-queue-v1`
+     activation—converting live non-terminal Tasks to Fork B+ `placement`/`scheduling`, initializing
+     `scheduling/rank-authority.json` and `ready_v3/`, and recording pre-activation claim provenance
+     under `operations/upgrades/ranked-queue-migrated-claims/`.
+   - Historical terminal (`succeeded`, `failed`, `cancelled`) `cursor_v1` Task files remain on disk
+     without an offline rewrite and normalize in memory at decode time into Fork B+ `placement` with
+     `scheduling = None`.
+
+3. **Explicit operator activation and interrupted-activation recovery:**
+   To inspect upgrade status across locally registered Projects or explicitly activate / resume an
+   interrupted `"ranked-queue-activating-v1"` Project without waiting for the next background probe:
+
+   ```bash
+   qexp admin upgrade status --format json
+   qexp admin upgrade advance --project PATH --enable-ranked-queue
+   ```
+
+   Pass `--allow-offer-after` to `qexp admin upgrade advance --project PATH --enable-ranked-queue`
+   when converting a legacy Project that still holds live Tasks with `offer_after > 0`.
+
+4. **CLI and YAML manifest changes in `1.5.0`:**
+   - Fresh `qexp project init` roots initialize `"ranked-queue-v1"`, `scheduling/rank-authority.json`,
+     and `ready_v3/` directly with zero legacy `.qexp/indexes/ready/` or `.qexp/operations/availability/`
+     scaffolding.
+   - `qexp admin migrate` and `qqtools.plugins.qexp.task_id_migration` (`QQTOOLS-COMPAT-0029`) are
+     removed. Any pre-`1.4.0` root must complete format-7 conversion on `1.4.0–1.4.6` before
+     upgrading to `1.5.0`.
+   - `qexp task availability set` and legacy `run`/`clone` flags (`--home-machine`, `--sharing`,
+     `--offer-after`, `--fallback-machines`, `--fallback-group`) are removed. Use
+     `qexp run [--worker MACHINE...] [--front]`, `qexp clone TARGET [--worker MACHINE...] [--front]`,
+     `qexp task placement set TASK (--group-pool | --worker MACHINE...)`,
+     `qexp task move TASK (--front | --back)`, and `qexp task pause|resume TASK`.
+   - YAML submission manifests use canonical Fork B+ placement
+     (`placement: {mode: group | machines, machines: [...]}`). Persisted `1.4.6` ranked
+     `operations/submissions/*.json` records remain replay-compatible with `--idempotency-key` and
+     in-flight recovery in `1.5.0`.
 
 ## Check each machine after an upgrade
 
@@ -30,7 +81,7 @@ For Project-specific checks use `qexp status --check -p /shared/project` or
 `qexp doctor -p /shared/project`. Neither command selects a Project from
 `qexp use` or `QEXP_SHARED_ROOT`. Scripts relying on the previous implicit
 Doctor selection must pass the intended path explicitly. Use `qexp project status`
-for the detailed Project overview, not the new machine-first `qexp status`.
+for the detailed Project overview, not the machine-first `qexp status`.
 
 An unsupported local inventory can prevent verification even when existing
 registrations still dispatch work. An unreadable registry can stall dispatch
@@ -59,97 +110,16 @@ qexp project register PATH           # registers it as g3
 `--cancel-replacement` and `qexp admin takeover` are removed. Replacement
 hardware initializes as the lost machine (`qexp agent init --machine g2`) and runs
 `qexp project register PATH --adopt-existing`. To serve a lost machine's Tasks
-from a peer, use Group spillover or `qexp admin retire`.
+from a peer, use Group Worker Set membership or `qexp admin retire`.
 
-## Offline Task ID migration in 1.4.0
+## Retired 1.4.0 offline Task ID migration (`QQTOOLS-COMPAT-0029`)
 
-After the 1.3.35 bridge completes, disable or unregister the target Project on
-each online bound machine and drain its Tasks, claims, reservations and active operations.
-Complete or cancel pending machine registration replacements on the bridge.
-A reservation for any requested machine name blocks cutover.
-Fence offline machines from the storage before applying the cutover. An offline
-eligible registration must already carry recovery preparation. A retired peer
-with complete retirement credentials can remain offline throughout.
-At the storage layer give the migration process exclusive write access to that
-Project. Keep that restriction in place across crashes and restarts. Other
-Projects can continue serving work.
-
-On released 1.3.35, keep the agent supervising owned work after
-`qexp project disable PATH`. Inspect `qexp agent status` and the Project upgrade
-status before stopping the agent. For an unfinished Group member activation,
-use `qexp --project PATH admin migrate schema6 status --group-ready-members`
-and follow the same activation session in the bridge guide.
-
-The separately built 1.3.36 maintenance candidate adds per-machine
-`qexp project drain PATH --wait --json` and read-only
-`qexp admin migrate-preflight PATH --json`. Its distribution is pending the
-release owner's decision. A prepared 1.3.35 Project can go directly to the
-target converter. See the [maintenance bridge procedure](qexp_1_3_35_bridge.md#schema-6-maintenance-candidate).
-
-Run the following with the 1.4.0 installation. The first command inspects the
-Project. The second confirms the drain and storage restriction and applies the
-cutover. After interruption, repeat the second command with the same Project.
-If 1.4.0 stopped in Group verification with prefix 64 and a larger tail, keep
-storage exclusive and use the corrected converter for that retry. It rebuilds
-from the staged source using the existing rename map.
-
-```sh
-qexp admin migrate PATH --dry-run
-qexp admin migrate PATH --exclusive-storage --machines-drained
-```
-
-The underlying registered L3 module entrypoint remains available with identical
-semantics (and accepts `--machine-runtime-root` when targeting a non-default
-local runtime):
-
-```sh
-python -m qqtools.plugins.qexp.task_id_migration --project PATH --dry-run
-python -m qqtools.plugins.qexp.task_id_migration --project PATH --exclusive-storage --machines-drained
-```
-
-Dry-run and apply check the required Project directories. When the cutover retains
-the ready index, its state record must already declare the ready-v2 writer floor.
-Resolve a reported layout or writer-floor mismatch on the bridge before retrying.
-
-Before installing the Task ID migration fence, dry-run and apply validate stored Submission
-Task observation settings against the ordered Task IDs. Errors identify the source record.
-
-Dry-run and apply check the progress snapshots of Tasks that need renaming before
-installing the migration fence. If either reports an invalid snapshot, correct the
-reported file and repeat the dry-run. A historical orphaned Attempt can migrate
-after retry has fenced its ownership. An unresolved orphan still blocks cutover.
-A historical starting Attempt can also migrate after explicit supersession when
-its receipt, ownership annotation and later Attempt match. Drain the old machine
-even when the successor succeeded. A local reservation for the Project still
-blocks migration. After a Task rename, use the new Task ID and the original
-Attempt ID to replay the same supersession request. Retain the rename map
-with the Project so replay can verify the original receipt identity.
-
-After completion, restore storage access and register or enable the Project on
-upgraded machines. Look up renamed Tasks in
-`.qexp/upgrades/task-id-v140/rename_map.json`. Existing compact IDs retain
-their values. Each renamed Task with an empty name acquires its old ID as its
-name. Update external scripts holding IDs. Submitting again with an old
-idempotency key creates new work. A machine's stale `@last` refreshes on its
-next submission.
-
-The cutover also backfills missing Task phase-change times from the last update
-(or creation time) and rebuilds the dashboard projection. Unreleased schema-6
-snapshots with compact Task ID or dashboard capabilities are rejected before the
-migration fence. Format 7 accepts ready-v2. A ready-v1 writer declaration blocks
-both writes and repair. Correct the writer floor on the bridge before cutover.
-The supported source is the released 1.3.35 bridge. Preserve its completed preparation evidence until the cutover succeeds.
-
-The cutover requires recovery preparation for every eligible registration,
-including offline peers. Retired peers keep their retirement credentials.
-The migrator records verified registrations in the Project journal before
-converting them to version 1 with a boolean `recovery_prepared`. It invalidates
-older cached Idle Job decisions when required, then commits schema 7 in
-`schema/version.json`. Individual Task, Attempt and Group records keep schema 6.
-After a crash, keep exclusive access and repeat the command to reconcile the
-journal and remove obsolete bridge files. A repeated run reports `current`
-after cleanup. The cutover writes only to the selected Project. MachineRuntime
-files retain their bridge format, including on offline machines.
+The `1.3.35 -> 1.4.0` single-Project offline Task ID converter (`qexp admin migrate` and
+`python -m qqtools.plugins.qexp.task_id_migration`) reached its scheduled `1.5.0` purge boundary
+and has been removed from `1.5.0`. Installations still on `1.3.35` or pre-format-7 data must
+complete the [1.3.35 bridge](qexp_1_3_35_bridge.md) and format-7 conversion using a `1.4.0–1.4.6`
+release (and upgrade through `1.4.6`) before upgrading to `1.5.0`. Fresh installations initialize
+format-7 `ranked-queue-v1` Projects directly on `1.5.0`.
 
 ## Machine-local diagnostic history upgrade in 1.3.35
 
@@ -309,31 +279,30 @@ the current format. An unfinished journal whose plugin is unavailable requires r
 and blocks the affected Project. Preserve the journal when investigating. Future plugins
 use the coordinator's bounded storage and the same status, pause and recovery commands.
 
-## Recover a degraded ready index
+## Recover a degraded ready index (`ready_v3`)
 
-If agent status or diagnostics report `ready_index=degraded` or `marker corrupt`, qexp has found a
-ready marker that disagrees with authoritative Task, Submission, Group, or dependency records. It
-stops new claims intentionally rather than scheduling potentially wrong work.
+If agent status, `doctor`, or `admin check` reports `ready_v3` or `rank_authority` degradation (such as
+orphaned dirty markers, corrupt bucket pages, or missing/out-of-range `rank-authority.json`), qexp
+withholds new claims intentionally rather than scheduling inconsistent work.
 
-1. Stop normal clients that access this root. Do not manually remove files below `.qexp/indexes`.
+1. Stop normal clients that access this root. Do not manually delete files under `.qexp/ready_v3/`,
+   `.qexp/scheduling/`, or `.qexp/indexes/`.
 2. Inspect the failure:
 
    ```bash
    qexp --project PROJECT_ROOT admin check --format json
    ```
 
-3. If no running Task, active claim, or unfinished control operation requires intervention, rebuild
-   the derived projection from durable Task truth:
+3. If no running Task, active claim, or unfinished control operation requires manual intervention,
+   rebuild `ready_v3` and repair `scheduling/rank-authority.json` from durable Task truth:
 
    ```bash
    qexp --project PROJECT_ROOT admin repair --format json
    ```
 
-   A member audit can return `verification.state: building` while its projection remains active.
    Repeat the same command while `complete=false` and `rerun_required=true`, preserving the
    returned `scope.work_generation`. Stop and investigate an `outcome=blocked` result. Restart the
-   machine agent only after repair is complete and reports both projections as active
-   (or reports the member projection as legacy on a root where that capability is not installed).
+   machine agent once repair completes with `ready_v3.state: "active"` and `rank_authority.state: "active"`.
 
 4. Restart the machine agent:
 
@@ -345,9 +314,9 @@ stops new claims intentionally rather than scheduling potentially wrong work.
    follow the scoped inspection in the result. Use `qexp project status` from the affected
    Project to inspect its binding and current scheduling evidence.
 
-`admin repair` regenerates the ready markers, catalog, and reservations. It does not discard
-Task or Attempt truth. If repair reports `blocked`, resolve the listed operation or execution
-evidence first; do not force-delete it.
+`admin repair` regenerates `ready_v3` owner manifests, bucket pages, and `scheduling/rank-authority.json`
+without creating legacy `.qexp/indexes/ready/` directories or discarding Task or Attempt truth. If repair
+reports `blocked`, resolve the listed operation or execution evidence first; do not force-delete it.
 
 On the 1.3.35 bridge, if an upgraded schema-1 full-audit descriptor reports
 `legacy_capture_identity_unknown`, repeating the ordinary command deliberately
@@ -356,9 +325,9 @@ then use `qexp --project PROJECT_ROOT admin repair --retry-intervention` to
 create a successor audit with a fresh source capture. This preserves the blocked
 legacy descriptor as evidence and does not discard Task or Attempt truth.
 
-## Updating CLI scripts for 1.4.0
+## Updating CLI scripts for 1.4.x and 1.5.0
 
-| Previous command | Replacement |
+| Previous command | Replacement (`1.5.0` canonical surface) |
 | --- | --- |
 | `run --after TARGET` | `run --depends-on TARGET` |
 | `cancel --queued` / `retry --failed` | `cancel @queued` / `retry @failed` |
@@ -367,16 +336,17 @@ legacy descriptor as evidence and does not discard Task or Attempt truth.
 | Machine-wide commands with `-p PATH` | Remove the Project selector from the invocation, including global options before the command. |
 | `task logs ID` | `logs ID` |
 | `task attach ID` | Removed in 1.5.0 (use `logs -f ID` or `show -w ID`) |
-| `task share ID [--after D] [--with M]` | `task availability set ID --sharing spillover [--offer-after D] [--fallback-machines M]` |
-| `task unshare ID` / `task offer ID` | `task availability set ID --sharing private` / `task availability set ID --offer-now`. The latter requires a spillover Task. |
-| `task recover-prelaunch`, `project takeover`, `project recover` | `admin unstick`, `admin takeover`, `admin rebind`. Reuse the original target, operation ID and confirmation options. |
+| `run --home-machine M` / `--sharing ...` / `--fallback-machines M` | `run --worker M` (repeatable) for machine-pinned/subset placement, or omit `--worker` with `--group G` for group-pool placement; add `--front` for front-of-queue ordering |
+| `task share ID` / `task unshare ID` / `task offer ID` / `task availability set ID ...` | Retired in 1.5.0; use `task placement set ID --group-pool` or `task placement set ID --worker M...` (plus `task move ID --front\|--back` and `task pause\|resume ID`) |
+| `admin migrate PATH ...` | Removed in 1.5.0 (`QQTOOLS-COMPAT-0029` purged; use `1.4.0–1.4.6` for historical pre-format-7 offline conversion, and `admin upgrade advance --project PATH --enable-ranked-queue` for `1.4.6 -> 1.5.0` L1 activation) |
+| `task recover-prelaunch`, `project takeover`, `project recover` | `admin unstick`, `admin rebind` (`admin takeover` removed; use `project register PATH --adopt-existing`). Reuse the original target, operation ID and confirmation options. |
 | `group config show NAME progress` / `group config set NAME progress` | `group show NAME --progress` / `group set NAME --live-progress` or `--no-live-progress` |
 | `group worker add GROUP MACHINE` | `group worker set GROUP MACHINE --add`. Conflicting policy on an existing worker still fails. |
 | `agent config idle-job disable` | `agent config idle-job set --disable` |
 | `config show agent` / `config set agent` | `agent config show` / `agent config set` with the same options. |
 | `config show notifications` / `config set notifications` / `config reset notifications` | `notify show --scope project` / `notify set --scope project` / `notify reset --scope project`. Keep `--scope global` for a global policy. |
 | `admin repair identity --dry-run` | `admin check --identity` on the selected MachineRuntime. |
-| Ordinary `--machine NAME` | `--expect-machine NAME` to check the local identity. Use `--machine NAME` after `agent init`, `project register`, or `admin retire` for their naming or target options. |
+| Ordinary `--machine NAME` | `--expect-machine NAME` to check the local identity. Use `--machine NAME` after `agent init`, `up`, or `admin retire` for their naming or target options. |
 
 For `notify set`, omit `--provider feishu`, replace `--unset-secret-env` with
 `--unsigned`, and keep the other settings flags. Use `--webhook-stdin` to set a private
@@ -403,8 +373,9 @@ In 1.5.0, `qexp attach`, `qexp run --tmux/--no-tmux`, manifest `defaults.tmux`/`
 `qexp project config tmux`, and `qexp show --observer-attempt-id` are removed (use `qexp logs -f`
 and `qexp show -w` for continuous observation). Legacy 1.4.x `<project>/.qexp/tmux-policy.json`,
 `AttemptRecord.process["tmux_reference"]`, and `operations/submissions/<op>.json["task_observation"]`
-remain read-tolerant without compatibility shims. `--idempotency-key` request digests do not span
-1.4.x -> 1.5.0 CLI upgrades.
+remain read-tolerant without compatibility shims. Persisted `1.4.6` ranked submission operations
+retain `--idempotency-key` digest replay compatibility in `1.5.0` (while retired `--tmux` CLI flags
+are no longer accepted).
 
 ## Historical migration support matrix
 

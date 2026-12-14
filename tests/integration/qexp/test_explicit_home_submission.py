@@ -13,6 +13,7 @@ from qqtools.plugins.qexp.commands.task import submit as submit_task
 from qqtools.plugins.qexp.layout import load_context
 from qqtools.plugins.qexp.observer import inspect_task
 from qqtools.plugins.qexp.runtime.paths import group_path, submission_path
+from qqtools.plugins.qexp.runtime.ready_v3 import bucket_address_for_task, verify_ranked_bucket_membership
 from qqtools.plugins.qexp.runtime.store import read_json
 from qqtools.plugins.qexp.runtime.tasks import load_task
 from tests.helpers.qexp.scheduling import claim_task
@@ -47,7 +48,7 @@ def _submit_remote_task(shared_root: Path, runtime: MachineRuntime, capsys: pyte
                 runtime,
                 "run",
                 "--no-activate",
-                "--home-machine",
+                "--worker",
                 "g4",
                 "--quiet",
                 "--",
@@ -70,11 +71,19 @@ def test_submit_resolves_local_identity_and_supports_remote_private_home(
     operation = read_json(submission_path(shared_root, task.submission_operation_id))["submission"]
 
     assert task.group_name is None
-    assert task.placement_policy["home_machine"] == "g4"
-    assert task.placement_policy["sharing_mode"] == "private"
+    assert task.placement == {"mode": "machines", "machines": ["g4"]}
     assert operation["original_submitting_machine"] == "g3"
-    ready = next((shared_root / "indexes" / "ready" / "home").rglob(f"{task_id}.*.json"))
-    assert read_json(ready)["ready_marker"]["home_machine"] == "g4"
+    cfg = runtime.verified_execution_context(shared_root).cfg
+    assert (
+        verify_ranked_bucket_membership(
+            cfg,
+            bucket_address_for_task(task).bucket_key,
+            task_id=task_id,
+            queue_rank=task.queue_rank,
+            ready_gen=task.ready_generation,
+        )
+        is True
+    )
 
 
 def test_remote_private_home_is_not_claimable_by_origin_but_is_claimable_by_home(
@@ -108,7 +117,7 @@ def test_remote_private_home_is_not_claimable_by_origin_but_is_claimable_by_home
     assert attempt is not None
     shown = inspect_task(g3_context.cfg, task_id)
     assert shown["submission"]["original_submitting_machine"] == "g3"
-    assert shown["task"]["placement_policy"]["home_machine"] == "g4"
+    assert shown["task"]["placement"] == {"mode": "machines", "machines": ["g4"]}
     assert shown["attempts"][0]["attempt"]["machine_name"] == "g4"
 
 
@@ -124,7 +133,7 @@ def test_remote_home_requires_a_current_generation_machine_record(
                 runtime,
                 "run",
                 "--no-activate",
-                "--home-machine",
+                "--worker",
                 "g4",
                 "--",
                 "echo",
@@ -149,7 +158,7 @@ def test_remote_home_missing_record_has_structured_input_error(
                 runtime,
                 "run",
                 "--no-activate",
-                "--home-machine",
+                "--worker",
                 "g4",
                 "--format",
                 "json",
@@ -179,7 +188,7 @@ def test_empty_home_machine_is_rejected_instead_of_defaulting_to_current(
                 runtime,
                 "run",
                 "--no-activate",
-                "--home-machine",
+                "--worker",
                 "",
                 "--",
                 "echo",
@@ -188,7 +197,8 @@ def test_empty_home_machine_is_rejected_instead_of_defaulting_to_current(
         )
         == 2
     )
-    assert "home_machine must contain only" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "must contain only" in err or "empty" in err.lower()
     assert not list((shared_root / "tasks").glob("*.json"))
 
 
@@ -214,7 +224,7 @@ def test_remote_home_rejects_inconsistent_machine_record(
                 runtime,
                 "run",
                 "--no-activate",
-                "--home-machine",
+                "--worker",
                 "g4",
                 "--",
                 "echo",
@@ -238,7 +248,7 @@ def test_remote_home_does_not_activate_the_target_agent(
         return True
 
     monkeypatch.setattr("qqtools.plugins.qexp.cli.submission.ensure_local_agent_active", activate)
-    assert main(_args(shared_root, runtime, "run", "--home-machine", "g4", "--", "echo", "ok")) == 0
+    assert main(_args(shared_root, runtime, "run", "--worker", "g4", "--", "echo", "ok")) == 0
     capsys.readouterr()
     assert calls == [("g3", runtime.root)]
     assert not (tmp_path / "g4-machine-runtime").exists()
@@ -283,8 +293,7 @@ def test_help_separates_identity_and_home_placement(argv: list[str], capsys: pyt
     assert exc_info.value.code == 0
     output = capsys.readouterr().out
     assert "local identity" in output
-    assert "home-machine" in output
-    assert "remotely start" in output
+    assert "--worker" in output
 
 
 def test_machine_assertion_conflict_fails_before_mutation_even_without_activation(
@@ -376,7 +385,7 @@ def test_saved_machine_and_legacy_runtime_do_not_override_verified_context(
     )
     task_id = capsys.readouterr().out.strip()
     context = runtime.verified_execution_context(shared_root)
-    assert load_task(context.cfg, task_id).placement_policy["home_machine"] == "g3"
+    assert load_task(context.cfg, task_id).placement == {"mode": "machines", "machines": ["g3"]}
     assert context.local_cfg.runtime_root == runtime.project_paths(context.project_id)["root"]
     assert not (tmp_path / "wrong-runtime").exists()
     assert load_context() == {
@@ -400,7 +409,7 @@ def test_single_submit_rejects_remote_home_not_declared_in_new_group(
                 "--no-activate",
                 "--group",
                 "missing",
-                "--home-machine",
+                "--worker",
                 "g4",
                 "--",
                 "echo",
@@ -424,10 +433,8 @@ def test_single_submit_rejects_remote_home_not_declared_in_new_group(
                 "--no-activate",
                 "--group",
                 "exp",
-                "--home-machine",
+                "--worker",
                 "g4",
-                "--sharing",
-                "spillover",
                 "--",
                 "echo",
                 "ok",
@@ -458,7 +465,7 @@ def test_batch_manifest_can_atomically_create_exact_worker_set(
     shared_root, runtime = _setup_project(tmp_path)
     manifest = tmp_path / "runs.yaml"
     manifest.write_text(
-        "group:\n  workers: [g4]\ntasks:\n  - placement:\n      home_machine: g4\n    command: [echo, ok]\n",
+        "group:\n  workers: [g4]\ntasks:\n  - placement:\n      mode: machines\n      machines: [g4]\n    command: [echo, ok]\n",
         encoding="utf-8",
     )
     monkeypatch.setattr("qqtools.plugins.qexp.cli.submission.ensure_local_agent_active", lambda *args, **kwargs: True)
@@ -484,36 +491,24 @@ def test_cross_machine_retry_reuses_first_verified_submission_identity(
         g2_runtime.verified_execution_context(shared_root).cfg,
         ["echo", "ok"],
         name=first_task.name,
-        home_machine="g4",
+        placement={"mode": "machines", "machines": ["g4"]},
         idempotency_key=read_json(submission_path(shared_root, operation_id))["submission"]["idempotency_key"],
     )
     assert second.task_id == first_id
     operation = read_json(submission_path(shared_root, operation_id))["submission"]
     assert operation["original_submitting_machine"] == "g3"
-    assert second.placement_policy["home_machine"] == "g4"
+    assert second.placement == {"mode": "machines", "machines": ["g4"]}
 
 
-def test_bare_spillover_immediate_share_and_workers_on_run(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    from qqtools.plugins.qexp.infrastructure import clock as clock_mod
-    from qqtools.plugins.qexp.runtime import submission_plan
-
+def test_bare_spillover_immediate_share_and_workers_on_run(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     shared_root, runtime = _setup_project(tmp_path, machines=("g3", "g4"))
     cfg = runtime.verified_execution_context(shared_root).cfg
-    monkeypatch.setattr(
-        submission_plan,
-        "clock_capability",
-        lambda _cfg: clock_mod.ClockCapability("unavailable", "no_chrony", None, ()),
-    )
 
-    # 1. Ungrouped spillover and ungrouped --workers are rejected.
-    assert main(_args(shared_root, runtime, "run", "--no-activate", "--sharing", "spillover", "--", "echo", "bad")) == 2
-    assert "private" in capsys.readouterr().err
+    # 1. Ungrouped --workers is rejected.
     assert main(_args(shared_root, runtime, "run", "--no-activate", "--workers", "g3", "--", "echo", "bad")) == 2
     assert "--workers requires --group" in capsys.readouterr().err
 
-    # 2. CLI --sharing spillover without --offer-after shares immediately + emits stderr notice.
+    # 2. CLI --group with --workers g3,g4 creates group pool placement.
     assert (
         main(
             _args(
@@ -525,8 +520,6 @@ def test_bare_spillover_immediate_share_and_workers_on_run(
                 "spill-cli",
                 "--workers",
                 "g3,g4",
-                "--sharing",
-                "spillover",
                 "--",
                 "echo",
                 "ok",
@@ -534,17 +527,24 @@ def test_bare_spillover_immediate_share_and_workers_on_run(
         )
         == 0
     )
-    captured = capsys.readouterr()
-    assert "bare spillover shares immediately at submit time" in captured.err
+    capsys.readouterr()
     assert set(read_json(group_path(shared_root, "spill-cli"))["group"]["worker_set"]) == {"g3", "g4"}
     from qqtools.plugins.qexp.commands.last_pointer import read_last_task_id
     from qqtools.plugins.qexp.layout import project_id
 
     task_id = read_last_task_id(runtime.root, cfg, project_id=project_id(shared_root))
     task = load_task(cfg, task_id)
-    assert task.placement_runtime["queue_scope"] == "shared"
-    assert task.placement_policy["offer_after_seconds"] is None
-    assert list((shared_root / "indexes" / "ready" / "shared").rglob(f"{task_id}.*.json"))
+    assert task.placement == {"mode": "group", "machines": []}
+    assert (
+        verify_ranked_bucket_membership(
+            cfg,
+            bucket_address_for_task(task).bucket_key,
+            task_id=task_id,
+            queue_rank=task.queue_rank,
+            ready_gen=task.ready_generation,
+        )
+        is True
+    )
 
     # 3. Mismatched --workers on existing Group is rejected cleanly.
     assert (
@@ -580,8 +580,6 @@ def test_bare_spillover_immediate_share_and_workers_on_run(
                 "spill-all",
                 "--workers",
                 "@all",
-                "--sharing",
-                "spillover",
                 "--",
                 "echo",
                 "all",
@@ -590,38 +588,22 @@ def test_bare_spillover_immediate_share_and_workers_on_run(
         == 0
     )
     quiet_out = capsys.readouterr()
-    assert "bare spillover" not in quiet_out.err
     assert "relative path" not in quiet_out.err
     all_tid = quiet_out.out.strip()
     assert set(read_json(group_path(shared_root, "spill-all"))["group"]["worker_set"]) == {"g3", "g4"}
-    assert load_task(cfg, all_tid).placement_runtime["queue_scope"] == "shared"
+    assert load_task(cfg, all_tid).placement == {"mode": "group", "machines": []}
 
-    # 5. Manifest spillover without offer.after_seconds enters shared immediately,
-    #    and persisted queued_home tasks are never retroactively re-interpreted.
+    # 5. Grouped manifest with omitted placement defaults to group pool.
     manifest = tmp_path / "spill.yaml"
     manifest.write_text(
-        "group:\n  name: spill-yaml\ntasks:\n  - placement:\n      sharing:\n        mode: spillover\n"
-        "    command: [echo, manifest]\n",
+        "group:\n  name: spill-yaml\ntasks:\n  - command: [echo, manifest]\n",
         encoding="utf-8",
     )
     assert main(_args(shared_root, runtime, "run", "--no-activate", "--file", str(manifest), "--format=json")) == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["outcome"] == "committed"
     manifest_tid = payload["task_ids"][0]
-    assert load_task(cfg, manifest_tid).placement_runtime["queue_scope"] == "shared"
-
-    # Simulate historical persisted queued_home spillover task on disk -> remains home on load/inspect.
-    from qqtools.plugins.qexp.runtime.store import atomic_replace
-    from qqtools.plugins.qexp.runtime.tasks import task_path
-
-    hist_doc = read_json(task_path(shared_root, manifest_tid))
-    hist_doc["task"]["placement_runtime"]["queue_scope"] = "home"
-    hist_doc["task"]["placement_runtime"]["offered_at"] = None
-    hist_doc["task"]["placement_runtime"]["offer_reason"] = None
-    hist_doc["task"]["placement_runtime"]["offered_by"] = None
-    atomic_replace(task_path(shared_root, manifest_tid), hist_doc)
-    assert load_task(cfg, manifest_tid).placement_runtime["queue_scope"] == "home"
-    assert inspect_task(cfg, manifest_tid)["task"]["placement_runtime"]["queue_scope"] == "home"
+    assert load_task(cfg, manifest_tid).placement == {"mode": "group", "machines": []}
 
 
 def test_run_emits_cwd_hint_when_relative_script_exists_under_project_root(

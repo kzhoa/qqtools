@@ -14,7 +14,7 @@ import pytest
 from qqtools.plugins.qexp import init_shared_root, submit
 from qqtools.plugins.qexp.runtime import submission_control as control
 from qqtools.plugins.qexp.runtime.paths import submission_path
-from qqtools.plugins.qexp.runtime.ready import classify_ready_marker, routes
+from qqtools.plugins.qexp.runtime.ready_v3 import bucket_address_for_task, verify_ranked_bucket_membership
 from qqtools.plugins.qexp.runtime.store import read_json
 from tests.helpers.qexp.scheduling import claim_task, is_task_claim_eligible
 
@@ -41,8 +41,7 @@ def test_bulk_history_has_bounded_admission_reads(tmp_path, monkeypatch, retaine
     submission["resolved_context_digest"] = hashlib.sha256(json.dumps(context, sort_keys=True).encode()).hexdigest()
     control.publish_submission(cfg, operation)
     size = path.stat().st_size
-    ready_ref = routes.reference_for_generation(cfg, task.task_id, task.ready_generation)
-    assert ready_ref is not None
+    bucket_key = bucket_address_for_task(task).bucket_key
     original_path_open = type(path).open
     original_os_open = os.open
     source_opens = []
@@ -64,7 +63,13 @@ def test_bulk_history_has_bounded_admission_reads(tmp_path, monkeypatch, retaine
     with monkeypatch.context() as guard:
         guard.setattr(type(path), "open", observe_open)
         guard.setattr(os, "open", observe_os_open)
-        assert classify_ready_marker(cfg, ready_ref).classification == "claimable"
+        assert verify_ranked_bucket_membership(
+            cfg,
+            bucket_key,
+            task_id=task.task_id,
+            queue_rank=int(task.queue_rank),
+            ready_gen=int(task.ready_generation),
+        )
         assert is_task_claim_eligible(cfg, task)
         attempt = claim_task(cfg, task.task_id, [0])
         assert attempt is not None

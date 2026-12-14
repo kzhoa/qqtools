@@ -9,8 +9,6 @@ from pathlib import Path
 from typing import Any
 
 from ..config_types import RootConfig
-from .authority_scan import is_path_present
-from .availability import remove_deadline_index
 from .claims import reconcile_claim_archives
 from .cleanup_waivers import resolve_automatic_cleanup_waivers
 from .dependency_projection import (
@@ -32,7 +30,6 @@ from .paths import attempt_path, local_paths, shared_paths, task_path
 from .progress import cleanup_shared_progress
 from .progress_cleanup_v3 import cleanup_shared_progress_v3
 from .progress_v2 import cleanup_shared_progress_v2
-from .ready import assert_ready_writer_compatible
 from .records import AttemptRecord, TaskRecord, utc_now, validate_identifier
 from .responsibility import responsibility_root
 from .responsibility_capture import capture_cleanup_guard, cleanup_runtime_guard
@@ -208,7 +205,6 @@ def _finalize_cleanup_operation(
         projection_started = True
     removed: list[str] = []
     if path.exists():
-        assert_ready_writer_compatible(cfg)
         existing = cleanup.get("group_discovery_outcome")
         task_value = task.to_dict()
         task_record = task_value.get("task", {})
@@ -252,10 +248,6 @@ def _finalize_cleanup_operation(
             removed.append(str(path))
         if projection_started:
             remove_task_from_projection(cfg, task_id, before=task)
-        deadline_index = shared_paths(cfg.shared_root)["offer_deadlines"] / f"{task_id}.json"
-        if deadline_index.exists():
-            remove_deadline_index(cfg, task_id)
-            removed.append(str(deadline_index))
         attempts_dir = shared_paths(cfg.shared_root)["attempts"] / task_id
         if attempts_dir.exists():
             shutil.rmtree(attempts_dir)
@@ -849,7 +841,7 @@ def _advance_cleanup_finalization_step(
                     cursor.update({"extended_progress_version": 3, "offset": 0})
                 else:
                     cursor.pop("extended_progress_version", None)
-                    cursor.update({"stage": "deadline_index", "offset": 0})
+                    cursor.update({"stage": "task_delete", "offset": 0})
             return {"state": "in_progress", "cursor": cursor}
 
     if stage in {"attempts_delete", "logs_delete", "progress_delete", "progress_v2_delete"}:
@@ -877,15 +869,12 @@ def _advance_cleanup_finalization_step(
             "attempts_delete": "logs_delete",
             "logs_delete": "progress_delete",
             "progress_delete": "progress_v2_delete",
-            "progress_v2_delete": "deadline_index",
+            "progress_v2_delete": "task_delete",
         }[stage]
         cursor.update({"stage": next_stage, "offset": 0})
         return {"state": "in_progress", "cursor": cursor}
 
     if stage == "deadline_index":
-        from .availability import remove_deadline_index
-
-        remove_deadline_index(cfg, task_id)
         cursor.update({"stage": "task_delete", "offset": 0})
         return {"state": "in_progress", "cursor": cursor}
 

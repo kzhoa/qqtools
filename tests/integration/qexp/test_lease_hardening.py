@@ -342,7 +342,7 @@ def test_launch_ownership_does_not_use_policy_ttl_after_authorization(tmp_path: 
     cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
     create_group(cfg, "exp")
     save_lease_policy(cfg, LeasePolicy(ttl_seconds=180))
-    task = submit(cfg, ["echo", "ok"], group="exp", sharing_mode="spillover")
+    task = submit(cfg, ["echo", "ok"], group="exp")
     attempt = claim_task(cfg, task.task_id, [0])
     assert attempt is not None
     assert authorize_launch(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token)

@@ -9,13 +9,11 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .attempt_logs import require_log_admission, submission_log_admission
-from .availability import remove_deadline_index, sync_deadline_index
 from .dependencies import resolve_affected_dependency_locks, validate_group_dependencies
 from .dependency_projection import begin_mutation, complete_mutation, read_projection_state, synchronize_task_edges
 from .group_activity import finalize_submission_activity, prepare_submission_activity, require_activity_writer
 from .group_namespace import provisional_group_reader
 from .group_observation_policy import read_policy_snapshot
-from .home_machine_eligibility import home_machine_gap
 from .locks import (
     dependency_lock,
     group_lock,
@@ -25,25 +23,9 @@ from .locks import (
     sorted_group_locks,
     task_locks,
 )
-from .observation.projection import publish_new_tasks_batch
 from .operation_store import operation_exists
 from .paths import group_path, idempotency_path, submission_path, task_path
 from .project_activation import project_activation_transaction
-from .ready import (
-    ReadyMemberPublicationError,
-    assert_ready_writer_compatible,
-    batch_stage_new_tasks,
-    commit_ready_publication,
-    delete_ready_marker,
-    discard_ready_generation,
-    prepare_ready_transition,
-    primary_projection_routes_for_group,
-    primary_route_update_transaction,
-    retire_previous_ready_generation,
-    sync_primary_ready_group,
-)
-from .ready import routes as ready_routes
-from .ready.group_members import assert_group_ready_members_writable
 from .records import (
     TaskRecord,
     new_group,
@@ -72,7 +54,6 @@ from .submission_plan import (
     submission_request_matches_existing,
 )
 from .tasks import delete_task, save_task
-from .tasks import save_task as _default_save_task
 
 
 def _write_group_record(cfg: object, path: Path, data: dict[str, Any]) -> None:
@@ -266,23 +247,14 @@ def _validate_submission_model_constraints(
     *,
     position_intent: str | None = None,
 ) -> None:
-    """Enforce model-specific submission rules before persistence and under schema_writer_lock."""
-    from .project_format import is_ranked_queue_project
-
-    ranked_project = is_ranked_queue_project(cfg)
-    if not ranked_project:
-        if position_intent not in {None, "back"}:
-            raise SubmissionRejected("--front requires an activated ranked-queue-v1 Project.")
-        for item in specs:
-            if "placement_mode" in item or "placement_machines" in item:
-                raise SubmissionRejected("Ranked placement (--worker) requires an activated ranked-queue-v1 Project.")
-    else:
-        for item in specs:
-            offer_after = item.get("offer_after_seconds")
-            if isinstance(offer_after, int) and offer_after > 0:
-                raise SubmissionRejected(
-                    "Timed --offer-after > 0 is not supported on ranked-queue-v1 Projects; use --worker or group-pool placement."
-                )
+    """Enforce ranked-queue-v1 submission rules before persistence and under schema_writer_lock."""
+    del cfg, position_intent
+    for item in specs:
+        offer_after = item.get("offer_after_seconds")
+        if isinstance(offer_after, int) and offer_after > 0:
+            raise SubmissionRejected(
+                "Timed --offer-after > 0 is not supported on ranked-queue-v1 Projects; use --worker or group-pool placement."
+            )
 
 
 def preview_specs(
@@ -297,9 +269,6 @@ def preview_specs(
     default_grouped_placement: str | None = None,
 ) -> SubmissionPreview:
     """Resolve submission semantics without reserving or writing any durable state."""
-    from .project_format import is_ranked_queue_project
-
-    ranked_project = is_ranked_queue_project(cfg)
     request = normalize_submission_request(
         specs,
         group_name=group_name,
@@ -326,7 +295,7 @@ def preview_specs(
                 operation = read_json(submission_path(cfg.shared_root, operation_id))
                 submission = operation["submission"]
                 _ = submission["raw_request_digest"]
-                if not submission_request_matches_existing(submission, request, ranked_project=ranked_project):
+                if not submission_request_matches_existing(submission, request, ranked_project=True):
                     raise IdempotencyConflict(
                         "idempotency key was already used with different semantic input.",
                         operation_id=operation_id,
@@ -339,7 +308,7 @@ def preview_specs(
             except (OSError, KeyError, TypeError, ValueError, RuntimeError) as exc:
                 raise RuntimeError("idempotency mapping does not identify a readable submission operation.") from exc
 
-    effective_request = request.for_project_model(ranked=ranked_project)
+    effective_request = request.for_project_model(ranked=True)
     if frozen_plan is None:
         _validate_submission_model_constraints(cfg, specs, position_intent=position_intent)
         policy_snapshot = None
@@ -384,13 +353,11 @@ def preview_specs(
         group_action = "create"
     else:
         group_action = "reuse"
-    remote_homes = sorted({item["home_machine"] for item in tasks if item.get("home_machine") != cfg.machine_name})
-    evidence_gaps = tuple(gap for machine in remote_homes if (gap := home_machine_gap(cfg, machine)) is not None)
     return SubmissionPreview(
         tasks=tuple(tasks),
         group_action=group_action,
         worker_additions=_thaw(plan.worker_set_additions),
-        evidence_gaps=evidence_gaps,
+        evidence_gaps=(),
         operation_id=operation_id,
         operation_state=operation_state,
         idempotency_key=idempotency_key,
@@ -398,22 +365,30 @@ def preview_specs(
 
 
 def _task_matches_resolved(
-    current: TaskRecord, item: dict[str, Any], operation_id: str, group_name: str | None
+    current: TaskRecord,
+    item: dict[str, Any],
+    operation_id: str,
+    group_name: str | None,
+    *,
+    default_grouped_placement: str | None = None,
 ) -> bool:
+    from .placement import base_placement
+
     spec = _task_spec(item, is_canonical=current.spec.lane is not None)
-    expected_policy = {
-        "home_machine": item["home_machine"],
-        "sharing_mode": item["sharing_mode"],
-        "fallback_constraint": item["fallback_machines"],
-        "offer_after_seconds": item["offer_after_seconds"],
-    }
+    expected_mode, expected_machines = _ranked_placement_from_resolved(
+        item,
+        group_name=group_name,
+        default_grouped_placement=default_grouped_placement,
+    )
+    actual_placement = base_placement(current)
     return (
         current.submission_operation_id == operation_id
         and current.group_name == group_name
         and current.name == item["name"]
-        and current.depends_on_task_ids == item["depends_on_task_ids"]
+        and current.depends_on_task_ids == sorted(item["depends_on_task_ids"])
         and current.spec.to_dict() == spec.to_dict()
-        and current.placement_policy == expected_policy
+        and actual_placement.mode == expected_mode
+        and list(actual_placement.machines) == expected_machines
     )
 
 
@@ -423,11 +398,19 @@ def _ranked_placement_from_resolved(
     group_name: str | None,
     default_grouped_placement: str | None = None,
 ) -> tuple[str, list[str]]:
+    raw_placement = item.get("placement")
+    if isinstance(raw_placement, Mapping):
+        p_mode = raw_placement.get("mode")
+        p_machines = raw_placement.get("machines")
+        if p_mode == "group":
+            return "group", []
+        if p_mode == "machines" and isinstance(p_machines, (list, tuple)) and p_machines:
+            return "machines", sorted(set(p_machines))
     explicit_mode = item.get("placement_mode")
     explicit_machines = item.get("placement_machines")
     if explicit_mode == "group":
         return "group", []
-    if explicit_mode == "machines" and isinstance(explicit_machines, list) and explicit_machines:
+    if explicit_mode == "machines" and isinstance(explicit_machines, (list, tuple)) and explicit_machines:
         return "machines", sorted(set(explicit_machines))
     home = item["home_machine"]
     if group_name is None:
@@ -436,7 +419,7 @@ def _ranked_placement_from_resolved(
         fallback = item.get("fallback_machines", "group")
         if fallback == "group":
             return "group", []
-        if isinstance(fallback, list):
+        if isinstance(fallback, (list, tuple)):
             return "machines", sorted({home, *fallback})
     if default_grouped_placement == "group":
         return "group", []
@@ -449,39 +432,25 @@ def _new_task_from_resolved(
     group_name: str | None,
     operation_id: str,
     is_canonical: bool,
-    ranked_queue: bool = False,
+    ranked_queue: bool = True,
     queue_rank: int | None = None,
     default_grouped_placement: str | None = None,
 ) -> TaskRecord:
-    if ranked_queue:
-        mode, machines = _ranked_placement_from_resolved(
-            item,
-            group_name=group_name,
-            default_grouped_placement=default_grouped_placement,
-        )
-        return TaskRecord.new_ranked(
-            task_id=item["task_id"],
-            machine=item["home_machine"],
-            spec=_task_spec(item, is_canonical=is_canonical),
-            queue_rank=0 if queue_rank is None else int(queue_rank),
-            group_name=group_name,
-            name=item["name"],
-            placement_mode=mode,
-            placement_machines=machines,
-            operation_id=operation_id,
-            depends_on_task_ids=item["depends_on_task_ids"],
-        )
-    return TaskRecord.new(
+    del ranked_queue
+    mode, machines = _ranked_placement_from_resolved(
+        item,
+        group_name=group_name,
+        default_grouped_placement=default_grouped_placement,
+    )
+    return TaskRecord.new_ranked(
         task_id=item["task_id"],
         machine=item["home_machine"],
         spec=_task_spec(item, is_canonical=is_canonical),
+        queue_rank=0 if queue_rank is None else int(queue_rank),
         group_name=group_name,
         name=item["name"],
-        sharing_mode=item["sharing_mode"],
-        fallback_machines=item["fallback_machines"],
-        offer_after_seconds=item["offer_after_seconds"],
-        offer_eligible_at=item.get("offer_eligible_at"),
-        offer_clock_evidence=item.get("offer_clock_evidence"),
+        placement_mode=mode,
+        placement_machines=machines,
         operation_id=operation_id,
         depends_on_task_ids=item["depends_on_task_ids"],
     )
@@ -508,28 +477,16 @@ def _persist_group_after_submission_rollback(
     *,
     workers_changed: bool,
 ) -> None:
-    """Commit Submission rollback with the same ready-route fence as worker removal."""
-    from .project_format import is_ranked_queue_project
-
-    group_name = group["group"]["name"]
-    if not workers_changed or is_ranked_queue_project(cfg):
-        _write_group_record(cfg, group_file, group)
-        return
-    routes = primary_projection_routes_for_group(cfg, group_name)
-    with primary_route_update_transaction(cfg, routes):
-        _write_group_record(cfg, group_file, group)
-        sync_primary_ready_group(cfg, group_name, previous_workers=previous_workers)
+    """Persist Group rollback under the caller's Group lock."""
+    del previous_workers, workers_changed
+    _write_group_record(cfg, group_file, group)
 
 
 def _finalize_submission_group_locked(cfg: Any, submission: dict[str, Any]) -> None:
     """Finalize a committed submission while the Group writer lock is held."""
-    from .project_format import is_ranked_queue_project
-
     group_name = submission.get("target_group")
     if not group_name:
         return
-    if not is_ranked_queue_project(cfg):
-        assert_group_ready_members_writable(cfg)
     group_file = group_path(cfg.shared_root, group_name)
     if not group_file.exists():
         raise SubmissionFinalizationError(
@@ -636,6 +593,24 @@ def _recover_committed_submission_projection(
     complete_mutation(cfg)
 
 
+def _recover_committed_ranked_ready_v3(
+    cfg: Any,
+    plan: SubmissionPlan,
+    tasks: list[TaskRecord] | None = None,
+) -> None:
+    """Finish ready_v3 publication if a committed Submission crashed before clearing its dirty marker."""
+    from .ready_v3 import ReadyIndex, ready_v3_dirty_marker_path
+
+    if not ready_v3_dirty_marker_path(cfg.shared_root, f"sub_{plan.operation_id}").exists():
+        return
+    loaded = tasks if tasks is not None else _load_plan_tasks(cfg, plan)
+    affected_groups, affected_tasks = resolve_affected_dependency_locks(cfg, loaded)
+    with sorted_group_locks(cfg.shared_root, affected_groups):
+        with task_locks(cfg.shared_root, affected_tasks):
+            current_tasks = _load_plan_tasks(cfg, plan)
+            ReadyIndex(cfg).commit_submission(plan.operation_id, current_tasks)
+
+
 @contextmanager
 def _submission_cleanup_task_locks(cfg: Any, task_id: str) -> Iterator[None]:
     """Lock one rollback Task and its dependency identities in global order."""
@@ -679,6 +654,9 @@ def _cleanup_aborted_submission(
     resume_projection_mutation: bool = False,
 ) -> None:
     """Remove provisional Group and Task truth after a durable abort."""
+    from .ready_v3 import ReadyIndex
+
+    ready_index = ReadyIndex(cfg)
     projection_started = resume_projection_mutation or _begin_submission_projection_cleanup(cfg, operation_id)
     group_name = plan.target_group
     if group_name:
@@ -717,23 +695,13 @@ def _cleanup_aborted_submission(
             try:
                 current = TaskRecord.from_dict(read_json(path))
             except FileNotFoundError:
-                remove_deadline_index(cfg, task_id)
                 continue
             if current.submission_operation_id == operation_id:
-                from .project_format import is_ranked_queue_project
-
-                ranked_cleanup = is_ranked_queue_project(cfg)
-                if ranked_cleanup:
-                    from .ready_v3 import apply_task_ready_v3_update
-
-                    apply_task_ready_v3_update(cfg, previous_task=current, current_task=None)
-                else:
-                    remove_deadline_index(cfg, task_id)
-                    try:
-                        delete_ready_marker(cfg, task_id, current.ready_generation)
-                    except (OSError, KeyError, TypeError, ValueError):
-                        pass
-                    assert_ready_writer_compatible(cfg)
+                ready_index.publish_locked(
+                    previous_task=current,
+                    current_task=None,
+                    allow_committed_recovery=True,
+                )
                 if projection_started:
                     synchronize_task_edges(cfg, current, None)
                 delete_task(
@@ -742,12 +710,7 @@ def _cleanup_aborted_submission(
                     permanent=False,
                     submission_operation_id=current.submission_operation_id,
                 )
-    from .project_format import is_ranked_queue_project
-
-    if is_ranked_queue_project(cfg):
-        from .ready_v3 import delete_dirty_marker
-
-        delete_dirty_marker(cfg, f"sub_{operation_id}")
+    ready_index.abort_submission(operation_id, outcome_unknown=False)
     if projection_started:
         complete_mutation(cfg)
 
@@ -782,6 +745,8 @@ def advance_submission_cleanup_step(cfg: Any, operation_id: str) -> dict[str, An
         if not isinstance(submission, dict) or submission.get("operation_id") != operation_id:
             raise RuntimeError("Submission cleanup operation changed identity.")
         if submission.get("state") == "committed":
+            committed_plan = decode_submission_plan(operation)
+            _recover_committed_ranked_ready_v3(cfg, committed_plan)
             _finalize_committed_submission(cfg, submission)
             return {"state": "completed", "operation_id": operation_id}
         if submission.get("state") == "blocked":
@@ -943,19 +908,13 @@ def advance_submission_cleanup_step(cfg: Any, operation_id: str) -> dict[str, An
                     projection_started = _begin_submission_projection_cleanup(cfg, operation_id)
                 except _CleanupProjectionBusy:
                     return {"state": "waiting", "operation_id": operation_id, "stage": "dependency_projection"}
-                from .project_format import is_ranked_queue_project
+                from .ready_v3 import ReadyIndex
 
-                if is_ranked_queue_project(cfg):
-                    from .ready_v3 import apply_task_ready_v3_update
-
-                    apply_task_ready_v3_update(cfg, previous_task=current, current_task=None)
-                else:
-                    remove_deadline_index(cfg, task_id)
-                    try:
-                        delete_ready_marker(cfg, task_id, current.ready_generation)
-                    except (OSError, KeyError, TypeError, ValueError):
-                        pass
-                    assert_ready_writer_compatible(cfg)
+                ReadyIndex(cfg).publish_locked(
+                    previous_task=current,
+                    current_task=None,
+                    allow_committed_recovery=True,
+                )
                 if projection_started:
                     synchronize_task_edges(cfg, current, None)
                 delete_task(
@@ -966,12 +925,9 @@ def advance_submission_cleanup_step(cfg: Any, operation_id: str) -> dict[str, An
                 )
         progress["task_offset"] = index + 1
         if index + 1 >= len(task_ids):
-            from .project_format import is_ranked_queue_project
+            from .ready_v3 import ReadyIndex
 
-            if is_ranked_queue_project(cfg):
-                from .ready_v3 import delete_dirty_marker
-
-                delete_dirty_marker(cfg, f"sub_{operation_id}")
+            ReadyIndex(cfg).abort_submission(operation_id, outcome_unknown=False)
         publish_submission(cfg, operation)
         return {
             "state": "in_progress",
@@ -995,6 +951,7 @@ def _execute_submission_locked(
     is_resuming_commit = state == "committing"
     if state == "committed":
         tasks = _load_plan_tasks(cfg, plan)
+        _recover_committed_ranked_ready_v3(cfg, plan, tasks)
         _recover_committed_submission_projection(cfg, plan, tasks)
         _finalize_committed_submission(cfg, submission)
         return _submission_result(tasks, submission, is_replay=True)
@@ -1019,6 +976,7 @@ def _execute_submission_locked(
             group_name=group_name,
             operation_id=operation_id,
             is_canonical=is_canonical,
+            ranked_queue=True,
             default_grouped_placement=plan.default_grouped_placement,
         )
         for item in resolved
@@ -1091,22 +1049,20 @@ def _execute_submission_locked(
                 raise SubmissionRejected(f"Group {group_name!r} changed during submission.")
             additions = _thaw(plan.worker_set_additions)
             planned_workers = _planned_worker_set(group, additions)
-            from .project_format import is_ranked_queue_project
             from .rank_authority import allocate_back, allocate_front
 
-            ranked_project_group = is_ranked_queue_project(cfg)
             _validate_placement_against_workers(
                 resolved,
                 group_name=group_name,
                 planned_workers=planned_workers,
-                is_ranked=ranked_project_group,
+                is_ranked=True,
                 default_grouped_placement=plan.default_grouped_placement,
             )
             if operation["submission"]["commit_plan"]["group_membership_sequences"] is None:
                 start = group["group"]["next_membership_sequence"]
                 sequences = list(range(start, start + len(resolved)))
                 operation["submission"]["commit_plan"]["group_membership_sequences"] = sequences
-                if ranked_project_group and operation["submission"]["commit_plan"].get("allocated_ranks") is None:
+                if operation["submission"]["commit_plan"].get("allocated_ranks") is None:
                     pos = operation["submission"].get("position_intent")
                     operation["submission"]["commit_plan"]["allocated_ranks"] = (
                         allocate_front(cfg, len(resolved)) if pos == "front" else allocate_back(cfg, len(resolved))
@@ -1115,7 +1071,7 @@ def _execute_submission_locked(
                 publish_submission(cfg, operation)
             else:
                 sequences = operation["submission"]["commit_plan"]["group_membership_sequences"]
-                if ranked_project_group and operation["submission"]["commit_plan"].get("allocated_ranks") is None:
+                if operation["submission"]["commit_plan"].get("allocated_ranks") is None:
                     pos = operation["submission"].get("position_intent")
                     operation["submission"]["commit_plan"]["allocated_ranks"] = (
                         allocate_front(cfg, len(resolved)) if pos == "front" else allocate_back(cfg, len(resolved))
@@ -1127,10 +1083,7 @@ def _execute_submission_locked(
                 "worker_set_additions": additions,
             }
             workers = group["group"]["worker_set"]
-            previous_workers = {worker_name: dict(worker) for worker_name, worker in workers.items()}
-            projection_routes = primary_projection_routes_for_group(cfg, group_name)
             added_workers: list[dict[str, Any]] = []
-            added_worker_machines: list[str] = []
             for machine in dict.fromkeys(additions):
                 declaration = additions[machine]
                 if machine not in workers:
@@ -1141,23 +1094,13 @@ def _execute_submission_locked(
                     )
                     workers[machine] = worker
                     added_workers.append(worker)
-                    added_worker_machines.append(machine)
             if added_workers:
                 group["group"]["worker_set_epoch"] += 1
                 for worker in added_workers:
                     worker["state_epoch"] = group["group"]["worker_set_epoch"]
             group["meta"]["revision"] += 1
             group["meta"]["updated_at"] = utc_now()
-            if added_worker_machines and not ranked_project_group:
-                routes = projection_routes + [
-                    (scope, machine) for machine in added_worker_machines for scope in ("shared", "home")
-                ]
-                with primary_route_update_transaction(cfg, routes):
-                    with provisional_group_reader():
-                        _write_group_record(cfg, group_file, group)
-                        sync_primary_ready_group(cfg, group_name, previous_workers=previous_workers)
-            else:
-                _write_group_record(cfg, group_file, group)
+            _write_group_record(cfg, group_file, group)
     else:
         sequences = [None] * len(resolved)
 
@@ -1170,59 +1113,36 @@ def _execute_submission_locked(
     def stage_and_commit() -> None:
         """Validate and publish one submission while its Group cannot change."""
         nonlocal commit_durable, commit_uncertain, projection_started
-        from .project_format import is_ranked_queue_project
         from .rank_authority import allocate_back, allocate_front
-        from .ready_v3 import (
-            BucketEntry,
-            BucketMutation,
-            apply_batch_ready_v3_mutations,
-            bucket_address_for_task,
-            delete_dirty_marker,
-            task_is_ready_v3_indexable,
-            validate_and_stage_dirty_mutation,
-        )
+        from .ready_v3 import ReadyIndex
 
-        ranked_project = is_ranked_queue_project(cfg)
-        allocated_ranks: list[int] | None = None
-        if ranked_project:
-            allocated_ranks = submission["commit_plan"].get("allocated_ranks")
-            if allocated_ranks is None:
-                pos = submission.get("position_intent")
-                allocated_ranks = (
-                    allocate_front(cfg, len(resolved)) if pos == "front" else allocate_back(cfg, len(resolved))
-                )
-                submission["commit_plan"]["allocated_ranks"] = allocated_ranks
+        ready_index = ReadyIndex(cfg)
+        allocated_ranks = submission["commit_plan"].get("allocated_ranks")
+        if allocated_ranks is None:
+            pos = submission.get("position_intent")
+            allocated_ranks = (
+                allocate_front(cfg, len(resolved)) if pos == "front" else allocate_back(cfg, len(resolved))
+            )
+            submission["commit_plan"]["allocated_ranks"] = allocated_ranks
         candidates = [
             _new_task_from_resolved(
                 item,
                 group_name=group_name,
                 operation_id=operation_id,
                 is_canonical=is_canonical,
-                ranked_queue=ranked_project,
-                queue_rank=allocated_ranks[idx] if allocated_ranks is not None else None,
+                ranked_queue=True,
+                queue_rank=allocated_ranks[idx],
                 default_grouped_placement=plan.default_grouped_placement,
             )
             for idx, item in enumerate(resolved)
         ]
         validate_group_dependencies(cfg, group_name, candidates)
-        sub_dirty_op_id: str | None = None
-        if ranked_project:
-            indexable_cands = [cand for cand in candidates if task_is_ready_v3_indexable(cand)]
-            if submission["state"] != "committing":
-                submission["state"] = "committing"
-                publish_submission(cfg, operation)
-            sub_dirty_op_id = validate_and_stage_dirty_mutation(
-                cfg,
-                task_ids=[cand.task_id for cand in candidates],
-                old_bucket_keys=[],
-                new_buckets=[bucket_address_for_task(cand) for cand in indexable_cands],
-                expected_ready_gen={cand.task_id: 1 for cand in candidates},
-                op_id=f"sub_{operation_id}",
-                submission_op_id=operation_id,
-            )
-        elif submission["state"] != "committing":
+        for cand in candidates:
+            cand.ready_generation = 1
+        if submission["state"] != "committing":
             submission["state"] = "committing"
             publish_submission(cfg, operation)
+        sub_dirty_op_id = ready_index.prepare_submission(operation_id, candidates)
         projection = read_projection_state(cfg)
         is_own_interrupted_mutation = (
             projection["state"] == "degraded"
@@ -1244,40 +1164,16 @@ def _execute_submission_locked(
             _reject_cleanup_tombstones(cfg, [item])
             if path.exists():
                 current = TaskRecord.from_dict(read_json(path))
-                if ranked_project:
-                    if (
-                        current.submission_operation_id != operation_id
-                        or current.group_name != group_name
-                        or current.name != item["name"]
-                        or current.depends_on_task_ids != sorted(item["depends_on_task_ids"])
-                    ):
-                        raise SubmissionRejected(f"Task {item['task_id']!r} already exists with different truth.")
-                    if projection_started:
-                        synchronize_task_edges(cfg, current, current)
-                    resumed_tasks.append(current)
-                    staged[current.task_id] = current
-                    continue
-                if not _task_matches_resolved(current, item, operation_id, group_name):
-                    raise SubmissionRejected(f"Task {item['task_id']!r} already exists with different truth.")
-                current_ref = (
-                    ready_routes.reference_for_generation(cfg, current.task_id, current.ready_generation)
-                    if current.ready_generation > 0
-                    else None
-                )
-                if (
-                    current.ready_generation == 0
-                    or current_ref is None
-                    or not ready_routes.is_reference_indexed(cfg, current_ref)
+                if not _task_matches_resolved(
+                    current,
+                    item,
+                    operation_id,
+                    group_name,
+                    default_grouped_placement=plan.default_grouped_placement,
                 ):
-                    old_generation, _ = prepare_ready_transition(cfg, current, "submission_resume")
-                    current.meta["revision"] += 1
-                    current.meta["updated_at"] = utc_now()
-                    save_task(cfg, current)
-                    retire_previous_ready_generation(cfg, old_generation, current)
-                commit_ready_publication(cfg, current)
+                    raise SubmissionRejected(f"Task {item['task_id']!r} already exists with different truth.")
                 if projection_started:
                     synchronize_task_edges(cfg, current, current)
-                sync_deadline_index(cfg, current)
                 resumed_tasks.append(current)
                 staged[current.task_id] = current
                 continue
@@ -1286,48 +1182,18 @@ def _execute_submission_locked(
                 group_name=group_name,
                 operation_id=operation_id,
                 is_canonical=is_canonical,
-                ranked_queue=ranked_project,
-                queue_rank=allocated_ranks[index] if allocated_ranks is not None else None,
+                ranked_queue=True,
+                queue_rank=allocated_ranks[index],
                 default_grouped_placement=plan.default_grouped_placement,
             )
             task.group_membership_sequence = sequence
-            if ranked_project:
-                task.ready_generation = 1
+            task.ready_generation = 1
             new_tasks.append(task)
             staged[task.task_id] = task
-        if ranked_project:
-            for task in new_tasks:
-                save_task(cfg, task)
-                if projection_started:
-                    synchronize_task_edges(cfg, None, task)
-        elif new_tasks:
-            if save_task is _default_save_task:
-                batch_stage_new_tasks(cfg, new_tasks, source_transition="submission_stage")
-                publish_new_tasks_batch(cfg, [*resumed_tasks, *new_tasks])
-                for task in new_tasks:
-                    if projection_started:
-                        synchronize_task_edges(cfg, None, task)
-                    sync_deadline_index(cfg, task)
-            else:
-                for task in new_tasks:
-                    discard_ready_generation(cfg, task.task_id, 1)
-                    old_generation, _ = prepare_ready_transition(
-                        cfg,
-                        task,
-                        "submission_stage",
-                        target_revision=task.meta["revision"],
-                    )
-                    save_task(cfg, task)
-                    if projection_started:
-                        synchronize_task_edges(cfg, None, task)
-                    commit_ready_publication(cfg, task)
-                    retire_previous_ready_generation(cfg, old_generation, task)
-                    sync_deadline_index(cfg, task)
-                if resumed_tasks:
-                    publish_new_tasks_batch(cfg, resumed_tasks)
-        elif resumed_tasks:
-            # Ensure Tasks persisted before a crash prior to publish_new_tasks_batch are indexed.
-            publish_new_tasks_batch(cfg, resumed_tasks)
+        for task in new_tasks:
+            save_task(cfg, task)
+            if projection_started:
+                synchronize_task_edges(cfg, None, task)
         operation["submission"]["state"] = "committed"
         operation["submission"]["committed_at"] = utc_now()
         if group_name:
@@ -1370,28 +1236,8 @@ def _execute_submission_locked(
         # durably published (or positively verified), subsequent sidecar or projection
         # errors MUST NEVER abort or delete committed Tasks.
         commit_durable = True
-        if ranked_project:
-            all_committed = [*resumed_tasks, *new_tasks]
-            mutations: list[BucketMutation] = []
-            for task in all_committed:
-                if task_is_ready_v3_indexable(task) and task.queue_rank is not None:
-                    addr = bucket_address_for_task(task)
-                    mutations.append(
-                        BucketMutation(
-                            task_id=task.task_id,
-                            old_bucket_key=None,
-                            new_bucket=addr,
-                            new_entry=BucketEntry(
-                                queue_rank=int(task.queue_rank),
-                                task_id=task.task_id,
-                                ready_gen=task.ready_generation,
-                            ),
-                        )
-                    )
-            if mutations:
-                apply_batch_ready_v3_mutations(cfg, mutations, op_id=sub_dirty_op_id, delete_marker=True)
-            elif sub_dirty_op_id is not None:
-                delete_dirty_marker(cfg, sub_dirty_op_id)
+        all_committed = [*resumed_tasks, *new_tasks]
+        ready_index.commit_submission(operation_id, all_committed, op_id=sub_dirty_op_id)
         if projection_started:
             complete_mutation(cfg)
         if group_name:
@@ -1408,6 +1254,7 @@ def _execute_submission_locked(
                 group_name=group_name,
                 operation_id=operation_id,
                 is_canonical=is_canonical,
+                ranked_queue=True,
                 default_grouped_placement=plan.default_grouped_placement,
             )
             for item in resolved
@@ -1419,41 +1266,6 @@ def _execute_submission_locked(
                     stage_and_commit()
         _finalize_committed_submission(cfg, operation["submission"])
         return _submission_result([staged[task_id] for task_id in plan.task_ids], operation["submission"])
-    except ReadyMemberPublicationError as exc:
-        if commit_durable or commit_uncertain or operation["submission"].get("state") == "blocked":
-            raise
-        diagnostic_error = exc
-        input_index = next(
-            (index for index, item in enumerate(resolved) if item.get("task_id") == exc.diagnostic.task_id),
-            None,
-        )
-        if input_index is not None:
-            try:
-                diagnostic_error = exc.with_input_index(input_index)
-            except (TypeError, ValueError):
-                diagnostic_error = exc
-        submission["state"] = "aborted"
-        submission["failure_reason"] = str(exc)
-        if submission.get("failure_diagnostic") is None:
-            submission["failure_diagnostic"] = diagnostic_error.diagnostic.to_dict()
-        try:
-            publish_submission(cfg, operation)
-        except Exception:
-            diagnostic_error.add_secondary("submission_abort_persistence_failed")
-            cause = exc.__cause__ or exc
-            raise diagnostic_error from cause
-        try:
-            _cleanup_aborted_submission(
-                cfg,
-                operation_id,
-                plan,
-                resolved,
-                resume_projection_mutation=projection_started,
-            )
-        except Exception:
-            diagnostic_error.add_secondary("submission_cleanup_failed")
-        cause = exc.__cause__ or exc
-        raise diagnostic_error from cause
     except Exception as exc:
         if commit_durable or commit_uncertain or operation["submission"].get("state") == "blocked":
             raise
@@ -1498,6 +1310,7 @@ def _invoke_prepared_callback(
             group_name=plan.target_group,
             operation_id=plan.operation_id,
             is_canonical=True,
+            ranked_queue=True,
             default_grouped_placement=plan.default_grouped_placement,
         )
         for item in _plan_specs(plan)
@@ -1517,7 +1330,13 @@ def _staged_tasks_are_exact(cfg: Any, plan: SubmissionPlan) -> bool:
     try:
         for item in _plan_specs(plan):
             current = TaskRecord.from_dict(read_json(task_path(cfg.shared_root, item["task_id"])))
-            if not _task_matches_resolved(current, item, plan.operation_id, plan.target_group):
+            if not _task_matches_resolved(
+                current,
+                item,
+                plan.operation_id,
+                plan.target_group,
+                default_grouped_placement=plan.default_grouped_placement,
+            ):
                 return False
     except (FileNotFoundError, OSError, KeyError, TypeError, ValueError):
         return False
@@ -1526,6 +1345,9 @@ def _staged_tasks_are_exact(cfg: Any, plan: SubmissionPlan) -> bool:
 
 def _abort_submission_owned(cfg: Any, operation: dict[str, Any], plan: SubmissionPlan, reason: str) -> None:
     """Abort and remove only staged truth owned by one Submission operation."""
+    from .ready_v3 import ReadyIndex
+
+    ready_index = ReadyIndex(cfg)
     submission = operation["submission"]
     submission["state"] = "aborted"
     submission["failure_reason"] = reason
@@ -1570,11 +1392,11 @@ def _abort_submission_owned(cfg: Any, operation: dict[str, Any], plan: Submissio
                 continue
             if current.submission_operation_id != plan.operation_id:
                 continue
-            remove_deadline_index(cfg, item["task_id"])
-            try:
-                delete_ready_marker(cfg, item["task_id"], current.ready_generation)
-            except (OSError, KeyError, TypeError, ValueError):
-                pass
+            ready_index.publish_locked(
+                previous_task=current,
+                current_task=None,
+                allow_committed_recovery=True,
+            )
             if projection_started:
                 synchronize_task_edges(cfg, current, None)
             delete_task(
@@ -1583,6 +1405,7 @@ def _abort_submission_owned(cfg: Any, operation: dict[str, Any], plan: Submissio
                 permanent=False,
                 submission_operation_id=current.submission_operation_id,
             )
+    ready_index.abort_submission(plan.operation_id, outcome_unknown=False)
     if projection_started:
         complete_mutation(cfg)
 
@@ -1618,6 +1441,7 @@ def reconcile_submission(
         submission = operation["submission"]
         plan = decode_submission_plan(operation)
         if submission["state"] == "committed":
+            _recover_committed_ranked_ready_v3(cfg, plan)
             _finalize_committed_submission(cfg, submission)
             return "committed"
         if submission["state"] == "aborted":
@@ -1669,7 +1493,7 @@ def submit_specs(
     on_prepared: Callable[[str, str], None] | None = None,
 ) -> RuntimeSubmissionResult:
     from .project_contract import load_machine_record, load_machine_registration
-    from .project_format import is_ranked_queue_project, validate_project_format
+    from .project_format import validate_project_format
 
     validate_project_format(cfg)
     load_machine_record(cfg)
@@ -1696,7 +1520,6 @@ def submit_specs(
     ):
         policy_snapshot = read_policy_snapshot(cfg.shared_root, request.group_name)
     with _submission_protocol_lock(cfg, mapping_path.stem):
-        ranked_project = is_ranked_queue_project(cfg)
         work_descriptor = None
         if mapping_path.exists():
             mapping = read_json(mapping_path)
@@ -1715,7 +1538,7 @@ def submit_specs(
                 raise RuntimeError("persisted idempotency_key does not match requested key.")
             if "raw_request_digest" not in submission:
                 raise RuntimeError("persisted submission raw_request_digest is missing.")
-            if not submission_request_matches_existing(submission, request, ranked_project=ranked_project):
+            if not submission_request_matches_existing(submission, request, ranked_project=True):
                 raise IdempotencyConflict(
                     "idempotency key was already used with different semantic input.",
                     operation_id=mapped_operation_id,
@@ -1730,7 +1553,7 @@ def submit_specs(
             validate_project_format(cfg)
             _validate_submission_model_constraints(cfg, specs, position_intent=position_intent)
             require_log_admission(cfg.shared_root)
-            effective_request = request.for_project_model(ranked=ranked_project)
+            effective_request = request.for_project_model(ranked=True)
             if effective_request.group_name is not None:
                 from .group_discovery.activation import validate_group_service_readiness
 
@@ -1744,8 +1567,7 @@ def submit_specs(
             if plan.target_group:
                 require_activity_writer(cfg.shared_root)
             operation = encode_submission_plan(plan)
-            if ranked_project:
-                operation["submission"]["scheduling_model"] = "ranked_queue_v1"
+            operation["submission"]["scheduling_model"] = "ranked_queue_v1"
             if effective_request.position_intent == "front":
                 operation["submission"]["position_intent"] = "front"
             _reject_cleanup_tombstones(cfg, _plan_specs(plan))

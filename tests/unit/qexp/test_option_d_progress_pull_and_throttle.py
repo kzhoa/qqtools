@@ -44,7 +44,7 @@ def _sample_task(
     attempt_id: str = "attempt-1",
     attempt_number: int = 1,
 ) -> TaskRecord:
-    task = TaskRecord.new(
+    task = TaskRecord.new_ranked(
         task_id=task_id,
         machine="gpu-1",
         spec=TaskSpec(
@@ -52,6 +52,7 @@ def _sample_task(
             working_directory="/tmp/work",
             requested_gpus=1,
         ),
+        queue_rank=1,
         name="train-job",
     )
     task.state["projection"] = projection

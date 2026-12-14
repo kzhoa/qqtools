@@ -93,7 +93,7 @@ def test_queue_cli_empty_project_human_and_json(tmp_path: Path, capsys) -> None:
     assert code_json == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["schema_version"] == 1
-    assert payload["scheduling_model"] == "cursor_v1"
+    assert payload["scheduling_model"] == "ranked_queue_v1"
     assert payload["completeness"] == "complete"
     assert payload["summary"]["machine_count"] == 0
 
@@ -138,16 +138,19 @@ def test_queue_cli_unsupported_scheduling_model_exits_one(tmp_path: Path, capsys
     proj = tmp_path / "future-proj"
     rt = tmp_path / "rt"
     cfg = _init_project_with_machine(proj, rt, "g1")
-    atomic_replace(cfg.shared_root / "project" / "scheduling.json", {"scheduling": {"model": "fork_z_v9"}})
+    schema_path = cfg.shared_root / "schema" / "version.json"
+    schema_doc = json.loads(schema_path.read_text(encoding="utf-8"))
+    schema_doc["schema"]["required_capabilities"] = ["fork_z_v9"]
+    atomic_replace(schema_path, schema_doc)
 
     code_json = main(["queue", "-p", str(proj), "--json"])
-    assert code_json == 1
+    assert code_json == 2
     payload = json.loads(capsys.readouterr().out)
-    assert payload["completeness"] == "unsupported"
-    assert payload["summary"] is None
+    assert "error" in payload
+    assert "fork_z_v9" in payload["error"]["message"]
 
     code_human = main(["queue", "-p", str(proj)])
-    assert code_human == 1
+    assert code_human == 2
     captured = capsys.readouterr()
     assert "fork_z_v9" in captured.err
 
