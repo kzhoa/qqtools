@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -16,6 +17,7 @@ from ..agent.intake import _assess_machine_with_roster, assess_machine, match_pr
 from ..agent.inventory import BindingIndex, InventoryReconciliation, ProjectInventoryEntry, observe_live_bindings
 from ..agent.inventory_migration import inspect_v1_inventory_migration, migrate_v1_inventory_locked
 from ..agent.project_recovery import RecoveryMutationBlocked, RecoveryOperationalError, assert_binding_mutation_allowed
+from ..agent.readiness import DEFAULT_START_TIMEOUT_SECONDS
 from ..agent.setup import _load_project_identity
 from ..layout import load_root_config
 from ..runtime.project_format import PROJECT_FORMAT_VERSION
@@ -37,6 +39,43 @@ if TYPE_CHECKING:
     from .outcome import CommandOutcome
 
 _UNSET: Any = object()
+_TRANSIENT_POST_REPAIR_INTAKE_STATES = frozenset({"starting", "unknown"})
+_POST_REPAIR_POLL_INTERVAL_SECONDS = 0.05
+
+
+def _has_blocking_machine_issues(machine: dict[str, Any]) -> bool:
+    return any(issue.get("code") != "uninitialized" for issue in machine.get("issues", ()))
+
+
+def _target_project_entry(machine: dict[str, Any], project_id: str | None) -> dict[str, Any] | None:
+    return next((p for p in machine["projects"] if p["project_id"] == project_id), None)
+
+
+def _await_post_repair_intake(
+    runtime: MachineRuntime,
+    report: dict[str, Any],
+    *,
+    deadline: float,
+) -> dict[str, Any]:
+    """Poll assess_machine boundedly while a freshly repaired agent settles transient intake."""
+    machine = assess_machine(runtime)
+    while not report["findings"] and time.monotonic() < deadline:
+        if machine.get("agent") == "stopped" or _has_blocking_machine_issues(machine):
+            break
+        local_project = _target_project_entry(machine, report["project_id"])
+        if (
+            local_project is None
+            or not local_project["enabled"]
+            or local_project.get("requires_action")
+            or local_project["intake"] not in _TRANSIENT_POST_REPAIR_INTAKE_STATES
+        ):
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(_POST_REPAIR_POLL_INTERVAL_SECONDS, remaining))
+        machine = assess_machine(runtime)
+    return machine
 
 
 def _is_interactive_repair(args: argparse.Namespace) -> bool:
@@ -901,7 +940,11 @@ def dispatch_doctor(args: argparse.Namespace, *, invocation_cwd: Path | None) ->
     if args.fix and report["repair"]["status"] not in {"declined", "confirmation_required"}:
         _repair(args, runtime, report, plan, binding, roster, project_findings=project_findings)
     if report["repair"]["status"] == "applied":
-        machine = assess_machine(runtime)
+        machine = _await_post_repair_intake(
+            runtime,
+            report,
+            deadline=time.monotonic() + float(DEFAULT_START_TIMEOUT_SECONDS),
+        )
         refreshed_preview = _machine_preview(runtime, machine) if args.project is None and args.path is None else None
         _append_machine_issues(
             runtime,
@@ -910,7 +953,7 @@ def dispatch_doctor(args: argparse.Namespace, *, invocation_cwd: Path | None) ->
             expect_machine=args.expect_machine,
             repair_available=bool(refreshed_preview),
         )
-    local_project = next((p for p in machine["projects"] if p["project_id"] == report["project_id"]), None)
+    local_project = _target_project_entry(machine, report["project_id"])
     unverified_states = (
         {"unknown", "blocked", "starting"} if report["repair"]["status"] == "applied" else {"unknown", "blocked"}
     )

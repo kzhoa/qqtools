@@ -62,7 +62,7 @@ def test_entry_forwards_pytest_arguments_and_exit_code(entry, monkeypatch, args)
             "unit",
             "--",
             "-n",
-            "8",
+            "2",
             *args,
         ]
     ]

@@ -20,7 +20,7 @@ from scripts.ci.run_preflight import check_prerequisites  # noqa: E402
 from scripts.ci.test_workers import resolve_worker_count  # noqa: E402
 
 REQUIRED_RELEASE_STAGES = ("release-source", "qexp-integration")
-DEFAULT_TEST_WORKERS_CAP = 8
+DEFAULT_TEST_WORKERS_CAP = 2
 
 
 class ReleasePreflightError(RuntimeError):

@@ -637,5 +637,5 @@ def test_doctor_yes_does_not_select_an_inferred_repair(machine, stale_binding, m
     )
     confirmed_start = cli("doctor", "--fix", "-p", str(alias), "-y", tty=True, answers="y\n")
     assert confirmed_start.code == 0 and machine.registration_status(machine.load_registry()[1][0])["write_eligible"], (
-        confirmed_start
+        confirmed_start.out + confirmed_start.err
     )
