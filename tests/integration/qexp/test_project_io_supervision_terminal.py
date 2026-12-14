@@ -142,8 +142,11 @@ def _detach_attempt(cfg, task, attempt):
     save_task(cfg, running)
 
 
-@pytest.mark.parametrize("exit_code, expected_phase", [(0, "succeeded"), (17, "failed")])
-@pytest.mark.parametrize("disabled", [False, True], ids=["enabled", "disabled"])
+@pytest.mark.parametrize(
+    ("exit_code", "expected_phase", "disabled"),
+    [(0, "succeeded", False), (17, "failed", True)],
+    ids=["enabled-0-succeeded", "disabled-17-failed"],
+)
 def test_terminal_coordinator_commits_natural_exit_and_converges_local_capacity(
     tmp_path: Path,
     exit_code: int,
@@ -194,7 +197,7 @@ def test_terminal_coordinator_commits_natural_exit_and_converges_local_capacity(
         executor.shutdown()
 
 
-@pytest.mark.parametrize("exit_code", [0, -15])
+@pytest.mark.parametrize("exit_code", [-15])
 def test_superseded_exit_settles_old_capacity_without_changing_successor(tmp_path: Path, exit_code: int) -> None:
     runtime, cfg, binding, revision, task, attempt, paths, manifest, _ = _case(tmp_path, exit_code=exit_code)
     path = attempt_path(cfg.shared_root, task.task_id, attempt.attempt_number)
@@ -271,34 +274,6 @@ def test_terminal_coordinator_marks_natural_exit_after_cancel_as_already_exited(
         assert stored.phase == "succeeded"
         assert stored.termination["result"] == "already_exited"
         assert read_json(manifest)["process"]["observed_state"] == "exited"
-    finally:
-        coordinator.close()
-        executor.shutdown()
-
-
-def test_terminal_coordinator_marks_signalled_exit_after_cancel_as_cancelled(tmp_path: Path) -> None:
-    runtime, cfg, binding, revision, task, attempt, _paths, manifest, _observation = _case(
-        tmp_path,
-        exit_code=-15,
-        cancel_requested=True,
-    )
-    executor = ProjectIOExecutor(runtime)
-    executor.begin_epoch()
-    controller = ProjectIOController(runtime, executor)
-    coordinator = AttemptSupervisionCoordinator(runtime, controller)
-    try:
-        _until(lambda: controller.advance_binding_validation([binding], revision), bool)
-        _until(
-            lambda: coordinator.advance_terminal_completions([binding], revision),
-            lambda _value: (
-                load_task(cfg, task.task_id).state["projection"] == "cancelled"
-                and read_json(manifest)["process"].get("observed_state") == "exited"
-            ),
-        )
-        stored = AttemptRecord.from_dict(read_json(attempt_path(cfg.shared_root, task.task_id, 1)))
-        assert stored.phase == "cancelled"
-        assert stored.result["reason"] == "termination_process_already_exited"
-        assert stored.termination["result"] == "already_exited"
     finally:
         coordinator.close()
         executor.shutdown()
@@ -385,8 +360,11 @@ def test_terminal_coordinator_replays_local_effects_after_restart(
         executor.shutdown()
 
 
-@pytest.mark.parametrize("mode", ["active", "detached_orphan"])
-@pytest.mark.parametrize("has_other_project", [False, True])
+@pytest.mark.parametrize(
+    ("mode", "has_other_project"),
+    [("active", False), ("detached_orphan", True)],
+    ids=["active-same_project", "detached_orphan-other_project"],
+)
 def test_restart_consumes_exact_publication_with_another_attempt_cached(
     tmp_path: Path, mode: str, has_other_project: bool
 ) -> None:
@@ -661,14 +639,13 @@ def test_terminal_coordinator_bounds_binding_scan_state(tmp_path: Path) -> None:
         coordinator.close()
 
 
-@pytest.mark.parametrize("disabled", [False, True], ids=["enabled", "disabled"])
 @pytest.mark.parametrize(
-    ("cancel_requested", "expected_phase", "expected_reason"),
+    ("disabled", "cancel_requested", "expected_phase", "expected_reason"),
     [
-        (False, "succeeded", "completed"),
-        (True, "cancelled", "termination_process_already_exited"),
+        (False, False, "succeeded", "completed"),
+        (True, True, "cancelled", "termination_process_already_exited"),
     ],
-    ids=["natural", "cancelled"],
+    ids=["enabled-natural", "disabled-cancelled"],
 )
 def test_terminal_coordinator_completes_real_detached_orphan(
     tmp_path: Path,

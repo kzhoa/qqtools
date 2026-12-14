@@ -495,8 +495,11 @@ def test_dependency_recheck_advances_past_a_still_blocked_first_candidate(
     assert res["demand"] == "runnable_now"
 
 
-@pytest.mark.parametrize("ready_index", [0, 2])
-@pytest.mark.parametrize("lane", ["gpu", "cpu"])
+@pytest.mark.parametrize(
+    ("ready_index", "lane"),
+    [(0, "gpu"), (2, "cpu")],
+    ids=["ready0-gpu", "ready2-cpu"],
+)
 def test_dependency_recheck_retains_aggregation_demand(
     tmp_path: Path,
     ready_index: int,

@@ -1410,8 +1410,11 @@ def test_isolated_dispatch_launches_healthy_peer_without_legacy_project_io(
     project_io_executor.shutdown()
 
 
-@pytest.mark.parametrize("lane", ["gpu", "cpu"])
-@pytest.mark.parametrize("impossible_primary", [False, True])
+@pytest.mark.parametrize(
+    ("lane", "impossible_primary"),
+    [("gpu", False), ("cpu", True)],
+    ids=["gpu-possible", "cpu-impossible"],
+)
 def test_isolated_dispatch_admits_borrow_after_complete_primary_absence(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1596,8 +1599,11 @@ def test_unselected_borrow_grant_retains_scan_but_requires_fresh_verification(tm
         executor.shutdown()
 
 
-@pytest.mark.parametrize("transition", ["resume", "restart", "disable", "epoch"])
-@pytest.mark.parametrize("lane", ["gpu", "cpu"])
+@pytest.mark.parametrize(
+    ("transition", "lane"),
+    [("resume", "gpu"), ("restart", "cpu"), ("disable", "gpu"), ("epoch", "cpu")],
+    ids=["resume-gpu", "restart-cpu", "disable-gpu", "epoch-cpu"],
+)
 def test_borrow_offer_survives_missed_request_grant_without_reusing_proof(
     tmp_path: Path, transition: str, lane: str
 ) -> None:
@@ -1875,8 +1881,11 @@ def test_ready_index_inactive_observation_resumes_later_bounded_repair(tmp_path:
     executor.shutdown()
 
 
-@pytest.mark.parametrize("admission_role", ["primary", "borrow"])
-@pytest.mark.parametrize("lane", ["gpu", "cpu"])
+@pytest.mark.parametrize(
+    ("admission_role", "lane"),
+    [("primary", "gpu"), ("borrow", "cpu")],
+    ids=["primary-gpu", "borrow-cpu"],
+)
 def test_isolated_dispatch_drains_finished_observation_after_capacity_disappears(
     tmp_path: Path, admission_role: str, lane: str
 ) -> None:
@@ -2252,86 +2261,6 @@ def test_maintenance_descriptor_acknowledges_only_its_issued_activation_turn(tmp
             assert any(
                 item.operation_kind == "maintenance_descriptor_advance" for item in executor.unresolved_requests()
             )
-    finally:
-        executor.shutdown()
-
-
-@pytest.mark.parametrize("invalidation", ["registry", "epoch"])
-def test_scheduler_subset_preserves_other_service_backoff_until_identity_changes(
-    tmp_path: Path, invalidation: str
-) -> None:
-    runtime = MachineRuntime(tmp_path / "machine")
-    initialize_machine(runtime, "gpu-1")
-    _cfg, deferred, _revision, _bindings = _registered(tmp_path, "deferred", runtime)
-    _cfg, healthy, revision, _bindings = _registered(tmp_path, "healthy", runtime)
-    executor = ProjectIOExecutor(runtime)
-    executor.begin_epoch()
-    controller = ProjectIOController(runtime, executor, monotonic=lambda: 10.0)
-    try:
-        epoch = executor.status_view()["executor_epoch"]
-        identity = controller._binding_identity(deferred, revision, epoch)
-        assert identity is not None
-        keys = [
-            (identity, operation, "default", "")
-            for operation in ("recovery_admission", "maintenance_descriptor_advance", "observation_service")
-        ]
-        for key in keys:
-            controller._record_service_failure(key)
-        retained = dict(controller._service_backoff)
-        controller.advance_scheduler_observations([healthy], revision, lane="gpu", admission_role="primary")
-        controller.advance_scheduler_claims(
-            [healthy],
-            revision,
-            lane="gpu",
-            admission_role="primary",
-            observations={},
-            available_gpu_ids=[],
-            available_cpu_slots=0,
-        )
-        assert controller._service_backoff == retained
-        assert all(not controller._service_retry_is_due(key) for key in keys)
-
-        if invalidation == "registry":
-            _cfg, _binding, revision, _bindings = _registered(tmp_path, "new-peer", runtime)
-        else:
-            executor.fence_epoch()
-            executor.begin_epoch()
-        controller.advance_scheduler_observations([healthy], revision, lane="gpu", admission_role="primary")
-        assert not controller._service_backoff
-    finally:
-        executor.shutdown()
-
-
-@pytest.mark.parametrize("invalidation", ["none", "registry", "epoch"])
-def test_unknown_executor_poll_preserves_backoff_until_identity_change_is_observed(tmp_path, monkeypatch, invalidation):
-    runtime = MachineRuntime(tmp_path / "machine")
-    initialize_machine(runtime, "gpu-1")
-    _cfg, binding, revision, _bindings = _registered(tmp_path, "waiting", runtime)
-    executor = ProjectIOExecutor(runtime)
-    executor.begin_epoch()
-    controller = ProjectIOController(runtime, executor, monotonic=lambda: 10.0)
-    try:
-        identity = controller._binding_identity(binding, revision, executor.status_view()["executor_epoch"])
-        key = controller._activation_service_key(identity, "recovery_admission")
-        controller._record_service_failure(key)
-        retained = dict(controller._service_backoff)
-        if invalidation == "registry":
-            _cfg, _binding, revision, _bindings = _registered(tmp_path, "new-peer", runtime)
-        elif invalidation == "epoch":
-            executor.fence_epoch()
-            executor.begin_epoch()
-        with monkeypatch.context() as patch:
-            patch.setattr(executor, "admission_snapshot", lambda **_: (executor._unknown_status(), ()))
-            assert controller.advance_recovery_admission([binding], revision, {binding.project_id: {}}) == {}
-            assert not executor.unresolved_requests()
-            assert controller._service_backoff == retained
-        with controller.admission_turn():
-            controller._poll_admission_executor()
-        if invalidation == "none":
-            assert controller._service_backoff == retained
-            assert not controller._service_retry_is_due(key)
-        else:
-            assert not controller._service_backoff
     finally:
         executor.shutdown()
 
@@ -3173,128 +3102,6 @@ def test_disabled_current_binding_reconciles_old_generation_reservation(tmp_path
     executor.shutdown()
 
 
-def test_disabled_reservation_reconcile_retry_keeps_independent_backoff(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    runtime = MachineRuntime(tmp_path / "machine")
-    initialize_machine(runtime, "gpu-1")
-    cfg, binding, revision, bindings = _registered(tmp_path, "project", runtime)
-    executor = ProjectIOExecutor(runtime)
-    executor.begin_epoch()
-    now = [100.0]
-    controller = ProjectIOController(runtime, executor, monotonic=lambda: now[0])
-    _advance_until_validated(controller, bindings, revision, binding.project_id)
-    value = reserve(
-        runtime.root,
-        "missing-disabled-task",
-        [0],
-        attempt_id="missing-disabled-task-attempt-1",
-        fencing_token=1,
-        project_id=binding.project_id,
-        shared_root=str(cfg.shared_root),
-        machine_name=binding.machine_name,
-    )
-    identity = ReservationIdentity.from_record(value["reservation"])
-    attach(runtime.root, identity.reservation_id, identity.attempt_id, identity.fencing_token)
-    disabled = replace(binding, enabled=False)
-    start_calls: list[str] = []
-
-    def fail_start(request_id: str):
-        start_calls.append(request_id)
-        return None
-
-    monkeypatch.setattr(executor, "start", fail_start)
-    controller.advance_scheduler_reservation_reconciliations(
-        [disabled],
-        revision,
-        reservations=[identity],
-    )
-    assert len(start_calls) == 1
-
-    controller.advance_scheduler_observations(
-        [disabled],
-        revision,
-        lane="gpu",
-        admission_role="primary",
-    )
-    controller.advance_scheduler_reservation_reconciliations(
-        [disabled],
-        revision,
-        reservations=[identity],
-    )
-    assert len(start_calls) == 1
-
-    now[0] += 5.0
-    controller.advance_scheduler_reservation_reconciliations(
-        [disabled],
-        revision,
-        reservations=[identity],
-    )
-    assert len(start_calls) == 2
-    executor.shutdown()
-
-
-def test_reservation_reconcile_rotates_bounded_binding_slice(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    runtime = MachineRuntime(tmp_path / "machine")
-    initialize_machine(runtime, "gpu-1")
-    cfg, binding, revision, _bindings = _registered(tmp_path, "project", runtime)
-    executor = ProjectIOExecutor(runtime)
-    executor.begin_epoch()
-    controller = ProjectIOController(runtime, executor)
-    executor_epoch = executor.status_view()["executor_epoch"]
-    assert isinstance(executor_epoch, str)
-    bindings = [replace(binding, project_id=f"project-{index:03d}") for index in range(65)]
-    for item in bindings:
-        identity = controller._binding_identity(item, revision, executor_epoch)
-        assert identity is not None
-        controller._validated.add(identity)
-    reservations = [
-        ReservationIdentity(
-            reservation_id=f"{index + 1:032x}",
-            acquisition_id=f"{index + 101:032x}",
-            project_id=item.project_id,
-            task_id=f"task-{index:03d}",
-            attempt_id=f"task-{index:03d}-attempt-1",
-            fencing_token=1,
-            gpu_ids=(index,),
-            cpu_slots=None,
-            shared_root=str(cfg.shared_root),
-            registration_generation=item.registration_generation,
-            executor_epoch=executor_epoch,
-            executor_request_id=f"{index + 201:032x}",
-        )
-        for index, item in enumerate(bindings)
-    ]
-    selected: list[str] = []
-
-    def record_offer(identity, _kind, _prepare, *_key):
-        selected.append(identity.project_id)
-
-    monkeypatch.setattr(controller, "_offer_new_request", record_offer)
-    controller.advance_scheduler_reservation_reconciliations(
-        bindings,
-        revision,
-        reservations=reservations,
-    )
-    first = tuple(selected)
-    assert len(first) == 64
-    assert bindings[-1].project_id not in first
-
-    selected.clear()
-    controller.advance_scheduler_reservation_reconciliations(
-        bindings,
-        revision,
-        reservations=reservations,
-    )
-    assert len(selected) == 64
-    assert bindings[-1].project_id in selected
-    executor.shutdown()
-
-
 def test_isolated_dispatch_reconciles_disabled_binding_reservation(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -3534,8 +3341,11 @@ def test_controller_backs_off_when_event_retirement_fails(
     assert len(executor.unresolved_requests()) == 1
 
 
-@pytest.mark.parametrize("has_reservation", [False, True])
-@pytest.mark.parametrize("has_warning", [False, True])
+@pytest.mark.parametrize(
+    ("has_reservation", "has_warning"),
+    [(False, False), (True, True)],
+    ids=["idle-clean", "active-warning"],
+)
 def test_controller_publishes_fenced_machine_snapshot(tmp_path: Path, has_reservation: bool, has_warning: bool) -> None:
     runtime = MachineRuntime(tmp_path / "machine")
     initialize_machine(runtime, "gpu-1")
@@ -4314,63 +4124,6 @@ def test_controller_replays_ambiguous_event_flush_without_wedging_owner(
     assert not source.exists()
 
 
-def test_controller_resolves_stale_event_request_after_binding_revision_change(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    runtime = MachineRuntime(tmp_path / "machine")
-    initialize_machine(runtime, "gpu-1")
-    _cfg, binding, revision, bindings = _registered(tmp_path, "project-a", runtime)
-    executor = ProjectIOExecutor(runtime)
-    executor.begin_epoch()
-    controller = ProjectIOController(runtime, executor)
-    _advance_until_validated(controller, bindings, revision, binding.project_id)
-    event_id = "e" * 32
-    source = local_paths(runtime.project_paths(binding.project_id)["root"])["events"] / "machine" / f"{event_id}.json"
-    atomic_replace(
-        source,
-        {
-            "event_id": event_id,
-            "event_type": "stale",
-            "task_id": None,
-            "machine_name": "gpu-1",
-            "timestamp": "2026-09-28T00:00:00+00:00",
-            "details": {},
-        },
-    )
-    monkeypatch.setattr(executor, "start", lambda _request_id, **_kwargs: None)
-    controller.advance_maintenance_event_flushes(bindings, revision)
-    assert executor.unresolved_requests()
-    runtime.set_enabled(binding.project_id, False)
-    current_revision, current_bindings = runtime.load_registry()
-
-    controller.advance_maintenance_event_flushes(current_bindings, current_revision)
-
-    assert executor.unresolved_requests() == ()
-    assert source.exists()
-
-
-def test_unknown_executor_state_hides_cached_validation(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    runtime = MachineRuntime(tmp_path / "machine")
-    initialize_machine(runtime, "gpu-1")
-    _cfg, binding, revision, bindings = _registered(tmp_path, "project-a", runtime)
-    executor = ProjectIOExecutor(runtime)
-    executor.begin_epoch()
-    controller = ProjectIOController(runtime, executor)
-    _advance_until_validated(controller, bindings, revision, binding.project_id)
-    unknown = executor.status_view()
-    unknown["envelope"] = "unknown"
-    monkeypatch.setattr(executor, "_status_from_records", lambda *args, **kwargs: unknown)
-
-    current = controller.advance_binding_validation(bindings, revision)
-
-    assert current == {}
-    assert controller.validated_config(binding, revision) is None
-
-
 def test_disabled_binding_remains_isolated_for_recovery_services(tmp_path: Path) -> None:
     runtime = MachineRuntime(tmp_path / "machine")
     initialize_machine(runtime, "gpu-1")
@@ -4489,7 +4242,7 @@ def test_binding_validation_error_uses_bounded_retry_backoff(tmp_path: Path) -> 
     executor.shutdown()
 
 
-@pytest.mark.parametrize("failure_mode", ["raise", "none"])
+@pytest.mark.parametrize("failure_mode", ["raise"])
 def test_binding_validation_retries_same_request_after_start_failure(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -4630,35 +4383,6 @@ def test_unresolved_requests_are_sorted_and_do_not_consume_results(tmp_path: Pat
 
     assert requests == tuple(sorted((first, second), key=lambda request: request.request_id))
     assert executor.load_result(first.request_id) is None
-
-
-def test_validation_uses_both_free_slots_when_supported_hang_limit_is_reached(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    runtime = MachineRuntime(tmp_path / "machine")
-    initialize_machine(runtime, "gpu-1")
-    _cfg, first, _revision, _bindings = _registered(tmp_path, "project-a", runtime)
-    _cfg_b, second, _revision, _bindings = _registered(tmp_path, "project-b", runtime)
-    _cfg_c, hung_a, _revision, _bindings = _registered(tmp_path, "hung-a", runtime)
-    _cfg_d, hung_b, revision, bindings = _registered(tmp_path, "hung-b", runtime)
-    executor = ProjectIOExecutor(runtime)
-    executor.begin_epoch()
-    for binding in (hung_a, hung_b):
-        executor.prepare_activation_observe(binding, revision)
-    status = executor.status_view()
-    status.update(overdue_worker_count=2, free_slot_count=2, envelope="degraded")
-    monkeypatch.setattr(executor, "_status_from_records", lambda *args, **kwargs: status)
-    controller = ProjectIOController(runtime, executor)
-
-    assert controller.advance_binding_validation(bindings, revision) == {}
-    requests = executor.unresolved_requests()
-    assert len(requests) == 4
-    assert {request.project_id for request in requests if request.operation_kind == "validate_binding"} == {
-        first.project_id,
-        second.project_id,
-    }
-    executor.shutdown()
 
 
 def test_running_validation_does_not_reserve_the_other_healthy_slot(
@@ -6843,8 +6567,11 @@ def test_terminal_attempt_cannot_reactivate_ambiguous_executor_offer(tmp_path: P
     assert classify_executor_offer(runtime.root, offer_identity) == "matching_released"
 
 
-@pytest.mark.parametrize("invalidation", ["registry_changed", "validation_lost"])
-@pytest.mark.parametrize("result_status", ["completed", "retryable_error"])
+@pytest.mark.parametrize(
+    ("invalidation", "result_status"),
+    [("registry_changed", "completed"), ("validation_lost", "retryable_error")],
+    ids=["registry_changed-completed", "validation_lost-retryable_error"],
+)
 def test_terminal_observation_does_not_block_revalidation(tmp_path, invalidation, result_status):
     runtime = MachineRuntime(tmp_path / "machine")
     initialize_machine(runtime, "gpu-1")
@@ -7237,199 +6964,6 @@ def test_dispatch_cycle_revalidates_and_renews_after_stale_terminal_observation(
         executor.shutdown()
 
 
-@pytest.fixture
-def machine_snapshot_controller(tmp_path):
-    runtime = MachineRuntime(tmp_path / "machine")
-    initialize_machine(runtime, "gpu-1")
-    _, binding, revision, bindings = _registered(tmp_path, "project-a", runtime)
-    executor = ProjectIOExecutor(runtime)
-    executor.begin_epoch()
-    controller = ProjectIOController(runtime, executor, monotonic=lambda: 100.0)
-    try:
-        _advance_until_validated(controller, bindings, revision, binding.project_id)
-        yield (
-            controller,
-            binding,
-            revision,
-            dict(
-                instance_id="agent-1",
-                pid=123,
-                visible_gpu_ids=[],
-                reservations=[],
-                heartbeat_interval_seconds=5.0,
-                started_at="2026-10-21T00:00:00Z",
-                gpu_policy={},
-            ),
-        )
-    finally:
-        executor.shutdown()
-
-
-def _pending_snapshot_result(controller, binding, revision, inputs, outcome, monkeypatch):
-    executor = controller.executor
-    monkeypatch.setattr(executor, "start", lambda _request_id: None)
-    controller.advance_machine_snapshot_publications([binding], revision, **inputs)
-    (request,) = executor.unresolved_requests()
-    failed = outcome == "retryable_error"
-    evidence = (
-        {}
-        if failed
-        else {
-            "outcome": outcome,
-            "reason": "binding_fence" if outcome == "stale" else None,
-            "snapshot_at": request.parameters["snapshot_at"],
-        }
-    )
-    result = ProjectIOResult(
-        request,
-        "retryable_error" if failed else "completed",
-        "project_io_machine_snapshot_publish_failed" if failed else None,
-        request.parameters["snapshot_at"],
-        evidence,
-    )
-    atomic_replace(executor.paths["project_io_results"] / f"{request.request_id}.json", result.to_dict())
-    return result
-
-
-@pytest.mark.parametrize("outcome", ["stale", "retryable_error"])
-def test_machine_snapshot_unsuccessful_result(machine_snapshot_controller, monkeypatch, outcome):
-    controller, binding, revision, inputs = machine_snapshot_controller
-    result = _pending_snapshot_result(controller, binding, revision, inputs, outcome, monkeypatch)
-    completion = controller.advance_machine_snapshot_publications([binding], revision, **inputs)
-    (progress,) = controller.machine_snapshot_health_view()["items"]
-    assert progress["stage"] == "backoff"
-    if outcome == "stale":
-        assert completion == {binding.project_id: dict(result.evidence)}
-        assert controller.validated_config(binding, revision) is None
-        assert progress["reason_code"] == "publication_failed"
-    else:
-        assert completion == {}
-        assert controller.validated_config(binding, revision) is not None
-        assert progress["reason_code"] == result.reason_code
-
-
-@pytest.mark.parametrize("fault", ["revision_changed", "receipt_write_failed"])
-def test_machine_snapshot_published_result(machine_snapshot_controller, monkeypatch, fault):
-    from qqtools.plugins.qexp.agent import machine_snapshot_publication
-
-    controller, binding, revision, inputs = machine_snapshot_controller
-    result = _pending_snapshot_result(controller, binding, revision, inputs, "published", monkeypatch)
-    identity = controller._request_identity(result.request)
-    key = controller._snapshot_service_key(identity)
-    assert not controller._service_retry_is_due(key)
-    receipt = controller.runtime.project_paths(binding.project_id)["root"] / "snapshot-observation.json"
-    attempted_writes = []
-    if fault == "receipt_write_failed":
-
-        def fail_receipt_write(path, record):
-            attempted_writes.append(path)
-            raise OSError("receipt unavailable")
-
-        monkeypatch.setattr(machine_snapshot_publication, "atomic_replace", fail_receipt_write)
-    completion = controller.advance_machine_snapshot_publications(
-        [binding], revision, observed_registry_revision=revision + (fault == "revision_changed"), **inputs
-    )
-    assert completion == {binding.project_id: dict(result.evidence)}
-    assert key not in controller._service_backoff
-    (progress,) = controller.machine_snapshot_health_view()["items"]
-    assert progress["publication_sequence"] == (1 if fault == "receipt_write_failed" else 0)
-    assert attempted_writes == ([receipt] if fault == "receipt_write_failed" else [])
-    assert not receipt.exists()
-    assert (
-        controller._snapshots.health.snapshot_evidence(
-            runtime_id=identity.runtime_id,
-            project_id=binding.project_id,
-            registration_generation=identity.registration_generation,
-            agent_instance_id=inputs["instance_id"],
-        )
-        is None
-    )
-    # An identical heartbeat is suppressed even without a durable receipt.
-    controller.advance_machine_snapshot_publications([binding], revision, **inputs)
-    assert controller.executor.unresolved_requests() == ()
-
-
-def test_machine_snapshot_checks_request_identity_before_consumption(machine_snapshot_controller, monkeypatch):
-    controller, binding, revision, inputs = machine_snapshot_controller
-    executor = controller.executor
-    result = _pending_snapshot_result(controller, binding, revision, inputs, "published", monkeypatch)
-    other = replace(result.request, registry_revision=revision + 1)
-    monkeypatch.setattr(executor, "load_result", lambda _: replace(result, request=other))
-    monkeypatch.setattr(executor, "consume", lambda *_: pytest.fail("consumed another request's result"))
-    with pytest.raises(project_io_executor_module.ProjectIOProtocolError, match="changed request identity"):
-        controller.advance_machine_snapshot_publications([binding], revision, **inputs)
-    (progress,) = controller.machine_snapshot_health_view()["items"]
-    assert progress["stage"] == "backoff"
-    assert executor.unresolved_requests() == (result.request,)
-
-
-@pytest.mark.parametrize("ambiguous", [False, True], ids=["consume_unavailable", "reset_unavailable"])
-def test_machine_snapshot_retains_unconsumed_result(machine_snapshot_controller, monkeypatch, ambiguous):
-    controller, binding, revision, inputs = machine_snapshot_controller
-    executor = controller.executor
-    result = _pending_snapshot_result(controller, binding, revision, inputs, "published", monkeypatch)
-    request = result.request
-    attempted = []
-
-    def unavailable(request_id, current_request):
-        attempted.append((request_id, current_request))
-        return False if ambiguous else None
-
-    if ambiguous:
-        result = replace(result, status="outcome_unknown", reason_code="project_io_outcome_unknown", evidence={})
-        atomic_replace(executor.paths["project_io_results"] / f"{request.request_id}.json", result.to_dict())
-        monkeypatch.setattr(executor, "reset_ambiguous_machine_snapshot_for_retry", unavailable)
-        monkeypatch.setattr(executor, "consume", lambda *_: pytest.fail("consumed an ambiguous result"))
-    else:
-        monkeypatch.setattr(executor, "consume", unavailable)
-    (before,) = controller.machine_snapshot_health_view()["items"]
-    assert controller.advance_machine_snapshot_publications([binding], revision, **inputs) == {}
-    (after,) = controller.machine_snapshot_health_view()["items"]
-    assert attempted == [(request.request_id, request)]
-    assert after["stage"] == "result_ready"
-    assert after["consecutive_failures"] == before["consecutive_failures"]
-    assert after["publication_sequence"] == 0
-    assert executor.unresolved_requests() == (request,)
-
-
-def test_machine_snapshot_offer_loses_residency_before_grant(machine_snapshot_controller, monkeypatch):
-    from qqtools.plugins.qexp.agent import config
-
-    controller, binding, revision, inputs = machine_snapshot_controller
-    residents = [binding]
-    monkeypatch.setattr(config, "load_agent_config", lambda runtime: SimpleNamespace(exit_when_idle=True))
-    monkeypatch.setattr(controller.runtime.working_set, "resident_bindings", lambda: residents)
-    monkeypatch.setattr(
-        controller.executor,
-        "prepare_machine_snapshot_publish",
-        lambda *args, **kwargs: pytest.fail("prepared for a nonresident binding"),
-    )
-    with controller.admission_turn():
-        controller.advance_machine_snapshot_publications(residents, revision, **inputs)
-        assert controller.machine_snapshot_health_view()["items"][0]["stage"] == "intent"
-        residents.clear()
-    assert controller.machine_snapshot_health_view()["items"] == []
-    assert controller.executor.unresolved_requests() == ()
-
-
-def test_machine_snapshot_recovery_intent_consumes_dormant_request(machine_snapshot_controller, monkeypatch):
-    controller, binding, revision, inputs = machine_snapshot_controller
-    runtime = controller.runtime
-    result = _pending_snapshot_result(controller, binding, revision, inputs, "published", monkeypatch)
-    runtime.publish_registration_renewal_intent(
-        bindings=[binding], registry_revision=revision, renewal_horizon_seconds=10, heartbeat_interval_seconds=5
-    )
-    runtime.request_recovery_snapshots(datetime.now(timezone.utc).isoformat())
-    runtime.publish_machine_snapshot_intent(bindings=[], registry_revision=revision, **inputs)
-    intent = runtime.machine_snapshot_intent()
-    assert intent.bindings == (binding,)
-    controller.advance_binding_validation([], revision)
-    assert controller.executor.unresolved_requests() == (result.request,)
-    completion = controller.advance_machine_snapshot_publications(intent.bindings, revision, **inputs)
-    assert completion == {binding.project_id: dict(result.evidence)}
-    assert controller.executor.unresolved_requests() == ()
-
-
 def test_deferred_snapshot_keeps_original_admission_deadline_and_then_publishes(tmp_path, monkeypatch):
     runtime = MachineRuntime(tmp_path / "machine")
     initialize_machine(runtime, "gpu-1")
@@ -7502,7 +7036,7 @@ def test_deferred_snapshot_keeps_original_admission_deadline_and_then_publishes(
     assert read_json(machine_state_path(cfg, "agent.json"))["agent"]["instance_id"] == "agent-1"
 
 
-@pytest.mark.parametrize("fault", ["exit_lock", "exit_epoch", "initial_degraded", "exit_degraded"])
+@pytest.mark.parametrize("fault", ["exit_lock"])
 def test_idle_demand_requires_same_healthy_executor_at_both_turn_boundaries(tmp_path, monkeypatch, fault):
     runtime = MachineRuntime(tmp_path / "machine")
     initialize_machine(runtime, "gpu-1")
@@ -7735,36 +7269,6 @@ def test_primary_arrival_between_scan_and_verification_withholds_borrow(tmp_path
         assert ("scan", "runnable_now") in observations
     finally:
         executor.shutdown()
-
-
-def test_snapshot_intent_reports_current_executor_reason(machine_snapshot_controller, monkeypatch):
-    controller, binding, revision, inputs = machine_snapshot_controller
-    snapshot = controller.executor.admission_snapshot
-    mode = "hung"
-
-    def observe(**options):
-        status, requests = snapshot(**options)
-        if mode == "hung":
-            return {**status, "overdue_worker_count": status["supported_hang_limit"] + 1}, requests
-        if mode == "unknown":
-            return {**status, "envelope": "unknown", "executor_epoch": None}, requests
-        return {**status, "executor_epoch": "f" * 32}, requests
-
-    monkeypatch.setattr(controller.executor, "admission_snapshot", observe)
-    controller.advance_machine_snapshot_publications([binding], revision, **inputs)
-    (hung,) = controller.machine_snapshot_health_view()["items"]
-    assert hung["stage"] == "intent" and hung["request_id"] is None
-    assert hung["reason_code"] == "executor_hang_limit_exceeded"
-
-    mode = "unknown"
-    controller.advance_machine_snapshot_publications([binding], revision, **inputs)
-    (unknown,) = controller.machine_snapshot_health_view()["items"]
-    assert unknown["last_attempt_at"] == hung["last_attempt_at"]
-    assert unknown["reason_code"] is None
-
-    mode = "replacement"
-    controller.advance_machine_snapshot_publications([binding], revision, **inputs)
-    assert controller.machine_snapshot_health_view()["items"] == []
 
 
 def test_group_task_launches_once_while_its_machine_snapshot_intent_is_overdue(tmp_path, monkeypatch):

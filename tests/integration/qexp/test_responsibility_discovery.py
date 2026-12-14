@@ -725,8 +725,11 @@ def test_missing_task_cleanup_requires_completed_matching_tombstone(tmp_path, mo
         supervisor.close()
 
 
-@pytest.mark.parametrize("has_bounded_supervision", [False, True])
-@pytest.mark.parametrize("has_local_task_identity", [False, True])
+@pytest.mark.parametrize(
+    ("has_bounded_supervision", "has_local_task_identity"),
+    [(False, False), (True, True)],
+    ids=["unbounded-no_local_id", "bounded-with_local_id"],
+)
 def test_deleted_task_cleanup_handles_late_opaque_identity_without_inventing_number(
     tmp_path, monkeypatch, has_local_task_identity, has_bounded_supervision
 ):

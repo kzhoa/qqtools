@@ -159,8 +159,11 @@ def test_pause_before_first_journal_save_is_retained_and_stops_the_winner(tmp_pa
     assert not (cfg.shared_root / "operations/upgrades/test-count.json").exists()
 
 
-@pytest.mark.parametrize("entry_point", ["discover", "advance"])
-@pytest.mark.parametrize("hold_lock", [False, True])
+@pytest.mark.parametrize(
+    ("entry_point", "hold_lock"),
+    [("discover", False), ("advance", True)],
+    ids=["discover-unlocked", "advance-locked"],
+)
 def test_first_discovery_rechecks_state_without_overwriting_a_concurrent_winner(
     tmp_path, monkeypatch, entry_point, hold_lock
 ):

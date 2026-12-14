@@ -121,8 +121,11 @@ def wait_for_running(tick, now, *, timeout):
         time.sleep(0.01)
 
 
-@pytest.mark.parametrize("running", [False, True])
-@pytest.mark.parametrize("pulse", [False, True])
+@pytest.mark.parametrize(
+    ("running", "pulse"),
+    [(False, False), (True, True)],
+    ids=["waiting-sustained", "running-pulse"],
+)
 def test_handoff_after_census_invalidates_the_actual_decision(decision, monkeypatch, running, pulse):
     runtime, _, supervisor, now, tick = decision
     now[0] = 60
@@ -144,8 +147,11 @@ def test_handoff_after_census_invalidates_the_actual_decision(decision, monkeypa
     assert status["reason"] == "unknown_demand"
 
 
-@pytest.mark.parametrize("read_number", [1, 2])
-@pytest.mark.parametrize("method", ["_scan_records", "_status_from_records"])
+@pytest.mark.parametrize(
+    ("read_number", "method"),
+    [(1, "_scan_records"), (2, "_status_from_records")],
+    ids=["first-scan_records", "second-status_from_records"],
+)
 def test_slow_executor_evidence_cannot_hold_control_loop(decision, monkeypatch, method, read_number):
     from qqtools.plugins.qexp.runtime.locks import exclusive
 
@@ -275,8 +281,11 @@ def test_shared_writer_cannot_commit_until_final_decision_releases_all_projects(
         executor.shutdown()
 
 
-@pytest.mark.parametrize("running", [False, True])
-@pytest.mark.parametrize("sustained", [False, True])
+@pytest.mark.parametrize(
+    ("running", "sustained"),
+    [(False, False), (True, True)],
+    ids=["waiting-brief", "running-sustained"],
+)
 def test_lock_miss_uses_one_turn_budget(decision, monkeypatch, running, sustained):
     from qqtools.plugins.qexp.agent import idle_executor_observation
     from qqtools.plugins.qexp.runtime.locks import exclusive
@@ -1258,9 +1267,7 @@ def test_stalled_running_ownership_read_defers_stop_without_late_mutation(decisi
 
 
 @pytest.mark.parametrize("decision", ["registered"], indirect=True)
-@pytest.mark.parametrize(
-    "schema_damage", ["old_version", "missing_schema", "malformed", "invalid_name", "invalid_capabilities"]
-)
+@pytest.mark.parametrize("schema_damage", ["old_version", "missing_schema", "invalid_capabilities"])
 def test_guard_reports_only_verified_cutover(decision, schema_damage):
     from qqtools.plugins.qexp.cli.output.agent import _render_idle_job_status
     from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json

@@ -488,8 +488,7 @@ def test_submission_control_service_resumes_shared_proofs_in_fresh_workers(tmp_p
         executor.shutdown()
 
 
-@pytest.mark.parametrize("failure", ["worker_absence", "late_epoch"])
-def test_submission_control_service_preserves_possible_write_ambiguity(tmp_path: Path, failure: str) -> None:
+def test_submission_control_service_preserves_possible_write_ambiguity(tmp_path: Path) -> None:
     from qqtools.plugins.qexp.runtime.submission_control_continuation import submission_control_continuation
 
     runtime = MachineRuntime(tmp_path / "machine")
@@ -502,27 +501,13 @@ def test_submission_control_service_preserves_possible_write_ambiguity(tmp_path:
         request = executor.prepare_submission_control_service(binding, revision, continuation=cursor)
         process = ProjectIOProcess(request, 2_000_000_000, 1, request.prepared_at, "running")
         atomic_replace(executor.paths["project_io_processes"] / f"{request.request_id}.json", process.to_dict())
-        if failure == "late_epoch":
-            executor.fence_epoch()
-            assert project_io_worker_module._publish_result(
-                executor.root,
-                executor.paths,
-                request,
-                process,
-                "completed",
-                None,
-                {"state": "waiting", "quiescent": True, "reason_code": "idle", "continuation": cursor},
-                shared_write_possible=True,
-            )
-        else:
-            executor.poll()
+        executor.poll()
         result = executor.load_result(request.request_id)
         assert result is not None and result.status == "outcome_unknown"
         assert executor.consume(request.request_id, request) is None
-        if failure == "worker_absence":
-            assert executor.reset_ambiguous_submission_control_service_for_retry(request.request_id, request)
-            assert executor.start(request.request_id) is not None
-            assert _wait_for_consumed(executor, request).status == "completed"
+        assert executor.reset_ambiguous_submission_control_service_for_retry(request.request_id, request)
+        assert executor.start(request.request_id) is not None
+        assert _wait_for_consumed(executor, request).status == "completed"
     finally:
         executor.shutdown()
 
@@ -552,41 +537,6 @@ def test_upgrade_service_requires_current_schema_in_fresh_worker(tmp_path: Path)
         executor.shutdown()
 
 
-def test_upgrade_late_publication_after_epoch_fence_retains_write_ambiguity(tmp_path: Path) -> None:
-    runtime = MachineRuntime(tmp_path / "machine")
-    initialize_machine(runtime, "gpu-1")
-    _cfg, binding, revision = _registered(tmp_path, "project-a", runtime)
-    executor = ProjectIOExecutor(runtime)
-    executor.begin_epoch()
-    try:
-        request = executor.prepare_upgrade_service(binding, revision)
-        process = ProjectIOProcess(request, 2_000_000_000, 1, request.prepared_at, "running")
-        atomic_replace(executor.paths["project_io_processes"] / f"{request.request_id}.json", process.to_dict())
-        executor.fence_epoch()
-        assert project_io_worker_module._publish_result(
-            executor.root,
-            executor.paths,
-            request,
-            process,
-            "completed",
-            None,
-            {
-                "state": "completed",
-                "pending": False,
-                "can_run": False,
-                "admission_blocked": False,
-                "idle_blocking": False,
-                "next_probe_at": None,
-            },
-            shared_write_possible=True,
-        )
-        result = executor.load_result(request.request_id)
-        assert result is not None and result.status == "outcome_unknown"
-        assert executor.consume(request.request_id, request) is None
-    finally:
-        executor.shutdown()
-
-
 def test_upgrade_worker_absence_preserves_ambiguous_journal_recovery(tmp_path: Path) -> None:
     runtime = MachineRuntime(tmp_path / "machine")
     initialize_machine(runtime, "gpu-1")
@@ -609,8 +559,11 @@ def test_upgrade_worker_absence_preserves_ambiguous_journal_recovery(tmp_path: P
 
 
 @pytest.mark.parametrize("prepare_name", ["prepare_scheduler_ready_index_build"])
-@pytest.mark.parametrize("cross_write_boundary", [False, True])
-@pytest.mark.parametrize("late_epoch_fence", [False, True])
+@pytest.mark.parametrize(
+    ("cross_write_boundary", "late_epoch_fence"),
+    [(False, False), (False, True), (True, True)],
+    ids=["before_write-error", "before_write-fenced", "after_write-fenced"],
+)
 def test_scheduler_worker_error_preserves_write_boundary(
     tmp_path, monkeypatch, prepare_name, cross_write_boundary, late_epoch_fence
 ):
@@ -1235,39 +1188,6 @@ def test_registration_renew_stale_registry_does_not_write_shared_registration(tm
     assert registration_path.read_bytes() == before
 
 
-def test_missing_registration_renew_worker_result_is_outcome_unknown(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    runtime = MachineRuntime(tmp_path / "machine")
-    initialize_machine(runtime, "gpu-1")
-    _cfg, binding, revision = _registered(tmp_path, "project-a", runtime)
-    executor = ProjectIOExecutor(runtime)
-    executor.begin_epoch()
-    request = executor.prepare_registration_renew(binding, revision, renewal_horizon_seconds=120.0)
-    process = ProjectIOProcess(
-        request=request,
-        pid=999_999,
-        start_time_ticks=1,
-        started_at="2026-09-28T00:00:00+00:00",
-        state="running",
-    )
-    executor._write_record(
-        executor._record_path("processes", request.request_id),
-        process.to_dict(),
-        "project_io_process",
-    )
-    monkeypatch.setattr(project_io_executor_module, "inspect_process_identity", lambda *_args: "absent")
-
-    executor.poll()
-    result = executor.load_result(request.request_id)
-
-    assert result is not None
-    assert result.status == "outcome_unknown"
-    assert result.reason_code == "project_io_outcome_unknown"
-    assert result.evidence == {}
-
-
 def test_registration_renew_exception_after_write_boundary_is_outcome_unknown(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1703,55 +1623,6 @@ def test_activation_reobservation_refreshes_a_concurrently_advanced_compaction_f
     final_result = _wait_for_result(executor, final_ack.request_id)
     assert final_result.status == "completed"
     assert final_result.evidence["outcome"] == "acknowledged"
-
-
-@pytest.mark.parametrize("operation_kind", ["activation_consumer_register", "activation_consumer_ack"])
-def test_missing_activation_mutation_worker_result_is_outcome_unknown(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    operation_kind: str,
-) -> None:
-    runtime = MachineRuntime(tmp_path / "machine")
-    initialize_machine(runtime, "gpu-1")
-    cfg, binding, revision = _registered(tmp_path, "project-a", runtime)
-    checkpoint = publish_project_activation(cfg, "test")["project_activation"]
-    executor = ProjectIOExecutor(runtime)
-    executor.begin_epoch()
-    if operation_kind == "activation_consumer_register":
-        request = executor.prepare_activation_consumer_register(
-            binding,
-            revision,
-            process_fence="process-a",
-        )
-    else:
-        request = executor.prepare_activation_consumer_ack(
-            binding,
-            revision,
-            process_fence="process-a",
-            epoch=checkpoint["epoch"],
-            sequence=checkpoint["sequence"],
-        )
-    process = ProjectIOProcess(
-        request=request,
-        pid=999_999,
-        start_time_ticks=1,
-        started_at="2026-09-28T00:00:00+00:00",
-        state="running",
-    )
-    executor._write_record(
-        executor._record_path("processes", request.request_id),
-        process.to_dict(),
-        "project_io_process",
-    )
-    monkeypatch.setattr(project_io_executor_module, "inspect_process_identity", lambda *_args: "absent")
-
-    executor.poll()
-    result = executor.load_result(request.request_id)
-
-    assert result is not None
-    assert result.status == "outcome_unknown"
-    assert result.reason_code == "project_io_outcome_unknown"
-    assert result.evidence == {}
 
 
 def test_activation_mutation_exception_after_write_boundary_is_outcome_unknown(
@@ -3449,7 +3320,6 @@ def test_worker_start_measures_spawn_and_delayed_ticks_separately(tmp_path, monk
 def test_dependency_scan_advances_dispatch_and_keeps_incomplete_probes_open(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
-    from qqtools.plugins.qexp.agent.project_io.scheduling.stalls import ScanYield
     from qqtools.plugins.qexp.queue_providers.ranked_v1 import provider as ranked_provider_mod
     from qqtools.plugins.qexp.runtime.ready_v3 import rebuild_ready_v3
     from qqtools.plugins.qexp.runtime.tasks import save_task
@@ -3511,14 +3381,6 @@ def test_dependency_scan_advances_dispatch_and_keeps_incomplete_probes_open(tmp_
     assert first["reason"] == "slice_exhausted"
     assert first["continuation"]["dependency_task_id"] == child.task_id
     assert first["continuation"]["dependency_after_index"] == 1
-    sample = ScanYield("home", "dependency", 0, None, None, 0, 0, child.task_id, 1, 1, 600, 3)
-    encoded = ProjectIOResult(request, "completed", None, utc_now(), first, scan_yield=sample).to_dict()
-    decoded = ProjectIOResult.from_dict(encoded)
-    assert decoded.scan_yield == sample
-    assert decoded.scan_yield.elapsed_ms == sample.elapsed_ms
-    encoded["project_io_result"]["scan_yield"]["unknown"] = "field"
-    with pytest.raises(ValueError, match="unknown fields"):
-        ProjectIOResult.from_dict(encoded)
 
     resumed_request = replace(request, parameters={**request.parameters, "ranked_continuation": first["continuation"]})
     resumed = worker._scheduler_observe(resumed_request, runtime.root)

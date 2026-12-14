@@ -33,8 +33,11 @@ def _registered_pair(tmp_path):
     return runtime, bindings[0], bindings[1]
 
 
-@pytest.mark.parametrize("is_eligible", [True, False])
-@pytest.mark.parametrize("enable", [_enable_cli, enable_project], ids=["cli", "python_api"])
+@pytest.mark.parametrize(
+    ("is_eligible", "enable"),
+    [(True, _enable_cli), (True, enable_project), (False, _enable_cli)],
+    ids=["eligible-cli", "eligible-python_api", "expired-cli"],
+)
 def test_enable_checks_shared_registration_outside_all_machine_guards(tmp_path, monkeypatch, is_eligible, enable):
     runtime, subject, _peer = _registered_pair(tmp_path)
     held = set()
@@ -85,8 +88,11 @@ def test_enable_checks_shared_registration_outside_all_machine_guards(tmp_path, 
     assert calls == [subject]
 
 
-@pytest.mark.parametrize("enable", [_enable_cli, enable_project], ids=["cli", "python_api"])
-@pytest.mark.parametrize("is_eligible", [True, False])
+@pytest.mark.parametrize(
+    ("enable", "is_eligible"),
+    [(_enable_cli, True), (enable_project, False)],
+    ids=["cli-eligible", "python_api-expired"],
+)
 def test_blocked_enable_does_not_lock_peer_and_cannot_overwrite_new_registry(
     tmp_path, monkeypatch, enable, is_eligible
 ):
@@ -145,8 +151,11 @@ def test_blocked_enable_does_not_lock_peer_and_cannot_overwrite_new_registry(
     assert set_project_enablement(runtime, subject.project_id, True)["status"] == "committed"
 
 
-@pytest.mark.parametrize("enable", [_enable_cli, enable_project], ids=["cli", "python_api"])
-@pytest.mark.parametrize("is_eligible", [True, False])
+@pytest.mark.parametrize(
+    ("enable", "is_eligible"),
+    [(_enable_cli, False), (enable_project, True)],
+    ids=["cli-expired", "python_api-eligible"],
+)
 def test_enable_rejects_removed_binding_before_interpreting_shared_result(tmp_path, monkeypatch, enable, is_eligible):
     runtime, subject, peer = _registered_pair(tmp_path)
 

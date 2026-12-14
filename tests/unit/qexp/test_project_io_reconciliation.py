@@ -320,6 +320,27 @@ def test_process_reconciliation_exited_branches() -> None:
         decide_process_reconciliation(ReconciliationFacts(process_identity_state=None))
 
 
+@pytest.mark.parametrize(
+    "operation_kind",
+    ["registration_renew", "activation_consumer_register", "activation_consumer_ack"],
+)
+def test_process_reconciliation_mutating_worker_absence_synthesizes_outcome_unknown(
+    operation_kind: str,
+) -> None:
+    decision = decide_process_reconciliation(
+        ReconciliationFacts(
+            operation_kind=operation_kind,
+            process_identity_state="absent",
+            process_state="running",
+            has_result=False,
+        )
+    )
+    assert decision.action is ReconciliationAction.RETIRE_EXITED
+    assert decision.synthesized_result_status == "outcome_unknown"
+    assert decision.synthesized_reason_code == "project_io_outcome_unknown"
+    assert decision.invalidation_reason == "worker_exited_without_result"
+
+
 def test_archive_reconciliation_retain_replay_and_stale_branches() -> None:
     current_epoch = decide_archive_reconciliation(
         ReconciliationFacts(

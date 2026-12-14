@@ -68,9 +68,21 @@ def _writer_command(executor, target, source, stage, marker):
     ]
 
 
-@pytest.mark.parametrize("lane", ["requests", "processes", "results", "resolved"])
-@pytest.mark.parametrize("stage", ["temp_write", "replace"])
-@pytest.mark.parametrize("should_restart", [False, True], ids=["poll", "restart"])
+@pytest.mark.parametrize(
+    ("lane", "stage", "should_restart"),
+    [
+        ("requests", "temp_write", False),
+        ("processes", "replace", False),
+        ("results", "temp_write", True),
+        ("resolved", "replace", True),
+    ],
+    ids=[
+        "requests-temp_write-poll",
+        "processes-replace-poll",
+        "results-temp_write-restart",
+        "resolved-replace-restart",
+    ],
+)
 def test_sigkill_before_atomic_replace_recovers_executor(executor_case, lane, stage, should_restart):
     runtime, executor, binding, revision = executor_case
     request = executor.prepare_validate_binding(binding, revision)

@@ -2123,8 +2123,11 @@ lifecycle.run_machine_agent_loop(sys.argv[1], loop_interval=0.1, available_gpus=
         _cleanup(runtime, process)
 
 
-@pytest.mark.parametrize("cold", [False, True], ids=["running", "cold"])
-@pytest.mark.parametrize("fault", ["v1", "inventory", "registry"])
+@pytest.mark.parametrize(
+    ("cold", "fault"),
+    [(False, "v1"), (True, "inventory"), (False, "registry"), (True, "registry")],
+    ids=["running-v1", "cold-inventory", "running-registry", "cold-registry"],
+)
 def test_roster_failure_during_dispatch(tmp_path: Path, cold: bool, fault: str):
     cfg, runtime, first, marker, process = _start_case(tmp_path, should_wait=True)
     path = runtime.paths["registry" if fault == "registry" else "inventory"]

@@ -290,8 +290,11 @@ def test_orphan_recovery_updates_manifest_after_local_capacity_release(
         child.wait(timeout=5)
 
 
-@pytest.mark.parametrize("is_cpu", [False, True])
-@pytest.mark.parametrize("should_restart", [False, True])
+@pytest.mark.parametrize(
+    ("is_cpu", "should_restart"),
+    [(False, False), (True, True)],
+    ids=["gpu-live", "cpu-restart"],
+)
 def test_orphan_recovery_applies_committed_identity_after_process_exits(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, is_cpu: bool, should_restart: bool
 ) -> None:

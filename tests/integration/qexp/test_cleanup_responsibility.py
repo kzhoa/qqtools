@@ -502,8 +502,11 @@ def test_missing_attempt_truth_does_not_allow_deleting_a_live_writer(tmp_path, h
     assert task_path(cfg.shared_root, task.task_id).exists()
 
 
-@pytest.mark.parametrize("is_canonical", [False, True])
-@pytest.mark.parametrize("has_task_truth", [False, True])
+@pytest.mark.parametrize(
+    ("is_canonical", "has_task_truth"),
+    [(False, False), (True, True)],
+    ids=["noncanonical-missing_task", "canonical-with_task"],
+)
 def test_unmatched_cleanup_persists_operation_proof_before_deletion(
     tmp_path, monkeypatch, is_canonical, has_task_truth
 ):

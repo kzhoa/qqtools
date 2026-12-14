@@ -419,3 +419,216 @@ def test_authority_ops_has_zero_imports_from_supervision_terminal_convergence() 
             ):
                 violations.append(f"line {node.lineno}: from {'.' * node.level}{module}")
     assert violations == []
+
+
+@pytest.mark.parametrize(
+    ("mode", "exit_code", "cancel_requested", "expected_phase", "expected_reason", "expected_termination"),
+    [
+        ("active", 0, False, "succeeded", "completed", None),
+        ("active", 17, False, "failed", "nonzero_exit", None),
+        ("active", 0, True, "succeeded", "completed", "already_exited"),
+        ("active", -15, True, "cancelled", "termination_process_already_exited", "already_exited"),
+        ("active", 17, True, "cancelled", "termination_process_already_exited", "already_exited"),
+        ("detached_orphan", 0, False, "succeeded", "completed", None),
+        ("detached_orphan", -15, False, "failed", "nonzero_exit", None),
+        ("detached_orphan", 0, True, "cancelled", "termination_process_already_exited", "already_exited"),
+        ("detached_orphan", -15, True, "cancelled", "termination_process_already_exited", "already_exited"),
+    ],
+)
+def test_terminal_transition_target_and_publication_proof_matrix(
+    mode: str,
+    exit_code: int,
+    cancel_requested: bool,
+    expected_phase: str,
+    expected_reason: str,
+    expected_termination: str | None,
+) -> None:
+    parameters = _parameters(mode)
+    target = terminal_transition_target(mode=mode, exit_code=exit_code, cancel_requested=cancel_requested)
+    assert target == (expected_phase, expected_reason, expected_termination)
+
+    transition = build_terminal_transition(
+        parameters=parameters,
+        machine_name="gpu-1",
+        exit_code=exit_code,
+        source_revisions=_revisions(),
+        cancel_requested=cancel_requested,
+    )
+    assert transition is not None
+    assert transition["phase"] == expected_phase
+    assert transition["reason"] == expected_reason
+    assert transition["exit_code"] == exit_code
+    assert transition["termination_result"] == expected_termination
+
+    evidence = {
+        "outcome": "committed",
+        "machine_name": "gpu-1",
+        **parameters,
+        "authority_granted": False,
+        "local_effects": [],
+        "phase": expected_phase,
+        "transition_reason": expected_reason,
+        "exit_code": exit_code,
+        "termination_result": expected_termination,
+        "transition_digest": transition["transition_digest"],
+        "source_revisions": _revisions(),
+        "committed_revisions": _revisions(),
+        "reservation_machine_name": "gpu-1",
+        "lifecycle_event": {
+            "task_id": parameters["task_id"],
+            "attempt_id": parameters["attempt_id"],
+            "attempt_number": parameters["attempt_number"],
+            "phase": expected_phase,
+            "reason": expected_reason,
+            "exit_code": exit_code,
+            "task_revision": 3,
+        },
+    }
+    proof = build_terminal_publication_proof(
+        evidence=evidence,
+        parameters=parameters,
+        machine_name="gpu-1",
+        exit_code=exit_code,
+        transition=transition,
+    )
+    assert isinstance(proof, TerminalPublicationProof)
+    assert (proof.phase, proof.reason, proof.termination_result) == (
+        expected_phase,
+        expected_reason,
+        expected_termination,
+    )
+    assert terminal_proof_matches_candidate(
+        proof,
+        parameters=parameters,
+        machine_name="gpu-1",
+        exit_code=exit_code,
+    )
+
+
+@pytest.mark.parametrize("mode", ["active", "detached_orphan"])
+@pytest.mark.parametrize("task_phase", ["queued", "running"])
+def test_settled_terminal_observation_proof_retains_retry_and_successor_phases(
+    mode: str,
+    task_phase: str,
+) -> None:
+    parameters = _parameters(mode)
+    evidence = {
+        **_terminal_observation_evidence(parameters),
+        "outcome": "settled_terminal",
+        "task_phase": task_phase,
+        "attempt_phase": "failed",
+        "attempt_result_reason": "nonzero_exit",
+        "attempt_exit_code": 17,
+        "termination_result": None,
+    }
+    proof = build_terminal_observation_proof(
+        evidence=evidence,
+        parameters=parameters,
+        machine_name="gpu-1",
+        exit_code=17,
+    )
+    assert isinstance(proof, TerminalObservationProof)
+    assert proof.outcome == "settled_terminal"
+    assert proof.phase == "failed"
+    assert proof.exit_code == 17
+    assert terminal_proof_matches_candidate(
+        proof,
+        parameters=parameters,
+        machine_name="gpu-1",
+        exit_code=17,
+    )
+
+    missing_task_phase = {**evidence, "task_phase": None}
+    assert (
+        build_terminal_observation_proof(
+            evidence=missing_task_phase,
+            parameters=parameters,
+            machine_name="gpu-1",
+            exit_code=17,
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize("mismatch_kind", ["token", "reservation", "process"])
+def test_terminal_proof_rejects_identity_mismatches(mismatch_kind: str) -> None:
+    parameters = _parameters("active")
+    evidence = _terminal_observation_evidence(parameters)
+    valid_obs_proof = build_terminal_observation_proof(
+        evidence=evidence,
+        parameters=parameters,
+        machine_name="gpu-1",
+        exit_code=0,
+    )
+    assert valid_obs_proof is not None
+
+    transition = build_terminal_transition(
+        parameters=parameters,
+        machine_name="gpu-1",
+        exit_code=0,
+        source_revisions=_revisions(),
+        cancel_requested=False,
+    )
+    assert transition is not None
+    pub_evidence = {
+        "outcome": "committed",
+        "machine_name": "gpu-1",
+        **parameters,
+        "authority_granted": False,
+        "local_effects": [],
+        "phase": "succeeded",
+        "transition_reason": "completed",
+        "exit_code": 0,
+        "termination_result": None,
+        "transition_digest": transition["transition_digest"],
+        "source_revisions": _revisions(),
+        "committed_revisions": _revisions(),
+        "reservation_machine_name": "gpu-1",
+        "lifecycle_event": {
+            "task_id": parameters["task_id"],
+            "attempt_id": parameters["attempt_id"],
+            "attempt_number": parameters["attempt_number"],
+            "phase": "succeeded",
+            "reason": "completed",
+            "exit_code": 0,
+            "task_revision": 3,
+        },
+    }
+
+    mismatched = _parameters("active")
+    if mismatch_kind == "token":
+        mismatched["fencing_token"] = 999
+    elif mismatch_kind == "reservation":
+        mismatched["reservation_id"] = "other-reservation"
+    else:
+        mismatched["process_identity"] = {
+            **parameters["process_identity"],  # type: ignore[dict-item]
+            "wrapper_pid": 999,
+        }
+
+    assert not matches_terminal_observation_identity(evidence, mismatched, "gpu-1")
+    assert (
+        build_terminal_observation_proof(
+            evidence=evidence,
+            parameters=mismatched,
+            machine_name="gpu-1",
+            exit_code=0,
+        )
+        is None
+    )
+    assert (
+        build_terminal_publication_proof(
+            evidence=pub_evidence,
+            parameters=mismatched,
+            machine_name="gpu-1",
+            exit_code=0,
+            transition=transition,
+        )
+        is None
+    )
+    assert not terminal_proof_matches_candidate(
+        valid_obs_proof,
+        parameters=mismatched,
+        machine_name="gpu-1",
+        exit_code=0,
+    )

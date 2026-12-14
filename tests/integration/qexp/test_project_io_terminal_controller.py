@@ -201,8 +201,11 @@ def test_terminal_controller_observes_real_detached_orphan_identity(
         executor.shutdown()
 
 
-@pytest.mark.parametrize("disabled", [False, True], ids=["enabled", "disabled"])
-@pytest.mark.parametrize("missing_identity", [None, "wrapper", "group"])
+@pytest.mark.parametrize(
+    ("disabled", "missing_identity"),
+    [(False, None), (True, "wrapper"), (False, "group")],
+    ids=["enabled-full", "disabled-missing_wrapper", "enabled-missing_group"],
+)
 def test_terminal_controller_completes_observation_commit_and_publication(
     tmp_path: Path, disabled: bool, missing_identity: str | None
 ) -> None:

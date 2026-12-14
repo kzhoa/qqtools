@@ -61,8 +61,11 @@ def test_recovery_local_application_defers_instead_of_waiting_for_machine_guard(
         enrollment.stop()
 
 
-@pytest.mark.parametrize("should_restart", [False, True])
-@pytest.mark.parametrize("has_source_record", [False, True])
+@pytest.mark.parametrize(
+    ("should_restart", "has_source_record"),
+    [(False, False), (True, True)],
+    ids=["live-no_source", "restart-with_source"],
+)
 def test_production_enrollment_completes_source_capture_and_release_without_inline_shared_io(
     case, monkeypatch, should_restart, has_source_record
 ):

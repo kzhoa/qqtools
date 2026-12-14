@@ -830,8 +830,11 @@ def test_reconcile_finishes_recovery_when_manifest_write_was_interrupted(tmp_pat
     assert calls == []
 
 
-@pytest.mark.parametrize("boundary", ["task", "manifest"])
-@pytest.mark.parametrize("exit_code", [None, 0, 1])
+@pytest.mark.parametrize(
+    ("boundary", "exit_code"),
+    [("task", None), ("manifest", 0), ("task", 1)],
+    ids=["task-none", "manifest-0", "task-1"],
+)
 def test_authority_restart_finishes_interrupted_recovery(tmp_path: Path, monkeypatch, boundary, exit_code):
     from qqtools.plugins.qexp.runtime import attempt_recovery
 
@@ -1510,8 +1513,11 @@ def test_worker_remove_recovers_crash_before_draining_publication(tmp_path, monk
     assert load_task(cfg, task.task_id).state["projection"] == "queued"
 
 
-@pytest.mark.parametrize("should_drain_again", [False, True])
-@pytest.mark.parametrize("terminate_running", [False, True])
+@pytest.mark.parametrize(
+    ("should_drain_again", "terminate_running"),
+    [(False, False), (True, True)],
+    ids=["no_drain-keep", "drain_again-terminate"],
+)
 def test_worker_remove_does_not_follow_reactivated_worker(tmp_path, should_drain_again, terminate_running):
     from qqtools.plugins.qexp.runtime.paths import group_path
 

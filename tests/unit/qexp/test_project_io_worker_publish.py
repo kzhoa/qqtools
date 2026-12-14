@@ -210,6 +210,34 @@ def test_classify_publish_decision_downgrades_mutating_shared_write_to_outcome_u
     )
 
 
+@pytest.mark.parametrize("operation_kind", ["upgrade_service", "submission_control_service"])
+@pytest.mark.parametrize(
+    "epoch_overrides",
+    [
+        {"epoch_active": False},
+        {"epoch_executor_epoch": "epoch-2"},
+    ],
+)
+def test_classify_publish_decision_mutating_services_epoch_fenced_with_shared_write_possible(
+    operation_kind: str,
+    epoch_overrides: dict[str, object],
+) -> None:
+    decision = classify_publish_decision(
+        _make_facts(
+            request_operation_kind=operation_kind,
+            shared_write_possible=True,
+            spec_mutating=True,
+            **epoch_overrides,
+        )
+    )
+    assert decision == PublishDecision(
+        action="write",
+        status="outcome_unknown",
+        reason_code="project_io_outcome_unknown",
+        clear_evidence=True,
+    )
+
+
 def test_classify_publish_decision_reconcile_completed_claim_fences_before_cursor_commit() -> None:
     fenced = classify_publish_decision(
         _make_facts(

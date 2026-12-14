@@ -24,6 +24,7 @@ from qqtools.plugins.qexp.agent.project_io.protocol.records import (
     ProjectIORequest,
     ProjectIOResult,
 )
+from qqtools.plugins.qexp.agent.project_io.scheduling.stalls import ScanYield
 from qqtools.plugins.qexp.runtime.queue_contracts import (
     BudgetExhausted,
     Candidate,
@@ -466,3 +467,24 @@ def test_grouped_candidate_with_none_gpu_limit_preserves_wire_key_and_roundtrips
     assert "gpu_limit_gpus" in wire_ev["candidate"]
     assert wire_ev["candidate"]["gpu_limit_gpus"] is None
     assert wire_to_selection_result(wire_ev) == result
+
+
+def test_project_io_result_scan_yield_wire_roundtrip_and_rejects_unknown_fields(tmp_path: Path) -> None:
+    req = _observe_request(tmp_path)
+    sample = ScanYield("home", "dependency", 0, None, None, 0, 0, "task-child-1", 1, 1, 600, 3)
+    evidence = selection_result_to_wire(
+        SelectionResult(
+            outcome=BudgetExhausted(
+                next_continuation=freeze_mapping({"dependency_task_id": "task-child-1", "dependency_after_index": 1})
+            )
+        )
+    )
+    encoded = ProjectIOResult(req, "completed", None, "2026-12-14T00:00:01Z", evidence, scan_yield=sample).to_dict()
+    decoded = ProjectIOResult.from_dict(encoded)
+    assert decoded.scan_yield == sample
+    assert decoded.scan_yield is not None
+    assert decoded.scan_yield.elapsed_ms == sample.elapsed_ms
+
+    encoded["project_io_result"]["scan_yield"]["unknown"] = "field"
+    with pytest.raises(ValueError, match="unknown fields"):
+        ProjectIOResult.from_dict(encoded)

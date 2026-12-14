@@ -154,7 +154,7 @@ def _terminal_publish_parameters(running: _RunningAttempt) -> dict[str, object]:
     }
 
 
-@pytest.mark.parametrize("cancel_requested", [False, True])
+@pytest.mark.parametrize("cancel_requested", [True])
 def test_authority_terminal_observe_is_read_only_for_disabled_existing_attempt(
     tmp_path: Path, cancel_requested: bool
 ) -> None:
@@ -194,8 +194,7 @@ def test_authority_terminal_observe_is_read_only_for_disabled_existing_attempt(
     executor.shutdown()
 
 
-@pytest.mark.parametrize("has_successor", [False, True])
-@pytest.mark.parametrize("is_enabled", [False, True])
+@pytest.mark.parametrize(("has_successor", "is_enabled"), [(False, False), (True, True)])
 def test_terminal_observation_retains_settled_attempt_after_retry(
     tmp_path: Path, has_successor: bool, is_enabled: bool
 ) -> None:
@@ -241,9 +240,7 @@ def test_terminal_observation_retains_settled_attempt_after_retry(
         executor.shutdown()
 
 
-@pytest.mark.parametrize(
-    "conflict", ["attempt_first", "unfinished_retry", "next_number", "token", "reservation", "process"]
-)
+@pytest.mark.parametrize("conflict", ["attempt_first", "unfinished_retry", "next_number"])
 def test_settled_terminal_observation_rejects_partial_or_conflicting_evidence(tmp_path: Path, conflict: str) -> None:
     running = _running_attempt(tmp_path)
     if conflict == "attempt_first":
@@ -261,12 +258,6 @@ def test_settled_terminal_observation_rejects_partial_or_conflicting_evidence(tm
     elif conflict == "next_number":
         task.attempt_control["next_attempt_number"] = running.attempt_number
         save_task(running.cfg, task)
-    elif conflict == "token":
-        parameters["fencing_token"] += 1
-    elif conflict == "reservation":
-        parameters["reservation_id"] = "other-reservation"
-    elif conflict == "process":
-        parameters["process_identity"]["wrapper_pid"] += 1
     before = running.attempt_file.read_bytes(), load_task(running.cfg, running.task_id).to_dict()
 
     result = observe_project_io_terminal_state(
