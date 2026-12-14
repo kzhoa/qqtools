@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## v1.4.7
+
+- qexp (compatibility level L0 / L1):
+  - Complete Phase 3 `ranked-queue-v1` cutover (`QQTOOLS-COMPAT-0037`, `legacy_removed` in `1.4.7`, L1 machine-rolling compatible from `1.4.6`): purge legacy `cursor_v1` scheduling paths while retaining peer-gated automatic activation hooks, migrated-claim provenance reads, and the bounded single-host `1.4.6`-controller/`1.4.7`-worker wire-envelope shim until final purge in `1.6.0`.
+  - Introduce the core kernel product abstraction architecture, extract pure `project_io` cores, tighten internal layering boundaries, and implement project-scoped task gather with stabilized ranked scheduling.
+  - Add terminal cleanup waivers for retired and unregistered peers, surface recent failed-task recency in `qexp ps`, and harden `qexp doctor --fix` intake wait convergence.
+- Packaging, branding, and documentation (compatibility level L0):
+  - Restructure root `README.md` into a concise overview and quick-start entry point, split detailed guides into `docs/guides/{qexp,qneighbor,qpipeline}.md` (with a `qexp` architecture diagram), and add font-independent SVG brand logos (`static/logo-{light,dark}.svg`, `static/colorways/`, and `scripts/generate_logo.py`).
+  - Remove the redundant `qneighbor-triton` optional extra from `pyproject.toml` and update `qneighbor` missing-backend guidance and tests accordingly.
+- Developer tooling and CI:
+  - Unify local and CI `release preflight` with minimal-environment `qexp` shards, wheel smoke validation, fail-closed skipped-nodeid checks, cross-attempt shard reruns, restored `li06` lifecycle gate matrix, and faster hotspot unit/integration test execution.
+
 ## v1.4.6
 
 - qexp (compatibility level L0 / L1):
