@@ -23,6 +23,8 @@ from .locks import (
     sorted_group_locks,
     task_locks,
 )
+from .mutation_contracts import PublicationOutcome, TruthOutcome
+from .mutation_coordinator import TruthCommitSession
 from .operation_store import operation_exists
 from .paths import group_path, idempotency_path, submission_path, task_path
 from .project_activation import project_activation_transaction
@@ -52,6 +54,15 @@ from .submission_plan import (
     prepare_submission_plan,
     semantic_digest,
     submission_request_matches_existing,
+)
+from .submission_transition import (
+    abort_submission_index,
+    allocate_submission_ranks,
+    execute_prepared_submission_transition,
+    prepare_submission_transition,
+    recover_committed_submission_index,
+    retire_aborted_submission_task_index,
+    submission_dirty_op_id,
 )
 from .tasks import delete_task, save_task
 
@@ -599,16 +610,16 @@ def _recover_committed_ranked_ready_v3(
     tasks: list[TaskRecord] | None = None,
 ) -> None:
     """Finish ready_v3 publication if a committed Submission crashed before clearing its dirty marker."""
-    from .ready_v3 import ReadyIndex, ready_v3_dirty_marker_path
+    from .ready_v3 import ready_v3_dirty_marker_path
 
-    if not ready_v3_dirty_marker_path(cfg.shared_root, f"sub_{plan.operation_id}").exists():
+    if not ready_v3_dirty_marker_path(cfg.shared_root, submission_dirty_op_id(plan.operation_id)).exists():
         return
     loaded = tasks if tasks is not None else _load_plan_tasks(cfg, plan)
     affected_groups, affected_tasks = resolve_affected_dependency_locks(cfg, loaded)
     with sorted_group_locks(cfg.shared_root, affected_groups):
         with task_locks(cfg.shared_root, affected_tasks):
             current_tasks = _load_plan_tasks(cfg, plan)
-            ReadyIndex(cfg).commit_submission(plan.operation_id, current_tasks)
+            recover_committed_submission_index(cfg, plan.operation_id, current_tasks)
 
 
 @contextmanager
@@ -654,9 +665,6 @@ def _cleanup_aborted_submission(
     resume_projection_mutation: bool = False,
 ) -> None:
     """Remove provisional Group and Task truth after a durable abort."""
-    from .ready_v3 import ReadyIndex
-
-    ready_index = ReadyIndex(cfg)
     projection_started = resume_projection_mutation or _begin_submission_projection_cleanup(cfg, operation_id)
     group_name = plan.target_group
     if group_name:
@@ -697,11 +705,7 @@ def _cleanup_aborted_submission(
             except FileNotFoundError:
                 continue
             if current.submission_operation_id == operation_id:
-                ready_index.publish_locked(
-                    previous_task=current,
-                    current_task=None,
-                    allow_committed_recovery=True,
-                )
+                retire_aborted_submission_task_index(cfg, current)
                 if projection_started:
                     synchronize_task_edges(cfg, current, None)
                 delete_task(
@@ -710,7 +714,7 @@ def _cleanup_aborted_submission(
                     permanent=False,
                     submission_operation_id=current.submission_operation_id,
                 )
-    ready_index.abort_submission(operation_id, outcome_unknown=False)
+    abort_submission_index(cfg, operation_id, outcome_unknown=False)
     if projection_started:
         complete_mutation(cfg)
 
@@ -908,13 +912,7 @@ def advance_submission_cleanup_step(cfg: Any, operation_id: str) -> dict[str, An
                     projection_started = _begin_submission_projection_cleanup(cfg, operation_id)
                 except _CleanupProjectionBusy:
                     return {"state": "waiting", "operation_id": operation_id, "stage": "dependency_projection"}
-                from .ready_v3 import ReadyIndex
-
-                ReadyIndex(cfg).publish_locked(
-                    previous_task=current,
-                    current_task=None,
-                    allow_committed_recovery=True,
-                )
+                retire_aborted_submission_task_index(cfg, current)
                 if projection_started:
                     synchronize_task_edges(cfg, current, None)
                 delete_task(
@@ -925,9 +923,7 @@ def advance_submission_cleanup_step(cfg: Any, operation_id: str) -> dict[str, An
                 )
         progress["task_offset"] = index + 1
         if index + 1 >= len(task_ids):
-            from .ready_v3 import ReadyIndex
-
-            ReadyIndex(cfg).abort_submission(operation_id, outcome_unknown=False)
+            abort_submission_index(cfg, operation_id, outcome_unknown=False)
         publish_submission(cfg, operation)
         return {
             "state": "in_progress",
@@ -1049,7 +1045,6 @@ def _execute_submission_locked(
                 raise SubmissionRejected(f"Group {group_name!r} changed during submission.")
             additions = _thaw(plan.worker_set_additions)
             planned_workers = _planned_worker_set(group, additions)
-            from .rank_authority import allocate_back, allocate_front
 
             _validate_placement_against_workers(
                 resolved,
@@ -1064,8 +1059,10 @@ def _execute_submission_locked(
                 operation["submission"]["commit_plan"]["group_membership_sequences"] = sequences
                 if operation["submission"]["commit_plan"].get("allocated_ranks") is None:
                     pos = operation["submission"].get("position_intent")
-                    operation["submission"]["commit_plan"]["allocated_ranks"] = (
-                        allocate_front(cfg, len(resolved)) if pos == "front" else allocate_back(cfg, len(resolved))
+                    operation["submission"]["commit_plan"]["allocated_ranks"] = allocate_submission_ranks(
+                        cfg,
+                        count=len(resolved),
+                        position_intent=pos,
                     )
                 operation["submission"]["state"] = "committing"
                 publish_submission(cfg, operation)
@@ -1073,8 +1070,10 @@ def _execute_submission_locked(
                 sequences = operation["submission"]["commit_plan"]["group_membership_sequences"]
                 if operation["submission"]["commit_plan"].get("allocated_ranks") is None:
                     pos = operation["submission"].get("position_intent")
-                    operation["submission"]["commit_plan"]["allocated_ranks"] = (
-                        allocate_front(cfg, len(resolved)) if pos == "front" else allocate_back(cfg, len(resolved))
+                    operation["submission"]["commit_plan"]["allocated_ranks"] = allocate_submission_ranks(
+                        cfg,
+                        count=len(resolved),
+                        position_intent=pos,
                     )
                     publish_submission(cfg, operation)
             group["group"]["pending_submission_commit"] = {
@@ -1113,15 +1112,14 @@ def _execute_submission_locked(
     def stage_and_commit() -> None:
         """Validate and publish one submission while its Group cannot change."""
         nonlocal commit_durable, commit_uncertain, projection_started
-        from .rank_authority import allocate_back, allocate_front
-        from .ready_v3 import ReadyIndex
 
-        ready_index = ReadyIndex(cfg)
         allocated_ranks = submission["commit_plan"].get("allocated_ranks")
         if allocated_ranks is None:
             pos = submission.get("position_intent")
-            allocated_ranks = (
-                allocate_front(cfg, len(resolved)) if pos == "front" else allocate_back(cfg, len(resolved))
+            allocated_ranks = allocate_submission_ranks(
+                cfg,
+                count=len(resolved),
+                position_intent=pos,
             )
             submission["commit_plan"]["allocated_ranks"] = allocated_ranks
         candidates = [
@@ -1142,102 +1140,146 @@ def _execute_submission_locked(
         if submission["state"] != "committing":
             submission["state"] = "committing"
             publish_submission(cfg, operation)
-        sub_dirty_op_id = ready_index.prepare_submission(operation_id, candidates)
-        projection = read_projection_state(cfg)
-        is_own_interrupted_mutation = (
-            projection["state"] == "degraded"
-            and projection["failure_reason"] == projection_mutation_reason
-            and is_resuming_commit
-        )
-        begin_mutation(
+
+        coordinator, locked_ctx, _transition_plan, prepared = prepare_submission_transition(
             cfg,
-            allow_degraded=is_own_interrupted_mutation,
-            reason=projection_mutation_reason,
+            operation_id,
+            candidates,
         )
-        projection_started = True
-        new_tasks: list[TaskRecord] = []
-        resumed_tasks: list[TaskRecord] = []
-        for index in plan.staging_order:
-            item = resolved[index]
-            sequence = sequences[index]
-            path = task_path(cfg.shared_root, item["task_id"])
-            _reject_cleanup_tombstones(cfg, [item])
-            if path.exists():
-                current = TaskRecord.from_dict(read_json(path))
-                if not _task_matches_resolved(
-                    current,
-                    item,
-                    operation_id,
-                    group_name,
-                    default_grouped_placement=plan.default_grouped_placement,
-                ):
-                    raise SubmissionRejected(f"Task {item['task_id']!r} already exists with different truth.")
-                if projection_started:
-                    synchronize_task_edges(cfg, current, current)
-                resumed_tasks.append(current)
-                staged[current.task_id] = current
-                continue
-            task = _new_task_from_resolved(
-                item,
-                group_name=group_name,
-                operation_id=operation_id,
-                is_canonical=is_canonical,
-                ranked_queue=True,
-                queue_rank=allocated_ranks[index],
-                default_grouped_placement=plan.default_grouped_placement,
+
+        def _commit_truth(session: TruthCommitSession) -> list[TaskRecord]:
+            nonlocal commit_durable, commit_uncertain, projection_started
+            projection = read_projection_state(cfg)
+            is_own_interrupted_mutation = (
+                projection["state"] == "degraded"
+                and projection["failure_reason"] == projection_mutation_reason
+                and is_resuming_commit
             )
-            task.group_membership_sequence = sequence
-            task.ready_generation = 1
-            new_tasks.append(task)
-            staged[task.task_id] = task
-        for task in new_tasks:
-            save_task(cfg, task)
-            if projection_started:
-                synchronize_task_edges(cfg, None, task)
-        operation["submission"]["state"] = "committed"
-        operation["submission"]["committed_at"] = utc_now()
-        if group_name:
-            prepare_submission_activity(cfg, group_name, operation["submission"])
-        commit_uncertain = True
-        try:
-            publish_submission(cfg, operation)
-        except Exception as publish_exc:
+            begin_mutation(
+                cfg,
+                allow_degraded=is_own_interrupted_mutation,
+                reason=projection_mutation_reason,
+            )
+            projection_started = True
+            new_tasks: list[TaskRecord] = []
+            resumed_tasks: list[TaskRecord] = []
+            for index in plan.staging_order:
+                item = resolved[index]
+                sequence = sequences[index]
+                path = task_path(cfg.shared_root, item["task_id"])
+                _reject_cleanup_tombstones(cfg, [item])
+                if path.exists():
+                    current = TaskRecord.from_dict(read_json(path))
+                    if not _task_matches_resolved(
+                        current,
+                        item,
+                        operation_id,
+                        group_name,
+                        default_grouped_placement=plan.default_grouped_placement,
+                    ):
+                        raise SubmissionRejected(f"Task {item['task_id']!r} already exists with different truth.")
+                    if projection_started:
+                        synchronize_task_edges(cfg, current, current)
+                    resumed_tasks.append(current)
+                    staged[current.task_id] = current
+                    continue
+                task = _new_task_from_resolved(
+                    item,
+                    group_name=group_name,
+                    operation_id=operation_id,
+                    is_canonical=is_canonical,
+                    ranked_queue=True,
+                    queue_rank=allocated_ranks[index],
+                    default_grouped_placement=plan.default_grouped_placement,
+                )
+                task.group_membership_sequence = sequence
+                task.ready_generation = 1
+                new_tasks.append(task)
+                staged[task.task_id] = task
+            for task in new_tasks:
+                session.perform_write(f"save_task:{task.task_id}", lambda t=task: save_task(cfg, t))
+                if projection_started:
+                    synchronize_task_edges(cfg, None, task)
+            operation["submission"]["state"] = "committed"
+            operation["submission"]["committed_at"] = utc_now()
+            if group_name:
+                prepare_submission_activity(cfg, group_name, operation["submission"])
+            commit_uncertain = True
             try:
-                persisted = read_json(submission_path(cfg.shared_root, operation_id))
-                persisted_sub = persisted.get("submission") if isinstance(persisted, Mapping) else None
-                if not isinstance(persisted_sub, Mapping):
-                    raise ValueError("submission envelope is missing or not a JSON object")
-                persisted_plan = decode_submission_plan(persisted)
-                if persisted_plan != plan:
-                    raise ValueError("persisted submission plan identity does not match")
-                persisted_state = persisted_sub.get("state")
-            except Exception as read_exc:
-                raise SubmissionUnknown(
-                    f"Submission {operation_id!r} commit outcome is unknown after publish failure ({publish_exc}) "
-                    f"and verification reread failure ({read_exc}).",
-                    operation_id=operation_id,
-                    idempotency_key=plan.key,
-                ) from publish_exc
-            if persisted_state == "committed":
-                commit_uncertain = False
-            elif persisted_state in {"preparing", "committing"}:
-                commit_uncertain = False
-                raise
+                session.perform_write(
+                    "publish_submission_committed",
+                    lambda: publish_submission(cfg, operation),
+                )
+            except Exception as publish_exc:
+                try:
+                    persisted = read_json(submission_path(cfg.shared_root, operation_id))
+                    persisted_sub = persisted.get("submission") if isinstance(persisted, Mapping) else None
+                    if not isinstance(persisted_sub, Mapping):
+                        raise ValueError("submission envelope is missing or not a JSON object")
+                    persisted_plan = decode_submission_plan(persisted)
+                    if persisted_plan != plan:
+                        raise ValueError("persisted submission plan identity does not match")
+                    persisted_state = persisted_sub.get("state")
+                except Exception as read_exc:
+                    raise SubmissionUnknown(
+                        f"Submission {operation_id!r} commit outcome is unknown after publish failure ({publish_exc}) "
+                        f"and verification reread failure ({read_exc}).",
+                        operation_id=operation_id,
+                        idempotency_key=plan.key,
+                    ) from publish_exc
+                if persisted_state == "committed":
+                    commit_uncertain = False
+                elif persisted_state in {"preparing", "committing"}:
+                    if is_resuming_commit:
+                        raise SubmissionUnknown(
+                            f"Submission {operation_id!r} commit outcome is unknown during pre-existing "
+                            f"committing replay after publish failure ({publish_exc}).",
+                            operation_id=operation_id,
+                            idempotency_key=plan.key,
+                        ) from publish_exc
+                    commit_uncertain = False
+                    raise
+                else:
+                    raise SubmissionUnknown(
+                        f"Submission {operation_id!r} commit outcome is ambiguous in state {persisted_state!r} "
+                        f"after publish failure ({publish_exc}).",
+                        operation_id=operation_id,
+                        idempotency_key=plan.key,
+                    ) from publish_exc
             else:
-                raise SubmissionUnknown(
-                    f"Submission {operation_id!r} commit outcome is ambiguous in state {persisted_state!r} "
-                    f"after publish failure ({publish_exc}).",
-                    operation_id=operation_id,
-                    idempotency_key=plan.key,
-                ) from publish_exc
-        else:
-            commit_uncertain = False
+                commit_uncertain = False
+            commit_durable = True
+            return [*resumed_tasks, *new_tasks]
+
+        tx_outcome = execute_prepared_submission_transition(
+            coordinator,
+            locked_ctx,
+            prepared,
+            commit_fn=_commit_truth,
+            has_preexisting_committing_evidence=is_resuming_commit,
+        )
+        if tx_outcome.truth_result.outcome is not TruthOutcome.COMMITTED:
+            if tx_outcome.truth_result.outcome is TruthOutcome.OUTCOME_UNKNOWN and (
+                commit_uncertain or is_resuming_commit or isinstance(tx_outcome.truth_result.error, SubmissionUnknown)
+            ):
+                commit_uncertain = True
+            if tx_outcome.truth_result.error is not None:
+                raise tx_outcome.truth_result.error
+            raise RuntimeError(f"Submission {operation_id!r} truth commit failed.")
+
         # Durable commit boundary (P0-5 / pitch §4.2): once state='committed' is
         # durably published (or positively verified), subsequent sidecar or projection
         # errors MUST NEVER abort or delete committed Tasks.
         commit_durable = True
-        all_committed = [*resumed_tasks, *new_tasks]
-        ready_index.commit_submission(operation_id, all_committed, op_id=sub_dirty_op_id)
+        if tx_outcome.publication_result.outcome is not PublicationOutcome.PUBLISHED:
+            if tx_outcome.publication_result.error is not None:
+                raise tx_outcome.publication_result.error
+            raise RuntimeError(
+                f"ReadyIndex publication for Submission {operation_id!r} failed "
+                f"with {tx_outcome.publication_result.outcome!r}."
+            )
+        if tx_outcome.clear_error is not None:
+            raise tx_outcome.clear_error
         if projection_started:
             complete_mutation(cfg)
         if group_name:
@@ -1345,9 +1387,6 @@ def _staged_tasks_are_exact(cfg: Any, plan: SubmissionPlan) -> bool:
 
 def _abort_submission_owned(cfg: Any, operation: dict[str, Any], plan: SubmissionPlan, reason: str) -> None:
     """Abort and remove only staged truth owned by one Submission operation."""
-    from .ready_v3 import ReadyIndex
-
-    ready_index = ReadyIndex(cfg)
     submission = operation["submission"]
     submission["state"] = "aborted"
     submission["failure_reason"] = reason
@@ -1392,11 +1431,7 @@ def _abort_submission_owned(cfg: Any, operation: dict[str, Any], plan: Submissio
                 continue
             if current.submission_operation_id != plan.operation_id:
                 continue
-            ready_index.publish_locked(
-                previous_task=current,
-                current_task=None,
-                allow_committed_recovery=True,
-            )
+            retire_aborted_submission_task_index(cfg, current)
             if projection_started:
                 synchronize_task_edges(cfg, current, None)
             delete_task(
@@ -1405,7 +1440,7 @@ def _abort_submission_owned(cfg: Any, operation: dict[str, Any], plan: Submissio
                 permanent=False,
                 submission_operation_id=current.submission_operation_id,
             )
-    ready_index.abort_submission(plan.operation_id, outcome_unknown=False)
+    abort_submission_index(cfg, plan.operation_id, outcome_unknown=False)
     if projection_started:
         complete_mutation(cfg)
 

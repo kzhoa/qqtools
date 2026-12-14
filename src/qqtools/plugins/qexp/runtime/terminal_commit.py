@@ -263,42 +263,47 @@ def _commit_terminal_transition_locked(
             attempt.termination.update({"acknowledged_at": finished_at, "result": transition.termination_result})
         if transition.project_io_publication_id is not None:
             attempt.termination["project_io_publication_id"] = transition.project_io_publication_id
-    with record_task_change(
+    from .execution_transitions import execute_attempt_terminal_transition, raise_transition_error
+    from .mutation_contracts import TruthOutcome
+
+    before_task = TaskRecord.from_dict(task.to_dict())
+    details = _terminal_change_details(task, transition)
+    archive_payload = dict(active_claim) if (transition.claim_mode == "active" and active_claim) else None
+    task.claim_control["active_claim"] = None
+    task.claim_control["fencing_epoch"] = max(task.claim_control.get("fencing_epoch", 0), transition.fencing_token)
+    task.attempt_control["current_attempt_id"] = None
+    task.attempt_control["current_attempt_number"] = transition.attempt_number
+    task.state.update({"projection": transition.phase, "reason": transition.reason})
+    if transition.termination_result is not None:
+        task.control.update(
+            {"termination_acknowledged_at": finished_at, "termination_result": transition.termination_result}
+        )
+    if transition.project_io_publication_id is not None:
+        task.control["project_io_publication_id"] = transition.project_io_publication_id
+    task.meta["revision"] += 1
+    task.meta["updated_at"] = finished_at
+
+    terminal_tx = execute_attempt_terminal_transition(
         cfg,
-        task,
-        "terminal",
-        details=_terminal_change_details(task, transition),
-        mutation_fence=mutation_fence,
-    ):
-        if not attempt_target_matches:
-            atomic_replace(
-                path,
-                attempt.to_dict(),
-                before_replace=(lambda _stat: mutation_fence()) if mutation_fence is not None else None,
-                verify_inode=False,
-            )
-        if transition.claim_mode == "active" and active_claim:
-            if mutation_fence is not None:
-                mutation_fence()
-            archive_claim(cfg, task.task_id, active_claim, transition.reason, mutation_fence=mutation_fence)
-        task.claim_control["active_claim"] = None
-        task.claim_control["fencing_epoch"] = max(task.claim_control.get("fencing_epoch", 0), transition.fencing_token)
-        task.attempt_control["current_attempt_id"] = None
-        task.attempt_control["current_attempt_number"] = transition.attempt_number
-        task.state.update({"projection": transition.phase, "reason": transition.reason})
-        if transition.termination_result is not None:
-            task.control.update(
-                {"termination_acknowledged_at": finished_at, "termination_result": transition.termination_result}
-            )
-        if transition.project_io_publication_id is not None:
-            task.control["project_io_publication_id"] = transition.project_io_publication_id
-        task.meta["revision"] += 1
-        task.meta["updated_at"] = finished_at
-        if mutation_fence is not None:
-            mutation_fence()
-        save_task(cfg, task, mutation_fence=mutation_fence)
-        if mutation_fence is not None:
-            mutation_fence()
+        before_task=before_task,
+        after_task=task,
+        attempt=attempt,
+        attempt_file=path,
+        write_attempt=not attempt_target_matches,
+        archive_claim_payload=archive_payload,
+        archive_reason=transition.reason if archive_payload is not None else None,
+        fence=mutation_fence,
+        change_details=details,
+        task_writer=lambda c, t: save_task(c, t, mutation_fence=mutation_fence),
+        attempt_writer=lambda p, d, **kw: atomic_replace(p, d, **kw),
+    )
+    if terminal_tx.truth_outcome is not TruthOutcome.COMMITTED:
+        box = [terminal_tx]
+        outcome = terminal_tx.truth_outcome
+        terminal_tx = None
+        raise_transition_error(box, f"AttemptTerminal failed with truth_outcome={outcome!r}")
+    if mutation_fence is not None:
+        mutation_fence()
     event = _terminal_lifecycle_event(
         cfg,
         task,
@@ -323,30 +328,40 @@ def _commit_missing_attempt_transition(
     reservation_machine: str | None,
     mutation_fence: Callable[[], None] | None = None,
 ) -> TerminalCommitResult:
+    from .execution_transitions import execute_attempt_terminal_transition, raise_transition_error
+    from .mutation_contracts import TruthOutcome
+
     finished_at = utc_now()
-    with record_task_change(
+    before_task = TaskRecord.from_dict(task.to_dict())
+    details = _terminal_change_details(task, transition)
+    archive_payload = dict(active_claim) if active_claim else None
+    task.claim_control["active_claim"] = None
+    task.claim_control["fencing_epoch"] = max(task.claim_control.get("fencing_epoch", 0), transition.fencing_token)
+    task.attempt_control["current_attempt_id"] = None
+    task.attempt_control["current_attempt_number"] = transition.attempt_number
+    task.state.update({"projection": transition.phase, "reason": transition.reason})
+    task.meta["revision"] += 1
+    task.meta["updated_at"] = finished_at
+
+    terminal_tx = execute_attempt_terminal_transition(
         cfg,
-        task,
-        "terminal",
-        details=_terminal_change_details(task, transition),
-        mutation_fence=mutation_fence,
-    ):
-        if active_claim:
-            if mutation_fence is not None:
-                mutation_fence()
-            archive_claim(cfg, task.task_id, active_claim, transition.reason)
-        task.claim_control["active_claim"] = None
-        task.claim_control["fencing_epoch"] = max(task.claim_control.get("fencing_epoch", 0), transition.fencing_token)
-        task.attempt_control["current_attempt_id"] = None
-        task.attempt_control["current_attempt_number"] = transition.attempt_number
-        task.state.update({"projection": transition.phase, "reason": transition.reason})
-        task.meta["revision"] += 1
-        task.meta["updated_at"] = finished_at
-        if mutation_fence is not None:
-            mutation_fence()
-        save_task(cfg, task, mutation_fence=mutation_fence)
-        if mutation_fence is not None:
-            mutation_fence()
+        before_task=before_task,
+        after_task=task,
+        write_attempt=False,
+        archive_claim_payload=archive_payload,
+        archive_reason=transition.reason if archive_payload is not None else None,
+        fence=mutation_fence,
+        change_details=details,
+        task_writer=lambda c, t: save_task(c, t, mutation_fence=mutation_fence),
+        attempt_writer=lambda p, d, **kw: atomic_replace(p, d, **kw),
+    )
+    if terminal_tx.truth_outcome is not TruthOutcome.COMMITTED:
+        box = [terminal_tx]
+        outcome = terminal_tx.truth_outcome
+        terminal_tx = None
+        raise_transition_error(box, f"AttemptTerminal failed with truth_outcome={outcome!r}")
+    if mutation_fence is not None:
+        mutation_fence()
     return TerminalCommitResult("committed", None, reservation_id, reservation_machine)
 
 

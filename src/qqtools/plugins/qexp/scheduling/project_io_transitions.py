@@ -325,15 +325,15 @@ def claim_project_io_candidate(
             if not dependency_gate(cfg, task).is_ready:
                 return no_claim("dependency_not_ready")
 
+            from ..runtime.execution_transitions import execute_claim_transition, raise_transition_error
+            from ..runtime.mutation_contracts import TruthOutcome
             from ..runtime.placement import task_gather_blocks_machine
             from ..runtime.ready_v3 import (
-                apply_task_ready_v3_update,
                 bucket_address_for_task,
                 has_dirty_markers,
                 read_ready_v3_state,
                 task_is_ready_v3_indexable,
                 verify_ranked_bucket_membership,
-                write_dirty_marker,
             )
 
             if candidate.get("scheduling_model") != "ranked_queue_v1":
@@ -480,51 +480,39 @@ def claim_project_io_candidate(
                         "admitted_as_borrow": admission_role == "borrow",
                     }
                 )
-            attempt_persisted = False
-            dirty_op_id: str | None = None
             pre_claim_snapshot = TaskRecord.from_dict(task.to_dict())
             mutation_fence()
-            if pre_claim_bucket_key is not None:
-                dirty_op_id = write_dirty_marker(
-                    cfg,
-                    task_ids=[task.task_id],
-                    old_bucket_keys=[pre_claim_bucket_key],
-                    new_bucket_keys=[],
-                    expected_ready_gen={task.task_id: task.ready_generation},
-                )
-            with record_task_change(
-                cfg,
-                task,
-                "claim",
-                details={"attempt_id": attempt.attempt_id, "attempt_number": attempt_number, "fencing_token": token},
-            ):
-                mutation_fence()
-                task.claim_control.update({"fencing_epoch": token, "active_claim": claim})
-                task.attempt_control.update(
-                    {
-                        "current_attempt_id": attempt.attempt_id,
-                        "current_attempt_number": attempt_number,
-                        "next_attempt_number": attempt_number + 1,
-                    }
-                )
-                task.state["projection"] = "running"
-                task.meta["revision"] += 1
-                task.meta["updated_at"] = utc_now()
-                save_task(cfg, task, mutation_fence=mutation_fence)
-                try:
-                    atomic_replace(attempt_file, attempt.to_dict(), verify_inode=False)
-                    attempt_persisted = True
-                except Exception:
-                    _rollback_project_io_claim_locked(cfg, task, token, attempt_file, attempt_persisted)
-                    raise
-            mutation_fence()
-            apply_task_ready_v3_update(
-                cfg,
-                previous_task=pre_claim_snapshot,
-                current_task=task,
-                op_id=dirty_op_id,
-                delete_marker=True,
+            task.claim_control.update({"fencing_epoch": token, "active_claim": claim})
+            task.attempt_control.update(
+                {
+                    "current_attempt_id": attempt.attempt_id,
+                    "current_attempt_number": attempt_number,
+                    "next_attempt_number": attempt_number + 1,
+                }
             )
+            task.state["projection"] = "running"
+            task.meta["revision"] += 1
+            task.meta["updated_at"] = utc_now()
+
+            claim_tx = execute_claim_transition(
+                cfg,
+                before_task=pre_claim_snapshot,
+                after_task=task,
+                attempt=attempt,
+                attempt_file=attempt_file,
+                fence=mutation_fence,
+                change_details={
+                    "attempt_id": attempt.attempt_id,
+                    "attempt_number": attempt_number,
+                    "fencing_token": token,
+                },
+                task_writer=lambda c, t: save_task(c, t, mutation_fence=mutation_fence),
+            )
+            if claim_tx.truth_outcome is not TruthOutcome.COMMITTED:
+                box = [claim_tx]
+                outcome = claim_tx.truth_outcome
+                claim_tx = None
+                raise_transition_error(box, f"Claim transition failed with truth_outcome={outcome!r}")
             return {
                 "outcome": "claimed",
                 "attempt_id": attempt.attempt_id,

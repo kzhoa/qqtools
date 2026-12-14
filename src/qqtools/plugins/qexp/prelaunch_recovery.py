@@ -370,89 +370,35 @@ def _commit_expiry(
             return False
         if _read_record(archive_file)["claim_archive"]["claim"] != archived_claim:
             return False
-    with (
-        fenced_mutations(cfg.shared_root, before_mutation),
-        record_task_change(
-            cfg,
-            task,
-            "claim_loss",
-            details={
-                "expected_attempt_id": attempt.attempt_id,
-                "expected_fencing_token": attempt.current_fencing_token,
-                "reserved_generation": task.ready_generation + 1,
-            },
-        ),
-    ):
-        from .runtime.ready_v3 import (
-            apply_task_ready_v3_update,
-            bucket_address_for_task,
-            reconcile_task_ready_v3,
-            validate_and_stage_dirty_mutation,
-            write_dirty_marker,
-        )
+    from .runtime.execution_transitions import execute_prelaunch_requeue_transition
+    from .runtime.mutation_contracts import TruthOutcome
 
-        target_addr = bucket_address_for_task(task) if task.is_ranked_queue and not task.is_paused else None
-        dirty_op: str | None = None
-        over_cap_fallback = False
-        if target_addr is not None:
-            try:
-                dirty_op = validate_and_stage_dirty_mutation(
-                    cfg,
-                    task_ids=[task.task_id],
-                    old_bucket_keys=[],
-                    new_buckets=[target_addr],
-                    expected_ready_gen={task.task_id: task.ready_generation + 1},
-                )
-            except RuntimeError:
-                # Involuntary expired-claim requeue MUST still release the expired claim
-                # even if the subset cap was reached concurrently; stage and reconcile into degraded state.
-                over_cap_fallback = True
-                dirty_op = write_dirty_marker(
-                    cfg,
-                    task_ids=[task.task_id],
-                    old_bucket_keys=[],
-                    new_bucket_keys=[target_addr.bucket_key],
-                    expected_ready_gen={task.task_id: task.ready_generation + 1},
-                )
-        if attempt.phase == "claimed":
-            attempt.phase = "cancelled"
-            attempt.result["reason"] = _EXPIRY
-            attempt.timestamps["finished_at"] = utc_now()
-            atomic_replace(attempt_file, attempt.to_dict())
-        task.state.update(projection="queued", reason=_EXPIRY)
-        task.claim_control["active_claim"] = None
-        task.attempt_control["current_attempt_id"] = None
-        task.ready_generation += 1
-        task.meta["revision"] += 1
-        task.meta["updated_at"] = utc_now()
-        task_writer(cfg, task)
-        if target_addr is not None:
-            if over_cap_fallback:
-                reconcile_task_ready_v3(
-                    cfg,
-                    task,
-                    old_bucket_keys=[],
-                    op_id=dirty_op,
-                    delete_marker=True,
-                )
-            else:
-                try:
-                    apply_task_ready_v3_update(
-                        cfg,
-                        previous_task=None,
-                        current_task=task,
-                        op_id=dirty_op,
-                        delete_marker=True,
-                    )
-                except RuntimeError:
-                    reconcile_task_ready_v3(
-                        cfg,
-                        task,
-                        old_bucket_keys=[],
-                        op_id=dirty_op,
-                        delete_marker=True,
-                    )
-        return True
+    before_task = TaskRecord.from_dict(task.to_dict())
+    task.state.update(projection="queued", reason=_EXPIRY)
+    task.claim_control["active_claim"] = None
+    task.attempt_control["current_attempt_id"] = None
+    task.ready_generation += 1
+    task.meta["revision"] += 1
+    task.meta["updated_at"] = utc_now()
+    requeue_tx = execute_prelaunch_requeue_transition(
+        cfg,
+        before_task=before_task,
+        after_task=task,
+        attempt=attempt,
+        attempt_file=attempt_file,
+        fence=before_mutation,
+        change_details={
+            "expected_attempt_id": attempt.attempt_id,
+            "expected_fencing_token": attempt.current_fencing_token,
+            "reserved_generation": task.ready_generation,
+        },
+        task_writer=task_writer,
+    )
+    if requeue_tx.truth_outcome is not TruthOutcome.COMMITTED:
+        if requeue_tx.error is not None:
+            raise requeue_tx.error
+        raise RuntimeError(f"PrelaunchRequeue failed with truth_outcome={requeue_tx.truth_outcome!r}")
+    return True
 
 
 def _release_expired(

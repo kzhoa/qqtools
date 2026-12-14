@@ -614,3 +614,137 @@ def test_feature_qexp_checks_share_one_process_and_release_source_does_not_repea
     release_source = run_preflight._commands("release-source", "base", "head", "kzhoa")
     assert not any(paths.intersection(command) for command in release_source)
     assert not any("scripts/qexp_integration_gate.py" in command for command in release_source)
+
+
+@pytest.mark.parametrize("argv", [["preflight", "--full"], ["preflight", "--profile", "feature", "--full"]])
+def test_feature_full_preflight_runs_two_isolated_tox_stages_without_release_identity(entry, monkeypatch, argv):
+    monkeypatch.setattr(entry, "check_prerequisites", lambda: None)
+    calls = []
+    monkeypatch.setattr(entry, "run", lambda command: calls.append(command) or 0)
+
+    assert entry.main(argv) == 0
+    workdir = str(entry.tox_work_dir())
+    assert calls == [
+        [
+            sys.executable,
+            "-m",
+            "tox",
+            "run",
+            "--workdir",
+            workdir,
+            "-e",
+            "unit",
+            "--override",
+            "testenv:unit.commands=python scripts/ci/run_preflight.py {posargs}",
+            "--",
+            "--profile",
+            "feature",
+            "--include-slow-integration",
+        ],
+        [
+            sys.executable,
+            "-m",
+            "tox",
+            "run",
+            "--workdir",
+            workdir,
+            "-e",
+            "qexp-integration",
+        ],
+    ]
+    rendered = [" ".join(command) for command in calls]
+    assert not any("--release-" in command for command in rendered)
+    assert not any("check_release_commit.py" in command for command in rendered)
+
+
+def test_feature_full_preflight_stops_after_stage_one_failure_and_propagates_stage_two_failure(entry, monkeypatch):
+    monkeypatch.setattr(entry, "check_prerequisites", lambda: None)
+    calls = []
+    monkeypatch.setattr(entry, "run", lambda command: calls.append(command) or 4)
+
+    assert entry.main(["preflight", "--full"]) == 4
+    assert len(calls) == 1
+    assert calls[0][calls[0].index("-e") + 1] == "unit"
+
+    calls.clear()
+    results = iter((0, 7))
+    monkeypatch.setattr(entry, "run", lambda command: calls.append(command) or next(results))
+    assert entry.main(["preflight", "--full"]) == 7
+    assert len(calls) == 2
+    assert calls[1][calls[1].index("-e") + 1] == "qexp-integration"
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["preflight", "--profile", "release", "--full"],
+        ["preflight", "--profile", "release", "--full", "--release-actor", "kzhoa"],
+    ],
+)
+def test_release_preflight_rejects_full_flag(entry, monkeypatch, capsys, argv):
+    monkeypatch.setattr(entry, "run", lambda _: pytest.fail("tox must not start"))
+    with pytest.raises(SystemExit) as exc_info:
+        entry.main(argv)
+    assert exc_info.value.code == 2
+    assert "--full cannot be combined with --profile release" in capsys.readouterr().err
+
+
+def test_feature_preflight_include_slow_integration_runs_release_slow_nodes_without_release_commit_check(monkeypatch):
+    commands = run_preflight._commands("feature", None, None, None, include_slow_integration=True)
+    rendered = [" ".join(command) for command in commands]
+    assert not any("check_release_commit.py" in command for command in rendered)
+    assert not any("--lifecycle-gate=representative" in command for command in rendered)
+    slow_integration = next(
+        index for index, command in enumerate(rendered) if "test_qexp_live_progress.py::" in command
+    )
+    assert all(node in commands[slow_integration] for node in run_preflight.RELEASE_SLOW_INTEGRATION_NODES)
+    assert "--durations=20" in commands[slow_integration]
+
+    executed: list[tuple[str, ...]] = []
+    monkeypatch.setattr(run_preflight, "check_prerequisites", lambda: None)
+    monkeypatch.setattr(
+        run_preflight.subprocess,
+        "run",
+        lambda command, **_kwargs: executed.append(command) or SimpleNamespace(returncode=0),
+    )
+    assert run_preflight.main(["--profile", "feature", "--include-slow-integration"]) == 0
+    assert executed == list(commands)
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        [
+            "--profile",
+            "release-source",
+            "--release-base",
+            "base",
+            "--release-head",
+            "head",
+            "--release-actor",
+            "kzhoa",
+            "--include-slow-integration",
+        ],
+        [
+            "--profile",
+            "release",
+            "--include-slow-integration",
+        ],
+        [
+            "--profile",
+            "feature",
+            "--include-slow-integration",
+            "--include-live-progress-slow",
+        ],
+    ],
+)
+def test_include_slow_integration_rejects_invalid_combinations(monkeypatch, argv):
+    monkeypatch.setattr(run_preflight, "check_prerequisites", lambda: None)
+    monkeypatch.setattr(
+        run_preflight.subprocess,
+        "run",
+        lambda *_args, **_kwargs: pytest.fail("invalid --include-slow-integration combination must not run commands"),
+    )
+    with pytest.raises(SystemExit) as exc_info:
+        run_preflight.main(argv)
+    assert exc_info.value.code == 2

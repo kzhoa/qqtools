@@ -155,6 +155,11 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Also execute the qpipeline->qexp live-progress slow integration node under --profile feature",
     )
+    parser.add_argument(
+        "--include-slow-integration",
+        action="store_true",
+        help="Execute RELEASE_SLOW_INTEGRATION_NODES instead of the representative qexp subset under --profile feature",
+    )
     return parser
 
 
@@ -164,10 +169,27 @@ def _commands(
     release_head: str | None,
     release_actor: str | None,
     include_live_progress_slow: bool = False,
+    include_slow_integration: bool = False,
 ) -> tuple[tuple[str, ...], ...]:
     if profile == "feature":
         if any(value is not None for value in (release_base, release_head, release_actor)):
             _parser().error("--release-base, --release-head, and --release-actor require --profile release-source")
+        if include_slow_integration and include_live_progress_slow:
+            _parser().error("--include-slow-integration already includes --include-live-progress-slow")
+        if include_slow_integration:
+            slow_workers = resolve_worker_count(cap=6)
+            return (
+                *_common_commands(),
+                (
+                    PYTHON,
+                    "-m",
+                    "pytest",
+                    *RELEASE_SLOW_INTEGRATION_NODES,
+                    *xdist_args(slow_workers, dist="load"),
+                    "-q",
+                    "--durations=20",
+                ),
+            )
         commands = (*_common_commands(), *_feature_tail_commands())
         if include_live_progress_slow:
             return (*commands, (PYTHON, "-m", "pytest", QPIPELINE_LIVE_PROGRESS_SLOW_NODE, "-q"))
@@ -178,6 +200,8 @@ def _commands(
         _parser().error(f"invalid choice: {profile!r} (choose from 'feature', 'release-source')")
     if include_live_progress_slow:
         _parser().error("--include-live-progress-slow is only supported with --profile feature")
+    if include_slow_integration:
+        _parser().error("--include-slow-integration is only supported with --profile feature")
     if not all((release_base, release_head, release_actor)):
         _parser().error("--profile release-source requires --release-base, --release-head, and --release-actor")
     slow_workers = resolve_worker_count(cap=6)
@@ -214,6 +238,7 @@ def main(argv: list[str] | None = None) -> int:
         args.release_head,
         args.release_actor,
         args.include_live_progress_slow,
+        args.include_slow_integration,
     )
     error = check_prerequisites()
     if error:

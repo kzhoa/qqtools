@@ -79,8 +79,11 @@ Use this three-tier local feedback loop during development:
 # 2. Fast qexp in-process loop (excluding multi-participant machine labs)
 ./scripts/dev test tests/integration/qexp -m "qexp_fast_io and not machine_lab" -n auto
 
-# 3. Full local verification
+# 3. Standard feature preflight (representative qexp/lifecycle subset)
 ./scripts/dev preflight
+
+# 4. Full local feature preflight (adds slow integration + isolated qexp-integration gate)
+./scripts/dev preflight --full
 ```
 
 Without explicit paths, `test` selects Unit tests. Maintainers may invoke tox or
@@ -115,9 +118,14 @@ be used to omit a configured candidate gate.
 
 ## Integration, CI, and release gates
 
-`./scripts/dev preflight` runs the complete shared source gate and accepts no
-extra arguments. It requires Python 3.13 and Linux. Missing
-prerequisites must fail explicitly; do not skip real lifecycle coverage.
+`./scripts/dev preflight` supports two public profiles (`--profile feature`,
+the default, and `--profile release`), plus `--full` on `--profile feature` to
+run `RELEASE_SLOW_INTEGRATION_NODES` and the isolated minimal-dependency
+`qexp-integration` gate on a feature branch without invoking
+`check_release_commit.py`. Formal release validation uses
+`./scripts/dev preflight --profile release --release-actor kzhoa`. All
+preflight modes require Python 3.13 and Linux. Missing prerequisites must fail
+explicitly; do not skip real lifecycle coverage.
 
 Before requesting feature promotion, run repository governance,
 `ruff check src tests scripts`, `ruff format --check src tests scripts`, and all

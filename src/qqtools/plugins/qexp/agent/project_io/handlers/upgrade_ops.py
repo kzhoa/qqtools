@@ -11,6 +11,7 @@ from typing import Any
 from ....config_types import RootConfig
 from ....infrastructure.clock import parse_utc
 from ....layout import load_root_config
+from ....runtime.admission_factories import PeersMissingCapabilityError, authorize_admin_recovery_context
 from ....runtime.paths import machine_project_paths
 from ....runtime.store import atomic_replace, authorized_migration_json_io
 from ...context import MachineRuntime
@@ -90,69 +91,60 @@ def _upgrade_service(
     fence: MutationFence,
 ) -> dict[str, Any]:
     """Use the shared upgrade journal as the sole recovery authority."""
-    from ....layout import pending_initialization
     from ....migration_inspection import RECORD_ERRORS
     from ....project_drain import DRAIN_DIAGNOSTIC, cleanup_pass
-    from ....runtime.project_format import (
-        UnsupportedFormatError,
-        read_project_schema,
-        schema_version_path,
-        validate_project_schema_for_activation,
-    )
+    from ....runtime.project_format import UnsupportedFormatError
     from ....runtime.upgrade.framework import (
         DeterministicUpgradeError,
         UpgradeCoordinator,
         pending_upgrade_requires_completion,
         upgrade_blocks_idle_census,
     )
-    from ....runtime.upgrade.ranked_queue_activation import _verify_active_peers_ranked_capable, activate_ranked_queue
+    from ....runtime.upgrade.ranked_queue_activation import activate_ranked_queue
 
     shared_root = Path(request.canonical_shared_root)
     machine_name = request.parameters["machine_name"]
     try:
         cfg = load_root_config(shared_root, machine_name)
     except UnsupportedFormatError:
-        recovery_cfg = RootConfig.from_canonical_paths(
-            shared_root,
-            shared_root.parent,
-            machine_name,
-            machine_project_paths(runtime_root, request.project_id)["root"],
-        )
-        if not schema_version_path(recovery_cfg).exists() or pending_initialization(recovery_cfg) is not None:
-            raise
-        activation_state = validate_project_schema_for_activation(read_project_schema(recovery_cfg))
-        if activation_state not in {"legacy", "activating"}:
-            raise
-        if activation_state == "legacy":
-            # QQTOOLS-COMPAT-0037: Peer-capability-gated automatic activation of legacy cursor_v1 Projects.
-            missing_peers = _verify_active_peers_ranked_capable(recovery_cfg)
-            if missing_peers:
-                return {
+
+        def _bind_recovery_fence(recovery_cfg: Any) -> MutationFence:
+            fence.authorize_io = authorized_migration_json_io
+            fence.binding_checker = lambda: claim_binding_is_current(request, runtime_root, recovery_cfg)
+            return fence
+
+        try:
+            recovery_ctx = authorize_admin_recovery_context(
+                shared_root=shared_root,
+                project_root=shared_root.parent,
+                machine_name=machine_name,
+                runtime_root=machine_project_paths(runtime_root, request.project_id)["root"],
+                expected_project_id=request.project_id,
+                fence_builder=_bind_recovery_fence,
+                canonical_paths=True,
+                check_peer_capabilities=True,
+            )
+        except PeersMissingCapabilityError as exc:
+            return {
+                "state": "waiting",
+                "pending": True,
+                "can_run": False,
+                "admission_blocked": True,
+                "idle_blocking": True,
+                "next_probe_at": None,
+                "migration": {
+                    "name": "ranked_queue_activation",
+                    "phase": "activation",
                     "state": "waiting",
-                    "pending": True,
-                    "can_run": False,
-                    "admission_blocked": True,
-                    "idle_blocking": True,
-                    "next_probe_at": None,
-                    "migration": {
-                        "name": "ranked_queue_activation",
-                        "phase": "activation",
-                        "state": "waiting",
-                        "blocker": "peers_missing_ranked_queue_v1",
-                        "machines": list(missing_peers[:3]),
-                    },
-                }
-        fence.authorize_io = authorized_migration_json_io
-        fence.binding_checker = lambda: claim_binding_is_current(request, runtime_root, recovery_cfg)
-        with fence.scope(recovery_cfg.shared_root):
+                    "blocker": "peers_missing_ranked_queue_v1",
+                    "machines": list(exc.missing_peers[:3]),
+                },
+            }
+        with fence.scope(recovery_ctx.config.shared_root):
             try:
-                activate_ranked_queue(
-                    recovery_cfg,
-                    resume_only=(activation_state == "activating"),
-                    expected_project_id=request.project_id,
-                )
+                activate_ranked_queue(recovery_ctx)
             except (RuntimeError, ValueError) as exc:
-                if activation_state == "legacy" and "registered peers lack" in str(exc):
+                if not recovery_ctx.resume_only and "registered peers lack" in str(exc):
                     return {
                         "state": "waiting",
                         "pending": True,

@@ -1,4 +1,4 @@
-"""Unit tests for Phase 3 Lustre metadata I/O reduction (task-events-v1 append-log + local SQLite WAL cache)."""
+"""Unit tests for task-events-v1 append-log and local SQLite WAL cache."""
 
 from __future__ import annotations
 

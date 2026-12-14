@@ -436,12 +436,33 @@ def activate_ranked_queue(
     cfg: object,
     *,
     allow_offer_after: bool = False,
-    resume_only: bool = False,
+    resume_only: bool | None = None,
     expected_project_id: str | None = None,
     after_fence_hook: Callable[[], None] | None = None,
     before_journal_complete_hook: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Activate ranked-queue-v1 (or crash-recover an interrupted activation) under exclusive schema_lock."""
+    from ..admission_contexts import AdminRecoveryContext, LockedMutationContext, ProjectReadContext, WriteHandle
+
+    if isinstance(cfg, (ProjectReadContext, WriteHandle, LockedMutationContext)):
+        raise TypeError(
+            "activate_ranked_queue requires AdminRecoveryContext or RootConfig; "
+            f"ordinary {type(cfg).__name__} cannot fall back to admin recovery."
+        )
+    if isinstance(cfg, AdminRecoveryContext):
+        if expected_project_id is not None and expected_project_id != cfg.expected_project_id:
+            raise ValueError(
+                f"expected_project_id {expected_project_id!r} conflicts with "
+                f"AdminRecoveryContext.expected_project_id {cfg.expected_project_id!r}."
+            )
+        if cfg.resume_only and resume_only is False:
+            raise ValueError("Cannot override AdminRecoveryContext.resume_only=True with resume_only=False.")
+        expected_project_id = cfg.expected_project_id
+        effective_resume_only = cfg.resume_only if resume_only is None else resume_only
+        cfg = cfg.config
+    else:
+        effective_resume_only = bool(resume_only) if resume_only is not None else False
+
     root = cfg.shared_root
     with schema_lock(root):
         if expected_project_id is not None:
@@ -484,7 +505,7 @@ def activate_ranked_queue(
                 "scheduling_model": "ranked_queue_v1",
                 "converted_tasks": 0,
             }
-        if state == "legacy" and resume_only:
+        if state == "legacy" and effective_resume_only:
             return {
                 "status": "not_activating",
                 "scheduling_model": "cursor_v1",

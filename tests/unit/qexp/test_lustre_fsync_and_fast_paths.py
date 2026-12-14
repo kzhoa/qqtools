@@ -1,4 +1,4 @@
-"""Unit tests for Phase 1 Lustre metadata I/O reduction fast paths and fsync hygiene."""
+"""Unit tests for Lustre metadata I/O reduction fast paths and fsync hygiene."""
 
 from __future__ import annotations
 

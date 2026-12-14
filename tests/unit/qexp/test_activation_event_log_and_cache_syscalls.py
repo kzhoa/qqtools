@@ -1,4 +1,4 @@
-"""Unit and syscall-count tests for qexp syscall reduction Phase 3."""
+"""Unit and syscall-count tests for project activation, event log, and local cache."""
 
 from __future__ import annotations
 

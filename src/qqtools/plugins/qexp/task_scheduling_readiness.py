@@ -8,14 +8,14 @@ from typing import Any
 
 from .agent.machine_snapshot_publication_health import observation_freshness
 from .config_types import RootConfig
-from .domain.policies import group_worker_allows, task_machine_matches
+from .domain.policies import group_worker_allows
 from .layout import project_id
 from .runtime.dependencies import DependencyGate, dependency_gate
 from .runtime.group_cancellation import has_active_cancellation
 from .runtime.group_namespace import group_visibility, read_group_raw
 from .runtime.operation_store import operation_exists
 from .runtime.paths import machine_path
-from .runtime.placement import base_placement
+from .runtime.placement import base_placement, task_machine_matches
 from .runtime.project_readiness import read_project_readiness
 from .runtime.records import TaskRecord, validate_identifier
 from .runtime.submission_control import read_control_record, read_submission_state
@@ -95,7 +95,7 @@ class TaskSchedulingObserver:
                 "project": self.project,
                 "queue_scope": "ranked_v3",
                 "candidates": [],
-                **({"placement": dict(task.placement)} if task.placement else {}),
+                **({"placement": base_placement(task).to_dict()} if task.placement is not None else {}),
             }
             if index >= _MAX_TASK_OBSERVATIONS:
                 observations.append(
@@ -134,7 +134,7 @@ class TaskSchedulingObserver:
             "project": self.project,
             "queue_scope": "ranked_v3",
             "candidates": [],
-            **({"placement": dict(task.placement)} if task.placement else {}),
+            **({"placement": base_placement(task).to_dict()} if task.placement is not None else {}),
         }
         if self._observed_tasks >= _MAX_TASK_OBSERVATIONS:
             return _explain(

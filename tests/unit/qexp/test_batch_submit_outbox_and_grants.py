@@ -1,4 +1,4 @@
-"""Unit tests for Phase 2 Lustre metadata I/O reduction (batch submit, L2 outbox, BorrowAdmissionGrant)."""
+"""Unit tests for Lustre metadata I/O reduction: batch submit, L2 outbox, and BorrowAdmissionGrant."""
 
 from __future__ import annotations
 

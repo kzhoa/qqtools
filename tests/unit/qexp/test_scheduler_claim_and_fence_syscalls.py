@@ -1,4 +1,4 @@
-"""Unit and syscall-count tests for qexp syscall reduction Phase 2."""
+"""Unit and syscall-count tests for scheduler claim and mutation fence registration caching."""
 
 from __future__ import annotations
 

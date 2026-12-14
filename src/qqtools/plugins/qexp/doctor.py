@@ -140,9 +140,12 @@ def verify_integrity(
         project_id = context.project_id
     validate_root_contract(cfg)
     issues: list[dict[str, Any]] = []
+    from .queue_providers import get_queue_provider
+    from .runtime.admission_factories import open_read_context
+
     rv3_state = read_ready_v3_state(cfg)
     ready_state = str(rv3_state["state"]) if isinstance(rv3_state, dict) else "missing"
-    for finding in ReadyIndex(cfg).inspect_health():
+    for finding in get_queue_provider().check_health(open_read_context(cfg, validate_format=False)):
         if finding.code == "ready_v3_unavailable" and ready_state == "building":
             continue
         severity = "high" if finding.severity == "error" else "medium"

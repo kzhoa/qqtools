@@ -723,7 +723,9 @@ def test_multipage_disk_size_bound_and_auto_compaction_preserves_exhausted(tmp_p
         for i in range(1, 22)
     ]
     apply_batch_ready_v3_mutations(cfg2, stale_muts)
-    obs = observe_ranked_candidate(cfg2, machine_name="g1", lane="gpu", admission_role="primary", free_capacity=1)
+    obs = observe_ranked_candidate(
+        cfg2, machine_name="g1", lane="gpu", admission_role="primary", free_capacity=1, compact_stale=True
+    )
     assert obs["outcome"] == "none"
     assert obs["reason"] == "no_candidate"
     assert list_matching_buckets(cfg2, machine_name="g1", lane="gpu") == []

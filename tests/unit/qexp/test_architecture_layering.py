@@ -27,6 +27,16 @@ PERMITTED_FOR_RUNTIME = frozenset(
     }
 )
 PERMITTED_FOR_DOMAIN = frozenset({"domain", "runtime", "infrastructure", "config_types", "models"})
+PERMITTED_FOR_QUEUE_PROVIDERS = frozenset(
+    {
+        "queue_providers",
+        "domain",
+        "runtime",
+        "infrastructure",
+        "config_types",
+        "models",
+    }
+)
 
 
 def _upward_imports_in_file(
@@ -119,6 +129,12 @@ def test_domain_has_zero_upward_imports() -> None:
     paths = sorted((QEXP_ROOT / "domain").rglob("*.py"))
     assert paths
     assert _find_upward_imports(QEXP_ROOT / "domain", PERMITTED_FOR_DOMAIN, paths=paths) == []
+
+
+def test_queue_providers_has_zero_upward_imports() -> None:
+    paths = sorted((QEXP_ROOT / "queue_providers").rglob("*.py"))
+    assert paths
+    assert _find_upward_imports(QEXP_ROOT / "queue_providers", PERMITTED_FOR_QUEUE_PROVIDERS, paths=paths) == []
 
 
 def test_synthetic_upward_import_in_runtime_fails_ast_check(tmp_path: Path) -> None:
@@ -224,4 +240,149 @@ def test_synthetic_raw_legacy_placement_access_fails_ast_check(tmp_path: Path) -
         "bad_access.py:3: attribute .placement_runtime",
         "bad_access.py:4: subscript ['placement_policy']",
         "bad_access.py:5: .get('placement_runtime')",
+    ]
+
+
+_TASK_PERSISTENCE_FIELDS = frozenset({"placement", "scheduling"})
+_TASK_PERSISTENCE_ACCESS_ALLOWLIST = frozenset(
+    {
+        "runtime/records.py",
+        "runtime/scheduling_mutations.py",
+        "runtime/placement.py",
+        "runtime/ready_v3/layout.py",
+        "runtime/upgrade/ranked_queue_activation.py",
+    }
+)
+
+
+def _raw_task_persistence_accesses_in_file(path: Path, qexp_root: Path) -> list[str]:
+    rel = path.relative_to(qexp_root).as_posix()
+    if rel in _TASK_PERSISTENCE_ACCESS_ALLOWLIST:
+        return []
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    violations: list[str] = []
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Subscript)
+            and isinstance(node.value, ast.Attribute)
+            and node.value.attr in _TASK_PERSISTENCE_FIELDS
+        ):
+            violations.append(f"{rel}:{node.lineno}: subscript .{node.value.attr}[...]")
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr in {"get", "pop", "setdefault"}
+            and isinstance(node.func.value, ast.Attribute)
+            and node.func.value.attr in _TASK_PERSISTENCE_FIELDS
+        ):
+            violations.append(f"{rel}:{node.lineno}: .{node.func.value.attr}.{node.func.attr}(...)")
+        elif isinstance(node, ast.Dict):
+            keys = {k.value for k in node.keys if isinstance(k, ast.Constant) and isinstance(k.value, str)}
+            if "placement" in keys and "scheduling" in keys:
+                violations.append(f"{rel}:{node.lineno}: hand-constructed TaskRecord scheduling/placement dict")
+    return violations
+
+
+def _find_raw_task_persistence_accesses(
+    qexp_root: Path = QEXP_ROOT,
+    *,
+    paths: Sequence[Path] | None = None,
+) -> list[str]:
+    target_paths = sorted(qexp_root.rglob("*.py")) if paths is None else paths
+    violations: list[str] = []
+    for path in target_paths:
+        violations.extend(_raw_task_persistence_accesses_in_file(path, qexp_root))
+    return sorted(violations)
+
+
+def test_fitness_gate_1_no_raw_task_persistence_access_outside_codecs() -> None:
+    assert _find_raw_task_persistence_accesses(QEXP_ROOT) == []
+
+
+def test_fitness_gate_1_synthetic_violation_and_view_dict_non_false_positive(tmp_path: Path) -> None:
+    fake_qexp = tmp_path / "qexp"
+    (fake_qexp / "runtime").mkdir(parents=True)
+    (fake_qexp / "runtime" / "scheduling_mutations.py").write_text("x = task.scheduling['paused']\n", encoding="utf-8")
+    (fake_qexp / "view_ok.py").write_text(
+        "paths = {'scheduling': '/tmp/s'}\nmanifest = {'scheduling_model': 'ranked_queue_v1'}\n",
+        encoding="utf-8",
+    )
+    (fake_qexp / "bad_task_access.py").write_text(
+        "def f(task):\n"
+        "    a = task.scheduling['paused']\n"
+        "    b = task.placement.get('mode')\n"
+        "    c = {'placement': {}, 'scheduling': {}}\n"
+        "    return a, b, c\n",
+        encoding="utf-8",
+    )
+    assert _find_raw_task_persistence_accesses(fake_qexp) == [
+        "bad_task_access.py:2: subscript .scheduling[...]",
+        "bad_task_access.py:3: .placement.get(...)",
+        "bad_task_access.py:4: hand-constructed TaskRecord scheduling/placement dict",
+    ]
+
+
+_SIDECAR_MUTATION_PRIMITIVES = frozenset({"write_dirty_marker", "clear_dirty_marker", "apply_batch_ready_v3_mutations"})
+
+
+def _is_sidecar_mutation_allowed(rel: str) -> bool:
+    return (
+        rel == "runtime/mutation_coordinator.py"
+        or rel.startswith("runtime/ready_v3/")
+        or rel.startswith("queue_providers/")
+    )
+
+
+def _sidecar_mutation_violations_in_file(path: Path, qexp_root: Path) -> list[str]:
+    rel = path.relative_to(qexp_root).as_posix()
+    if _is_sidecar_mutation_allowed(rel):
+        return []
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    violations: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if alias.name in _SIDECAR_MUTATION_PRIMITIVES:
+                    violations.append(f"{rel}:{node.lineno}: import {alias.name}")
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id in _SIDECAR_MUTATION_PRIMITIVES:
+                violations.append(f"{rel}:{node.lineno}: call {node.func.id}")
+            elif isinstance(node.func, ast.Attribute) and node.func.attr in _SIDECAR_MUTATION_PRIMITIVES:
+                violations.append(f"{rel}:{node.lineno}: call .{node.func.attr}")
+    return violations
+
+
+def _find_sidecar_mutation_violations(
+    qexp_root: Path = QEXP_ROOT,
+    *,
+    paths: Sequence[Path] | None = None,
+) -> list[str]:
+    target_paths = sorted(qexp_root.rglob("*.py")) if paths is None else paths
+    violations: list[str] = []
+    for path in target_paths:
+        violations.extend(_sidecar_mutation_violations_in_file(path, qexp_root))
+    return sorted(violations)
+
+
+def test_fitness_gate_2_single_write_ahead_sidecar_mutation_path() -> None:
+    assert _find_sidecar_mutation_violations(QEXP_ROOT) == []
+
+
+def test_fitness_gate_2_synthetic_sidecar_bypass_fails_ast_check(tmp_path: Path) -> None:
+    fake_qexp = tmp_path / "qexp"
+    (fake_qexp / "runtime" / "ready_v3").mkdir(parents=True)
+    (fake_qexp / "runtime" / "mutation_coordinator.py").write_text(
+        "from .ready_v3 import write_dirty_marker\n", encoding="utf-8"
+    )
+    (fake_qexp / "runtime" / "ready_v3" / "store.py").write_text("def write_dirty_marker(): pass\n", encoding="utf-8")
+    (fake_qexp / "bypass.py").write_text(
+        "from .runtime.ready_v3 import write_dirty_marker, apply_batch_ready_v3_mutations\n"
+        "def bad(cfg):\n"
+        "    write_dirty_marker(cfg)\n",
+        encoding="utf-8",
+    )
+    assert _find_sidecar_mutation_violations(fake_qexp) == [
+        "bypass.py:1: import apply_batch_ready_v3_mutations",
+        "bypass.py:1: import write_dirty_marker",
+        "bypass.py:3: call write_dirty_marker",
     ]

@@ -775,10 +775,11 @@ def _advance_registered_upgrades_locked(
             activation_error = None
 
         if rec_cfg is not None:
-            from ..runtime.upgrade.ranked_queue_activation import (
-                _verify_active_peers_ranked_capable,
-                activate_ranked_queue,
-            )
+            from ..layout import load_machine_record
+            from ..runtime.admission_factories import PeersMissingCapabilityError, authorize_admin_recovery_context
+            from ..runtime.project_activation import read_project_id
+            from ..runtime.upgrade.ranked_queue_activation import activate_ranked_queue
+            from .project_io.fence import CallableMutationFence
 
             if (
                 records_used + 1 > budget.max_records
@@ -786,28 +787,42 @@ def _advance_registered_upgrades_locked(
                 or io_bytes_used + 1 > budget.max_io_bytes
             ):
                 continue
-            if activation_state == "legacy":
-                missing_peers = _verify_active_peers_ranked_capable(rec_cfg)
-                if missing_peers:
-                    waiting_status = _ranked_queue_activation_discovery_status(binding, rec_cfg, "legacy")
-                    _update_discovery_summary_project(runtime, waiting_status, update_runtime_sets=False)
-                    next_runnable_waiting = set(getattr(runtime, "upgrade_runnable_projects", set()))
-                    next_runnable_waiting.discard(binding.project_id)
-                    runtime.upgrade_runnable_projects = next_runnable_waiting
-                    runnable_ids.discard(binding.project_id)
-                    pending_ids.add(binding.project_id)
-                    continue
+
+            def _verify_discovery_binding() -> None:
+                if read_project_id(binding.shared_root) != binding.project_id:
+                    raise RuntimeError(
+                        f"Project identity mismatch for {binding.shared_root}: expected {binding.project_id!r}."
+                    )
+                if load_machine_record(rec_cfg) is None:
+                    raise RuntimeError(f"machine {binding.machine_name!r} has no machine record.")
+
             try:
-                activation_outcome = activate_ranked_queue(
-                    rec_cfg,
-                    resume_only=(activation_state == "activating"),
+                recovery_ctx = authorize_admin_recovery_context(
+                    shared_root=rec_cfg.shared_root,
+                    project_root=rec_cfg.project_root,
+                    machine_name=rec_cfg.machine_name,
+                    runtime_root=rec_cfg.runtime_root,
                     expected_project_id=binding.project_id,
+                    fence=CallableMutationFence(check=_verify_discovery_binding),
+                    canonical_paths=False,
+                    resume_only=(activation_state == "activating"),
+                    check_peer_capabilities=True,
                 )
+                activation_outcome = activate_ranked_queue(recovery_ctx)
                 b_cfg = binding.root_config()
                 result = UpgradeCoordinator(b_cfg).advance()
                 result["ranked_queue"] = activation_outcome
                 if not result.get("pending") and result.get("state") == "idle":
                     result["state"] = "completed"
+            except PeersMissingCapabilityError:
+                waiting_status = _ranked_queue_activation_discovery_status(binding, rec_cfg, "legacy")
+                _update_discovery_summary_project(runtime, waiting_status, update_runtime_sets=False)
+                next_runnable_waiting = set(getattr(runtime, "upgrade_runnable_projects", set()))
+                next_runnable_waiting.discard(binding.project_id)
+                runtime.upgrade_runnable_projects = next_runnable_waiting
+                runnable_ids.discard(binding.project_id)
+                pending_ids.add(binding.project_id)
+                continue
             except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
                 if activation_state == "legacy" and "registered peers lack" in str(exc):
                     waiting_status = _ranked_queue_activation_discovery_status(binding, rec_cfg, "legacy")

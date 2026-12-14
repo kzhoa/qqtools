@@ -1,4 +1,4 @@
-"""Unit and syscall-count tests for qexp syscall reduction Phase 1."""
+"""Unit and syscall-count tests for atomic replace, mutation fence mkdir, and task save."""
 
 from __future__ import annotations
 

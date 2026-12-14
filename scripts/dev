@@ -137,6 +137,14 @@ def _preflight_parser(prog: str) -> argparse.ArgumentParser:
         description="Run feature or release preflight in isolated tox environments.",
     )
     parser.add_argument("--profile", choices=("feature", "release"), default="feature")
+    parser.add_argument(
+        "--full",
+        action="store_true",
+        help=(
+            "Run full release-grade local test coverage (including slow integration and qexp-integration) "
+            "under --profile feature."
+        ),
+    )
     parser.add_argument("--release-base")
     parser.add_argument("--release-head")
     parser.add_argument("--release-actor")
@@ -152,7 +160,52 @@ def _parse_preflight_args(raw_args: list[str], *, prog: str) -> argparse.Namespa
         value is not None for value in (parsed.release_base, parsed.release_head, parsed.release_actor)
     ):
         parser.error("--release-base, --release-head, and --release-actor require --profile release")
+    if parsed.profile == "release" and parsed.full:
+        parser.error("--full cannot be combined with --profile release (release already runs full preflight)")
     return parsed
+
+
+def _qexp_integration_stage_command(workdir: Path) -> list[str]:
+    return [
+        sys.executable,
+        "-m",
+        "tox",
+        "run",
+        "--workdir",
+        str(workdir),
+        "-e",
+        "qexp-integration",
+    ]
+
+
+def _feature_full_stage_commands(workdir: Path) -> tuple[list[str], list[str]]:
+    return (
+        [
+            sys.executable,
+            "-m",
+            "tox",
+            "run",
+            "--workdir",
+            str(workdir),
+            "-e",
+            "unit",
+            "--override",
+            "testenv:unit.commands=python scripts/ci/run_preflight.py {posargs}",
+            "--",
+            "--profile",
+            "feature",
+            "--include-slow-integration",
+        ],
+        _qexp_integration_stage_command(workdir),
+    )
+
+
+def _run_feature_full_preflight(workdir: Path) -> int:
+    for command in _feature_full_stage_commands(workdir):
+        returncode = run(command)
+        if returncode != 0:
+            return returncode
+    return 0
 
 
 def _release_stage_commands(
@@ -186,19 +239,7 @@ def _release_stage_commands(
                 release_actor,
             ],
         ),
-        (
-            "qexp-integration",
-            [
-                sys.executable,
-                "-m",
-                "tox",
-                "run",
-                "--workdir",
-                str(workdir),
-                "-e",
-                "qexp-integration",
-            ],
-        ),
+        ("qexp-integration", _qexp_integration_stage_command(workdir)),
     )
 
 
@@ -293,6 +334,8 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     workdir = tox_work_dir()
     if preflight_args.profile == "feature":
+        if preflight_args.full:
+            return _run_feature_full_preflight(workdir)
         return run(
             [
                 sys.executable,

@@ -161,12 +161,11 @@ def cancel_task(
         if task.state["projection"] in {"succeeded", "failed", "cancelled"}:
             return task
         claim = task.claim_control.get("active_claim") or {}
-        from ..runtime.ready_v3 import (
-            apply_task_ready_v3_update,
-            bucket_address_for_task,
-            task_is_ready_v3_indexable,
-            write_dirty_marker,
-        )
+        from ..runtime.admission_contexts import LockedMutationContext, WriteHandle
+        from ..runtime.mutation_contracts import PublicationOutcome, TaskTransitionKind, TruthOutcome
+        from ..runtime.mutation_coordinator import MutationCoordinator, TruthWriteStep
+        from ..runtime.ready_v3 import task_is_ready_v3_indexable
+        from ..runtime.scheduling_mutations import retire_task_scheduling
 
         pre_cancel = TaskRecord.from_dict(task.to_dict())
         has_saved_task = False
@@ -186,7 +185,6 @@ def cancel_task(
         else:
             result_task = None
         if not has_saved_task:
-            cancel_dirty_op: str | None = None
             with record_task_change(
                 cfg,
                 task,
@@ -195,26 +193,71 @@ def cancel_task(
             ):
                 if not claim and task.state["projection"] == "queued":
                     task.state.update({"projection": "cancelled", "reason": "cancelled_by_user"})
-                if task_is_ready_v3_indexable(pre_cancel):
-                    old_bkey = bucket_address_for_task(pre_cancel).bucket_key
-                    cancel_dirty_op = write_dirty_marker(
-                        cfg,
-                        task_ids=[task.task_id],
-                        old_bucket_keys=[old_bkey],
-                        new_bucket_keys=[],
-                        expected_ready_gen={task.task_id: task.ready_generation},
-                    )
+                    retire_task_scheduling(task)
                 task.meta["revision"] += 1
                 task.meta["updated_at"] = utc_now()
-                save_task(cfg, task)
-                if cancel_dirty_op is not None or task.state["projection"] == "cancelled":
-                    apply_task_ready_v3_update(
-                        cfg,
-                        previous_task=pre_cancel,
-                        current_task=task,
-                        op_id=cancel_dirty_op,
-                        delete_marker=True,
+                if task_is_ready_v3_indexable(pre_cancel) or task.state["projection"] == "cancelled":
+                    handle = WriteHandle(cfg)
+                    locked_ctx = LockedMutationContext(cfg, lock_scope=(f"task:{task.task_id}",))
+                    coordinator = MutationCoordinator(cfg)
+                    plan = coordinator.plan_transition(
+                        handle,
+                        TaskTransitionKind.QUEUED_CANCELLATION,
+                        previous_tasks=[pre_cancel],
+                        current_tasks=[task],
+                        expected_ready_gen={task.task_id: pre_cancel.ready_generation},
                     )
+                    prepared = coordinator.prepare_locked(
+                        locked_ctx,
+                        plan,
+                        before_tasks=[pre_cancel],
+                        planned_after_tasks=[task],
+                    )
+                    truth_result = None
+                    publication_result = None
+                    clear_error = None
+                    commit_started = False
+                    try:
+                        commit_started = True
+                        truth_result = coordinator.commit_truth(
+                            locked_ctx,
+                            prepared,
+                            write_steps=[TruthWriteStep("save_task", lambda: save_task(cfg, task))],
+                        )
+                        publication_result = coordinator.publish_locked(locked_ctx, prepared, truth_result)
+                    finally:
+                        if truth_result is None:
+                            coordinator.clear_intent(
+                                locked_ctx,
+                                prepared.op_id,
+                                (
+                                    TruthOutcome.OUTCOME_UNKNOWN
+                                    if commit_started
+                                    else TruthOutcome.DEFINITELY_NOT_COMMITTED
+                                ),
+                                PublicationOutcome.UNKNOWN if commit_started else PublicationOutcome.NOT_PUBLISHED,
+                            )
+                        else:
+                            if publication_result is not None:
+                                pub_outcome = publication_result.outcome
+                            elif truth_result.outcome is TruthOutcome.DEFINITELY_NOT_COMMITTED:
+                                pub_outcome = PublicationOutcome.NOT_PUBLISHED
+                            else:
+                                pub_outcome = PublicationOutcome.UNKNOWN
+                            _cleared, clear_error = coordinator.clear_intent(
+                                locked_ctx,
+                                prepared.op_id,
+                                truth_result.outcome,
+                                pub_outcome,
+                            )
+                    if truth_result.error is not None:
+                        raise truth_result.error
+                    if publication_result is not None and publication_result.error is not None:
+                        raise publication_result.error
+                    if clear_error is not None:
+                        raise clear_error
+                else:
+                    save_task(cfg, task)
     if cancel_result is not None:
         if cancel_result.reservation_id and cancel_result.reservation_machine_name == cfg.machine_name:
             _release_task_reservation(

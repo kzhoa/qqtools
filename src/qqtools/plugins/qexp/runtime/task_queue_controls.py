@@ -2,21 +2,110 @@
 
 from __future__ import annotations
 
-from typing import Any, Iterable, Literal
+from contextlib import AbstractContextManager, nullcontext
+from typing import Any, Callable, Iterable, Literal
 
+from ..config_types import RootConfig
+from .admission_contexts import LockedMutationContext, WriteHandle
 from .locks import task_writer_lock
+from .mutation_contracts import PublicationOutcome, TaskTransitionKind, TruthOutcome
+from .mutation_coordinator import (
+    MutationCoordinator,
+    PreparedTransition,
+    PublicationResult,
+    TruthCommitResult,
+    TruthWriteStep,
+)
+from .placement import TaskPlacement
 from .project_format import validate_project_format
 from .rank_authority import allocate_back, allocate_front
-from .ready_v3 import (
-    apply_task_ready_v3_update,
-    bucket_address_for_task,
-    delete_dirty_marker,
-    task_is_ready_v3_indexable,
-    validate_and_stage_dirty_mutation,
-    write_dirty_marker,
+from .records import TaskRecord, utc_now, validate_identifier
+from .scheduling_mutations import (
+    pause_task_scheduling,
+    reorder_task_rank,
+    resume_task_scheduling,
+    update_task_placement,
 )
-from .records import TaskRecord, new_id, utc_now, validate_identifier
 from .tasks import load_task, save_task
+
+
+class _PrepareRejectedError(RuntimeError):
+    """Internal signal that MutationCoordinator.prepare_locked rejected the transition."""
+
+
+def _execute_queue_control_transition(
+    cfg: RootConfig,
+    previous: TaskRecord,
+    after: TaskRecord,
+    *,
+    context_factory: Callable[[PreparedTransition], AbstractContextManager[Any]] | None = None,
+) -> None:
+    """Run an ORDINARY_QUEUE_CONTROL transition through MutationCoordinator."""
+    handle = WriteHandle(cfg)
+    locked_ctx = LockedMutationContext(cfg, lock_scope=(f"task:{after.task_id}",))
+    coordinator = MutationCoordinator(cfg)
+    plan = coordinator.plan_transition(
+        handle,
+        TaskTransitionKind.ORDINARY_QUEUE_CONTROL,
+        previous_tasks=[previous],
+        current_tasks=[after],
+    )
+    try:
+        prepared = coordinator.prepare_locked(
+            locked_ctx,
+            plan,
+            before_tasks=[previous],
+            planned_after_tasks=[after],
+        )
+    except RuntimeError as exc:
+        raise _PrepareRejectedError(str(exc)) from exc
+
+    truth_result: TruthCommitResult | None = None
+    publication_result: PublicationResult | None = None
+    clear_error: BaseException | None = None
+    commit_started = False
+    try:
+        ctx = context_factory(prepared) if context_factory is not None else nullcontext()
+        with ctx:
+            commit_started = True
+            truth_result = coordinator.commit_truth(
+                locked_ctx,
+                prepared,
+                write_steps=[TruthWriteStep("save_task", lambda: save_task(cfg, after))],
+            )
+            if truth_result.error is not None:
+                raise truth_result.error
+            publication_result = coordinator.publish_locked(locked_ctx, prepared, truth_result)
+            if publication_result.error is not None:
+                raise publication_result.error
+    finally:
+        if truth_result is None:
+            coordinator.clear_intent(
+                locked_ctx,
+                prepared.op_id,
+                TruthOutcome.OUTCOME_UNKNOWN if commit_started else TruthOutcome.DEFINITELY_NOT_COMMITTED,
+                PublicationOutcome.UNKNOWN if commit_started else PublicationOutcome.NOT_PUBLISHED,
+            )
+        else:
+            if publication_result is not None:
+                pub_outcome = publication_result.outcome
+            elif truth_result.outcome is TruthOutcome.DEFINITELY_NOT_COMMITTED:
+                pub_outcome = PublicationOutcome.NOT_PUBLISHED
+            else:
+                pub_outcome = PublicationOutcome.UNKNOWN
+            _cleared, clear_error = coordinator.clear_intent(
+                locked_ctx,
+                prepared.op_id,
+                truth_result.outcome,
+                pub_outcome,
+            )
+
+    if truth_result.error is not None:
+        raise truth_result.error
+    if publication_result is not None and publication_result.error is not None:
+        raise publication_result.error
+    if clear_error is not None:
+        raise clear_error
 
 
 def _require_ranked_project(cfg: object) -> None:
@@ -297,33 +386,11 @@ def move_tasks(
                     )
                     continue
                 previous = TaskRecord.from_dict(task.to_dict())
-                old_bkey = (
-                    bucket_address_for_task(previous).bucket_key if task_is_ready_v3_indexable(previous) else None
-                )
-                new_ready_gen = task.ready_generation + 1
-                op_id: str | None = None
-                if old_bkey is not None:
-                    op_id = write_dirty_marker(
-                        cfg,
-                        task_ids=[tid],
-                        old_bucket_keys=[old_bkey],
-                        new_bucket_keys=[old_bkey],
-                        expected_ready_gen={tid: new_ready_gen},
-                    )
-                old_rank = task.scheduling["queue_rank"]
-                task.scheduling["queue_rank"] = new_rank
-                task.ready_generation = new_ready_gen
+                old_rank = previous.queue_rank
+                reorder_task_rank(task, new_rank)
                 task.meta["revision"] += 1
                 task.meta["updated_at"] = utc_now()
-                save_task(cfg, task)
-                if old_bkey is not None:
-                    apply_task_ready_v3_update(
-                        cfg,
-                        previous_task=previous,
-                        current_task=task,
-                        op_id=op_id,
-                        delete_marker=True,
-                    )
+                _execute_queue_control_transition(cfg, previous, task)
                 accepted.append(
                     {
                         "task_id": tid,
@@ -431,33 +498,11 @@ def pause_tasks(
                 skipped.append({"task_id": tid, "reason": "already_paused"})
                 continue
             previous = TaskRecord.from_dict(task.to_dict())
-            old_bkey = bucket_address_for_task(previous).bucket_key if task_is_ready_v3_indexable(previous) else None
-            new_ready_gen = task.ready_generation + 1
-            op_id: str | None = None
-            if old_bkey is not None:
-                op_id = write_dirty_marker(
-                    cfg,
-                    task_ids=[tid],
-                    old_bucket_keys=[old_bkey],
-                    new_bucket_keys=[],
-                    expected_ready_gen={tid: new_ready_gen},
-                )
             now = utc_now()
-            task.scheduling["paused"] = True
-            task.scheduling["paused_at"] = now
-            task.state["reason"] = "task_paused"
-            task.ready_generation = new_ready_gen
+            pause_task_scheduling(task, paused_at=now)
             task.meta["revision"] += 1
             task.meta["updated_at"] = now
-            save_task(cfg, task)
-            if old_bkey is not None:
-                apply_task_ready_v3_update(
-                    cfg,
-                    previous_task=previous,
-                    current_task=task,
-                    op_id=op_id,
-                    delete_marker=True,
-                )
+            _execute_queue_control_transition(cfg, previous, task)
             accepted.append({"task_id": tid, "queue_rank": task.queue_rank, "paused_at": now})
 
     return _envelope("task_pause", dry_run=dry_run, accepted=accepted, skipped=skipped, failed=failed)
@@ -557,36 +602,16 @@ def resume_tasks(
             if not task.is_paused:
                 skipped.append({"task_id": tid, "reason": "not_paused"})
                 continue
-            target_addr = bucket_address_for_task(task)
             previous = TaskRecord.from_dict(task.to_dict())
-            new_ready_gen = task.ready_generation + 1
             now = utc_now()
-            try:
-                op_id = validate_and_stage_dirty_mutation(
-                    cfg,
-                    task_ids=[tid],
-                    old_bucket_keys=[],
-                    new_buckets=[target_addr],
-                    expected_ready_gen={tid: new_ready_gen},
-                )
-            except RuntimeError as exc:
-                failed.append({"task_id": tid, "reason": "subset_cap_exceeded", "message": str(exc)})
-                continue
-            task.scheduling["paused"] = False
-            task.scheduling["paused_at"] = None
-            if task.state.get("reason") == "task_paused":
-                task.state["reason"] = None
-            task.ready_generation = new_ready_gen
+            resume_task_scheduling(task)
             task.meta["revision"] += 1
             task.meta["updated_at"] = now
-            save_task(cfg, task)
-            apply_task_ready_v3_update(
-                cfg,
-                previous_task=previous,
-                current_task=task,
-                op_id=op_id,
-                delete_marker=True,
-            )
+            try:
+                _execute_queue_control_transition(cfg, previous, task)
+            except _PrepareRejectedError as exc:
+                failed.append({"task_id": tid, "reason": "subset_cap_exceeded", "message": str(exc)})
+                continue
             accepted.append({"task_id": tid, "queue_rank": task.queue_rank})
 
     return _envelope("task_resume", dry_run=dry_run, accepted=accepted, skipped=skipped, failed=failed)
@@ -615,7 +640,7 @@ def set_task_placement(
     elif machines:
         raise ValueError("--group-pool cannot be combined with --worker.")
 
-    new_placement = {"mode": mode, "machines": normalized_machines}
+    new_placement = TaskPlacement(mode=mode, machines=tuple(normalized_machines)).to_dict()
     ordered_ids = _ordered_unique(task_ids)
     accepted: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
@@ -714,74 +739,36 @@ def set_task_placement(
                 continue
 
             previous = TaskRecord.from_dict(task.to_dict())
-            old_bkey = bucket_address_for_task(previous).bucket_key if task_is_ready_v3_indexable(previous) else None
-            new_ready_gen = task.ready_generation + 1
             now = utc_now()
-            planned_op_id = new_id()
-
-            # Compute post-image target address BEFORE writing journal or Task truth
-            candidate_after = TaskRecord.from_dict(task.to_dict())
-            candidate_after.placement = dict(new_placement)
-            new_addr = bucket_address_for_task(candidate_after) if task_is_ready_v3_indexable(candidate_after) else None
-            new_bkey = new_addr.bucket_key if new_addr is not None else None
-
-            if old_bkey is not None or new_addr is not None:
-                try:
-                    validate_and_stage_dirty_mutation(
-                        cfg,
-                        task_ids=[tid],
-                        old_bucket_keys=[old_bkey] if old_bkey else [],
-                        new_buckets=[new_addr] if new_addr is not None else [],
-                        expected_ready_gen={tid: new_ready_gen},
-                        op_id=planned_op_id,
-                        removals_by_bucket=({old_bkey: {tid}} if old_bkey else None),
-                    )
-                except RuntimeError as exc:
-                    failed.append({"task_id": tid, "reason": "subset_cap_exceeded", "message": str(exc)})
-                    continue
-
-            from contextlib import nullcontext
+            update_task_placement(task, new_placement)
+            task.meta["revision"] += 1
+            task.meta["updated_at"] = now
 
             from .group_discovery.task_change_journal import record_task_change
             from .paths import group_path
 
-            change_ctx = (
-                record_task_change(
+            def _make_change_ctx(prepared: PreparedTransition) -> AbstractContextManager[Any]:
+                if task.group_name is None or not group_path(cfg.shared_root, task.group_name).exists():
+                    return nullcontext()
+                has_bucket_change = bool(prepared.plan.old_bucket_keys or prepared.plan.new_buckets)
+                return record_task_change(
                     cfg,
                     task,
                     "availability",
                     details={
-                        "reserved_generation": new_ready_gen,
-                        "placement": new_placement,
+                        "reserved_generation": task.ready_generation,
+                        "placement": dict(new_placement),
                         "previous_placement": dict(previous.placement) if previous.placement else None,
-                        "old_bucket_key": old_bkey,
-                        "ready_v3_op_id": planned_op_id if (old_bkey is not None or new_bkey is not None) else None,
+                        "old_bucket_key": prepared.plan.old_bucket_keys[0] if prepared.plan.old_bucket_keys else None,
+                        "ready_v3_op_id": prepared.op_id if has_bucket_change else None,
                     },
                 )
-                if task.group_name is not None and group_path(cfg.shared_root, task.group_name).exists()
-                else nullcontext()
-            )
+
             try:
-                with change_ctx:
-                    task.placement = dict(new_placement)
-                    task.ready_generation = new_ready_gen
-                    task.meta["revision"] += 1
-                    task.meta["updated_at"] = now
-                    save_task(cfg, task)
-                    if old_bkey is not None or new_bkey is not None:
-                        apply_task_ready_v3_update(
-                            cfg,
-                            previous_task=previous,
-                            current_task=task,
-                            op_id=planned_op_id,
-                            delete_marker=True,
-                        )
-            except BaseException:
-                if (old_bkey is not None or new_bkey is not None) and load_task(
-                    cfg, tid
-                ).ready_generation == previous.ready_generation:
-                    delete_dirty_marker(cfg, planned_op_id)
-                raise
+                _execute_queue_control_transition(cfg, previous, task, context_factory=_make_change_ctx)
+            except _PrepareRejectedError as exc:
+                failed.append({"task_id": tid, "reason": "subset_cap_exceeded", "message": str(exc)})
+                continue
             accepted.append({"task_id": tid, "queue_rank": task.queue_rank, "placement": dict(new_placement)})
 
     return _envelope("task_placement_set", dry_run=dry_run, accepted=accepted, skipped=skipped, failed=failed)

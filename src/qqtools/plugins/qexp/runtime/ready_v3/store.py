@@ -400,8 +400,11 @@ def write_dirty_marker(
     op_id: str | None = None,
     submission_op_id: str | None = None,
     subset_specs: dict[str, list[list[str]]] | None = None,
+    mutation_fence: Callable[[], None] | None = None,
 ) -> str:
     """Persist a write-ahead dirty marker before committing authoritative Task truth."""
+    if mutation_fence is not None:
+        mutation_fence()
     ready_v3_dirty_dir(cfg.shared_root).mkdir(parents=True, exist_ok=True)
     marker_id = op_id or new_id()
     marker_doc = {
@@ -419,7 +422,8 @@ def write_dirty_marker(
         }
     }
     path = ready_v3_dirty_marker_path(cfg.shared_root, marker_id)
-    atomic_replace(path, marker_doc)
+    with fenced_mutations(cfg.shared_root, mutation_fence):
+        atomic_replace(path, marker_doc)
     return marker_id
 
 
@@ -532,6 +536,8 @@ def validate_and_stage_dirty_mutation(
     op_id: str | None = None,
     submission_op_id: str | None = None,
     removals_by_bucket: dict[str, set[str]] | None = None,
+    allow_subset_cap_overflow: bool = False,
+    mutation_fence: Callable[[], None] | None = None,
 ) -> str:
     """Validate owner subset capacity (including drained and pending dirty subsets) and write dirty marker atomically."""
     from .layout import subset_id_for_machines
@@ -559,6 +565,7 @@ def validate_and_stage_dirty_mutation(
             expected_ready_gen=expected_ready_gen,
             op_id=op_id,
             submission_op_id=submission_op_id,
+            mutation_fence=mutation_fence,
         )
 
     owner_keys = sorted(subset_specs_by_owner)
@@ -570,67 +577,69 @@ def validate_and_stage_dirty_mutation(
     )
     bucket_lock_ids = sorted({bucket_lock_id(k) for k in touched_bkeys})
     with ready_v3_catalog_lock(root):
-        _require_active_ready_v3_state(cfg, allow_degraded=False)
+        _require_active_ready_v3_state(cfg, allow_degraded=allow_subset_cap_overflow)
         owners_doc = read_ready_v3_owners(cfg, require_present=True)
         owners_entries = owners_doc["entries"]
         with sorted_ready_v3_owner_locks(root, owner_keys):
             with sorted_ready_v3_bucket_locks(root, bucket_lock_ids):
-                pending_by_owner = _pending_dirty_subsets_by_owner(cfg, exclude_op_id=op_id)
-                for owner_key in owner_keys:
-                    has_owner = owner_key in owners_entries
-                    manifest = read_owner_manifest(root, owner_key, require_present=has_owner)
-                    subsets_doc = read_owner_subsets(
-                        root,
-                        owner_key,
-                        require_present=bool(
-                            has_owner
-                            and any(
-                                m.get("eligibility_key", "").startswith("subset.") for m in manifest["buckets"].values()
-                            )
-                        ),
-                    )
-                    existing = set(subsets_doc.get("entries", ()))
-                    new_bkey_set = set(new_bkey_list)
-                    active_in_manifest: set[str] = set()
-                    surviving_subsets: set[str] = set()
-                    for bname, bmeta in manifest["buckets"].items():
-                        elig = str(bmeta.get("eligibility_key") or "")
-                        if not elig.startswith("subset."):
-                            continue
-                        sid = elig[len("subset.") :]
-                        active_in_manifest.add(sid)
-                        bkey = f"{owner_key}/{bname}"
-                        if bkey in new_bkey_set:
-                            surviving_subsets.add(sid)
-                            continue
-                        rems = removals_by_bucket.get(bkey) if removals_by_bucket else None
-                        entry_count = int(bmeta.get("entry_count", 0))
-                        if entry_count <= 0:
-                            continue
-                        if not rems or len(rems) < entry_count:
-                            surviving_subsets.add(sid)
-                            continue
-                        prev_pages = int(bmeta.get("page_count", 0))
-                        prev_rev = int(bmeta.get("revision", 0))
-                        prev_bounds = bmeta.get("page_bounds") if isinstance(bmeta, dict) else None
-                        entries = _read_all_bucket_entries(
+                if not allow_subset_cap_overflow:
+                    pending_by_owner = _pending_dirty_subsets_by_owner(cfg, exclude_op_id=op_id)
+                    for owner_key in owner_keys:
+                        has_owner = owner_key in owners_entries
+                        manifest = read_owner_manifest(root, owner_key, require_present=has_owner)
+                        subsets_doc = read_owner_subsets(
                             root,
                             owner_key,
-                            bname,
-                            prev_pages,
-                            expected_revision=prev_rev if prev_rev > 0 else None,
-                            page_bounds=prev_bounds,
+                            require_present=bool(
+                                has_owner
+                                and any(
+                                    m.get("eligibility_key", "").startswith("subset.")
+                                    for m in manifest["buckets"].values()
+                                )
+                            ),
                         )
-                        if not {e.task_id for e in entries}.issubset(rems):
-                            surviving_subsets.add(sid)
-                    drained = active_in_manifest - surviving_subsets
-                    pending = pending_by_owner.get(owner_key, set())
-                    combined = (existing - drained) | pending | set(subset_specs_by_owner[owner_key])
-                    if len(combined) > MAX_SUBSETS_PER_OWNER:
-                        raise RuntimeError(
-                            f"ready_v3 subset cap ({MAX_SUBSETS_PER_OWNER}) exceeded for owner "
-                            f"{owner_key!r}. Use group-pool placement or fewer distinct machine subsets."
-                        )
+                        existing = set(subsets_doc.get("entries", ()))
+                        new_bkey_set = set(new_bkey_list)
+                        active_in_manifest: set[str] = set()
+                        surviving_subsets: set[str] = set()
+                        for bname, bmeta in manifest["buckets"].items():
+                            elig = str(bmeta.get("eligibility_key") or "")
+                            if not elig.startswith("subset."):
+                                continue
+                            sid = elig[len("subset.") :]
+                            active_in_manifest.add(sid)
+                            bkey = f"{owner_key}/{bname}"
+                            if bkey in new_bkey_set:
+                                surviving_subsets.add(sid)
+                                continue
+                            rems = removals_by_bucket.get(bkey) if removals_by_bucket else None
+                            entry_count = int(bmeta.get("entry_count", 0))
+                            if entry_count <= 0:
+                                continue
+                            if not rems or len(rems) < entry_count:
+                                surviving_subsets.add(sid)
+                                continue
+                            prev_pages = int(bmeta.get("page_count", 0))
+                            prev_rev = int(bmeta.get("revision", 0))
+                            prev_bounds = bmeta.get("page_bounds") if isinstance(bmeta, dict) else None
+                            entries = _read_all_bucket_entries(
+                                root,
+                                owner_key,
+                                bname,
+                                prev_pages,
+                                expected_revision=prev_rev if prev_rev > 0 else None,
+                                page_bounds=prev_bounds,
+                            )
+                            if not {e.task_id for e in entries}.issubset(rems):
+                                surviving_subsets.add(sid)
+                        drained = active_in_manifest - surviving_subsets
+                        pending = pending_by_owner.get(owner_key, set())
+                        combined = (existing - drained) | pending | set(subset_specs_by_owner[owner_key])
+                        if len(combined) > MAX_SUBSETS_PER_OWNER:
+                            raise RuntimeError(
+                                f"ready_v3 subset cap ({MAX_SUBSETS_PER_OWNER}) exceeded for owner "
+                                f"{owner_key!r}. Use group-pool placement or fewer distinct machine subsets."
+                            )
                 return write_dirty_marker(
                     cfg,
                     task_ids=task_ids,
@@ -640,6 +649,7 @@ def validate_and_stage_dirty_mutation(
                     op_id=op_id,
                     submission_op_id=submission_op_id,
                     subset_specs={k: list(v.values()) for k, v in subset_specs_by_owner.items()},
+                    mutation_fence=mutation_fence,
                 )
 
 
@@ -649,6 +659,7 @@ def _apply_mutations_under_leaf_locks(
     *,
     always_bump_index_revision: bool = True,
     allow_committed_recovery: bool = False,
+    allow_subset_cap_overflow: bool = False,
     mutation_fence: Callable[[], None] | None = None,
 ) -> int:
     """Apply bucket/owner/catalog updates under strict leaf lock order.
@@ -670,7 +681,10 @@ def _apply_mutations_under_leaf_locks(
     with ready_v3_catalog_lock(root):
         if mutation_fence is not None:
             mutation_fence()
-        state = _require_active_ready_v3_state(cfg, allow_degraded=allow_committed_recovery)
+        state = _require_active_ready_v3_state(
+            cfg,
+            allow_degraded=allow_committed_recovery or allow_subset_cap_overflow,
+        )
         owners_doc = read_ready_v3_owners(cfg, require_present=True)
         owners_entries: dict[str, Any] = dict(owners_doc["entries"])
         owners_changed = False
@@ -778,7 +792,10 @@ def _apply_mutations_under_leaf_locks(
                     if subsets_doc is not None:
                         drained_in_op = pre_active_subset_ids - post_active_subset_ids
                         effective_subset_ids = (set(subsets_entries) - drained_in_op) | post_active_subset_ids
-                        if not allow_committed_recovery and len(effective_subset_ids) > MAX_SUBSETS_PER_OWNER:
+                        if (
+                            not (allow_committed_recovery or allow_subset_cap_overflow)
+                            and len(effective_subset_ids) > MAX_SUBSETS_PER_OWNER
+                        ):
                             raise RuntimeError(
                                 f"ready_v3 subset cap ({MAX_SUBSETS_PER_OWNER}) exceeded for owner "
                                 f"{owner_key!r}. Use group-pool placement or fewer distinct machine subsets."

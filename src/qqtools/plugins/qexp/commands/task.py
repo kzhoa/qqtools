@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, Callable
 
 from ..config_types import RootConfig
 from ..layout import ensure_machine_layout, ensure_shared_layout, validate_root_contract
+from ..runtime.admission_contexts import LockedMutationContext, WriteHandle
 from ..runtime.claims import archive_claim
 from ..runtime.dependencies import (
     is_committed_submission_task,
@@ -19,13 +20,15 @@ from ..runtime.dependencies import (
 from ..runtime.dependency_projection import begin_mutation, complete_mutation, synchronize_task_edges
 from ..runtime.group_discovery.changes import record_task_change
 from ..runtime.locks import dependency_lock, schema_writer_lock, sorted_group_locks, task_locks
+from ..runtime.mutation_contracts import PublicationOutcome, TaskTransitionKind, TruthOutcome
+from ..runtime.mutation_coordinator import MutationCoordinator, PreparedTransition, TruthCommitSession
 from ..runtime.operation_store import has_cleanup_operation as has_cleanup_operation
 from ..runtime.operation_store import is_cleanup_blocked as is_cleanup_blocked
 from ..runtime.paths import attempt_path
 from ..runtime.placement import base_placement
 from ..runtime.rank_authority import allocate_back
-from ..runtime.ready_v3 import ReadyIndex
 from ..runtime.records import AttemptRecord, TaskRecord, utc_now, validate_group_name, validate_identifier
+from ..runtime.scheduling_mutations import build_placement, reset_task_for_retry
 from ..runtime.store import atomic_replace, read_json
 from ..runtime.submission import RuntimeSubmissionResult, submit_specs
 from ..runtime.supersession import (
@@ -45,26 +48,32 @@ if TYPE_CHECKING:
 def _stage_ranked_retry(cfg: RootConfig, task: TaskRecord) -> tuple[dict[str, Any], str]:
     """Compute ranked placement and atomically pre-stage ready_v3 dirty marker before retry/supersession truth writes."""
     target_placement = base_placement(task).to_dict()
-    staged_doc = task.to_dict()
-    staged_doc["task"]["placement"] = target_placement
-    staged_doc["task"]["scheduling"] = {
-        "queue_rank": 0,
-        "paused": False,
-        "paused_at": None,
-        "gather": None,
-    }
-    staged_doc["task"]["ready_generation"] = task.ready_generation + 1
-    staged_doc["task"]["claim_control"]["active_claim"] = None
-    staged_doc["task"]["control"]["cancellation_requested_at"] = None
-    staged_doc["task"]["state"] = {
+    staged = TaskRecord.from_dict(task.to_dict())
+    staged.claim_control["active_claim"] = None
+    staged.control["cancellation_requested_at"] = None
+    staged.state = {
         **task.state,
         "projection": "queued",
         "reason": None,
         "phase_changed_at": task.state.get("phase_changed_at") or utc_now(),
     }
-    staged = TaskRecord.from_dict(staged_doc)
-    dirty_op = ReadyIndex(cfg).prepare_locked(previous_task=None, current_task=staged)
-    return target_placement, dirty_op
+    reset_task_for_retry(staged, queue_rank=0, placement=target_placement)
+    handle = WriteHandle(cfg)
+    locked_ctx = LockedMutationContext(cfg, lock_scope=(f"task:{task.task_id}",))
+    coordinator = MutationCoordinator(cfg)
+    plan = coordinator.plan_transition(
+        handle,
+        TaskTransitionKind.ORDINARY_QUEUE_CONTROL,
+        previous_tasks=(),
+        current_tasks=[staged],
+    )
+    prepared = coordinator.prepare_locked(
+        locked_ctx,
+        plan,
+        before_tasks=(),
+        planned_after_tasks=[staged],
+    )
+    return target_placement, prepared.op_id
 
 
 def _commit_ranked_retry_state(
@@ -73,26 +82,58 @@ def _commit_ranked_retry_state(
     target_placement: dict[str, Any],
     dirty_op: str,
     save_fn: Callable[[RootConfig, TaskRecord], None] | None = None,
+    allocate_back_fn: Callable[..., list[int]] | None = None,
 ) -> None:
     """Allocate a fresh back rank, persist Task truth, and publish ready_v3 membership under staged dirty marker."""
-    fresh_rank = allocate_back(cfg, 1)[0]
-    task.placement = target_placement
-    task.scheduling = {
-        "queue_rank": fresh_rank,
-        "paused": False,
-        "paused_at": None,
-        "gather": None,
-    }
-    task.ready_generation = task.ready_generation + 1
-    task.meta["revision"] += 1
-    task.meta["updated_at"] = utc_now()
-    (save_fn or save_task)(cfg, task)
-    ReadyIndex(cfg).publish_locked(
-        previous_task=None,
-        current_task=task,
+    handle = WriteHandle(cfg)
+    locked_ctx = LockedMutationContext(cfg, lock_scope=(f"task:{task.task_id}",))
+    coordinator = MutationCoordinator(cfg)
+    plan = coordinator.plan_transition(
+        handle,
+        TaskTransitionKind.ORDINARY_QUEUE_CONTROL,
+        previous_tasks=(),
+        current_tasks=[task],
         op_id=dirty_op,
-        delete_marker=True,
     )
+    prepared = PreparedTransition(
+        plan=plan,
+        op_id=dirty_op,
+        policy=plan.policy,
+        before_tasks=(),
+        planned_after_tasks=(task,),
+    )
+
+    def _commit_fn(session: TruthCommitSession) -> None:
+        allocator = allocate_back_fn or allocate_back
+        fence_fn = locked_ctx.fence.before_write if locked_ctx.fence is not None else None
+        fresh_rank = session.perform_write(
+            "allocate_rank_back",
+            lambda: tuple(allocator(cfg, count=1, mutation_fence=fence_fn)),
+        )[0]
+        reset_task_for_retry(task, queue_rank=fresh_rank, placement=target_placement)
+        task.meta["revision"] += 1
+        task.meta["updated_at"] = utc_now()
+        session.perform_write("save_task", lambda: (save_fn or save_task)(cfg, task))
+
+    truth_result = coordinator.commit_truth(
+        locked_ctx,
+        prepared,
+        commit_fn=_commit_fn,
+        after_tasks=[task],
+    )
+    publication_result = coordinator.publish_locked(locked_ctx, prepared, truth_result)
+    _cleared, clear_error = coordinator.clear_intent(
+        locked_ctx,
+        prepared.op_id,
+        truth_result.outcome,
+        publication_result.outcome,
+    )
+    if truth_result.error is not None:
+        raise truth_result.error
+    if publication_result.error is not None:
+        raise publication_result.error
+    if clear_error is not None:
+        raise clear_error
 
 
 def reject_cleanup_blocked(cfg: RootConfig, task: TaskRecord, action: str) -> None:
@@ -122,9 +163,9 @@ def submit(
     if placement is not None:
         effective_placement = dict(placement)
     elif effective_group is not None:
-        effective_placement = {"mode": "group", "machines": []}
+        effective_placement = build_placement("group", group_name=effective_group)
     else:
-        effective_placement = {"mode": "machines", "machines": ["current"]}
+        effective_placement = build_placement("machines", ["current"])
     item: dict[str, Any] = {
         "task_id": task_id,
         "name": name,
@@ -672,7 +713,12 @@ def _retry_superseded_attempt(cfg: RootConfig, task_id: str, requested_attempt_i
                     except FileNotFoundError:
                         current_task = None
                     if current_task is None or current_task.ready_generation != reserved_generation:
-                        ReadyIndex(cfg).clear_dirty(dirty_op)
+                        MutationCoordinator(cfg).clear_intent(
+                            LockedMutationContext(cfg, lock_scope=(f"task:{task_id}",)),
+                            dirty_op,
+                            TruthOutcome.DEFINITELY_NOT_COMMITTED,
+                            PublicationOutcome.NOT_PUBLISHED,
+                        )
             except (OSError, KeyError, TypeError, ValueError, RuntimeError):
                 pass
 
@@ -859,7 +905,12 @@ def retry(
                     except FileNotFoundError:
                         current_task = None
                     if current_task is None or current_task.ready_generation != reserved_generation:
-                        ReadyIndex(cfg).clear_dirty(dirty_op)
+                        MutationCoordinator(cfg).clear_intent(
+                            LockedMutationContext(cfg, lock_scope=(f"task:{task_id}",)),
+                            dirty_op,
+                            TruthOutcome.DEFINITELY_NOT_COMMITTED,
+                            PublicationOutcome.NOT_PUBLISHED,
+                        )
             except (OSError, KeyError, TypeError, ValueError, RuntimeError):
                 pass
 

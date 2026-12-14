@@ -198,6 +198,11 @@ def validate_project_format(cfg: object) -> dict[str, Any]:
     return schema
 
 
+def classify_project_activation_state(cfg: object) -> str:
+    """Read and classify schema/version.json for exclusive activation/recovery."""
+    return validate_project_schema_for_activation(read_project_schema(cfg))
+
+
 def validate_project_schema(schema: object) -> None:
     if not isinstance(schema, dict):
         raise UnsupportedFormatError(None)

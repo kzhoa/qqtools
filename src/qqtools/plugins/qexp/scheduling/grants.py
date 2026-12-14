@@ -13,7 +13,7 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True, slots=True)
 class PrimaryEmptinessProof:
-    """Watermark-pinned proof of primary-demand absence for ranked_queue_v1."""
+    """Watermark-pinned proof of primary-demand absence."""
 
     lane: str
     activation_epoch: str | None
@@ -22,6 +22,7 @@ class PrimaryEmptinessProof:
     min_exceeded_visible_needed: int | None
     limit_blocked_group_usage: tuple[tuple[str, int], ...]
     ranked_witness: tuple[tuple[str, object], ...] | None = None
+    provider_witness: tuple[tuple[str, object], ...] | None = None
 
     def is_locally_valid(
         self,

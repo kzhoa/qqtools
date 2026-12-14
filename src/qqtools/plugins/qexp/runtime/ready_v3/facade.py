@@ -12,6 +12,7 @@ from ..paths import shared_paths, submission_path
 from ..rank_authority import rank_authority_path, read_rank_authority
 from ..records import TaskRecord
 from ..store import read_json
+from . import store as _store
 from .layout import (
     COMPACTION_DEAD_THRESHOLD,
     MAX_SUBSETS_PER_OWNER,
@@ -30,7 +31,6 @@ from .store import (
     BucketEntry,
     BucketMutation,
     ReadyV3StorageError,
-    _apply_mutations_under_leaf_locks,
     _compact_stale_prefixes_bounded,
     advance_ranked_ready_index_build,
     compact_bucket_stale_entries,
@@ -165,14 +165,15 @@ class ReadyIndex:
         self.cfg = cfg
         self.shared_root: Path = cfg.shared_root
 
-    def _require_active_state(self) -> dict[str, Any]:
+    def _require_active_state(self, *, allow_degraded: bool = False) -> dict[str, Any]:
         state = read_ready_v3_state(self.cfg)
         if state is None:
             raise ReadyV3StorageError(
                 f"Missing or corrupt ready_v3 state at {ready_v3_state_path(self.shared_root)}; rebuild required."
             )
-        if state.get("state") != "active":
-            raise ReadyV3StorageError(f"ready_v3 state is {state.get('state')!r}, expected ['active'].")
+        allowed = {"active", "degraded"} if allow_degraded else {"active"}
+        if state.get("state") not in allowed:
+            raise ReadyV3StorageError(f"ready_v3 state is {state.get('state')!r}, expected {sorted(allowed)!r}.")
         return state
 
     def prepare_locked(
@@ -187,9 +188,11 @@ class ReadyIndex:
         op_id: str | None = None,
         submission_op_id: str | None = None,
         removals_by_bucket: dict[str, set[str]] | None = None,
+        allow_subset_cap_overflow: bool = False,
+        mutation_fence: Callable[[], None] | None = None,
     ) -> str:
         """Validate MAX_SUBSETS_PER_OWNER and persist write-ahead dirty marker BEFORE truth mutation."""
-        self._require_active_state()
+        self._require_active_state(allow_degraded=allow_subset_cap_overflow)
         if task_ids is None:
             if previous_task is None and current_task is None:
                 raise ValueError("prepare_locked requires either task_ids or previous_task/current_task.")
@@ -233,6 +236,8 @@ class ReadyIndex:
             op_id=op_id,
             submission_op_id=submission_op_id,
             removals_by_bucket=resolved_removals,
+            allow_subset_cap_overflow=allow_subset_cap_overflow,
+            mutation_fence=mutation_fence,
         )
 
     def publish_locked(
@@ -246,6 +251,7 @@ class ReadyIndex:
         verify: bool = True,
         always_bump_index_revision: bool = True,
         allow_committed_recovery: bool = False,
+        allow_subset_cap_overflow: bool = False,
         mutation_fence: Callable[[], None] | None = None,
     ) -> int:
         """Update buckets/manifests/catalog under normative leaf lock order, bump index_revision, and verify."""
@@ -284,11 +290,12 @@ class ReadyIndex:
             mutations_list = []
 
         if mutations_list:
-            new_rev = _apply_mutations_under_leaf_locks(
+            new_rev = _store._apply_mutations_under_leaf_locks(
                 self.cfg,
                 mutations_list,
                 always_bump_index_revision=always_bump_index_revision,
                 allow_committed_recovery=allow_committed_recovery,
+                allow_subset_cap_overflow=allow_subset_cap_overflow,
                 mutation_fence=mutation_fence,
             )
             if verify:
@@ -338,6 +345,7 @@ class ReadyIndex:
         *,
         op_id: str | None = None,
         verify: bool = True,
+        mutation_fence: Callable[[], None] | None = None,
     ) -> int:
         """Publish committed Submission tasks to ready_v3 and clear only its own dirty marker."""
         sub_file = submission_path(self.shared_root, operation_id)
@@ -377,11 +385,12 @@ class ReadyIndex:
                 mutations=mutations,
                 verify=verify,
                 allow_committed_recovery=True,
+                mutation_fence=mutation_fence,
             )
         else:
             state = read_ready_v3_state(self.cfg)
             new_rev = int(state["index_revision"]) if state is not None else 0
-        self.clear_dirty(marker_id)
+        self.clear_dirty(marker_id, mutation_fence=mutation_fence)
         return new_rev
 
     def abort_submission(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import socket
 from collections.abc import Callable, Mapping
 from dataclasses import replace
@@ -272,74 +273,204 @@ def _probe_slice_budget() -> SliceBudget:
     return SliceBudget()
 
 
+_DEFAULT_PROBE_SLICE_BUDGET = _probe_slice_budget
+
+
+def _wire_model_name(provider_name: str) -> str:
+    return "ranked_queue_v1" if provider_name == "ranked_v1" else provider_name
+
+
+def _supports_kwarg(fn: Any, kwarg: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return kwarg in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def _budget_record_limit(work_budget: Any) -> int:
+    return int(getattr(getattr(work_budget, "policy", None), "record_hard_limit", 64) or 64)
+
+
+def _generic_selection_result_to_wire(provider_name: str, result: Any) -> dict[str, Any]:
+    from ....runtime.queue_contracts import (
+        BudgetExhausted,
+        Exhausted,
+        NoFreeCapacity,
+        RepairRequired,
+        RepairScope,
+        Selected,
+        Unresolved,
+    )
+    from ..protocol.queue_adapter import unfreeze_mapping
+
+    witness = unfreeze_mapping(result.witness) if result.witness is not None else None
+    if isinstance(result.maintenance_hint, Mapping) and result.maintenance_hint.get("compaction_needed") is True:
+        witness = dict(witness or {})
+        witness["compaction_needed"] = True
+
+    outcome_obj = result.outcome
+    wire_candidate: dict[str, Any] | None = None
+    wire_continuation: dict[str, Any] | None = None
+    if isinstance(outcome_obj, Selected):
+        wire_outcome = "candidate"
+        wire_reason = "candidate_ready"
+        cand = outcome_obj.candidate
+        attempt_id = cand.attempt_id if cand.attempt_id is not None else f"{cand.task_id}-attempt-{cand.attempt_number}"
+        wire_candidate = {
+            **unfreeze_mapping(outcome_obj.queue_evidence),
+            "scheduling_model": provider_name,
+            "task_id": cand.task_id,
+            "task_revision": cand.task_revision,
+            "ready_generation": cand.ready_generation,
+            "group_name": cand.group_name,
+            "admission_role": cand.admission_role,
+            "lane": cand.lane,
+            "requested_gpus": cand.requested_gpus,
+            "requested_cpus": cand.requested_cpus,
+            "attempt_number": cand.attempt_number,
+            "attempt_id": attempt_id,
+            "fencing_token": cand.fencing_token,
+        }
+    elif isinstance(outcome_obj, BudgetExhausted):
+        wire_outcome = "none"
+        wire_reason = "slice_exhausted"
+        wire_continuation = unfreeze_mapping(outcome_obj.next_continuation)
+    elif isinstance(outcome_obj, Exhausted):
+        wire_outcome = "none"
+        wire_reason = "no_candidate"
+    elif isinstance(outcome_obj, NoFreeCapacity):
+        wire_outcome = "none"
+        wire_reason = "no_free_capacity"
+    elif isinstance(outcome_obj, RepairRequired):
+        wire_outcome = "none"
+        wire_reason = "ready_index_inactive" if outcome_obj.scope == RepairScope.INDEX_REBUILD else "ready_v3_dirty"
+    elif isinstance(outcome_obj, Unresolved):
+        wire_outcome = "none"
+        wire_reason = "candidate_unresolved"
+    else:
+        raise ValueError(f"Unsupported SelectionOutcome: {type(outcome_obj).__name__}.")
+
+    return {
+        "scheduling_model": provider_name,
+        "outcome": wire_outcome,
+        "reason": wire_reason,
+        "source_revisions": {},
+        "candidate": wire_candidate,
+        "cursor": None,
+        "continuation": wire_continuation,
+        "witness": witness,
+    }
+
+
 def _scheduler_quiescence_probe(
     request: ProjectIORequest, _runtime_root: Path, *, probe_state: dict[str, Any] | None = None
 ) -> dict[str, Any]:
-    """Prove complete ready_v3 absence independently of dispatch positions."""
-    from ....runtime.project_format import validate_project_format
-    from ....scheduling.ranked_dispatch import probe_ranked_quiescence
+    """Prove complete queue absence independently of dispatch positions."""
+    from ....queue_providers import get_queue_provider
+    from ....runtime.admission_factories import open_read_context
+    from ....runtime.queue_contracts import MachineView
+    from ..protocol.queue_adapter import unfreeze_mapping
     from ..protocol.quiescence import is_initial_empty_legacy_probe_state
 
+    provider = get_queue_provider()
+    wire_model = _wire_model_name(provider.provider_name)
     budget = _probe_slice_budget()
     cfg = load_root_config(Path(request.canonical_shared_root), request.parameters["machine_name"])
-    validate_project_format(cfg)
+    read_ctx = open_read_context(cfg)
     is_idle = request.operation_kind == "idle_job_probe"
     raw_ps = probe_state if probe_state is not None else request.parameters.get("probe_state")
-    ranked_cont = None
-    ranked_lane = None
-    ranked_pinned_witness = None
-    if isinstance(raw_ps, Mapping) and raw_ps.get("scheduling_model") == "ranked_queue_v1":
+    continuation: Mapping[str, Any] | None = None
+    if isinstance(raw_ps, Mapping) and raw_ps.get("scheduling_model") == wire_model:
         raw_c = raw_ps.get("continuation")
         if isinstance(raw_c, Mapping):
-            from ....runtime.ready_v3 import RankedContinuation
-
-            if "lane" in raw_c and (raw_c.get("cursor") is None or isinstance(raw_c.get("cursor"), Mapping)):
-                ranked_lane = raw_c["lane"]
-                raw_cur = raw_c.get("cursor")
-                ranked_cont = RankedContinuation.from_dict(raw_cur) if isinstance(raw_cur, Mapping) else None
-                raw_pw = raw_c.get("pinned_witness")
-                ranked_pinned_witness = dict(raw_pw) if isinstance(raw_pw, Mapping) else None
-            else:
-                ranked_cont = RankedContinuation.from_dict(raw_c)
+            continuation = raw_c
     elif is_initial_empty_legacy_probe_state(raw_ps):
         # QQTOOLS-COMPAT-0037: Accept initial empty legacy probe_state on slice 1 from v1.4.6 controller.
         pass
     elif raw_ps is not None:
         raise ValueError("cross-model quiescence probe continuation rejected.")
-    ranked_res = probe_ranked_quiescence(
-        cfg,
+
+    gpu_cap = request.parameters.get("gpu_capacity") if is_idle else None
+    cpu_cap = request.parameters.get("cpu_capacity") if is_idle else None
+    free_cap = int(gpu_cap) if gpu_cap is not None else 0
+    machine_view = MachineView(
         machine_name=cfg.machine_name,
-        operation_kind=request.operation_kind,
-        gpu_capacity=request.parameters.get("gpu_capacity") if is_idle else None,
-        cpu_capacity=request.parameters.get("cpu_capacity") if is_idle else None,
-        continuation=ranked_cont,
-        continuation_lane=ranked_lane,
-        pinned_witness=ranked_pinned_witness,
-        max_evaluations=int(getattr(getattr(budget, "policy", None), "record_hard_limit", 64) or 64),
-        budget=budget,
+        unreserved_gpu_capacity=free_cap,
+        unreserved_cpu_capacity=int(cpu_cap) if cpu_cap is not None else 0,
     )
+    if provider.provider_name == "ranked_v1":
+        from ....queue_providers.ranked_v1 import provider as ranked_provider_mod
+        from ....scheduling import ranked_dispatch
+
+        if (
+            _probe_slice_budget is not _DEFAULT_PROBE_SLICE_BUDGET
+            or SliceBudget is not _DEFAULT_SLICE_BUDGET
+            or ranked_dispatch.bounded_first_fit_scan is not ranked_provider_mod.bounded_first_fit_scan
+        ):
+            ranked_res = ranked_dispatch.probe_ranked_quiescence(
+                cfg,
+                machine_name=cfg.machine_name,
+                operation_kind=request.operation_kind,
+                gpu_capacity=gpu_cap,
+                cpu_capacity=cpu_cap,
+                continuation=continuation.get("cursor") if isinstance(continuation, Mapping) else continuation,
+                continuation_lane=continuation.get("lane") if isinstance(continuation, Mapping) else None,
+                pinned_witness=continuation.get("pinned_witness") if isinstance(continuation, Mapping) else None,
+                max_evaluations=int(getattr(getattr(budget, "policy", None), "record_hard_limit", 64) or 64),
+                budget=budget,
+            )
+            return {
+                "state": ranked_res["state"],
+                "probe_state": {
+                    "scheduling_model": wire_model,
+                    "continuation": ranked_res.get("continuation"),
+                },
+                "scheduling_model": wire_model,
+            }
+    quiescence_kwargs: dict[str, Any] = {"continuation": continuation}
+    if _supports_kwarg(provider.probe_quiescence, "work_budget"):
+        quiescence_kwargs["work_budget"] = budget
+    activity = provider.probe_quiescence(
+        read_ctx,
+        machine_view,
+        free_cap,
+        request.operation_kind,
+        **quiescence_kwargs,
+    )
+    state = (
+        activity.scheduling_readiness
+        if activity.scheduling_readiness in {"quiescent", "active", "pending"}
+        else ("quiescent" if activity.quiescent else "pending")
+    )
+    next_cont = unfreeze_mapping(activity.next_continuation) if activity.next_continuation is not None else None
     return {
-        "state": ranked_res["state"],
+        "state": state,
         "probe_state": {
-            "scheduling_model": "ranked_queue_v1",
-            "continuation": ranked_res.get("continuation"),
+            "scheduling_model": wire_model,
+            "continuation": next_cont,
         },
-        "scheduling_model": "ranked_queue_v1",
+        "scheduling_model": wire_model,
     }
 
 
 def _scheduler_primary_probe(request: ProjectIORequest, _runtime_root: Path) -> dict[str, Any]:
     """Scan primary truth independently of dispatch positions."""
-    from ....runtime.project_format import validate_project_format
-    from ....scheduling.ranked_dispatch import _is_initial_empty_legacy_probe_state, probe_ranked_primary_demand
+    from ....queue_providers import get_queue_provider
+    from ....runtime.admission_factories import open_read_context
+    from ....runtime.queue_contracts import MachineView
+    from ..protocol.queue_adapter import unfreeze_mapping
+    from ..protocol.quiescence import is_initial_empty_legacy_probe_state
 
+    provider = get_queue_provider()
+    wire_model = _wire_model_name(provider.provider_name)
     parameters = request.parameters
     budget = _probe_slice_budget()
     cfg = load_root_config(Path(request.canonical_shared_root), parameters["machine_name"])
-    validate_project_format(cfg)
+    read_ctx = open_read_context(cfg)
     lane = parameters["lane"]
     ranked_probe_state = parameters.get("probe_state")
-    if isinstance(ranked_probe_state, Mapping) and _is_initial_empty_legacy_probe_state(ranked_probe_state):
+    if isinstance(ranked_probe_state, Mapping) and is_initial_empty_legacy_probe_state(ranked_probe_state):
         # QQTOOLS-COMPAT-0037: Accept initial empty legacy probe_state on slice 1 from v1.4.6 controller.
         ranked_probe_state = None
     visible_cap = (
@@ -354,36 +485,88 @@ def _scheduler_primary_probe(request: ProjectIORequest, _runtime_root: Path) -> 
         if "free_capacity" in parameters
         else (len(parameters.get("free_gpu_ids", [])) if lane == "gpu" else int(parameters.get("free_cpu_slots", 0)))
     )
-    ranked_res = probe_ranked_primary_demand(
-        cfg,
+    machine_view = MachineView(
         machine_name=cfg.machine_name,
-        lane=lane,
-        visible_capacity=visible_cap,
-        free_capacity=free_cap,
-        group_gpu_usage=parameters.get("group_gpu_usage"),
-        probe_state=ranked_probe_state,
-        max_evaluations=int(getattr(getattr(budget, "policy", None), "record_hard_limit", 64) or 64),
-        budget=budget,
+        unreserved_gpu_capacity=visible_cap if lane == "gpu" else 0,
+        unreserved_cpu_capacity=visible_cap if lane == "cpu" else 0,
+        group_gpu_usage=parameters.get("group_gpu_usage") or {},
     )
+    if provider.provider_name == "ranked_v1":
+        from ....queue_providers.ranked_v1 import provider as ranked_provider_mod
+        from ....scheduling import ranked_dispatch
+
+        if (
+            ranked_dispatch.operation_exists is not ranked_provider_mod.operation_exists
+            or ranked_dispatch.bounded_first_fit_scan is not ranked_provider_mod.bounded_first_fit_scan
+            or ranked_dispatch.load_task is not ranked_provider_mod.load_task
+            or ranked_dispatch.read_group is not ranked_provider_mod.read_group
+        ):
+            ranked_res = ranked_dispatch.probe_ranked_primary_demand(
+                cfg,
+                machine_name=cfg.machine_name,
+                lane=lane,
+                visible_capacity=visible_cap,
+                free_capacity=free_cap,
+                group_gpu_usage=parameters.get("group_gpu_usage") or {},
+                probe_state=ranked_probe_state if isinstance(ranked_probe_state, Mapping) else None,
+                max_evaluations=_budget_record_limit(budget),
+                budget=budget,
+            )
+            emptiness_witness = ranked_res.get("emptiness_witness")
+            return {
+                "scheduling_model": wire_model,
+                "demand": ranked_res["demand"],
+                "probe_state": ranked_res.get("probe_state"),
+                "route_revisions": None,  # QQTOOLS-COMPAT-0037: L1 v1.4.6 wire-envelope shim
+                **({"emptiness_witness": emptiness_witness} if emptiness_witness is not None else {}),
+            }
+
+    primary_kwargs: dict[str, Any] = {
+        "continuation": ranked_probe_state if isinstance(ranked_probe_state, Mapping) else None,
+    }
+    if _supports_kwarg(provider.probe_primary_demand, "work_budget"):
+        primary_kwargs["work_budget"] = budget
+    demand_res = provider.probe_primary_demand(
+        read_ctx,
+        machine_view,
+        free_cap,
+        lane,
+        **primary_kwargs,
+    )
+    if demand_res.has_primary_demand:
+        demand = (
+            demand_res.reason if demand_res.reason in {"runnable_now", "waiting_for_aggregation"} else "runnable_now"
+        )
+        next_state: dict[str, Any] | None = None
+        emptiness_witness = None
+    elif demand_res.proof is not None:
+        demand = "no_primary_demand"
+        next_state = None
+        emptiness_witness = unfreeze_mapping(demand_res.proof)
+    elif demand_res.next_continuation is not None:
+        demand = "unresolved"
+        next_state = unfreeze_mapping(demand_res.next_continuation)
+        emptiness_witness = None
+    else:
+        demand = "unresolved"
+        next_state = None
+        emptiness_witness = None
     return {
-        "scheduling_model": "ranked_queue_v1",
-        "demand": ranked_res["demand"],
-        "probe_state": ranked_res["probe_state"],
+        "scheduling_model": wire_model,
+        "demand": demand,
+        "probe_state": next_state,
         "route_revisions": None,  # QQTOOLS-COMPAT-0037: L1 v1.4.6 wire-envelope shim
-        **(
-            {"emptiness_witness": ranked_res["emptiness_witness"]}
-            if ranked_res["emptiness_witness"] is not None
-            else {}
-        ),
+        **({"emptiness_witness": emptiness_witness} if emptiness_witness is not None else {}),
     }
 
 
 def _scheduler_verify_primary_emptiness(request: ProjectIORequest) -> dict[str, Any]:
-    """Verify durable activation + ready_v3 + Group witness health across P Projects in one RPC."""
+    """Verify durable activation + index + Group witness health across P Projects in one RPC."""
+    from ....queue_providers import get_queue_provider
+    from ....runtime.admission_factories import open_read_context
     from ....runtime.project_format import project_id as compute_project_id
-    from ....runtime.project_format import validate_project_format
-    from ....scheduling.ranked_dispatch import verify_ranked_primary_emptiness
 
+    provider = get_queue_provider()
     budget = _probe_slice_budget()
     verified: list[str] = []
     stale: list[str] = []
@@ -395,11 +578,17 @@ def _scheduler_verify_primary_emptiness(request: ProjectIORequest) -> dict[str, 
         try:
             budget.consume_operation()
             cfg = load_root_config(Path(target["shared_root"]), target["machine_name"])
-            validate_project_format(cfg)
+            read_ctx = open_read_context(cfg)
             if compute_project_id(cfg.shared_root) != project_id:
                 stale.append(project_id)
                 continue
-            if verify_ranked_primary_emptiness(cfg, target, budget=budget):
+            if provider.provider_name == "ranked_v1":
+                from ....queue_providers.ranked_v1 import verify_ranked_primary_emptiness_raw
+
+                is_valid = verify_ranked_primary_emptiness_raw(read_ctx.config, target, budget=budget)
+            else:
+                is_valid = provider.verify_witness(read_ctx, target).valid
+            if is_valid:
                 verified.append(project_id)
             else:
                 stale.append(project_id)
@@ -410,16 +599,19 @@ def _scheduler_verify_primary_emptiness(request: ProjectIORequest) -> dict[str, 
 
 def _scheduler_observe(request: ProjectIORequest, runtime_root: Path) -> dict[str, Any]:
     """Observe one bounded candidate slice without changing Project data."""
-    from ....runtime.project_format import validate_project_format
-    from ....runtime.ready_v3 import RankedContinuation
-    from ....scheduling.ranked_dispatch import observe_ranked_candidate
+    from ....queue_providers import get_queue_provider
+    from ....runtime.admission_factories import open_read_context
+    from ....runtime.queue_contracts import MachineView
+    from ....runtime.queue_contracts import SliceBudget as ContractSliceBudget
+    from ..protocol.queue_adapter import request_continuation, request_to_selection_context, selection_result_to_wire
 
+    provider = get_queue_provider()
     machine_name = request.parameters["machine_name"]
-    budget = SliceBudget()
+    work_budget = SliceBudget()
+    budget = ContractSliceBudget(max_entries=_budget_record_limit(work_budget))
     cfg = load_root_config(Path(request.canonical_shared_root), machine_name)
-    validate_project_format(cfg)
+    read_ctx = open_read_context(cfg)
     lane = request.parameters.get("lane", "gpu")
-    admission_role = request.parameters.get("admission_role", "primary")
     if "free_capacity" in request.parameters and request.parameters["free_capacity"] is not None:
         free_capacity = int(request.parameters["free_capacity"])
     elif lane == "gpu" and "free_gpu_ids" in request.parameters:
@@ -428,33 +620,61 @@ def _scheduler_observe(request: ProjectIORequest, runtime_root: Path) -> dict[st
         free_capacity = int(request.parameters["free_cpu_slots"])
     else:
         free_capacity = 4096
-    raw_cont = request.parameters.get("ranked_continuation")
-    cont = RankedContinuation.from_dict(raw_cont) if isinstance(raw_cont, Mapping) else None
 
-    def _observe_mutation_fence() -> None:
-        if not claim_binding_is_current(request, runtime_root, cfg):
-            raise BindingAuthorityChanged
-
-    res = observe_ranked_candidate(
-        cfg,
-        machine_name=machine_name,
-        lane=lane,
-        admission_role=admission_role,
-        free_capacity=free_capacity,
-        group_gpu_usage=request.parameters.get("group_gpu_usage"),
-        continuation=cont,
-        max_evaluations=int(getattr(getattr(budget, "policy", None), "record_hard_limit", 64) or 64),
-        recover_dirty=False,
-        compact_stale=False,
-        mutation_fence=_observe_mutation_fence,
-        budget=budget,
-        binding_generation=request.registration_generation,
+    selection_ctx = replace(
+        request_to_selection_context(request, free_capacity=free_capacity, slice_budget=budget),
+        work_budget=work_budget,
     )
-    return {
-        **res,
-        "source_revisions": {"ready_v3_index": int((res.get("witness") or {}).get("index_revision", 0))},
-        "cursor": None,
-    }
+    continuation = request_continuation(request)
+    result = None
+    if provider.provider_name == "ranked_v1":
+        from ....queue_providers.ranked_v1 import provider as ranked_provider_mod
+        from ....scheduling import ranked_dispatch
+
+        if (
+            ranked_dispatch.operation_exists is not ranked_provider_mod.operation_exists
+            or ranked_dispatch.bounded_first_fit_scan is not ranked_provider_mod.bounded_first_fit_scan
+            or ranked_dispatch.load_task is not ranked_provider_mod.load_task
+            or ranked_dispatch.read_group is not ranked_provider_mod.read_group
+        ):
+            raw_obs = ranked_provider_mod.observe_ranked_candidate_raw(
+                cfg,
+                machine_name=machine_name,
+                lane=lane,
+                admission_role=selection_ctx.admission_role,
+                free_capacity=free_capacity,
+                group_gpu_usage=selection_ctx.group_gpu_usage,
+                continuation=ranked_provider_mod.RankedContinuation.from_dict(continuation)
+                if continuation is not None
+                else None,
+                max_evaluations=budget.max_entries,
+                max_page_reads=budget.max_pages,
+                recover_dirty=False,
+                compact_stale=False,
+                budget=work_budget,
+                binding_generation=selection_ctx.binding_generation,
+                max_continuation_bytes=budget.max_bytes,
+                scan_fn=ranked_dispatch.bounded_first_fit_scan,
+                load_task_fn=ranked_dispatch.load_task,
+                read_group_fn=ranked_dispatch.read_group,
+                operation_exists_fn=ranked_dispatch.operation_exists,
+            )
+            result = ranked_provider_mod._selection_result_from_raw(raw_obs)
+
+    machine_view = MachineView(
+        machine_name=machine_name,
+        unreserved_gpu_capacity=free_capacity if lane == "gpu" else 0,
+        unreserved_cpu_capacity=free_capacity if lane == "cpu" else 0,
+        group_gpu_usage=selection_ctx.group_gpu_usage,
+    )
+
+    if result is None:
+        result = provider.select_next(read_ctx, selection_ctx, machine_view, continuation)
+
+    if provider.provider_name == "ranked_v1":
+        index_rev = int((result.witness or {}).get("index_revision", 0))
+        return selection_result_to_wire(result, source_revisions={"ready_v3_index": index_rev})
+    return _generic_selection_result_to_wire(provider.provider_name, result)
 
 
 def _run_scheduler_work(

@@ -1436,11 +1436,12 @@ def _apply_group_cancel_locked(
         return "already_terminal", None
     claim = task.claim_control.get("active_claim") or {}
     if task.state["projection"] == "queued" and not claim:
-        from .ready_v3 import ReadyIndex, task_is_ready_v3_indexable
+        from .admission_contexts import LockedMutationContext, WriteHandle
+        from .mutation_contracts import PublicationOutcome, TaskTransitionKind, TruthOutcome
+        from .mutation_coordinator import MutationCoordinator, TruthWriteStep
+        from .scheduling_mutations import retire_task_scheduling
 
-        ready_index = ReadyIndex(cfg)
         pre_cancel = TaskRecord.from_dict(task.to_dict())
-        cancel_dirty_op: str | None = None
         with record_task_change(
             cfg,
             task,
@@ -1448,23 +1449,66 @@ def _apply_group_cancel_locked(
             details={"operation_id": control["operation_id"], "expected_effect": "queued_cancelled"},
         ):
             _set_group_cancel_request(cfg, task, control)
-            if task_is_ready_v3_indexable(pre_cancel):
-                cancel_dirty_op = ready_index.prepare_locked(
-                    previous_task=pre_cancel,
-                    current_task=None,
-                    expected_ready_gen={task.task_id: task.ready_generation},
-                )
             task.state.update({"projection": "cancelled", "reason": "group_cancelled"})
+            retire_task_scheduling(task)
             task.meta["revision"] += 1
             task.meta["updated_at"] = utc_now()
-            save_task(cfg, task)
-            if cancel_dirty_op is not None or task.state["projection"] == "cancelled":
-                ready_index.publish_locked(
-                    previous_task=pre_cancel,
-                    current_task=task,
-                    op_id=cancel_dirty_op,
-                    delete_marker=True,
+
+            handle = WriteHandle(cfg)
+            locked_ctx = LockedMutationContext(cfg, lock_scope=(f"group:{task.group_name}", f"task:{task.task_id}"))
+            coordinator = MutationCoordinator(cfg)
+            plan = coordinator.plan_transition(
+                handle,
+                TaskTransitionKind.QUEUED_CANCELLATION,
+                previous_tasks=[pre_cancel],
+                current_tasks=[task],
+                expected_ready_gen={task.task_id: pre_cancel.ready_generation},
+            )
+            prepared = coordinator.prepare_locked(
+                locked_ctx,
+                plan,
+                before_tasks=[pre_cancel],
+                planned_after_tasks=[task],
+            )
+            truth_result = None
+            publication_result = None
+            clear_error = None
+            commit_started = False
+            try:
+                commit_started = True
+                truth_result = coordinator.commit_truth(
+                    locked_ctx,
+                    prepared,
+                    write_steps=[TruthWriteStep("save_task", lambda: save_task(cfg, task))],
                 )
+                publication_result = coordinator.publish_locked(locked_ctx, prepared, truth_result)
+            finally:
+                if truth_result is None:
+                    coordinator.clear_intent(
+                        locked_ctx,
+                        prepared.op_id,
+                        TruthOutcome.OUTCOME_UNKNOWN if commit_started else TruthOutcome.DEFINITELY_NOT_COMMITTED,
+                        PublicationOutcome.UNKNOWN if commit_started else PublicationOutcome.NOT_PUBLISHED,
+                    )
+                else:
+                    if publication_result is not None:
+                        pub_outcome = publication_result.outcome
+                    elif truth_result.outcome is TruthOutcome.DEFINITELY_NOT_COMMITTED:
+                        pub_outcome = PublicationOutcome.NOT_PUBLISHED
+                    else:
+                        pub_outcome = PublicationOutcome.UNKNOWN
+                    _cleared, clear_error = coordinator.clear_intent(
+                        locked_ctx,
+                        prepared.op_id,
+                        truth_result.outcome,
+                        pub_outcome,
+                    )
+            if truth_result.error is not None:
+                raise truth_result.error
+            if publication_result is not None and publication_result.error is not None:
+                raise publication_result.error
+            if clear_error is not None:
+                raise clear_error
         return "queued_cancelled", None
     if claim.get("launch_state") == "claimed":
         _set_group_cancel_request(cfg, task, control)

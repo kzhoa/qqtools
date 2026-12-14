@@ -17,7 +17,7 @@ from ..project_resolution import resolve_submission_project
 from ..runtime.dependencies import is_committed_submission_task
 from ..runtime.group_namespace import GroupRecordNotFound, read_group
 from ..runtime.paths import group_path, submission_path
-from ..runtime.placement import base_placement
+from ..runtime.placement import TaskPlacement, base_placement
 from ..runtime.records import TaskRecord, normalize_group_record, validate_group_name, validate_identifier
 from ..runtime.store import read_json
 from ..runtime.submission_plan import SubmissionTargetInvalid
@@ -336,19 +336,16 @@ def prepare_porcelain_clone_request(
 
     src_placement = base_placement(source_task)
     if deduped_placement_workers is not None:
-        effective_placement: dict[str, Any] = {
-            "mode": "machines",
-            "machines": sorted(deduped_placement_workers),
-        }
+        effective_placement = TaskPlacement(mode="machines", machines=tuple(sorted(set(deduped_placement_workers))))
         placement_source = "cli"
     elif no_group:
-        effective_placement = {"mode": "machines", "machines": ["current"]}
+        effective_placement = TaskPlacement(mode="machines", machines=("current",))
         placement_source = "cli"
     elif src_placement.mode == "group" and effective_group is not None:
-        effective_placement = {"mode": "group", "machines": []}
+        effective_placement = TaskPlacement(mode="group")
         placement_source = "inherited"
     else:
-        effective_placement = {"mode": "machines", "machines": list(src_placement.machines)}
+        effective_placement = TaskPlacement(mode="machines", machines=src_placement.machines)
         placement_source = "inherited"
 
     dry_run_group_paused = False
@@ -370,16 +367,14 @@ def prepare_porcelain_clone_request(
                 if existing_worker is not None and existing_worker.get("state") != "active":
                     continue
                 planned_active.add(machine)
-            if effective_placement["mode"] == "group":
+            if effective_placement.mode == "group":
                 if not planned_active:
                     raise SubmissionTargetInvalid(
                         f"Group {effective_group!r} has no active workers for cloned group-pool Task. "
                         "Pass --workers <machine>, --group <new_group>, or --no-group."
                     )
             else:
-                target_machines = [
-                    cfg.machine_name if m == "current" else str(m) for m in (effective_placement.get("machines") or ())
-                ]
+                target_machines = [cfg.machine_name if m == "current" else m for m in effective_placement.machines]
                 missing_workers = [m for m in target_machines if m not in planned_active]
                 if not target_machines or missing_workers:
                     sorted_active = sorted(active_workers)
@@ -422,7 +417,7 @@ def prepare_porcelain_clone_request(
             name=effective_name,
             group=effective_group,
             working_directory=effective_cwd,
-            placement=effective_placement,
+            placement=effective_placement.to_dict(),
             depends_on_task_ids=resolved_deps,
             live_progress_override=effective_live_progress,
             env=effective_env,
@@ -452,7 +447,7 @@ def prepare_porcelain_clone_request(
     )
 
     default_grouped_placement = (
-        "group" if (effective_group is not None and effective_placement["mode"] == "group") else None
+        "group" if (effective_group is not None and effective_placement.mode == "group") else None
     )
 
     request = SubmissionRequest(

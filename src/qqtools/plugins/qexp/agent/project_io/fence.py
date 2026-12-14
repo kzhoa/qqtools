@@ -18,6 +18,7 @@ from ...infrastructure.clock import ClockObservation, _boot_id, holder_safe_dead
 from ...infrastructure.filesystem import read_regular_bytes_limited
 from ...layout import load_machine_registration, load_root_config, validate_root_contract
 from ...runtime.lease import LeasePolicy, load_lease_policy
+from ...runtime.mutation_contracts import MutationFenceCapability
 from ...runtime.paths import machine_project_paths, machine_runtime_paths, shared_paths
 from ...runtime.registration_authority import registration_state
 from ...runtime.registration_protocol import validate_registration as validate_registration_record
@@ -311,9 +312,14 @@ def validate_binding(
         else request.parameters["machine_name"]
     )
     is_activating_upgrade = False
+    is_legacy_upgrade = False
     if request.operation_kind == "upgrade_service":
         from ...config_types import RootConfig as _RootConfig
-        from ...runtime.project_format import is_ranked_queue_activating
+        from ...runtime.project_format import (
+            UnsupportedFormatError,
+            classify_project_activation_state,
+            is_ranked_queue_activating,
+        )
 
         probe_cfg = _RootConfig(
             project_root=shared_root.parent,
@@ -322,20 +328,45 @@ def validate_binding(
             runtime_root=runtime_root,
         )
         is_activating_upgrade = is_ranked_queue_activating(probe_cfg)
-    cfg = load_root_config(
-        shared_root,
-        machine_name,
-        require_initialized=False,
-        allow_activating_fence=is_activating_upgrade,
-    )
-    if request.operation_kind == "activation_consumer_retire" and cfg.shared_root != shared_root:
-        raise ValueError("Project shared root was redirected before activation consumer retirement.")
-    # Claim replay reads existing evidence before enforcing log admission for a new claim.
-    validate_root_contract(
-        cfg,
-        check_attempt_logs=request.operation_kind != "scheduler_claim",
-        allow_activating_fence=is_activating_upgrade,
-    )
+        if not is_activating_upgrade:
+            try:
+                is_legacy_upgrade = classify_project_activation_state(probe_cfg) == "legacy"
+            except UnsupportedFormatError:
+                is_legacy_upgrade = False
+    if is_legacy_upgrade:
+        from ...config_types import RootConfig as _RootConfig
+        from ...runtime.attempt_logs import log_admission_status
+        from ...runtime.group_discovery.activation import validate_group_service_readiness
+        from ...runtime.group_working_set import require_active_index
+        from ...runtime.project_contract import validate_project_layout
+
+        cfg = _RootConfig.from_canonical_paths(
+            shared_root=shared_root,
+            project_root=shared_root.parent,
+            machine_name=machine_name,
+            runtime_root=runtime_root,
+        )
+        validate_project_layout(cfg)
+        readiness = log_admission_status(cfg.shared_root)
+        if readiness["state"] != "ready" and readiness.get("reason") != "current_attempt_log_unavailable":
+            raise RuntimeError(f"Project Attempt log readiness is unverified ({readiness['reason']}).")
+        require_active_index(cfg.shared_root)
+        validate_group_service_readiness(cfg.shared_root)
+    else:
+        cfg = load_root_config(
+            shared_root,
+            machine_name,
+            require_initialized=False,
+            allow_activating_fence=is_activating_upgrade,
+        )
+        if request.operation_kind == "activation_consumer_retire" and cfg.shared_root != shared_root:
+            raise ValueError("Project shared root was redirected before activation consumer retirement.")
+        # Claim replay reads existing evidence before enforcing log admission for a new claim.
+        validate_root_contract(
+            cfg,
+            check_attempt_logs=request.operation_kind != "scheduler_claim",
+            allow_activating_fence=is_activating_upgrade,
+        )
     project_identity = read_json_limited(
         shared_paths(shared_root)["project"] / "identity.json",
         max_bytes=PROJECT_IO_MAX_RECORD_BYTES,
@@ -582,3 +613,17 @@ class MutationFence:
         with self.registration_cache_scope():
             with fenced_mutations(shared_root, self.before_write):
                 yield
+
+
+@dataclass(frozen=True, slots=True)
+class CallableMutationFence:
+    """Adapter exposing a fencing check callable as MutationFenceCapability."""
+
+    check: Callable[[], None]
+
+    def before_write(self) -> None:
+        self.check()
+
+
+assert issubclass(MutationFence, MutationFenceCapability)
+assert issubclass(CallableMutationFence, MutationFenceCapability)

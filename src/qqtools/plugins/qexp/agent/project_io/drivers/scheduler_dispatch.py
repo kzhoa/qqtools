@@ -426,11 +426,13 @@ class SchedulerDispatchDriver:
             else None
         )
         if isinstance(ranked_cont, dict):
-            from ....runtime.ready_v3 import compute_group_usage_digest
-
             prev_free = ranked_cont.get("free_capacity")
             prev_udig = ranked_cont.get("group_usage_digest")
-            cur_udig = compute_group_usage_digest(group_gpu_usage)
+            if group_gpu_usage:
+                parts = [f"{k}:{int(v)}" for k, v in sorted(group_gpu_usage.items())]
+                cur_udig = hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:16]
+            else:
+                cur_udig = ""
             if (
                 (ranked_cont.get("binding_generation") not in {None, binding.registration_generation})
                 or (prev_free is not None and free_capacity is not None and free_capacity > int(prev_free))
@@ -785,7 +787,17 @@ class SchedulerDispatchDriver:
             return None
         usage_items = tuple(sorted((str(k), int(v)) for k, v in raw_usage.items()))
         if witness.get("scheduling_model") != "ranked_queue_v1":
-            return None
+            if not isinstance(witness.get("scheduling_model"), str) or not witness.get("scheduling_model"):
+                return None
+            return PrimaryEmptinessProof(
+                lane=lane,
+                activation_epoch=witness.get("activation_epoch"),
+                activation_sequence=witness.get("activation_sequence"),
+                min_aggregation_needed=witness.get("min_aggregation_needed"),
+                min_exceeded_visible_needed=witness.get("min_exceeded_visible_needed"),
+                limit_blocked_group_usage=usage_items,
+                provider_witness=tuple(sorted((str(k), v) for k, v in witness.items())),
+            )
         idx_rev = witness.get("index_revision")
         reb_gen = witness.get("rebuild_generation")
         own_rev = witness.get("owners_revision")
@@ -1025,26 +1037,37 @@ class SchedulerDispatchDriver:
                 targets = []
                 for identity, binding in sorted(current.items(), key=lambda item: item[1].project_id):
                     proof = valid_proofs[identity]
-                    if proof.ranked_witness is None:
+                    if proof.ranked_witness is not None:
+                        rw = dict(proof.ranked_witness)
+                        targets.append(
+                            {
+                                "scheduling_model": "ranked_queue_v1",
+                                "project_id": binding.project_id,
+                                "shared_root": str(binding.shared_root),
+                                "machine_name": binding.machine_name,
+                                "index_revision": rw["index_revision"],
+                                "rebuild_generation": rw["rebuild_generation"],
+                                "owners_revision": rw["owners_revision"],
+                                "owners_digest": rw["owners_digest"],
+                                "groups_digest": rw["groups_digest"],
+                                "activation_epoch": proof.activation_epoch,
+                                "activation_sequence": proof.activation_sequence,
+                            }
+                        )
+                    elif proof.provider_witness is not None:
+                        pw = dict(proof.provider_witness)
+                        targets.append(
+                            {
+                                **pw,
+                                "project_id": binding.project_id,
+                                "shared_root": str(binding.shared_root),
+                                "machine_name": binding.machine_name,
+                            }
+                        )
+                    else:
                         self.primary_emptiness_proofs.pop((identity, lane), None)
                         self.primary_verify_round_ids.pop(lane, None)
                         return None
-                    rw = dict(proof.ranked_witness)
-                    targets.append(
-                        {
-                            "scheduling_model": "ranked_queue_v1",
-                            "project_id": binding.project_id,
-                            "shared_root": str(binding.shared_root),
-                            "machine_name": binding.machine_name,
-                            "index_revision": rw["index_revision"],
-                            "rebuild_generation": rw["rebuild_generation"],
-                            "owners_revision": rw["owners_revision"],
-                            "owners_digest": rw["owners_digest"],
-                            "groups_digest": rw["groups_digest"],
-                            "activation_epoch": proof.activation_epoch,
-                            "activation_sequence": proof.activation_sequence,
-                        }
-                    )
                 self._services.offer_new_request(
                     anchor_identity,
                     "scheduler_verify_primary_emptiness",
@@ -1255,8 +1278,9 @@ class SchedulerDispatchDriver:
         for project_id, evidence in observations.items():
             if not isinstance(project_id, str) or not project_id or not isinstance(evidence, Mapping):
                 raise ValueError("observations must map project IDs to evidence objects.")
-            if evidence.get("scheduling_model") != "ranked_queue_v1":
-                raise ValueError("scheduler observation must declare scheduling_model='ranked_queue_v1'.")
+            evidence_model = evidence.get("scheduling_model")
+            if not isinstance(evidence_model, str) or not evidence_model:
+                raise ValueError("scheduler observation must declare a non-empty scheduling_model.")
             ranked_obs_keys = {
                 "scheduling_model",
                 "outcome",
@@ -1267,8 +1291,10 @@ class SchedulerDispatchDriver:
                 "continuation",
                 "witness",
             }
-            if set(evidence) != ranked_obs_keys:
+            if evidence_model == "ranked_queue_v1" and set(evidence) != ranked_obs_keys:
                 raise ValueError("ranked scheduler observation evidence has missing or unknown fields.")
+            if not ranked_obs_keys.issubset(set(evidence)):
+                raise ValueError("scheduler observation evidence has missing required fields.")
             if not isinstance(evidence["reason"], str) or evidence["reason"] not in {
                 "candidate_ready",
                 "no_candidate",
@@ -1292,8 +1318,8 @@ class SchedulerDispatchDriver:
                     raise ValueError("observations exceed the per-pass candidate limit.")
                 if not isinstance(candidate, Mapping):
                     raise ValueError("candidate observation must contain a candidate object.")
-                if candidate.get("scheduling_model") != "ranked_queue_v1":
-                    raise ValueError("ranked observation candidate must declare scheduling_model='ranked_queue_v1'.")
+                if candidate.get("scheduling_model") != evidence_model:
+                    raise ValueError("observation candidate scheduling_model must match observation.")
                 if candidate.get("lane") != lane or candidate.get("admission_role") != admission_role:
                     raise ValueError("candidate lane and admission role must match the claim request.")
                 if type(candidate.get("requested_gpus")) is not int or type(candidate.get("requested_cpus")) is not int:
@@ -1373,7 +1399,8 @@ class SchedulerDispatchDriver:
             candidate = parameters["candidate"]
             if (
                 parameters.get("cursor") is not None
-                or candidate.get("scheduling_model") != "ranked_queue_v1"
+                or not isinstance(candidate.get("scheduling_model"), str)
+                or not candidate.get("scheduling_model")
                 or candidate["lane"] != lane
                 or candidate["admission_role"] != admission_role
             ):
@@ -1874,10 +1901,10 @@ class SchedulerDispatchDriver:
                 project_id=binding.project_id,
                 group_name=candidate["group_name"],
                 machine_name=binding.machine_name,
-                gpu_limit_gpus=candidate["gpu_limit_gpus"],
-                worker_scheduling_role=candidate["worker_scheduling_role"],
-                group_worker_set_epoch=candidate["group_worker_set_epoch"],
-                worker_state_epoch=candidate["worker_state_epoch"],
+                gpu_limit_gpus=candidate.get("gpu_limit_gpus"),
+                worker_scheduling_role=candidate.get("worker_scheduling_role"),
+                group_worker_set_epoch=candidate.get("group_worker_set_epoch"),
+                worker_state_epoch=candidate.get("worker_state_epoch"),
                 attempt_id=candidate["attempt_id"],
                 fencing_token=candidate["fencing_token"],
                 shared_root=identity.shared_root,

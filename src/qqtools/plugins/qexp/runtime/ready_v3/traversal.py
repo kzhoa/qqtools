@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import heapq
+import json
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Callable
 
 from ..project_activation import read_activation_watermark
@@ -582,6 +583,29 @@ def list_matching_buckets(
     return matched
 
 
+def _continuation_encoded_size(cont: RankedContinuation) -> int:
+    return len(json.dumps(cont.to_dict(), sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+
+
+def _trim_continuation_to_budget(cont: RankedContinuation, *, max_bytes: int) -> RankedContinuation:
+    """Drop optional caches from *cont* so its serialized JSON stays within *max_bytes*."""
+    if _continuation_encoded_size(cont) <= max_bytes:
+        return cont
+    trimmed = cont
+    if trimmed.discovered_buckets:
+        stripped_buckets = tuple(replace(bucket, page_bounds=()) for bucket in trimmed.discovered_buckets)
+        trimmed = replace(trimmed, discovered_buckets=stripped_buckets)
+        if _continuation_encoded_size(trimmed) <= max_bytes:
+            return trimmed
+    if trimmed.resolved_heads is not None:
+        trimmed = replace(trimmed, resolved_heads=None)
+        if _continuation_encoded_size(trimmed) <= max_bytes:
+            return trimmed
+    if trimmed.discovered_buckets:
+        trimmed = replace(trimmed, discovered_buckets=(), discovery_done=False, discovery_after_owner=None)
+    return trimmed
+
+
 @dataclass(slots=True)
 class _BucketCursor:
     bucket: MatchedBucket
@@ -608,6 +632,7 @@ def bounded_first_fit_scan(
     mutation_fence: Callable[[], None] | None = None,
     budget: Any | None = None,
     dep_state: dict[str, Any] | None = None,
+    max_continuation_bytes: int | None = None,
 ) -> dict[str, Any]:
     """Merge matching ready_v3 buckets in signed (queue_rank, task_id) order with bounded budget.
 
@@ -838,26 +863,29 @@ def bounded_first_fit_scan(
             )
         except _ScanBudgetExceeded:
             prior_cursor_active = bool(valid_continuation.cursor_active) if valid_continuation else False
+            mid_cont = RankedContinuation(
+                index_revision=index_rev,
+                rebuild_generation=rebuild_gen,
+                activation_epoch=activation_epoch,
+                activation_sequence=activation_sequence,
+                groups_digest=pre_groups_digest,
+                after_rank=valid_continuation.after_rank if valid_continuation else 0,
+                after_task_id=valid_continuation.after_task_id if valid_continuation else "",
+                dependency_task_id=resumed_dep_id,
+                dependency_after_index=valid_continuation.dependency_after_index if valid_continuation else 0,
+                discovery_after_owner=disc_prog.get("after_owner"),
+                discovery_done=False,
+                discovered_buckets=tuple(disc_prog.get("buckets", ())),
+                resolved_heads=valid_continuation.resolved_heads if valid_continuation else None,
+                witness_owners_digest=owners_digest,
+                cursor_active=prior_cursor_active,
+            )
+            if max_continuation_bytes is not None and max_continuation_bytes > 0:
+                mid_cont = _trim_continuation_to_budget(mid_cont, max_bytes=max_continuation_bytes)
             return {
                 "status": "budget_reached",
                 "selected": None,
-                "continuation": RankedContinuation(
-                    index_revision=index_rev,
-                    rebuild_generation=rebuild_gen,
-                    activation_epoch=activation_epoch,
-                    activation_sequence=activation_sequence,
-                    groups_digest=pre_groups_digest,
-                    after_rank=valid_continuation.after_rank if valid_continuation else 0,
-                    after_task_id=valid_continuation.after_task_id if valid_continuation else "",
-                    dependency_task_id=resumed_dep_id,
-                    dependency_after_index=valid_continuation.dependency_after_index if valid_continuation else 0,
-                    discovery_after_owner=disc_prog.get("after_owner"),
-                    discovery_done=False,
-                    discovered_buckets=tuple(disc_prog.get("buckets", ())),
-                    resolved_heads=valid_continuation.resolved_heads if valid_continuation else None,
-                    witness_owners_digest=owners_digest,
-                    cursor_active=prior_cursor_active,
-                ),
+                "continuation": mid_cont,
                 "witness": pre_witness,
                 "evaluated": 0,
                 "exhausted": False,
@@ -1302,6 +1330,8 @@ def bounded_first_fit_scan(
             witness_owners_digest=owners_digest,
             cursor_active=prior_cursor_active,
         )
+    if max_continuation_bytes is not None and max_continuation_bytes > 0:
+        next_cont = _trim_continuation_to_budget(next_cont, max_bytes=max_continuation_bytes)
     return {
         "status": "budget_reached",
         "selected": None,

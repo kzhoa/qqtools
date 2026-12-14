@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .locks import rank_authority_lock, schema_lock
 from .paths import shared_paths
-from .store import atomic_replace, read_json
+from .store import atomic_replace, fenced_mutations, read_json
 
 RANK_AUTHORITY_SCHEMA_VERSION = 1
 _ALLOWED_KEYS = frozenset({"schema_version", "min_rank", "max_rank", "revision"})
@@ -86,7 +86,12 @@ def _read_or_repair_locked(cfg: object) -> dict[str, int]:
         ) from exc
 
 
-def allocate_back(cfg: object, count: int = 1) -> list[int]:
+def allocate_back(
+    cfg: object,
+    count: int = 1,
+    *,
+    mutation_fence: Callable[[], None] | None = None,
+) -> list[int]:
     """Allocate a contiguous block [max_rank + 1 .. max_rank + count] under rank_authority_lock."""
     if type(count) is not int or count < 1:
         raise ValueError("count must be a positive integer.")
@@ -94,16 +99,22 @@ def allocate_back(cfg: object, count: int = 1) -> list[int]:
         current = _read_or_repair_locked(cfg)
         start = current["max_rank"] + 1
         end = current["max_rank"] + count
-        _write_record(
-            cfg.shared_root,
-            min_rank=current["min_rank"],
-            max_rank=end,
-            revision=current["revision"] + 1,
-        )
+        with fenced_mutations(cfg.shared_root, mutation_fence):
+            _write_record(
+                cfg.shared_root,
+                min_rank=current["min_rank"],
+                max_rank=end,
+                revision=current["revision"] + 1,
+            )
         return list(range(start, end + 1))
 
 
-def allocate_front(cfg: object, count: int = 1) -> list[int]:
+def allocate_front(
+    cfg: object,
+    count: int = 1,
+    *,
+    mutation_fence: Callable[[], None] | None = None,
+) -> list[int]:
     """Allocate a contiguous block [min_rank - count .. min_rank - 1] under rank_authority_lock."""
     if type(count) is not int or count < 1:
         raise ValueError("count must be a positive integer.")
@@ -111,12 +122,13 @@ def allocate_front(cfg: object, count: int = 1) -> list[int]:
         current = _read_or_repair_locked(cfg)
         start = current["min_rank"] - count
         end = current["min_rank"] - 1
-        _write_record(
-            cfg.shared_root,
-            min_rank=start,
-            max_rank=current["max_rank"],
-            revision=current["revision"] + 1,
-        )
+        with fenced_mutations(cfg.shared_root, mutation_fence):
+            _write_record(
+                cfg.shared_root,
+                min_rank=start,
+                max_rank=current["max_rank"],
+                revision=current["revision"] + 1,
+            )
         return list(range(start, end + 1))
 
 
