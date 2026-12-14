@@ -95,7 +95,7 @@ def test_broken_warp_does_not_trigger_fallback(binding, monkeypatch, error):
 
 def test_both_missing_has_installation_guidance(binding, monkeypatch):
     monkeypatch.setattr(binding, "_load_backend", Mock(side_effect=[missing("warp"), missing("triton")]))
-    with pytest.raises(ImportError, match="qneighbor-triton"):
+    with pytest.raises(ImportError, match=r"qqtools\[qneighbor\]"):
         binding._ensure_backend()
     assert binding._selected is None
 

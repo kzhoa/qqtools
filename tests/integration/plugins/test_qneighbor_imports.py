@@ -31,7 +31,7 @@ assert 'warp' not in sys.modules and 'triton' not in sys.modules
 try:
     cuda.neighbor_list_obc
 except ImportError as exc:
-    assert 'qqtools[qneighbor]' in str(exc) and 'qqtools[qneighbor-triton]' in str(exc)
+    assert 'qqtools[qneighbor]' in str(exc) and 'triton' in str(exc)
 else:
     raise AssertionError('Missing backends accepted')
 """,

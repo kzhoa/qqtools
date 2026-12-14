@@ -35,7 +35,7 @@ def _ensure_backend() -> ModuleType:
             _selected = backend
             return backend
         raise ImportError(
-            "qneighbor needs warp-lang or triton; install qqtools[qneighbor] or qqtools[qneighbor-triton]"
+            "qneighbor needs warp-lang or triton; install qqtools[qneighbor] or ensure triton is installed"
         )
 
 

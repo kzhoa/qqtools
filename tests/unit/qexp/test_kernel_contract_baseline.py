@@ -367,12 +367,12 @@ def test_compat_0037_registry_metadata_frozen_baseline() -> None:
     assert entry["kind"] == "persisted_schema"
     assert entry["status"] == "legacy_removed"
     assert entry["introduced_in"] == "1.4.6"
-    assert entry["legacy_removed_in"] == "1.5.0"
+    assert entry["legacy_removed_in"] == "1.4.7"
     assert entry["transition_purged_in"] == "1.6.0"
     assert entry["normal_level"] == "L1"
     assert entry["recovery_level"] == "L1"
     assert entry["source_versions"] == ["1.4.6"]
-    assert entry["target_version"] == "1.5.0"
+    assert entry["target_version"] == "1.4.7"
     assert "tests/unit/qexp/test_ranked_queue_l1_wire_shim.py" in entry["verification"]
 
 

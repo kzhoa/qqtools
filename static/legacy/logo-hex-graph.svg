@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 104" width="420" height="104" role="img" aria-label="qqtools">
+  <defs>
+    <linearGradient id="accent" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#EE4C2C"/>
+      <stop offset="100%" stop-color="#F97316"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Minimalist geometric 3D-graph / twin-node emblem -->
+  <g transform="translate(24, 16)">
+    <!-- Outer subtle hexagonal/lattice frame -->
+    <polygon
+      points="36,4 64,20 64,52 36,68 8,52 8,20"
+      fill="none"
+      stroke="#CBD5E1"
+      stroke-width="2"
+      stroke-linejoin="round"
+    />
+    <!-- Graph edges connecting nodes -->
+    <line x1="24" y1="26" x2="48" y2="26" stroke="#0F172A" stroke-width="2.6" stroke-linecap="round"/>
+    <line x1="24" y1="26" x2="36" y2="48" stroke="#0F172A" stroke-width="2.6" stroke-linecap="round"/>
+    <line x1="48" y1="26" x2="36" y2="48" stroke="url(#accent)" stroke-width="2.6" stroke-linecap="round"/>
+    <line x1="48" y1="26" x2="58" y2="44" stroke="url(#accent)" stroke-width="2.4" stroke-linecap="round" opacity="0.85"/>
+
+    <!-- Nodes -->
+    <circle cx="24" cy="26" r="7.5" fill="#0F172A"/>
+    <circle cx="24" cy="26" r="3" fill="#FFFFFF"/>
+
+    <circle cx="48" cy="26" r="7.5" fill="url(#accent)"/>
+    <circle cx="48" cy="26" r="3" fill="#FFFFFF"/>
+
+    <circle cx="36" cy="48" r="6" fill="#0F172A"/>
+    <circle cx="58" cy="44" r="3.8" fill="url(#accent)"/>
+  </g>
+
+  <!-- Crisp geometric wordmark -->
+  <text
+    x="116"
+    y="67"
+    font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif"
+    font-size="48"
+    font-weight="700"
+    letter-spacing="-1.5"
+    fill="#0F172A"
+  >
+    <tspan fill="#EE4C2C">qq</tspan><tspan fill="#0F172A">tools</tspan>
+  </text>
+</svg>

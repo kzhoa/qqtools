@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 104" width="420" height="104" role="img" aria-label="qqtools">
+  <defs>
+    <linearGradient id="v13-orange" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#EE4C2C"/>
+      <stop offset="100%" stop-color="#F97316"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Simplicial complex / triangulated geometric manifold -->
+  <g transform="translate(20, 12)">
+    <!-- Highlighted 2-simplex facet -->
+    <polygon points="40,10 68,46 32,48" fill="url(#v13-orange)" opacity="0.16"/>
+    <!-- Subtle shaded facet -->
+    <polygon points="10,46 40,10 32,48" fill="#0F172A" opacity="0.06"/>
+
+    <!-- Simplicial edges -->
+    <polygon points="40,10 68,46 44,72 10,46" fill="none" stroke="#0F172A" stroke-width="2.2" stroke-linejoin="round"/>
+    <line x1="40" y1="10" x2="32" y2="48" stroke="#0F172A" stroke-width="2.2"/>
+    <line x1="10" y1="46" x2="32" y2="48" stroke="#0F172A" stroke-width="2.2"/>
+    <line x1="68" y1="46" x2="32" y2="48" stroke="url(#v13-orange)" stroke-width="2.6"/>
+    <line x1="44" y1="72" x2="32" y2="48" stroke="#0F172A" stroke-width="2.2"/>
+    <line x1="40" y1="10" x2="68" y2="46" stroke="url(#v13-orange)" stroke-width="2.6"/>
+
+    <!-- Vertices (0-simplices) -->
+    <circle cx="40" cy="10" r="4.5" fill="url(#v13-orange)"/>
+    <circle cx="68" cy="46" r="4.5" fill="url(#v13-orange)"/>
+    <circle cx="44" cy="72" r="4" fill="#0F172A"/>
+    <circle cx="10" cy="46" r="4" fill="#0F172A"/>
+    <circle cx="32" cy="48" r="5" fill="#0F172A"/>
+    <circle cx="32" cy="48" r="2" fill="#FFFFFF"/>
+  </g>
+
+  <text
+    x="114"
+    y="67"
+    font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif"
+    font-size="48"
+    font-weight="700"
+    letter-spacing="-1.6"
+    fill="#0F172A"
+  >qqtools</text>
+</svg>
