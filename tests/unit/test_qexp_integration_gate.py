@@ -278,3 +278,42 @@ def test_run_phase_hard_timeout_kills_sigterm_ignoring_descendant(tmp_path: Path
     else:
         os.kill(child_pid, 9)
         pytest.fail(f"hard-timeout descendant {child_pid} remained alive")
+
+
+def test_run_phase_rejects_skipped_tests_and_reports_nodeids(tmp_path: Path, capsys) -> None:
+    _write_phase_evidence(tmp_path, "ordinary")
+    (tmp_path / "ordinary-timing.json").write_text(
+        json.dumps(
+            {
+                "exit_code": 0,
+                "has_skipped": True,
+                "reports": [
+                    {"nodeid": "tests/integration/qexp/test_example.py::test_ok", "outcome": "passed"},
+                    {"nodeid": "tests/integration/qexp/test_example.py::test_skip_a", "outcome": "skipped"},
+                    {"nodeid": "tests/integration/qexp/test_example.py::test_skip_a", "outcome": "skipped"},
+                    {"nodeid": "tests/integration/qexp/test_example.py::test_skip_b", "outcome": "skipped"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    result = qexp_integration_gate._run_phase(
+        "ordinary",
+        [sys.executable, "-c", "pass"],
+        tmp_path,
+        time.monotonic() + 10,
+    )
+
+    assert result["status"] == "evidence_failed"
+    assert result["evidence_errors"] == [
+        "skipped test reports are forbidden in qexp integration gate (2): "
+        "tests/integration/qexp/test_example.py::test_skip_a, "
+        "tests/integration/qexp/test_example.py::test_skip_b"
+    ]
+
+    qexp_integration_gate._print_failure_log_tails([result], tmp_path)
+    err = capsys.readouterr().err
+    assert "--- qexp ordinary evidence errors ---" in err
+    assert "tests/integration/qexp/test_example.py::test_skip_a" in err
+    assert "tests/integration/qexp/test_example.py::test_skip_b" in err

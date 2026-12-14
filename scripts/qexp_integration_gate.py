@@ -85,6 +85,11 @@ def _print_failure_log_tails(phases: list[dict[str, object]], report_dir: Path) 
         name = phase.get("name")
         if not isinstance(name, str):
             continue
+        evidence_errors = phase.get("evidence_errors")
+        if isinstance(evidence_errors, list) and evidence_errors:
+            print(f"--- qexp {name} evidence errors ---", file=sys.stderr)
+            for error in evidence_errors:
+                print(f"  - {error}", file=sys.stderr)
         for stream in ("stdout", "stderr"):
             path = report_dir / f"{name}-{stream}.log"
             try:
@@ -120,8 +125,31 @@ def _phase_evidence_errors(name: str, report_dir: Path) -> list[str]:
         errors.append(f"invalid collection manifest {collection_path}: {exc}")
     try:
         timing = json.loads(timing_path.read_text(encoding="utf-8"))
-        if not isinstance(timing, dict) or timing.get("exit_code") != 0 or not timing.get("reports"):
+        if not isinstance(timing, dict):
             errors.append(f"incomplete timing report {timing_path}")
+        else:
+            reports = timing.get("reports")
+            skipped_nodeids: list[str] = []
+            if isinstance(reports, list):
+                seen_skipped: set[str] = set()
+                for entry in reports:
+                    if isinstance(entry, dict) and entry.get("outcome") == "skipped":
+                        nodeid = entry.get("nodeid")
+                        if isinstance(nodeid, str) and nodeid not in seen_skipped:
+                            seen_skipped.add(nodeid)
+                            skipped_nodeids.append(nodeid)
+            if timing.get("has_skipped") or skipped_nodeids:
+                if skipped_nodeids:
+                    preview = ", ".join(skipped_nodeids[:10])
+                    suffix = f" (+{len(skipped_nodeids) - 10} more)" if len(skipped_nodeids) > 10 else ""
+                    errors.append(
+                        f"skipped test reports are forbidden in qexp integration gate ({len(skipped_nodeids)}): "
+                        f"{preview}{suffix}"
+                    )
+                else:
+                    errors.append(f"skipped test reports are forbidden in qexp integration gate ({timing_path})")
+            if timing.get("exit_code") != 0 or not reports:
+                errors.append(f"incomplete timing report {timing_path}")
     except (json.JSONDecodeError, OSError) as exc:
         errors.append(f"invalid timing report {timing_path}: {exc}")
     return errors
