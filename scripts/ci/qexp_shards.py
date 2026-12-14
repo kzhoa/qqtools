@@ -244,6 +244,34 @@ def _match_shard_job_name(name: object) -> tuple[tuple[str, int], str | None] | 
     return None
 
 
+def _is_reindexed_carried_forward_job(
+    prior_executions: dict[int, dict[str, object]],
+    record: dict[str, object],
+) -> bool:
+    """Detect GitHub Actions `--failed` rerun jobs carried forward with a new job_id and run_attempt.
+
+    When a workflow run is rerun with `--failed`, GitHub Actions synthesizes job records under the
+    new attempt number (with new job IDs) for previously-succeeded jobs without re-executing them
+    or re-uploading their artifacts. Those carried-forward records preserve the exact `started_at`
+    and `completed_at` timestamps of the prior successful execution.
+    """
+    if not prior_executions:
+        return False
+    if record.get("status") != "completed" or record.get("conclusion") != "success":
+        return False
+    started_at = record.get("started_at")
+    completed_at = record.get("completed_at")
+    if not (isinstance(started_at, str) and started_at and isinstance(completed_at, str) and completed_at):
+        return False
+    latest_prior = prior_executions[max(prior_executions)]
+    return (
+        latest_prior.get("status") == "completed"
+        and latest_prior.get("conclusion") == "success"
+        and latest_prior.get("started_at") == started_at
+        and latest_prior.get("completed_at") == completed_at
+    )
+
+
 def _resolve_authoritative_jobs(
     encoded_repo: str,
     encoded_run_id: str,
@@ -283,11 +311,15 @@ def _resolve_authoritative_jobs(
                 raise ValueError(
                     f"job {name!r} in attempt {queried_attempt} reported invalid run_attempt {job_attempt}"
                 )
+            started_at = job.get("started_at")
+            completed_at = job.get("completed_at")
             record = {
                 "job_id": job_id,
                 "run_attempt": job_attempt,
                 "status": job.get("status"),
                 "conclusion": job.get("conclusion"),
+                "started_at": started_at if isinstance(started_at, str) and started_at else None,
+                "completed_at": completed_at if isinstance(completed_at, str) and completed_at else None,
             }
             if job_attempt < queried_attempt:
                 # GitHub Actions may carry forward non-rerun jobs from an earlier attempt into a
@@ -299,6 +331,8 @@ def _resolve_authoritative_jobs(
             else:
                 if job_attempt in executions[shard]:
                     raise ValueError(f"duplicate job record for {name!r} in attempt {job_attempt}")
+                if _is_reindexed_carried_forward_job(executions[shard], record):
+                    continue
                 executions[shard][job_attempt] = record
 
     authoritative: dict[tuple[str, int], dict[str, object]] = {}

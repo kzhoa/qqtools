@@ -25,7 +25,7 @@ from .group_discovery.task_change_journal import record_task_change
 from .group_namespace import read_group
 from .locks import dependency_lock, exclusive, schema_writer_lock, sorted_group_task_locks
 from .maintenance_hooks import current_maintenance_hooks
-from .operation_store import archive_operation, locate_operation_path, write_active_operation
+from .operation_store import active_operation_path, archive_operation, locate_operation_path
 from .paths import attempt_path, local_paths, shared_paths, task_path
 from .progress import cleanup_shared_progress
 from .progress_cleanup_v3 import cleanup_shared_progress_v3
@@ -199,10 +199,6 @@ def _finalize_cleanup_operation(
             )
     if not reconcile_claim_archives(cfg, task_id):
         return []
-    projection_started = False
-    if task is not None:
-        begin_mutation(cfg, allow_degraded=False)
-        projection_started = True
     removed: list[str] = []
     if path.exists():
         existing = cleanup.get("group_discovery_outcome")
@@ -231,7 +227,14 @@ def _finalize_cleanup_operation(
             cleanup["group_discovery_outcome"] = {"task": task_value, "attempt": attempt}
             operation["meta"]["revision"] += 1
             operation["meta"]["updated_at"] = utc_now()
-            write_active_operation(cfg, "cleanup", task.task_id, operation)
+            # Persist the pre-delete discovery snapshot directly to the existing active
+            # operation file without reopening a maintenance descriptor that may already
+            # be in a terminal state (e.g. `intervention`).
+            atomic_replace(active_operation_path(cfg, "cleanup", task.task_id), operation)
+    projection_started = False
+    if task is not None:
+        begin_mutation(cfg, allow_degraded=False)
+        projection_started = True
     change_context = (
         record_task_change(
             cfg,

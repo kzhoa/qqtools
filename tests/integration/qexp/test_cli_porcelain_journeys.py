@@ -13,6 +13,11 @@ from tests.helpers.qexp.porcelain_journey import Journey
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
 
 
+def _failed_exit_pattern(task_id: str, exit_code: int) -> str:
+    """Match a failed task row by its exit code, not transient '(read failed)' notes."""
+    return rf"{re.escape(task_id)}[^\n]*\bexit {exit_code}\b"
+
+
 def _observe(journey, command, pattern):
     deadline = time.monotonic() + 90
     while True:
@@ -28,6 +33,81 @@ def _observe(journey, command, pattern):
             return result.out
         assert time.monotonic() < deadline, result
         time.sleep(0.05)
+
+
+def test_observe_ignores_running_read_failed_progress_note():
+    from qqtools.plugins.qexp.cli.output.porcelain import _render_project_summary
+    from qqtools.plugins.qexp.commands.summary import _progress_note
+    from tests.helpers.qexp.porcelain_journey import Result
+
+    task_id = "wh9986v7yezm"
+    machine = {
+        "initialized": True,
+        "machine_name": "g2",
+        "agent_running": True,
+        "agent_state": "running",
+        "gpu_slots": [],
+        "cpu_lane": {"capacity": 1, "reserved_slots": 1, "free_slots": 0},
+    }
+    running_raw = {
+        "task_id": task_id,
+        "name": "python_inline",
+        "phase": "running",
+        "lane": "cpu",
+        "requested_cpus": 1,
+        "claim_machine": "g2",
+        "progress": {"status": "unavailable", "reason": "read_failed"},
+        "selected_progress": {"status": "unavailable", "reason": "read_failed"},
+        "selected_progress_protocol_version": None,
+    }
+    running_ps = _render_project_summary(
+        {
+            "project_id": "p1",
+            "project_root": "/tmp/training project",
+            "shared_root": "/tmp/training project/.qexp",
+            "status": "complete",
+            "counts": {"running": 1, "queued": 0, "blocked": 0, "succeeded": 0, "failed": 0, "cancelled": 0},
+            "counts_exact": True,
+            "observed_total": 1,
+            "tasks": [{**running_raw, "note": _progress_note(running_raw)}],
+        },
+        machine=machine,
+        details=False,
+        color=False,
+        show_machine_header=True,
+        presentation={},
+    )
+    failed_raw = {
+        "task_id": task_id,
+        "name": "python_inline",
+        "phase": "failed",
+        "lane": "cpu",
+        "requested_cpus": 1,
+        "claim_machine": "g2",
+        "exit_code": 7,
+        "reason": "nonzero_exit",
+    }
+    failed_ps = _render_project_summary(
+        {
+            "project_id": "p1",
+            "project_root": "/tmp/training project",
+            "shared_root": "/tmp/training project/.qexp",
+            "status": "complete",
+            "counts": {"running": 0, "queued": 0, "blocked": 0, "succeeded": 0, "failed": 1, "cancelled": 0},
+            "counts_exact": True,
+            "observed_total": 1,
+            "tasks": [{**failed_raw, "note": _progress_note(failed_raw)}],
+        },
+        machine=machine,
+        details=False,
+        color=False,
+        show_machine_header=True,
+        presentation={},
+    )
+    assert "unavailable (read failed)" in running_ps
+    frames = iter([Result(0, running_ps, ""), Result(0, failed_ps, "")])
+    observed = _observe(lambda _cmd: next(frames), "ps", _failed_exit_pattern(task_id, 7))
+    assert observed == failed_ps
 
 
 def test_c_retry_after_failed_attempt_loses_log(tmp_path, monkeypatch):
@@ -51,7 +131,7 @@ def test_c_retry_after_failed_attempt_loses_log(tmp_path, monkeypatch):
         submitted = journey("run", "--cpu", "--", sys.executable, "-c", script)
         assert submitted.code == 0, submitted
         task_id = re.search(r"\b([a-z0-9]{12})\b", submitted.out).group(1)
-        _observe(journey, "ps", rf"{task_id}[^\n]*(failed|exit 7)")
+        _observe(journey, "ps", _failed_exit_pattern(task_id, 7))
         logs = journey("logs", task_id)
         assert logs.code == 0 and "first run" in logs.out, logs
         (log,) = (project / ".qexp" / "logs" / task_id).glob("*.log")

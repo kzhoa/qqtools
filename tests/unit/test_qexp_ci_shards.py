@@ -1000,3 +1000,209 @@ def test_fetch_shards_rejects_invalid_run_id(
             root=tmp_path / "out",
             token="secret-token",
         )
+
+
+def test_fetch_shards_and_aggregate_reindexed_carried_forward_failed_rerun(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """GitHub Actions `--failed` reruns reindex unchanged jobs with new IDs and run_attempt=2."""
+    attempt1_tree = _populate_shard_tree(tmp_path / "attempt1", attempts={}, base_epoch=1000.0)
+    attempt2_tree = _populate_shard_tree(
+        tmp_path / "attempt2",
+        attempts={"ordinary-2": 2},
+        base_epoch=1000.0,
+    )
+
+    attempt1_jobs = []
+    attempt2_jobs = []
+    artifacts = []
+    zip_by_artifact_id: dict[int, bytes] = {}
+    downloaded_urls: list[str] = []
+
+    for idx, (phase, index) in enumerate(qexp_shards.EXPECTED_SHARD_JOBS, start=1):
+        shard_key = f"{phase}-{index}"
+        job_name = f"qexp {phase} shard {index}"
+        is_rerun_shard = shard_key == "ordinary-2"
+        started_a1 = f"2026-12-14T17:19:0{idx}Z"
+        completed_a1 = f"2026-12-14T17:21:1{idx}Z"
+
+        attempt1_jobs.append(
+            {
+                "id": 1000 + idx,
+                "name": job_name,
+                "run_attempt": 1,
+                "status": "completed",
+                "conclusion": "failure" if is_rerun_shard else "success",
+                "started_at": started_a1,
+                "completed_at": completed_a1,
+            }
+        )
+        a1_bytes, a1_digest = _pack_shard_zip(attempt1_tree / shard_key, shard_key)
+        a1_art_id = 5000 + idx
+        artifacts.append(
+            {
+                "id": a1_art_id,
+                "name": f"qexp-1-{phase}-{index}",
+                "expired": False,
+                "digest": a1_digest,
+            }
+        )
+        zip_by_artifact_id[a1_art_id] = a1_bytes
+
+        if is_rerun_shard:
+            attempt2_jobs.append(
+                {
+                    "id": 2000 + idx,
+                    "name": job_name,
+                    "run_attempt": 2,
+                    "status": "completed",
+                    "conclusion": "success",
+                    "started_at": "2026-12-14T17:23:36Z",
+                    "completed_at": "2026-12-14T17:26:42Z",
+                }
+            )
+            a2_bytes, a2_digest = _pack_shard_zip(attempt2_tree / shard_key, shard_key)
+            a2_art_id = 6000 + idx
+            artifacts.append(
+                {
+                    "id": a2_art_id,
+                    "name": f"qexp-2-{phase}-{index}",
+                    "expired": False,
+                    "digest": a2_digest,
+                }
+            )
+            zip_by_artifact_id[a2_art_id] = a2_bytes
+        else:
+            # Carried-forward job: GitHub assigns a new id and run_attempt=2 while
+            # keeping the exact started_at/completed_at of the attempt-1 execution.
+            attempt2_jobs.append(
+                {
+                    "id": 2000 + idx,
+                    "name": job_name,
+                    "run_attempt": 2,
+                    "status": "completed",
+                    "conclusion": "success",
+                    "started_at": started_a1,
+                    "completed_at": completed_a1,
+                }
+            )
+
+    def fake_get_json(url: str, _token: str) -> dict[str, object]:
+        if "/attempts/1/jobs?" in url:
+            return {"total_count": len(attempt1_jobs), "jobs": attempt1_jobs}
+        if "/attempts/2/jobs?" in url:
+            return {"total_count": len(attempt2_jobs), "jobs": attempt2_jobs}
+        if "/artifacts?" in url:
+            return {"total_count": len(artifacts), "artifacts": artifacts}
+        raise AssertionError(f"unexpected URL: {url}")
+
+    def fake_download(url: str, _token: str) -> bytes:
+        downloaded_urls.append(url)
+        return zip_by_artifact_id[int(url.rstrip("/").split("/")[-2])]
+
+    monkeypatch.setenv("GH_TOKEN", "secret-token")
+    monkeypatch.setattr(qexp_shards, "_github_get_json", fake_get_json)
+    monkeypatch.setattr(qexp_shards, "_github_download_bytes", fake_download)
+
+    out_dir = tmp_path / "fetched-reports"
+    manifest = qexp_shards.fetch_shards(
+        repository="kzhoa/qqtools",
+        run_id="9001",
+        max_attempt=2,
+        root=out_dir,
+        token="secret-token",
+    )
+    assert manifest["shards"]["ordinary-2"]["run_attempt"] == 2
+    assert manifest["shards"]["ordinary-0"]["run_attempt"] == 1
+    assert manifest["shards"]["ordinary-0"]["job_id"] == 1001
+    assert len(downloaded_urls) == 6
+    assert any("/6003/zip" in url for url in downloaded_urls)
+    assert not any("/5003/zip" in url for url in downloaded_urls)
+
+    summary = qexp_shards.aggregate(
+        out_dir,
+        "source",
+        repository="kzhoa/qqtools",
+        run_id="9001",
+        candidate_tree="tree-abc123",
+        validation_profile="release",
+        require_authoritative=True,
+    )
+    assert summary["status"] == "passed"
+    assert summary["attempts_used"] == [1, 2]
+    assert summary["mixed_attempts"] is True
+
+
+def test_fetch_shards_does_not_treat_genuine_rerun_as_carried_forward(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A genuinely re-executed shard with new timestamps must still require its attempt-2 artifact."""
+    attempt1_tree = _populate_shard_tree(tmp_path / "attempt1", attempts={}, base_epoch=1000.0)
+    attempt1_jobs = []
+    attempt2_jobs = []
+    artifacts = []
+
+    for idx, (phase, index) in enumerate(qexp_shards.EXPECTED_SHARD_JOBS, start=1):
+        shard_key = f"{phase}-{index}"
+        job_name = f"qexp {phase} shard {index}"
+        started_a1 = f"2026-12-14T17:19:0{idx}Z"
+        completed_a1 = f"2026-12-14T17:21:1{idx}Z"
+        attempt1_jobs.append(
+            {
+                "id": 1000 + idx,
+                "name": job_name,
+                "run_attempt": 1,
+                "status": "completed",
+                "conclusion": "success",
+                "started_at": started_a1,
+                "completed_at": completed_a1,
+            }
+        )
+        _, a1_digest = _pack_shard_zip(attempt1_tree / shard_key, shard_key)
+        artifacts.append(
+            {
+                "id": 5000 + idx,
+                "name": f"qexp-1-{phase}-{index}",
+                "expired": False,
+                "digest": a1_digest,
+            }
+        )
+        # ordinary-0 actually re-ran in attempt 2 (new timestamps) but did not upload qexp-2-ordinary-0.
+        attempt2_jobs.append(
+            {
+                "id": 2000 + idx,
+                "name": job_name,
+                "run_attempt": 2,
+                "status": "completed",
+                "conclusion": "success",
+                "started_at": "2026-12-14T17:30:00Z" if shard_key == "ordinary-0" else started_a1,
+                "completed_at": "2026-12-14T17:32:00Z" if shard_key == "ordinary-0" else completed_a1,
+            }
+        )
+
+    def fake_get_json(url: str, _token: str) -> dict[str, object]:
+        if "/attempts/1/jobs?" in url:
+            return {"total_count": len(attempt1_jobs), "jobs": attempt1_jobs}
+        if "/attempts/2/jobs?" in url:
+            return {"total_count": len(attempt2_jobs), "jobs": attempt2_jobs}
+        if "/artifacts?" in url:
+            return {"total_count": len(artifacts), "artifacts": artifacts}
+        raise AssertionError(f"unexpected URL: {url}")
+
+    monkeypatch.setattr(qexp_shards, "_github_get_json", fake_get_json)
+    monkeypatch.setattr(
+        qexp_shards,
+        "_github_download_bytes",
+        lambda *_args: pytest.fail("must not download artifacts when a re-executed shard is missing its artifact"),
+    )
+
+    with pytest.raises(ValueError, match="missing artifact 'qexp-2-ordinary-0'"):
+        qexp_shards.fetch_shards(
+            repository="kzhoa/qqtools",
+            run_id="9001",
+            max_attempt=2,
+            root=tmp_path / "out",
+            token="secret-token",
+        )

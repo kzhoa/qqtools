@@ -649,3 +649,117 @@ def test_cleanup_waivers_never_acquire_registration_or_machine_locks(
     assert can_apply_unregistered_waiver(cfg, "g8") is True
     assert apply_unregistered_machine_waivers(cfg, ["g1", "g3", "g8"], acknowledgements, ["g8"]) == ["g8"]
     assert set(acknowledgements) == {"g3", "g8"}
+
+
+def test_finalize_cleanup_operation_handles_intervention_descriptor_without_degrading_projection(
+    tmp_path: Path,
+) -> None:
+    from qqtools.plugins.qexp.runtime.cleanup_maintenance import _finalize_cleanup_operation
+    from qqtools.plugins.qexp.runtime.dependency_projection import (
+        projection_mutation,
+        read_projection_state,
+        synchronize_task_edges,
+    )
+    from qqtools.plugins.qexp.runtime.maintenance_outbox import retire_work
+    from qqtools.plugins.qexp.runtime.operation_store import active_operation_path, archived_operation_path
+    from qqtools.plugins.qexp.runtime.paths import task_path
+    from qqtools.plugins.qexp.runtime.store import read_json
+
+    cfg, _ = _make_project(tmp_path, local_machine="g1")
+    task_id = "k4s3ffdj6nnb"
+    op_id = f"cleanup-{task_id}"
+    task = TaskRecord.new_ranked(task_id=task_id, machine="g1", spec=_spec(), queue_rank=1)
+    task.submission_operation_id = "sub-op-1"
+    task.state["projection"] = "failed"
+    task.control["cleanup_operation_id"] = op_id
+    task.control["cleanup_state"] = "waiting_ack"
+    save_task(cfg, task)
+    with projection_mutation(cfg):
+        synchronize_task_edges(cfg, before=None, after=task)
+
+    operation = {
+        "schema_version": RECORD_SCHEMA_VERSION,
+        "meta": {"revision": 1, "updated_at": "2026-12-14T00:00:00Z"},
+        "cleanup": {
+            "operation_id": op_id,
+            "task_id": task_id,
+            "state": "waiting_ack",
+            "group_name": None,
+            "submission_operation_id": "sub-op-1",
+            "terminal_state": "failed",
+            "created_at": "2026-12-14T00:00:00Z",
+            "required_machines": ["g1"],
+            "acknowledgements": {
+                "g1": {
+                    "machine_name": "g1",
+                    "runtime_root": str(cfg.runtime_root),
+                    "acknowledged_at": "2026-12-14T00:00:01Z",
+                }
+            },
+            "pending_machines": [],
+            "completed_at": None,
+        },
+    }
+    write_active_operation(cfg, "cleanup", task_id, operation)
+    retire_work(
+        cfg,
+        kind="cleanup",
+        target_id=op_id,
+        work_generation=op_id,
+        state="intervention",
+        proof={"source": "test_prior_intervention"},
+    )
+
+    removed = _finalize_cleanup_operation(cfg, operation)
+
+    assert str(task_path(cfg.shared_root, task_id)) in removed
+    assert not task_path(cfg.shared_root, task_id).exists()
+    assert not active_operation_path(cfg, "cleanup", task_id).exists()
+    archived = read_json(archived_operation_path(cfg, "cleanup", task_id))
+    assert archived["cleanup"]["state"] == "completed"
+    assert archived["cleanup"]["group_discovery_outcome"]["task"]["task"]["task_id"] == task_id
+    assert read_projection_state(cfg)["state"] == "active"
+
+
+def test_finalize_cleanup_operation_malformed_outcome_does_not_degrade_projection(tmp_path: Path) -> None:
+    from qqtools.plugins.qexp.runtime.cleanup_maintenance import _finalize_cleanup_operation
+    from qqtools.plugins.qexp.runtime.dependency_projection import (
+        projection_mutation,
+        read_projection_state,
+        synchronize_task_edges,
+    )
+    from qqtools.plugins.qexp.runtime.responsibility_store import Conflict
+
+    cfg, _ = _make_project(tmp_path, local_machine="g1")
+    task_id = "k4s3ffdj6nnc"
+    op_id = f"cleanup-{task_id}"
+    task = TaskRecord.new_ranked(task_id=task_id, machine="g1", spec=_spec(), queue_rank=1)
+    task.submission_operation_id = "sub-op-2"
+    task.state["projection"] = "failed"
+    save_task(cfg, task)
+    with projection_mutation(cfg):
+        synchronize_task_edges(cfg, before=None, after=task)
+
+    operation = {
+        "schema_version": RECORD_SCHEMA_VERSION,
+        "meta": {"revision": 1, "updated_at": "2026-12-14T00:00:00Z"},
+        "cleanup": {
+            "operation_id": op_id,
+            "task_id": task_id,
+            "state": "waiting_ack",
+            "group_name": None,
+            "submission_operation_id": "sub-op-2",
+            "terminal_state": "failed",
+            "created_at": "2026-12-14T00:00:00Z",
+            "required_machines": ["g1"],
+            "acknowledgements": {},
+            "pending_machines": [],
+            "completed_at": None,
+            "group_discovery_outcome": "malformed",
+        },
+    }
+    write_active_operation(cfg, "cleanup", task_id, operation)
+
+    with pytest.raises(Conflict, match="malformed"):
+        _finalize_cleanup_operation(cfg, operation)
+    assert read_projection_state(cfg)["state"] == "active"
