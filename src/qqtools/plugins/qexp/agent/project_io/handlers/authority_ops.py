@@ -275,7 +275,7 @@ def _authority_terminal_publish_partial_target_matches(
         return False
     task_phase = task.state.get("projection")
     active_claim = task.claim_control.get("active_claim") or {}
-    from ..supervision.terminal_convergence import _has_superseded_ownership
+    from .authority_terminal import _has_superseded_ownership
 
     if parameters["mode"] == "active" and _has_superseded_ownership(cfg, task, attempt):
         return True
@@ -413,7 +413,7 @@ def _authority_terminal_observe(
     cfg = replace(cfg, runtime_root=machine_project_paths(runtime_root, request.project_id)["root"])
 
     fence.check_epoch()
-    from ..supervision.terminal_convergence import observe_project_io_terminal_state
+    from .authority_terminal import observe_project_io_terminal_state
 
     evidence = observe_project_io_terminal_state(
         cfg,
@@ -477,7 +477,7 @@ def _authority_terminal_publish(
     else:
         fence.binding_checker = lambda: claim_binding_is_current(request, runtime_root, cfg)
 
-    from ..supervision.terminal_convergence import publish_project_io_terminal_transition
+    from .authority_terminal import publish_project_io_terminal_transition
 
     with fence.scope(cfg.shared_root):
         result = publish_project_io_terminal_transition(

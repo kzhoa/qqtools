@@ -218,6 +218,44 @@ def test_ready_v3_has_zero_agent_imports() -> None:
     assert _find_upward_imports(QEXP_ROOT / "runtime" / "ready_v3", PERMITTED_FOR_RUNTIME, paths=paths) == []
 
 
+def _ready_v3_imports_in_file(path: Path) -> list[str]:
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    violations: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                parts = alias.name.split(".")
+                if "ready_v3" in parts:
+                    violations.append(f"{path.name}:{node.lineno}: import {alias.name}")
+        elif isinstance(node, ast.ImportFrom):
+            module = node.module or ""
+            parts = module.split(".") if module else []
+            if "ready_v3" in parts or (not module and any(alias.name == "ready_v3" for alias in node.names)):
+                violations.append(f"{path.name}:{node.lineno}: from {'.' * node.level}{module}")
+    return violations
+
+
+def test_queue_contracts_has_zero_ready_v3_imports() -> None:
+    path = QEXP_ROOT / "runtime" / "queue_contracts.py"
+    assert path.exists()
+    assert _ready_v3_imports_in_file(path) == []
+
+
+def test_synthetic_ready_v3_import_in_queue_contracts_fails_ast_check(tmp_path: Path) -> None:
+    bad = tmp_path / "queue_contracts.py"
+    bad.write_text(
+        "from .ready_v3.facade import HealthFinding\n"
+        "from . import ready_v3\n"
+        "import qqtools.plugins.qexp.runtime.ready_v3.facade\n",
+        encoding="utf-8",
+    )
+    assert _ready_v3_imports_in_file(bad) == [
+        "queue_contracts.py:1: from .ready_v3.facade",
+        "queue_contracts.py:2: from .",
+        "queue_contracts.py:3: import qqtools.plugins.qexp.runtime.ready_v3.facade",
+    ]
+
+
 def test_synthetic_raw_legacy_placement_access_fails_ast_check(tmp_path: Path) -> None:
     fake_qexp = tmp_path / "qexp"
     (fake_qexp / "runtime" / "upgrade").mkdir(parents=True)

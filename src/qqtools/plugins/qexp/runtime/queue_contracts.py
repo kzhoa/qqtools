@@ -2,15 +2,89 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
+from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal, Protocol, runtime_checkable
 
 from .admission_contexts import LockedMutationContext, ProjectReadContext
-from .ready_v3.facade import HealthFinding
 from .work_budget import SliceBudget as WorkSliceBudget
+
+
+@dataclass(frozen=True, slots=True)
+class HealthFinding:
+    """Structured read-only health finding for ready_v3 and rank authority."""
+
+    code: str
+    severity: Literal["error", "warning"]
+    message: str
+    path: str | None = None
+    task_id: str | None = None
+    details: dict[str, Any] | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "code": self.code,
+            "severity": self.severity,
+            "message": self.message,
+        }
+        if self.path is not None:
+            payload["path"] = self.path
+        if self.task_id is not None:
+            payload["task_id"] = self.task_id
+        if self.details is not None:
+            payload["details"] = dict(self.details)
+        return payload
+
+
+def working_directory_reason(spec: Any) -> str | None:
+    """Return the machine-local reason a TaskSpec working directory cannot be started."""
+    root = Path(spec.working_directory)
+    try:
+        if not root.exists():
+            return "missing"
+        if not root.is_dir():
+            return "not_directory"
+        if not os.access(root, os.R_OK | os.X_OK):
+            return "not_readable_or_searchable"
+    except OSError:
+        return "unreadable"
+    return None
+
+
+# QQTOOLS-COMPAT-0037: Bounded L1 v1.4.6-controller / v1.5.0-worker shim for initial empty legacy probe_state.
+def is_initial_empty_legacy_probe_state(value: object) -> bool:
+    """Return True iff *value* is an untouched initial legacy PrimaryProbeSession payload."""
+    if not isinstance(value, Mapping) or "scheduling_model" in value:
+        return False
+    routes = value.get("routes")
+    if not isinstance(routes, Mapping) or not routes or not set(routes).issubset({"shared", "home"}):
+        return False
+    if value.get("next_recheck_scope") is not None:
+        return False
+    pending = value.get("pending_scopes")
+    if pending is not None and (
+        not isinstance(pending, list | tuple)
+        or len(pending) > 2
+        or any(not isinstance(scope, str) or scope not in {"shared", "home"} for scope in pending)
+        or len(set(pending)) != len(pending)
+    ):
+        return False
+    for route in routes.values():
+        if not isinstance(route, Mapping):
+            return False
+        if route.get("is_complete") is not False:
+            return False
+        if route.get("revision") not in (None, 0):
+            return False
+        if route.get("cursor") is not None:
+            return False
+        if route.get("recheck") is not None:
+            return False
+    return True
 
 
 def _freeze_int_mapping(mapping: Mapping[str, int] | None) -> Mapping[str, int]:
@@ -390,6 +464,7 @@ __all__ = [
     "CandidateValidation",
     "CandidateValidatorProtocol",
     "Exhausted",
+    "HealthFinding",
     "MachineView",
     "NoFreeCapacity",
     "PrimaryDemandProbeProtocol",
@@ -411,4 +486,6 @@ __all__ = [
     "Unresolved",
     "WitnessVerification",
     "WitnessVerifierProtocol",
+    "is_initial_empty_legacy_probe_state",
+    "working_directory_reason",
 ]

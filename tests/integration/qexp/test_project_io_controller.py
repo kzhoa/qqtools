@@ -2070,89 +2070,6 @@ def test_ready_index_build_rechecks_authority_before_non_json_layout_mutation(
     executor.shutdown()
 
 
-def test_ready_index_build_rotation_reaches_binding_outside_first_sixty_four(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    runtime = MachineRuntime(tmp_path / "machine")
-    initialize_machine(runtime, "gpu-1")
-    _cfg, binding, revision, _bindings = _registered(tmp_path, "project", runtime)
-    executor = ProjectIOExecutor(runtime)
-    executor.begin_epoch()
-    controller = ProjectIOController(runtime, executor, monotonic=lambda: 100.0)
-    executor_epoch = executor.status_view()["executor_epoch"]
-    assert isinstance(executor_epoch, str)
-    bindings = [replace(binding, project_id=f"project-{index:03d}") for index in range(65)]
-    identities = []
-    for item in bindings:
-        identity = controller._binding_identity(item, revision, executor_epoch)
-        assert identity is not None
-        controller._validated.add(identity)
-        identities.append(identity)
-    for identity in identities[:64]:
-        controller._record_service_failure((identity, "scheduler_ready_index_build", "ready_index", "advance"))
-    selected: list[str] = []
-
-    def record_offer(identity, _kind, _prepare, *_key):
-        selected.append(identity.project_id)
-
-    monkeypatch.setattr(controller, "_offer_new_request", record_offer)
-    controller.advance_scheduler_ready_index_builds(bindings, revision)
-    assert selected == []
-    controller.advance_scheduler_ready_index_builds(bindings, revision)
-    assert selected == [bindings[-1].project_id]
-    executor.shutdown()
-
-
-def test_ready_index_repair_intents_are_bounded_and_re_admit_healthy_eviction(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    runtime = MachineRuntime(tmp_path / "machine")
-    initialize_machine(runtime, "gpu-1")
-    _cfg, binding, revision, _bindings = _registered(tmp_path, "project", runtime)
-    executor = ProjectIOExecutor(runtime)
-    executor.begin_epoch()
-    controller = ProjectIOController(runtime, executor, monotonic=lambda: 100.0)
-    executor_epoch = executor.status_view()["executor_epoch"]
-    assert isinstance(executor_epoch, str)
-    identities = []
-    for index in range(65):
-        identity = controller._binding_identity(
-            replace(binding, project_id=f"project-{index:03d}"),
-            revision,
-            executor_epoch,
-        )
-        assert identity is not None
-        identities.append(identity)
-        controller._mark_ready_index_needed(identity)
-
-    assert len(controller._ready_index_build_policy.needed) == 64
-    assert identities[0] not in controller._ready_index_build_policy.needed
-    assert identities[-1] in controller._ready_index_build_policy.needed
-    for identity in identities[1:]:
-        controller._validated.add(identity)
-        controller._record_service_failure((identity, "scheduler_ready_index_build", "ready_index", "advance"))
-    controller._validated.add(identities[0])
-
-    for identity in identities:
-        controller._mark_ready_index_needed(identity)
-
-    assert len(controller._ready_index_build_policy.needed) == 64
-    assert identities[0] in controller._ready_index_build_policy.needed
-    selected: list[str] = []
-
-    def record_offer(identity, _kind, _prepare, *_key):
-        selected.append(identity.project_id)
-
-    monkeypatch.setattr(controller, "_offer_new_request", record_offer)
-    bindings = [replace(binding, project_id=f"project-{index:03d}") for index in range(65)]
-    controller.advance_scheduler_ready_index_builds(bindings, revision, observed_only=True)
-
-    assert selected == [identities[0].project_id]
-    executor.shutdown()
-
-
 def test_ready_index_build_prewrite_binding_failure_is_retryable(tmp_path: Path) -> None:
     runtime = MachineRuntime(tmp_path / "machine")
     initialize_machine(runtime, "gpu-1")
@@ -2693,40 +2610,6 @@ def test_maintenance_retry_timer_is_pruned_from_local_registry_snapshot(
 
     assert binding.project_id not in runtime.maintenance_retry_deadlines
     assert binding.project_id not in runtime.maintenance_retry_idle_blocked_projects
-
-
-def test_maintenance_descriptor_rotation_reaches_binding_outside_first_sixty_four(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    runtime = MachineRuntime(tmp_path / "machine")
-    initialize_machine(runtime, "gpu-1")
-    _cfg, binding, revision, _bindings = _registered(tmp_path, "project", runtime)
-    executor = ProjectIOExecutor(runtime)
-    executor.begin_epoch()
-    controller = ProjectIOController(runtime, executor, monotonic=lambda: 100.0)
-    executor_epoch = executor.status_view()["executor_epoch"]
-    assert isinstance(executor_epoch, str)
-    bindings = [replace(binding, project_id=f"project-{index:03d}") for index in range(65)]
-    identities = []
-    for item in bindings:
-        identity = controller._binding_identity(item, revision, executor_epoch)
-        assert identity is not None
-        controller._validated.add(identity)
-        identities.append(identity)
-    for identity in identities[:64]:
-        controller._record_service_failure(controller._maintenance_descriptor_service_key(identity))
-    selected: list[str] = []
-
-    def record_offer(identity, _kind, _prepare, *_key):
-        selected.append(identity.project_id)
-
-    monkeypatch.setattr(controller, "_offer_new_request", record_offer)
-    controller.advance_maintenance_descriptor_work(bindings, revision)
-    assert selected == []
-    controller.advance_maintenance_descriptor_work(bindings, revision)
-    assert selected == [bindings[-1].project_id]
-    executor.shutdown()
 
 
 @pytest.mark.parametrize("replacement", ["disabled", "generation"])
@@ -3893,7 +3776,9 @@ def test_blocked_registration_renewal_does_not_delay_healthy_peer(tmp_path: Path
                 healthy.registration_generation
             )
             assert executor.status_view()["active_worker_count"] == 1
-            monkeypatch.setattr(executor, "_overdue_since", lambda req, *_args, **_kwargs: req.prepared_at)
+            from qqtools.plugins.qexp.agent.project_io.execution import status as execution_status
+
+            monkeypatch.setattr(execution_status, "_overdue_since", lambda req, *_args, **_kwargs: req.prepared_at)
             controller.advance_registration_renewals(bindings, revision, renewal_horizon_seconds=120.0)
             item = controller.registration_renewal_health_view()["items"][0]
             assert (item["project_id"], item["registration_generation"]) == (
@@ -4136,44 +4021,6 @@ def test_outer_admission_turn_selects_across_public_service_calls(
         assert controller.pending_wait_seconds(5.0) == 0.1
     finally:
         executor.shutdown()
-
-
-@pytest.mark.parametrize(
-    ("method_name", "kwargs"),
-    [
-        ("advance_binding_validation", {"registry_revision": -1}),
-        ("advance_scheduler_observations", {"lane": "invalid", "admission_role": "primary"}),
-        (
-            "advance_scheduler_claims",
-            {
-                "lane": "invalid",
-                "admission_role": "primary",
-                "observations": {},
-                "available_gpu_ids": [],
-                "available_cpu_slots": 0,
-            },
-        ),
-        ("advance_scheduler_launch_authorizations", {"reservations": "invalid"}),
-        ("advance_registration_renewals", {"renewal_horizon_seconds": -1}),
-        ("advance_activation_observations", {"registry_revision": -1}),
-    ],
-)
-def test_invalid_public_service_input_never_enters_executor_reconciliation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method_name: str, kwargs: dict
-) -> None:
-    runtime = MachineRuntime(tmp_path / "machine")
-    initialize_machine(runtime, "gpu-1")
-    executor = ProjectIOExecutor(runtime)
-    executor.begin_epoch()
-    controller = ProjectIOController(runtime, executor)
-
-    def reject_mutation(**kwargs):
-        raise AssertionError("invalid input reached mutating executor reconciliation")
-
-    monkeypatch.setattr(executor, "_reconcile_locked", reject_mutation)
-    monkeypatch.setattr(executor, "unresolved_requests", reject_mutation)
-    with pytest.raises(ValueError):
-        getattr(controller, method_name)([], **{"registry_revision": 0, **kwargs})
 
 
 def test_failed_outer_turn_does_not_prepare_discovered_requests(tmp_path: Path) -> None:
@@ -5465,31 +5312,6 @@ def test_scheduler_observation_can_use_reserved_peer_slot_at_two_overdue(
 
     assert len(executor.unresolved_requests()) == 1
     executor.shutdown()
-
-
-def test_scheduler_observation_rejects_invalid_service_identity_before_mutation(tmp_path: Path) -> None:
-    runtime = MachineRuntime(tmp_path / "machine")
-    initialize_machine(runtime, "gpu-1")
-    _cfg, _binding, revision, bindings = _registered(tmp_path, "project-a", runtime)
-    executor = ProjectIOExecutor(runtime)
-    executor.begin_epoch()
-    controller = ProjectIOController(runtime, executor)
-
-    with pytest.raises(ValueError, match="lane"):
-        controller.advance_scheduler_observations(
-            bindings,
-            revision,
-            lane="memory",
-            admission_role="primary",
-        )
-    with pytest.raises(ValueError, match="admission_role"):
-        controller.advance_scheduler_observations(
-            bindings,
-            revision,
-            lane="gpu",
-            admission_role="opportunistic",
-        )
-    assert executor.unresolved_requests() == ()
 
 
 def test_scheduler_observation_worker_exit_is_retryable(tmp_path: Path) -> None:

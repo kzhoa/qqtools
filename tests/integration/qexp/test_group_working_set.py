@@ -12,7 +12,7 @@ from qqtools.plugins.qexp.commands.group import create_group, group_control, sho
 from qqtools.plugins.qexp.runtime import group_working_set as index
 from qqtools.plugins.qexp.runtime.group_working_set_expiry import expire_due_groups
 from qqtools.plugins.qexp.runtime.paths import group_path
-from tests.integration.qexp.test_output_format import _base_args
+from tests.unit.qexp.test_output_format import _base_args
 
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
 

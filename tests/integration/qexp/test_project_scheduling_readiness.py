@@ -383,7 +383,7 @@ def test_running_agent_launches_original_queued_task_once_after_confirmation(
 
 def test_budget_exhaustion_after_route_wrap_resumes_final_verification(retired, monkeypatch, tmp_path):
     from qqtools.plugins.qexp.agent.project_io.handlers import scheduler_ops
-    from qqtools.plugins.qexp.scheduling import ranked_dispatch
+    from qqtools.plugins.qexp.queue_providers.ranked_v1 import provider as ranked_provider_mod
 
     _, cfg, identity = retired
     request = SimpleNamespace(
@@ -395,7 +395,8 @@ def test_budget_exhaustion_after_route_wrap_resumes_final_verification(retired, 
         project_id=identity.project_id,
         parameters={"machine_name": cfg.machine_name},
     )
-    original_scan = ranked_dispatch.bounded_first_fit_scan
+    original_scan = ranked_provider_mod.bounded_first_fit_scan
+    real_probe_quiescence_raw = ranked_provider_mod.probe_ranked_quiescence_raw
     seen = []
     exhaust_on_cpu = True
 
@@ -410,8 +411,11 @@ def test_budget_exhaustion_after_route_wrap_resumes_final_verification(retired, 
             }
         return original_scan(*args, **kwargs)
 
+    def wrapped_probe_quiescence_raw(*args, **kwargs):
+        return real_probe_quiescence_raw(*args, **{**kwargs, "scan_fn": wrapped_scan})
+
     with monkeypatch.context() as patch:
-        patch.setattr(ranked_dispatch, "bounded_first_fit_scan", wrapped_scan)
+        patch.setattr(ranked_provider_mod, "probe_ranked_quiescence_raw", wrapped_probe_quiescence_raw)
         first = scheduler_ops._scheduler_quiescence_probe(request, tmp_path, probe_state=None)
     assert first["state"] == "pending"
     assert first["probe_state"]["scheduling_model"] == "ranked_queue_v1"
@@ -419,7 +423,7 @@ def test_budget_exhaustion_after_route_wrap_resumes_final_verification(retired, 
     assert first["probe_state"]["continuation"]["pinned_witness"] is not None
     exhaust_on_cpu = False
     with monkeypatch.context() as patch:
-        patch.setattr(ranked_dispatch, "bounded_first_fit_scan", wrapped_scan)
+        patch.setattr(ranked_provider_mod, "probe_ranked_quiescence_raw", wrapped_probe_quiescence_raw)
         second = scheduler_ops._scheduler_quiescence_probe(request, tmp_path, probe_state=first["probe_state"])
     assert second["state"] == "quiescent"
     assert seen == ["gpu", "cpu", "cpu"]

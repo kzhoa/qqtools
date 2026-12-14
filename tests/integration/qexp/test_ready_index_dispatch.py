@@ -704,6 +704,11 @@ def test_primary_probe_skips_borrow_only_group_buckets_without_loading_tasks(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from qqtools.plugins.qexp.queue_providers.ranked_v1 import RankedV1QueueProvider
+    from qqtools.plugins.qexp.queue_providers.ranked_v1 import provider as ranked_provider_mod
+    from qqtools.plugins.qexp.runtime.admission_factories import open_read_context
+    from qqtools.plugins.qexp.runtime.queue_contracts import MachineView
+
     work = tmp_path / "work"
     work.mkdir()
     cfg, _task = _borrow_project(tmp_path, work)
@@ -711,15 +716,21 @@ def test_primary_probe_skips_borrow_only_group_buckets_without_loading_tasks(
     def fail_if_task_is_loaded(*_args, **_kwargs):
         raise AssertionError("borrow-only group tasks must not be loaded by primary probe")
 
-    monkeypatch.setattr(ranked_dispatch, "load_task", fail_if_task_is_loaded)
-    res = probe_ranked_primary_demand(
-        cfg,
-        machine_name="gpu-1",
-        lane="gpu",
-        visible_capacity=1,
-        free_capacity=1,
+    real_probe_primary_raw = ranked_provider_mod.probe_ranked_primary_demand_raw
+    monkeypatch.setattr(
+        ranked_provider_mod,
+        "probe_ranked_primary_demand_raw",
+        lambda *args, **kwargs: real_probe_primary_raw(*args, **{**kwargs, "load_task_fn": fail_if_task_is_loaded}),
     )
-    assert res["demand"] == "no_primary_demand"
+    res = RankedV1QueueProvider().probe_primary_demand(
+        open_read_context(cfg),
+        MachineView(machine_name="gpu-1", visible_gpus=(0,), unreserved_gpu_capacity=1),
+        1,
+        "gpu",
+        visible_capacity=1,
+    )
+    assert res.has_primary_demand is False
+    assert res.reason == "no_primary_demand"
 
 
 def test_primary_probe_accepts_empty_initialized_project(tmp_path: Path) -> None:
@@ -1259,39 +1270,6 @@ def test_claim_race_does_not_degrade_ready_index_or_block_other_tasks(
     assert did_claim
     assert executor.launched == [unrelated.task_id]
     assert read_json(ready_v3_state_path(cfg.shared_root))["ready_v3"]["state"] == "active"
-
-
-def test_slow_ready_reads_shrink_the_process_local_batch(
-    tmp_path: Path,
-) -> None:
-    cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
-    submit(cfg, ["echo", "ready"], task_id="taskread8db3", working_dir=tmp_path)
-    policy = WorkBudgetPolicy(soft_deadline_ms=50, initial_batch_size=4)
-    sizer = AdaptiveBatchSizer(policy)
-    sizer.observe(100_000_000)
-
-    assert sizer.batch_size < policy.initial_batch_size
-
-
-def test_ready_dispatch_stops_when_record_operation_cost_exceeds_budget(
-    tmp_path: Path,
-) -> None:
-    cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
-    task = submit(cfg, ["echo", "ready"], task_id="taskread8db3", working_dir=tmp_path)
-    budget = SliceBudget(
-        WorkBudgetPolicy(
-            operation_hard_limit=2,
-            soft_deadline_ms=60_000,
-        )
-    )
-    budget.consume_operation(operations=2)
-    with pytest.raises(RuntimeError, match="operation hard limit exceeded"):
-        budget.consume_operation(operations=1)
-    assert budget.records_used == 0
-    assert (
-        read_json(shared_paths(cfg.shared_root)["tasks"] / f"{task.task_id}.json")["task"]["state"]["projection"]
-        == "queued"
-    )
 
 
 def test_full_capacity_machine_cycle_reads_no_ready_candidates(

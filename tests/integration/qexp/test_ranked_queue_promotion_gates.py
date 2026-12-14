@@ -665,16 +665,42 @@ def test_gate_07_strict_depends_on_and_transient_quiescence_primary_proof(tmp_pa
             TaskRecord.from_dict(d_str)
 
     # B8: Transient Task & Group read failures return pending/unresolved, never false quiescence/emptiness!
+    from qqtools.plugins.qexp.queue_providers.ranked_v1 import RankedV1QueueProvider
+    from qqtools.plugins.qexp.queue_providers.ranked_v1 import provider as ranked_provider_mod
+    from qqtools.plugins.qexp.runtime.admission_factories import open_read_context
+    from qqtools.plugins.qexp.runtime.queue_contracts import MachineView
+
     sub = submit_specs(cfg, [{"command": ["echo", "q"], "working_directory": str(tmp_path), "requested_gpus": 1}])
     tid = sub[0].task_id
-    with patch("qqtools.plugins.qexp.scheduling.ranked_dispatch.load_task", side_effect=OSError("disk glitch")):
-        assert probe_ranked_quiescence(cfg, machine_name="g1", operation_kind="quiescence_probe")["state"] == "pending"
+    provider = RankedV1QueueProvider()
+    read_ctx = open_read_context(cfg)
+    machine_view = MachineView(machine_name="g1", visible_gpus=(0, 1, 2, 3), unreserved_gpu_capacity=4)
+    real_probe_quiescence_raw = ranked_provider_mod.probe_ranked_quiescence_raw
+    real_probe_primary_raw = ranked_provider_mod.probe_ranked_primary_demand_raw
+
+    def fail_load_task(*_args, **_kwargs):
+        raise OSError("disk glitch")
+
+    with (
+        patch(
+            "qqtools.plugins.qexp.queue_providers.ranked_v1.provider.probe_ranked_quiescence_raw",
+            side_effect=lambda *args, **kwargs: real_probe_quiescence_raw(
+                *args, **{**kwargs, "load_task_fn": fail_load_task}
+            ),
+        ),
+        patch(
+            "qqtools.plugins.qexp.queue_providers.ranked_v1.provider.probe_ranked_primary_demand_raw",
+            side_effect=lambda *args, **kwargs: real_probe_primary_raw(
+                *args, **{**kwargs, "load_task_fn": fail_load_task}
+            ),
+        ),
+    ):
         assert (
-            probe_ranked_primary_demand(cfg, machine_name="g1", lane="gpu", visible_capacity=4, free_capacity=4)[
-                "demand"
-            ]
-            == "unresolved"
+            provider.probe_quiescence(read_ctx, machine_view, 0, "quiescence_probe").scheduling_readiness == "pending"
         )
+        demand_res = provider.probe_primary_demand(read_ctx, machine_view, 4, "gpu", visible_capacity=4)
+        assert demand_res.has_primary_demand is False
+        assert demand_res.reason == "unresolved"
 
     # Missing activation checkpoint fails closed (B8)
     activation_checkpoint_path(cfg.shared_root).unlink()

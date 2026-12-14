@@ -14,7 +14,6 @@ import time
 import uuid
 from collections.abc import Sequence
 from dataclasses import replace
-from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Mapping, TypeVar
@@ -31,6 +30,24 @@ from ...runtime.resources.reservations import (
 from ...runtime.store import atomic_replace, read_json_bytes_limited, read_json_limited, require_json_size
 from ...runtime.work_budget import RuntimeDiagnostics
 from ..group_service_transport import GroupServiceRequestSpec
+from .execution import (
+    ExecutorStatus,
+    ExecutorStatusFacts,
+    ProcessIdentityState,
+    RequestStatusFacts,
+    project_executor_status,
+    unknown_executor_status,
+)
+from .execution import timestamp_seconds as _timestamp_seconds
+from .execution.reconciliation import (
+    ReconciliationAction,
+    ReconciliationFacts,
+    can_accept_pool_ack,
+    decide_archive_reconciliation,
+    decide_pool_ack_reconciliation,
+    decide_pool_worker_reconciliation,
+    decide_process_reconciliation,
+)
 from .pool import ProjectIOWorker, ProjectIOWorkerPool
 from .protocol import (
     IDLE_DECISION_GUARD_PROJECT_ID,
@@ -49,6 +66,7 @@ from .protocol import (
     ProjectIOResult,
     authority_terminal_transition_digest,
 )
+from .protocol.operation_policy import OUTCOME_UNKNOWN_ON_WORKER_EXIT, RETRYABLE_ON_WORKER_EXIT
 from .protocol.scheduler import OPERATIONS as SCHEDULER_WORK_OPERATIONS
 from .scheduling.stalls import ScanStalls
 from .transport import (
@@ -71,63 +89,12 @@ _EVENT_ID = re.compile(r"^(?:[0-9a-f]{16}|[0-9a-f]{32})$")
 _SHA256_DIGEST = re.compile(r"^[0-9a-f]{64}$")
 
 # Every typed operation has one explicit recovery policy when a positively
-# absent worker published no result. Keep this partition exhaustive so adding
-# a protocol operation cannot silently retain a dead process record forever.
-_OUTCOME_UNKNOWN_ON_WORKER_EXIT = frozenset(
-    {
-        "upgrade_service",
-        "submission_control_service",
-        "observation_service",
-        "group_service_advance",
-        "progress_projection",
-        "recovery_source_hold",
-        "recovery_admission",
-        "recovery_source_release",
-        "recovery_group_authority",
-        "recovery_capture_transition",
-        "scheduler_claim",
-        "scheduler_launch_authorize",
-        "scheduler_reservation_reconcile",
-        "scheduler_ready_index_build",
-        "maintenance_descriptor_advance",
-        "maintenance_flush_event",
-        "machine_snapshot_publish",
-        "registration_renew",
-        "activation_consumer_register",
-        "activation_consumer_ack",
-        "activation_consumer_retire",
-        "scheduling_readiness_publish",
-        "authority_orphan_recovery",
-        "authority_termination_commit",
-        "authority_terminal_publish",
-        "authority_running_publish",
-    }
-)
-_RETRYABLE_ON_WORKER_EXIT = frozenset(
-    {
-        "validate_binding",
-        "group_service_probe",
-        "legacy_capture_read",
-        "legacy_capture_scan",
-        "scheduler_observe",
-        "scheduler_primary_probe",
-        "scheduler_verify_primary_emptiness",
-        "scheduler_quiescence_probe",
-        "scheduler_due_offer",  # QQTOOLS-COMPAT-0037: non-mutating worker no-op
-        "idle_job_probe",
-        "idle_decision_guard",
-        "activation_observe",
-        "authority_service",
-        "authority_renewal",
-        "authority_terminal_observe",
-    }
-)
+# absent worker published no result. The canonical partition lives in
+# protocol/operation_policy.py so Executor and Worker share one source of truth
+# without importing Worker handlers here.
+_OUTCOME_UNKNOWN_ON_WORKER_EXIT = OUTCOME_UNKNOWN_ON_WORKER_EXIT
+_RETRYABLE_ON_WORKER_EXIT = RETRYABLE_ON_WORKER_EXIT
 _REPLAYABLE_REQUEST_OPERATION_KINDS = frozenset({"group_service_advance"})
-if (
-    _OUTCOME_UNKNOWN_ON_WORKER_EXIT & _RETRYABLE_ON_WORKER_EXIT
-    or _OUTCOME_UNKNOWN_ON_WORKER_EXIT | _RETRYABLE_ON_WORKER_EXIT != PROJECT_IO_OPERATIONS
-):
-    raise RuntimeError("Project I/O worker-exit recovery policy must partition every operation.")
 
 # QQTOOLS-COMPAT-0037: Prior-incarnation v1.4.6 operation kinds tolerated during restart recovery.
 _LEGACY_V146_OPERATIONS = frozenset(
@@ -2469,6 +2436,14 @@ class ProjectIOExecutor:
             retired_any = True
         return retired_any
 
+    @staticmethod
+    def _pure_process_identity_state(raw_state: str) -> ProcessIdentityState:
+        if raw_state == _PROCESS_LIVE:
+            return "live"
+        if raw_state == _PROCESS_UNVERIFIED:
+            return "unverified"
+        return "absent"
+
     def _reconcile_locked(
         self, *, replay_archives: bool = True, epoch: ProjectIOEpoch | None = None
     ) -> tuple[dict[str, ProjectIORequest], dict[str, ProjectIOProcess], dict[str, ProjectIOResult]]:
@@ -2488,61 +2463,71 @@ class ProjectIOExecutor:
             self._close_pool()
             raise
         for worker in self._pool.workers:
-            if not epoch.active or worker.epoch != epoch.executor_epoch:
+            decision = decide_pool_worker_reconciliation(
+                ReconciliationFacts(
+                    executor_epoch=epoch.executor_epoch,
+                    epoch_active=epoch.active,
+                    worker_epoch=worker.epoch,
+                    worker_has_request_id=worker.request_id is not None,
+                    owns_pool_process=(
+                        worker.request_id is not None
+                        and self._owns_pool_process(worker, processes.get(worker.request_id))
+                    ),
+                )
+            )
+            if decision.action is ReconciliationAction.CLOSE_WORKER_CHANNEL:
                 worker.channel.close()
-            elif worker.request_id is not None and not self._owns_pool_process(
-                worker, processes.get(worker.request_id)
-            ):
+            elif decision.action is ReconciliationAction.ABANDON_WORKER:
                 self._abandon_pool_worker(worker)
         for request_id, process in tuple(processes.items()):
             state = inspect_process_identity(process.pid, process.start_time_ticks)
             result = results.get(request_id)
             worker = self._pool.find(request_id)
-            if worker is not None and not worker.closed:
-                if state == _PROCESS_LIVE:
-                    if self._settle_pool_worker(worker, process, result, epoch):
-                        del processes[request_id]
-                        continue
-                else:
-                    worker.channel.close()
-            if state == _PROCESS_UNVERIFIED:
-                if process.state not in {"exit_unverified", "stop_targeted"}:
-                    processes[request_id] = replace(process, state="exit_unverified")
+            worker_present = worker is not None and not worker.closed
+            worker_settled = (
+                worker is not None
+                and not worker.closed
+                and state == _PROCESS_LIVE
+                and self._settle_pool_worker(worker, process, result, epoch)
+            )
+            request = requests.get(request_id)
+            try:
+                decision = decide_process_reconciliation(
+                    ReconciliationFacts(
+                        operation_kind=request.operation_kind if request is not None else "",
+                        process_identity_state=self._pure_process_identity_state(state),
+                        process_state=process.state,
+                        has_result=result is not None,
+                        worker_present=worker_present,
+                        worker_settled=worker_settled,
+                    )
+                )
+            except ValueError as exc:  # pragma: no cover - guarded by exhaustive operation policy.
+                raise ProjectIOProtocolError(str(exc)) from exc
+            if decision.close_worker_channel and worker is not None:
+                worker.channel.close()
+            if decision.action is ReconciliationAction.SETTLE_WORKER:
+                del processes[request_id]
+                continue
+            if decision.action in {ReconciliationAction.MARK_EXIT_UNVERIFIED, ReconciliationAction.KEEP_LIVE}:
+                if decision.updated_process_state is not None:
+                    processes[request_id] = replace(process, state=decision.updated_process_state)
                     self._write_record(
                         self._record_path("processes", request_id),
                         processes[request_id].to_dict(),
                         "project_io_process",
                     )
                 continue
-            if state == _PROCESS_LIVE:
-                if process.state == "exit_unverified":
-                    processes[request_id] = replace(process, state="running")
-                    self._write_record(
-                        self._record_path("processes", request_id),
-                        processes[request_id].to_dict(),
-                        "project_io_process",
-                    )
-                continue
-            if result is None:
-                request = requests[request_id]
-                if request.operation_kind in _OUTCOME_UNKNOWN_ON_WORKER_EXIT:
-                    result = ProjectIOResult(
-                        request=request,
-                        status="outcome_unknown",
-                        reason_code="project_io_outcome_unknown",
-                        completed_at=utc_now(),
-                        evidence={},
-                    )
-                elif request.operation_kind in _RETRYABLE_ON_WORKER_EXIT:
-                    result = ProjectIOResult(
-                        request=request,
-                        status="retryable_error",
-                        reason_code="project_io_worker_exited_without_result",
-                        completed_at=utc_now(),
-                        evidence={},
-                    )
-                else:  # pragma: no cover - guarded by the exhaustive partition above.
-                    raise ProjectIOProtocolError("worker-exit recovery policy is missing.")
+            if decision.synthesized_result_status is not None:
+                assert decision.synthesized_reason_code is not None
+                assert request is not None
+                result = ProjectIOResult(
+                    request=request,
+                    status=decision.synthesized_result_status,
+                    reason_code=decision.synthesized_reason_code,
+                    completed_at=utc_now(),
+                    evidence={},
+                )
                 self._write_record(self._record_path("results", request_id), result.to_dict(), "project_io_result")
                 results[request_id] = result
             self._retire_worker_process(request_id, process.pid)
@@ -2563,35 +2548,30 @@ class ProjectIOExecutor:
                         archived = ("stale", None)
                     else:
                         raise
-                if archived is None:
-                    if request.executor_epoch == epoch.executor_epoch:
-                        continue
-                    result = results.get(request_id)
-                    if request.operation_kind in {
-                        "authority_termination_commit",
-                        "authority_orphan_recovery",
-                        "authority_terminal_publish",
-                    } and (result is None or result.status in {"outcome_unknown", "retryable_error"}):
-                        # Retry reset removes the ambiguous result before the next
-                        # worker starts. A crash in that gap must retain the exact
-                        # intent too. Replay-only workers verify committed markers;
-                        # an intent that never committed cannot begin a stale write.
-                        continue
-                    if request.operation_kind == "scheduler_claim" and classify_executor_offer(
-                        self.runtime.root, _claim_offer_identity(request)
-                    ) not in {"matching_active", "matching_released"}:
-                        # A new epoch does not erase ambiguous capacity. Keep
-                        # the old exact request until claim reconciliation has
-                        # converged its executor-owned offer.
-                        continue
-                    self._commit_resolution(request_id, "stale", request, results.get(request_id))
-                else:
-                    resolution, _result = archived
-                    if resolution == "consumed" and request.executor_epoch == epoch.executor_epoch and epoch.active:
-                        # The exact consumer may not have observed the return
-                        # from the archive commit yet. Preserve its replayable
-                        # result for this epoch; a later epoch may reclaim it.
-                        continue
+                result = results.get(request_id)
+                offer_classification: str | None = None
+                if (
+                    archived is None
+                    and request.executor_epoch != epoch.executor_epoch
+                    and request.operation_kind == "scheduler_claim"
+                ):
+                    offer_classification = classify_executor_offer(self.runtime.root, _claim_offer_identity(request))
+                decision = decide_archive_reconciliation(
+                    ReconciliationFacts(
+                        executor_epoch=epoch.executor_epoch,
+                        epoch_active=epoch.active,
+                        request_executor_epoch=request.executor_epoch,
+                        operation_kind=request.operation_kind,
+                        has_result=result is not None,
+                        result_status=result.status if result is not None else None,
+                        archived_resolution=archived[0] if archived is not None else None,  # type: ignore[arg-type]
+                        offer_classification=offer_classification,
+                    )
+                )
+                if decision.action is ReconciliationAction.RETAIN_REQUEST:
+                    continue
+                if decision.action is ReconciliationAction.ARCHIVE_STALE:
+                    self._commit_resolution(request_id, "stale", request, result)
                 for lane in ("processes", "results", "requests"):
                     _durable_unlink(self._record_path(lane, request_id))
                 self._children.pop(request_id, None)
@@ -2640,22 +2620,34 @@ class ProjectIOExecutor:
         request_id = process.request.request_id
         ack = worker.acknowledged(request_id)
         fresh_result = result if result != worker.previous_result else None
-        if ack is False or (fresh_result is not None and fresh_result.status != "completed"):
+        now = time.monotonic() if ack is None and fresh_result is not None else 0.0
+        has_extra_ack = (
+            ack is True
+            and self._can_accept_pool_ack(worker, process, result, epoch)
+            and worker.acknowledged(request_id, peek=True) is not None
+        )
+        decision = decide_pool_ack_reconciliation(
+            ReconciliationFacts(
+                executor_epoch=epoch.executor_epoch,
+                epoch_active=epoch.active,
+                request_executor_epoch=process.request.executor_epoch,
+                process_state=process.state,
+                result_matches_request=result is not None and result.request == process.request,
+                worker_epoch=worker.epoch,
+                worker_ack=ack,
+                has_fresh_result=fresh_result is not None,
+                fresh_result_status=fresh_result.status if fresh_result is not None else None,
+                ack_deadline_set=worker.ack_deadline is not None,
+                ack_deadline_expired=worker.ack_deadline is not None and now >= worker.ack_deadline,
+                has_extra_ack=has_extra_ack,
+            )
+        )
+        if decision.action is ReconciliationAction.ABANDON_WORKER:
             self._abandon_pool_worker(worker)
             return False
-        if ack is None:
-            if fresh_result is not None:
-                now = time.monotonic()
-                if worker.ack_deadline is None:
-                    worker.ack_deadline = now + _WORKER_ACK_SECONDS
-                elif now >= worker.ack_deadline:
-                    self._abandon_pool_worker(worker)
-            return False
-        if (
-            not self._can_accept_pool_ack(worker, process, result, epoch)
-            or worker.acknowledged(request_id, peek=True) is not None
-        ):
-            self._abandon_pool_worker(worker)
+        if decision.action is ReconciliationAction.WAIT_FOR_ACK:
+            if decision.start_ack_deadline:
+                worker.ack_deadline = now + _WORKER_ACK_SECONDS
             return False
         try:
             self._retire_worker_process(request_id, process.pid)
@@ -2670,14 +2662,17 @@ class ProjectIOExecutor:
     def _can_accept_pool_ack(
         worker: ProjectIOWorker, process: ProjectIOProcess, result: ProjectIOResult | None, epoch: ProjectIOEpoch
     ) -> bool:
-        return (
-            result is not None
-            and result != worker.previous_result
-            and result.status == "completed"
-            and result.request == process.request
-            and process.state == "running"
-            and epoch.active
-            and process.request.executor_epoch == worker.epoch == epoch.executor_epoch
+        return can_accept_pool_ack(
+            ReconciliationFacts(
+                executor_epoch=epoch.executor_epoch,
+                epoch_active=epoch.active,
+                request_executor_epoch=process.request.executor_epoch,
+                process_state=process.state,
+                result_matches_request=result is not None and result.request == process.request,
+                worker_epoch=worker.epoch,
+                has_fresh_result=result is not None and result != worker.previous_result,
+                fresh_result_status=result.status if result is not None else None,
+            )
         )
 
     def _retire_process_if_settled(self, process: ProjectIOProcess) -> bool:
@@ -2948,75 +2943,86 @@ class ProjectIOExecutor:
         """Reconcile only ``request_id`` in O(1) without scanning record directories."""
         worker = self._pool.find(request_id)
         if worker is not None:
-            if not epoch.active or worker.epoch != epoch.executor_epoch:
+            pool_decision = decide_pool_worker_reconciliation(
+                ReconciliationFacts(
+                    executor_epoch=epoch.executor_epoch,
+                    epoch_active=epoch.active,
+                    worker_epoch=worker.epoch,
+                    worker_has_request_id=True,
+                    owns_pool_process=self._owns_pool_process(worker, process),
+                )
+            )
+            if pool_decision.action is ReconciliationAction.CLOSE_WORKER_CHANNEL:
                 worker.channel.close()
-                self._notify_tracker_invalidated("executor_epoch_changed")
-            elif not self._owns_pool_process(worker, process):
+                if pool_decision.invalidation_reason is not None:
+                    self._notify_tracker_invalidated(pool_decision.invalidation_reason)
+            elif pool_decision.action is ReconciliationAction.ABANDON_WORKER:
                 self._abandon_pool_worker(worker)
         if process is None:
             return None, result
 
         state = inspect_process_identity(process.pid, process.start_time_ticks)
-        if worker is not None and not worker.closed:
-            if state == _PROCESS_LIVE:
-                if self._settle_pool_worker(worker, process, result, epoch):
-                    if result is None:
-                        try:
-                            result = self._load_result(request_id)
-                        except FileNotFoundError:
-                            result = None
-                    return None, result
-            else:
-                worker.channel.close()
-                self._notify_tracker_invalidated("worker_eof_or_exit")
-        if state == _PROCESS_UNVERIFIED:
-            if process.state not in {"exit_unverified", "stop_targeted"}:
-                updated = replace(process, state="exit_unverified")
-                self._write_record(
-                    self._record_path("processes", request_id),
-                    updated.to_dict(),
-                    "project_io_process",
-                )
-                process = updated
-            self._notify_tracker_invalidated("process_exit_unverified")
-            return process, result
-        if state == _PROCESS_LIVE:
-            if process.state == "exit_unverified":
-                updated = replace(process, state="running")
-                self._write_record(
-                    self._record_path("processes", request_id),
-                    updated.to_dict(),
-                    "project_io_process",
-                )
-                process = updated
-            return process, result
-
-        if result is None:
+        identity_state = self._pure_process_identity_state(state)
+        worker_present = worker is not None and not worker.closed
+        worker_settled = (
+            worker is not None
+            and not worker.closed
+            and state == _PROCESS_LIVE
+            and self._settle_pool_worker(worker, process, result, epoch)
+        )
+        if not worker_settled and identity_state == "absent" and result is None:
             try:
                 result = self._load_result(request_id)
             except FileNotFoundError:
                 result = None
-        if result is None:
-            if stored.operation_kind in _OUTCOME_UNKNOWN_ON_WORKER_EXIT:
-                result = ProjectIOResult(
-                    request=stored,
-                    status="outcome_unknown",
-                    reason_code="project_io_outcome_unknown",
-                    completed_at=utc_now(),
-                    evidence={},
+        try:
+            decision = decide_process_reconciliation(
+                ReconciliationFacts(
+                    operation_kind=stored.operation_kind,
+                    process_identity_state=identity_state,
+                    process_state=process.state,
+                    has_result=result is not None,
+                    worker_present=worker_present,
+                    worker_settled=worker_settled,
                 )
-            elif stored.operation_kind in _RETRYABLE_ON_WORKER_EXIT:
-                result = ProjectIOResult(
-                    request=stored,
-                    status="retryable_error",
-                    reason_code="project_io_worker_exited_without_result",
-                    completed_at=utc_now(),
-                    evidence={},
+            )
+        except ValueError as exc:  # pragma: no cover - guarded by exhaustive operation policy.
+            raise ProjectIOProtocolError(str(exc)) from exc
+        if decision.close_worker_channel and worker is not None:
+            worker.channel.close()
+            if decision.worker_invalidation_reason is not None:
+                self._notify_tracker_invalidated(decision.worker_invalidation_reason)
+        if decision.action is ReconciliationAction.SETTLE_WORKER:
+            if result is None:
+                try:
+                    result = self._load_result(request_id)
+                except FileNotFoundError:
+                    result = None
+            return None, result
+        if decision.action in {ReconciliationAction.MARK_EXIT_UNVERIFIED, ReconciliationAction.KEEP_LIVE}:
+            if decision.updated_process_state is not None:
+                updated = replace(process, state=decision.updated_process_state)
+                self._write_record(
+                    self._record_path("processes", request_id),
+                    updated.to_dict(),
+                    "project_io_process",
                 )
-            else:  # pragma: no cover - guarded by the exhaustive partition above.
-                raise ProjectIOProtocolError("worker-exit recovery policy is missing.")
+                process = updated
+            if decision.invalidation_reason is not None:
+                self._notify_tracker_invalidated(decision.invalidation_reason)
+            return process, result
+        if decision.synthesized_result_status is not None:
+            assert decision.synthesized_reason_code is not None
+            result = ProjectIOResult(
+                request=stored,
+                status=decision.synthesized_result_status,
+                reason_code=decision.synthesized_reason_code,
+                completed_at=utc_now(),
+                evidence={},
+            )
             self._write_record(self._record_path("results", request_id), result.to_dict(), "project_io_result")
-            self._notify_tracker_invalidated("worker_exited_without_result")
+            if decision.invalidation_reason is not None:
+                self._notify_tracker_invalidated(decision.invalidation_reason)
         self._retire_worker_process(request_id, process.pid)
         self._children.pop(request_id, None)
         return None, result
@@ -3260,13 +3266,17 @@ class ProjectIOExecutor:
         except ChildProcessError:
             return True
 
-    def _overdue_since(self, request: ProjectIORequest, now: float, *, has_live_process: bool) -> str | None:
+    def _idle_guard_observed_at(
+        self,
+        request: ProjectIORequest,
+        now: float,
+        *,
+        has_live_process: bool,
+    ) -> float | None:
+        if not has_live_process or request.operation_kind != "idle_decision_guard":
+            return None
         response = self._idle_guard_response
-        if (
-            has_live_process
-            and request.operation_kind == "idle_decision_guard"
-            and (response is None or response[0] != request.request_id)
-        ):
+        if response is None or response[0] != request.request_id:
             try:
                 record = self._read_record(
                     self.paths["project_io_root"] / "idle-guard-response.json", "idle_guard_response"
@@ -3281,17 +3291,31 @@ class ProjectIOExecutor:
                 and _timestamp_seconds(request.prepared_at) <= observed_at <= now
             ):
                 response = (request.request_id, observed_at)
+        if response is not None and response[0] == request.request_id:
+            return response[1]
+        return None
+
+    def _process_identity_state(
+        self,
+        request: ProjectIORequest,
+        process: ProjectIOProcess | None,
+    ) -> ProcessIdentityState | None:
+        if process is None:
+            return None
+        state = inspect_process_identity(process.pid, process.start_time_ticks)
         if (
-            has_live_process
+            state == _PROCESS_LIVE
             and request.operation_kind == "idle_decision_guard"
-            and response is not None
-            and response[0] == request.request_id
+            and self._has_owned_child_exited(request.request_id)
         ):
-            if now - response[1] <= PROJECT_IO_OVERDUE_SECONDS:
-                return None
-            return datetime.fromtimestamp(response[1], timezone.utc).isoformat().replace("+00:00", "Z")
-        prepared_at = _timestamp_seconds(request.prepared_at)
-        return request.prepared_at if now - prepared_at > PROJECT_IO_OVERDUE_SECONDS else None
+            state = _PROCESS_ABSENT
+        if state == _PROCESS_LIVE:
+            return "live"
+        if state == _PROCESS_UNVERIFIED:
+            return "unverified"
+        if state == _PROCESS_ABSENT:
+            return "absent"
+        raise ProjectIOProtocolError("executor process identity is unverifiable.")
 
     def _free_request_slots(
         self,
@@ -3312,96 +3336,50 @@ class ProjectIOExecutor:
         results: dict[str, ProjectIOResult],
         *,
         require_reconciled: bool = False,
-    ) -> dict[str, Any]:
+    ) -> ExecutorStatus:
         now = time.time()
-        active_count = 0
-        overdue_times: list[str] = []
-        exit_unverified_count = 0
-        unreaped_count = 0
-        blocking_project_ids: list[str] = []
-        unknown = False
+        request_facts: list[RequestStatusFacts] = []
         for request_id, request in requests.items():
-            abnormal = False
-            has_live_process = False
             process = processes.get(request_id)
-            if process is not None:
-                state = inspect_process_identity(process.pid, process.start_time_ticks)
-                if (
-                    state == _PROCESS_LIVE
-                    and request.operation_kind == "idle_decision_guard"
-                    and self._has_owned_child_exited(request_id)
-                ):
-                    state = _PROCESS_ABSENT
-                if state == _PROCESS_LIVE:
-                    active_count += 1
-                    has_live_process = (
-                        process.state == "running" and epoch.active and request.executor_epoch == epoch.executor_epoch
-                    )
-                    if process.state == "stop_targeted":
-                        unreaped_count += 1
-                        abnormal = True
-                elif state == _PROCESS_UNVERIFIED:
-                    exit_unverified_count += 1
-                    unknown = True
-                    abnormal = True
-                    if process.state == "stop_targeted":
-                        unreaped_count += 1
-                elif state != _PROCESS_ABSENT:
-                    raise ProjectIOProtocolError("executor process identity is unverifiable.")
-                elif require_reconciled and request_id not in results:
-                    unknown = True
-                    abnormal = True
-            if request_id not in results:
-                overdue_since = self._overdue_since(request, now, has_live_process=has_live_process)
-                if overdue_since is not None:
-                    overdue_times.append(overdue_since)
-                    abnormal = True
-            if not epoch.active:
-                abnormal = True
-            if abnormal and request.project_id not in blocking_project_ids:
-                if len(blocking_project_ids) >= PROJECT_IO_CAPACITY:
-                    continue
-                blocking_project_ids.append(request.project_id)
-        overdue_count = len(overdue_times)
-        if unknown:
-            envelope = "unknown"
-        elif overdue_count > PROJECT_IO_SUPPORTED_HANG_LIMIT:
-            envelope = "exceeded"
-        elif not epoch.active or overdue_count > 0 or unreaped_count > 0:
-            envelope = "degraded"
-        else:
-            envelope = "healthy"
-        return {
-            "protocol_version": PROJECT_IO_PROTOCOL_VERSION,
-            "executor_epoch": epoch.executor_epoch,
-            "capacity": PROJECT_IO_CAPACITY,
-            "active_worker_count": active_count,
-            "overdue_worker_count": overdue_count,
-            "exit_unverified_worker_count": exit_unverified_count,
-            "unreaped_worker_count": unreaped_count,
-            "free_slot_count": self._free_request_slots(epoch, requests, processes),
-            "supported_hang_limit": PROJECT_IO_SUPPORTED_HANG_LIMIT,
-            "envelope": envelope,
-            "oldest_overdue_at": min(overdue_times, key=_timestamp_seconds, default=None),
-            "blocking_project_ids": blocking_project_ids[:PROJECT_IO_CAPACITY],
-        }
+            identity_state = self._process_identity_state(request, process)
+            has_live_process = (
+                identity_state == "live"
+                and process is not None
+                and process.state == "running"
+                and epoch.active
+                and request.executor_epoch == epoch.executor_epoch
+            )
+            request_facts.append(
+                RequestStatusFacts(
+                    request_id=request_id,
+                    project_id=request.project_id,
+                    operation_kind=request.operation_kind,
+                    request_executor_epoch=request.executor_epoch,
+                    prepared_at=request.prepared_at,
+                    has_result=request_id in results,
+                    process_identity_state=identity_state,
+                    process_state=process.state if process is not None else None,
+                    idle_guard_observed_at=self._idle_guard_observed_at(
+                        request,
+                        now,
+                        has_live_process=has_live_process,
+                    ),
+                )
+            )
+        return project_executor_status(
+            ExecutorStatusFacts(
+                executor_epoch=epoch.executor_epoch,
+                epoch_active=epoch.active,
+                now=now,
+                requests=tuple(request_facts),
+                free_slot_count=self._free_request_slots(epoch, requests, processes),
+                require_reconciled=require_reconciled,
+            )
+        )
 
     @staticmethod
-    def _unknown_status() -> dict[str, Any]:
-        return {
-            "protocol_version": PROJECT_IO_PROTOCOL_VERSION,
-            "executor_epoch": None,
-            "capacity": PROJECT_IO_CAPACITY,
-            "active_worker_count": 0,
-            "overdue_worker_count": 0,
-            "exit_unverified_worker_count": 0,
-            "unreaped_worker_count": 0,
-            "free_slot_count": 0,
-            "supported_hang_limit": PROJECT_IO_SUPPORTED_HANG_LIMIT,
-            "envelope": "unknown",
-            "oldest_overdue_at": None,
-            "blocking_project_ids": [],
-        }
+    def _unknown_status() -> ExecutorStatus:
+        return unknown_executor_status()
 
     def has_unfinished_work(self) -> bool:
         """Return whether validated executor evidence still contains transport work."""
@@ -3564,10 +3542,6 @@ class ProjectIOExecutor:
         finally:
             if descriptor is not None:
                 os.close(descriptor)
-
-
-def _timestamp_seconds(value: str) -> float:
-    return datetime.fromisoformat(value[:-1] + "+00:00" if value.endswith("Z") else value).timestamp()
 
 
 def _claim_offer_identity(request: ProjectIORequest) -> ReservationIdentity:

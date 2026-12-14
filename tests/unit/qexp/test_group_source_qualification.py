@@ -13,8 +13,6 @@ from qqtools.plugins.qexp.runtime.group_discovery.driver import ProjectionDriver
 from qqtools.plugins.qexp.runtime.group_discovery.slice_io import SliceIO
 from qqtools.plugins.qexp.runtime.group_discovery.source_qualification import SourceQualification
 
-pytestmark = pytest.mark.integration
-
 
 def projected(tmp_path, tasks, sequences, *, reverse=False, state="committed", group="exp", parse_bytes=31):
     arrays = {

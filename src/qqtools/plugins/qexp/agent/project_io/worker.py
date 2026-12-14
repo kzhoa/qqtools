@@ -18,6 +18,7 @@ from typing import Any, Iterator
 from ...runtime.records import utc_now
 from ...runtime.store import atomic_replace, read_json_limited, require_json_size
 from ..recovery_worker import RecoveryExecutorEpochFenced
+from .execution.publish_decision import _ACTIVE_PROCESS_STATES, PublishDecisionFacts, classify_publish_decision
 from .fence import (
     MAX_SHARED_RECORD_BYTES,
     AuthorityReplayBlocked,
@@ -182,52 +183,10 @@ def _publish_result(
             or current_process.request != request
             or current_process.pid != process.pid
             or current_process.start_time_ticks != process.start_time_ticks
-            or current_process.state not in {"running", "stop_targeted", "exit_unverified"}
+            or current_process.state not in _ACTIVE_PROCESS_STATES
             or epoch.runtime_id != request.runtime_id
         ):
             return False
-        claim_replay = bool(
-            reconcile_fenced_claim
-            and epoch.active
-            and spec is not None
-            and spec.epoch_fence_policy == "reconcile_completed_claim"
-            and epoch.runtime_id == request.runtime_id
-        )
-        replay_supersedes = bool(
-            spec is not None
-            and spec.supersedes_outcome_unknown
-            and epoch.active
-            and epoch.runtime_id == request.runtime_id
-            and epoch.executor_epoch == reconciliation_epoch
-            and (
-                (reconcile_authority_orphan_recovery and request.operation_kind == "authority_orphan_recovery")
-                or (reconcile_authority_termination_commit and request.operation_kind == "authority_termination_commit")
-                or (reconcile_authority_terminal_publish and request.operation_kind == "authority_terminal_publish")
-            )
-        )
-        if (
-            (not epoch.active or epoch.executor_epoch != request.executor_epoch)
-            and status != "outcome_unknown"
-            and not claim_replay
-            and not replay_supersedes
-        ):
-            if (
-                shared_write_possible
-                and spec is not None
-                and spec.mutating
-                and not (
-                    spec.epoch_fence_policy == "reconcile_completed_claim" and fence_substage != "cursor_commit_started"
-                )
-            ):
-                status = "outcome_unknown"
-                reason_code = spec.outcome_unknown_reason
-            else:
-                status = "fenced"
-                reason_code = "project_io_executor_epoch_fenced"
-            evidence = {}
-        elif status == "fenced":
-            reason_code = "project_io_executor_epoch_fenced"
-            evidence = {}
         try:
             existing = read_json_limited(
                 result_path,
@@ -236,27 +195,55 @@ def _publish_result(
             )
         except FileNotFoundError:
             existing = None
-        if existing is not None:
-            parsed = ProjectIOResult.from_dict(existing)
-            if parsed.request != request:
-                return False
-            if not (
-                (
-                    reconcile_authority_orphan_recovery
-                    or reconcile_authority_termination_commit
-                    or reconcile_authority_terminal_publish
-                )
-                and parsed.status in {"outcome_unknown", "retryable_error"}
-            ):
-                return True
-        scan_yield = evidence.pop("_scan_yield", None)
+        existing_result = ProjectIOResult.from_dict(existing) if existing is not None else None
+        decision = classify_publish_decision(
+            PublishDecisionFacts(
+                request=request,
+                current_request=current_request,
+                current_process_request=current_process.request,
+                process_pid=process.pid,
+                current_process_pid=current_process.pid,
+                process_start_time_ticks=process.start_time_ticks,
+                current_process_start_time_ticks=current_process.start_time_ticks,
+                current_process_state=current_process.state,
+                request_runtime_id=request.runtime_id,
+                request_executor_epoch=request.executor_epoch,
+                request_operation_kind=request.operation_kind,
+                epoch_active=epoch.active,
+                epoch_runtime_id=epoch.runtime_id,
+                epoch_executor_epoch=epoch.executor_epoch,
+                status=status,
+                reason_code=reason_code,
+                spec_present=spec is not None,
+                spec_mutating=spec.mutating if spec is not None else False,
+                spec_epoch_fence_policy=spec.epoch_fence_policy if spec is not None else None,
+                spec_supersedes_outcome_unknown=spec.supersedes_outcome_unknown if spec is not None else False,
+                spec_outcome_unknown_reason=spec.outcome_unknown_reason if spec is not None else None,
+                reconcile_fenced_claim=reconcile_fenced_claim,
+                reconcile_authority_orphan_recovery=reconcile_authority_orphan_recovery,
+                reconcile_authority_termination_commit=reconcile_authority_termination_commit,
+                reconcile_authority_terminal_publish=reconcile_authority_terminal_publish,
+                reconciliation_epoch=reconciliation_epoch,
+                shared_write_possible=shared_write_possible,
+                fence_substage=fence_substage,
+                has_existing=existing_result is not None,
+                existing_request=existing_result.request if existing_result is not None else None,
+                existing_status=existing_result.status if existing_result is not None else None,
+            )
+        )
+        if decision.action == "abort":
+            return False
+        if decision.action == "keep_existing":
+            return True
+        effective_evidence = {} if decision.clear_evidence else evidence
+        scan_yield = effective_evidence.pop("_scan_yield", None)
         result = ProjectIOResult(
             request=request,
-            status=status,
-            reason_code=reason_code,
+            status=decision.status,
+            reason_code=decision.reason_code,
             completed_at=utc_now(),
             scan_yield=scan_yield if os.environ.get(SCAN_YIELD_REQUEST_ENV) == request.request_id else None,
-            evidence=evidence,
+            evidence=effective_evidence,
         )
         record = result.to_dict()
         require_json_size(record, max_bytes=PROJECT_IO_MAX_RECORD_BYTES, record_type="project_io_result")

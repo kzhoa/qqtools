@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import ast
 from dataclasses import FrozenInstanceError, fields
+from pathlib import Path
 
 import pytest
 
@@ -347,3 +349,73 @@ def test_termination_proof_does_not_relax_shared_result_or_identity_checks(field
         )
         is None
     )
+
+
+def test_proofs_module_has_zero_fs_runtime_lock_or_process_imports() -> None:
+    root = Path(__file__).parents[3]
+    proofs_path = root / "src/qqtools/plugins/qexp/agent/project_io/supervision/proofs.py"
+    tree = ast.parse(proofs_path.read_text(encoding="utf-8"), filename=str(proofs_path))
+    forbidden_stdlib = {
+        "ctypes",
+        "fcntl",
+        "glob",
+        "io",
+        "multiprocessing",
+        "os",
+        "pathlib",
+        "select",
+        "selectors",
+        "shutil",
+        "signal",
+        "socket",
+        "subprocess",
+        "tempfile",
+        "threading",
+    }
+    forbidden_qexp_parts = {
+        "runtime",
+        "locks",
+        "authority_lock",
+        "process_watch",
+        "evidence",
+        "termination",
+        "terminal_convergence",
+        "authority_terminal",
+        "store",
+        "paths",
+    }
+    violations: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                top = alias.name.split(".", 1)[0]
+                if top in forbidden_stdlib or any(part in forbidden_qexp_parts for part in alias.name.split(".")):
+                    violations.append(f"line {node.lineno}: import {alias.name}")
+        elif isinstance(node, ast.ImportFrom):
+            module = node.module or ""
+            top = module.split(".", 1)[0] if module else ""
+            if top in forbidden_stdlib or any(part in forbidden_qexp_parts for part in module.split(".")):
+                violations.append(f"line {node.lineno}: from {'.' * node.level}{module}")
+            for alias in node.names:
+                if alias.name in forbidden_qexp_parts:
+                    violations.append(f"line {node.lineno}: from {'.' * node.level}{module} import {alias.name}")
+    assert violations == []
+
+
+def test_authority_ops_has_zero_imports_from_supervision_terminal_convergence() -> None:
+    root = Path(__file__).parents[3]
+    authority_ops_path = root / "src/qqtools/plugins/qexp/agent/project_io/handlers/authority_ops.py"
+    tree = ast.parse(authority_ops_path.read_text(encoding="utf-8"), filename=str(authority_ops_path))
+    violations: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if "supervision.terminal_convergence" in alias.name:
+                    violations.append(f"line {node.lineno}: import {alias.name}")
+        elif isinstance(node, ast.ImportFrom):
+            module = node.module or ""
+            if "terminal_convergence" in module or (
+                module.endswith("supervision") and any(alias.name == "terminal_convergence" for alias in node.names)
+            ):
+                violations.append(f"line {node.lineno}: from {'.' * node.level}{module}")
+    assert violations == []

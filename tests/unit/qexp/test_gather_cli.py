@@ -23,8 +23,6 @@ from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
 from qqtools.plugins.qexp.runtime.tasks import load_task
 from qqtools.plugins.qexp.runtime.upgrade.ranked_queue_activation import activate_ranked_queue
 
-pytestmark = pytest.mark.integration
-
 
 def _fs_inventory(root: Path) -> dict[str, tuple[int, int]]:
     if not root.exists():

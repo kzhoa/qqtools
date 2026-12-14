@@ -20,8 +20,6 @@ from qqtools.plugins.qexp.runtime.group_discovery.submission_projection import (
 )
 from tests.helpers.qexp.qexp_projection_session import ProjectionSession
 
-pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
-
 _EXPECTED_SUMMARY = ProjectionSummary("committed", True, 2, 2)
 _INVALID_VERSION_LITERALS = (
     b"7",

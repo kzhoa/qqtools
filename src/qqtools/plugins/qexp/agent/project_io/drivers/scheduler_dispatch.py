@@ -52,6 +52,14 @@ from ..protocol import (
 )
 from ..scheduling.quiescence import SchedulerQuiescenceRound, SchedulerQuiescenceRounds
 from ..scheduling.ready_index import ReadyIndexBuildPolicy
+from .claim_planning import (
+    MAX_PENDING_CLAIM_OFFERS,
+    ClaimPlanFacts,
+    ClaimRejection,
+    PendingClaimFacts,
+    plan_claim,
+    plan_pending_claim,
+)
 from .common import (
     MAX_RETAINED_RESERVATION_RECONCILIATIONS,
     PRELAUNCH_RESERVATION_RECHECK_SECONDS,
@@ -1787,27 +1795,43 @@ class SchedulerDispatchDriver:
         *,
         defer_request: bool = False,
     ) -> None:
-        if defer_request and (
-            len(self.pending_claim_offers) >= 4
-            or any(
-                pending.identity.request_owner == identity.request_owner
-                for pending in self.pending_claim_offers.values()
-            )
-        ):
+        pending_offer_count = len(self.pending_claim_offers)
+        owner_has_pending_offer = any(
+            pending.identity.request_owner == identity.request_owner for pending in self.pending_claim_offers.values()
+        )
+        if defer_request and (pending_offer_count >= MAX_PENDING_CLAIM_OFFERS or owner_has_pending_offer):
             return
+        borrow_admission_present = False
+        borrow_grant_matches = False
+        borrow_capacity_digest_matches = False
+        borrow_registry_revision_matches = False
+        borrow_identities_match = False
         if admission_role == "borrow":
             current_revision, current_bindings = self._services.runtime.load_registry_snapshot()
-            if (
-                borrow_admission is None
-                or self.borrow_grants.get(lane) is not borrow_admission
-                or self.primary_capacity_snapshot()[0] != borrow_admission.capacity_digest
-                or current_revision != borrow_admission.registry_revision
-                or frozenset(
-                    self._services.binding_identity(item, current_revision, borrow_admission.executor_epoch)
-                    for item in current_bindings
-                    if item.enabled
-                )
-                != borrow_admission.identities
+            borrow_admission_present = borrow_admission is not None
+            if borrow_admission is not None:
+                borrow_grant_matches = self.borrow_grants.get(lane) is borrow_admission
+                if borrow_grant_matches:
+                    borrow_capacity_digest_matches = (
+                        self.primary_capacity_snapshot()[0] == borrow_admission.capacity_digest
+                    )
+                if borrow_capacity_digest_matches:
+                    borrow_registry_revision_matches = current_revision == borrow_admission.registry_revision
+                if borrow_registry_revision_matches:
+                    borrow_identities_match = (
+                        frozenset(
+                            self._services.binding_identity(item, current_revision, borrow_admission.executor_epoch)
+                            for item in current_bindings
+                            if item.enabled
+                        )
+                        == borrow_admission.identities
+                    )
+            if not (
+                borrow_admission_present
+                and borrow_grant_matches
+                and borrow_capacity_digest_matches
+                and borrow_registry_revision_matches
+                and borrow_identities_match
             ):
                 return
             self.borrow_grants.pop(lane, None)
@@ -1816,21 +1840,37 @@ class SchedulerDispatchDriver:
         requested_cpus = candidate["requested_cpus"]
         if lane == "gpu":
             try:
-                reserved_gpu_ids = reservation_snapshot(self._services.runtime.root).reserved_gpu_ids
+                reserved_gpu_ids = frozenset(reservation_snapshot(self._services.runtime.root).reserved_gpu_ids)
             except (OSError, RuntimeError, ValueError):
                 self._services.record_service_failure(service_key)
                 return
-            selected_gpu_ids = [gpu_id for gpu_id in allowed_gpu_ids if gpu_id not in reserved_gpu_ids][:requested_gpus]
-            if requested_gpus < 1 or len(selected_gpu_ids) < requested_gpus:
-                self.observations.pop(observation_key, None)
-                return
-            cpu_slots = 0
         else:
-            if requested_cpus < 1 or batch_budget.remaining_cpu_slots < requested_cpus:
+            reserved_gpu_ids = frozenset()
+        plan = plan_claim(
+            ClaimPlanFacts(
+                lane=lane,
+                admission_role=admission_role,
+                requested_gpus=requested_gpus,
+                requested_cpus=requested_cpus,
+                allowed_gpu_ids=tuple(allowed_gpu_ids),
+                reserved_gpu_ids=reserved_gpu_ids,
+                remaining_cpu_slots=batch_budget.remaining_cpu_slots,
+                defer_request=defer_request,
+                pending_offer_count=pending_offer_count,
+                owner_has_pending_offer=owner_has_pending_offer,
+                borrow_admission_present=borrow_admission_present,
+                borrow_grant_matches=borrow_grant_matches,
+                borrow_capacity_digest_matches=borrow_capacity_digest_matches,
+                borrow_registry_revision_matches=borrow_registry_revision_matches,
+                borrow_identities_match=borrow_identities_match,
+            )
+        )
+        if isinstance(plan, ClaimRejection):
+            if plan.drop_observation:
                 self.observations.pop(observation_key, None)
-                return
-            selected_gpu_ids = []
-            cpu_slots = requested_cpus
+            return
+        selected_gpu_ids = list(plan.selected_gpu_ids)
+        cpu_slots = plan.cpu_slots
 
         request_id = uuid.uuid4().hex
         reservation: dict[str, Any] | None = None
@@ -2019,12 +2059,20 @@ class SchedulerDispatchDriver:
             return
         try:
             current_revision, bindings = self._services.runtime.load_registry_snapshot()
-            if (
-                current_revision != pending.identity.registry_revision
-                or pending.binding not in bindings
-                or pending.identity.executor_epoch != self._services.observed_executor_epoch
-            ):
-                if self._services.executor.release_unprepared_offer(self._pending_offer_identity(pending)):
+            pending_decision = plan_pending_claim(
+                PendingClaimFacts(
+                    pending_offer_matches=True,
+                    current_registry_revision=current_revision,
+                    expected_registry_revision=pending.identity.registry_revision,
+                    binding_present=pending.binding in bindings,
+                    offer_executor_epoch=pending.identity.executor_epoch,
+                    observed_executor_epoch=self._services.observed_executor_epoch,
+                )
+            )
+            if pending_decision.action != "prepare":
+                if pending_decision.action == "release_offer" and self._services.executor.release_unprepared_offer(
+                    self._pending_offer_identity(pending)
+                ):
                     self.pending_claim_offers.pop(request_id, None)
                 return
             claim_kwargs: dict[str, Any] = {

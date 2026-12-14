@@ -12,8 +12,6 @@ import pytest
 
 from qqtools.plugins.qexp.runtime.group_discovery.json_stream import Scanner, Span, StepResult
 
-pytestmark = pytest.mark.integration
-
 
 class TracingBinaryIO:
     """Record read starts and sizes while retaining a real file handle."""

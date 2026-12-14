@@ -20,8 +20,6 @@ from qqtools.plugins.qexp.runtime.project_format import RANKED_QUEUE_CAPABILITY,
 from qqtools.plugins.qexp.runtime.records import utc_now
 from qqtools.plugins.qexp.runtime.store import read_json
 
-pytestmark = pytest.mark.integration
-
 
 def _execute_request(executor: ProjectIOExecutor, request):
     assert executor.start(request.request_id) is not None

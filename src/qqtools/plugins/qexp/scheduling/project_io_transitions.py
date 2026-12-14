@@ -31,6 +31,7 @@ from ..infrastructure.clock import clock_evidence as _clock_evidence
 from ..infrastructure.clock import parse_utc
 from ..launch_policy import validate_launch_handoff_timeout_seconds
 from ..layout import load_machine_registration
+from ..queue_providers.ranked_v1.provider import validate_ranked_candidate_evidence_locked
 from ..runtime.attempt_logs import claim_log_admission, log_admission_status
 from ..runtime.attempt_recovery import recover_orphaned_attempt_shared
 from ..runtime.authority_lock import authority_locks
@@ -587,7 +588,12 @@ def claim_project_io_candidate(
                     return no_claim("group_changed")
                 if task.meta.get("revision") != candidate.get("task_revision"):
                     return no_claim("task_changed")
-                if task.ready_generation != candidate.get("ready_generation"):
+                raw_ready_generation = candidate.get("ready_generation")
+                if (
+                    isinstance(raw_ready_generation, bool)
+                    or not isinstance(raw_ready_generation, int)
+                    or task.ready_generation != raw_ready_generation
+                ):
                     return no_claim("ready_changed")
                 if (
                     task.attempt_control.get("next_attempt_number") != candidate.get("attempt_number")
@@ -608,13 +614,6 @@ def claim_project_io_candidate(
                 from ..runtime.execution_transitions import execute_claim_transition, raise_transition_error
                 from ..runtime.mutation_contracts import TruthOutcome
                 from ..runtime.placement import task_gather_blocks_machine
-                from ..runtime.ready_v3 import (
-                    bucket_address_for_task,
-                    has_dirty_markers,
-                    read_ready_v3_state,
-                    task_is_ready_v3_indexable,
-                    verify_ranked_bucket_membership,
-                )
 
                 # DEV-14: Non-target Gather rejection precedes generic is_task_claim_eligible()
                 # so non-target peers reliably report 'gather_non_target' instead of 'candidate_stale'.
@@ -625,53 +624,25 @@ def claim_project_io_candidate(
                 if not dependency_gate(cfg, task).is_ready:
                     return no_claim("dependency_not_ready")
 
-                if candidate.get("scheduling_model") != "ranked_queue_v1":
-                    return no_claim("scheduling_model_mismatch")
-
-                pre_claim_bucket_key: str | None = None
-                if not task.is_ranked_queue:
-                    return no_claim("scheduling_model_mismatch")
-                if task.is_paused:
-                    return no_claim("candidate_stale")
-                rv3_state = read_ready_v3_state(cfg)
-                if rv3_state is None or rv3_state.get("state") != "active" or has_dirty_markers(cfg):
-                    return no_claim("ready_changed")
-                cand_kind = candidate.get("kind")
-                if cand_kind == "ready_v3_bucket_entry":
-                    # DEV-15: An actively gathered Task cannot be claimed via ordinary bucket evidence.
-                    if task.gather_state is not None:
-                        return no_claim("gather_changed")
-                    if not task_is_ready_v3_indexable(task):
-                        return no_claim("candidate_stale")
-                    pre_claim_bucket_key = bucket_address_for_task(task).bucket_key
-                    expected_bucket_key = candidate.get("bucket_key")
-                    if expected_bucket_key is None or pre_claim_bucket_key != expected_bucket_key:
-                        return no_claim("ready_changed")
-                    if task.queue_rank != candidate.get("queue_rank") or task.ready_generation != candidate.get(
-                        "ready_generation"
-                    ):
-                        return no_claim("ready_changed")
-                    if not verify_ranked_bucket_membership(
-                        cfg,
-                        pre_claim_bucket_key,
-                        task_id=task_id,
-                        queue_rank=int(candidate["queue_rank"]),
-                        ready_gen=int(candidate["ready_generation"]),
-                    ):
-                        return no_claim("ready_changed")
-                elif cand_kind == "active_gather_target":
-                    gather = task.gather_state
-                    if (
-                        not isinstance(gather, dict)
-                        or gather.get("target_machine") != cfg.machine_name
-                        or gather.get("gather_id") != candidate.get("gather_id")
-                        or gather.get("generation") != candidate.get("gather_generation")
-                    ):
-                        return no_claim("gather_changed")
-                    if task_is_ready_v3_indexable(task):
-                        pre_claim_bucket_key = bucket_address_for_task(task).bucket_key
-                else:
-                    return no_claim("candidate_invalid")
+                raw_ready_generation = candidate.get("ready_generation", -1)
+                expected_ready_generation = (
+                    raw_ready_generation
+                    if isinstance(raw_ready_generation, int) and not isinstance(raw_ready_generation, bool)
+                    else -1
+                )
+                evidence_validation = validate_ranked_candidate_evidence_locked(
+                    cfg,
+                    task,
+                    machine_name=cfg.machine_name,
+                    lane=str(candidate.get("lane", "")),
+                    admission_role=admission_role,
+                    expected_ready_generation=expected_ready_generation,
+                    queue_evidence=candidate,
+                    require_scheduling_model=True,
+                    verify_gather_slot=False,
+                )
+                if not evidence_validation.valid:
+                    return no_claim(evidence_validation.reason or "candidate_invalid")
 
                 # PITCH-03 / PITCH-04: Revalidate active Gather slot under gather_slot_lock for GPU claims.
                 if is_gpu_claim:

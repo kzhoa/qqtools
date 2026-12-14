@@ -24,8 +24,6 @@ from qqtools.plugins.qexp.runtime.task_queue_controls import arm_task_gather
 from tests.helpers.qexp.resources import track_and_shutdown_project_io_executors
 from tests.helpers.qexp.worker_diagnostics import describe_project_io_workers
 
-pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
-
 
 @pytest.fixture(autouse=True)
 def _cleanup_executors(monkeypatch: pytest.MonkeyPatch):

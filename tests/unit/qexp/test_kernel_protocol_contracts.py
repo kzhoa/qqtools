@@ -56,14 +56,7 @@ from qqtools.plugins.qexp.runtime.queue_contracts import (
     WitnessVerifierProtocol,
 )
 from qqtools.plugins.qexp.runtime.ready_v3.facade import HealthFinding
-from tests.integration.qexp.kernel_test_support import (
-    BarrierTimeoutError,
-    CrashInjectionNotHitError,
-    DirectoryMutationError,
-    FileEventBarrier,
-    ReadOnlyDirectoryGuard,
-    run_with_crash_injection,
-)
+from tests.helpers.qexp import BarrierTimeoutError, DirectoryMutationError, FileEventBarrier, ReadOnlyDirectoryGuard
 from tests.unit.qexp.test_architecture_layering import (
     PERMITTED_FOR_DOMAIN,
     PERMITTED_FOR_QUEUE_PROVIDERS,
@@ -419,6 +412,9 @@ def test_scoped_admission_contexts_and_admin_recovery_isolation(tmp_path: Path) 
 
 
 def test_kernel_test_support_crash_injection_hit_and_unhit(tmp_path: Path) -> None:
+    # NOTE: Launches real subprocesses via kernel_test_support; candidate for relocation to tests/integration/qexp/.
+    from tests.integration.qexp.kernel_test_support import CrashInjectionNotHitError, run_with_crash_injection
+
     state_file = tmp_path / "residual_state.json"
     marker_file = tmp_path / "crash_hit.json"
     child_script = (

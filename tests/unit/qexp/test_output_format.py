@@ -11,8 +11,6 @@ from qqtools.plugins.qexp.cli.entrypoint import main
 from qqtools.plugins.qexp.commands.group import create_group
 from qqtools.plugins.qexp.runtime.tasks import load_task
 
-pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
-
 
 def _base_args(cfg) -> list[str]:
     machine_runtime_root = cfg.runtime_root.parent / "machine-runtime"

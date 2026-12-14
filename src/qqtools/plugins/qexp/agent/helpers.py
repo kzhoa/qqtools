@@ -17,6 +17,7 @@ from ..machine_config import load_machine_policy
 from ..machine_state import publish_machine_snapshots
 from ..runtime.authority_scan import iter_evidence_entries
 from ..runtime.paths import local_paths, shared_paths
+from ..runtime.queue_contracts import working_directory_reason
 from ..runtime.records import TaskSpec, utc_now
 from ..runtime.resources.reservations import (
     ReservationIdentity,
@@ -291,20 +292,8 @@ def _consume_first_registered_binding(runtime: MachineRuntime) -> bool:
     return False
 
 
-def _working_directory_reason(spec: TaskSpec) -> str | None:
-    """Return the machine-local reason a TaskSpec cannot be started."""
-    root = Path(spec.working_directory)
-    if not root.exists():
-        return "missing"
-    if not root.is_dir():
-        return "not_directory"
-    if not os.access(root, os.R_OK | os.X_OK):
-        return "not_readable_or_searchable"
-    return None
-
-
 def _record_bad_task_spec(runtime: MachineRuntime, binding: ProjectBinding, task_id: str, spec: TaskSpec) -> None:
-    reason = _working_directory_reason(spec)
+    reason = working_directory_reason(spec)
     if reason is None:
         return
     atomic_replace(

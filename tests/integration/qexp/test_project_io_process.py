@@ -43,35 +43,6 @@ def _local_attempt(tmp_path: Path):
     return runtime, binding, paths, entry
 
 
-@pytest.mark.parametrize("exit_code", [0, 1, -9])
-@pytest.mark.parametrize("has_task_id", [False, True])
-def test_local_terminal_evidence_accepts_exact_integer_exit(tmp_path, exit_code, has_task_id):
-    runtime, binding, paths, entry = _local_attempt(tmp_path)
-    observation = {"attempt_id": "task-a-attempt-1", "observed_exit_code": exit_code}
-    if has_task_id:
-        observation["task_id"] = "task-a"
-    atomic_replace(paths["observations"] / "task-a-attempt-1.json", {"exit_observation": observation})
-    assert read_exit_code(runtime, binding, entry) == exit_code
-
-
-@pytest.mark.parametrize(
-    "changes",
-    [
-        {"observed_exit_code": True},
-        {"observed_exit_code": None},
-        {"observed_exit_code": "0"},
-        {"protocol_version": 2},
-        {"attempt_id": "task-a-attempt-2"},
-        {"task_id": "task-b"},
-    ],
-)
-def test_local_terminal_evidence_rejects_invalid_observation(tmp_path, changes):
-    runtime, binding, paths, entry = _local_attempt(tmp_path)
-    observation = {"attempt_id": "task-a-attempt-1", "observed_exit_code": 0, **changes}
-    atomic_replace(paths["observations"] / "task-a-attempt-1.json", {"exit_observation": observation})
-    assert read_exit_code(runtime, binding, entry) is None
-
-
 @pytest.mark.parametrize("case", ["missing", "fifo", "symlink", "oversized"])
 def test_local_terminal_evidence_does_not_follow_unusable_files(tmp_path, case):
     runtime, binding, paths, entry = _local_attempt(tmp_path)

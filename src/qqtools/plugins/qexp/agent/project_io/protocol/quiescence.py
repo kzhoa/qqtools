@@ -2,6 +2,7 @@
 
 from typing import Any, Mapping
 
+from ....runtime.queue_contracts import is_initial_empty_legacy_probe_state
 from .fields import _require_exact_keys, _require_identifier, _require_nonnegative_int, _require_text
 
 _OPERATION_LABELS = {
@@ -71,38 +72,6 @@ def _copy_json(value: Any) -> Any:
     if isinstance(value, list | tuple):
         return [_copy_json(item) for item in value]
     return value
-
-
-# QQTOOLS-COMPAT-0037: Bounded L1 v1.4.6-controller / v1.5.0-worker shim for initial empty legacy probe_state.
-def is_initial_empty_legacy_probe_state(value: object) -> bool:
-    """Return True iff *value* is an untouched initial legacy PrimaryProbeSession payload."""
-    if not isinstance(value, Mapping) or "scheduling_model" in value:
-        return False
-    routes = value.get("routes")
-    if not isinstance(routes, Mapping) or not routes or not set(routes).issubset({"shared", "home"}):
-        return False
-    if value.get("next_recheck_scope") is not None:
-        return False
-    pending = value.get("pending_scopes")
-    if pending is not None and (
-        not isinstance(pending, list | tuple)
-        or len(pending) > 2
-        or any(not isinstance(scope, str) or scope not in {"shared", "home"} for scope in pending)
-        or len(set(pending)) != len(pending)
-    ):
-        return False
-    for route in routes.values():
-        if not isinstance(route, Mapping):
-            return False
-        if route.get("is_complete") is not False:
-            return False
-        if route.get("revision") not in (None, 0):
-            return False
-        if route.get("cursor") is not None:
-            return False
-        if route.get("recheck") is not None:
-            return False
-    return True
 
 
 def _probe_state(value: object, recheck_error: str) -> dict[str, Any]:

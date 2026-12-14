@@ -9,6 +9,7 @@ from typing import Any, Callable, Literal
 
 from ...config_types import RootConfig
 from ..paths import shared_paths, submission_path
+from ..queue_contracts import HealthFinding
 from ..rank_authority import rank_authority_path, read_rank_authority
 from ..records import TaskRecord
 from ..store import read_json
@@ -46,32 +47,6 @@ from .store import (
     recover_dirty_markers,
     validate_and_stage_dirty_mutation,
 )
-
-
-@dataclass(frozen=True, slots=True)
-class HealthFinding:
-    """Structured read-only health finding for ready_v3 and rank authority."""
-
-    code: str
-    severity: Literal["error", "warning"]
-    message: str
-    path: str | None = None
-    task_id: str | None = None
-    details: dict[str, Any] | None = None
-
-    def to_dict(self) -> dict[str, Any]:
-        payload: dict[str, Any] = {
-            "code": self.code,
-            "severity": self.severity,
-            "message": self.message,
-        }
-        if self.path is not None:
-            payload["path"] = self.path
-        if self.task_id is not None:
-            payload["task_id"] = self.task_id
-        if self.details is not None:
-            payload["details"] = dict(self.details)
-        return payload
 
 
 def _verify_bucket_entry_published(cfg: object, bucket_key: str, expected: BucketEntry) -> bool:

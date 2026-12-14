@@ -359,154 +359,6 @@ def test_idle_requires_consumption_of_returning_executor_work(tmp_path: Path) ->
         executor.shutdown()
 
 
-@pytest.mark.parametrize("request_count", [1, 2])
-def test_status_marks_only_overdue_prepared_requests_as_degraded(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    request_count: int,
-) -> None:
-    runtime = MachineRuntime(tmp_path / "machine")
-    initialize_machine(runtime, "gpu-1")
-    bindings = [_registered(tmp_path, f"project-{index}", runtime)[1] for index in range(request_count)]
-    revision, _bindings = runtime.load_registry()
-    executor = ProjectIOExecutor(runtime)
-    executor.begin_epoch()
-    requests = [executor.prepare_validate_binding(binding, revision) for binding in bindings]
-    captured_now = max(project_io_executor_module._timestamp_seconds(request.prepared_at) for request in requests)
-    captured_now += PROJECT_IO_OVERDUE_SECONDS + 1.0
-    time_reads = 0
-
-    def read_time() -> float:
-        nonlocal time_reads
-        time_reads += 1
-        return captured_now + time_reads
-
-    monkeypatch.setattr(project_io_executor_module.time, "time", read_time)
-
-    status = executor.status_view()
-
-    assert time_reads == 1
-    assert status["envelope"] == "degraded"
-    assert status["active_worker_count"] == 0
-    assert status["overdue_worker_count"] == request_count
-    assert status["oldest_overdue_at"] == min(request.prepared_at for request in requests)
-    assert set(status["blocking_project_ids"]) == {request.project_id for request in requests}
-    assert executor.has_unfinished_work()
-
-
-def test_status_keeps_request_healthy_at_exact_overdue_threshold(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    runtime = MachineRuntime(tmp_path / "machine")
-    initialize_machine(runtime, "gpu-1")
-    _cfg, binding, revision = _registered(tmp_path, "project", runtime)
-    executor = ProjectIOExecutor(runtime)
-    executor.begin_epoch()
-    request = executor.prepare_validate_binding(binding, revision)
-    prepared_at = project_io_executor_module._timestamp_seconds(request.prepared_at)
-    monkeypatch.setattr(
-        project_io_executor_module.time,
-        "time",
-        lambda: prepared_at + PROJECT_IO_OVERDUE_SECONDS,
-    )
-
-    status = executor.status_view()
-
-    assert status["envelope"] == "healthy"
-    assert status["overdue_worker_count"] == 0
-    assert status["oldest_overdue_at"] is None
-    assert status["blocking_project_ids"] == []
-    assert executor.has_unfinished_work()
-
-
-def test_unverified_identity_takes_precedence_over_exceeded_overdue_status(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    runtime = MachineRuntime(tmp_path / "machine")
-    initialize_machine(runtime, "gpu-1")
-    bindings = [_registered(tmp_path, f"project-{index}", runtime)[1] for index in range(3)]
-    revision, _bindings = runtime.load_registry()
-    executor = ProjectIOExecutor(runtime)
-    executor.begin_epoch()
-    requests = [executor.prepare_validate_binding(binding, revision) for binding in bindings]
-    process = ProjectIOProcess(requests[0], 2_000_000_000, 1, requests[0].prepared_at, "running")
-    executor._write_record(
-        executor._record_path("processes", requests[0].request_id),
-        process.to_dict(),
-        "project_io_process",
-    )
-    captured_now = max(project_io_executor_module._timestamp_seconds(request.prepared_at) for request in requests)
-    monkeypatch.setattr(
-        project_io_executor_module.time,
-        "time",
-        lambda: captured_now + PROJECT_IO_OVERDUE_SECONDS + 1.0,
-    )
-    monkeypatch.setattr(
-        project_io_executor_module,
-        "inspect_process_identity",
-        lambda *_args: project_io_executor_module._PROCESS_UNVERIFIED,
-    )
-
-    status = executor.status_view()
-
-    assert status["envelope"] == "unknown"
-    assert status["overdue_worker_count"] == 3
-    assert status["exit_unverified_worker_count"] == 1
-    assert set(status["blocking_project_ids"]) == {request.project_id for request in requests}
-
-
-def test_stop_targeted_live_worker_is_degraded_and_blocks_quiescence(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    runtime = MachineRuntime(tmp_path / "machine")
-    initialize_machine(runtime, "gpu-1")
-    _cfg, binding, revision = _registered(tmp_path, "project", runtime)
-    executor = ProjectIOExecutor(runtime)
-    executor.begin_epoch()
-    request = executor.prepare_validate_binding(binding, revision)
-    process = ProjectIOProcess(request, 2_000_000_000, 1, request.prepared_at, "stop_targeted")
-    executor._write_record(
-        executor._record_path("processes", request.request_id),
-        process.to_dict(),
-        "project_io_process",
-    )
-    monkeypatch.setattr(
-        project_io_executor_module,
-        "inspect_process_identity",
-        lambda *_args: project_io_executor_module._PROCESS_LIVE,
-    )
-
-    status = executor.status_view()
-
-    assert status["envelope"] == "degraded"
-    assert status["active_worker_count"] == 1
-    assert status["unreaped_worker_count"] == 1
-    assert status["blocking_project_ids"] == [binding.project_id]
-    assert executor.has_unfinished_work()
-
-
-def test_inactive_epoch_with_unresolved_request_is_degraded_and_non_quiescent(tmp_path: Path) -> None:
-    runtime = MachineRuntime(tmp_path / "machine")
-    initialize_machine(runtime, "gpu-1")
-    _cfg, binding, revision = _registered(tmp_path, "project", runtime)
-    executor = ProjectIOExecutor(runtime)
-    executor.begin_epoch()
-    executor.prepare_validate_binding(binding, revision)
-
-    executor.fence_epoch()
-    status = executor.status_view()
-
-    assert status["envelope"] == "degraded"
-    assert status["blocking_project_ids"] == [binding.project_id]
-    polled = executor.poll()
-    assert polled["envelope"] == "degraded"
-    assert polled["blocking_project_ids"] == [binding.project_id]
-    assert executor.has_unfinished_work()
-
-
 @pytest.mark.parametrize("evidence", ["none", "requests", "processes", "results", "symlink"])
 def test_release_unprepared_offer_requires_absent_transport(tmp_path: Path, evidence: str) -> None:
     runtime = MachineRuntime(tmp_path / "machine")
@@ -3598,10 +3450,10 @@ def test_dependency_scan_advances_dispatch_and_keeps_incomplete_probes_open(tmp_
     from types import SimpleNamespace
 
     from qqtools.plugins.qexp.agent.project_io.scheduling.stalls import ScanYield
+    from qqtools.plugins.qexp.queue_providers.ranked_v1 import provider as ranked_provider_mod
     from qqtools.plugins.qexp.runtime.ready_v3 import rebuild_ready_v3
     from qqtools.plugins.qexp.runtime.tasks import save_task
-    from qqtools.plugins.qexp.runtime.work_budget import SliceBudget
-    from qqtools.plugins.qexp.scheduling import ranked_dispatch
+    from qqtools.plugins.qexp.runtime.work_budget import SliceBudget, probe_work_budget_policy
 
     runtime = MachineRuntime(tmp_path / "machine")
     initialize_machine(runtime, "gpu-1")
@@ -3617,16 +3469,41 @@ def test_dependency_scan_advances_dispatch_and_keeps_incomplete_probes_open(tmp_
         save_task(cfg, parent)
     rebuild_ready_v3(cfg)
     now = 0
-    real_operation_exists = ranked_dispatch.operation_exists
+    real_operation_exists = ranked_provider_mod.operation_exists
 
     def slow_operation_exists(*args, **kwargs):
         nonlocal now
         now += 600_000_000
         return real_operation_exists(*args, **kwargs)
 
+    real_observe_raw = ranked_provider_mod.observe_ranked_candidate_raw
+    real_probe_primary_raw = ranked_provider_mod.probe_ranked_primary_demand_raw
+    real_probe_quiescence_raw = ranked_provider_mod.probe_ranked_quiescence_raw
+
     worker = project_io_scheduler_ops
-    monkeypatch.setattr(ranked_dispatch, "operation_exists", slow_operation_exists)
+    monkeypatch.setattr(
+        ranked_provider_mod,
+        "observe_ranked_candidate_raw",
+        lambda *args, **kwargs: real_observe_raw(*args, **{**kwargs, "operation_exists_fn": slow_operation_exists}),
+    )
+    monkeypatch.setattr(
+        ranked_provider_mod,
+        "probe_ranked_primary_demand_raw",
+        lambda *args, **kwargs: real_probe_primary_raw(
+            *args, **{**kwargs, "operation_exists_fn": slow_operation_exists}
+        ),
+    )
+    monkeypatch.setattr(
+        ranked_provider_mod,
+        "probe_ranked_quiescence_raw",
+        lambda *args, **kwargs: real_probe_quiescence_raw(
+            *args, **{**kwargs, "operation_exists_fn": slow_operation_exists}
+        ),
+    )
     monkeypatch.setattr(worker, "SliceBudget", lambda: SliceBudget(clock_ns=lambda: now))
+    monkeypatch.setattr(
+        worker, "_probe_slice_budget", lambda: SliceBudget(policy=probe_work_budget_policy(), clock_ns=lambda: now)
+    )
     executor = ProjectIOExecutor(runtime)
     executor.begin_epoch()
     request = executor.prepare_scheduler_observe(binding, revision, lane="gpu", admission_role="primary")
@@ -3746,10 +3623,10 @@ def test_worker_status_explains_live_registration_lock_wait(tmp_path):
 
 def test_slow_shared_scan_claims_free_pair_without_disturbing_running_attempt(tmp_path, monkeypatch):
     from qqtools.plugins.qexp.commands.group import create_group
+    from qqtools.plugins.qexp.queue_providers.ranked_v1 import provider as ranked_provider_mod
     from qqtools.plugins.qexp.runtime.ready_v3 import rebuild_ready_v3
     from qqtools.plugins.qexp.runtime.resources.reservations import active_reservations
     from qqtools.plugins.qexp.runtime.work_budget import SliceBudget
-    from qqtools.plugins.qexp.scheduling import ranked_dispatch
 
     runtime = MachineRuntime(tmp_path / "machine")
     initialize_machine(runtime, "gpu-1")
@@ -3802,7 +3679,8 @@ def test_slow_shared_scan_claims_free_pair_without_disturbing_running_attempt(tm
         slices.append(result)
         return result
 
-    real_operation_exists = ranked_dispatch.operation_exists
+    real_operation_exists = ranked_provider_mod.operation_exists
+    real_observe_raw = ranked_provider_mod.observe_ranked_candidate_raw
 
     def delayed_operation_exists(*args, **kwargs):
         nonlocal now
@@ -3810,7 +3688,11 @@ def test_slow_shared_scan_claims_free_pair_without_disturbing_running_attempt(tm
         return real_operation_exists(*args, **kwargs)
 
     monkeypatch.setattr(worker, "SliceBudget", budget)
-    monkeypatch.setattr(ranked_dispatch, "operation_exists", delayed_operation_exists)
+    monkeypatch.setattr(
+        ranked_provider_mod,
+        "observe_ranked_candidate_raw",
+        lambda *args, **kwargs: real_observe_raw(*args, **{**kwargs, "operation_exists_fn": delayed_operation_exists}),
+    )
     current_request = request
     observation = None
     for _ in range(len(parents) + 1):
@@ -3901,7 +3783,7 @@ def test_primary_scan_resumes_past_a_full_operation_budget(tmp_path, monkeypatch
         slices.append(result)
         return result
 
-    monkeypatch.setattr(worker, "SliceBudget", fresh_budget)
+    monkeypatch.setattr(worker, "_probe_slice_budget", fresh_budget)
     executor = ProjectIOExecutor(runtime)
     executor.begin_epoch()
     state = {"scheduling_model": "ranked_queue_v1", "continuation": None}
@@ -3991,7 +3873,7 @@ def test_slow_empty_probe_finishes_only_after_both_watermarks_verify(tmp_path, m
         slices.append(result)
         return result
 
-    monkeypatch.setattr(worker, "SliceBudget", budget)
+    monkeypatch.setattr(worker, "_probe_slice_budget", budget)
     real_read_owners = ready_v3_traversal.read_ready_v3_owners
 
     def slow_read_owners(*args, **kwargs):

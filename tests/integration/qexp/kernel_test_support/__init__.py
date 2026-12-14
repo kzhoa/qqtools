@@ -2,7 +2,18 @@
 
 from __future__ import annotations
 
-from .barriers import BarrierTimeoutError, FileEventBarrier, wait_for_condition
+from tests.helpers.qexp import (
+    BarrierTimeoutError,
+    DirectoryMutationError,
+    DirectorySnapshot,
+    FileEventBarrier,
+    ReadOnlyDirectoryGuard,
+    assert_directory_unchanged,
+    diff_directory_snapshots,
+    snapshot_directory,
+    wait_for_condition,
+)
+
 from .crash_injection import (
     CRASH_HIT_MARKER_ENV,
     CRASH_POINT_ENV,
@@ -10,14 +21,6 @@ from .crash_injection import (
     CrashInjectionResult,
     maybe_crash_at,
     run_with_crash_injection,
-)
-from .fs_monitor import (
-    DirectoryMutationError,
-    DirectorySnapshot,
-    ReadOnlyDirectoryGuard,
-    assert_directory_unchanged,
-    diff_directory_snapshots,
-    snapshot_directory,
 )
 from .git_archive import (
     FROZEN_V146_ARCHIVE_PATH,

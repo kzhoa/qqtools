@@ -17,6 +17,7 @@ from ..executor import ProjectIOProtocolError
 from ..ledger import OperationLedger
 from ..protocol import ProjectIORequest, ValidationIdentity
 from .common import MAX_BACKOFF_SECONDS, DriverServices, ServiceKey
+from .request_decisions import RequestProgress, RequestProgressFacts, decide_request_progress
 
 
 class MachineHeartbeatRenewalDriver:
@@ -110,7 +111,11 @@ class MachineHeartbeatRenewalDriver:
             identity = self._services.request_identity(request)
             binding = current.get(identity)
             if binding is None:
-                if self._services.executor.resolve_stale_machine_snapshot(request.request_id, request):
+                if decide_request_progress(
+                    RequestProgressFacts(has_unresolved_request=True, binding_is_current=False)
+                ) == RequestProgress.RESOLVE_STALE and self._services.executor.resolve_stale_machine_snapshot(
+                    request.request_id, request
+                ):
                     self._services.started_requests.discard(request.request_id)
                 continue
             processed_projects.add(binding.project_id)
@@ -156,21 +161,38 @@ class MachineHeartbeatRenewalDriver:
             self._services.executor._load_process(request.request_id)
         except FileNotFoundError:
             self._services.started_requests.discard(request.request_id)
+            process_running = False
+            result = self._services.executor.load_result(request.request_id)
         else:
-            self._services.started_requests.add(request.request_id)
-            self.snapshots.report_stage(identity, request, "started", instance_id=instance_id)
-            return None
-        result = self._services.executor.load_result(request.request_id)
-        if result is None:
-            if retry_is_due:
-                self._start_machine_snapshot_request(request, service_key)
-            return None
-        if result.request != request:
+            process_running = True
+            result = None
+        if result is not None and result.request != request:
             raise ProjectIOProtocolError("machine snapshot result changed request identity.")
-        self.snapshots.report_stage(
-            identity, request, "result_ready", instance_id=instance_id, reason=result.reason_code
+        if result is not None:
+            self.snapshots.report_stage(
+                identity, request, "result_ready", instance_id=instance_id, reason=result.reason_code
+            )
+        decision = decide_request_progress(
+            RequestProgressFacts(
+                has_unresolved_request=True,
+                binding_is_current=True,
+                request_matches=True,
+                process_running=process_running,
+                has_result=result is not None,
+                result_status=result.status if result is not None else None,
+                retry_is_due=retry_is_due,
+                ambiguous_resets_for_retry=True,
+            )
         )
-        if result.status == "outcome_unknown":
+        if decision == RequestProgress.DEFER:
+            if process_running:
+                self._services.started_requests.add(request.request_id)
+                self.snapshots.report_stage(identity, request, "started", instance_id=instance_id)
+            return None
+        if decision == RequestProgress.START_EXISTING:
+            self._start_machine_snapshot_request(request, service_key)
+            return None
+        if decision == RequestProgress.RETRY_EXACT:
             if self._services.executor.reset_ambiguous_machine_snapshot_for_retry(request.request_id, request):
                 self._back_off_snapshot_request(service_key, request, instance_id, "outcome_unknown")
                 if self._services.service_retry_is_due(service_key):
@@ -355,13 +377,17 @@ class MachineHeartbeatRenewalDriver:
             identity = self._services.request_identity(request)
             binding = current.get(identity)
             if binding is None:
-                try:
-                    resolved = self._services.executor.resolve_stale_registration_renew(request.request_id, request)
-                except (OSError, RuntimeError, ValueError):
-                    resolved = False
-                if resolved:
-                    unresolved_owners.discard(identity.request_owner)
-                    self._services.started_requests.discard(request.request_id)
+                if (
+                    decide_request_progress(RequestProgressFacts(has_unresolved_request=True, binding_is_current=False))
+                    == RequestProgress.RESOLVE_STALE
+                ):
+                    try:
+                        resolved = self._services.executor.resolve_stale_registration_renew(request.request_id, request)
+                    except (OSError, RuntimeError, ValueError):
+                        resolved = False
+                    if resolved:
+                        unresolved_owners.discard(identity.request_owner)
+                        self._services.started_requests.discard(request.request_id)
                 continue
 
             processed_projects.add(binding.project_id)
@@ -370,26 +396,48 @@ class MachineHeartbeatRenewalDriver:
                 self._services.executor._load_process(request.request_id)
             except FileNotFoundError:
                 self._services.started_requests.discard(request.request_id)
+                process_running = False
+                result = self._services.executor.load_result(request.request_id)
             else:
-                self._services.started_requests.add(request.request_id)
-                blocker = (
-                    "worker_blocked" if binding.project_id in executor_status.get("blocking_project_ids", ()) else None
+                process_running = True
+                result = None
+            if result is not None and result.request != request:
+                raise ProjectIOProtocolError("registration renewal result changed request identity.")
+            retry_is_due = (
+                False if process_running or result is not None else self._services.service_retry_is_due(service_key)
+            )
+            can_start_worker = executor_status.get("overdue_worker_count", 0) < executor_status.get(
+                "supported_hang_limit", 0
+            )
+            decision = decide_request_progress(
+                RequestProgressFacts(
+                    has_unresolved_request=True,
+                    binding_is_current=True,
+                    request_matches=True,
+                    process_running=process_running,
+                    has_result=result is not None,
+                    result_status=result.status if result is not None else None,
+                    can_start=can_start_worker,
+                    retry_is_due=retry_is_due,
+                    ambiguous_resets_for_retry=True,
                 )
-                self.registration_renewal_health.record(identity, blocking_reason=blocker)
-                continue
-
-            result = self._services.executor.load_result(request.request_id)
-            if result is None:
-                if not self._services.service_retry_is_due(service_key):
-                    continue
-                if executor_status.get("overdue_worker_count", 0) < executor_status.get("supported_hang_limit", 0):
-                    self._start_registration_renew_request(request, service_key)
-                else:
+            )
+            if decision == RequestProgress.DEFER:
+                if process_running:
+                    self._services.started_requests.add(request.request_id)
+                    blocker = (
+                        "worker_blocked"
+                        if binding.project_id in executor_status.get("blocking_project_ids", ())
+                        else None
+                    )
+                    self.registration_renewal_health.record(identity, blocking_reason=blocker)
+                elif result is None and retry_is_due and not can_start_worker:
                     self.registration_renewal_health.record(identity, blocking_reason="executor_overdue")
                 continue
-            if result.request != request:
-                raise ProjectIOProtocolError("registration renewal result changed request identity.")
-            if result.status == "outcome_unknown":
+            if decision == RequestProgress.START_EXISTING:
+                self._start_registration_renew_request(request, service_key)
+                continue
+            if decision == RequestProgress.RETRY_EXACT:
                 try:
                     reset_for_retry = self._services.executor.reset_ambiguous_registration_renew_for_retry(
                         request.request_id,
@@ -451,15 +499,24 @@ class MachineHeartbeatRenewalDriver:
             if binding.project_id in processed_projects:
                 continue
             service_key = self.registration_renew_service_key(identity)
-            if not self._services.service_retry_is_due(service_key):
-                completions[binding.project_id] = {"outcome": "backoff"}
-                continue
-            if not can_start:
-                self.registration_renewal_health.record(identity, blocking_reason="executor_overdue")
-                continue
-            if not self.registration_ledger.is_due(identity):
-                completions[binding.project_id] = {"outcome": "not_due"}
-                self.registration_renewal_health.record(identity)
+            retry_is_due = self._services.service_retry_is_due(service_key)
+            ledger_is_due = self.registration_ledger.is_due(identity) if (retry_is_due and can_start) else False
+            offer_decision = decide_request_progress(
+                RequestProgressFacts(
+                    has_unresolved_request=False,
+                    can_start=can_start,
+                    retry_is_due=retry_is_due,
+                    ledger_is_due=ledger_is_due,
+                )
+            )
+            if offer_decision == RequestProgress.DEFER:
+                if not retry_is_due:
+                    completions[binding.project_id] = {"outcome": "backoff"}
+                elif not can_start:
+                    self.registration_renewal_health.record(identity, blocking_reason="executor_overdue")
+                else:
+                    completions[binding.project_id] = {"outcome": "not_due"}
+                    self.registration_renewal_health.record(identity)
                 continue
             self.registration_renewal_health.record(
                 identity,

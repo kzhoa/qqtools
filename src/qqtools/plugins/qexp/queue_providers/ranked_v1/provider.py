@@ -28,6 +28,7 @@ from ...runtime.queue_contracts import (
     Candidate,
     CandidateValidation,
     Exhausted,
+    HealthFinding,
     MachineView,
     NoFreeCapacity,
     PrimaryDemandResult,
@@ -39,6 +40,8 @@ from ...runtime.queue_contracts import (
     SelectionResult,
     Unresolved,
     WitnessVerification,
+    is_initial_empty_legacy_probe_state,
+    working_directory_reason,
 )
 from ...runtime.rank_authority import allocate_back
 from ...runtime.ready_v3 import (
@@ -57,23 +60,10 @@ from ...runtime.ready_v3 import (
     task_is_ready_v3_indexable,
     verify_ranked_bucket_membership,
 )
-from ...runtime.ready_v3.facade import HealthFinding
 from ...runtime.ready_v3.traversal import _ScanBudgetExceeded, advance_groups_digest
 from ...runtime.records import TaskRecord, normalize_group_record
 from ...runtime.submission_control import read_submission_state
 from ...runtime.tasks import load_task
-
-
-def _working_directory_reason(spec: Any) -> str | None:
-    path = Path(spec.working_directory)
-    try:
-        if not path.exists():
-            return "missing"
-        if not path.is_dir():
-            return "not_a_directory"
-    except OSError:
-        return "unreadable"
-    return None
 
 
 class _GroupBudgetExceeded(_ScanBudgetExceeded):
@@ -565,7 +555,7 @@ def _resolve_active_gather_context(
         or task.spec.is_cpu_only
         or task.spec.requested_gpus < 1
         or not task_machine_matches(task, machine_name)
-        or _working_directory_reason(task.spec) is not None
+        or working_directory_reason(task.spec) is not None
         or is_cleanup_pending_on_task(task)
     ):
         infeasible = True
@@ -723,30 +713,6 @@ def _group_header_allows_dispatch(
             used = group_gpu_usage.get(group["name"], 0)
             if used >= limit:
                 return False
-    return True
-
-
-# QQTOOLS-COMPAT-0037: Bounded L1 v1.4.6-controller / v1.5.0-worker shim for initial empty legacy probe_state.
-def _is_initial_empty_legacy_probe_state(probe_state: Mapping[str, Any]) -> bool:
-    """Return True iff *probe_state* is an untouched initial legacy PrimaryProbeSession (not a cross-model resume)."""
-    if "scheduling_model" in probe_state:
-        return False
-    routes = probe_state.get("routes")
-    if not isinstance(routes, Mapping) or not routes or not set(routes).issubset({"shared", "home"}):
-        return False
-    if probe_state.get("next_recheck_scope") is not None:
-        return False
-    for route in routes.values():
-        if not isinstance(route, Mapping):
-            return False
-        if route.get("is_complete") is not False:
-            return False
-        if route.get("revision") not in (None, 0):
-            return False
-        if route.get("cursor") is not None:
-            return False
-        if route.get("recheck") is not None:
-            return False
     return True
 
 
@@ -1006,7 +972,7 @@ def observe_ranked_candidate_raw(
             return "skip"
         if not task_machine_matches(task, machine_name):
             return "skip"
-        if _working_directory_reason(task.spec) is not None:
+        if working_directory_reason(task.spec) is not None:
             return "skip"
 
         req_units = (task.spec.requested_cpus or 0) if lane == "cpu" else task.spec.requested_gpus
@@ -1212,7 +1178,7 @@ def probe_ranked_primary_demand_raw(
     prior_limit_usage: dict[str, int] = {}
 
     if probe_state is not None:
-        if _is_initial_empty_legacy_probe_state(probe_state):  # QQTOOLS-COMPAT-0037
+        if is_initial_empty_legacy_probe_state(probe_state):  # QQTOOLS-COMPAT-0037
             pass
         elif probe_state.get("scheduling_model") != "ranked_queue_v1":
             raise ValueError("cross-model primary probe continuation rejected.")
@@ -1407,7 +1373,7 @@ def probe_ranked_primary_demand_raw(
         outcome, reason = _evaluate_primary_candidate_pure(
             is_eligible=is_eligible,
             has_primary_group_worker=has_primary_worker,
-            working_directory_reason=_working_directory_reason(task.spec),
+            working_directory_reason=working_directory_reason(task.spec),
             requested_gpus=requested_units,
             visible_gpu_count=visible_capacity,
             free_gpu_count=free_capacity,
@@ -1773,7 +1739,7 @@ def probe_ranked_quiescence_raw(
                 return "skip"
 
             if is_idle_job_probe:
-                if _working_directory_reason(task.spec) is not None:
+                if working_directory_reason(task.spec) is not None:
                     return "skip"
                 req_units = (task.spec.requested_cpus or 0) if lane == "cpu" else task.spec.requested_gpus
                 if lane == "gpu" and worker is not None and worker.get("gpu_limit_gpus") is not None:
@@ -1952,6 +1918,100 @@ def _selection_result_from_raw(raw: Mapping[str, Any]) -> SelectionResult:
     )
 
 
+@dataclass(frozen=True, slots=True)
+class RankedCandidateEvidenceValidation:
+    """Result of validating ranked_v1 queue evidence against authoritative Task & ready_v3 state."""
+
+    valid: bool
+    reason: str | None = None
+    pre_claim_bucket_key: str | None = None
+
+
+def validate_ranked_candidate_evidence_locked(
+    cfg: object,
+    task: TaskRecord,
+    *,
+    machine_name: str,
+    lane: str,
+    admission_role: str,
+    expected_ready_generation: int,
+    queue_evidence: Mapping[str, Any],
+    require_scheduling_model: bool = False,
+    verify_gather_slot: bool = True,
+) -> RankedCandidateEvidenceValidation:
+    """Authoritative ranked_v1 ready_v3 / Gather evidence validation under authority locks."""
+    if require_scheduling_model:
+        if queue_evidence.get("scheduling_model") != "ranked_queue_v1":
+            return RankedCandidateEvidenceValidation(valid=False, reason="scheduling_model_mismatch")
+    elif "scheduling_model" in queue_evidence and queue_evidence.get("scheduling_model") != "ranked_queue_v1":
+        return RankedCandidateEvidenceValidation(valid=False, reason="scheduling_model_mismatch")
+
+    if not task.is_ranked_queue:
+        return RankedCandidateEvidenceValidation(valid=False, reason="scheduling_model_mismatch")
+    if task.is_paused:
+        return RankedCandidateEvidenceValidation(valid=False, reason="candidate_stale")
+
+    rv3_state = read_ready_v3_state(cfg)
+    if rv3_state is None or rv3_state.get("state") != "active" or has_dirty_markers(cfg):
+        return RankedCandidateEvidenceValidation(valid=False, reason="ready_changed")
+
+    cand_kind = queue_evidence.get("kind")
+    pre_claim_bucket_key: str | None = None
+    if cand_kind == "ready_v3_bucket_entry":
+        # DEV-15: An actively gathered Task cannot be claimed via ordinary bucket evidence.
+        if task.gather_state is not None:
+            return RankedCandidateEvidenceValidation(valid=False, reason="gather_changed")
+        if not task_is_ready_v3_indexable(task):
+            return RankedCandidateEvidenceValidation(valid=False, reason="candidate_stale")
+        pre_claim_bucket_key = bucket_address_for_task(task).bucket_key
+        expected_bucket_key = queue_evidence.get("bucket_key")
+        if expected_bucket_key is None or pre_claim_bucket_key != expected_bucket_key:
+            return RankedCandidateEvidenceValidation(valid=False, reason="ready_changed")
+        expected_queue_rank = queue_evidence.get("queue_rank")
+        if (
+            task.queue_rank is None
+            or expected_queue_rank is None
+            or task.queue_rank != expected_queue_rank
+            or task.ready_generation != expected_ready_generation
+        ):
+            return RankedCandidateEvidenceValidation(valid=False, reason="ready_changed")
+        if not verify_ranked_bucket_membership(
+            cfg,
+            pre_claim_bucket_key,
+            task_id=task.task_id,
+            queue_rank=int(task.queue_rank),
+            ready_gen=int(expected_ready_generation),
+        ):
+            return RankedCandidateEvidenceValidation(valid=False, reason="ready_changed")
+    elif cand_kind == "active_gather_target":
+        if lane != "gpu" or admission_role != "primary" or task.spec.is_cpu_only:
+            return RankedCandidateEvidenceValidation(valid=False, reason="gather_changed")
+        gather = task.gather_state
+        if (
+            not isinstance(gather, dict)
+            or gather.get("target_machine") != machine_name
+            or gather.get("gather_id") != queue_evidence.get("gather_id")
+            or gather.get("generation") != queue_evidence.get("gather_generation")
+        ):
+            return RankedCandidateEvidenceValidation(valid=False, reason="gather_changed")
+        if verify_gather_slot:
+            try:
+                slot = read_gather_slot(cfg.shared_root, machine_name)
+            except (OSError, ValueError, TypeError):
+                return RankedCandidateEvidenceValidation(valid=False, reason="gather_changed")
+            if slot is None or slot.state != "active" or not slot.matches_overlay(gather):
+                return RankedCandidateEvidenceValidation(valid=False, reason="gather_changed")
+        if task_is_ready_v3_indexable(task):
+            pre_claim_bucket_key = bucket_address_for_task(task).bucket_key
+    else:
+        return RankedCandidateEvidenceValidation(valid=False, reason="candidate_invalid")
+
+    return RankedCandidateEvidenceValidation(
+        valid=True,
+        pre_claim_bucket_key=pre_claim_bucket_key,
+    )
+
+
 class RankedV1QueueProvider:
     """Static built-in QueueProvider backed by ready_v3 and rank-authority."""
 
@@ -2054,7 +2114,7 @@ class RankedV1QueueProvider:
             return CandidateValidation(valid=False, reason="gather_non_target")
         if not task_machine_matches(task, machine_name):
             return CandidateValidation(valid=False, reason="placement_rejected")
-        if _working_directory_reason(task.spec) is not None:
+        if working_directory_reason(task.spec) is not None:
             return CandidateValidation(valid=False, reason="working_directory_invalid")
 
         if task.group_name != candidate.group_name:
@@ -2094,76 +2154,49 @@ class RankedV1QueueProvider:
                 if candidate.requested_gpus > int(worker["gpu_limit_gpus"]) - used:
                     return CandidateValidation(valid=False, reason="group_gpu_limit_reached")
 
-        rv3_state = read_ready_v3_state(cfg)
-        if rv3_state is None or rv3_state.get("state") != "active" or has_dirty_markers(cfg):
-            return CandidateValidation(valid=False, reason="ready_changed")
+        evidence_validation = validate_ranked_candidate_evidence_locked(
+            cfg,
+            task,
+            machine_name=machine_name,
+            lane=candidate.lane,
+            admission_role=candidate.admission_role,
+            expected_ready_generation=candidate.ready_generation,
+            queue_evidence=queue_evidence,
+        )
+        if not evidence_validation.valid:
+            return CandidateValidation(valid=False, reason=evidence_validation.reason)
 
-        cand_kind = queue_evidence.get("kind", "ready_v3_bucket_entry")
-        if cand_kind == "ready_v3_bucket_entry":
-            if _is_active_gather_target(task, machine_name):
-                return CandidateValidation(valid=False, reason="gather_changed")
-            if not task_is_ready_v3_indexable(task):
-                return CandidateValidation(valid=False, reason="candidate_stale")
-            expected_bucket_key = queue_evidence.get("bucket_key")
-            actual_bucket_key = bucket_address_for_task(task).bucket_key
-            if expected_bucket_key is None or actual_bucket_key != expected_bucket_key:
-                return CandidateValidation(valid=False, reason="ready_changed")
-            if "queue_rank" in queue_evidence and task.queue_rank != queue_evidence.get("queue_rank"):
-                return CandidateValidation(valid=False, reason="ready_changed")
-            if task.queue_rank is None or not verify_ranked_bucket_membership(
+        if (
+            queue_evidence.get("kind") == "ready_v3_bucket_entry"
+            and candidate.lane == "gpu"
+            and candidate.requested_gpus > 0
+        ):
+            gather_ctx = _resolve_active_gather_context(
                 cfg,
-                actual_bucket_key,
-                task_id=task.task_id,
-                queue_rank=int(task.queue_rank),
-                ready_gen=int(candidate.ready_generation),
-            ):
-                return CandidateValidation(valid=False, reason="ready_changed")
-            if candidate.lane == "gpu" and candidate.requested_gpus > 0:
-                gather_ctx = _resolve_active_gather_context(
-                    cfg,
-                    machine_name=machine_name,
+                machine_name=machine_name,
+                machine_view=machine_view,
+                free_capacity=machine_view.unreserved_gpu_capacity,
+                usage=machine_view.group_gpu_usage,
+                load_task_fn=load_task,
+                read_group_fn=read_group,
+                operation_exists_fn=operation_exists,
+                dep_eval=_BoundedDependencyEvaluator(cfg),
+                submission_cache={},
+                group_cache={},
+            )
+            if gather_ctx is not None and gather_ctx.decision is not None and gather_ctx.task_id != task.task_id:
+                comp_decision = evaluate_gather_competitor_admission(
+                    gather_ctx.decision,
+                    competitor_gpus=candidate.requested_gpus,
+                    same_group=(task.group_name is not None and task.group_name == gather_ctx.group_name),
                     machine_view=machine_view,
-                    free_capacity=machine_view.unreserved_gpu_capacity,
-                    usage=machine_view.group_gpu_usage,
-                    load_task_fn=load_task,
-                    read_group_fn=read_group,
-                    operation_exists_fn=operation_exists,
-                    dep_eval=_BoundedDependencyEvaluator(cfg),
-                    submission_cache={},
-                    group_cache={},
+                    competitor_task_id=task.task_id,
                 )
-                if gather_ctx is not None and gather_ctx.decision is not None and gather_ctx.task_id != task.task_id:
-                    comp_decision = evaluate_gather_competitor_admission(
-                        gather_ctx.decision,
-                        competitor_gpus=candidate.requested_gpus,
-                        same_group=(task.group_name is not None and task.group_name == gather_ctx.group_name),
-                        machine_view=machine_view,
-                        competitor_task_id=task.task_id,
+                if not comp_decision.allowed:
+                    return CandidateValidation(
+                        valid=False,
+                        reason=comp_decision.reason or "held_by_gather",
                     )
-                    if not comp_decision.allowed:
-                        return CandidateValidation(
-                            valid=False,
-                            reason=comp_decision.reason or "held_by_gather",
-                        )
-        elif cand_kind == "active_gather_target":
-            if candidate.lane != "gpu" or candidate.admission_role != "primary" or task.spec.is_cpu_only:
-                return CandidateValidation(valid=False, reason="gather_changed")
-            gather = task.gather_state
-            if (
-                not isinstance(gather, dict)
-                or gather.get("target_machine") != machine_name
-                or gather.get("gather_id") != queue_evidence.get("gather_id")
-                or gather.get("generation") != queue_evidence.get("gather_generation")
-            ):
-                return CandidateValidation(valid=False, reason="gather_changed")
-            try:
-                slot = read_gather_slot(cfg.shared_root, machine_name)
-            except (OSError, ValueError, TypeError):
-                return CandidateValidation(valid=False, reason="gather_changed")
-            if slot is None or slot.state != "active" or not slot.matches_overlay(gather):
-                return CandidateValidation(valid=False, reason="gather_changed")
-        else:
-            return CandidateValidation(valid=False, reason="candidate_invalid")
 
         if not dependency_gate(cfg, task).is_ready:
             return CandidateValidation(valid=False, reason="dependency_not_ready")

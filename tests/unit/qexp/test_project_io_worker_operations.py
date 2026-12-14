@@ -849,6 +849,22 @@ def test_operation_specs_partition_and_preserve_non_uniform_contracts() -> None:
     assert mutating == executor_module._OUTCOME_UNKNOWN_ON_WORKER_EXIT
     assert non_mutating == executor_module._RETRYABLE_ON_WORKER_EXIT
 
+    for path, forbidden in (
+        (_PROJECT_IO_DIR / "protocol/operation_policy.py", {"handlers", "operations", "executor", "worker"}),
+        (_PROJECT_IO_DIR / "executor.py", {"handlers", "operations"}),
+    ):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert not any(part in forbidden for part in alias.name.split(".")), (
+                        f"{path.name}:{node.lineno} imports {alias.name}"
+                    )
+            elif isinstance(node, ast.ImportFrom):
+                module = node.module or ""
+                parts = [part for part in module.split(".") if part]
+                assert not any(part in forbidden for part in parts), f"{path.name}:{node.lineno} imports from {module}"
+
     idle_spec = OPERATION_SPECS["idle_decision_guard"]
     assert idle_spec.is_idle_decision_guard is True
     assert idle_spec.validate_binding is False

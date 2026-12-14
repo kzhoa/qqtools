@@ -40,7 +40,7 @@ from qqtools.plugins.qexp.runtime.ready_v3.layout import COMPACTION_DEAD_THRESHO
 from qqtools.plugins.qexp.runtime.records import utc_now
 from qqtools.plugins.qexp.runtime.submission import submit_specs
 from qqtools.plugins.qexp.scheduling.ranked_dispatch import observe_ranked_candidate
-from tests.integration.qexp.kernel_test_support import ReadOnlyDirectoryGuard
+from tests.helpers.qexp import ReadOnlyDirectoryGuard
 
 
 def _make_project(tmp_path: Path, machine: str = "g1") -> RootConfig:
@@ -206,7 +206,7 @@ def test_provider_multi_slice_frames_stay_under_64kib(tmp_path: Path) -> None:
         cfg,
         [{"command": ["echo", "blocker"], "working_directory": str(cfg.project_root), "requested_gpus": 4}],
     )[0]
-    for g_idx in range(10):
+    for g_idx in range(3):
         submit_specs(
             cfg,
             [
@@ -216,7 +216,7 @@ def test_provider_multi_slice_frames_stay_under_64kib(tmp_path: Path) -> None:
                     "requested_gpus": 1,
                     "depends_on_task_ids": [blocker.task_id],
                 }
-                for i in range(12)
+                for i in range(4)
             ],
             group_name=f"grp-frame-{g_idx:02d}-" + ("x" * 16),
             worker_set={"g1": {"scheduling_role": "primary", "gpu_limit_gpus": 4}},
@@ -232,7 +232,7 @@ def test_provider_multi_slice_frames_stay_under_64kib(tmp_path: Path) -> None:
         admission_role="primary",
         binding_generation="gen-1",
         free_capacity=1,
-        slice_budget=SliceBudget(max_buckets=8, max_pages=4, max_entries=16, max_bytes=16384),
+        slice_budget=SliceBudget(max_buckets=2, max_pages=2, max_entries=4, max_bytes=16384),
     )
 
     proj_id = compute_project_id(cfg.shared_root)

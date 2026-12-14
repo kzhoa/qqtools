@@ -207,6 +207,31 @@ def authority_evidence_matches_intent(evidence: Mapping[str, Any], intent: Mappi
     )
 
 
+def parse_exit_observation(
+    envelope: Any,
+    attempt_id: str,
+    task_id: str,
+) -> int | None:
+    """Validate and extract an integer exit code from a decoded exit observation envelope."""
+    if not isinstance(envelope, Mapping):
+        return None
+    observation = envelope.get("exit_observation")
+    if not isinstance(observation, Mapping):
+        return None
+    protocol_version = observation.get("protocol_version", 1)
+    if type(protocol_version) is not int or protocol_version != 1:
+        return None
+    if observation.get("attempt_id") != attempt_id:
+        return None
+    observed_task_id = observation.get("task_id")
+    if observed_task_id is not None and observed_task_id != task_id:
+        return None
+    code = observation.get("observed_exit_code")
+    if type(code) is not int:
+        return None
+    return code
+
+
 def read_exit_code(runtime: MachineRuntime, binding: ProjectBinding, entry: dict[str, Any]) -> int | None:
     """Read a bounded exit observation for one validated local process entry."""
     try:
@@ -218,17 +243,7 @@ def read_exit_code(runtime: MachineRuntime, binding: ProjectBinding, entry: dict
         if not validate_evidence_path(path, paths["root"]):
             return None
         envelope = read_json_limited(path, max_bytes=65_536, record_type="exit_observation")
-        observation = envelope.get("exit_observation")
-        if not isinstance(observation, dict):
-            return None
-        if observation.get("protocol_version", 1) != 1:
-            return None
-        if observation.get("attempt_id") != attempt_id or observation.get("task_id") not in {None, task_id}:
-            return None
-        code = observation.get("observed_exit_code")
-        if type(code) is not int:
-            return None
-        return code
+        return parse_exit_observation(envelope, attempt_id=attempt_id, task_id=task_id)
     except (OSError, ValueError, TypeError, KeyError, RuntimeError):
         return None
 
