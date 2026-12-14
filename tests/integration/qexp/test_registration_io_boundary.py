@@ -333,10 +333,10 @@ def test_prepare_failure_isolated_across_registration_leases(tmp_path, monkeypat
         runtime.publish_registration_renewal_intent(
             bindings=batch, registry_revision=revision, renewal_horizon_seconds=horizon, heartbeat_interval_seconds=5
         )
-        ttl = 4
+        ttl = 2
         policy = LeasePolicy(
             ttl_seconds=ttl,
-            renew_interval_seconds=0.5,
+            renew_interval_seconds=0.25,
             max_clock_skew_seconds=0.1,
             renewal_commit_margin_seconds=0.1,
             retry_initial_seconds=0.1,
@@ -367,6 +367,8 @@ def test_prepare_failure_isolated_across_registration_leases(tmp_path, monkeypat
             if expiry in completed.get(peer_key, ()) and datetime.fromisoformat(expiry) > last_verified_expiry:
                 last_verified_expiry = datetime.fromisoformat(expiry)
                 extensions.append(expiry)
+            if len(extensions) >= 2 and runtime.registration_status(affected)["state"] == "expired":
+                break
         assert len(extensions) >= 2
         assert runtime.registration_status(affected)["state"] == "expired"
         fault = False

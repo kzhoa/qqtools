@@ -121,7 +121,10 @@ def test_eafp_mkdir_on_missing_parent_enforces_mutation_fence(tmp_path: Path) ->
 def test_ast_verify_inode_false_callers_discard_return_value() -> None:
     violations: list[str] = []
     for path in sorted(QEXP_SRC_ROOT.rglob("*.py")):
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        source = path.read_text(encoding="utf-8")
+        if "verify_inode" not in source:
+            continue
+        tree = ast.parse(source, filename=str(path))
         parents: dict[int, ast.AST] = {}
         for parent in ast.walk(tree):
             for child in ast.iter_child_nodes(parent):

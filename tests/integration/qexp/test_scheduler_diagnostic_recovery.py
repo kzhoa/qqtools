@@ -36,7 +36,7 @@ def project_machine(tmp_path, monkeypatch, qexp_resource_scope):
     real_restart = lifecycle.restart_machine_agent
 
     def restart(target):
-        process = lab.adopt_process(real_restart(target))
+        process = lab.adopt_process(real_restart(target, loop_interval=0.1))
         qexp_resource_scope.record_resource(
             "participant",
             {"pid": process.pid, "process_group_id": os.getpgid(process.pid)},

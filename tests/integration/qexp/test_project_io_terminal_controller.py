@@ -310,7 +310,21 @@ def test_terminal_controller_completes_observation_commit_and_publication(
         executor.shutdown()
 
 
-def test_two_overdue_workers_preserve_healthy_terminal_service(tmp_path: Path) -> None:
+def test_two_overdue_workers_preserve_healthy_terminal_service(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dataclasses import replace
+
+    from qqtools.plugins.qexp.agent.project_io import executor as project_io_executor_module
+
+    real_project_status = project_io_executor_module.project_executor_status
+    monkeypatch.setattr(
+        project_io_executor_module,
+        "project_executor_status",
+        lambda facts: real_project_status(replace(facts, overdue_seconds=0.5)),
+    )
+    monkeypatch.setattr(project_io_executor_module, "PROJECT_IO_OVERDUE_SECONDS", 0.5)
     runtime = MachineRuntime(tmp_path / "machine")
     initialize_machine(runtime, "gpu-1")
     bindings = []

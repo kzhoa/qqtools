@@ -3,14 +3,42 @@
 from __future__ import annotations
 
 import ast
-import os
 from collections.abc import Sequence
-from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).parents[3]
 QEXP_ROOT = PROJECT_ROOT / "src/qqtools/plugins/qexp"
 QEXP_PACKAGE = "qqtools.plugins.qexp"
+
+
+@lru_cache(maxsize=None)
+def _cached_qexp_source(path: Path) -> str:
+    return path.read_text(encoding="utf-8")
+
+
+@lru_cache(maxsize=None)
+def _cached_qexp_ast(path: Path) -> ast.AST:
+    return ast.parse(_cached_qexp_source(path), filename=str(path))
+
+
+@lru_cache(maxsize=1)
+def _all_qexp_py_files() -> tuple[Path, ...]:
+    return tuple(sorted(QEXP_ROOT.rglob("*.py")))
+
+
+def _read_source(path: Path, qexp_root: Path) -> str:
+    if qexp_root == QEXP_ROOT:
+        return _cached_qexp_source(path)
+    return path.read_text(encoding="utf-8")
+
+
+def _parse_ast(path: Path, qexp_root: Path, source: str | None = None) -> ast.AST:
+    if qexp_root == QEXP_ROOT:
+        return _cached_qexp_ast(path)
+    text = path.read_text(encoding="utf-8") if source is None else source
+    return ast.parse(text, filename=str(path))
+
 
 PERMITTED_FOR_INFRASTRUCTURE = frozenset({"infrastructure"})
 PERMITTED_FOR_RUNTIME = frozenset(
@@ -47,7 +75,7 @@ def _upward_imports_in_file(
     violations: list[str] = []
     rel = path.relative_to(qexp_root)
     pkg_parts = rel.parts[:-1]
-    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    tree = _parse_ast(path, qexp_root)
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
@@ -97,19 +125,9 @@ def _find_upward_imports(
 ) -> list[str]:
     """Return every AST import inside ``layer_dir`` targeting a module outside ``permitted_roots``."""
     target_paths = sorted(layer_dir.rglob("*.py")) if paths is None else paths
-    if len(target_paths) <= 1:
-        violations: list[str] = []
-        for path in target_paths:
-            violations.extend(_upward_imports_in_file(path, permitted_roots, qexp_root))
-        return violations
-    max_workers = min(max(1, os.cpu_count() or 1), 8)
-    violations = []
-    with ThreadPoolExecutor(max_workers=max_workers) as executor:
-        for file_violations in executor.map(
-            lambda path: _upward_imports_in_file(path, permitted_roots, qexp_root),
-            target_paths,
-        ):
-            violations.extend(file_violations)
+    violations: list[str] = []
+    for path in target_paths:
+        violations.extend(_upward_imports_in_file(path, permitted_roots, qexp_root))
     return violations
 
 
@@ -175,7 +193,10 @@ def _raw_legacy_placement_accesses_in_file(path: Path, qexp_root: Path) -> list[
     rel = path.relative_to(qexp_root).as_posix()
     if rel in _RAW_PLACEMENT_ACCESS_ALLOWLIST:
         return []
-    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    source = _read_source(path, qexp_root)
+    if not any(token in source for token in _RAW_PLACEMENT_ATTRS):
+        return []
+    tree = _parse_ast(path, qexp_root, source)
     violations: list[str] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Attribute) and node.attr in _RAW_PLACEMENT_ATTRS:
@@ -201,7 +222,12 @@ def _find_raw_legacy_placement_accesses(
     *,
     paths: Sequence[Path] | None = None,
 ) -> list[str]:
-    target_paths = sorted(qexp_root.rglob("*.py")) if paths is None else paths
+    if paths is None:
+        target_paths: Sequence[Path] = (
+            _all_qexp_py_files() if qexp_root == QEXP_ROOT else sorted(qexp_root.rglob("*.py"))
+        )
+    else:
+        target_paths = paths
     violations: list[str] = []
     for path in target_paths:
         violations.extend(_raw_legacy_placement_accesses_in_file(path, qexp_root))
@@ -297,7 +323,10 @@ def _raw_task_persistence_accesses_in_file(path: Path, qexp_root: Path) -> list[
     rel = path.relative_to(qexp_root).as_posix()
     if rel in _TASK_PERSISTENCE_ACCESS_ALLOWLIST:
         return []
-    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    source = _read_source(path, qexp_root)
+    if not any(token in source for token in _TASK_PERSISTENCE_FIELDS):
+        return []
+    tree = _parse_ast(path, qexp_root, source)
     violations: list[str] = []
     for node in ast.walk(tree):
         if (
@@ -326,7 +355,12 @@ def _find_raw_task_persistence_accesses(
     *,
     paths: Sequence[Path] | None = None,
 ) -> list[str]:
-    target_paths = sorted(qexp_root.rglob("*.py")) if paths is None else paths
+    if paths is None:
+        target_paths: Sequence[Path] = (
+            _all_qexp_py_files() if qexp_root == QEXP_ROOT else sorted(qexp_root.rglob("*.py"))
+        )
+    else:
+        target_paths = paths
     violations: list[str] = []
     for path in target_paths:
         violations.extend(_raw_task_persistence_accesses_in_file(path, qexp_root))
@@ -375,7 +409,10 @@ def _sidecar_mutation_violations_in_file(path: Path, qexp_root: Path) -> list[st
     rel = path.relative_to(qexp_root).as_posix()
     if _is_sidecar_mutation_allowed(rel):
         return []
-    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    source = _read_source(path, qexp_root)
+    if not any(token in source for token in _SIDECAR_MUTATION_PRIMITIVES):
+        return []
+    tree = _parse_ast(path, qexp_root, source)
     violations: list[str] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
@@ -395,7 +432,12 @@ def _find_sidecar_mutation_violations(
     *,
     paths: Sequence[Path] | None = None,
 ) -> list[str]:
-    target_paths = sorted(qexp_root.rglob("*.py")) if paths is None else paths
+    if paths is None:
+        target_paths: Sequence[Path] = (
+            _all_qexp_py_files() if qexp_root == QEXP_ROOT else sorted(qexp_root.rglob("*.py"))
+        )
+    else:
+        target_paths = paths
     violations: list[str] = []
     for path in target_paths:
         violations.extend(_sidecar_mutation_violations_in_file(path, qexp_root))
